@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "b0la-hunt3r"
+version = "0.1.0"
+description = "Verification-first BOLA / access-control testing agent. No finding without proof."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Juraij Sadaqat" }]
+dependencies = ["httpx>=0.27", "pyyaml>=6.0"]
+
+[project.scripts]
+b0la-hunt3r = "b0la_hunt3r.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["b0la_hunt3r*"]

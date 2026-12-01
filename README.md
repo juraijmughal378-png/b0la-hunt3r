@@ -1,0 +1,49 @@
+# B0LA-HUNT3R
+
+**The verification-first BOLA / access-control testing agent.**
+*No finding without proof.*
+
+General-purpose security agents are good at finding missing headers and known CVEs — and demonstrably bad at access control. They miss most BOLA/IDOR flaws, and when they do "find" one, they grade their own homework: in one published evaluation an agent reported 111 XSS findings of which only 10 were real.
+
+B0LA-HUNT3R does one thing, deeply:
+
+1. You give it **2–3 test accounts that you own** on a target you are authorised to test.
+2. It crawls and records the application **as each identity**, and builds an **ownership map**: which objects belong to which user.
+3. It plants **canary objects** — unique markers owned by one identity.
+4. It replays and mutates requests **across identities** (ID swaps in path, query, body and headers).
+5. A finding is reported **only when a deterministic oracle confirms it**: identity A's session actually received identity B's canary or private data — reproduced on a second clean run.
+6. Every finding ships as a **replayable evidence pack**: the exact requests, responses and a replay script, so anyone can verify it independently.
+
+The language model proposes. Deterministic code disposes. That is the whole thesis.
+
+## Status
+
+🚧 **In active development** — Dec 2026 → Jan 2027 build. Follow the commits; every day adds working code, not promises.
+
+## Guardrails (built in, not bolted on)
+
+- Targets are checked against a **scope allowlist in code**; out-of-scope targets are refused before any request is sent. Default scope is local lab targets (OWASP crAPI, OWASP Juice Shop).
+- Only **owned, provisioned test accounts** are used. No credential guessing, no third-party accounts.
+- Proof is **non-destructive**: canary objects belong to the test accounts themselves.
+- **Every request the agent makes is logged** and auditable.
+
+## Roadmap
+
+| Phase | What |
+|---|---|
+| Identity engine | Multi-account sessions, per-identity crawl/record |
+| Ownership map | Object → owner mapping from recorded traffic |
+| Canary system | Planted markers per identity |
+| Replay engine | Cross-identity replay + ID mutation |
+| The Oracle | Deterministic confirmation + clean-run reproduction |
+| Evidence packs | Replayable proof for every finding |
+| Benchmark | Head-to-head vs Autorize on OWASP crAPI, numbers published |
+
+## Author
+
+**Juraij Sadaqat** — Web Application Penetration Tester | CEH
+GitHub: [juraijmughal378-png](https://github.com/juraijmughal378-png)
+
+## Licence
+
+MIT
