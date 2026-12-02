@@ -6,3 +6,4 @@ build/
 *.log
 evidence-packs/
 secrets*.yaml
+labs/juice-shop-runtime/
