@@ -37,7 +37,7 @@ The language model proposes. Deterministic code disposes. That is the whole thes
 | Replay engine | Cross-identity replay + ID mutation |
 | The Oracle | Deterministic confirmation + clean-run reproduction |
 | Evidence packs | Replayable proof for every finding |
-| Benchmark | Head-to-head vs Autorize on OWASP crAPI, numbers published |
+| Benchmark | Head-to-head vs Autorize and Strix on OWASP crAPI, numbers published |
 
 ## Author
 

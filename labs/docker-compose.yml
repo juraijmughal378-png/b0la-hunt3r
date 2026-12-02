@@ -7,10 +7,25 @@
 # These two labs are the only targets in B0LA-HUNT3R's default scope
 # (see b0la_hunt3r/scope.py — localhost / 127.0.0.1 / ::1).
 #
-# crAPI is a multi-service stack. This file mirrors the service layout of the
-# upstream OWASP crAPI deployment (deploy/docker in the OWASP/crAPI repo),
-# trimmed to the services the benchmark needs. If upstream drifts, prefer the
-# upstream compose file and keep the 127.0.0.1 bindings.
+# crAPI is a multi-service stack. This file follows the service layout, names
+# and environment of the upstream OWASP crAPI deployment (deploy/docker in the
+# OWASP/crAPI repo) — service names and credentials MUST match what the
+# crAPI service images expect by default (DB_HOST postgresdb, MONGO_DB_HOST
+# mongodb, MAILHOG_HOST mailhog, DB_USER admin). The trimmed services
+# (chatbot, chromadb, gateway) are omitted: the benchmark does not need them.
+# If upstream drifts, prefer the upstream compose file and keep the
+# 127.0.0.1 bindings.
+#
+# The database credentials below are the PUBLIC upstream lab defaults
+# (admin / crapisecretpassword). They are not real secrets: this stack only
+# ever runs on loopback with throwaway lab data.
+#
+# NOTE on this VM: containers cannot run here (see labs/README.md — no
+# NET_ADMIN in the host net namespace, and a seccomp filter blocks proc
+# mounts in nested namespaces, which every OCI runtime needs). On this VM
+# the labs are run natively instead; docker-compose.yml stays the portable
+# definition for a normal Docker host, and labs/README.md documents the
+# native path.
 
 services:
   # ------------------------------------------------------------------ crAPI
@@ -19,59 +34,162 @@ services:
     container_name: crapi-web
     ports:
       - "127.0.0.1:8888:80"
+    environment:
+      - COMMUNITY_SERVICE=crapi-community:8087
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - WORKSHOP_SERVICE=crapi-workshop:8000
+      - MAILHOG_WEB_SERVICE=mailhog:8025
     depends_on:
-      - crapi-identity
-      - crapi-community
-      - crapi-workshop
+      crapi-identity:
+        condition: service_healthy
+      crapi-community:
+        condition: service_healthy
+      crapi-workshop:
+        condition: service_healthy
+    healthcheck:
+      test: curl 0.0.0.0:80/health
+      interval: 15s
+      timeout: 15s
+      retries: 15
     restart: unless-stopped
 
   crapi-identity:
     image: crapi/crapi-identity:latest
     container_name: crapi-identity
+    volumes:
+      - ./keys:/app/keys
+    environment:
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - SERVER_PORT=8080
+      - JWT_SECRET=crapi-lab-jwt-secret-only
+      - JWT_EXPIRATION=604800000
+      - MAILHOG_HOST=mailhog
+      - MAILHOG_PORT=1025
+      - MAILHOG_DOMAIN=example.com
     depends_on:
-      - crapi-db
-      - crapi-mailhog
+      postgresdb:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      mailhog:
+        condition: service_healthy
+    healthcheck:
+      test: /app/health.sh
+      interval: 15s
+      timeout: 15s
+      retries: 15
     restart: unless-stopped
 
   crapi-community:
     image: crapi/crapi-community:latest
     container_name: crapi-community
+    environment:
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - SERVER_PORT=8087
+      - MONGO_DB_HOST=mongodb
+      - MONGO_DB_PORT=27017
+      - MONGO_DB_USER=admin
+      - MONGO_DB_PASSWORD=crapisecretpassword
+      - MONGO_DB_NAME=crapi
     depends_on:
-      - crapi-mongo
+      postgresdb:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      crapi-identity:
+        condition: service_healthy
+    healthcheck:
+      test: /app/health.sh
+      interval: 15s
+      timeout: 15s
+      retries: 15
     restart: unless-stopped
 
   crapi-workshop:
     image: crapi/crapi-workshop:latest
     container_name: crapi-workshop
+    environment:
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - SERVER_PORT=8000
+      - MONGO_DB_HOST=mongodb
+      - MONGO_DB_PORT=27017
+      - MONGO_DB_USER=admin
+      - MONGO_DB_PASSWORD=crapisecretpassword
+      - MONGO_DB_NAME=crapi
+      - SECRET_KEY=crapi
     depends_on:
-      - crapi-db
-      - crapi-mongo
-      - crapi-mailhog
+      postgresdb:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      crapi-identity:
+        condition: service_healthy
+      crapi-community:
+        condition: service_healthy
+    healthcheck:
+      test: /app/health.sh
+      interval: 15s
+      timeout: 15s
+      retries: 15
     restart: unless-stopped
 
-  crapi-db:
+  postgresdb:
     image: postgres:14
-    container_name: crapi-db
+    container_name: postgresdb
+    command: ["postgres", "-c", "max_connections=500"]
     environment:
-      POSTGRES_USER: crapi
-      POSTGRES_PASSWORD: crapi
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: crapisecretpassword
       POSTGRES_DB: crapi
     volumes:
-      - crapi-db-data:/var/lib/postgresql/data
+      - postgresql-data:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready"]
+      interval: 15s
+      timeout: 15s
+      retries: 15
     restart: unless-stopped
 
-  crapi-mongo:
-    image: mongo:5.0
-    container_name: crapi-mongo
+  mongodb:
+    image: mongo:4.4
+    container_name: mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: crapisecretpassword
     volumes:
-      - crapi-mongo-data:/data/db
+      - mongodb-data:/data/db
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongo mongodb:27017/test --quiet
+      interval: 15s
+      timeout: 15s
+      retries: 15
+      start_period: 20s
     restart: unless-stopped
 
-  crapi-mailhog:
+  mailhog:
     image: mailhog/mailhog:latest
-    container_name: crapi-mailhog
+    container_name: mailhog
     ports:
       - "127.0.0.1:8025:8025"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "8025"]
+      interval: 15s
+      timeout: 15s
+      retries: 15
     restart: unless-stopped
 
   # ------------------------------------------------------------- Juice Shop
@@ -83,5 +201,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  crapi-db-data:
-  crapi-mongo-data:
+  mongodb-data:
+  postgresql-data:
