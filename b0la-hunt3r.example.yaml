@@ -1,0 +1,20 @@
+# B0LA-HUNT3R identities — copy this file, fill in your lab accounts, and
+# keep the filled copy OUT of version control (real credentials never get
+# committed). Load it with b0la_hunt3r.identities.load_identities().
+#
+# Two lab identities are the minimum: alice owns the objects, bob is the
+# second account whose session must not be able to reach them.
+# Register both accounts in the labs (see labs/README.md) and paste each
+# account's session material below — either auth_headers (e.g. a Bearer
+# token) or cookies, whichever the target uses.
+
+identities:
+  - label: alice
+    auth_headers:
+      Authorization: "Bearer <alice-token-from-crapi>"
+    cookies: {}
+
+  - label: bob
+    auth_headers:
+      Authorization: "Bearer <bob-token-from-crapi>"
+    cookies: {}

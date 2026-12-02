@@ -1,0 +1,87 @@
+# B0LA-HUNT3R lab targets — OWASP crAPI + OWASP Juice Shop.
+#
+# Both applications are DELIBERATELY VULNERABLE. Every port below is bound to
+# 127.0.0.1 only: never change the bind address, never port-forward, never
+# expose these services beyond this machine.
+#
+# These two labs are the only targets in B0LA-HUNT3R's default scope
+# (see b0la_hunt3r/scope.py — localhost / 127.0.0.1 / ::1).
+#
+# crAPI is a multi-service stack. This file mirrors the service layout of the
+# upstream OWASP crAPI deployment (deploy/docker in the OWASP/crAPI repo),
+# trimmed to the services the benchmark needs. If upstream drifts, prefer the
+# upstream compose file and keep the 127.0.0.1 bindings.
+
+services:
+  # ------------------------------------------------------------------ crAPI
+  crapi-web:
+    image: crapi/crapi-web:latest
+    container_name: crapi-web
+    ports:
+      - "127.0.0.1:8888:80"
+    depends_on:
+      - crapi-identity
+      - crapi-community
+      - crapi-workshop
+    restart: unless-stopped
+
+  crapi-identity:
+    image: crapi/crapi-identity:latest
+    container_name: crapi-identity
+    depends_on:
+      - crapi-db
+      - crapi-mailhog
+    restart: unless-stopped
+
+  crapi-community:
+    image: crapi/crapi-community:latest
+    container_name: crapi-community
+    depends_on:
+      - crapi-mongo
+    restart: unless-stopped
+
+  crapi-workshop:
+    image: crapi/crapi-workshop:latest
+    container_name: crapi-workshop
+    depends_on:
+      - crapi-db
+      - crapi-mongo
+      - crapi-mailhog
+    restart: unless-stopped
+
+  crapi-db:
+    image: postgres:14
+    container_name: crapi-db
+    environment:
+      POSTGRES_USER: crapi
+      POSTGRES_PASSWORD: crapi
+      POSTGRES_DB: crapi
+    volumes:
+      - crapi-db-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  crapi-mongo:
+    image: mongo:5.0
+    container_name: crapi-mongo
+    volumes:
+      - crapi-mongo-data:/data/db
+    restart: unless-stopped
+
+  crapi-mailhog:
+    image: mailhog/mailhog:latest
+    container_name: crapi-mailhog
+    ports:
+      - "127.0.0.1:8025:8025"
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- Juice Shop
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: juice-shop
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
+
+volumes:
+  crapi-db-data:
+  crapi-mongo-data:
