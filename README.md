@@ -20,6 +20,11 @@ The language model proposes. Deterministic code disposes. That is the whole thes
 
 🚧 **In active development** — Dec 2026 → Jan 2027 build. Follow the commits; every day adds working code, not promises.
 
+## Research notes
+
+- [Autorize study](docs/autorize-study.md) — how the incumbent access-control testing tool works, where it is weak, and what this design does differently.
+- [Strix study](docs/strix-study.md) — how the general-purpose AI pentesting agent behaves on access control, and what this design does differently.
+
 ## Guardrails (built in, not bolted on)
 
 - Targets are checked against a **scope allowlist in code**; out-of-scope targets are refused before any request is sent. Default scope is local lab targets (OWASP crAPI, OWASP Juice Shop).
