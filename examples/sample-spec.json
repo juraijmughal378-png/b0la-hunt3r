@@ -1,0 +1,1 @@
+{"info":{"title":"sample-shop","version":"1"},"openapi":"3.0.1","paths":{"/api/admin/users":{"get":{"operationId":"listUsers"}},"/api/products/{id}":{"get":{"operationId":"getProduct"}},"/api/things/{id}":{"get":{"operationId":"getThing"}}}}

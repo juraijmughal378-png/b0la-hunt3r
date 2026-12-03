@@ -1,0 +1,74 @@
+[
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/42",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 42, \"name\": \"alice-thing\", \"secret\": \"a-secret\", \"owner_email\": \"alice@example.com\"}"
+  },
+  {
+    "identity_label": "bob",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/43",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 43, \"name\": \"bob-thing\", \"secret\": \"b-secret\", \"owner_email\": \"bob@example.com\"}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/44",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 44, \"name\": \"alice-second\", \"secret\": \"a2-secret\", \"owner_email\": \"alice@example.com\"}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/products/7",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 7, \"name\": \"Demo Widget\", \"price\": 10}"
+  },
+  {
+    "identity_label": "bob",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/products/7",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 7, \"name\": \"Demo Widget\", \"price\": 10}"
+  },
+  {
+    "identity_label": "bob",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/42",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 42, \"name\": \"alice-thing\", \"secret\": \"a-secret\"}"
+  },
+  {
+    "identity_label": "bob",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/44",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"status\": \"ok\"}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/43",
+    "status": 403,
+    "request_body": "",
+    "response_body": "{\"error\": \"forbidden\"}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "url": "http://127.0.0.1:3000/api/things/42",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"id\": 42, \"name\": \"alice-thing\", \"secret\": \"a-secret\", \"owner_email\": \"alice@example.com\"}"
+  }
+]

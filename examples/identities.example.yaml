@@ -1,0 +1,20 @@
+# Example identities config for the bundled sample — PLACEHOLDER values
+# only, not real credentials. Copy the shape (not these tokens) into a
+# local file for a real lab, and keep the filled copy OUT of version
+# control. Check any config with:
+#
+#   b0la-hunt3r validate-config <file>
+#
+# (validate-config prints labels and auth-material NAMES only — never
+# the values.)
+
+identities:
+  - label: alice
+    auth_headers:
+      Authorization: "Bearer EXAMPLE-TOKEN-ALICE"
+    cookies: {}
+
+  - label: bob
+    auth_headers:
+      Authorization: "Bearer EXAMPLE-TOKEN-BOB"
+    cookies: {}
