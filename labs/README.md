@@ -107,9 +107,18 @@ One-command start/stop (from `labs/native/`):
 ```
 
 All values live in `labs/native/crapi.env` (upstream compose env with hosts
-set to 127.0.0.1). Lab accounts already exist: `alice@lab.local` /
-`bob@lab.local` (password `LabPass123!`); their tokens are in the gitignored
+set to 127.0.0.1). Lab accounts: `alice@lab.local` / `bob@lab.local`
+(password `LabPass123!`); their tokens are in the gitignored
 `labs/identities.lab.yaml` (re-login when the 7-day JWTs expire).
+**Re-verified 2026-12-03:** the accounts were missing from the identity
+database on re-check (the stored JWTs were well-formed but the service
+answered "Given Email is not registered!"), so both accounts were
+re-registered via `/identity/api/auth/signup` — the signup emails landed
+in MailHog as expected — and fresh tokens were written to the identities
+file. Authenticated calls (`GET /identity/api/v2/vehicle/vehicles`)
+return 200 for both identities. The same two accounts also exist on
+Juice Shop (registered via `POST /api/Users`); their tokens live in the
+gitignored `labs/identities.juice.lab.yaml`.
 
 **Two VM-specific fixes, verified by experiment (2026-12-03):**
 
