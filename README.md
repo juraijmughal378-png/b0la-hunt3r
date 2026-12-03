@@ -20,6 +20,12 @@ The language model proposes. Deterministic code disposes. That is the whole thes
 
 🚧 **In active development** — Dec 2026 → Jan 2027 build. Follow the commits; every day adds working code, not promises.
 
+Progress so far:
+
+- **Week 1** — scope guard, identity loader and DESIGN module contracts; the crAPI and Juice Shop labs run natively with two provisioned test accounts (alice / bob) on each.
+- **Week 2, built early** — the **recorder** (per-identity traffic capture; HAR-like export that never contains auth material) and the **ownership map** (object → owner attribution, first-owner-wins, conflicts kept visible for the Oracle).
+- **Tests: 32 passing.**
+
 ## Research notes
 
 - [Autorize study](docs/autorize-study.md) — how the incumbent access-control testing tool works, where it is weak, and what this design does differently.
