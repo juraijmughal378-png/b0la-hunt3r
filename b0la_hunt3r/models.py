@@ -39,3 +39,32 @@ class Finding:
     endpoint: str
     canary_marker: str | None
     reproductions: int = 0
+
+
+@dataclass
+class PropertyProbe:
+    """One mass-assignment probe: inject `field` with `planted_value`
+    into an update of the identity's own object, then verify by re-read."""
+    field: str
+    planted_value: object
+
+
+@dataclass
+class PropertyProbeResult:
+    """The deterministic outcome of one `PropertyProbe`.
+
+    `verdict` is one of:
+    - "stored"       — the planted value was found on re-read: the server
+                       accepted and persisted a property it should own.
+    - "not_stored"   — the update was accepted but the planted value is
+                       absent (or different) on re-read.
+    - "rejected"     — the update request itself was refused (4xx).
+    - "inconclusive" — verification was impossible (e.g. the field was
+                       already equal to the planted value at baseline,
+                       or the re-read failed).
+    """
+    field: str
+    planted_value: object
+    update_status: int
+    verdict: str
+    detail: str = ""

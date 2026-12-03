@@ -85,6 +85,11 @@ class Recorder:
         """A copy of this identity's recorded exchanges, in order made."""
         return list(self._exchanges)
 
+    @property
+    def identity_label(self) -> str:
+        """The label of the identity this recorder is bound to."""
+        return self._identity.label
+
     def export(self, path: str | Path) -> None:
         """Write the recording as HAR-like JSON.
 
