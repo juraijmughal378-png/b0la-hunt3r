@@ -7,3 +7,15 @@ build/
 evidence-packs/
 secrets*.yaml
 labs/juice-shop-runtime/
+labs/identities*.yaml
+labs/native/services/
+labs/native/mongo/data/
+labs/native/mongo/log/
+labs/native/mailhog/log/
+labs/native/logs/
+labs/native/venv-tools/
+labs/native/venv-workshop/
+labs/native/extract-*
+labs/native/*.log
+labs/native/*.tgz
+labs/native/mongo/mongodb-linux-*/

@@ -58,3 +58,10 @@ def test_services_list_covers_both_labs():
     urls = [url for _, url in smoke_test.SERVICES]
     assert any("8888" in url for url in urls), "crAPI must be checked"
     assert any("3000" in url for url in urls), "Juice Shop must be checked"
+
+
+def test_services_list_covers_each_crapi_service():
+    urls = [url for _, url in smoke_test.SERVICES]
+    assert any("8080" in url for url in urls), "identity service must be checked"
+    assert any("8087" in url for url in urls), "community service must be checked"
+    assert any("8000" in url for url in urls), "workshop service must be checked"

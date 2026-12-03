@@ -17,6 +17,10 @@ import urllib.request
 
 SERVICES = [
     ("crAPI web", "http://127.0.0.1:8888/"),
+    ("crAPI identity", "http://127.0.0.1:8080/identity/health_check"),
+    ("crAPI community", "http://127.0.0.1:8087/community/home"),
+    # No token: 401 "JWT Token required" still proves the service is up.
+    ("crAPI workshop", "http://127.0.0.1:8000/workshop/api/shop/products"),
     ("crAPI mail (MailHog API)", "http://127.0.0.1:8025/api/v2/messages"),
     ("Juice Shop", "http://127.0.0.1:3000/"),
 ]

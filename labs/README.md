@@ -71,11 +71,64 @@ definition for a normal Docker host. On this VM the labs must run natively:
 - Juice Shop: **running natively — see the verified section below.** (An
   older source checkout exists at `~/workspace/labs-src/juice-shop`; it is
   not used — the official prebuilt release below is used instead.)
-- crAPI natively needs PostgreSQL + MongoDB + the four service binaries
-  (JARs can be extracted from the pulled images with `docker save`).
-  Not attempted yet — a job for a later day-step, not today's.
-- Until crAPI is up, `python3 labs/smoke_test.py` reports crAPI and
-  MailHog down and exits 1; that is the honest signal, not a test failure.
+- crAPI natively: **running — see the verified section below.**
+  `python3 labs/smoke_test.py` now exits 0 with all three services up.
+
+### Native run (no Docker) — crAPI, verified 2026-12-03
+
+The full upstream stack runs natively from the service images (JARs/binaries
+extracted with `docker create` + `docker cp` — no container ever starts):
+
+- **PostgreSQL 16** (apt) — cluster `16/main` on 127.0.0.1:5432, role `admin` /
+  db `crapi` (upstream lab defaults). Start: `sudo pg_ctlcluster 16 main start`.
+- **MongoDB 7.0.14** (official tarball in `labs/native/mongo/`, auth on,
+  `admin` / `crapisecretpassword` created as root).
+- **MailHog v1.0.1** (binary in `labs/native/mailhog/`) — API/UI on
+  127.0.0.1:8025, SMTP on 127.0.0.1:1025. Note: both `-api-bind-addr` and
+  `-ui-bind-addr` must be 127.0.0.1:8025 or the second bind fails.
+- **Identity** — `identity-service-1.0-SNAPSHOT.jar` (Java 21) on :8080.
+- **Community** — static Go binary `main` on :8087.
+- **Workshop** — Django 4.1.13 + gunicorn on 127.0.0.1:8000, venv at
+  `labs/native/venv-workshop/` (pinned requirements install clean on
+  Python 3.12 after `apt install libpq-dev python3-dev`; `setuptools==80.9.0`
+  is pinned because newer setuptools dropped `pkg_resources`, which
+  `django-extended-choices` still imports).
+- **Web** — system nginx on 127.0.0.1:8888 serving the extracted React build
+  and proxying `/identity|/community|/workshop|/mailhog/` (plain-HTTP
+  stand-in for the image's OpenResty config; see `labs/native/nginx-crapi.conf`).
+  nginx runs as `root` (`user root;` in `/etc/nginx/nginx.conf`) because the
+  workspace is not world-readable.
+
+One-command start/stop (from `labs/native/`):
+
+```bash
+./start-crapi.sh   # Postgres, Mongo, MailHog, 3 services, nginx; ends with the smoke test
+./stop-crapi.sh    # stops everything except the Postgres cluster
+```
+
+All values live in `labs/native/crapi.env` (upstream compose env with hosts
+set to 127.0.0.1). Lab accounts already exist: `alice@lab.local` /
+`bob@lab.local` (password `LabPass123!`); their tokens are in the gitignored
+`labs/identities.lab.yaml` (re-login when the 7-day JWTs expire).
+
+**Two VM-specific fixes, verified by experiment (2026-12-03):**
+
+1. Java must run with `-Djava.net.preferIPv4Stack=true`. By default Java
+   opens IPv6 sockets with IPv4-mapped addresses (`::ffff:127.0.0.1`) and on
+   this VM those never reach IPv4 listeners — pgjdbc then fails with
+   `Protocol error. Session setup failed.` before any packet is sent
+   (proven with a fake server + strace; plain IPv4 sockets work fine).
+2. The JDBC URL needs `?sslmode=disable`. With the default `prefer`, the
+   driver starts a TLS handshake that the egress proxy intercepts
+   (observed cert CN `htch-runtime`), so the handshake fails.
+
+**Known upstream quirk:** `GET /workshop/api/shop/orders` with no order id
+returns Django 500 (`Order.DoesNotExist` uncaught); `/orders/1` and
+`/orders/all` work. That is crAPI's own code, not this setup.
+
+Docker note: `docker pull` only works after restarting the daemon with
+`--storage-driver=vfs` — overlay2 mounts fail on this VM
+(`failed to mount ... overlay ... invalid argument`).
 
 ### Native run (no Docker) — Juice Shop, verified 2026-12-02
 
