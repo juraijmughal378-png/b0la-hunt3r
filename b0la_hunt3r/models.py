@@ -68,3 +68,39 @@ class PropertyProbeResult:
     update_status: int
     verdict: str
     detail: str = ""
+
+
+@dataclass
+class SessionValue:
+    """One session-bound value learned from an identity's own traffic:
+    a CSRF token, nonce or similar field whose value belongs to the
+    session that received it, not to the request that carries it.
+
+    `name` is the field name as it appeared in the response it was
+    learned from; `source_endpoint` is `"<METHOD> <url>"` of that
+    exchange. Values are stored as strings — that is how they travel
+    in form fields, query parameters and JSON bodies alike.
+    """
+    name: str
+    value: str
+    source_endpoint: str
+
+
+@dataclass
+class Operation:
+    """One operation from an OpenAPI specification: an HTTP method on
+    a path template (e.g. `GET /identity/api/v2/user/dashboard`).
+    `operation_id` is the spec's operationId when it declares one."""
+    method: str
+    path: str
+    operation_id: str = ""
+
+
+@dataclass
+class OperationCoverage:
+    """How one spec `Operation` was exercised by recorded traffic:
+    the labels of the identities that hit it and the total number of
+    recorded exchanges that matched it."""
+    operation: Operation
+    covered_by: tuple[str, ...] = ()
+    hits: int = 0
