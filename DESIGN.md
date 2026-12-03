@@ -85,7 +85,7 @@ identity that produced it.
 Consumed by: the recorder (one `Identity` per recording session) and the CLI.
 Nothing downstream reads the YAML file itself.
 
-### `recorder.py` — per-identity traffic capture (Week 2)
+### `recorder.py` — per-identity traffic capture (built)
 
 - `Recorder.__init__(self, identity: Identity, scope: Scope) -> None`
   Binds one identity to one recorder. The recorder owns an HTTP session
@@ -115,7 +115,7 @@ Nothing downstream reads the YAML file itself.
 Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
 (Week 3, replays from recorded exchanges).
 
-### `ownership.py` — object → owner mapping (Week 2)
+### `ownership.py` — object → owner mapping (built)
 
 - `extract_object_ids(exchange: Exchange) -> list[str]`
   Pure function. Extracts candidate object identifiers from one exchange:
