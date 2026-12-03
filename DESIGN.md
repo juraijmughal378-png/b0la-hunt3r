@@ -321,7 +321,22 @@ at `labs/specs/crapi-openapi-spec.json`.
   spec-driven run should drive next.
 
 Measured live (2026-12-03): against the crAPI spec's 44
-operations, the existing alice/bob recordings cover 4 (dashboard,
-vehicles, vehicle location, community post read — all by both
-identities); 40 operations are uncovered. That gap is the
-module's point: it is now a number, not an impression.
+operations, the first alice/bob recordings covered 4. The
+expanded recording run (`labs/record_coverage.py`, same day)
+drove both identities through every remaining operation the live
+APIs genuinely allow: **24 of 44 operations are now covered, each
+by both identities** — all of community, the identity vehicle and
+dashboard routes, forget-password, and the workshop shop/mechanic/
+management flows. The OwnershipMap built from these recordings
+holds 78 objects (alice 51, bob 27). The 20 uncovered operations
+are listed with their reasons in `labs/README.md`: credential-body
+flows that Recorder exports must never carry (login, check-otp —
+both verified live with a raw client instead), binary multipart
+uploads the text-body Recorder cannot send (pictures, videos, and
+the video operations that depend on an owned upload), account-
+creating signups outside the two provisioned identities, the
+emailed-token logins no spec operation issues a token for, the
+email-change round trip, server-side receive_report, and the
+by-id order read, whose server-side external call stalls in this
+environment. The gap is the module's point: it is now a number,
+not an impression.

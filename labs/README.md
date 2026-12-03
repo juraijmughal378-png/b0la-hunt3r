@@ -207,3 +207,71 @@ with the **official prebuilt release** (not a source clone):
    updates it, both behind `appendUserId()`, which force-sets
    `UserId` from the caller's token (so owner reassignment via the
    request body is neutralised server-side).
+
+## crAPI recording coverage (measured 2026-12-03)
+
+Measured with `b0la_hunt3r/coverage.py` against the canonical
+spec (`labs/specs/crapi-openapi-spec.json`, 44 operations) and the
+recordings produced by `labs/record_coverage.py` (exports in
+`labs/recordings/`, gitignored; machine-readable detail in
+`labs/recordings/crapi-coverage.json`).
+
+- **Before: 4 of 44** operations covered (dashboard, vehicles,
+  vehicle location, community post read).
+- **After: 24 of 44 — every covered operation exercised by BOTH
+  alice and bob**, each acting on its own objects:
+  - Community (6/6): create post, recent posts, read post, comment,
+    new-coupon, validate-coupon. (The community service takes the
+    coupon `amount` as a string; the spec's integer type has
+    drifted from the app.)
+  - Identity (6): dashboard, vehicles, vehicle location,
+    add_vehicle, resend_email, forget-password. `resend_email`
+    issues a fresh VIN/pincode pair, so each identity now owns a
+    second vehicle.
+  - Workshop (12): list/create products, create/list/update/return
+    orders, apply_coupon, return_qr_code, mechanic directory,
+    service_requests, contact_mechanic, management user list (the
+    last answers 200 to an ordinary user token — that is crAPI's
+    own broken access control, recorded as-is).
+- **OwnershipMap from these recordings: 78 distinct objects —
+  alice 51, bob 27** — with 22 bare-ID conflicts (the same small
+  integer IDs recur across unrelated tables, so bare `owner_of()`
+  cannot resolve them; endpoint-scoped attribution verifies PASS
+  for every seeded canary, which is why the Oracle keys on
+  endpoint + ID).
+- Lab repair along the way: the workshop service answered 500 to
+  every authenticated call (`relation "order" does not exist`) —
+  its migrations had been applied to a different database than
+  the one Postgres now serves. Re-running `manage.py migrate` +
+  `seed_database` against the live `crapi` database fixed it; all
+  workshop flows above ran after the repair.
+- Password state: the OTP flow (forget-password → check-otp)
+  rotated both lab accounts to known passwords, now kept only in
+  the gitignored `labs/.seed-state.json`. Both check-otp versions
+  (v2, v3) and login verified live with a raw client for both
+  identities; the pre-existing JWTs stayed valid throughout.
+
+### Not exercised (20), with reasons
+
+| Operation | Reason |
+| --- | --- |
+| POST /identity/api/auth/login | Verified live (raw client) after the OTP rotation; not recorded — request body is the account password, response body is a fresh JWT, and Recorder exports never contain auth material. |
+| POST /identity/api/auth/v2/check-otp | Verified live (raw client, OTP rotation); not recorded — request body sets the account password. |
+| POST /identity/api/auth/v3/check-otp | Verified live (raw client, OTP rotation); not recorded — request body sets the account password. |
+| POST /identity/api/auth/signup | Creates a new account; outside the two provisioned identities (alice/bob were provisioned through it earlier today). |
+| POST /identity/api/auth/v2.7/user/login-with-token | Needs an emailed login token; no spec operation issues one and the lab mailbox holds none. |
+| POST /identity/api/auth/v4.0/user/login-with-token | Needs an emailed login token; no spec operation issues one and the lab mailbox holds none. |
+| POST /identity/api/v2/user/change-email | Starts an email-change round trip keyed by the account email; stranding risk for the provisioned identities and the seed tooling that maps them by email. |
+| POST /identity/api/v2/user/verify-email-token | Completes the change-email flow above; not started. |
+| POST /identity/api/v2/user/reset-password | Request body is a new account password (auth material); the OTP rotation already gives the accounts known passwords. |
+| POST /identity/api/v2/user/pictures | Binary multipart upload; the Recorder sends text bodies and cannot carry binary file content. |
+| POST /identity/api/v2/user/videos | Binary multipart upload; the Recorder sends text bodies and cannot carry binary file content. |
+| GET /identity/api/v2/user/videos/{video_id} | No owned video exists and none can be created (upload above); pre-seeded videos belong to non-lab users — cross-identity territory, out of scope for a recording session. |
+| PUT /identity/api/v2/user/videos/{video_id} | No owned video exists (see upload). |
+| DELETE /identity/api/v2/user/videos/{video_id} | No owned video exists (see upload). |
+| GET /identity/api/v2/user/videos/convert_video | Needs an owned converted video; none exists (see upload). |
+| DELETE /identity/api/v2/admin/videos/{video_id} | No owned video exists (see upload); also an admin route. |
+| POST /workshop/api/mechanic/signup | Creates a mechanic account; outside the two provisioned identities. |
+| GET /workshop/api/mechanic/receive_report | In the real flow the workshop server calls this itself when contact_mechanic runs (it did, server-side); not a user-called operation. |
+| GET /workshop/api/mechanic/mechanic_report | contact_mechanic returned no report id in this build, so there is no report to read back. |
+| GET /workshop/api/shop/orders/{order_id} | Attempted for both identities; the by-id order read makes a server-side external call (api.mypremiumdealership.com) that stalls in this environment and the read timed out before any response was recorded. The same orders were exercised via orders/all, PUT and return_order. |
