@@ -192,3 +192,18 @@ with the **official prebuilt release** (not a source clone):
    - The process is left running (loopback-only) for the benchmark work;
      stop it with the `pkill` command above. Its log is at
      `labs/juice-shop-runtime/juice-shop.log`.
+
+5. Self-update routes (learned 2026-12-03): `PUT`/`DELETE
+   /api/Users/:id` are **deny-all by design** — `build/server.js`
+   mounts them with `security.denyAll()` (an express-jwt middleware
+   keyed with a random secret), so they answer 401
+   (`DECODER routines::unsupported` as the RS256 token fails key
+   decoding) for every caller, on any Node version. This is the
+   app working as intended, not a runtime fault: RS256 auth under
+   `isAuthorized()` (e.g. `GET /api/Users/:id`) works fine on the
+   stock Node 24 — no Node 22 install is needed. For self-update
+   probing use `/api/Addresss` instead: `POST /api/Addresss`
+   creates an address for the caller and `PUT /api/Addresss/:id`
+   updates it, both behind `appendUserId()`, which force-sets
+   `UserId` from the caller's token (so owner reassignment via the
+   request body is neutralised server-side).
