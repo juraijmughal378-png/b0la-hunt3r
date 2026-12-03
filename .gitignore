@@ -8,6 +8,8 @@ evidence-packs/
 secrets*.yaml
 labs/juice-shop-runtime/
 labs/identities*.yaml
+labs/recordings/
+labs/.seed-state.json
 labs/native/services/
 labs/native/mongo/data/
 labs/native/mongo/log/
