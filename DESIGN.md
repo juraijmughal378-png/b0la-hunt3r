@@ -210,13 +210,118 @@ Supporting change: `Recorder.identity_label` (read-only property) was
 added so consumers can enforce the own-objects rule without touching
 recorder internals.
 
-Live verification (2026-12-03): the prober ran end-to-end against both
-labs through the real Recorder/scope/identity stack. On Juice Shop,
-alice's self-update route refused every injected update with 401 —
-the prebuilt package's RS256 verification middleware errors in this
-Node 24 runtime (`DECODER routines::unsupported`); on crAPI, the
-community-post route answers PUT with 405 in this build. All 17
-default probes were therefore classified `"rejected"` on both targets
-and nothing was stored; the stored/not-stored verdict paths are
-covered by unit tests against a faithful in-memory API. Re-run the
-live check when a lab exposes a working self-update endpoint.
+Live verification (2026-12-03; diagnosis corrected the same day):
+the prober ran end-to-end against both labs through the real
+Recorder/scope/identity stack. On crAPI, the community-post route
+answers PUT with 405 in this build, so every probe was `"rejected"`.
+On Juice Shop, `PUT /api/Users/:id` likewise returned 401 for all
+17 default probes — at first attributed to the runtime, but the
+app's own source (`build/server.js`) shows that route is mounted
+with `security.denyAll()`: an express-jwt middleware keyed with a
+random secret, so it refuses every caller *by design*, and the
+RS256 token fails key decoding inside it (`DECODER
+routines::unsupported`). RS256 auth itself is healthy on the stock
+Node 24 runtime — `GET /api/Users/:id` under `isAuthorized()`
+returns 200 with alice's token. The prober was therefore re-run
+the same day against a genuine self-update surface,
+`PUT /api/Addresss/:id` (alice's own address, created via
+`POST /api/Addresss`): all 17 default probes were accepted (200)
+and classified `"not_stored"` — the binder ignores properties the
+model does not own — and an added `UserId` probe (planted with
+bob's id: an owner-reassignment attempt) was also `"not_stored"`,
+because the `appendUserId` middleware overwrites `UserId` from
+the caller's token before the handler runs. No `"stored"` verdict
+has been observed live yet; the stored path remains covered by
+unit tests against a faithful in-memory API. One lookup quirk
+observed live: for the `status` probe, the re-read matched the
+response envelope's own `status` field rather than an object
+field — the verdict was unaffected, but the differ/oracle work
+should treat envelope fields with care.
+
+### `sessionvalues.py` — session-value extraction & substitution (extra, built 2026-12-03)
+
+Research candidate #2: Burp Auth Analyzer's *parameter
+auto-extraction*, the technique Autorize lacks. Values bound to a
+session (CSRF tokens, nonces, one-time form tokens) are harvested
+from an identity's own responses and substituted into its replayed
+requests, so replays stop failing for stale-token reasons and any
+remaining failure is authorisation signal. Pure and deterministic:
+no network I/O, inputs are never mutated, and all data crosses the
+boundary as `models.py` dataclasses (`Exchange` in, `SessionValue`
+and refreshed `Exchange` out). One store serves one identity —
+substituting across identities would plant one session's tokens
+into another's requests, the confusion this module exists to
+remove. The replay engine (Week 3) is the intended consumer: it
+will refresh a recorded exchange through the *replaying*
+identity's store before sending it through that identity's
+Recorder.
+
+- `is_session_field(name: str) -> bool`
+  Conservative name matching: the name is normalised (lowercased,
+  non-alphanumerics stripped) and must contain a session marker
+  (`csrf`, `xsrf`, `nonce`) or be a known session field
+  (`authenticitytoken`, `requestverificationtoken`, `formtoken`,
+  `sessiontoken`, …). A bare `token` never matches — bearer/auth
+  tokens are identity material owned by the identity engine.
+- `SessionValueStore.__init__(self) -> None` — an empty store.
+- `SessionValueStore.observe(self, exchange: Exchange) -> list[SessionValue]`
+  Scans the exchange's response body — JSON (depth-limited
+  recursive walk) and HTML (`<input>` values, `<meta>` content) —
+  for session fields with scalar values. The newest value wins;
+  returns only the values this call newly learned or changed,
+  each with `source_endpoint` set to `"<METHOD> <url>"`.
+- `SessionValueStore.learn(self, exchanges: list[Exchange]) -> list[SessionValue]`
+  `observe` over a whole recording, in order.
+- `SessionValueStore.value_of(self, name: str) -> str | None`
+  Current value for a field name, matched normalised
+  (`CSRF-Token` finds a value learned as `csrf_token`).
+- `SessionValueStore.all(self) -> list[SessionValue]`
+  Every stored value, in first-seen order.
+- `SessionValueStore.substitute(self, exchange: Exchange) -> Exchange`
+  Returns a copy of the exchange with session-bound fields in the
+  URL query and request body (JSON or form-encoded) refreshed
+  from the store, matched by normalised name. Unknown fields and
+  non-session fields pass through untouched; the input is never
+  mutated; identity label, method, status and response body are
+  carried over unchanged — labelling and sending stay with the
+  replay engine and Recorder.
+- `extract_session_values(exchanges: list[Exchange]) -> list[SessionValue]`
+  Offline convenience: learn a whole recording and return the
+  final value of every session field it contained.
+
+### `coverage.py` — OpenAPI-spec-driven coverage (extra, started 2026-12-03)
+
+Research candidate #4 (the AuthProbe axis): diff the app's own
+operation inventory against recorded traffic, so coverage is
+measured instead of assumed. Pure and deterministic — parsing
+and matching only, no network I/O. The spec itself is an input:
+crAPI's services expose no spec endpoint (the identity JAR ships
+no springdoc, verified by inspection), so the lab uses the
+canonical spec from the upstream OWASP/crAPI repository, saved
+at `labs/specs/crapi-openapi-spec.json`.
+
+- `load_spec(path: str | Path) -> dict`
+  Reads a JSON (or YAML) OpenAPI file; raises `ValueError` when
+  it does not parse to a mapping with a `paths` object.
+- `spec_operations(spec: dict) -> list[Operation]`
+  Every declared operation as an `Operation` (method, path
+  template, operationId when present), sorted by (path, method).
+- `operation_for_url(operations: list[Operation], method: str, url: str) -> Operation | None`
+  Matches a concrete request onto a template: method equal
+  (case-insensitive), path equal segment-for-segment with
+  `{param}` accepting any single segment. Ties break toward
+  fewer parameters, then longer paths — literal routes beat
+  parameterised ones. `None` means traffic the spec does not
+  declare (or a spec that has drifted from the app).
+- `coverage_report(operations: list[Operation], exchanges: list[Exchange]) -> list[OperationCoverage]`
+  Per operation, in spec order: the sorted labels of identities
+  that exercised it and the total matching exchange count.
+- `uncovered_operations(operations: list[Operation], exchanges: list[Exchange]) -> list[Operation]`
+  The operations no recorded exchange matched — the gaps a
+  spec-driven run should drive next.
+
+Measured live (2026-12-03): against the crAPI spec's 44
+operations, the existing alice/bob recordings cover 4 (dashboard,
+vehicles, vehicle location, community post read — all by both
+identities); 40 operations are uncovered. That gap is the
+module's point: it is now a number, not an impression.
