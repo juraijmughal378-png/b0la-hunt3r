@@ -56,3 +56,27 @@ checked before any traffic, lab targets and provisioned accounts only.
   hidden.
 - Tests: 66 → 70 (4 new ownership tests; 1 existing test updated to
   assert the new conflict semantics).
+
+### `accessmatrix.py` — expected-access matrix with policy verdicts
+- Research candidate #5 (the AuthMatrix axis): the expected-access
+  matrix AuthMatrix makes the tester write by hand is instead
+  *derived* from the OwnershipMap — owner → allowed, non-owner →
+  denied, shared/public → allowed for all — with declarative
+  `PolicyOverride`s (exact-object or identity-wide "*") for the
+  expectations ownership cannot express. Verdicts are
+  deterministic and content-based: `policy_violation` requires
+  the object's content to actually be in the non-owner's response
+  (canary marker, or the ID identified in the body in its family
+  context) — a bare 2xx is `inconclusive`, never a violation.
+- Validated offline on the saved recordings
+  (`labs/validate_access_matrix.py`): crAPI — 158 expectations
+  (79 owner / 62 non-owner / 17 shared), 99 verdicts over the 50
+  saved exchanges: 93 `as_expected`, 2 `inconclusive`, 4
+  `policy_violation`; Juice Shop — 20 expectations, all 10 saved
+  exchanges `as_expected`. Each of the 4 crAPI flags was traced
+  in the recordings and is a documented map artefact (the
+  `video_id` 0 sentinel, public posts/recent identifiers whose
+  shared-marking did not fire, the public product catalogue
+  under bare ID 4) — no genuine private-object leak is present
+  in the saved set. Full account in DESIGN.md.
+- Tests: 78 → 91 (13 new access-matrix tests).

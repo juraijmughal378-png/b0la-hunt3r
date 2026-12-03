@@ -388,3 +388,96 @@ email-change round trip, server-side receive_report, and the
 by-id order read, whose server-side external call stalls in this
 environment. The gap is the module's point: it is now a number,
 not an impression.
+
+### `accessmatrix.py` — expected-access matrix with policy verdicts (extra, built 2026-12-03)
+
+Research candidate #5 (the AuthMatrix axis). AuthMatrix's
+expected-access matrix is written by hand and its oracle is a
+human-written response regex; here the matrix is *derived* from
+the OwnershipMap — the ground truth already exists — and the
+verdict replaces the regex with the project's content-presence
+discipline: a success status alone never confirms anything.
+
+- `build_access_matrix(ownership: OwnershipMap, identities: list[str] | None = None, overrides: list[PolicyOverride] | tuple[PolicyOverride, ...] = ()) -> AccessMatrix`
+  One `AccessExpectation` per (identity, object): the owner is
+  "allowed" (basis "owner"); a shared/public object is "allowed"
+  for every other identity too (basis "shared"); any other
+  identity is "denied" (basis "non-owner"). `identities` defaults
+  to every identity the map has evidence about — owners first,
+  then the parties of recorded conflicts; a caller that knows
+  its full roster passes it explicitly. A `PolicyOverride`
+  (identity, object, expected — object "*" means every object)
+  replaces the derived cell with basis "override"; an
+  exact-object override beats the identity-wide one. Raises
+  ValueError for an override whose expected is not "allowed" or
+  "denied". Identical cells (a bare ID the map holds in several
+  families of one endpoint) are stored once.
+- `AccessMatrix.identities(self) -> list[str]` — every identity
+  with at least one expectation, first-seen order.
+- `AccessMatrix.expectations(self) -> list[AccessExpectation]` —
+  every cell, in build order.
+- `AccessMatrix.expectation_for(self, identity_label: str, obj: OwnedObject) -> AccessExpectation | None`
+  The cell for one pair, or None when there is none — or when
+  cells disagree (a bare ID held under one source endpoint with
+  different owners in different families is genuinely ambiguous;
+  no expectation is invented for it).
+- `AccessMatrix.expected(self, identity_label: str, object_id: str, endpoint: str | None = None) -> str | None`
+  "allowed" / "denied" aggregated over the pair's cells; None
+  when uncovered or when the cells disagree. `endpoint` is an
+  object's `source_endpoint` and restricts the lookup to that
+  exact object — the form to use for ambiguous bare IDs.
+- `response_contains_object(obj: OwnedObject, exchange: Exchange) -> bool`
+  Whether the exchange's response actually carries the object's
+  content: the canary marker, when the object has one; otherwise
+  the object's ID extracted from the response *body* in the
+  object's own family context (a per-field sub-family ref, or a
+  bare-family ref when the ID is not already a segment of the
+  request URL). A 2xx whose body never identifies the object —
+  empty shell, metadata-only, error payload — does not count.
+- `classify_access(matrix: AccessMatrix, obj: OwnedObject, *, identity_label: str, status: int, content_returned: bool) -> AccessVerdict`
+  Pure policy check. Expected denied + 2xx + content present is
+  "policy_violation" — the BOLA signal: a non-owner actually
+  received the object. Expected denied + a clean refusal
+  (401/403/404) is "as_expected", as is expected allowed + 2xx +
+  content present. Everything else — 2xx without the content,
+  errors, redirects, expected access refused, or no expectation
+  for the pair — is "inconclusive". A "policy_violation" verdict
+  classifies one observed access; it is not yet a `Finding` —
+  the Oracle (Week 4) decides, under the second-run
+  reproduction rule.
+- `verdicts_for_exchange(matrix: AccessMatrix, ownership: OwnershipMap, exchange: Exchange) -> list[AccessVerdict]`
+  Classifies every map-known object one recorded exchange
+  touched, for the identity that made it: one verdict per
+  distinct extracted object ID, first-seen order; unknown
+  objects are skipped (no ground truth, no verdict).
+
+Validation (2026-12-03, `labs/validate_access_matrix.py`,
+offline on the saved recordings; no live traffic): crAPI's map
+(95 entries, 79 distinct (object, endpoint) pairs) yields 158
+expectations — 79 per identity: 79 owner, 62 non-owner, 17
+shared; 96 allowed, 62 denied. Classifying all 50 saved crAPI
+exchanges produced 99 verdicts: 93 "as_expected", 2
+"inconclusive", 4 "policy_violation". Juice Shop: 16 entries,
+10 distinct pairs, 20 expectations (10 owner, 10 non-owner, 0
+shared); all 10 saved exchanges classified "as_expected".
+The 4 crAPI "policy_violation" verdicts were each traced in the
+recordings, and none is a genuine leak of a private object:
+one is the documented `video_id` 0 sentinel in bob's own
+dashboard; two are public community-post identifiers in the
+public posts/recent feed (one is in fact bob's own vehicle UUID
+embedded in his public post; the other is alice's public post
+ID) — flagged because shared-marking requires identical
+containing content and the list representations differed
+between the recordings; one is the public workshop product
+catalogue under the heavily reused bare ID 4, where the map
+holds several attributions and the verdict's candidate was
+alice's product-creation claim (the same product is attributed
+to bob in the products-list family). The 2 "inconclusive"
+verdicts are order-creation POSTs whose responses did not echo
+the product's identifying content. Stated plainly: the matrix
+flagged every case where an object attributed to one identity
+appeared in the other's response; each flag traces to a map
+artefact already documented in
+`docs/lab-ownership-findings.md` (sentinel values, public-list
+embedding, bare-ID reuse), not to private data exposure in the
+recordings.
