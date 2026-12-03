@@ -102,3 +102,103 @@ def test_objects_owned_by_and_all_objects_first_seen_order():
     assert [o.object_id for o in omap.objects_owned_by("alice")] == ["2", "3"]
     assert [o.object_id for o in omap.objects_owned_by("bob")] == ["1"]
     assert omap.objects_owned_by("carol") == []
+
+
+def test_same_bare_id_in_different_families_is_stored_per_family():
+    """Juice Shop reuses numeric IDs across tables: alice's address 7
+    and bob's basket 7 are different objects and both must be stored,
+    each resolvable within its own endpoint family."""
+    omap = OwnershipMap()
+    omap.register(OwnedObject(
+        object_id="7", owner_label="alice",
+        source_endpoint="GET http://127.0.0.1:3000/api/Addresss/7",
+        canary_marker="CANARY-A",
+    ))
+    learned = omap.observe(
+        _exchange(label="bob", url="http://127.0.0.1:3000/rest/basket/7")
+    )
+    assert [o.object_id for o in learned] == ["7"]
+    assert omap.owner_of_at("7", "GET http://127.0.0.1:3000/api/Addresss/7") == "alice"
+    assert omap.owner_of_at("7", "GET http://127.0.0.1:3000/rest/basket/7") == "bob"
+    assert omap.owner_of_at("7", "GET http://127.0.0.1:3000/api/Cards") is None
+    # Cross-collection reuse is NOT a conflict: each (family, ID)
+    # attribution is sound. But the bare ID is ambiguous, and that is
+    # reported separately so the Oracle will not use "7" as bare
+    # evidence.
+    assert omap.conflicts() == []
+    assert omap.ambiguous_ids() == {
+        "7": [("api/Addresss/{id}", "alice"), ("rest/basket/{id}", "bob")]
+    }
+    assert len(omap.all_objects()) == 2
+
+
+def test_same_owner_same_bare_id_two_families_no_conflict():
+    omap = OwnershipMap()
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:3000/api/Addresss/7"))
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:3000/api/Cards/7"))
+    assert omap.conflicts() == []
+    assert len(omap.all_objects()) == 2
+    assert omap.owner_of("7") == "alice"
+
+
+def test_cross_collection_reuse_via_observe_is_not_a_conflict():
+    """Small integer IDs recur across unrelated tables (crAPI reuses
+    0-8 across identity/workshop/community). The same bare ID observed
+    under two identities in *different* collections resolves per
+    endpoint and is reported as ambiguous, not as a conflict."""
+    omap = OwnershipMap()
+    omap.observe(_exchange(label="alice",
+                           url="http://127.0.0.1:8888/workshop/api/shop/orders/5"))
+    learned = omap.observe(_exchange(label="bob",
+                                     url="http://127.0.0.1:8888/identity/api/v2/vehicle/5"))
+    assert [o.object_id for o in learned] == ["5"]
+    assert omap.owner_of_at(
+        "5", "GET http://127.0.0.1:8888/workshop/api/shop/orders/5") == "alice"
+    assert omap.owner_of_at(
+        "5", "GET http://127.0.0.1:8888/identity/api/v2/vehicle/5") == "bob"
+    assert omap.conflicts() == []
+    assert omap.ambiguous_ids() == {
+        "5": [
+            ("workshop/api/shop/orders/{id}", "alice"),
+            ("identity/api/v2/vehicle/{id}", "bob"),
+        ]
+    }
+
+
+def test_true_conflict_is_not_reported_as_ambiguous():
+    """A same-family double claim is a true conflict; the rejected
+    claim is never stored, so the ID has exactly one stored owner and
+    must not appear in ambiguous_ids()."""
+    omap = OwnershipMap()
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:8888/api/orders/42"))
+    omap.observe(_exchange(label="bob", url="http://127.0.0.1:8888/api/orders/42"))
+    assert omap.conflicts() == [("42", "alice", "bob")]
+    assert omap.ambiguous_ids() == {}
+    assert omap.owner_of_at("42", "GET http://127.0.0.1:8888/api/orders/42") == "alice"
+
+
+def test_ambiguous_ids_excludes_single_owner_multi_family():
+    """One identity owning the same bare ID in several families is
+    unambiguous — owner_of works — so it is neither a conflict nor an
+    ambiguous ID."""
+    omap = OwnershipMap()
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:3000/api/Addresss/7"))
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:3000/api/Cards/7"))
+    assert omap.conflicts() == []
+    assert omap.ambiguous_ids() == {}
+    assert omap.owner_of("7") == "alice"
+
+
+def test_ambiguous_ids_lists_every_family_pair_in_first_seen_order():
+    omap = OwnershipMap()
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:8888/a/things/9"))
+    omap.observe(_exchange(label="bob", url="http://127.0.0.1:8888/b/things/9"))
+    omap.observe(_exchange(label="alice", url="http://127.0.0.1:8888/c/things/9"))
+    assert omap.ambiguous_ids() == {
+        "9": [
+            ("a/things/{id}", "alice"),
+            ("b/things/{id}", "bob"),
+            ("c/things/{id}", "alice"),
+        ]
+    }
+    assert omap.conflicts() == []
