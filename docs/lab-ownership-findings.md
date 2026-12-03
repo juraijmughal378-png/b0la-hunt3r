@@ -10,55 +10,98 @@ order — the same construction `seed_and_record.build_map` uses live).
 The coverage session's crAPI map reported **22 conflicts**. Under the
 old semantics, *any* second claim on a bare object ID — even in a
 completely different endpoint family — was recorded as a conflict, so
-the count mixed three different things. The map now separates them:
+the count mixed several different things. The map now separates them:
 
-- **True conflict** — the same (endpoint family, ID) claimed by two
+- **True conflict** — the same (family, ID) claimed by two
   identities. One attribution must be wrong; the Oracle treats these
   objects as unusable evidence.
 - **Cross-collection ID reuse** — the same bare ID owned by different
   identities in *different* families. Each attribution is sound; the
   bare ID is ambiguous (`ambiguous_ids()`), resolvable per endpoint
   with `owner_of_at`.
+- **Shared/public object** — the same (family, ID) fetched by two
+  identities with identical content for that object (2xx GET; the
+  response body for a path ID, the containing JSON object for a
+  body-extracted ID). Both identities were supposed to read it.
+  Queryable via `is_shared()` / `shared_objects()`; a conflict is
+  still recorded for such objects, but the shared mark is what
+  explains it.
 - (Not a conflict at all: one identity owning the same bare ID in
   several families.)
 
+Body-extracted IDs are also no longer attributed to the bare route
+family: each carries a **per-field family** (route family + `#` +
+the JSON field path it was found at, e.g.
+`vehicle/vehicles#vehicles.owner_id`), so nested IDs naming
+different kinds of sub-objects in one list response do not collide.
+
 ## Before / after, from the saved recordings
 
-| Lab | Objects | "Conflicts" before | True conflicts now | Ambiguous bare IDs now |
-|---|---|---|---|---|
-| crAPI | 78 | 22 | 19 | 6 |
-| Juice Shop | 10 | 1 | 0 | 1 |
+"Before" is the map as the previous version of this note left it
+(route-level families for body IDs, no shared marking). "Now" is
+per-field families + shared marking, same recordings.
+
+| Lab | Objects | True conflicts | Ambiguous bare IDs |
+|---|---|---|---|
+| crAPI — before | 78 | 19 | 6 |
+| crAPI — now | 95 | 18 (15 on shared-marked IDs) | 7 |
+| Juice Shop — before | 10 | 0 | 1 |
+| Juice Shop — now | 16 | 0 | 1 |
+
+Shared objects now: **crAPI 17, Juice Shop 0.**
 
 Details worth knowing:
 
+- Object counts rose (78 → 95, 10 → 16) because body IDs that used
+  to merge into one route-family entry now occupy their distinct
+  per-field families. Nothing new was fetched; the same recordings
+  are resolved more finely.
 - The old crAPI list of 22 also double-counted: one post ID appeared
   twice, once in each direction (`bob→alice` and `alice→bob`).
 - Juice Shop's single "conflict" was pure reuse — alice's address 7
   vs bob's basket 7 — and is now 0 conflicts with ID `7` reported
-  ambiguous, resolving correctly per endpoint.
-- crAPI's 6 ambiguous IDs are the small integers `1`, `3`, `7`, `8`
-  (recurring across identity/workshop tables, as expected) plus two
-  post/vehicle IDs sighted in list responses under other families.
+  ambiguous, resolving correctly per endpoint. No Juice Shop object
+  is shared-marked: the two identities' recorded traffic there is
+  disjoint per-user data, nothing was fetched identically by both.
+- 15 of crAPI's 18 remaining conflicted bare IDs are marked shared
+  in at least one family — overwhelmingly the public community
+  posts, whose identical JSON objects appear in both identities'
+  `posts/recent` lists (and the mechanic directory's reference
+  IDs). These conflicts are the designed first-owner-wins behaviour
+  for shared objects, now labelled as such instead of looking like
+  map errors.
 
 ## What did *not* go away — stated plainly
 
-19 true conflicts remain in crAPI. They are dominated by two causes:
+18 true conflicts remain in crAPI. Per-field families removed the
+cross-kind collisions (the old small-integer pile-up inside list
+families is gone), but they cannot remove same-field double claims,
+and most of what remains is exactly that:
 
 1. **Public community posts.** Both identities legitimately fetched
-   the same posts at the same route (`posts/{id}`), so the
-   first-owner-wins rule flags them. That is the designed behaviour
-   for shared objects — they are unusable as BOLA evidence — but it
-   means "conflict" here mostly means "shared/public", not "map
-   error".
-2. **Nested `*_id` fields in list responses.** Extraction attributes
-   every ID in a response body to the *source endpoint's* family, so
-   small integers (`0`, `2`, `4`) collide inside a single list family
-   (e.g. `vehicle/vehicles`) even though they name different kinds of
-   sub-objects. Route-level families are still too coarse for
-   body-extracted IDs; separating them would need per-field families,
-   which is future work, not done here.
+   the same posts, so the first-owner-wins rule flags them. The
+   shared marking now identifies 15 of the 18 conflicted IDs as
+   public content; the conflicts themselves stay recorded by design.
+2. **Three conflicted IDs have no shared mark:**
+   - `0` — the `video_id` field of both identities' dashboard
+     responses. It is 0 for both users (crAPI's "no video"
+     sentinel), claimed in the same field family by each; the
+     surrounding dashboard objects differ per user, so no identical
+     content was ever observed. Extraction cannot know 0 is a
+     sentinel here, not an object.
+   - One vehicle UUID and one post token whose second claims arrived
+     through responses whose object content was not identical
+     between the identities (or not through a GET at all), so the
+     conservative identical-content rule did not fire.
+3. **Shared marking is deliberately conservative.** It requires
+   byte-identical object content (modulo JSON key order). A public
+   object whose representation changes between fetches — comment
+   counts, timestamps — will not be marked shared even though it is
+   public. That is the safe direction for evidence purposes: an
+   unmarked object is treated as unusable, never as a finding.
 
-Endpoint-scoped canary checks passed before this change and still
+Endpoint-scoped canary checks passed before these changes and still
 pass; nothing in this note changes a canary verdict. The improvement
-is that `conflicts()` now means one thing, and reuse is visible as
-itself instead of inflating the conflict count.
+is that `conflicts()` now means one thing, reuse is visible as
+itself, and public objects carry their own label instead of
+inflating the conflict count unexplained.

@@ -122,6 +122,16 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
   ID-shaped path segments and ID fields in JSON request/response bodies
   (e.g. `id`, `*_id`, UUIDs). Returns them deduplicated, in first-seen
   order. Makes no ownership claim by itself.
+- `extract_object_refs(exchange: Exchange) -> list[ObjectRef]`
+  The family-carrying form of `extract_object_ids` (added 2026-12-03,
+  off-plan extra). Each ref pairs an ID with the family it is claimed
+  in and a fingerprint of the object's own content. Path-segment IDs
+  carry the endpoint family (content = the response body). Body IDs
+  carry the endpoint family plus `#` and the JSON field path they were
+  found at — `vehicle/vehicles#vehicles.owner_id` — so nested IDs
+  naming different kinds of sub-objects in one response do not
+  collide in a single list family (content = the containing JSON
+  object). `extract_object_ids` is the bare-ID view of the same walk.
 - `OwnershipMap.__init__(self) -> None` — an empty map.
 - `OwnershipMap.observe(self, exchange: Exchange) -> list[OwnedObject]`
   Learns from one exchange recorded under the identity that made it: every
@@ -134,6 +144,9 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
   silently overwritten. The same bare ID attributed to a different
   identity in a *different* family is cross-collection ID reuse, not
   a conflict — both attributions are kept (see `ambiguous_ids()`).
+  Body-extracted IDs are claimed in per-field families (see
+  `extract_object_refs`), not the bare endpoint family. A 2xx GET
+  also feeds shared-object detection (see `is_shared`).
 - `OwnershipMap.register(self, obj: OwnedObject) -> None`
   Inserts a pre-built `OwnedObject` directly — used by the canary system
   (Week 3) to seed the map with planted objects whose `canary_marker` is
@@ -166,6 +179,21 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
   (Added 2026-12-03, off-plan extra: the lab maps showed the old
   conflicts() drowning in reuse — see
   `docs/lab-ownership-findings.md`.)
+- `OwnershipMap.is_shared(self, object_id: str, endpoint: str | None = None) -> bool`
+  True when two different identities fetched the same (family, ID)
+  with a 2xx GET and received identical content for that object —
+  the response body for a path ID, the containing JSON object for a
+  body-extracted ID. Such an object is public/shared content, not
+  one identity's private object. With `endpoint` given, only that
+  endpoint's family (and its per-field families) counts; without
+  it, any family counts. A shared object may still carry a recorded
+  conflict (first-owner-wins is unchanged) — `is_shared` is the
+  separate signal that explains the conflict. (Added 2026-12-03,
+  off-plan extra.)
+- `OwnershipMap.shared_objects(self) -> list[OwnedObject]`
+  Every object marked shared (see `is_shared`), in first-seen
+  order. Evidence logic excludes these: both identities were
+  supposed to be able to read them.
 
 Consumed by: the canary system and replay engine (Week 3 — they take target
 objects from `objects_owned_by` / `all_objects`) and the Oracle (Week 4 —

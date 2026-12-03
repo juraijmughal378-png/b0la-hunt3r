@@ -48,12 +48,26 @@ def rebuild(lab: str) -> dict:
             if exchange.status < 300:
                 ownership.observe(exchange)
     ambiguous = ownership.ambiguous_ids()
+    shared = ownership.shared_objects()
+    conflicts = ownership.conflicts()
     result = {
         "lab": lab,
         "objects": len(ownership.all_objects()),
         "conflicts_before": len(saved.get("conflicts", [])),
-        "true_conflicts_now": len(ownership.conflicts()),
-        "true_conflicts": [list(c) for c in ownership.conflicts()],
+        "true_conflicts_now": len(conflicts),
+        "true_conflicts": [list(c) for c in conflicts],
+        "conflicts_on_shared_ids": sum(
+            1 for object_id, _, _ in conflicts if ownership.is_shared(object_id)
+        ),
+        "shared_objects_now": len(shared),
+        "shared_objects": [
+            {
+                "object_id": obj.object_id,
+                "owner": obj.owner_label,
+                "source_endpoint": obj.source_endpoint,
+            }
+            for obj in shared
+        ],
         "ambiguous_ids_now": len(ambiguous),
         "ambiguous_ids": {
             oid: [list(pair) for pair in pairs]
@@ -72,7 +86,9 @@ def main() -> int:
         r = rebuild(lab)
         print(f"[{r['lab']}] objects: {r['objects']}, "
               f"conflicts before: {r['conflicts_before']}, "
-              f"true conflicts now: {r['true_conflicts_now']}, "
+              f"true conflicts now: {r['true_conflicts_now']} "
+              f"({r['conflicts_on_shared_ids']} on shared/public IDs), "
+              f"shared objects now: {r['shared_objects_now']}, "
               f"ambiguous bare IDs now: {r['ambiguous_ids_now']}")
         for conflict in r["true_conflicts"]:
             print(f"[{r['lab']}]   true conflict: {conflict}")
