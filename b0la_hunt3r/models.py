@@ -21,6 +21,25 @@ class OwnedObject:
 
 
 @dataclass
+class ObjectRef:
+    """One candidate object ID extracted from an exchange, together
+    with the family it belongs to (see `ownership.extract_object_refs`).
+
+    Path-segment IDs carry the endpoint family. IDs found in a JSON
+    body carry the endpoint family plus the field path they were
+    found at (e.g. `api/things#items.owner_id`), so nested IDs naming
+    different kinds of sub-objects do not collide in one family.
+
+    `content_hash` fingerprints the object's own content as seen in
+    this exchange — the response body for a path ID, the containing
+    JSON object for a body ID — and feeds shared-object detection.
+    """
+    object_id: str
+    family: str
+    content_hash: str | None = None
+
+
+@dataclass
 class Exchange:
     identity_label: str
     method: str

@@ -29,14 +29,37 @@ map were reuse or cross-family sightings, not true conflicts.)
 
 `extract_object_ids` is a pure function: it proposes candidate IDs from
 one exchange and makes no ownership claim by itself.
+
+IDs extracted from a JSON *body* are keyed more finely than path IDs:
+their family is the endpoint family plus the field path the ID was
+found at (`extract_object_refs`), e.g. `vehicle/vehicles#vehicles.id`
+vs `vehicle/vehicles#vehicles.owner_id`. Route-level families alone
+were too coarse for body IDs — list responses nest many kinds of
+sub-object IDs (`id`, `author_id`, `mechanic_id`, ...) whose small
+integer values collided inside the single list family and produced
+false conflicts (19 in the 2026-12-03 crAPI lab map; see
+`docs/lab-ownership-findings.md`). Path-segment IDs keep the plain
+endpoint family: the route itself names their kind.
+
+The map also marks *shared* objects: when two different identities
+fetch the same (family, ID) with a GET and receive identical content
+for that object — the response body for a path ID, the containing
+JSON object for a body-extracted ID — the object is public/shared
+content — both identities were *supposed* to read it — not private
+evidence. Such objects are queryable via `is_shared` /
+`shared_objects` so evidence logic can exclude them. (A conflict is
+still recorded for them: first-owner-wins is unchanged. Shared
+marking is the separate signal that says "this conflict is a public
+object, not a map error and not a BOLA target".)
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from urllib.parse import urlparse
 
-from .models import Exchange, OwnedObject
+from .models import Exchange, ObjectRef, OwnedObject
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
@@ -54,49 +77,105 @@ def _is_id_shaped(segment: str) -> bool:
     )
 
 
-def _ids_from_json(value: object, out: list[str]) -> None:
-    """Collect ID candidates from a parsed JSON value, in walk order."""
+def _content_digest(value: object) -> str:
+    """Stable fingerprint of a parsed JSON value (key order aside)."""
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _ids_from_json(
+    value: object,
+    path: str,
+    container: dict | None,
+    out: list[tuple[str, str, dict | None]],
+) -> None:
+    """Collect (ID candidate, field path, containing object) triples
+    from a parsed JSON value, in walk order. The field path is the
+    dot-joined chain of object keys leading to the ID
+    (`owner.user_id`, `items.order_id`); list items keep the path of
+    the list itself, so every element of one list shares a field
+    path. The containing object is the innermost dict holding the ID
+    — the object the ID names — and fingerprints its content."""
     if isinstance(value, dict):
         for key, item in value.items():
+            child_path = f"{path}.{key}" if path else key
             lowered = key.lower()
             if lowered == "id" or lowered.endswith("_id"):
                 if isinstance(item, (str, int)) and str(item):
-                    out.append(str(item))
-            _ids_from_json(item, out)
+                    out.append((str(item), child_path, value))
+            _ids_from_json(item, child_path, value, out)
     elif isinstance(value, list):
         for item in value:
-            _ids_from_json(item, out)
+            _ids_from_json(item, path, container, out)
     elif isinstance(value, str) and _UUID_RE.match(value):
-        out.append(value)
+        out.append((value, path, container))
 
 
-def _ids_from_body(body: str, out: list[str]) -> None:
+def _ids_from_body(
+    body: str, out: list[tuple[str, str, dict | None]]
+) -> None:
     if not body:
         return
     try:
         parsed = json.loads(body)
     except ValueError:
         return
-    _ids_from_json(parsed, out)
+    _ids_from_json(parsed, "", None, out)
+
+
+def extract_object_refs(exchange: Exchange) -> list[ObjectRef]:
+    """Candidate object IDs from one exchange, each with its family
+    and a fingerprint of the object's content, deduplicated by
+    (ID, family) in first-seen order: ID-shaped URL path segments
+    (endpoint family; content = the response body), then JSON
+    request-body IDs, then JSON response-body IDs (endpoint family +
+    `#` + field path; content = the containing JSON object)."""
+    endpoint = f"{exchange.method} {exchange.url}"
+    base_family = endpoint_family(endpoint)
+    response_digest = hashlib.sha256(
+        exchange.response_body.encode("utf-8")
+    ).hexdigest()
+    refs: list[ObjectRef] = []
+    for segment in urlparse(exchange.url).path.split("/"):
+        if segment and _is_id_shaped(segment):
+            refs.append(ObjectRef(
+                segment,
+                endpoint_family(endpoint, segment),
+                response_digest,
+            ))
+    for body in (exchange.request_body, exchange.response_body):
+        triples: list[tuple[str, str, dict | None]] = []
+        _ids_from_body(body, triples)
+        body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        for object_id, field_path, container in triples:
+            family = f"{base_family}#{field_path}" if field_path else base_family
+            digest = (
+                _content_digest(container)
+                if container is not None
+                else body_digest
+            )
+            refs.append(ObjectRef(object_id, family, digest))
+
+    seen: set[tuple[str, str]] = set()
+    result: list[ObjectRef] = []
+    for ref in refs:
+        key = (ref.object_id, ref.family)
+        if key not in seen:
+            seen.add(key)
+            result.append(ref)
+    return result
 
 
 def extract_object_ids(exchange: Exchange) -> list[str]:
     """Candidate object IDs from one exchange, deduplicated, first-seen
     order: ID-shaped URL path segments, then JSON request-body IDs, then
     JSON response-body IDs."""
-    candidates: list[str] = []
-    for segment in urlparse(exchange.url).path.split("/"):
-        if segment and _is_id_shaped(segment):
-            candidates.append(segment)
-    _ids_from_body(exchange.request_body, candidates)
-    _ids_from_body(exchange.response_body, candidates)
-
     seen: set[str] = set()
     result: list[str] = []
-    for candidate in candidates:
-        if candidate not in seen:
-            seen.add(candidate)
-            result.append(candidate)
+    for ref in extract_object_refs(exchange):
+        if ref.object_id not in seen:
+            seen.add(ref.object_id)
+            result.append(ref.object_id)
     return result
 
 
@@ -128,26 +207,73 @@ class OwnershipMap:
     in different families is cross-collection reuse — both
     attributions are kept, no conflict is recorded, and the reuse is
     visible via `ambiguous_ids()`.
+
+    Body-extracted IDs live in per-field families (endpoint family +
+    `#` + field path, see `extract_object_refs`), so nested IDs of
+    different kinds in one response do not collide.
+
+    Independently of ownership, the map tracks GET fetches: when two
+    identities fetch the same (family, ID) and receive identical
+    content for that object, the object is marked *shared* (public
+    content) and can be queried with `is_shared` / `shared_objects`.
     """
 
     def __init__(self) -> None:
         self._objects: dict[tuple[str, str], OwnedObject] = {}
         self._conflicts: list[tuple[str, str, str]] = []
+        # (object_id, family) -> {identity_label: content fingerprint
+        # of the object as that identity received it in a 2xx GET}.
+        self._fetch_hashes: dict[tuple[str, str], dict[str, str]] = {}
+        self._shared: set[tuple[str, str]] = set()
 
     def observe(self, exchange: Exchange) -> list[OwnedObject]:
         """Learn from one exchange; return only newly learned objects.
 
         Every extracted ID is attributed to `exchange.identity_label`
-        unless it is already owned by someone else in the same endpoint
-        family — that is a conflict and the first owner is kept.
+        unless it is already owned by someone else in the same family
+        — that is a conflict and the first owner is kept. Path IDs are
+        claimed in the endpoint family, body IDs in their per-field
+        family.
+
+        For a 2xx GET, the exchange also feeds shared-object
+        detection: if another identity previously fetched the same
+        (family, ID) and received identical content for that object,
+        the object is marked shared (see `is_shared`).
         """
         endpoint = f"{exchange.method} {exchange.url}"
+        refs = extract_object_refs(exchange)
         learned: list[OwnedObject] = []
-        for object_id in extract_object_ids(exchange):
-            obj = self._claim(object_id, exchange.identity_label, endpoint)
+        for ref in refs:
+            obj = self._claim_in_family(
+                ref.object_id, exchange.identity_label, ref.family, endpoint
+            )
             if obj is not None:
                 learned.append(obj)
+        if exchange.method.upper() == "GET" and 200 <= exchange.status < 300:
+            for ref in refs:
+                if ref.content_hash is not None:
+                    self._note_fetch(
+                        ref.object_id,
+                        ref.family,
+                        exchange.identity_label,
+                        ref.content_hash,
+                    )
         return learned
+
+    def _note_fetch(
+        self, object_id: str, family: str, identity_label: str, digest: str
+    ) -> None:
+        """Record that `identity_label` fetched (family, object_id)
+        and received content hashing to `digest`; mark the object
+        shared when a *different* identity received identical content
+        for the same (family, ID)."""
+        key = (object_id, family)
+        per_identity = self._fetch_hashes.setdefault(key, {})
+        per_identity[identity_label] = digest
+        for other_label, other_digest in per_identity.items():
+            if other_label != identity_label and other_digest == digest:
+                self._shared.add(key)
+                return
 
     def register(self, obj: OwnedObject) -> None:
         """Insert a pre-built object (e.g. a planted canary object).
@@ -165,13 +291,30 @@ class OwnershipMap:
         prebuilt: OwnedObject | None = None,
     ) -> OwnedObject | None:
         """Attribute `object_id` to `owner_label` within the endpoint
-        family of `source_endpoint`; return it if newly learned, None
-        if already known in that family. Records a conflict only when
-        the ID is owned by a different identity *in this family*; the
-        same bare ID under another identity in a different family is
-        cross-collection reuse and is stored without a conflict (see
+        family of `source_endpoint` (see `_claim_in_family`)."""
+        return self._claim_in_family(
+            object_id,
+            owner_label,
+            endpoint_family(source_endpoint, object_id),
+            source_endpoint,
+            prebuilt,
+        )
+
+    def _claim_in_family(
+        self,
+        object_id: str,
+        owner_label: str,
+        family: str,
+        source_endpoint: str,
+        prebuilt: OwnedObject | None = None,
+    ) -> OwnedObject | None:
+        """Attribute `object_id` to `owner_label` within `family`;
+        return it if newly learned, None if already known in that
+        family. Records a conflict only when the ID is owned by a
+        different identity *in this family*; the same bare ID under
+        another identity in a different family is cross-collection
+        reuse and is stored without a conflict (see
         `ambiguous_ids`)."""
-        family = endpoint_family(source_endpoint, object_id)
         existing = self._objects.get((object_id, family))
         if existing is not None:
             if existing.owner_label != owner_label:
@@ -252,3 +395,33 @@ class OwnershipMap:
             for object_id, pairs in pairs_by_id.items()
             if len(owners_by_id[object_id]) > 1
         }
+
+    def is_shared(self, object_id: str, endpoint: str | None = None) -> bool:
+        """True when the object was fetched by two different
+        identities (2xx GET) with identical content for that object —
+        the response body for a path ID, the containing JSON object
+        for a body-extracted ID — i.e. public/shared content, not one
+        identity's private object.
+
+        With `endpoint` given, only that endpoint's family counts
+        (including its per-field body families); without it, any
+        family in which the bare ID is shared counts.
+        """
+        if endpoint is not None:
+            family = endpoint_family(endpoint, object_id)
+            return any(
+                oid == object_id
+                and (fam == family or fam.startswith(f"{family}#"))
+                for oid, fam in self._shared
+            )
+        return any(oid == object_id for oid, _ in self._shared)
+
+    def shared_objects(self) -> list[OwnedObject]:
+        """Every object marked shared (see `is_shared`), in
+        first-seen order. Evidence logic should exclude these: both
+        identities were supposed to be able to read them."""
+        return [
+            obj
+            for key, obj in self._objects.items()
+            if key in self._shared
+        ]
