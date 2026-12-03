@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-03 — CLI wiring
+
+The built modules are wired into the `b0la-hunt3r` command:
+
+- `validate-config <file>` — identities check; prints labels and
+  auth-material names only, never values; exit 2 on a bad file.
+- `analyze <export.json> [...]` — the one-command flow: ownership
+  map + access matrix + verdicts over Recorder exports, with every
+  `policy_violation` / `inconclusive` verdict printed in full.
+- `coverage --spec <spec> <export.json> [...]` — spec operation
+  inventory vs the recordings, per identity, with uncovered count.
+- The bare-target scope check and no-arg banner are unchanged
+  (stale "skeleton / engine not wired" text removed).
+- `examples/` ships a sanitised sample export (synthetic shop,
+  9 exchanges: 7 as_expected, 1 inconclusive, 1 policy_violation),
+  a sample spec and a placeholder identities config, so the flow
+  runs on a fresh clone.
+- The mass-assignment prober stays library-only: it consumes a
+  recorded update exchange, whose body no CLI flag can supply
+  honestly (see DESIGN.md, "CLI").
+- Tests: 103 passing (12 new CLI tests).
+
 ## 2026-12-03 — off-plan extras (extra-research session)
 
 Four modules/changes built outside the week-by-week plan, from the

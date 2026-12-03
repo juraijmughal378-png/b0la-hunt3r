@@ -481,3 +481,43 @@ artefact already documented in
 `docs/lab-ownership-findings.md` (sentinel values, public-list
 embedding, bare-ID reuse), not to private data exposure in the
 recordings.
+
+## CLI — `cli.py` (built 2026-12-03)
+
+The front end wires the built modules into one-command flows. The
+Week 1 surface is unchanged: no arguments prints the banner and a
+status summary; a bare target argument is scope-checked through
+`scope.Scope` and refused with exit 2 when out of scope.
+
+- `b0la-hunt3r validate-config <file>`
+  Loads the file through `identities.load_identities` and prints
+  the identity labels plus the *names* of each identity's auth
+  headers and cookies. Values are never printed. An invalid file
+  prints the `IdentityConfigError` and exits 2.
+- `b0la-hunt3r analyze <export.json> [more exports...]`
+  The flagship flow: load every export with
+  `recorder.load_exchanges`, observe all exchanges into an
+  `OwnershipMap`, derive the matrix with
+  `accessmatrix.build_access_matrix`, and classify every exchange
+  with `accessmatrix.verdicts_for_exchange`. The report prints
+  objects per owner, true conflicts (with both claimants), shared
+  objects, ambiguous bare IDs, expectation counts
+  (allowed/denied), verdict counts, and — in full — every
+  `policy_violation` and `inconclusive` verdict with the exchange
+  that produced it. An unreadable export exits 2.
+- `b0la-hunt3r coverage --spec <openapi.json> <export.json> [...]`
+  Loads the spec with `coverage.load_spec`, inventories it with
+  `coverage.spec_operations`, and prints `coverage.coverage_report`
+  as: operations in spec, covered/uncovered counts, operations
+  covered per identity, and the uncovered operations by name.
+
+The mass-assignment prober has **no** subcommand, deliberately:
+`MassAssignProber.probe` consumes a *recorded* update `Exchange` —
+the method, URL and original JSON body of an identity's own
+update, which it re-sends with one planted property at a time. A
+CLI shaped as `probe --update-url ... --read-url ...` would have
+to invent that body (an empty `{}` is not the identity's update),
+and the prober's verdicts are only meaningful against the real
+recorded request. It stays library-only until a recorded-exchange
+source (an export file plus an exchange selector) is the input —
+that is a Week 3-adjacent design question, not a flag.

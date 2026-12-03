@@ -23,8 +23,27 @@ The language model proposes. Deterministic code disposes. That is the whole thes
 Progress so far:
 
 - **Week 1** — scope guard, identity loader and DESIGN module contracts; the crAPI and Juice Shop labs run natively with two provisioned test accounts (alice / bob) on each.
-- **Week 2, built early** — the **recorder** (per-identity traffic capture; HAR-like export that never contains auth material) and the **ownership map** (object → owner attribution, first-owner-wins, conflicts kept visible for the Oracle).
-- **Tests: 32 passing.**
+- **Week 2, built early** — the **recorder** (per-identity traffic capture; HAR-like export that never contains auth material) and the **ownership map** (object → owner attribution, first-owner-wins, endpoint- and per-field families, shared-object marking, conflicts kept visible for the Oracle).
+- **Off-plan extras** (2026-12-03, from an extra-research session) — the **mass-assignment prober** (property-level authorisation, OWASP API3), **session-value extraction & substitution**, **OpenAPI-spec-driven coverage**, and the **expected-access matrix** with deterministic policy verdicts.
+- **CLI** — the modules are wired into subcommands (below), so the record → map → matrix → verdict flow runs as one command over a Recorder export.
+- **Tests: 103 passing.**
+
+## Command line
+
+```bash
+b0la-hunt3r http://127.0.0.1:3000     # scope-check a target (refused if out of scope)
+b0la-hunt3r validate-config identities.yaml   # check an identities file (names only, never values)
+b0la-hunt3r analyze alice.json bob.json       # ownership map + access matrix + verdicts
+b0la-hunt3r coverage --spec labs/specs/crapi-openapi-spec.json alice.json   # spec coverage
+```
+
+Try the bundled sample on a fresh clone:
+
+```bash
+b0la-hunt3r analyze examples/sample-export.json
+```
+
+The mass-assignment prober is library-only for now: it consumes a *recorded* update exchange (with its original JSON body), which no set of CLI flags can supply honestly — see DESIGN.md.
 
 ## Research notes
 
