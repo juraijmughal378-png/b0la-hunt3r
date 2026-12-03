@@ -123,3 +123,59 @@ class OperationCoverage:
     operation: Operation
     covered_by: tuple[str, ...] = ()
     hits: int = 0
+
+
+@dataclass
+class PolicyOverride:
+    """A declared expectation that replaces the ownership-derived
+    default in the access matrix for one identity: `expected`
+    ("allowed" / "denied") for one object, or for every object when
+    `object_id` is "*" — e.g. an admin identity expected to read
+    everything, or a suspended identity expected to read nothing."""
+    identity_label: str
+    object_id: str
+    expected: str
+
+
+@dataclass
+class AccessExpectation:
+    """One cell of the expected-access matrix: whether
+    `identity_label` is expected to be able to access the object
+    named by (`object_id`, `source_endpoint`), and the basis the
+    expectation was derived from.
+
+    `expected` is "allowed" or "denied". `basis` is one of:
+    - "owner"     — the identity owns the object.
+    - "non-owner" — another identity owns it and it is not shared.
+    - "shared"    — the object is shared/public: every identity is
+                    expected to be able to read it.
+    - "override"  — a `PolicyOverride` replaced the derived default.
+    """
+    identity_label: str
+    object_id: str
+    source_endpoint: str
+    expected: str
+    basis: str
+
+
+@dataclass
+class AccessVerdict:
+    """The deterministic classification of one observed access
+    against the expected-access matrix (see
+    `accessmatrix.classify_access`).
+
+    `verdict` is one of:
+    - "as_expected"      — the observed behaviour matches the matrix.
+    - "policy_violation" — a non-owner actually received the object's
+                           content: the BOLA signal.
+    - "inconclusive"     — the observation cannot decide: a success
+                           status without the object's content,
+                           an error or redirect, expected access that
+                           was refused, or no expectation exists for
+                           the pair (`expected` is then "unknown").
+    """
+    identity_label: str
+    object_id: str
+    expected: str
+    verdict: str
+    detail: str = ""
