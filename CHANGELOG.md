@@ -1,0 +1,58 @@
+# Changelog
+
+## 2026-12-03 — off-plan extras (extra-research session)
+
+Four modules/changes built outside the week-by-week plan, from the
+extra-research session of 2026-12-03
+(`~/workspace/research_notes/bola-extra-research-20261203/report.md`).
+All follow the project rules: deterministic verdicts only, scope
+checked before any traffic, lab targets and provisioned accounts only.
+
+### `massassign.py` — property-level authorisation prober
+- Tests the OWASP API3:2023 (BOPLA) write side: injects privileged
+  properties (`role`, `is_admin`, `balance`, …) into a legitimate
+  update of the identity's *own* object, then re-reads the object;
+  verdicts are `stored` / `not_stored` / `rejected` / `inconclusive`.
+- Live results, stated plainly: no `stored` verdict anywhere. crAPI's
+  community-post route answers PUT with 405 (all probes `rejected`);
+  Juice Shop's `PUT /api/Users/:id` is `denyAll` by design in the
+  app's own source; against a genuine self-update surface
+  (`PUT /api/Addresss/:id`) all 17 default probes and an owner-
+  reassignment (`UserId`) probe came back `not_stored`.
+
+### `sessionvalues.py` — session-value extraction & substitution
+- Burp Auth Analyzer's core technique, which Autorize lacks:
+  session-bound values (CSRF tokens, nonces, one-time form tokens)
+  are harvested from an identity's own responses and substituted
+  into its replayed requests, so replays stop failing for
+  stale-token reasons. Pure and deterministic; one store serves one
+  identity — values are never substituted across identities.
+- Built ahead of its consumer: the Week 3 replay engine will refresh
+  each recorded exchange through the replaying identity's store.
+
+### `coverage.py` — OpenAPI-spec-driven coverage
+- Diffs the app's own operation inventory against recorded traffic,
+  so endpoint coverage is measured instead of assumed. crAPI exposes
+  no spec endpoint, so the lab uses the canonical upstream spec
+  (`labs/specs/crapi-openapi-spec.json`).
+- `labs/record_coverage.py` expanded the crAPI recordings with it:
+  of 44 spec operations, 24 are covered, all 24 by both identities;
+  operations that cannot be exercised are listed with their reason.
+
+### `ownership.py` — endpoint-aware conflict semantics
+- `conflicts()` now reports only *true* conflicts: the same
+  (endpoint family, ID) claimed by two identities. Cross-collection
+  ID reuse — the same bare ID under different identities in
+  different families — is stored per family, resolves via
+  `owner_of_at`, and is reported separately by the new
+  `ambiguous_ids()`. The bare-ID API (`owner_of`, `observe`,
+  `register`, `objects_owned_by`, `all_objects`) is unchanged.
+- Measured on the saved lab recordings (`labs/rebuild_map.py`,
+  write-up in `docs/lab-ownership-findings.md`): crAPI's 22 recorded
+  "conflicts" become 19 true conflicts + 6 ambiguous bare IDs;
+  Juice Shop's 1 becomes 0 true conflicts + 1 ambiguous ID. The 19
+  remaining crAPI conflicts are mostly shared public posts and
+  nested `*_id` fields inside list responses — documented, not
+  hidden.
+- Tests: 66 → 70 (4 new ownership tests; 1 existing test updated to
+  assert the new conflict semantics).

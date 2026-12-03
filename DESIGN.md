@@ -128,24 +128,44 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
   object ID extracted from the exchange is recorded as owned by
   `exchange.identity_label`, with `source_endpoint` set to
   `"<METHOD> <url>"`. Returns only the `OwnedObject`s this call newly
-  learned. An object ID already attributed to a different identity is a
-  conflict: the first owner is kept and the conflict is left visible via
-  `conflicts()` rather than silently overwritten.
+  learned. An object ID already attributed to a different identity
+  *in the same endpoint family* is a conflict: the first owner is kept
+  and the conflict is left visible via `conflicts()` rather than
+  silently overwritten. The same bare ID attributed to a different
+  identity in a *different* family is cross-collection ID reuse, not
+  a conflict — both attributions are kept (see `ambiguous_ids()`).
 - `OwnershipMap.register(self, obj: OwnedObject) -> None`
   Inserts a pre-built `OwnedObject` directly — used by the canary system
   (Week 3) to seed the map with planted objects whose `canary_marker` is
-  set. Registering an ID already owned by another identity is a conflict,
-  handled as in `observe`.
+  set. Registering an ID already owned by another identity in the same
+  endpoint family is a conflict, handled as in `observe`.
 - `OwnershipMap.owner_of(self, object_id: str) -> str | None`
-  Returns the owning identity's label, or `None` if the object is unknown.
+  Returns the first-seen owning identity's label, or `None` if the
+  object is unknown. Only meaningful for unambiguous IDs — when
+  `ambiguous_ids()` names the ID, use `owner_of_at` instead.
+- `OwnershipMap.owner_of_at(self, object_id: str, endpoint: str) -> str | None`
+  Returns the owner of the object within `endpoint`'s family, or
+  `None` if the map has no such attribution. This is the lookup the
+  Oracle trusts for reused bare IDs.
 - `OwnershipMap.objects_owned_by(self, owner_label: str) -> list[OwnedObject]`
   All objects attributed to one identity, in first-seen order.
 - `OwnershipMap.all_objects(self) -> list[OwnedObject]`
   Every known object, in first-seen order.
 - `OwnershipMap.conflicts(self) -> list[tuple[str, str, str]]`
-  `(object_id, kept_owner_label, rejected_owner_label)` for every ownership
-  conflict seen so far. The Oracle treats conflicted objects as unusable
-  evidence.
+  `(object_id, kept_owner_label, rejected_owner_label)` for every
+  *true* ownership conflict seen so far: the same object ID claimed
+  by two identities within one endpoint family. The Oracle treats
+  conflicted objects as unusable evidence.
+- `OwnershipMap.ambiguous_ids(self) -> dict[str, list[tuple[str, str]]]`
+  Bare IDs attributed to different identities in different endpoint
+  families: `{object_id: [(family, owner_label), ...]}`, pairs in
+  first-seen order. This is cross-collection ID reuse, not a
+  conflict — each (family, ID) attribution is sound — but the bare
+  ID is unusable as evidence on its own. An ID owned by a single
+  identity across several families is unambiguous and absent here.
+  (Added 2026-12-03, off-plan extra: the lab maps showed the old
+  conflicts() drowning in reuse — see
+  `docs/lab-ownership-findings.md`.)
 
 Consumed by: the canary system and replay engine (Week 3 — they take target
 objects from `objects_owned_by` / `all_objects`) and the Oracle (Week 4 —
