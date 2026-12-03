@@ -150,3 +150,73 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
 Consumed by: the canary system and replay engine (Week 3 — they take target
 objects from `objects_owned_by` / `all_objects`) and the Oracle (Week 4 —
 ownership plus canary markers are its ground truth).
+
+## Off-plan extras
+
+Modules built outside the week-by-week plan, from the extra-research
+session of 2026-12-03
+(`~/workspace/research_notes/bola-extra-research-20261203/report.md`).
+They follow the same rules as planned modules: dataclasses from
+`models.py` across every boundary, scope checked before any traffic,
+deterministic verdicts only.
+
+### `massassign.py` — property-level authorisation prober (extra, built 2026-12-03)
+
+Tests OWASP API3:2023 (BOPLA) write side — mass assignment (CWE-915):
+whether an update endpoint binds properties the server should own
+(`role`, `is_admin`, `balance`, …) when they are injected into a
+legitimate update of the identity's *own* object. The verdict is the
+project's canary discipline applied to properties: plant a unique
+value, re-read the object, compare.
+
+- `new_run_marker() -> str` — a unique per-run marker (`b0la-<hex>`);
+  planted string values carry it, so a value found on re-read can only
+  have come from this run's injection.
+- `default_probes(run_marker: str) -> list[PropertyProbe]` — the
+  default candidate privileged properties: string fields planted with
+  the marker, boolean fields planted with `True`, numeric fields
+  planted with a distinctive marker-derived integer. Field names are
+  unique within the list.
+- `MassAssignProber.__init__(self, recorder: Recorder) -> None` —
+  bound to one identity's recorder; every request it makes (injected
+  updates and verification re-reads) goes through that recorder, so
+  each is scope-checked and recorded under the identity.
+- `MassAssignProber.probe(self, update: Exchange, reread_url: str, probes: list[PropertyProbe] | None = None) -> list[PropertyProbeResult]`
+  `update` is a recorded POST/PUT/PATCH exchange with a JSON object
+  body, made by the prober's identity against its own object;
+  `reread_url` is a GET endpoint returning that object as JSON. A
+  baseline re-read is taken first; then each probe resends the update
+  with one property injected and re-reads the object. Returns one
+  `PropertyProbeResult` per probe, in probe order, with verdict
+  `"stored"` (planted value persisted on re-read), `"not_stored"`
+  (update accepted, planted value absent or different), `"rejected"`
+  (update refused, 4xx), or `"inconclusive"` (verification impossible:
+  the field already held the planted value at baseline, or the
+  verification re-read failed). Raises `ValueError` when no verified
+  verdict is possible at all: the exchange belongs to a different
+  identity, the method is not an update method, the update body is not
+  a JSON object, or the baseline re-read does not return the object
+  with status 200. An out-of-scope URL raises `OutOfScopeError` via
+  the Recorder before any traffic.
+  Field lookup on re-read is a depth-limited recursive search, so
+  wrapped responses (`{"data": {...}}`) verify the same as bare ones;
+  value comparison is type-strict for booleans (a JSON `1` never
+  confirms a planted `true`) and numeric across int/float.
+  A `"stored"` result is a verified probe outcome, not yet a
+  `Finding` — the Oracle (Week 4) decides, under the same second-run
+  reproduction rule as every other class.
+
+Supporting change: `Recorder.identity_label` (read-only property) was
+added so consumers can enforce the own-objects rule without touching
+recorder internals.
+
+Live verification (2026-12-03): the prober ran end-to-end against both
+labs through the real Recorder/scope/identity stack. On Juice Shop,
+alice's self-update route refused every injected update with 401 —
+the prebuilt package's RS256 verification middleware errors in this
+Node 24 runtime (`DECODER routines::unsupported`); on crAPI, the
+community-post route answers PUT with 405 in this build. All 17
+default probes were therefore classified `"rejected"` on both targets
+and nothing was stored; the stored/not-stored verdict paths are
+covered by unit tests against a faithful in-memory API. Re-run the
+live check when a lab exposes a working self-update endpoint.
