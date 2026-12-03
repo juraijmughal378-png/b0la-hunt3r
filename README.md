@@ -3,6 +3,8 @@
 **The verification-first BOLA / access-control testing agent.**
 *No finding without proof.*
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24779286.svg)](https://doi.org/10.5281/zenodo.24779286)
+
 General-purpose security agents are good at finding missing headers and known CVEs — and demonstrably bad at access control. They miss most BOLA/IDOR flaws, and when they do "find" one, they grade their own homework: in one published evaluation an agent reported 111 XSS findings of which only 10 were real.
 
 B0LA-HUNT3R does one thing, deeply:
