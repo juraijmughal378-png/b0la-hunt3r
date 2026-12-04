@@ -31,6 +31,7 @@ Progress so far:
 - **Off-plan extras, round 2** (2026-12-04, second extra-research session) — **representation-tolerant shared marking** (public objects are recognised across differing list/detail representations via core projections — equality only, never subset, so a field-stripped leak response cannot pass as public; crAPI false `policy_violation` verdicts on the saved recordings drop 3 → 2), **HAR import** (real browser/Burp/mitmproxy captures become Recorder exports; the capture's headers and cookies are dropped, never stored), the **identifier-format analysis** (per-family ID profiles: enumerable sequential vs unguessable UUID/token — prioritisation context, never a finding), and the **spec security inventory** (each operation's declared-auth state: secured / public / global / undeclared; crAPI's spec: 35 secured, 9 explicitly public, 0 undeclared).
 - **CLI** — the modules are wired into subcommands (below), so the record → map → matrix → verdict flow runs as one command over a Recorder export.
 - **Tests: 158 passing.**
+- **Go port begun** (2026-12-04, user's language decision) — B0LA-HUNT3R is being ported from Python to Go module by module under `go/`; the scope guard, core models and identities loader are ported (18 Go tests passing), and the Python implementation remains the working reference until the port reaches parity. See DESIGN.md, "Go migration".
 
 ## Command line
 

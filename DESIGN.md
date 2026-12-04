@@ -826,3 +826,62 @@ and the prober's verdicts are only meaningful against the real
 recorded request. It stays library-only until a recorded-exchange
 source (an export file plus an exchange selector) is the input —
 that is a Week 3-adjacent design question, not a flag.
+
+## Go migration (started 2026-12-04)
+
+Language decision (user, 2026-12-04): the tool is being ported from
+Python to Go. The Python implementation stays untouched as the
+working reference; the Go port is built module by module in this
+repo under `go/` (module
+`github.com/juraijmughal378-png/b0la-hunt3r/go`), against the same
+contracts as the Python modules, with the Python tests mirrored per
+module. Only when the port reaches parity is retiring the Python
+side discussed.
+
+Layout: `go/cmd/b0la-hunt3r` (CLI) and `go/internal/<module>`
+packages mirroring the Python module names. Standard library first;
+the one external dependency so far is `gopkg.in/yaml.v3` for the
+identities loader (Go's standard library has no YAML parser).
+Toolchain: Go 1.23.4.
+
+Go-specific mirrors of Python semantics:
+
+- `models.py` dataclasses -> structs in `internal/models`. Optional
+  (`None`-defaulted) fields become zero-value sentinels:
+  `OwnedObject.CanaryMarker` / `ObjectRef.ContentHash` are empty
+  strings when unset, `ObjectRef.CoreProjection` is a nil slice of
+  (path, value) pairs, and `ExposureFinding.Declared` is a `*bool`
+  (nil = Python `None` = "no schema to judge by").
+- `scope.OutOfScopeError` -> `scope.OutOfScopeError`, a typed error
+  carrying the refused host; the message text is identical.
+- `identities.IdentityConfigError` ->
+  `identities.IdentityConfigError`, a typed error; YAML is decoded
+  through `yaml.Node` into PyYAML-shaped values (map[any]any /
+  []any / scalars) so the strict validation sees the same shapes
+  Python sees.
+- The CLI's legacy front end is preserved: banner, no-args status,
+  bare-target scope check, refusal on stderr with exit 2.
+  Subcommands are wired as their modules land.
+
+### Parity checklist
+
+| Python module | Go package | Status |
+|---|---|---|
+| `models.py` | `internal/models` | **ported** (all dataclasses) |
+| `scope.py` | `internal/scope` | **ported** (tests mirrored 4/4) |
+| `identities.py` | `internal/identities` | **ported** (tests mirrored 5/5) |
+| `cli.py` | `cmd/b0la-hunt3r` | **partial** — legacy front end + `validate-config`; the other subcommands land with their modules |
+| `recorder.py` | `internal/recorder` | not ported |
+| `ownership.py` | `internal/ownership` | not ported |
+| `massassign.py` | `internal/massassign` | not ported |
+| `sessionvalues.py` | `internal/sessionvalues` | not ported |
+| `coverage.py` | `internal/coverage` | not ported |
+| `accessmatrix.py` | `internal/accessmatrix` | not ported |
+| `exposure.py` | `internal/exposure` | not ported |
+| `jwtclaims.py` | `internal/jwtclaims` | not ported |
+| `depgraph.py` | `internal/depgraph` | not ported |
+| `idanalysis.py` | `internal/idanalysis` | not ported |
+| `specsecurity.py` | `internal/specsecurity` | not ported |
+
+Go test suite at migration start: 18 tests, all passing
+(`go test ./...`), `go vet ./...` clean.

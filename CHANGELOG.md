@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-04 (evening) — Go migration begins: scope guard, models, identities loader
+
+The user decided (2026-12-04) to port B0LA-HUNT3R from Python to
+Go. The Python implementation stays untouched as the working
+reference; the port is built module by module under `go/` against
+the same DESIGN.md contracts, tests mirrored per module (see
+DESIGN.md, "Go migration", for the parity checklist).
+
+- **Toolchain** — Go 1.23.4.
+- **`internal/scope`** — the scope guard: default allowlist
+  (localhost / 127.0.0.1 / ::1), typed `OutOfScopeError` with the
+  Python message text. Tests mirrored 4/4 from `test_scope.py`.
+- **`internal/models`** — every `models.py` dataclass as a Go
+  struct; `None` defaults become zero-value sentinels
+  (`ExposureFinding.Declared` is a `*bool`).
+- **`internal/identities`** — the identities loader with the same
+  strict validation and error text; YAML via `gopkg.in/yaml.v3`
+  (the port's only external dependency — Go's standard library has
+  no YAML parser), decoded through `yaml.Node` into PyYAML-shaped
+  values. Tests mirrored 5/5 from `test_identities.py`.
+- **`cmd/b0la-hunt3r`** — the CLI's legacy front end (banner,
+  no-args status, bare-target scope check, refusal exit 2) plus
+  `validate-config`. Remaining subcommands land as their modules
+  are ported.
+- Go suite: 18 tests passing, `go vet` clean. Python suite
+  untouched at 158 passing.
+
 ## 2026-12-04 (afternoon) — Extra-research round 2: shared-marking fix, HAR import, ID analysis, spec security inventory
 
 From the second extra-research session
