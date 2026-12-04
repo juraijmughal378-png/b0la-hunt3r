@@ -159,6 +159,64 @@ class AccessExpectation:
 
 
 @dataclass
+class ExposureFinding:
+    """One excessive-data-exposure flag from `exposure.scan_exchanges`.
+
+    `kind` is "undeclared_field" (present in a response, absent
+    from the operation's declared response schema) or
+    "sensitive_field" (the field name marks it as a credential or
+    secret). `declared` is True when the spec declares the field,
+    False when it does not, and None when no schema exists to judge
+    by. Findings name the field path only — never a value — so a
+    leaked hash or token cannot land in a report. `identities`
+    lists every identity whose traffic showed the field, and
+    `occurrences` counts the exchanges.
+    """
+    identity_label: str
+    method: str
+    url: str
+    operation: str
+    field_path: str
+    kind: str
+    declared: bool | None = None
+    identities: tuple[str, ...] = ()
+    occurrences: int = 1
+
+
+@dataclass
+class DependencyEdge:
+    """One producer -> consumer edge of the spec dependency graph
+    (see `depgraph.build_dependency_graph`): `producer` is an
+    operation whose 2xx response declares the `id_field`, and
+    `consumer` is a parameterised operation under the same
+    collection prefix (`via`) whose path parameter that field
+    feeds."""
+    producer: Operation
+    consumer: Operation
+    via: str
+    id_field: str
+
+
+@dataclass
+class JwtClaimInventory:
+    """The passive inventory of one identity's own JWT (see
+    `jwtclaims.inventory_for_identity`).
+
+    Only claim *names* and their JSON types are recorded — never
+    values — so no token material can leak through this record.
+    `authz_claims` are the claims that carry authorisation weight
+    (role, scope, permissions, tenant, admin flags); `id_claims`
+    identify the subject. `algorithm` is the header's `alg` value.
+    """
+    identity_label: str
+    claims: tuple[tuple[str, str], ...] = ()
+    authz_claims: tuple[str, ...] = ()
+    id_claims: tuple[str, ...] = ()
+    algorithm: str = ""
+    has_expiry: bool = False
+
+
+@dataclass
 class AccessVerdict:
     """The deterministic classification of one observed access
     against the expected-access matrix (see
