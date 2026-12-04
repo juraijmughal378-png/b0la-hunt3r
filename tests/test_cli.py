@@ -295,3 +295,54 @@ def test_depgraph_fixture(tmp_path, capsys):
     assert "POST /api/posts --(id)--> GET /api/posts/{postId}" in out
     assert "unresolved consumers: 1" in out
     assert "GET /api/orphans/{orphanId}" in out
+
+
+
+def test_import_har_round_trip(tmp_path, capsys):
+    har = {"log": {"version": "1.2", "entries": [
+        {"request": {"method": "GET",
+                     "url": "http://127.0.0.1:3000/api/things/1",
+                     "headers": [{"name": "Authorization",
+                                  "value": "Bearer SECRET"}]},
+         "response": {"status": 200,
+                      "content": {"text": '{"id": 1, "name": "x"}'}}},
+    ]}}
+    har_path = tmp_path / "cap.har"
+    har_path.write_text(json.dumps(har), encoding="utf-8")
+    out_path = tmp_path / "export.json"
+    assert main(["import-har", str(har_path), "--as", "alice",
+                 "--out", str(out_path)]) == 0
+    out = capsys.readouterr().out
+    assert "Imported 1 exchanges" in out
+    written = out_path.read_text(encoding="utf-8")
+    assert "SECRET" not in written
+    # The produced export feeds the flagship analyze flow.
+    assert main(["analyze", str(out_path)]) == 0
+
+
+def test_import_har_rejects_non_har(tmp_path, capsys):
+    bad = tmp_path / "bad.har"
+    bad.write_text("{}", encoding="utf-8")
+    assert main(["import-har", str(bad), "--as", "alice",
+                 "--out", str(tmp_path / "x.json")]) == 2
+    assert "ERROR" in capsys.readouterr().err
+
+
+
+def test_ids_command_on_sample_export(capsys):
+    assert main(["ids", str(EXAMPLES / "sample-export.json")]) == 0
+    out = capsys.readouterr().out
+    assert "Identifier-format profiles" in out
+    assert "api/things/{id}" in out
+    assert "kind: sequential" in out
+    assert "predictable: yes" in out
+    assert "api/products/{id}" in out
+
+
+
+def test_spec_security_command_on_crapi_spec(capsys):
+    spec = Path(__file__).resolve().parent.parent / "labs" / "specs" / "crapi-openapi-spec.json"
+    assert main(["spec-security", "--spec", str(spec)]) == 0
+    out = capsys.readouterr().out
+    assert "Spec security inventory" in out
+    assert "operations: 44" in out

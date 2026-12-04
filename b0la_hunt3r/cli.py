@@ -17,6 +17,15 @@ into one-command flows:
                                passive JWT claim inventory per identity
     depgraph --spec <spec.json>
                                producer -> consumer edges from the spec
+    import-har <file.har> --as <label> --out <export.json>
+                               convert a HAR capture (browser/proxy)
+                               into a Recorder export for one identity
+    ids <export.json> [...]    identifier-format profile per endpoint
+                               family (sequential / uuid / token, …)
+    spec-security --spec <spec.json>
+                               declared-authentication inventory:
+                               secured / public / global / undeclared
+                               per operation, plus scheme definitions
 
 The mass-assignment prober (`massassign.py`) deliberately has no
 subcommand: it consumes a *recorded* update `Exchange` — method, URL
@@ -35,11 +44,17 @@ from .coverage import coverage_report, load_spec, spec_operations
 from .depgraph import build_dependency_graph
 from .exposure import scan_exchanges
 from .identities import IdentityConfigError, load_identities
+from .idanalysis import profile_families
 from .jwtclaims import compare_inventories, inventory_for_identity
 from .models import Exchange
 from .ownership import OwnershipMap
-from .recorder import load_exchanges
+from .recorder import dump_exchanges, load_exchanges, load_har
 from .scope import OutOfScopeError, Scope
+from .specsecurity import (
+    dangling_scheme_references,
+    security_schemes,
+    spec_security_inventory,
+)
 
 BANNER = r"""
  ____   ___  _        _       _   _ _   _ _   _ _____ _____ ____
@@ -50,7 +65,7 @@ BANNER = r"""
         verification-first BOLA hunter — no finding without proof
 """
 
-_COMMANDS = ("validate-config", "analyze", "coverage", "exposure", "jwt-claims", "depgraph")
+_COMMANDS = ("validate-config", "analyze", "coverage", "exposure", "jwt-claims", "depgraph", "import-har", "ids", "spec-security")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,7 +82,9 @@ def _legacy_main(argv: list[str]) -> int:
         description=__doc__,
         epilog=(
             "subcommands: validate-config, analyze, coverage, exposure, "
-            "jwt-claims, depgraph (run `b0la-hunt3r <subcommand> --help` "
+            "jwt-claims, depgraph, import-har, ids, spec-security "
+            "(run `b0la-hunt3r "
+            "<subcommand> --help` "
             "for details)"
         ),
     )
@@ -178,6 +195,47 @@ def _command_parser() -> argparse.ArgumentParser:
         "--spec", required=True, help="OpenAPI spec file (JSON or YAML)"
     )
     depgraph.set_defaults(func=_cmd_depgraph)
+
+    import_har = subparsers.add_parser(
+        "import-har",
+        help="Convert a HAR capture (Chrome DevTools, Burp, mitmproxy) "
+        "into a Recorder export for one identity. The capture's headers "
+        "and cookies are dropped, never stored.",
+    )
+    import_har.add_argument("file", help="Path to the .har file")
+    import_har.add_argument(
+        "--as", dest="label", required=True,
+        help="Identity label to stamp on every imported exchange — "
+        "the account that produced the capture",
+    )
+    import_har.add_argument(
+        "--out", required=True, help="Where to write the Recorder export"
+    )
+    import_har.set_defaults(func=_cmd_import_har)
+
+    ids = subparsers.add_parser(
+        "ids",
+        help="Identifier-format profile per endpoint family from "
+        "recorded exports: which families use enumerable sequential "
+        "IDs, which use unguessable ones. Descriptive statistics "
+        "only — a profile is context, never a finding.",
+    )
+    ids.add_argument(
+        "exports", nargs="+", help="Recorder export JSON file(s)"
+    )
+    ids.set_defaults(func=_cmd_ids)
+
+    spec_security = subparsers.add_parser(
+        "spec-security",
+        help="Declared-authentication inventory of an OpenAPI spec: "
+        "scheme definitions, and each operation's state — secured, "
+        "explicitly public, covered by the global requirement, or "
+        "undeclared anywhere.",
+    )
+    spec_security.add_argument(
+        "--spec", required=True, help="OpenAPI spec file (JSON or YAML)"
+    )
+    spec_security.set_defaults(func=_cmd_spec_security)
     return parser
 
 
@@ -421,6 +479,81 @@ def _cmd_depgraph(args: argparse.Namespace) -> int:
     print(f"  unresolved consumers: {len(graph.unresolved)}")
     for operation in graph.unresolved:
         print(f"    {operation.method} {operation.path}")
+    return 0
+
+
+def _cmd_import_har(args: argparse.Namespace) -> int:
+    try:
+        exchanges = load_har(args.file, args.label)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot import HAR {args.file}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        dump_exchanges(exchanges, args.out)
+    except OSError as exc:
+        print(f"ERROR: cannot write export {args.out}: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"Imported {len(exchanges)} exchanges from {args.file} "
+        f"as '{args.label}' -> {args.out}"
+    )
+    print("  (headers and cookies from the capture were dropped, not stored)")
+    return 0
+
+
+def _cmd_ids(args: argparse.Namespace) -> int:
+    exchanges = _load_exports(args.exports)
+    if exchanges is None:
+        return 2
+    if not exchanges:
+        print("ERROR: the exports contain no exchanges.", file=sys.stderr)
+        return 2
+    ownership = OwnershipMap()
+    for exchange in exchanges:
+        ownership.observe(exchange)
+    profiles = profile_families(ownership)
+    print("Identifier-format profiles")
+    if not profiles:
+        print("  no family-scoped objects in the exports")
+        return 0
+    for profile in profiles:
+        print(f"  {profile.family}")
+        print(
+            f"    ids: {profile.count}, kind: {profile.kind}, "
+            f"predictable: {'yes' if profile.predictable else 'no'}"
+        )
+        if profile.min_id:
+            print(f"    range: {profile.min_id} .. {profile.max_id}")
+        if profile.entropy_bits:
+            print(f"    entropy (rough): ~{profile.entropy_bits} bits")
+        print(f"    samples: {', '.join(profile.sample)}")
+        print(f"    {profile.note}")
+    return 0
+
+
+def _cmd_spec_security(args: argparse.Namespace) -> int:
+    try:
+        spec = load_spec(args.spec)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot read spec {args.spec}: {exc}", file=sys.stderr)
+        return 2
+    schemes = security_schemes(spec)
+    inventory = spec_security_inventory(spec)
+    counts = Counter(item.state for item in inventory)
+    print(f"Spec security inventory for {args.spec}")
+    print(f"  schemes defined: {len(schemes)}")
+    for name, description in sorted(schemes.items()):
+        print(f"    {name}: {description}")
+    print(f"  operations: {len(inventory)}")
+    for state in ("secured", "global", "public", "undeclared"):
+        print(f"    {state}: {counts.get(state, 0)}")
+    for state in ("public", "undeclared"):
+        for item in inventory:
+            if item.state == state:
+                print(f"  {state}: {item.method} {item.path}")
+    dangling = dangling_scheme_references(spec)
+    if dangling:
+        print(f"  dangling scheme references: {', '.join(dangling)}")
     return 0
 
 

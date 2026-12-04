@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from b0la_hunt3r.models import Exchange, Identity
-from b0la_hunt3r.recorder import Recorder, load_exchanges
+from b0la_hunt3r.recorder import Recorder, dump_exchanges, load_exchanges, load_har
 from b0la_hunt3r.scope import OutOfScopeError, Scope
 
 ALICE = Identity(
@@ -133,3 +133,93 @@ def test_load_exchanges_rejects_malformed_file(tmp_path):
     path.write_text('{"not": "a list"}', encoding="utf-8")
     with pytest.raises(ValueError):
         load_exchanges(path)
+
+
+
+def _har(entries):
+    return {"log": {"version": "1.2", "creator": {"name": "test"},
+                    "entries": entries}}
+
+
+def _entry(method="GET", url="http://127.0.0.1:8888/api/things/1",
+           status=200, post_text=None, resp_text='{"id": 1}',
+           encoding=None, headers=None):
+    entry = {
+        "request": {"method": method, "url": url,
+                    "headers": headers or []},
+        "response": {"status": status,
+                     "content": {"text": resp_text, "mimeType": "application/json"}},
+    }
+    if post_text is not None:
+        entry["request"]["postData"] = {"mimeType": "application/json",
+                                        "text": post_text}
+    if encoding:
+        entry["response"]["content"]["encoding"] = encoding
+    return entry
+
+
+def test_load_har_converts_entries_with_caller_label(tmp_path):
+    har = _har([
+        _entry(),
+        _entry(method="POST", url="http://127.0.0.1:8888/api/things",
+               status=201, post_text='{"name": "x"}', resp_text='{"id": 2}'),
+    ])
+    path = tmp_path / "cap.har"
+    path.write_text(json.dumps(har), encoding="utf-8")
+    exchanges = load_har(path, "alice")
+    assert [e.identity_label for e in exchanges] == ["alice", "alice"]
+    assert exchanges[0].method == "GET"
+    assert exchanges[0].status == 200
+    assert exchanges[0].response_body == '{"id": 1}'
+    assert exchanges[1].request_body == '{"name": "x"}'
+    assert exchanges[1].status == 201
+
+
+def test_load_har_decodes_base64_response_bodies(tmp_path):
+    import base64
+    encoded = base64.b64encode('{"id": 7}'.encode()).decode()
+    path = tmp_path / "cap.har"
+    path.write_text(json.dumps(_har([
+        _entry(resp_text=encoded, encoding="base64"),
+    ])), encoding="utf-8")
+    (exchange,) = load_har(path, "bob")
+    assert exchange.response_body == '{"id": 7}'
+
+
+def test_load_har_drops_capture_headers_and_cookies(tmp_path):
+    """The HAR carries the capture's auth material in headers; the
+    Exchange model has no place for it, and the export written from
+    imported exchanges must contain none of it."""
+    secret = "Bearer SECRET-TOKEN"
+    har = _har([_entry(headers=[{"name": "Authorization", "value": secret}])])
+    har["log"]["entries"][0]["request"]["cookies"] = [
+        {"name": "session", "value": "SECRET-COOKIE"}]
+    path = tmp_path / "cap.har"
+    path.write_text(json.dumps(har), encoding="utf-8")
+    exchanges = load_har(path, "alice")
+    out = tmp_path / "export.json"
+    dump_exchanges(exchanges, out)
+    written = out.read_text(encoding="utf-8")
+    assert "SECRET-TOKEN" not in written
+    assert "SECRET-COOKIE" not in written
+    # And the export round-trips through the normal loader.
+    assert load_exchanges(out) == exchanges
+
+
+def test_load_har_skips_malformed_entries(tmp_path):
+    har = _har([
+        {"request": {"method": "GET"}},  # no url, no response
+        {"response": {"status": 200}},   # no request
+        _entry(),
+    ])
+    path = tmp_path / "cap.har"
+    path.write_text(json.dumps(har), encoding="utf-8")
+    exchanges = load_har(path, "alice")
+    assert len(exchanges) == 1
+
+
+def test_load_har_rejects_non_har_files(tmp_path):
+    path = tmp_path / "not.har"
+    path.write_text('[{"identity_label": "alice"}]', encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_har(path, "alice")
