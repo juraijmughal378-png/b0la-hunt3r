@@ -1,5 +1,51 @@
 # Changelog
 
+## 2026-12-04 (afternoon) — Extra-research round 2: shared-marking fix, HAR import, ID analysis, spec security inventory
+
+From the second extra-research session
+(`~/workspace/research_notes/bola-extra-research-20261204/report.md`).
+Four builds, all off-plan extras in the same lane; Week 3 remains
+stopped at the user's word.
+
+**Representation-tolerant shared marking** (`ownership.py`,
+`models.ObjectRef.core_projection`). Shared marking now also
+fires when two identities' fetches of the same (family, ID)
+carry exactly equal *core projections* — the containing object
+flattened to scalar leaves with volatile bookkeeping fields
+(timestamps, counters) removed. Equality only: a subset variant
+was built first and rejected the same day, because a server
+stripping a private field for a non-owner produces a subset —
+it reclassified the sample export's genuine leak as shared.
+Validated on the saved recordings: crAPI shared objects
+32 -> 33, `policy_violation` verdicts 3 -> 2 (the posts/recent
+post-token artefact resolved; the remaining two are the
+documented sentinel / bare-ID-reuse artefacts), Juice Shop
+unchanged.
+
+**HAR import** (`recorder.load_har`, `recorder.dump_exchanges`,
+CLI `import-har`). Real HAR 1.2 captures (Chrome DevTools, Burp,
+mitmproxy) become Recorder exports under one caller-asserted
+identity label; the capture's headers and cookies are dropped by
+construction. Base64 response bodies decoded; malformed entries
+skipped; non-HAR files rejected.
+
+**Identifier-format analysis** (`idanalysis.py`,
+`models.IdFamilyProfile`, CLI `ids`). Per-family ID profiles:
+dominant shape (uuid / hex / token / short / numeric), dense
+integers called `sequential` and flagged predictable only with
+>= 3 samples filling >= half their span, rough entropy for the
+opaque shapes. Descriptive statistics — a profile is
+prioritisation context, never a finding.
+
+**Spec security inventory** (`specsecurity.py`,
+`models.OperationSecurity`, CLI `spec-security`). Per-operation
+declared-auth state (secured / public / global / undeclared),
+scheme definitions, and dangling scheme references. crAPI spec:
+35 secured, 9 explicitly public (the auth flows +
+`receive_report`), 0 undeclared — matching the lab ground truth.
+
+Tests: **158 passing** (was 130).
+
 ## 2026-12-04 — Lab reset recovery + off-plan extras (exposure detector, JWT claim inventory)
 
 **Lab reset (2026-12-04 morning).** The VM restarted overnight

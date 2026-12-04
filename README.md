@@ -28,8 +28,9 @@ Progress so far:
 - **Week 2, built early** — the **recorder** (per-identity traffic capture; HAR-like export that never contains auth material) and the **ownership map** (object → owner attribution, first-owner-wins, endpoint- and per-field families, shared-object marking, conflicts kept visible for the Oracle).
 - **Off-plan extras** (2026-12-03, from an extra-research session) — the **mass-assignment prober** (property-level authorisation, OWASP API3), **session-value extraction & substitution**, **OpenAPI-spec-driven coverage**, and the **expected-access matrix** with deterministic policy verdicts.
 - **Off-plan extras, day 2** (2026-12-04) — the **excessive data exposure detector** (API3 read side: undeclared and sensitive-named response fields vs the spec), the **passive JWT claim inventory** (claim names/types per identity, cross-identity comparison; no token values ever printed), and the **spec dependency graph** (producer → consumer edges: which operation creates the identifiers another consumes; 22 edges on the crAPI spec). Lab reset the same morning: both lab databases were lost to a VM restart and re-provisioned (`labs/reprovision.py`).
+- **Off-plan extras, round 2** (2026-12-04, second extra-research session) — **representation-tolerant shared marking** (public objects are recognised across differing list/detail representations via core projections — equality only, never subset, so a field-stripped leak response cannot pass as public; crAPI false `policy_violation` verdicts on the saved recordings drop 3 → 2), **HAR import** (real browser/Burp/mitmproxy captures become Recorder exports; the capture's headers and cookies are dropped, never stored), the **identifier-format analysis** (per-family ID profiles: enumerable sequential vs unguessable UUID/token — prioritisation context, never a finding), and the **spec security inventory** (each operation's declared-auth state: secured / public / global / undeclared; crAPI's spec: 35 secured, 9 explicitly public, 0 undeclared).
 - **CLI** — the modules are wired into subcommands (below), so the record → map → matrix → verdict flow runs as one command over a Recorder export.
-- **Tests: 130 passing.**
+- **Tests: 158 passing.**
 
 ## Command line
 
@@ -41,6 +42,9 @@ b0la-hunt3r coverage --spec labs/specs/crapi-openapi-spec.json alice.json   # sp
 b0la-hunt3r exposure --spec labs/specs/crapi-openapi-spec.json alice.json bob.json   # excessive data exposure
 b0la-hunt3r jwt-claims labs/identities.lab.yaml   # passive JWT claim inventory (names only)
 b0la-hunt3r depgraph --spec labs/specs/crapi-openapi-spec.json   # producer → consumer edges
+b0la-hunt3r import-har alice.har --as alice --out alice.json   # HAR capture → Recorder export
+b0la-hunt3r ids alice.json bob.json   # identifier-format profile per endpoint family
+b0la-hunt3r spec-security --spec labs/specs/crapi-openapi-spec.json   # declared-auth inventory
 ```
 
 Try the bundled sample on a fresh clone:

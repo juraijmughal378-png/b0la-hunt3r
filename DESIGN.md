@@ -111,6 +111,21 @@ Nothing downstream reads the YAML file itself.
 - `load_exchanges(path: str | Path) -> list[Exchange]`
   Reads a file written by `Recorder.export` back into `Exchange` objects,
   so ownership building and benchmarking can run offline on recordings.
+- `load_har(path: str | Path, identity_label: str) -> list[Exchange]`
+  (Added 2026-12-04, off-plan extra.) Imports a real HAR 1.2
+  capture (Chrome DevTools, Burp, mitmproxy) as exchanges labelled
+  `identity_label`. HAR has no identity concept — the caller
+  asserts which provisioned account produced the capture (one
+  browser profile per account, exported separately). Only the
+  `Exchange` fields are imported; the capture's headers and
+  cookies, where its auth material lives, are dropped by
+  construction, exactly as `export` drops them. Base64-encoded
+  response bodies are decoded; entries lacking a method/URL/status
+  are skipped; a file without `log.entries` raises ValueError.
+  Paired with the module-level `dump_exchanges(exchanges, path)`
+  (which `Recorder.export` now delegates to) and the
+  `import-har` CLI subcommand, any HAR source feeds the existing
+  offline pipeline unchanged.
 
 Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
 (Week 3, replays from recorded exchanges).
@@ -194,6 +209,37 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
   Every object marked shared (see `is_shared`), in first-seen
   order. Evidence logic excludes these: both identities were
   supposed to be able to read them.
+- Representation-tolerant shared marking (amendment, 2026-12-04,
+  off-plan extra). The identical-digest rule above misses public
+  objects whose representations *differ* between identities — the
+  documented case is crAPI's community posts: the list
+  representation changed between alice's fetch and bob's (a
+  comment was added; timestamps are serialised at different
+  precision), so alice's own public post was never marked shared
+  and bob's legitimate read of it classified as a
+  `policy_violation`. `ObjectRef.core_projection` is the fix: for
+  body-extracted IDs, the containing object flattened to its
+  scalar leaves (dicts descended to depth 4, lists not descended,
+  paths `_`-joined so nested `author.id` and flat `author_id`
+  land on the same key), with volatile bookkeeping leaves
+  (timestamps `*_at` in snake or camelCase, counters `*_count`,
+  `count`/`views`/`likes`/`downloads`/`timestamp`) removed. When
+  a *different* identity's fetch of the same (family, ID) carries
+  an **exactly equal** core, the object is marked shared.
+  Equality is the whole rule, deliberately: a subset rule was
+  built first and rejected the same day, because a server that
+  strips a private field when answering a non-owner produces
+  exactly a subset — the bundled sample export's genuine leak
+  (bob receives alice's thing with `owner_email` stripped) was
+  reclassified as shared by it. A core requires at least two
+  non-ID scalar leaves, so a bare `{id: …}` slice can never match
+  on the ID alone. Validation (2026-12-04,
+  `labs/validate_access_matrix.py` on the saved recordings):
+  crAPI shared objects 32 -> 33, `policy_violation` verdicts
+  3 -> 2 (the post-token artefact resolved; the two remaining
+  verdicts are the documented artefacts of other classes — the
+  `video_id` 0 sentinel and the cross-family bare ID 3), Juice
+  Shop unchanged.
 
 Consumed by: the canary system and replay engine (Week 3 — they take target
 objects from `objects_owned_by` / `all_objects`) and the Oracle (Week 4 —
@@ -642,6 +688,69 @@ ships no spec for its main API (its `swagger.yml` covers only
 the 1-operation B2B `/orders` endpoint), so there is no Juice
 graph to validate.
 
+### `idanalysis.py` — identifier-format analysis (extra, built 2026-12-04)
+
+From the second extra-research round of 2026-12-04
+(`~/workspace/research_notes/bola-extra-research-20261204/report.md`).
+How guessable an object ID is decides how a BOLA is exploited:
+dense sequential integers can be enumerated by counting, UUIDs
+cannot — the ID must leak first. That is prioritisation signal
+for the analyst, never a finding.
+
+- `profile_families(ownership: OwnershipMap) -> list[IdFamilyProfile]`
+  One profile per endpoint family in the map. Families the map
+  keys by extraction route (`<family>#<field path>`) are merged
+  back into their base family. `OwnershipMap.families()` (added
+  with this module) exposes family -> sorted object IDs.
+- `profile_family(family: str, ids: list[str]) -> IdFamilyProfile`
+  The dominant shape (uuid / hex / token / short / numeric /
+  other; a shape needs 60% of the family, else `mixed`). A
+  numeric family is `sequential` — and `predictable` — only when
+  at least 3 integers are observed and they fill at least half
+  their span; sparse integers stay `numeric` with a note that
+  enumeration is plausible, not proven. Non-sequential families
+  get a rough entropy estimate (pooled per-character Shannon
+  entropy x median length). Pure statistics over already-observed
+  IDs: no traffic, no guessing.
+
+Validation (2026-12-04, `ids` over the saved lab recordings):
+Juice Shop's `api/Addresss` families profile as small integers
+(2 observed, `numeric` — the tool declines to call 2 points
+sequential); crAPI's community post IDs profile as `token`, and
+the posts families show `mixed` where vehicle UUIDs referenced
+inside author blocks are extracted into the same family — the
+profile reports the mixture instead of hiding it.
+
+### `specsecurity.py` — OpenAPI security-scheme inventory (extra, built 2026-12-04)
+
+Same research round. SpecGuard's measurement over 272 public
+specs found roughly half of endpoints in specs that leave
+authentication undeclared; undeclared is not unprotected, it is
+*unwritten* — the reviewer cannot tell a deliberate public
+endpoint from a forgotten one. This module inventories the
+paperwork only; it reads the spec, never the network.
+
+- `security_schemes(spec: dict) -> dict[str, str]`
+  The `components.securitySchemes` definitions as one-line
+  descriptions (`http/bearer (JWT)`, `apiKey header X-Api-Key`).
+- `spec_security_inventory(spec: dict) -> list[OperationSecurity]`
+  Per operation: `secured` (own `security` requirement),
+  `public` (explicit `security: []`), `global` (inherits the
+  top-level requirement), or `undeclared` (neither writes
+  anything down). Schemes come from the first requirement
+  alternative.
+- `dangling_scheme_references(spec: dict) -> list[str]`
+  Scheme names some requirement references but the spec never
+  defines.
+
+Validation (2026-12-04, crAPI spec): 44 operations — **35
+secured, 9 explicitly public, 0 undeclared**; the 9 public are
+exactly the auth flows (login, signup, OTP checks,
+forget-password, token logins, mechanic signup) plus
+`GET /workshop/api/mechanic/receive_report`, the server-called
+endpoint the coverage work already knew could not be recorded
+as a user. The inventory matches the lab ground truth.
+
 ## CLI — `cli.py` (built 2026-12-03)
 
 The front end wires the built modules into one-command flows. The
@@ -688,6 +797,24 @@ status summary; a bare target argument is scope-checked through
   Runs `depgraph.build_dependency_graph` over the spec and prints
   every producer -> consumer edge (with the id field that links
   them) and the parameterised operations no producer feeds.
+- `b0la-hunt3r import-har <file.har> --as <label> --out <export.json>`
+  (Added 2026-12-04.) Converts a HAR capture into a Recorder
+  export via `recorder.load_har` + `recorder.dump_exchanges`,
+  stamped with the one identity label the caller asserts. The
+  capture's headers and cookies are dropped, never stored; the
+  resulting export feeds `analyze` / `coverage` / `exposure` /
+  `ids` unchanged.
+- `b0la-hunt3r ids <export.json> [...]`
+  (Added 2026-12-04.) Builds the ownership map from the exports
+  and prints `idanalysis.profile_families`: per family the ID
+  count, dominant kind, predictability, integer range or rough
+  entropy, samples, and the analyst note. A profile is context,
+  never a finding.
+- `b0la-hunt3r spec-security --spec <openapi.json>`
+  (Added 2026-12-04.) Prints `specsecurity`'s inventory: scheme
+  definitions, operation counts by declared-auth state, every
+  `public` and `undeclared` operation by name, and any dangling
+  scheme references.
 
 The mass-assignment prober has **no** subcommand, deliberately:
 `MassAssignProber.probe` consumes a *recorded* update `Exchange` —
