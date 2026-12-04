@@ -107,8 +107,10 @@ One-command start/stop (from `labs/native/`):
 ```
 
 All values live in `labs/native/crapi.env` (upstream compose env with hosts
-set to 127.0.0.1). Lab accounts: `alice@lab.local` / `bob@lab.local`
-(password `LabPass123!`); their tokens are in the gitignored
+set to 127.0.0.1). Lab accounts: `alice@lab.local` / `bob@lab.local`;
+their current passwords live only in the gitignored
+`labs/.seed-state.json` (the 2026-12-03 OTP rotation replaced the
+original `LabPass123!`), and their tokens are in the gitignored
 `labs/identities.lab.yaml` (re-login when the 7-day JWTs expire).
 **Re-verified 2026-12-03:** the accounts were missing from the identity
 database on re-check (the stored JWTs were well-formed but the service
@@ -119,6 +121,34 @@ file. Authenticated calls (`GET /identity/api/v2/vehicle/vehicles`)
 return 200 for both identities. The same two accounts also exist on
 Juice Shop (registered via `POST /api/Users`); their tokens live in the
 gitignored `labs/identities.juice.lab.yaml`.
+
+**VM restart wipes both lab databases (2026-12-04).** A VM restart
+kills every lab process *and* resets the databases: the Postgres
+cluster comes back without the `crapi` database (crAPI logins then
+answer "Given Email is not registered!"), and Juice Shop reseeds a
+fresh SQLite database (the stored JWTs point at user rows that no
+longer exist — address creation then fails with `SQLITE_CONSTRAINT:
+FOREIGN KEY constraint failed`, and `GET /api/Addresss` returns
+empty). MongoDB data survives (it lives under `labs/native/mongo/`),
+so the old community canary posts are still there and get reused.
+Recovery is one command — `labs/reprovision.py` (run from the repo
+root with the project venv): it logs in with the passwords kept in
+the gitignored `labs/.seed-state.json`, re-registers any missing
+account, and rewrites both identities files with fresh JWTs. Two
+things it learned the hard way: crAPI's signup form requires a
+`number` field (a dummy lab value, **unique per account** — a
+reused number is rejected with 403 "Number already registered!"),
+and Juice Shop registers with just email + password + password
+repeat (no security question needed). After reprovisioning, run
+`labs/seed_and_record.py` to re-seed vehicles/canary objects and
+re-record — then re-run the workshop Django migrations + seed
+against the fresh database (`manage.py migrate` +
+`seed_database` in `labs/native/services/workshop-app`, with the
+project venv and `labs/native/crapi.env` loaded; without this the
+workshop answers 500 `relation "product" does not exist` to every
+authenticated call and the 6 shop operations stay uncovered) and
+finally `labs/record_coverage.py` to restore the full 50-exchange
+recordings (24/44 operations covered by both identities).
 
 **Two VM-specific fixes, verified by experiment (2026-12-03):**
 
@@ -214,7 +244,10 @@ Measured with `b0la_hunt3r/coverage.py` against the canonical
 spec (`labs/specs/crapi-openapi-spec.json`, 44 operations) and the
 recordings produced by `labs/record_coverage.py` (exports in
 `labs/recordings/`, gitignored; machine-readable detail in
-`labs/recordings/crapi-coverage.json`).
+`labs/recordings/crapi-coverage.json`). Re-measured 2026-12-04
+after the lab reset and workshop repair: still **24/44, all 24
+by both identities** (the workshop repair restored the 6 shop
+operations that a missing Django schema had knocked out).
 
 - **Before: 4 of 44** operations covered (dashboard, vehicles,
   vehicle location, community post read).
@@ -238,7 +271,17 @@ recordings produced by `labs/record_coverage.py` (exports in
   integer IDs recur across unrelated tables, so bare `owner_of()`
   cannot resolve them; endpoint-scoped attribution verifies PASS
   for every seeded canary, which is why the Oracle keys on
-  endpoint + ID).
+  endpoint + ID). Re-measured 2026-12-04 after the lab reset:
+  **111 objects — alice 72, bob 39**, 27 conflicts (the fresh
+  databases + re-seed created second vehicles and new orders;
+  the map is bigger, the canary checks still all PASS).
+- **Juice Shop has no spec for its main API.** Its `/api-docs`
+  serves the stock Swagger UI pointed at the petstore demo, and
+  the `swagger.yml` shipped in the distribution
+  (`labs/specs/juice-shop-spec.yml`) covers only the 1-operation
+  B2B `/orders` endpoint. So Juice Shop scans that need a spec
+  (coverage, exposure undeclared-fields, dependency graph) run
+  crAPI-only; Juice runs the sensitive-name scan only.
 - Lab repair along the way: the workshop service answered 500 to
   every authenticated call (`relation "order" does not exist`) —
   its migrations had been applied to a different database than
