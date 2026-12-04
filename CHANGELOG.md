@@ -1,5 +1,103 @@
 # Changelog
 
+## 2026-12-04 — Lab reset recovery + off-plan extras (exposure detector, JWT claim inventory)
+
+**Lab reset (2026-12-04 morning).** The VM restarted overnight
+and both lab databases were lost with it: the Postgres cluster
+came back without the `crapi` database (the crAPI accounts were
+gone — logins answered "Given Email is not registered!"), and
+Juice Shop reseeded a fresh SQLite database (the stored JWTs
+pointed at user rows that no longer existed, so address creation
+failed with a foreign-key error). Both labs were restored the
+same morning: `labs/reprovision.py` (new) re-registers the
+missing accounts and refreshes the JWTs in the gitignored
+identities files — crAPI signup needs the `number` field (a dummy
+lab value, unique per account; a reused number is rejected with
+403 "Number already registered!") — and
+`labs/seed_and_record.py` re-seeded canary objects and
+re-recorded. Verified: smoke test 6/6, crAPI 25 objects with all
+4 canary checks PASS, Juice Shop 16 objects, ownership
+verification PASS. The workshop service then needed its Django
+migrations + seed re-run against the fresh database
+(`relation "product" does not exist` — the same repair as
+2026-12-03); after it, `labs/record_coverage.py` restored the
+full set: **24/44 operations covered by both identities**,
+111 objects in the map, ownership verification PASS. The full
+recovery is documented in `labs/README.md`.
+
+**Off-plan extras** (2026-12-04, from the second extra-research
+session — `bola-extra-research-20261204.md` in the goal's hidden
+research notes; apiguard-cli's passive response analysis and
+AuthMatrix-Reloaded's verdict layering were the new inputs):
+
+### `exposure.py` — excessive data exposure detector (API3 read side)
+- Scans Recorder exports against the OpenAPI spec: response
+  fields absent from the operation's declared response schema
+  are `undeclared_field`; fields whose names mark them sensitive
+  (`password`, `token`, `pincode`, … — whole-token matching, so
+  `author` and `shipping` stay clean) are `sensitive_field`,
+  whether declared or not. Deterministic, passive (zero new
+  requests), findings name field paths only — never values.
+- Live results (`labs/validate_exposure.py`): crAPI — 46 findings
+  over 50 exchanges (45 `undeclared_field`, 1 `sensitive_field`):
+  the shape is spec drift, not a leak — 25 undeclared fields come
+  from `GET /community/api/v2/community/posts/recent` alone (the
+  spec's `Post` schema never declares the pagination fields or the
+  full author/comment objects the API actually returns), and the
+  workshop list endpoints repeat the pattern (no pagination
+  envelope in the spec). The one sensitive field is `[*].pincode`
+  on vehicle listing — *declared* by the spec itself. Juice Shop
+  — 0 findings over 10 exchanges (sensitive-name scan only; no
+  spec on file).
+- This completes the BOPLA class alongside `massassign.py`
+  (write side).
+
+### `jwtclaims.py` — passive JWT claim inventory
+- The in-lane piece of the 2026-12-03 candidate #8: decode each
+  identity's *own* token (no verification, no forging) and record
+  claim names + types only, expanding nested objects to dotted
+  paths (`data.role`); flag authorisation-weight claims and
+  compare claim sets across identities.
+- Live results (`b0la-hunt3r jwt-claims`): crAPI tokens — RS256,
+  claims `exp`/`iat`/`role`/`sub`, `role` shared, both carry
+  expiry. Juice Shop tokens — RS256, **no `exp`** on either
+  token, and the `data` object embeds the full user record as
+  claims, including claim names `data.password` and
+  `data.totpSecret` (Juice Shop's own design in this lab build;
+  names only recorded, values never read out).
+
+- CLI: new `exposure --spec <spec> <exports...>` and
+  `jwt-claims <identities.yaml>` subcommands.
+- Tests: 125 passing (103 baseline + 12 exposure + 8 JWT-claims
+  + 2 CLI wiring tests).
+
+### `depgraph.py` — spec dependency graph (apiguard axis)
+- Infers producer -> consumer edges from the spec alone:
+  which operation's response declares the identifier another
+  operation's path parameter consumes (shared collection prefix
+  + parameter/id match; `GET` lists count as producers).
+- Live results (`labs/validate_depgraph.py`): crAPI — **22 edges,
+  1 unresolved consumer** (`DELETE /identity/api/v2/admin/videos/{video_id}`,
+  whose identifiers come from the `user` videos collection, not
+  its own `admin` prefix — the replay engine must learn those
+  ids from traffic). Juice Shop ships no spec for its main API
+  (its `swagger.yml` covers only the 1-operation B2B `/orders`
+  endpoint — copied to `labs/specs/juice-shop-spec.yml`), so
+  there is no Juice graph.
+- CLI: new `depgraph --spec <spec>` subcommand.
+- Tests: 130 passing (125 + 4 depgraph + 1 CLI wiring test).
+
+### Mass-assignment live re-check (saved driver)
+- `labs/probe_massassign.py` (new) makes the 2026-12-03 ad-hoc
+  live checks repeatable: 18 probes per surface (17 defaults +
+  the `UserId` owner-reassignment probe) as alice on her own
+  objects. Re-run 2026-12-04 on the fresh labs: Juice Shop
+  `PUT /api/Addresss/:id` 18/18 `not_stored`, crAPI `PUT
+  /community/posts/:id` 18/18 `rejected` — still 0 stored live.
+- `docs/lab-ownership-findings.md` re-measured on the restored
+  recordings: crAPI 111 objects, 27 true conflicts (25 on
+  shared-marked IDs), 30 shared, 6 ambiguous; Juice unchanged.
+
 ## 2026-12-03 — CLI wiring
 
 The built modules are wired into the `b0la-hunt3r` command:

@@ -105,3 +105,15 @@ pass; nothing in this note changes a canary verdict. The improvement
 is that `conflicts()` now means one thing, reuse is visible as
 itself, and public objects carry their own label instead of
 inflating the conflict count unexplained.
+
+## Re-measured 2026-12-04 (after the lab reset)
+
+The same rebuild on the restored 50-exchange recordings
+(`labs/rebuild_map.py`): crAPI **111 objects, 27 true conflicts
+(25 on shared-marked IDs), 30 shared objects, 6 ambiguous bare
+IDs**; Juice Shop unchanged at 16 objects, 0 conflicts, 1
+ambiguous ID. The map grew because the fresh databases + re-seed
+created second vehicles and new orders — the shape is the same:
+the remaining conflicts are the public posts/recent feed and the
+same sentinel/embedding artefacts documented above, now with
+more of them shared-marked. Canary checks still all PASS.

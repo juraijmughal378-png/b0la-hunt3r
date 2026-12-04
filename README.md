@@ -27,8 +27,9 @@ Progress so far:
 - **Week 1** — scope guard, identity loader and DESIGN module contracts; the crAPI and Juice Shop labs run natively with two provisioned test accounts (alice / bob) on each.
 - **Week 2, built early** — the **recorder** (per-identity traffic capture; HAR-like export that never contains auth material) and the **ownership map** (object → owner attribution, first-owner-wins, endpoint- and per-field families, shared-object marking, conflicts kept visible for the Oracle).
 - **Off-plan extras** (2026-12-03, from an extra-research session) — the **mass-assignment prober** (property-level authorisation, OWASP API3), **session-value extraction & substitution**, **OpenAPI-spec-driven coverage**, and the **expected-access matrix** with deterministic policy verdicts.
+- **Off-plan extras, day 2** (2026-12-04) — the **excessive data exposure detector** (API3 read side: undeclared and sensitive-named response fields vs the spec), the **passive JWT claim inventory** (claim names/types per identity, cross-identity comparison; no token values ever printed), and the **spec dependency graph** (producer → consumer edges: which operation creates the identifiers another consumes; 22 edges on the crAPI spec). Lab reset the same morning: both lab databases were lost to a VM restart and re-provisioned (`labs/reprovision.py`).
 - **CLI** — the modules are wired into subcommands (below), so the record → map → matrix → verdict flow runs as one command over a Recorder export.
-- **Tests: 103 passing.**
+- **Tests: 130 passing.**
 
 ## Command line
 
@@ -37,6 +38,9 @@ b0la-hunt3r http://127.0.0.1:3000     # scope-check a target (refused if out of 
 b0la-hunt3r validate-config identities.yaml   # check an identities file (names only, never values)
 b0la-hunt3r analyze alice.json bob.json       # ownership map + access matrix + verdicts
 b0la-hunt3r coverage --spec labs/specs/crapi-openapi-spec.json alice.json   # spec coverage
+b0la-hunt3r exposure --spec labs/specs/crapi-openapi-spec.json alice.json bob.json   # excessive data exposure
+b0la-hunt3r jwt-claims labs/identities.lab.yaml   # passive JWT claim inventory (names only)
+b0la-hunt3r depgraph --spec labs/specs/crapi-openapi-spec.json   # producer → consumer edges
 ```
 
 Try the bundled sample on a fresh clone:

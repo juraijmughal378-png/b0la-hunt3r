@@ -154,3 +154,144 @@ def test_coverage_bundled_example(capsys):
     out = capsys.readouterr().out
     assert "operations in spec: 3" in out
     assert "uncovered: 1" in out
+
+
+def test_exposure_fixture(tmp_path, capsys):
+    spec = {
+        "openapi": "3.0.1",
+        "info": {"title": "mini", "version": "1"},
+        "paths": {
+            "/api/things/{id}": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"id": {"type": "integer"}},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    export = [
+        {
+            "identity_label": "alice",
+            "method": "GET",
+            "url": "http://127.0.0.1:3000/api/things/42",
+            "status": 200,
+            "request_body": "",
+            "response_body": '{"id": 42, "password_hash": "abc"}',
+        }
+    ]
+    export_path = tmp_path / "export.json"
+    export_path.write_text(json.dumps(export), encoding="utf-8")
+    assert main(["exposure", "--spec", str(spec_path), str(export_path)]) == 0
+    out = capsys.readouterr().out
+    assert "findings: 2" in out
+    assert "[undeclared_field]" in out
+    assert "[sensitive_field]" in out
+    assert "password_hash" in out
+    # Field paths are printed; values never are.
+    assert "abc" not in out
+
+
+def test_jwt_claims_fixture(tmp_path, capsys):
+    import base64
+
+    def b64(data):
+        raw = json.dumps(data, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    token = f"{b64({'alg': 'RS256'})}.{b64({'sub': '6', 'role': 'user', 'exp': 1})}.sig"
+    config = tmp_path / "identities.yaml"
+    config.write_text(
+        "identities:\n"
+        "  - label: alice\n"
+        "    auth_headers:\n"
+        f"      Authorization: 'Bearer {token}'\n"
+        "  - label: bob\n"
+        "    auth_headers:\n"
+        f"      Authorization: 'Bearer {token}'\n",
+        encoding="utf-8",
+    )
+    assert main(["jwt-claims", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "alg RS256" in out
+    assert "role" in out
+    assert "differing claims: (none)" in out
+    # The token itself is never echoed back.
+    assert token not in out
+    assert "eyJ" not in out
+
+
+def test_depgraph_fixture(tmp_path, capsys):
+    spec = {
+        "openapi": "3.0.1",
+        "info": {"title": "mini", "version": "1"},
+        "paths": {
+            "/api/posts": {
+                "post": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"id": {"type": "string"}},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/posts/{postId}": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"id": {"type": "string"}},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/orphans/{orphanId}": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"id": {"type": "string"}},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        },
+    }
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    assert main(["depgraph", "--spec", str(spec_path)]) == 0
+    out = capsys.readouterr().out
+    assert "edges: 1" in out
+    assert "POST /api/posts --(id)--> GET /api/posts/{postId}" in out
+    assert "unresolved consumers: 1" in out
+    assert "GET /api/orphans/{orphanId}" in out

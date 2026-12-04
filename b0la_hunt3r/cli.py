@@ -11,6 +11,12 @@ into one-command flows:
                                verdicts over recorded traffic
     coverage --spec <spec.json> <export.json> [...]
                                spec coverage of the recordings
+    exposure --spec <spec.json> <export.json> [...]
+                               excessive data exposure in responses
+    jwt-claims <identities.yaml>
+                               passive JWT claim inventory per identity
+    depgraph --spec <spec.json>
+                               producer -> consumer edges from the spec
 
 The mass-assignment prober (`massassign.py`) deliberately has no
 subcommand: it consumes a *recorded* update `Exchange` — method, URL
@@ -26,7 +32,10 @@ from collections import Counter
 from . import __version__
 from .accessmatrix import build_access_matrix, verdicts_for_exchange
 from .coverage import coverage_report, load_spec, spec_operations
+from .depgraph import build_dependency_graph
+from .exposure import scan_exchanges
 from .identities import IdentityConfigError, load_identities
+from .jwtclaims import compare_inventories, inventory_for_identity
 from .models import Exchange
 from .ownership import OwnershipMap
 from .recorder import load_exchanges
@@ -41,7 +50,7 @@ BANNER = r"""
         verification-first BOLA hunter — no finding without proof
 """
 
-_COMMANDS = ("validate-config", "analyze", "coverage")
+_COMMANDS = ("validate-config", "analyze", "coverage", "exposure", "jwt-claims", "depgraph")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,8 +66,9 @@ def _legacy_main(argv: list[str]) -> int:
         prog="b0la-hunt3r",
         description=__doc__,
         epilog=(
-            "subcommands: validate-config, analyze, coverage "
-            "(run `b0la-hunt3r <subcommand> --help` for details)"
+            "subcommands: validate-config, analyze, coverage, exposure, "
+            "jwt-claims, depgraph (run `b0la-hunt3r <subcommand> --help` "
+            "for details)"
         ),
     )
     parser.add_argument(
@@ -70,15 +80,20 @@ def _legacy_main(argv: list[str]) -> int:
     print(BANNER)
     if not args.target:
         print("Status: recorder, ownership map, session values, mass-assignment")
-        print("prober, spec coverage and the access matrix are built and wired")
-        print("into the subcommands below. The cross-identity replay engine")
-        print("lands in Week 3; the Oracle in Week 4 (see DESIGN.md).")
+        print("prober, spec coverage, the access matrix, the exposure")
+        print("detector, the JWT claim inventory and the spec dependency")
+        print("graph are built and wired into the subcommands below. The")
+        print("cross-identity replay engine lands in Week 3; the Oracle in")
+        print("Week 4 (see DESIGN.md).")
         print()
         print("Usage:")
         print("  b0la-hunt3r <target-url>                  scope-check a target")
         print("  b0la-hunt3r validate-config <file>        check an identities file")
         print("  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
         print("  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
+        print("  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
+        print("  b0la-hunt3r jwt-claims <identities.yaml>")
+        print("  b0la-hunt3r depgraph --spec <spec.json>")
         print()
         print("Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
         return 0
@@ -130,6 +145,39 @@ def _command_parser() -> argparse.ArgumentParser:
         "exports", nargs="+", help="Recorder export JSON file(s)"
     )
     coverage.set_defaults(func=_cmd_coverage)
+
+    exposure = subparsers.add_parser(
+        "exposure",
+        help="Scan recorded exports for excessive data exposure: "
+        "response fields the spec never declares, and sensitive-named "
+        "fields. Field paths only — values are never printed.",
+    )
+    exposure.add_argument(
+        "--spec", required=True, help="OpenAPI spec file (JSON or YAML)"
+    )
+    exposure.add_argument(
+        "exports", nargs="+", help="Recorder export JSON file(s)"
+    )
+    exposure.set_defaults(func=_cmd_exposure)
+
+    jwt_claims = subparsers.add_parser(
+        "jwt-claims",
+        help="Passive JWT claim inventory per identity: claim names and "
+        "types only, never values. Compares claim sets across identities.",
+    )
+    jwt_claims.add_argument("file", help="Path to the identities YAML file")
+    jwt_claims.set_defaults(func=_cmd_jwt_claims)
+
+    depgraph = subparsers.add_parser(
+        "depgraph",
+        help="Infer the producer -> consumer dependency graph from an "
+        "OpenAPI spec, and list the parameterised operations no "
+        "producer feeds.",
+    )
+    depgraph.add_argument(
+        "--spec", required=True, help="OpenAPI spec file (JSON or YAML)"
+    )
+    depgraph.set_defaults(func=_cmd_depgraph)
     return parser
 
 
@@ -271,6 +319,108 @@ def _cmd_coverage(args: argparse.Namespace) -> int:
             operation = entry.operation
             suffix = f" ({operation.operation_id})" if operation.operation_id else ""
             print(f"    {operation.method} {operation.path}{suffix}")
+    return 0
+
+
+def _cmd_exposure(args: argparse.Namespace) -> int:
+    try:
+        spec = load_spec(args.spec)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot read spec {args.spec}: {exc}", file=sys.stderr)
+        return 2
+    exchanges = _load_exports(args.exports)
+    if exchanges is None:
+        return 2
+
+    report = scan_exchanges(exchanges, spec)
+    counts = Counter(finding.kind for finding in report.findings)
+    print(f"Exposure scan against {args.spec}")
+    print(
+        f"  exchanges: {len(exchanges)} (scanned {report.scanned}, "
+        f"skipped non-2xx {report.skipped_non_2xx}, "
+        f"skipped non-JSON {report.skipped_non_json})"
+    )
+    print(
+        "  operations without a declared response schema: "
+        f"{len(report.operations_without_schema)}"
+    )
+    for operation in report.operations_without_schema:
+        print(f"    {operation}")
+    print(
+        f"  findings: {len(report.findings)} "
+        f"(undeclared_field {counts.get('undeclared_field', 0)}, "
+        f"sensitive_field {counts.get('sensitive_field', 0)})"
+    )
+    for finding in report.findings:
+        declared = {True: "declared", False: "UNDECLARED", None: "unknown"}[
+            finding.declared
+        ]
+        print(
+            f"  [{finding.kind}] {finding.operation} {finding.field_path} "
+            f"({declared}; seen by {', '.join(finding.identities)}, "
+            f"x{finding.occurrences})"
+        )
+    return 0
+
+
+def _cmd_jwt_claims(args: argparse.Namespace) -> int:
+    try:
+        identities = load_identities(args.file)
+    except IdentityConfigError as exc:
+        print(f"INVALID CONFIG: {exc}", file=sys.stderr)
+        return 2
+    inventories = []
+    for identity in identities:
+        inventory = inventory_for_identity(identity)
+        if inventory is None:
+            print(f"  - {identity.label}: no parseable JWT carried")
+            continue
+        inventories.append(inventory)
+        names = ", ".join(name for name, _ in inventory.claims)
+        print(f"  - {identity.label}: alg {inventory.algorithm or '(none)'}, "
+              f"expiry {'yes' if inventory.has_expiry else 'NO'}")
+        print(f"      claims: {names}")
+        if inventory.authz_claims:
+            print(f"      authorisation-weight claims: {', '.join(inventory.authz_claims)}")
+        if inventory.id_claims:
+            print(f"      identifying claims: {', '.join(inventory.id_claims)}")
+    if len(inventories) >= 2:
+        compared = compare_inventories(inventories)
+        print("  cross-identity comparison:")
+        print(
+            "    differing claims: "
+            + (", ".join(compared["differing_claims"]) or "(none)")
+        )
+        print(
+            "    shared authorisation-weight claims: "
+            + (", ".join(compared["shared_authz_claims"]) or "(none)")
+        )
+        print(
+            "    tokens without expiry: "
+            + (", ".join(compared["no_expiry"]) or "(none)")
+        )
+    print("  (claim names and types only — token values are never printed)")
+    return 0
+
+
+def _cmd_depgraph(args: argparse.Namespace) -> int:
+    try:
+        spec = load_spec(args.spec)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot read spec {args.spec}: {exc}", file=sys.stderr)
+        return 2
+    graph = build_dependency_graph(spec)
+    print(f"Dependency graph for {args.spec}")
+    print(f"  edges: {len(graph.edges)}")
+    for edge in graph.edges:
+        print(
+            f"  {edge.producer.method} {edge.producer.path} "
+            f"--({edge.id_field})--> "
+            f"{edge.consumer.method} {edge.consumer.path}"
+        )
+    print(f"  unresolved consumers: {len(graph.unresolved)}")
+    for operation in graph.unresolved:
+        print(f"    {operation.method} {operation.path}")
     return 0
 
 

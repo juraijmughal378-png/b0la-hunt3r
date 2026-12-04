@@ -286,6 +286,14 @@ response envelope's own `status` field rather than an object
 field — the verdict was unaffected, but the differ/oracle work
 should treat envelope fields with care.
 
+Re-checked 2026-12-04 on the fresh post-reset labs via the saved
+driver `labs/probe_massassign.py` (18 probes per surface: the 17
+defaults + the `UserId` owner-reassignment probe): Juice Shop
+`PUT /api/Addresss/:id` — 18/18 `"not_stored"`; crAPI `PUT
+/community/posts/:id` — 18/18 `"rejected"` (405). Still 0
+stored live; the documented verdicts reproduce exactly on the
+fresh databases.
+
 ### `sessionvalues.py` — session-value extraction & substitution (extra, built 2026-12-03)
 
 Research candidate #2: Burp Auth Analyzer's *parameter
@@ -482,6 +490,150 @@ artefact already documented in
 embedding, bare-ID reuse), not to private data exposure in the
 recordings.
 
+Re-validated 2026-12-04 after the lab reset and workshop repair
+(`labs/validate_access_matrix.py` on the restored 50-exchange
+set): 111 map entries, 178 expectations (89 per identity: 89
+owner, 62 non-owner, 27 shared), 118 verdicts — 113
+"as_expected", 2 "inconclusive" (the same order-creation POSTs),
+3 "policy_violation", all three the known artefacts (the
+`video_id` 0 sentinel, a public post in the recent feed, the
+public product catalogue under bare ID 3). Juice Shop unchanged:
+20 expectations, all 10 exchanges "as_expected".
+
+### `exposure.py` — excessive data exposure detector (extra, built 2026-12-04)
+
+The API3:2023 read side, completing the class `massassign.py`
+covers on the write side. Research trigger: apiguard-cli's
+passive response analysis (see the goal's hidden research notes,
+`bola-extra-research-20261204.md`). Pure and offline: it scans
+`Recorder` exports against the OpenAPI spec — no new requests,
+no values stored or printed (findings name field paths only).
+
+- `scan_exchanges(exchanges: list[Exchange], spec: dict | None) -> ExposureReport`
+  For each 2xx JSON response: resolve the operation with
+  `coverage.operation_for_url`; when the spec declares a
+  response schema for that operation + status, diff the
+  response's field paths against the schema's declared fields
+  (`declared_field_pairs`, following `$ref`s, `allOf` merges,
+  `oneOf`/`anyOf` unions, array items under `[*]`) — every
+  present-but-undeclared field is an `ExposureFinding` of kind
+  `undeclared_field` (`declared=False`). Independently, every
+  field whose name marks it sensitive (`is_sensitive_name` —
+  whole-token matching on snake_case/camelCase tokens, so
+  `author` never trips `auth` and `shipping` never trips `pin`)
+  is a `sensitive_field` finding, with `declared` True when the
+  spec declares it ("exposed by design"), False when it does not,
+  and None when no schema exists to judge by. Without a spec
+  (`spec=None`) only the sensitive-name scan runs. Findings are
+  deduplicated by (operation, field path, kind), tracking the
+  identities that showed the field and the occurrence count.
+  Non-2xx and non-JSON exchanges are counted as skipped, never
+  judged.
+- `ExposureReport` — `findings`, `scanned`, `skipped_non_2xx`,
+  `skipped_non_json`, `operations_without_schema` (operations
+  whose responses the spec does not describe at all).
+
+Validation (2026-12-04, `labs/validate_exposure.py`, offline on
+the saved recordings after the lab reset and the workshop repair;
+50 crAPI exchanges, 10 Juice Shop exchanges): crAPI — 46
+findings (45 `undeclared_field`, 1 `sensitive_field`). The shape
+of the result is spec drift, not a leak: 25 of the 45 undeclared
+fields come from one operation, `GET
+/community/api/v2/community/posts/recent`, whose actual payload
+(pagination fields plus full author objects with email/nickname
+and nested comments) the spec's `Post` schema never declares;
+the workshop list endpoints contribute the same pattern (the
+spec declares no pagination envelope — `count`, `next_offset`,
+`previous_offset` — and no `transaction_id` on order responses).
+The single `sensitive_field` is `[*].pincode` on `GET
+/identity/api/v2/vehicle/vehicles` — and it is *declared*: crAPI's
+own spec requires the pincode in the vehicle representation, so
+the vehicle pincode (a credential-like value) is returned by
+design in a read response. Juice Shop — 0 findings over 10
+exchanges (sensitive-name scan only; no spec on file). Two
+exchanges were skipped as non-2xx and two as non-JSON, both
+counted in the report, never silently dropped.
+
+### `jwtclaims.py` — passive JWT claim inventory (extra, built 2026-12-04)
+
+The in-lane piece of the 2026-12-03 extra-research candidate #8.
+Active JWT forgery stays rejected (credential-attack territory,
+a non-goal). This module only *reads* each identity's own token
+— the token login already issued — and inventories which claims
+it carries.
+
+- `decode_jwt(token: str) -> tuple[dict, dict] | None` — (header,
+  payload) without signature verification (passive inspection of
+  our own token); None for anything that is not a three-segment
+  JSON JWT.
+- `inventory_for_identity(identity: Identity) -> JwtClaimInventory | None`
+  Reads the bearer token from the identity's auth headers or its
+  `token` cookie. Records claim *names* and JSON types only —
+  never values — expanding object-valued claims to dotted paths
+  (`data.role`, `data.email`) so authorisation weight hiding in
+  a nested object is still inventoried. `authz_claims` are the
+  claims carrying authorisation weight (`role`, `scope`,
+  `permissions`, `tenant`, admin flags, matched on the leaf
+  name); `id_claims` identify the subject (`sub`, `user_id`,
+  `id`, `email`, …). Also records the header `alg` and whether
+  the token carries an `exp`.
+- `compare_inventories(inventories) -> dict` — `differing_claims`
+  (present in some identities but not all, or with a different
+  JSON type), `shared_authz_claims`, `no_expiry` (identities
+  whose token carries no `exp`).
+
+Live lab inventories (2026-12-04, via `b0la-hunt3r jwt-claims`):
+crAPI tokens are RS256 with claims `exp`, `iat`, `role`, `sub` —
+`role` is the shared authorisation-weight claim, no claim
+differs between alice and bob, both tokens carry expiry. Juice
+Shop tokens are RS256 with claims `bid`, `data.*`, `iat` and
+**no `exp`** — neither identity's token expires. The `data`
+object embeds the full user record as claims, including claim
+names `data.password` and `data.totpSecret` — the token carries
+the user's password hash and TOTP secret (names only are
+recorded here; values are never read out). That is Juice Shop's
+own design in this lab build, documented as a lab observation,
+not a finding against a live target.
+
+### `depgraph.py` — spec dependency graph (extra, built 2026-12-04)
+
+The apiguard axis from the same research session: infer the
+producer -> consumer graph from the OpenAPI spec so the replay
+engine (Week 3) knows which operation creates the identifiers
+another operation consumes.
+
+- `producer_id_fields(spec: dict, operation: Operation) -> set[str]`
+  The id-like field names an operation's 2xx response declares
+  (leaf names; `posts[*].id` counts as `id`): a name that
+  normalises to `id` or `uuid`, or ends in `id`.
+- `build_dependency_graph(spec: dict) -> DependencyGraph`
+  An edge (producer, consumer, via, id_field) exists when the
+  producer's response declares an id-like field, the consumer's
+  path has a `{param}`, the producer's path starts (segment-wise)
+  with the consumer's path up to its first parameter (the shared
+  collection prefix), and the parameter matches the id field
+  (same normalised name, or a `*id` parameter against `id` /
+  `uuid`). A `GET` list operation counts as a producer — its
+  items are identifiers. `DependencyGraph.unresolved` lists the
+  parameterised operations no producer feeds: identifiers for
+  those must come from recorded traffic, not the spec.
+
+Validation (2026-12-04, `labs/validate_depgraph.py`, crAPI spec):
+**22 edges, 1 unresolved consumer**. The edges cover the
+collections that matter — posts (`POST /community/posts` ->
+`GET /community/posts/{postId}`, plus the recent-list and
+comment routes feeding the same consumer), videos, vehicles
+(the `GET /vehicle/vehicles` list feeding `GET
+/vehicle/{vehicleId}/location` via `uuid`), and orders. The one
+unresolved consumer is `DELETE
+/identity/api/v2/admin/videos/{video_id}`: it lives under the
+`admin` collection prefix while its identifiers come from the
+`user` videos collection, so the spec gives no link — the
+replay engine must learn those ids from traffic. Juice Shop
+ships no spec for its main API (its `swagger.yml` covers only
+the 1-operation B2B `/orders` endpoint), so there is no Juice
+graph to validate.
+
 ## CLI — `cli.py` (built 2026-12-03)
 
 The front end wires the built modules into one-command flows. The
@@ -510,6 +662,24 @@ status summary; a bare target argument is scope-checked through
   `coverage.spec_operations`, and prints `coverage.coverage_report`
   as: operations in spec, covered/uncovered counts, operations
   covered per identity, and the uncovered operations by name.
+- `b0la-hunt3r exposure --spec <openapi.json> <export.json> [...]`
+  Runs `exposure.scan_exchanges` over the exports and prints the
+  scan counts, the operations without a declared response schema,
+  and every finding as (kind, operation, field path, declared
+  status, identities, occurrences). Field paths only — values are
+  never printed.
+- `b0la-hunt3r jwt-claims <identities.yaml>`
+  Loads the file through `identities.load_identities`, builds
+  `jwtclaims.inventory_for_identity` per identity, and prints the
+  algorithm, expiry presence, claim names, authorisation-weight
+  claims and identifying claims, then the cross-identity
+  comparison (differing claims, shared authorisation-weight
+  claims, tokens without expiry). Claim names and types only —
+  token values are never printed.
+- `b0la-hunt3r depgraph --spec <openapi.json>`
+  Runs `depgraph.build_dependency_graph` over the spec and prints
+  every producer -> consumer edge (with the id field that links
+  them) and the parameterised operations no producer feeds.
 
 The mass-assignment prober has **no** subcommand, deliberately:
 `MassAssignProber.probe` consumes a *recorded* update `Exchange` —
