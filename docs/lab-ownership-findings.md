@@ -117,3 +117,31 @@ created second vehicles and new orders — the shape is the same:
 the remaining conflicts are the public posts/recent feed and the
 same sentinel/embedding artefacts documented above, now with
 more of them shared-marked. Canary checks still all PASS.
+
+
+## Update 2026-12-04 (afternoon) — representation-tolerant shared marking
+
+Item 3 above is now partly addressed. Shared marking additionally
+fires when two identities' fetches of the same (family, ID) carry
+**exactly equal core projections** — the containing object
+flattened to scalar leaves, volatile bookkeeping fields
+(timestamps, counters) removed, lists not descended (see
+DESIGN.md, ownership contract). The rule is equality, not subset:
+a subset variant was built and rejected the same day, because a
+server stripping a private field for a non-owner produces a
+subset shape, and the sample export's genuine leak was
+reclassified by it.
+
+Re-measured on the same saved recordings
+(`labs/validate_access_matrix.py`): crAPI shared objects
+**32 -> 33**, `policy_violation` verdicts **3 -> 2**,
+`as_expected` 106 -> 107, expectations unchanged at 172. The
+resolved verdict is the `posts/recent` post token
+(`LWqdNCx7kjfWsDSHoqx2TJ`) — alice's own public post, whose list
+representation changed between the two identities' fetches (a
+comment added; timestamps serialised at different precision).
+The two remaining verdicts are the other documented artefact
+classes — the dashboard `video_id` 0 sentinel and the workshop
+product catalogue under the reused bare ID 3 — which the
+per-family core rule does not (and should not) touch. Juice Shop
+unchanged: 16 objects, 20 expectations, all `as_expected`.

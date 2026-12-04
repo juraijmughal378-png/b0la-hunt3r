@@ -365,3 +365,106 @@ def test_shared_object_inside_differing_list_responses():
     # identical post slice, so it is marked shared as well.
     assert omap.conflicts() == [("9", "alice", "bob"), ("3", "alice", "bob")]
     assert omap.is_shared("3") is True
+
+
+def test_shared_when_list_representations_differ_in_volatile_fields():
+    """The crAPI posts/recent case: the same public post appears in
+    both identities' list responses, but the containing objects are
+    not identical — a counter moved and a timestamp differs — so the
+    identical-content rule cannot fire. The core projections agree
+    (volatile fields removed), so the post is marked shared."""
+    omap = OwnershipMap()
+    url = "http://127.0.0.1:8888/community/posts/recent"
+    omap.observe(_exchange(
+        label="alice", url=url,
+        response_body='{"posts": [{"id": 9, "title": "t", "content": "c",'
+                      ' "author_id": 3, "comment_count": 1,'
+                      ' "updated_at": "2026-12-01T10:00:00Z"}]}',
+    ))
+    omap.observe(_exchange(
+        label="bob", url=url,
+        response_body='{"posts": [{"id": 9, "title": "t", "content": "c",'
+                      ' "author_id": 3, "comment_count": 4,'
+                      ' "updated_at": "2026-12-03T09:30:00Z"}]}',
+    ))
+    assert omap.is_shared("9") is True
+
+
+def test_shared_when_representations_nest_differently():
+    """One identity's list nests the author reference as an object;
+    the other's flattens it to `author_id`. Path normalisation
+    lands the nested `author.id` on the same key as the flat
+    `author_id`, so the scalar cores are equal and the post is
+    marked shared."""
+    omap = OwnershipMap()
+    url = "http://127.0.0.1:8888/community/posts/recent"
+    omap.observe(_exchange(
+        label="alice", url=url,
+        response_body='{"posts": [{"id": 9, "title": "t", "content": "c",'
+                      ' "author": {"id": 3}}]}',
+    ))
+    omap.observe(_exchange(
+        label="bob", url=url,
+        response_body='{"posts": [{"id": 9, "title": "t", "content": "c",'
+                      ' "author_id": 3}]}',
+    ))
+    assert omap.is_shared("9") is True
+
+
+def test_not_shared_when_representation_strips_a_field():
+    """A thinner representation is NOT sharing evidence: a server
+    that strips a private field (here `owner_email`) when answering
+    a non-owner produces exactly this shape, and marking it shared
+    would reclassify a genuine leak as public content. The cores
+    differ, so no mark — the sample export's policy-violation demo
+    depends on this."""
+    omap = OwnershipMap()
+    url = "http://127.0.0.1:3000/api/things/42"
+    omap.observe(_exchange(
+        label="alice", url=url,
+        response_body='{"id": 42, "name": "alice-thing",'
+                      ' "secret": "a-secret",'
+                      ' "owner_email": "alice@example.com"}',
+    ))
+    omap.observe(_exchange(
+        label="bob", url=url,
+        response_body='{"id": 42, "name": "alice-thing",'
+                      ' "secret": "a-secret"}',
+    ))
+    assert omap.is_shared("42") is False
+
+
+def test_not_shared_when_core_fields_contradict():
+    """Same ID, same family, but a core scalar differs — genuinely
+    different content per identity, not a representation change."""
+    omap = OwnershipMap()
+    url = "http://127.0.0.1:8888/community/posts/recent"
+    omap.observe(_exchange(
+        label="alice", url=url,
+        response_body='{"posts": [{"id": 9, "title": "alice draft",'
+                      ' "content": "c", "author_id": 3}]}',
+    ))
+    omap.observe(_exchange(
+        label="bob", url=url,
+        response_body='{"posts": [{"id": 9, "title": "bob other",'
+                      ' "content": "c", "author_id": 3}]}',
+    ))
+    assert omap.is_shared("9") is False
+
+
+def test_not_shared_when_object_core_too_thin():
+    """An object whose only other scalar is itself an ID field has
+    no core projection: even near-identical slices (differing only
+    in a nested field) must not be marked shared on so little
+    evidence."""
+    omap = OwnershipMap()
+    url = "http://127.0.0.1:8888/api/things"
+    omap.observe(_exchange(
+        label="alice", url=url,
+        response_body='{"things": [{"id": 5, "owner_id": 7, "meta": {"a": 1}}]}',
+    ))
+    omap.observe(_exchange(
+        label="bob", url=url,
+        response_body='{"things": [{"id": 5, "owner_id": 7, "meta": {"a": 2}}]}',
+    ))
+    assert omap.is_shared("5") is False

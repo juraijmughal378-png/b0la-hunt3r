@@ -33,10 +33,26 @@ class ObjectRef:
     `content_hash` fingerprints the object's own content as seen in
     this exchange — the response body for a path ID, the containing
     JSON object for a body ID — and feeds shared-object detection.
+
+    `core_projection` is the representation-tolerant companion
+    fingerprint (body IDs only): the containing object flattened
+    to its scalar leaves, keyed by normalised field path, with
+    volatile bookkeeping fields (timestamps, counters) removed.
+    Two representations of one public object — a list view and a
+    detail view — nest differently and carry different
+    bookkeeping, but their scalar cores are *equal*. Equality is
+    the whole rule: a representation that merely carries *less*
+    (a server stripping a private field for a non-owner) must not
+    match, or a genuine leak would be reclassified as public.
+    It is None when the object carries fewer than two non-ID
+    scalar leaves, so a bare `{id: …}` slice can never be matched
+    on the ID alone. Stored as a sorted tuple of (path, value)
+    pairs.
     """
     object_id: str
     family: str
     content_hash: str | None = None
+    core_projection: tuple[tuple[str, object], ...] | None = None
 
 
 @dataclass
@@ -237,3 +253,62 @@ class AccessVerdict:
     expected: str
     verdict: str
     detail: str = ""
+
+
+@dataclass
+class IdFamilyProfile:
+    """The identifier-format profile of one endpoint family, built
+    from the object IDs the ownership map observed there (see
+    `idanalysis.profile_families`).
+
+    `kind` is the family's dominant ID shape: "sequential" (pure
+    integers whose observed span is dense — the next ID is
+    guessable by counting), "uuid", "hex", "token" (long
+    alphanumeric), "numeric" (integers, but too sparse or too few
+    to call sequential), "short" (brief alphanumeric strings) or
+    "mixed" (no shape covers a majority). `predictable` is True
+    only for "sequential": the one class where an attacker who has
+    seen a few IDs can enumerate the rest without any other leak —
+    which is prioritisation context for the analyst, never a
+    finding by itself (a sequential ID behind a working ownership
+    check is fine; behind a broken one it is the whole attack).
+    `entropy_bits` is a rough per-character Shannon estimate times
+    the typical length, for the non-sequential kinds.
+    """
+
+    family: str
+    count: int
+    kind: str
+    predictable: bool
+    min_id: str = ""
+    max_id: str = ""
+    sample: tuple[str, ...] = ()
+    entropy_bits: float = 0.0
+    note: str = ""
+
+
+@dataclass
+class OperationSecurity:
+    """One operation's declared-authentication state in an OpenAPI
+    spec (see `specsecurity.spec_security_inventory`).
+
+    `state` is one of:
+    - "secured"    — the operation declares its own `security`
+                     requirement; `schemes` names the schemes in
+                     its first requirement alternative.
+    - "public"     — the operation declares `security: []`, an
+                     explicit opt-out: no authentication, on
+                     purpose, in writing.
+    - "global"     — the operation declares nothing and inherits
+                     the spec's top-level `security` requirement.
+    - "undeclared" — neither the operation nor the spec declares
+                     anything: whether the endpoint checks auth is
+                     simply not written down — the spec's blind
+                     spot, and the first place to look with
+                     recorded traffic.
+    """
+
+    method: str
+    path: str
+    state: str
+    schemes: tuple[str, ...] = ()

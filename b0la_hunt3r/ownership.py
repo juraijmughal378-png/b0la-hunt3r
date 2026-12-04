@@ -46,11 +46,21 @@ fetch the same (family, ID) with a GET and receive identical content
 for that object — the response body for a path ID, the containing
 JSON object for a body-extracted ID — the object is public/shared
 content — both identities were *supposed* to read it — not private
-evidence. Such objects are queryable via `is_shared` /
-`shared_objects` so evidence logic can exclude them. (A conflict is
-still recorded for them: first-owner-wins is unchanged. Shared
-marking is the separate signal that says "this conflict is a public
-object, not a map error and not a BOLA target".)
+evidence. Since 2026-12-04 a second, representation-tolerant rule
+runs alongside: when the containing objects are not identical but
+their *core projections* agree — scalar fields only, volatile
+bookkeeping fields (timestamps, counters) removed, at least two
+non-ID scalar fields required — the object is also marked shared.
+That is the list-view/detail-view case: one public object, two
+shapes. The loosening is conservative in the direction that
+matters — it can only reclassify objects *both* identities already
+received in their own traffic; an object only one identity ever
+fetched can never be marked. Such objects are queryable via
+`is_shared` / `shared_objects` so evidence logic can exclude them.
+(A conflict is still recorded for them: first-owner-wins is
+unchanged. Shared marking is the separate signal that says "this
+conflict is a public object, not a map error and not a BOLA
+target".)
 """
 from __future__ import annotations
 
@@ -81,6 +91,61 @@ def _content_digest(value: object) -> str:
     """Stable fingerprint of a parsed JSON value (key order aside)."""
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_volatile_key(key: str) -> bool:
+    """Bookkeeping fields whose values legitimately change between
+    two fetches of the same object: timestamps (`*_at`, `timestamp`)
+    and counters (`*_count`, `count`, `views`, `likes`, …). The key
+    is normalised to snake_case first, so camelCase spellings
+    (`CreatedAt`, `commentCount`) are caught as well."""
+    snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()
+    return (
+        snake.endswith("_at")
+        or snake.endswith("_count")
+        or snake in {"timestamp", "count", "views", "likes", "downloads"}
+    )
+
+
+def _core_projection(
+    container: dict, depth: int = 0
+) -> tuple[tuple[str, object], ...] | None:
+    """Representation-tolerant core of a containing object: its
+    scalar leaves flattened to (normalised path, value) pairs,
+    sorted by path. Nested objects are walked (depth-limited) and
+    their leaves keyed by path with `.` normalised to `_`, so a
+    nested `author.id` and a flat `author_id` land on the same key;
+    lists are not descended into (their contents vary most between
+    representations); volatile bookkeeping leaves (timestamps,
+    counters — see `_is_volatile_key`) are dropped.
+
+    Returns None when fewer than two non-ID scalar leaves survive:
+    an object that is only `{id: …, one field}` has no core worth
+    matching, and an ID alone must never be the match."""
+    leaves: dict[str, object] = {}
+    id_paths: set[str] = set()
+
+    def walk(value: object, path: str, key: str, level: int) -> None:
+        if isinstance(value, dict) and level <= 4:
+            for child_key, item in value.items():
+                child = f"{path}_{child_key}" if path else child_key
+                walk(item, child, child_key, level + 1)
+        elif value is None or isinstance(value, (str, int, float, bool)):
+            if not path or _is_volatile_key(key):
+                return
+            leaves[path] = value
+            if key.lower() == "id" or key.lower().endswith("_id"):
+                id_paths.add(path)
+
+    walk(container, "", "", 0)
+    non_id = {
+        path: value
+        for path, value in leaves.items()
+        if path not in id_paths
+    }
+    if len(non_id) < 2:
+        return None
+    return tuple(sorted(leaves.items()))
 
 
 def _ids_from_json(
@@ -154,7 +219,12 @@ def extract_object_refs(exchange: Exchange) -> list[ObjectRef]:
                 if container is not None
                 else body_digest
             )
-            refs.append(ObjectRef(object_id, family, digest))
+            core = (
+                _core_projection(container)
+                if container is not None
+                else None
+            )
+            refs.append(ObjectRef(object_id, family, digest, core))
 
     seen: set[tuple[str, str]] = set()
     result: list[ObjectRef] = []
@@ -224,6 +294,11 @@ class OwnershipMap:
         # (object_id, family) -> {identity_label: content fingerprint
         # of the object as that identity received it in a 2xx GET}.
         self._fetch_hashes: dict[tuple[str, str], dict[str, str]] = {}
+        # Same shape, for the representation-tolerant core
+        # projections (see `ObjectRef.core_projection`).
+        self._fetch_cores: dict[
+            tuple[str, str], dict[str, tuple[tuple[str, object], ...]]
+        ] = {}
         self._shared: set[tuple[str, str]] = set()
 
     def observe(self, exchange: Exchange) -> list[OwnedObject]:
@@ -258,6 +333,13 @@ class OwnershipMap:
                         exchange.identity_label,
                         ref.content_hash,
                     )
+                if ref.core_projection is not None:
+                    self._note_core_fetch(
+                        ref.object_id,
+                        ref.family,
+                        exchange.identity_label,
+                        ref.core_projection,
+                    )
         return learned
 
     def _note_fetch(
@@ -272,6 +354,30 @@ class OwnershipMap:
         per_identity[identity_label] = digest
         for other_label, other_digest in per_identity.items():
             if other_label != identity_label and other_digest == digest:
+                self._shared.add(key)
+                return
+
+    def _note_core_fetch(
+        self,
+        object_id: str,
+        family: str,
+        identity_label: str,
+        core: tuple[tuple[str, object], ...],
+    ) -> None:
+        """Record the core projection of (family, object_id) as
+        `identity_label` received it; mark the object shared when a
+        *different* identity's core for the same (family, ID) is
+        exactly equal — the two representations differ in nesting,
+        list-valued fields, counters or timestamps, but their
+        scalar cores are the same object. A core that merely
+        carries *less* does not match: a server stripping a
+        private field for a non-owner produces exactly that shape,
+        and it must stay unmarked."""
+        key = (object_id, family)
+        per_identity = self._fetch_cores.setdefault(key, {})
+        per_identity[identity_label] = core
+        for other_label, other_core in per_identity.items():
+            if other_label != identity_label and other_core == core:
                 self._shared.add(key)
                 return
 
@@ -363,6 +469,13 @@ class OwnershipMap:
         """Every known object, in first-seen order."""
         return list(self._objects.values())
 
+    def families(self) -> dict[str, list[str]]:
+        """Endpoint family -> the object IDs observed in it, sorted."""
+        grouped: dict[str, list[str]] = {}
+        for object_id, family in self._objects:
+            grouped.setdefault(family, []).append(object_id)
+        return {family: sorted(ids) for family, ids in grouped.items()}
+
     def conflicts(self) -> list[tuple[str, str, str]]:
         """(object_id, kept_owner_label, rejected_owner_label) for every
         *true* ownership conflict seen so far: the same object ID
@@ -400,8 +513,11 @@ class OwnershipMap:
         """True when the object was fetched by two different
         identities (2xx GET) with identical content for that object —
         the response body for a path ID, the containing JSON object
-        for a body-extracted ID — i.e. public/shared content, not one
-        identity's private object.
+        for a body-extracted ID — or, for body-extracted IDs, with
+        differing representations whose core projections are exactly
+        equal (see `ObjectRef.core_projection`). Either
+        way it is public/shared
+        content, not one identity's private object.
 
         With `endpoint` given, only that endpoint's family counts
         (including its per-field body families); without it, any
