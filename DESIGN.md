@@ -498,7 +498,15 @@ owner, 62 non-owner, 27 shared), 118 verdicts — 113
 3 "policy_violation", all three the known artefacts (the
 `video_id` 0 sentinel, a public post in the recent feed, the
 public product catalogue under bare ID 3). Juice Shop unchanged:
-20 expectations, all 10 exchanges "as_expected".
+20 expectations, all 10 exchanges "as_expected". Re-run again
+the same day after a second VM replacement wiped the lab a
+second time (102 map entries, 172 expectations): 106
+"as_expected", 6 "inconclusive", 3 "policy_violation" (the same
+three artefacts). The 4 extra "inconclusive" verdicts are the
+bare vehicle row ids 1 and 6 in the vehicles list, seen by both
+identities — the map holds those ids under several families, so
+the matrix honestly reports no expectation for the pair instead
+of inventing one.
 
 ### `exposure.py` — excessive data exposure detector (extra, built 2026-12-04)
 
