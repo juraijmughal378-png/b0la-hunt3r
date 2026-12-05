@@ -1,0 +1,734 @@
+// Package ownership is the ownership map: which identity owns
+// which object (Go port).
+//
+// The map learns from recorded exchanges: every object ID an
+// identity is seen touching is attributed to that identity, first
+// owner wins. An ID later seen under a different identity is a
+// conflict — the original owner is kept and the conflict stays
+// visible via Conflicts, because the Oracle treats conflicted
+// objects as unusable evidence (they are often shared or public
+// objects, not BOLA targets).
+//
+// Objects are keyed by (object ID, endpoint family), not by bare
+// ID: some apps (Juice Shop) reuse the same numeric ID in several
+// tables — alice's address 7, alice's card 7 and bob's basket 7 are
+// three different objects that a bare-ID map cannot tell apart
+// (verified live, 2026-12-03). The endpoint family is the source
+// endpoint with concrete IDs normalised away, so the same route for
+// different objects shares a family. OwnerOf remains a bare-ID
+// lookup and is only meaningful when the ID is unambiguous;
+// OwnerOfAt resolves an ID within one endpoint's family.
+//
+// A conflict is narrow: the same (family, ID) claimed by two
+// identities — one attribution must be wrong. The same bare ID
+// claimed by different identities in different families is
+// cross-collection ID reuse, not a conflict: each (family, ID)
+// attribution is sound, but the bare ID is ambiguous and OwnerOf
+// cannot be trusted for it. Conflicts reports only true conflicts;
+// AmbiguousIDs reports the reuse.
+//
+// IDs extracted from a JSON body are keyed more finely than path
+// IDs: their family is the endpoint family plus the field path the
+// ID was found at (ExtractObjectRefs), e.g.
+// `vehicle/vehicles#vehicles.id` vs
+// `vehicle/vehicles#vehicles.owner_id`. Route-level families alone
+// were too coarse for body IDs — list responses nest many kinds of
+// sub-object IDs whose small integer values collided inside the
+// single list family and produced false conflicts (19 in the
+// 2026-12-03 crAPI lab map; see docs/lab-ownership-findings.md).
+// Path-segment IDs keep the plain endpoint family: the route itself
+// names their kind.
+//
+// The map also marks shared objects: when two different identities
+// fetch the same (family, ID) with a GET and receive identical
+// content for that object — the response body for a path ID, the
+// containing JSON object for a body-extracted ID — the object is
+// public/shared content, not private evidence. Since 2026-12-04 a
+// second, representation-tolerant rule runs alongside: when the
+// containing objects are not identical but their core projections
+// agree — scalar fields only, volatile bookkeeping fields
+// (timestamps, counters) removed, at least two non-ID scalar fields
+// required — the object is also marked shared. That is the
+// list-view/detail-view case: one public object, two shapes. The
+// loosening is conservative in the direction that matters — it can
+// only reclassify objects both identities already received in
+// their own traffic; an object only one identity ever fetched can
+// never be marked. Such objects are queryable via IsShared /
+// SharedObjects so evidence logic can exclude them. (A conflict is
+// still recorded for them: first-owner-wins is unchanged. Shared
+// marking is the separate signal that says "this conflict is a
+// public object, not a map error and not a BOLA target".)
+//
+// Mirrors b0la_hunt3r/ownership.py.
+package ownership
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+var (
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+	camelSplit = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+)
+
+func isIDShaped(segment string) bool {
+	return numericRe.MatchString(segment) ||
+		uuidRe.MatchString(segment) ||
+		objectIDRe.MatchString(segment)
+}
+
+// contentDigest is a stable fingerprint of a parsed JSON value
+// (key order aside).
+func contentDigest(value any) string {
+	canonical, err := jsonx.Canonical(value)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:])
+}
+
+// isVolatileKey reports whether a field name is bookkeeping whose
+// value legitimately changes between two fetches of the same
+// object: timestamps (*_at, timestamp) and counters (*_count,
+// count, views, likes, …). The key is normalised to snake_case
+// first, so camelCase spellings (CreatedAt, commentCount) are
+// caught as well.
+func isVolatileKey(key string) bool {
+	snake := strings.ToLower(camelSplit.ReplaceAllString(key, "${1}_${2}"))
+	return strings.HasSuffix(snake, "_at") ||
+		strings.HasSuffix(snake, "_count") ||
+		snake == "timestamp" || snake == "count" ||
+		snake == "views" || snake == "likes" || snake == "downloads"
+}
+
+// coreProjection is the representation-tolerant core of a
+// containing object: its scalar leaves flattened to (normalised
+// path, value) pairs, sorted by path. Nested objects are walked
+// (depth-limited) and their leaves keyed by path with "." normalised
+// to "_", so a nested `author.id` and a flat `author_id` land on
+// the same key; lists are not descended into (their contents vary
+// most between representations); volatile bookkeeping leaves
+// (timestamps, counters) are dropped.
+//
+// It returns nil when fewer than two non-ID scalar leaves survive:
+// an object that is only `{id: …, one field}` has no core worth
+// matching, and an ID alone must never be the match.
+func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
+	leaves := make(map[string]any)
+	idPaths := make(map[string]bool)
+
+	var walk func(value any, path, key string, level int)
+	walk = func(value any, path, key string, level int) {
+		if obj, ok := value.(*jsonx.Object); ok && level <= 4 {
+			for _, childKey := range obj.Keys {
+				child := childKey
+				if path != "" {
+					child = path + "_" + childKey
+				}
+				walk(obj.Values[childKey], child, childKey, level+1)
+			}
+			return
+		}
+		switch value.(type) {
+		case nil, string, json.Number, float64, bool:
+			// scalar leaf
+		default:
+			return // lists (and anything else) are not descended into
+		}
+		if path == "" || isVolatileKey(key) {
+			return
+		}
+		leaves[path] = value
+		lowered := strings.ToLower(key)
+		if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+			idPaths[path] = true
+		}
+	}
+
+	walk(container, "", "", 0)
+	nonID := 0
+	for path := range leaves {
+		if !idPaths[path] {
+			nonID++
+		}
+	}
+	if nonID < 2 {
+		return nil
+	}
+	paths := make([]string, 0, len(leaves))
+	for path := range leaves {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	out := make([]models.CoreProjectionPair, 0, len(paths))
+	for _, path := range paths {
+		out = append(out, models.CoreProjectionPair{Path: path, Value: leaves[path]})
+	}
+	return out
+}
+
+// scalarEqual compares two JSON scalar values the way Python does:
+// numbers compare numerically (7 == 7.0), everything else by
+// strict equality.
+func scalarEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	an, aIsNum := a.(json.Number)
+	bn, bIsNum := b.(json.Number)
+	if aIsNum && bIsNum {
+		return numbersEqual(an, bn)
+	}
+	if aIsNum || bIsNum {
+		return false
+	}
+	return a == b
+}
+
+// numbersEqual compares two JSON numbers numerically.
+func numbersEqual(a, b json.Number) bool {
+	ai, aErr := strconv.ParseInt(a.String(), 10, 64)
+	bi, bErr := strconv.ParseInt(b.String(), 10, 64)
+	if aErr == nil && bErr == nil {
+		return ai == bi
+	}
+	af, aErr := strconv.ParseFloat(a.String(), 64)
+	bf, bErr := strconv.ParseFloat(b.String(), 64)
+	if aErr == nil && bErr == nil {
+		return af == bf
+	}
+	return a.String() == b.String()
+}
+
+// coreEqual reports whether two core projections are exactly equal
+// (same paths, same scalar values). A core that merely carries
+// less does not match.
+func coreEqual(a, b []models.CoreProjectionPair) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path || !scalarEqual(a[i].Value, b[i].Value) {
+			return false
+		}
+	}
+	return true
+}
+
+// idTriple is one (ID candidate, field path, containing object)
+// collected from a parsed JSON value.
+type idTriple struct {
+	id        string
+	fieldPath string
+	container *jsonx.Object
+}
+
+// idsFromJSON collects (ID candidate, field path, containing
+// object) triples from a parsed JSON value, in walk order. The
+// field path is the dot-joined chain of object keys leading to
+// the ID (owner.user_id, items.order_id); list items keep the path
+// of the list itself, so every element of one list shares a field
+// path. The containing object is the innermost dict holding the
+// ID — the object the ID names — and fingerprints its content.
+func idsFromJSON(value any, path string, container *jsonx.Object, out *[]idTriple) {
+	switch v := value.(type) {
+	case *jsonx.Object:
+		for _, key := range v.Keys {
+			item := v.Values[key]
+			childPath := key
+			if path != "" {
+				childPath = path + "." + key
+			}
+			lowered := strings.ToLower(key)
+			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+				if idStr, ok := idString(item); ok && idStr != "" {
+					*out = append(*out, idTriple{idStr, childPath, v})
+				}
+			}
+			idsFromJSON(item, childPath, v, out)
+		}
+	case []any:
+		for _, item := range v {
+			idsFromJSON(item, path, container, out)
+		}
+	case string:
+		if uuidRe.MatchString(v) {
+			*out = append(*out, idTriple{v, path, container})
+		}
+	}
+}
+
+// idString renders a JSON value as an ID candidate when it is a
+// string or an integer (Python: isinstance(item, (str, int))).
+func idString(value any) (string, bool) {
+	switch v := value.(type) {
+	case string:
+		return v, true
+	case json.Number:
+		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			return v.String(), true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// idsFromBody collects ID triples from a JSON body; a non-JSON or
+// empty body yields none.
+func idsFromBody(body string, out *[]idTriple) {
+	if body == "" {
+		return
+	}
+	parsed, err := jsonx.Parse([]byte(body))
+	if err != nil {
+		return
+	}
+	idsFromJSON(parsed, "", nil, out)
+}
+
+// ExtractObjectRefs returns candidate object IDs from one
+// exchange, each with its family and a fingerprint of the object's
+// content, deduplicated by (ID, family) in first-seen order:
+// ID-shaped URL path segments (endpoint family; content = the
+// response body), then JSON request-body IDs, then JSON
+// response-body IDs (endpoint family + "#" + field path; content =
+// the containing JSON object).
+func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
+	endpoint := exchange.Method + " " + exchange.URL
+	baseFamily := EndpointFamily(endpoint, "")
+	responseDigest := sha256Hex(exchange.ResponseBody)
+	refs := []models.ObjectRef{}
+	parsedURL, err := url.Parse(exchange.URL)
+	path := ""
+	if err == nil {
+		path = parsedURL.Path
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment != "" && isIDShaped(segment) {
+			refs = append(refs, models.ObjectRef{
+				ObjectID:    segment,
+				Family:      EndpointFamily(endpoint, segment),
+				ContentHash: responseDigest,
+			})
+		}
+	}
+	for _, body := range []string{exchange.RequestBody, exchange.ResponseBody} {
+		var triples []idTriple
+		idsFromBody(body, &triples)
+		bodyDigest := sha256Hex(body)
+		for _, triple := range triples {
+			family := baseFamily
+			if triple.fieldPath != "" {
+				family = baseFamily + "#" + triple.fieldPath
+			}
+			digest := bodyDigest
+			var core []models.CoreProjectionPair
+			if triple.container != nil {
+				digest = contentDigest(triple.container)
+				core = coreProjection(triple.container)
+			}
+			refs = append(refs, models.ObjectRef{
+				ObjectID:       triple.id,
+				Family:         family,
+				ContentHash:    digest,
+				CoreProjection: core,
+			})
+		}
+	}
+	seen := make(map[[2]string]bool)
+	result := []models.ObjectRef{}
+	for _, ref := range refs {
+		key := [2]string{ref.ObjectID, ref.Family}
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, ref)
+		}
+	}
+	return result
+}
+
+// ExtractObjectIDs returns candidate object IDs from one exchange,
+// deduplicated, first-seen order: ID-shaped URL path segments,
+// then JSON request-body IDs, then JSON response-body IDs.
+func ExtractObjectIDs(exchange models.Exchange) []string {
+	seen := make(map[string]bool)
+	result := []string{}
+	for _, ref := range ExtractObjectRefs(exchange) {
+		if !seen[ref.ObjectID] {
+			seen[ref.ObjectID] = true
+			result = append(result, ref.ObjectID)
+		}
+	}
+	return result
+}
+
+// EndpointFamily normalises an endpoint ("<METHOD> <url>") to its
+// route family: the URL path with every ID-shaped segment (and the
+// segment equal to objectID, when given) replaced by "{id}". Two
+// calls to the same route for different objects share a family.
+func EndpointFamily(endpoint, objectID string) string {
+	raw := endpoint
+	if i := strings.Index(raw, " "); i >= 0 {
+		raw = raw[i+1:]
+	}
+	parsed, err := url.Parse(raw)
+	path := ""
+	if err == nil {
+		path = parsed.Path
+	}
+	parts := []string{}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "" {
+			continue
+		}
+		if segment == objectID || isIDShaped(segment) || len(segment) >= 20 {
+			parts = append(parts, "{id}")
+		} else {
+			parts = append(parts, segment)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// conflict is one true ownership conflict: (objectID, keptOwner,
+// rejectedOwner).
+type conflict struct {
+	ObjectID      string
+	KeptOwner     string
+	RejectedOwner string
+}
+
+// OwnershipMap is an (object ID, endpoint family) -> owning
+// identity map, learned from exchanges.
+//
+// First owner wins within a family: an ID attributed to one
+// identity in a family is never silently re-attributed to
+// another. A second identity claiming the same (family, ID) is a
+// conflict and is recorded as one. The same bare ID claimed by
+// different identities in different families is cross-collection
+// reuse — both attributions are kept, no conflict is recorded,
+// and the reuse is visible via AmbiguousIDs.
+//
+// Body-extracted IDs live in per-field families (endpoint family
+// + "#" + field path, see ExtractObjectRefs), so nested IDs of
+// different kinds in one response do not collide.
+//
+// Independently of ownership, the map tracks GET fetches: when two
+// identities fetch the same (family, ID) and receive identical
+// content for that object, the object is marked shared (public
+// content) and can be queried with IsShared / SharedObjects.
+type OwnershipMap struct {
+	objects     map[[2]string]models.OwnedObject
+	order       [][2]string
+	conflicts   []conflict
+	fetchHashes map[[2]string]map[string]string
+	fetchCores  map[[2]string]map[string][]models.CoreProjectionPair
+	shared      map[[2]string]bool
+}
+
+// NewOwnershipMap returns an empty ownership map.
+func NewOwnershipMap() *OwnershipMap {
+	return &OwnershipMap{
+		objects:     make(map[[2]string]models.OwnedObject),
+		fetchHashes: make(map[[2]string]map[string]string),
+		fetchCores:  make(map[[2]string]map[string][]models.CoreProjectionPair),
+		shared:      make(map[[2]string]bool),
+	}
+}
+
+// Observe learns from one exchange; it returns only newly learned
+// objects.
+//
+// Every extracted ID is attributed to exchange.IdentityLabel
+// unless it is already owned by someone else in the same family —
+// that is a conflict and the first owner is kept. Path IDs are
+// claimed in the endpoint family, body IDs in their per-field
+// family.
+//
+// For a 2xx GET, the exchange also feeds shared-object detection:
+// if another identity previously fetched the same (family, ID)
+// and received identical content for that object, the object is
+// marked shared (see IsShared).
+func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
+	endpoint := exchange.Method + " " + exchange.URL
+	refs := ExtractObjectRefs(exchange)
+	learned := []models.OwnedObject{}
+	for _, ref := range refs {
+		if obj, ok := m.claimInFamily(ref.ObjectID, exchange.IdentityLabel, ref.Family, endpoint, nil); ok {
+			learned = append(learned, obj)
+		}
+	}
+	if strings.ToUpper(exchange.Method) == "GET" && exchange.Status >= 200 && exchange.Status < 300 {
+		for _, ref := range refs {
+			if ref.ContentHash != "" {
+				m.noteFetch(ref.ObjectID, ref.Family, exchange.IdentityLabel, ref.ContentHash)
+			}
+			if ref.CoreProjection != nil {
+				m.noteCoreFetch(ref.ObjectID, ref.Family, exchange.IdentityLabel, ref.CoreProjection)
+			}
+		}
+	}
+	return learned
+}
+
+// noteFetch records that identityLabel fetched (family, objectID)
+// and received content hashing to digest; it marks the object
+// shared when a different identity received identical content
+// for the same (family, ID).
+func (m *OwnershipMap) noteFetch(objectID, family, identityLabel, digest string) {
+	key := [2]string{objectID, family}
+	perIdentity := m.fetchHashes[key]
+	if perIdentity == nil {
+		perIdentity = make(map[string]string)
+		m.fetchHashes[key] = perIdentity
+	}
+	perIdentity[identityLabel] = digest
+	for otherLabel, otherDigest := range perIdentity {
+		if otherLabel != identityLabel && otherDigest == digest {
+			m.shared[key] = true
+			return
+		}
+	}
+}
+
+// noteCoreFetch records the core projection of (family, objectID)
+// as identityLabel received it; it marks the object shared when a
+// different identity's core for the same (family, ID) is exactly
+// equal — the two representations differ in nesting, list-valued
+// fields, counters or timestamps, but their scalar cores are the
+// same object. A core that merely carries less does not match: a
+// server stripping a private field for a non-owner produces
+// exactly that shape, and it must stay unmarked.
+func (m *OwnershipMap) noteCoreFetch(objectID, family, identityLabel string, core []models.CoreProjectionPair) {
+	key := [2]string{objectID, family}
+	perIdentity := m.fetchCores[key]
+	if perIdentity == nil {
+		perIdentity = make(map[string][]models.CoreProjectionPair)
+		m.fetchCores[key] = perIdentity
+	}
+	perIdentity[identityLabel] = core
+	for otherLabel, otherCore := range perIdentity {
+		if otherLabel != identityLabel && coreEqual(otherCore, core) {
+			m.shared[key] = true
+			return
+		}
+	}
+}
+
+// Register inserts a pre-built object (e.g. a planted canary
+// object).
+//
+// Registering an ID already owned by another identity in the same
+// endpoint family is a conflict, handled exactly as in Observe.
+func (m *OwnershipMap) Register(obj models.OwnedObject) {
+	m.claim(obj.ObjectID, obj.OwnerLabel, obj.SourceEndpoint, &obj)
+}
+
+// claim attributes objectID to ownerLabel within the endpoint
+// family of sourceEndpoint (see claimInFamily).
+func (m *OwnershipMap) claim(objectID, ownerLabel, sourceEndpoint string, prebuilt *models.OwnedObject) (models.OwnedObject, bool) {
+	return m.claimInFamily(objectID, ownerLabel, EndpointFamily(sourceEndpoint, objectID), sourceEndpoint, prebuilt)
+}
+
+// claimInFamily attributes objectID to ownerLabel within family;
+// it returns the object and true if newly learned, and a zero
+// object and false if already known in that family. It records a
+// conflict only when the ID is owned by a different identity in
+// this family; the same bare ID under another identity in a
+// different family is cross-collection reuse and is stored
+// without a conflict (see AmbiguousIDs).
+func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoint string, prebuilt *models.OwnedObject) (models.OwnedObject, bool) {
+	key := [2]string{objectID, family}
+	if existing, ok := m.objects[key]; ok {
+		if existing.OwnerLabel != ownerLabel {
+			m.recordConflict(objectID, existing.OwnerLabel, ownerLabel)
+		}
+		return models.OwnedObject{}, false
+	}
+	var obj models.OwnedObject
+	if prebuilt != nil {
+		obj = *prebuilt
+	} else {
+		obj = models.OwnedObject{
+			ObjectID:       objectID,
+			OwnerLabel:     ownerLabel,
+			SourceEndpoint: sourceEndpoint,
+		}
+	}
+	m.objects[key] = obj
+	m.order = append(m.order, key)
+	return obj, true
+}
+
+func (m *OwnershipMap) recordConflict(objectID, keptOwner, rejectedOwner string) {
+	c := conflict{objectID, keptOwner, rejectedOwner}
+	for _, existing := range m.conflicts {
+		if existing == c {
+			return
+		}
+	}
+	m.conflicts = append(m.conflicts, c)
+}
+
+// OwnerOf returns the first-seen owner of the bare ID, or "" if
+// unknown.
+//
+// Only meaningful for unambiguous IDs: when AmbiguousIDs names
+// this ID, different endpoint families attribute it to different
+// identities — use OwnerOfAt there.
+func (m *OwnershipMap) OwnerOf(objectID string) string {
+	for _, key := range m.order {
+		if key[0] == objectID {
+			return m.objects[key].OwnerLabel
+		}
+	}
+	return ""
+}
+
+// OwnerOfAt returns the owner of objectID within endpoint's
+// family, or "" if the map has no such attribution.
+func (m *OwnershipMap) OwnerOfAt(objectID, endpoint string) string {
+	obj, ok := m.objects[[2]string{objectID, EndpointFamily(endpoint, objectID)}]
+	if !ok {
+		return ""
+	}
+	return obj.OwnerLabel
+}
+
+// ObjectsOwnedBy returns all objects attributed to one identity,
+// in first-seen order.
+func (m *OwnershipMap) ObjectsOwnedBy(ownerLabel string) []models.OwnedObject {
+	out := []models.OwnedObject{}
+	for _, key := range m.order {
+		if obj := m.objects[key]; obj.OwnerLabel == ownerLabel {
+			out = append(out, obj)
+		}
+	}
+	return out
+}
+
+// AllObjects returns every known object, in first-seen order.
+func (m *OwnershipMap) AllObjects() []models.OwnedObject {
+	out := make([]models.OwnedObject, 0, len(m.order))
+	for _, key := range m.order {
+		out = append(out, m.objects[key])
+	}
+	return out
+}
+
+// Families returns endpoint family -> the object IDs observed in
+// it, sorted.
+func (m *OwnershipMap) Families() map[string][]string {
+	grouped := make(map[string][]string)
+	for _, key := range m.order {
+		grouped[key[1]] = append(grouped[key[1]], key[0])
+	}
+	for _, ids := range grouped {
+		sort.Strings(ids)
+	}
+	return grouped
+}
+
+// Conflicts returns (objectID, keptOwnerLabel,
+// rejectedOwnerLabel) for every true ownership conflict seen so
+// far: the same object ID claimed by two identities within one
+// endpoint family. Cross-collection ID reuse is not a conflict —
+// see AmbiguousIDs.
+func (m *OwnershipMap) Conflicts() [][3]string {
+	out := make([][3]string, 0, len(m.conflicts))
+	for _, c := range m.conflicts {
+		out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
+	}
+	return out
+}
+
+// AmbiguousIDs returns bare IDs attributed to different
+// identities in different endpoint families:
+// {objectID: [(family, ownerLabel), ...]}, pairs in first-seen
+// order.
+//
+// This is cross-collection ID reuse, not a conflict: each
+// (family, ID) attribution is sound, but the bare ID alone does
+// not identify one object, so OwnerOf must not be trusted for
+// these IDs — resolve them with OwnerOfAt. An ID owned by a
+// single identity across several families is unambiguous and does
+// not appear here.
+func (m *OwnershipMap) AmbiguousIDs() map[string][][2]string {
+	pairsByID := make(map[string][][2]string)
+	ownersByID := make(map[string]map[string]bool)
+	for _, key := range m.order {
+		obj := m.objects[key]
+		pairsByID[key[0]] = append(pairsByID[key[0]], [2]string{key[1], obj.OwnerLabel})
+		if ownersByID[key[0]] == nil {
+			ownersByID[key[0]] = make(map[string]bool)
+		}
+		ownersByID[key[0]][obj.OwnerLabel] = true
+	}
+	out := make(map[string][][2]string)
+	for id, pairs := range pairsByID {
+		if len(ownersByID[id]) > 1 {
+			out[id] = pairs
+		}
+	}
+	return out
+}
+
+// IsShared reports whether the object was fetched by two
+// different identities (2xx GET) with identical content for that
+// object — the response body for a path ID, the containing JSON
+// object for a body-extracted ID — or, for body-extracted IDs,
+// with differing representations whose core projections are
+// exactly equal (see ObjectRef.CoreProjection). Either way it is
+// public/shared content, not one identity's private object.
+func (m *OwnershipMap) IsShared(objectID string) bool {
+	for key := range m.shared {
+		if key[0] == objectID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSharedAt is IsShared restricted to endpoint's family
+// (including its per-field body families).
+func (m *OwnershipMap) IsSharedAt(objectID, endpoint string) bool {
+	family := EndpointFamily(endpoint, objectID)
+	for key := range m.shared {
+		if key[0] == objectID && (key[1] == family || strings.HasPrefix(key[1], family+"#")) {
+			return true
+		}
+	}
+	return false
+}
+
+// SharedObjects returns every object marked shared (see IsShared),
+// in first-seen order. Evidence logic should exclude these: both
+// identities were supposed to be able to read them.
+func (m *OwnershipMap) SharedObjects() []models.OwnedObject {
+	out := []models.OwnedObject{}
+	for _, key := range m.order {
+		if m.shared[key] {
+			out = append(out, m.objects[key])
+		}
+	}
+	return out
+}
