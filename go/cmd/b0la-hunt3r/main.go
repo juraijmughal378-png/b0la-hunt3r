@@ -9,7 +9,7 @@
 //	validate-config <file>     check an identities YAML file
 //	login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>
 //	                           log in every identity and write the identities file
-//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> <url> [...]
+//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] <url> [...]
 //	                           log in, visit each URL as each identity, write one export per identity
 //	analyze <export.json> [...]  ownership map + access matrix +
 //	                           verdicts over recorded traffic
@@ -134,7 +134,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r <target-url>                  scope-check a target")
 		fmt.Fprintln(stdout, "  b0la-hunt3r validate-config <file>        check an identities file")
 		fmt.Fprintln(stdout, "  b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>")
-		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> <url> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] <url> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
 		fmt.Fprintln(stdout, "  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
@@ -736,11 +736,25 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 // identity, and writes one Recorder export per identity into the
 // out directory (`<label>.json`). A failed login or a failed visit
 // exits 1 and writes nothing, so a partial crawl is never mistaken
-// for a complete recording.
+// for a complete recording. Seed URLs come from the command line,
+// from a --seeds-file (one URL per line; blank lines and lines
+// starting with # are ignored), or both, in that order.
 func cmdRecord(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> <url> [...]"
-	flowsPath, credsPath, outDir, urls, ok := parseRecordFlags(argv, usage, stderr)
-	if !ok || len(urls) == 0 {
+	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] <url> [...]"
+	flowsPath, credsPath, outDir, seedsFile, urls, ok := parseRecordFlags(argv, usage, stderr)
+	if !ok {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	if seedsFile != "" {
+		fileURLs, err := loadSeedsFile(seedsFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read seeds file %s: %v\n", seedsFile, err)
+			return 2
+		}
+		urls = append(fileURLs, urls...)
+	}
+	if len(urls) == 0 {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
@@ -773,10 +787,10 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// parseRecordFlags extracts the --flows/--creds/--out-dir flags and
-// the positional seed URLs; it prints a usage line and returns false
-// on any problem.
-func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir string, urls []string, ok bool) {
+// parseRecordFlags extracts the --flows/--creds/--out-dir/--seeds-file
+// flags and the positional seed URLs; it prints a usage line and
+// returns false on any problem.
+func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir, seedsFile string, urls []string, ok bool) {
 	for i := 0; i < len(argv); i++ {
 		var dst *string
 		switch argv[i] {
@@ -786,26 +800,47 @@ func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, cre
 			dst = &creds
 		case "--out-dir":
 			dst = &outDir
+		case "--seeds-file":
+			dst = &seedsFile
 		default:
 			if strings.HasPrefix(argv[i], "-") {
 				fmt.Fprintln(stderr, usage)
-				return "", "", "", nil, false
+				return "", "", "", "", nil, false
 			}
 			urls = append(urls, argv[i])
 			continue
 		}
 		if i+1 >= len(argv) {
 			fmt.Fprintln(stderr, usage)
-			return "", "", "", nil, false
+			return "", "", "", "", nil, false
 		}
 		i++
 		*dst = argv[i]
 	}
 	if flows == "" || creds == "" || outDir == "" {
 		fmt.Fprintln(stderr, usage)
-		return "", "", "", nil, false
+		return "", "", "", "", nil, false
 	}
-	return flows, creds, outDir, urls, true
+	return flows, creds, outDir, seedsFile, urls, true
+}
+
+// loadSeedsFile reads seed URLs from a file: one URL per line,
+// blank lines and lines starting with # ignored, surrounding
+// whitespace trimmed.
+func loadSeedsFile(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var urls []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		urls = append(urls, line)
+	}
+	return urls, nil
 }
 
 // parseLoginFlags extracts the three required --flows/--creds/--out

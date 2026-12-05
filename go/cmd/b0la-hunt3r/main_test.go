@@ -808,3 +808,50 @@ func TestRecordCommandUsage(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+func TestRecordCommandSeedsFile(t *testing.T) {
+	login := loginTestServer(t, "token", "secret")
+	defer login.Close()
+	app := recordAppServer(t)
+	defer app.Close()
+	dir := t.TempDir()
+	flowsPath, credsPath := recordFlowsAndCreds(t, dir, login.URL)
+	seeds := "# seed list\n\n" + app.URL + "/api/things\n" + app.URL + "/api/things/1\n"
+	seedsPath := writeTempFile(t, dir, "seeds.txt", seeds)
+	outDir := filepath.Join(dir, "exports")
+	code, out, errOut := runCLI("record", "--flows", flowsPath, "--creds", credsPath, "--out-dir", outDir,
+		"--seeds-file", seedsPath, app.URL+"/api/things/2")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	for _, label := range []string{"alice", "bob"} {
+		if !strings.Contains(out, "Recorded: "+label+": 3 exchanges") {
+			t.Fatalf("stdout missing 'Recorded: %s: 3 exchanges':\n%s", label, out)
+		}
+		exchanges, err := recorder.LoadExchanges(filepath.Join(outDir, label+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(exchanges) != 3 {
+			t.Fatalf("%s exchanges = %d, want 3 (2 from file + 1 from argv)", label, len(exchanges))
+		}
+		if exchanges[2].URL != app.URL+"/api/things/2" {
+			t.Fatalf("third exchange URL = %q, want the argv URL last", exchanges[2].URL)
+		}
+	}
+}
+
+func TestRecordCommandMissingSeedsFile(t *testing.T) {
+	login := loginTestServer(t, "token", "secret")
+	defer login.Close()
+	dir := t.TempDir()
+	flowsPath, credsPath := recordFlowsAndCreds(t, dir, login.URL)
+	code, _, errOut := runCLI("record", "--flows", flowsPath, "--creds", credsPath, "--out-dir", filepath.Join(dir, "exports"),
+		"--seeds-file", filepath.Join(dir, "nope.txt"), "http://127.0.0.1:9/x")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "cannot read seeds file") {
+		t.Fatalf("stderr missing seeds-file error:\n%s", errOut)
+	}
+}
