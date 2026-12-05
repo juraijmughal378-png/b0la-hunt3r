@@ -870,7 +870,7 @@ Go-specific mirrors of Python semantics:
 | `models.py` | `internal/models` | **ported** (all dataclasses) |
 | `scope.py` | `internal/scope` | **ported** (tests mirrored 4/4) |
 | `identities.py` | `internal/identities` | **ported** (tests mirrored 5/5) |
-| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`) plus the Go-first `login` subcommand; messages and exit codes mirror Python; CLI tests 25/25 |
+| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`) plus the Go-first `login` and `record` subcommands; messages and exit codes mirror Python; CLI tests 28/28 |
 | `recorder.py` | `internal/recorder` | **ported** (tests mirrored 13/13) |
 | `ownership.py` | `internal/ownership` | **ported** (tests mirrored 29/29) |
 | `massassign.py` | `internal/massassign` | **ported** (tests mirrored 13/13) |
@@ -883,6 +883,7 @@ Go-specific mirrors of Python semantics:
 | `idanalysis.py` | `internal/idanalysis` | **ported** (tests mirrored 8/8) |
 | `specsecurity.py` | `internal/specsecurity` | **ported** (tests mirrored 6/6) |
 | — (no Python counterpart) | `internal/session` | **Go-first, Week 2** — login flows + session management (17/17); wired as the `login` subcommand (see below) |
+| — (no Python counterpart) | `internal/crawl` | **Go-first, Week 2** — per-identity crawl driver (4/4); wired as the `record` subcommand (see below) |
 
 Go test suite at migration start: 18 tests, all passing
 (`go test ./...`), `go vet ./...` clean.
@@ -1043,3 +1044,45 @@ label; YAML parse/load for flows and credentials) and 5 new CLI
 tests for `login` (happy path for both labs, missing credentials,
 bad password, out-of-scope URL, usage). Go suite: **186 tests
 passing**, `go vet ./...` clean; Python suite untouched at 158.
+
+### `internal/crawl` — per-identity crawl driver (Go-first, Week 2, built 2026-12-05)
+
+The recorder captures one identity's traffic and the session
+manager holds every identity's live session; the crawl driver
+joins them into the Week 2 "per-identity crawl/record" step.
+
+- `Crawler` — `NewCrawler(client, scope, manager)`.
+  `Record(label, urls)` visits every seed URL as that label's live
+  session (plain GET, no body) through its own `recorder.Recorder`
+  and returns the exchanges in visit order. `RecordAll(urls)`
+  does every logged-in identity in label order; the first failure
+  stops the run, and identities recorded before the failure stay
+  in the returned map.
+- An unknown label or a label with no live session is an error.
+  Every request runs through the recorder's scope check, so an
+  out-of-scope seed URL is refused before any traffic is sent and
+  aborts that identity's crawl. A non-2xx status is recorded, not
+  an error: a 401 from an expired session is data, and the session
+  manager's `EnsureFresh` exists for callers that want to retry
+  after a refresh. A transport error aborts that identity.
+- Sessions are never mixed: each identity gets its own Recorder
+  bound to its own live Identity, and every returned exchange
+  carries that identity's label.
+- CLI: `record --flows <flows.yaml> --creds <creds.yaml>
+  --out-dir <dir> <url> [...]` logs in every identity, records
+  each URL as each identity, and writes one Recorder export per
+  identity (`<label>.json`) into the out directory. A failed login
+  or a failed visit exits 1 and writes nothing, so a partial crawl
+  is never mistaken for a complete recording. The exports feed
+  straight into `analyze` (pinned by a CLI test).
+- `loadManager` (in `cmd/b0la-hunt3r`) is now shared by `login`
+  and `record`: one flows + credentials loading path, one set of
+  refusals (fewer than two flows, missing or stray credentials).
+
+Tests: 4 in `internal/crawl` (visits as each identity with the
+response proving the caller's label, unknown label, out-of-scope
+seed aborts, non-2xx is recorded) and 3 new CLI tests for
+`record` (happy path for both identities incl. the
+`record` → `analyze` round-trip, out-of-scope seed writes
+nothing, usage). Go suite: **193 tests passing**, `go vet ./...`
+clean; Python suite untouched at 158.

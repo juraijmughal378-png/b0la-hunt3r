@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-05 — Week 2, second step: per-identity crawl driver + `record` (Go)
+
+- **New Go package `internal/crawl`** (4/4 tests) — the Week 2
+  "per-identity crawl/record" step: `Crawler.Record` visits seed
+  URLs as one identity's live session through its own Recorder,
+  `RecordAll` does every logged-in identity in label order. Scope
+  refusal aborts before traffic; non-2xx is recorded, not hidden;
+  sessions are never mixed (each exchange carries its identity's
+  label, proven by the response echoing the caller's label).
+- **New `record` subcommand** — `b0la-hunt3r record --flows
+  <flows.yaml> --creds <creds.yaml> --out-dir <dir> <url> [...]`
+  logs in, records every URL as every identity, and writes one
+  Recorder export per identity (`<label>.json`). A failed login or
+  visit exits 1 and writes nothing. 3 new CLI tests, including the
+  `record` → `analyze` round-trip. `loadManager` is now shared by
+  `login` and `record`. Go suite: **193 tests passing** (was 186),
+  `go vet ./...` clean. Python suite untouched at 158 passing.
+  See DESIGN.md, `internal/crawl`.
+
 ## 2026-12-05 — Week 2, first step: login flows + session management (Go)
 
 - **New Go package `internal/session`** (17/17 tests) — the first
