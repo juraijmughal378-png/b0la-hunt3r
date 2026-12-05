@@ -1,0 +1,16 @@
+# Example login flows for `b0la-hunt3r login` — copy, point at your lab,
+# and keep the matching credentials file gitignored (see
+# examples/credentials.example.yaml). Flows only describe *where* to log
+# in and where the token lives; no passwords live here.
+flows:
+  - label: alice
+    login_url: http://127.0.0.1:8080/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+  - label: bob
+    login_url: http://127.0.0.1:3000/rest/user/login
+    token_json_path: authentication.token
+    header_name: Authorization
+    bearer_prefix: true
+    cookie_names: [token]

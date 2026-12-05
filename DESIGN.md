@@ -870,7 +870,7 @@ Go-specific mirrors of Python semantics:
 | `models.py` | `internal/models` | **ported** (all dataclasses) |
 | `scope.py` | `internal/scope` | **ported** (tests mirrored 4/4) |
 | `identities.py` | `internal/identities` | **ported** (tests mirrored 5/5) |
-| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`); messages and exit codes mirror Python; CLI tests 19/19 |
+| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`) plus the Go-first `login` subcommand; messages and exit codes mirror Python; CLI tests 25/25 |
 | `recorder.py` | `internal/recorder` | **ported** (tests mirrored 13/13) |
 | `ownership.py` | `internal/ownership` | **ported** (tests mirrored 29/29) |
 | `massassign.py` | `internal/massassign` | **ported** (tests mirrored 13/13) |
@@ -882,6 +882,7 @@ Go-specific mirrors of Python semantics:
 | `depgraph.py` | `internal/depgraph` | **ported** (tests mirrored 4/4) |
 | `idanalysis.py` | `internal/idanalysis` | **ported** (tests mirrored 8/8) |
 | `specsecurity.py` | `internal/specsecurity` | **ported** (tests mirrored 6/6) |
+| — (no Python counterpart) | `internal/session` | **Go-first, Week 2** — login flows + session management (17/17); wired as the `login` subcommand (see below) |
 
 Go test suite at migration start: 18 tests, all passing
 (`go test ./...`), `go vet ./...` clean.
@@ -973,3 +974,72 @@ Go-specific mirrors of Python semantics, recorder + ownership:
   `OwnerOf` returns `""` for unknown (Python: `None`); `Conflicts`
   and `AmbiguousIDs` return plain `[3]string` / `[2]string` pairs
   (Python: tuples) in first-seen order.
+
+### `internal/session` — login flows + session management (Go-first, Week 2, built 2026-12-05)
+
+Week 2's first step, and the first module with no Python
+counterpart: there is nothing to port, because the Python side
+never implemented login — `identities.py` only loads static auth
+material, and the login calls live in the lab script
+`labs/reprovision.py`. A run against a lab whose JWTs expired (or
+whose database was reset) would silently record 401s and the
+ownership map would learn nothing, so the tool now logs in itself.
+
+- `LoginFlow` — one login endpoint: `Label`, `LoginURL`,
+  `TokenJSONPath` (dotted path to the token in the JSON reply:
+  `"token"` for crAPI, `"authentication.token"` for Juice Shop),
+  `HeaderName` + `BearerPrefix` (e.g. `Authorization: Bearer`),
+  `CookieNames` (e.g. `["token"]` for Juice Shop, whose `/rest`
+  endpoints read the cookie, not the header). `Validate()` rejects
+  an empty label/URL/token path, and a flow that plants the token
+  nowhere.
+- `Credentials` — `Email` + `Password` (both labs use this pair).
+  Credentials are supplied at the call site, never read from the
+  identities YAML, never written to disk by this package, and never
+  appear in an error or a log line.
+- `Login(client, flow, creds, scope) (models.Identity, error)` —
+  scope-checks the login URL first (an out-of-scope URL returns
+  `*scope.OutOfScopeError` before any traffic is sent), POSTs the
+  credentials as JSON, extracts the token at
+  `flow.TokenJSONPath`, and returns the Identity with the token
+  planted per the flow. A non-200 status, an unparseable body, or
+  a missing/non-string token is a `*LoginError` carrying the label,
+  the status code and a fixed reason — never a token, a password,
+  or any part of a response body.
+- `SessionManager` — one live session per identity label.
+  `Add(flow, creds)` registers a flow (duplicate labels rejected);
+  `Login(label)` / `LoginAll()` log in and store the Identity;
+  `Identity(label)` returns the current session;
+  `Refresh(label)` re-logs in. `EnsureFresh(label, probe)` runs a
+  probe request with the current Identity; on a 401 it refreshes
+  exactly once and returns the fresh Identity with
+  `refreshed=true`, so the caller can retry the probe itself. Any
+  other status returns the current Identity unchanged. Sessions
+  are never shared across labels: refreshing alice leaves bob
+  untouched.
+- `LoadLoginFlows` / `ParseLoginFlows` and `LoadCredentials` /
+  `ParseCredentials` — YAML loading for the `login` subcommand
+  (flows file + credentials file; the credentials file holds live
+  passwords and stays gitignored, like `labs/.seed-state.json`).
+- CLI: `login --flows <flows.yaml> --creds <creds.yaml> --out
+  <identities.yaml>` logs in every flow (at least two — the
+  identities loader needs that many) and writes the identities
+  file in the loader's format with 0600 permissions. Credentials
+  for a label with no flow, and a flow with no credentials, are
+  both refused (exit 2); a failed login exits 1 and writes
+  nothing. Only labels and status codes are printed — tokens are
+  never printed. The written file round-trips through
+  `validate-config` (pinned by a CLI test).
+- Out of scope, deliberately: signup/registration fallback and
+  password storage stay in `labs/reprovision.py` (provisioning,
+  not the tool's job).
+
+Tests: 17 in `internal/session` (crAPI-style flat token,
+Juice-style nested token + cookie, scope refusal with zero
+traffic, bad credentials, missing token, invalid JSON, empty
+credentials, flow validation, manager login/isolation/refresh,
+401-triggered refresh exactly once, 200 passthrough, unknown
+label; YAML parse/load for flows and credentials) and 5 new CLI
+tests for `login` (happy path for both labs, missing credentials,
+bad password, out-of-scope URL, usage). Go suite: **186 tests
+passing**, `go vet ./...` clean; Python suite untouched at 158.

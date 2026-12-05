@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-05 — Week 2, first step: login flows + session management (Go)
+
+- **New Go package `internal/session`** (17/17 tests) — the first
+  module with no Python counterpart: login flows and per-identity
+  session management. `Login` scope-checks the login URL first,
+  POSTs email/password as JSON, extracts the token by dotted JSON
+  path (`token` for crAPI, `authentication.token` for Juice Shop)
+  and plants it as `Authorization: Bearer` and/or cookies
+  (`token` cookie for Juice `/rest` endpoints). `SessionManager`
+  holds one live session per label, `Refresh` re-logs in, and
+  `EnsureFresh` refreshes exactly once on a 401 probe. Errors
+  carry a status code and a fixed reason only — no token, password
+  or response body ever leaks. Flows + credentials load from YAML
+  (`LoadLoginFlows`, `LoadCredentials`).
+- **New `login` subcommand** — `b0la-hunt3r login --flows
+  <flows.yaml> --creds <creds.yaml> --out <identities.yaml>` logs
+  in every identity and writes the identities file (0600, never to
+  be committed); missing credentials, stray credentials and
+  sub-two flows are refused (exit 2), a failed login exits 1 and
+  writes nothing. 5 new CLI tests, including a round-trip through
+  `validate-config`. Go suite: **186 tests passing** (was 164),
+  `go vet ./...` clean. Python suite untouched at 158 passing.
+  See DESIGN.md, `internal/session`.
+- **Push recovery (same day):** the morning's connector push of
+  the finished Go migration was killed 5 times by service
+  restarts; the main agent re-pushed the 28 files module by module
+  from the user's Chrome. All 14 commits verified live
+  (blob-SHA identical to local for every file, per-commit
+  attribution checked) and the sync record corrected — 14
+  short-SHA docs-only entries that mis-attributed the docs to
+  every commit were removed; the record now holds the true
+  per-module paths.
+
 ## 2026-12-05 — Go migration complete: all modules ported, full CLI wired, parity verified
 
 - **Remaining nine modules ported** (tests mirrored from the Python
