@@ -1,5 +1,73 @@
 # Changelog
 
+## 2026-12-05 — Go migration complete: all modules ported, full CLI wired, parity verified
+
+- **Remaining nine modules ported** (tests mirrored from the Python
+  suite): `internal/sessionvalues` (12/12), `internal/massassign`
+  (13/13), `internal/coverage` (7/7), `internal/jwtclaims` (8/8),
+  `internal/idanalysis` (8/8), `internal/specsecurity` (6/6),
+  `internal/exposure` (12/12), `internal/depgraph` (4/4),
+  `internal/accessmatrix` (13/13). Every Python module now has a Go
+  counterpart.
+- **Full CLI wired** — all nine subcommands (`validate-config`,
+  `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`,
+  `import-har`, `ids`, `spec-security`) with the Python messages and
+  exit codes, plus the legacy no-args status and bare-target scope
+  check. 9 new CLI tests (19 in total), mirroring
+  `tests/test_cli.py`.
+- **CLI-level parity verified against Python on the same inputs:**
+  `analyze` on `examples/sample-export.json` and `depgraph` on
+  `labs/specs/crapi-openapi-spec.json` produce byte-identical output
+  in Go and Python (depgraph: 22 edges, 1 unresolved consumer on
+  the crAPI spec).
+- **Lab-recording CLI parity verified on the real captures:**
+  `analyze`, `coverage`, `exposure` and `ids` on the crAPI +
+  Juice Shop recordings produce byte-identical output in Go and
+  Python. (The crAPI `analyze` counts — 100 objects / 28 conflicts
+  / 33 shared / 7 ambiguous — match Python exactly on the same
+  input; the 102-object figure from `labs/rebuild_map.py` uses a
+  different canary-first replay order.) One divergence found and
+  fixed: `ids` printed entropy as `~122 bits` where Python prints
+  `~122.0 bits` (`pythonFloat`, pinned by a CLI test).
+- **`internal/jsonx` tests added** (7/7) — the last package without
+  tests: key order, literal numbers, Canonical sorting, Dumps
+  separators.
+- Go suite: **164 tests passing** (was 64), `go vet ./...` clean.
+  Python suite untouched at 158 passing. See DESIGN.md, "Go
+  migration", for the parity checklist and the Go-specific semantics
+  notes (ordered JSON, manual query encoding, base64url padding,
+  `FieldPair` export, `Expected`/`ExpectationFor` nil rules).
+
+## 2026-12-05 — Go migration, day 2: recorder + ownership ported, parity verified on the lab recordings
+
+- **`internal/recorder`** — the per-identity traffic capture:
+  scope-checked requests (out-of-scope returns `*OutOfScopeError`
+  before any traffic), session auth headers + cookies, per-request
+  header merge, export/load of HAR-like JSON (auth material never
+  written), and `LoadHar` for HAR 1.2 captures (headers/cookies
+  dropped by construction, base64 bodies decoded, malformed entries
+  skipped). Tests mirrored 13/13 from `test_recorder.py`.
+- **`internal/ownership`** — the ownership map, in full: ID
+  extraction from path segments and JSON bodies (order-preserving
+  JSON parse, per-field families), first-owner-wins claiming, true
+  conflicts vs cross-collection reuse (`AmbiguousIDs`), and both
+  shared-object rules — identical-content fetches and the
+  representation-tolerant core projection (volatile fields removed,
+  equality-only matching, thin cores rejected). Tests mirrored 29/29
+  from `test_ownership.py`.
+- **CLI: `import-har` wired** — `import-har <file.har> --as <label>
+  --out <export.json>` with the Python messages and exit codes (4
+  new CLI tests).
+- **Parity verified on the real recordings, not just unit tests:**
+  the Go ownership map replayed the saved crAPI + Juice Shop
+  recordings through `labs/rebuild_map.py`'s exact replay and
+  reproduced the Python numbers exactly — crAPI 102 objects / 28
+  true conflicts (27 on shared IDs) / 33 shared objects / 7
+  ambiguous bare IDs; Juice Shop 16 / 0 / 0 / 1 — including the
+  full conflict, ambiguous-ID and shared-object lists.
+- Go suite: **64 tests passing** (was 18), `go vet ./...` clean.
+  Python suite untouched at 158 passing.
+
 ## 2026-12-04 (evening) — Go migration begins: scope guard, models, identities loader
 
 The user decided (2026-12-04) to port B0LA-HUNT3R from Python to

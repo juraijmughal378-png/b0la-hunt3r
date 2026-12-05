@@ -870,18 +870,106 @@ Go-specific mirrors of Python semantics:
 | `models.py` | `internal/models` | **ported** (all dataclasses) |
 | `scope.py` | `internal/scope` | **ported** (tests mirrored 4/4) |
 | `identities.py` | `internal/identities` | **ported** (tests mirrored 5/5) |
-| `cli.py` | `cmd/b0la-hunt3r` | **partial** — legacy front end + `validate-config`; the other subcommands land with their modules |
-| `recorder.py` | `internal/recorder` | not ported |
-| `ownership.py` | `internal/ownership` | not ported |
-| `massassign.py` | `internal/massassign` | not ported |
-| `sessionvalues.py` | `internal/sessionvalues` | not ported |
-| `coverage.py` | `internal/coverage` | not ported |
-| `accessmatrix.py` | `internal/accessmatrix` | not ported |
-| `exposure.py` | `internal/exposure` | not ported |
-| `jwtclaims.py` | `internal/jwtclaims` | not ported |
-| `depgraph.py` | `internal/depgraph` | not ported |
-| `idanalysis.py` | `internal/idanalysis` | not ported |
-| `specsecurity.py` | `internal/specsecurity` | not ported |
+| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`); messages and exit codes mirror Python; CLI tests 19/19 |
+| `recorder.py` | `internal/recorder` | **ported** (tests mirrored 13/13) |
+| `ownership.py` | `internal/ownership` | **ported** (tests mirrored 29/29) |
+| `massassign.py` | `internal/massassign` | **ported** (tests mirrored 13/13) |
+| `sessionvalues.py` | `internal/sessionvalues` | **ported** (tests mirrored 12/12) |
+| `coverage.py` | `internal/coverage` | **ported** (tests mirrored 7/7) |
+| `accessmatrix.py` | `internal/accessmatrix` | **ported** (tests mirrored 13/13) |
+| `exposure.py` | `internal/exposure` | **ported** (tests mirrored 12/12) |
+| `jwtclaims.py` | `internal/jwtclaims` | **ported** (tests mirrored 8/8) |
+| `depgraph.py` | `internal/depgraph` | **ported** (tests mirrored 4/4) |
+| `idanalysis.py` | `internal/idanalysis` | **ported** (tests mirrored 8/8) |
+| `specsecurity.py` | `internal/specsecurity` | **ported** (tests mirrored 6/6) |
 
 Go test suite at migration start: 18 tests, all passing
 (`go test ./...`), `go vet ./...` clean.
+
+2026-12-05 (continued): the remaining nine modules ported and the
+full CLI wired — `internal/sessionvalues` (12/12),
+`internal/massassign` (13/13), `internal/coverage` (7/7),
+`internal/jwtclaims` (8/8), `internal/idanalysis` (8/8),
+`internal/specsecurity` (6/6), `internal/exposure` (12/12),
+`internal/depgraph` (4/4), `internal/accessmatrix` (13/13) — and all
+nine Python subcommands wired into `cmd/b0la-hunt3r` with the Python
+messages and exit codes (9 new CLI tests; 19 CLI tests in total).
+The Go suite is now **164 tests, all passing**, `go vet ./...`
+clean; the Python suite is untouched at 158 passing. Every Python
+module now has a Go counterpart — the port has reached parity at
+the module level. CLI-level parity was verified against the Python
+CLI on the same inputs: `analyze` on `examples/sample-export.json`
+and `depgraph` on `labs/specs/crapi-openapi-spec.json` produce
+byte-identical output in Go and Python (depgraph: 22 edges, 1
+unresolved consumer on the crAPI spec).
+
+Go-specific mirrors of Python semantics, later modules:
+
+- `sessionvalues` extracts CSRF/nonce values from JSON + HTML and
+  substitutes them into URL query, JSON body and form body with a
+  hand-rolled ordered query encoder (`url.Values.Encode` sorts keys,
+  Python's `parse_qsl`/`urlencode` preserve order).
+- `massassign` binds its prober to a `*recorder.Recorder`;
+  `probeOne` returns `(result, error)` and request errors propagate,
+  matching Python. `NewRunMarker` uses `crypto/rand`.
+- `coverage` loads a spec as JSON-then-YAML (yaml.v3); `Methods` is
+  exported so `specsecurity` can share the method list.
+- `jwtclaims` fixes the base64url padding as `(4-len%4)%4` — Go's
+  `%` can go negative and panicked `strings.Repeat` on the first run.
+- `idanalysis` uses `math.Round` for entropy; Python's `round()` is
+  banker's rounding, so exact-.05 boundaries may differ by one bit
+  (accepted, documented divergence).
+- `exposure` splits camelCase field names by hand (Go's regexp has
+  no lookahead); `FieldPair` is exported so `depgraph` can read
+  declared field names. `Declared` is a `*bool` (nil = no schema).
+- `depgraph` sorts edges by (consumer path, consumer method,
+  producer path), as Python does; `DependencyGraph` holds edges and
+  unresolved consumers in build order.
+- `accessmatrix` returns an error for a `PolicyOverride` whose
+  `Expected` is not "allowed"/"denied" (Python raises `ValueError`);
+  `Expected` returns `""` for no expectation or disagreeing cells
+  (Python: `None`); `ExpectationFor` returns `nil` in the same
+  cases. `VerdictsForExchange` picks the first candidate whose
+  endpoint family matches the ref's family, else the first
+  candidate, as in Python.
+- The CLI parses flags by hand (no `flag` package) so `--spec`
+  and `--as`/`--out` keep the Python usage errors and exit code 2;
+  `loadExports` mirrors `_load_exports` (first unreadable file
+  aborts with `ERROR: cannot read export`). The `ids` entropy line
+  formats floats the way Python's repr does (`122.0`, not `122`)
+  via `pythonFloat`, so `ids` output is byte-identical to Python's
+  on the lab recordings.
+- `internal/jsonx` has its own tests (7/7): key-order preservation,
+  literal numbers, Canonical sorting, Dumps separators.
+
+2026-12-05: `internal/recorder` and `internal/ownership` ported
+(tests mirrored 13/13 and 29/29 from the Python suite) and the
+`import-har` subcommand wired into the Go CLI. The Go suite is now
+64 tests, all passing, `go vet ./...` clean. Parity was verified
+against the saved lab recordings, not just the unit tests: the Go
+ownership map replayed through `labs/rebuild_map.py`'s exact replay
+(canaries first, then each identity's sub-300 exchanges in label
+order) reproduces the Python numbers exactly — crAPI 102 objects /
+28 true conflicts (27 on shared IDs) / 33 shared objects / 7
+ambiguous bare IDs; Juice Shop 16 / 0 / 0 / 1 — including the full
+conflict, ambiguous-ID and shared-object lists.
+
+Go-specific mirrors of Python semantics, recorder + ownership:
+
+- `recorder.Recorder` uses `net/http` with `Transport{Proxy: nil}`
+  (Python: `httpx.Client(trust_env=False)`); tests use
+  `httptest.Server` on 127.0.0.1 in place of httpx's MockTransport.
+  Per-request headers merge over session headers; cookies travel
+  via `AddCookie`. Export JSON keeps the Python field order and
+  snake_case keys, written with `SetEscapeHTML(false)`; load
+  validates the field set and returns the Python error texts.
+- `ownership` parses JSON bodies through a small ordered decoder
+  (object keys in document order, numbers as `json.Number`), because
+  Python dicts keep insertion order and that order decides
+  first-seen ID order. Canonical digests marshal with sorted keys
+  and compact separators, matching Python's
+  `json.dumps(sort_keys=True, separators=(",", ":"))`. Core
+  projections compare numbers numerically (7 == 7.0, as in Python).
+  `OwnerOf` returns `""` for unknown (Python: `None`); `Conflicts`
+  and `AmbiguousIDs` return plain `[3]string` / `[2]string` pairs
+  (Python: tuples) in first-seen order.
