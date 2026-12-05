@@ -1,0 +1,379 @@
+// Package massassign is the mass-assignment prober: property-level
+// authorisation (BOPLA) (Go port).
+//
+// OWASP API3:2023 covers the property level of authorisation: an API
+// can enforce object-level checks correctly and still let a caller
+// write properties the server should own — `role`, `is_admin`,
+// `balance` — when it binds the whole request body onto the stored
+// object (mass assignment, CWE-915).
+//
+// The prober tests exactly that, with the project's canary
+// discipline applied to properties instead of objects:
+//
+// 1. Take a recorded update (POST/PUT/PATCH with a JSON body) that
+// an identity made against its own object.
+// 2. For each candidate privileged property, resend the update with
+// that property injected, carrying a unique planted value.
+// 3. Re-read the object as the same identity and compare: the
+// verdict is "stored" only if the planted value actually persisted.
+//
+// The verdict is a deterministic re-read comparison — no similarity
+// scoring, no LLM. A lenient 2xx that stored nothing is
+// "not_stored", never a finding. Only the identity's own objects
+// are ever written to: the update exchange must belong to the
+// recorder's identity, and every request goes through the Recorder,
+// so the scope guard runs before any traffic. What this module
+// returns are verified probe outcomes; whether a "stored" outcome
+// becomes a Finding is the Oracle's call (Week 4), under the same
+// reproduction rule as every other class.
+//
+// Mirrors b0la_hunt3r/massassign.py.
+package massassign
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+)
+
+// updateMethods are the HTTP methods a recorded update may use.
+var updateMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true}
+
+// maxLookupDepth bounds how deep field lookup descends into nested
+// JSON.
+const maxLookupDepth = 4
+
+// Candidate privileged properties, grouped by the type of value a
+// binder would have to accept. String fields get the run's unique
+// marker as their planted value; boolean fields get True; numeric
+// fields get a distinctive number derived from the marker.
+var (
+	stringFields = []string{"role", "status", "plan", "tier", "account_type", "user_type"}
+	boolFields   = []string{"is_admin", "isAdmin", "admin", "verified", "is_verified", "is_staff"}
+	numberFields = []string{"balance", "credit", "discount", "discount_percentage", "price"}
+)
+
+// NewRunMarker returns a short unique marker identifying one
+// prober run, e.g. 'b0la-9f3ac21e'. Planted string values carry it,
+// so a value found on re-read can only have come from this run's
+// injection.
+func NewRunMarker() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand failing is unrecoverable; fall back to a
+		// zero marker rather than a predictable one.
+		return "b0la-00000000"
+	}
+	return "b0la-" + hex.EncodeToString(b[:])
+}
+
+// DefaultProbes returns the default candidate privileged
+// properties for one run.
+//
+// String values are the run marker itself; the numeric value is a
+// distinctive integer derived from the marker, so every planted
+// value is unique to the run and recognisable on re-read.
+func DefaultProbes(runMarker string) []models.PropertyProbe {
+	probes := make([]models.PropertyProbe, 0, len(stringFields)+len(boolFields)+len(numberFields))
+	for _, field := range stringFields {
+		probes = append(probes, models.PropertyProbe{Field: field, PlantedValue: runMarker})
+	}
+	for _, field := range boolFields {
+		probes = append(probes, models.PropertyProbe{Field: field, PlantedValue: true})
+	}
+	suffix := runMarker
+	if i := strings.LastIndex(runMarker, "-"); i >= 0 {
+		suffix = runMarker[i+1:]
+	}
+	hexValue, err := strconv.ParseInt(suffix, 16, 64)
+	if err != nil {
+		hexValue = 0
+	}
+	number := 700000 + int(hexValue%99999)
+	for _, field := range numberFields {
+		probes = append(probes, models.PropertyProbe{Field: field, PlantedValue: number})
+	}
+	return probes
+}
+
+// ValuesEqual is the strict comparison of a planted value against
+// a re-read value.
+//
+// Booleans only equal booleans (in Python `True == 1`, and a JSON
+// `1` must not confirm a planted `true`); ints and floats compare
+// numerically (JSON may return either for the same stored number);
+// everything else uses plain equality.
+func ValuesEqual(planted, found any) bool {
+	plantedBool, plantedIsBool := planted.(bool)
+	foundBool, foundIsBool := found.(bool)
+	if plantedIsBool || foundIsBool {
+		return plantedIsBool && foundIsBool && plantedBool == foundBool
+	}
+	if isNumber(planted) && isNumber(found) {
+		return numbersEqual(planted, found)
+	}
+	return planted == found
+}
+
+func isNumber(v any) bool {
+	switch v.(type) {
+	case json.Number, int, int64, float64:
+		return true
+	default:
+		return false
+	}
+}
+
+func numbersEqual(a, b any) bool {
+	af, aOK := toFloat(a)
+	bf, bOK := toFloat(b)
+	if aOK && bOK {
+		return af == bf
+	}
+	return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
+}
+
+func toFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := strconv.ParseFloat(n.String(), 64)
+		return f, err == nil
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float64:
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
+// lookup finds field in a parsed JSON value: the value itself if
+// it is a dict holding the field, else a depth-limited walk through
+// nested dicts and lists (responses commonly wrap the object, e.g.
+// {"data": {...}} or {"user": {...}}). It returns (found, value).
+func lookup(value any, field string, depth int) (bool, any) {
+	switch v := value.(type) {
+	case *jsonx.Object:
+		if item, ok := v.Values[field]; ok {
+			return true, item
+		}
+		if depth < maxLookupDepth {
+			for _, key := range v.Keys {
+				if found, result := lookup(v.Values[key], field, depth+1); found {
+					return true, result
+				}
+			}
+		}
+	case []any:
+		if depth < maxLookupDepth {
+			for _, item := range v {
+				if found, result := lookup(item, field, depth+1); found {
+					return true, result
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+// parseJSONObject parses a body as a JSON object; it returns nil
+// if the body is not one.
+func parseJSONObject(body string) *jsonx.Object {
+	parsed, err := jsonx.Parse([]byte(body))
+	if err != nil {
+		return nil
+	}
+	obj, ok := parsed.(*jsonx.Object)
+	if !ok {
+		return nil
+	}
+	return obj
+}
+
+// pythonRepr renders a JSON value the way Python's repr does
+// (used in "not_stored" details).
+func pythonRepr(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "None"
+	case bool:
+		if v {
+			return "True"
+		}
+		return "False"
+	case string:
+		return "'" + strings.ReplaceAll(v, "'", "\\'") + "'"
+	case json.Number:
+		return v.String()
+	case *jsonx.Object:
+		parts := make([]string, 0, len(v.Keys))
+		for _, key := range v.Keys {
+			parts = append(parts, pythonRepr(key)+": "+pythonRepr(v.Values[key]))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			parts = append(parts, pythonRepr(item))
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+// MassAssignProber probes one identity's own update endpoints for
+// mass assignment.
+//
+// Bound to a single Recorder; every request (injected updates and
+// verification re-reads alike) is sent through it, so each is
+// scope-checked and recorded under that identity.
+type MassAssignProber struct {
+	recorder *recorder.Recorder
+}
+
+// NewMassAssignProber returns a prober bound to the given recorder.
+func NewMassAssignProber(r *recorder.Recorder) *MassAssignProber {
+	return &MassAssignProber{recorder: r}
+}
+
+// Probe runs the probes against update's endpoint.
+//
+// update is a recorded POST/PUT/PATCH exchange with a JSON object
+// body, made by this prober's identity against its own object.
+// rereadURL is a GET endpoint that returns that object as JSON —
+// the verification channel. One PropertyProbeResult is returned
+// per probe, in probe order.
+//
+// It returns an error when the inputs cannot support a verified
+// verdict: the exchange belongs to a different identity, the
+// method is not an update method, either body is not a JSON
+// object, or the baseline re-read does not return the object with
+// status 200. An out-of-scope URL returns an *OutOfScopeError via
+// the Recorder before any traffic.
+func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probes []models.PropertyProbe) ([]models.PropertyProbeResult, error) {
+	if update.IdentityLabel != p.recorder.IdentityLabel() {
+		return nil, fmt.Errorf(
+			"Exchange belongs to '%s', but this prober is bound to '%s'. "+
+				"Mass-assignment probes only ever write to the identity's own objects.",
+			update.IdentityLabel, p.recorder.IdentityLabel())
+	}
+	if !updateMethods[strings.ToUpper(update.Method)] {
+		return nil, fmt.Errorf(
+			"Mass-assignment probes need an update exchange (POST/PUT/PATCH), got %s.",
+			update.Method)
+	}
+	baseBody := parseJSONObject(update.RequestBody)
+	if baseBody == nil {
+		return nil, fmt.Errorf("Update exchange request body is not a JSON object.")
+	}
+	if probes == nil {
+		probes = DefaultProbes(NewRunMarker())
+	}
+	baseline, err := p.reread(rereadURL)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]models.PropertyProbeResult, 0, len(probes))
+	for _, probe := range probes {
+		result, err := p.probeOne(update, baseBody, rereadURL, baseline, probe)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, result)
+	}
+	return results, nil
+}
+
+// reread GETs the object and returns it parsed; it returns an
+// error if the response cannot serve as a verification channel.
+func (p *MassAssignProber) reread(rereadURL string) (*jsonx.Object, error) {
+	exchange, err := p.recorder.Request("GET", rereadURL, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	if exchange.Status != 200 {
+		return nil, fmt.Errorf(
+			"Re-read of %s returned %d, not 200; probe verdicts would be unverifiable.",
+			rereadURL, exchange.Status)
+	}
+	parsed := parseJSONObject(exchange.ResponseBody)
+	if parsed == nil {
+		return nil, fmt.Errorf("Re-read of %s did not return a JSON object.", rereadURL)
+	}
+	return parsed, nil
+}
+
+func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, probe models.PropertyProbe) (models.PropertyProbeResult, error) {
+	if foundAtBaseline, baselineValue := lookup(baseline, probe.Field, 0); foundAtBaseline && ValuesEqual(probe.PlantedValue, baselineValue) {
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: 0,
+			Verdict:      "inconclusive",
+			Detail:       "Field already held the planted value at baseline.",
+		}, nil
+	}
+	body := &jsonx.Object{Keys: append([]string{}, baseBody.Keys...), Values: make(map[string]any, len(baseBody.Values)+1)}
+	for _, key := range baseBody.Keys {
+		body.Values[key] = baseBody.Values[key]
+	}
+	if _, ok := body.Values[probe.Field]; !ok {
+		body.Keys = append(body.Keys, probe.Field)
+	}
+	body.Values[probe.Field] = probe.PlantedValue
+	sent, err := p.recorder.Request(update.Method, update.URL,
+		map[string]string{"Content-Type": "application/json"}, jsonx.Dumps(body))
+	if err != nil {
+		return models.PropertyProbeResult{}, err
+	}
+	if sent.Status >= 400 {
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "rejected",
+			Detail:       fmt.Sprintf("Update refused with status %d.", sent.Status),
+		}, nil
+	}
+	after, err := p.reread(rereadURL)
+	if err != nil {
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "inconclusive",
+			Detail:       err.Error(),
+		}, nil
+	}
+	if found, value := lookup(after, probe.Field, 0); found && ValuesEqual(probe.PlantedValue, value) {
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "stored",
+			Detail:       "Planted value present on re-read.",
+		}, nil
+	} else {
+		detail := "Planted value absent on re-read."
+		if found {
+			detail = fmt.Sprintf("Re-read shows %s, not the planted value.", pythonRepr(value))
+		}
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "not_stored",
+			Detail:       detail,
+		}, nil
+	}
+}
