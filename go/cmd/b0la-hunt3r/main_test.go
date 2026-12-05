@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -456,5 +460,231 @@ func TestSpecSecurityCommandOnCrapiSpec(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// loginTestServer mimics one lab login endpoint: it answers the
+// posted credentials with a token at the given JSON path.
+func loginTestServer(t *testing.T, tokenPath, token, password string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var creds map[string]string
+		_ = json.Unmarshal(raw, &creds)
+		if creds["password"] != password {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"bad credentials"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if tokenPath == "token" {
+			fmt.Fprintf(w, `{"token": %q}`, token)
+		} else {
+			fmt.Fprintf(w, `{"authentication": {"token": %q}}`, token)
+		}
+	}))
+}
+
+func writeTempFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoginCommandCrapiAndJuice(t *testing.T) {
+	crapi := loginTestServer(t, "token", "jwt-alice-1", "secret")
+	defer crapi.Close()
+	juice := loginTestServer(t, "authentication.token", "jwt-bob-1", "secret")
+	defer juice.Close()
+	dir := t.TempDir()
+	flows := fmt.Sprintf(`
+flows:
+  - label: alice
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+  - label: bob
+    login_url: %s/rest/user/login
+    token_json_path: authentication.token
+    header_name: Authorization
+    bearer_prefix: true
+    cookie_names: [token]
+`, crapi.URL, juice.URL)
+	creds := `
+credentials:
+  alice:
+    email: alice@lab.local
+    password: secret
+  bob:
+    email: bob@lab.local
+    password: secret
+`
+	flowsPath := writeTempFile(t, dir, "flows.yaml", flows)
+	credsPath := writeTempFile(t, dir, "creds.yaml", creds)
+	outPath := filepath.Join(dir, "identities.yaml")
+	code, out, errOut := runCLI("login", "--flows", flowsPath, "--creds", credsPath, "--out", outPath)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Logged in: alice, bob") {
+		t.Fatalf("stdout missing 'Logged in: alice, bob':\n%s", out)
+	}
+	// Tokens are never printed.
+	for _, token := range []string{"jwt-alice-1", "jwt-bob-1"} {
+		if strings.Contains(out, token) || strings.Contains(errOut, token) {
+			t.Fatalf("output leaks token %s", token)
+		}
+	}
+	info, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("out file missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("out file mode = %o, want 0600", info.Mode().Perm())
+	}
+	// The written file loads as a valid identities file.
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "Bearer jwt-alice-1") || !strings.Contains(string(raw), "Bearer jwt-bob-1") {
+		t.Fatalf("out file missing expected auth headers:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "token: \"jwt-bob-1\"") {
+		t.Fatalf("out file missing Juice token cookie:\n%s", raw)
+	}
+	// And the login output round-trips through validate-config.
+	code, out, errOut = runCLI("validate-config", outPath)
+	if code != 0 {
+		t.Fatalf("validate-config exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "identities: 2") {
+		t.Fatalf("validate-config stdout missing 'identities: 2':\n%s", out)
+	}
+}
+
+func TestLoginCommandMissingCredentials(t *testing.T) {
+	crapi := loginTestServer(t, "token", "jwt-alice-1", "secret")
+	defer crapi.Close()
+	dir := t.TempDir()
+	flows := fmt.Sprintf(`
+flows:
+  - label: alice
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+  - label: bob
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+`, crapi.URL, crapi.URL)
+	creds := `
+credentials:
+  alice:
+    email: alice@lab.local
+    password: secret
+`
+	flowsPath := writeTempFile(t, dir, "flows.yaml", flows)
+	credsPath := writeTempFile(t, dir, "creds.yaml", creds)
+	code, _, errOut := runCLI("login", "--flows", flowsPath, "--creds", credsPath, "--out", filepath.Join(dir, "out.yaml"))
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "no credentials for identity 'bob'") {
+		t.Fatalf("stderr missing missing-credentials error:\n%s", errOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out.yaml")); !os.IsNotExist(err) {
+		t.Fatal("out file was written despite the error")
+	}
+}
+
+func TestLoginCommandBadPasswordFails(t *testing.T) {
+	crapi := loginTestServer(t, "token", "jwt-alice-1", "secret")
+	defer crapi.Close()
+	dir := t.TempDir()
+	flows := fmt.Sprintf(`
+flows:
+  - label: alice
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+  - label: bob
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+`, crapi.URL, crapi.URL)
+	creds := `
+credentials:
+  alice:
+    email: alice@lab.local
+    password: secret
+  bob:
+    email: bob@lab.local
+    password: wrong
+`
+	flowsPath := writeTempFile(t, dir, "flows.yaml", flows)
+	credsPath := writeTempFile(t, dir, "creds.yaml", creds)
+	code, _, errOut := runCLI("login", "--flows", flowsPath, "--creds", credsPath, "--out", filepath.Join(dir, "out.yaml"))
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(errOut, "login failed") {
+		t.Fatalf("stderr missing 'login failed':\n%s", errOut)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "out.yaml")); !os.IsNotExist(err) {
+		t.Fatal("out file was written despite the failed login")
+	}
+}
+
+func TestLoginCommandOutOfScope(t *testing.T) {
+	dir := t.TempDir()
+	flows := `
+flows:
+  - label: alice
+    login_url: http://example.com/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+  - label: bob
+    login_url: http://example.com/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+`
+	creds := `
+credentials:
+  alice:
+    email: alice@lab.local
+    password: secret
+  bob:
+    email: bob@lab.local
+    password: secret
+`
+	flowsPath := writeTempFile(t, dir, "flows.yaml", flows)
+	credsPath := writeTempFile(t, dir, "creds.yaml", creds)
+	code, _, errOut := runCLI("login", "--flows", flowsPath, "--creds", credsPath, "--out", filepath.Join(dir, "out.yaml"))
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(errOut, "not in scope") {
+		t.Fatalf("stderr missing scope refusal:\n%s", errOut)
+	}
+}
+
+func TestLoginCommandUsage(t *testing.T) {
+	code, _, errOut := runCLI("login", "--flows", "flows.yaml")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r login") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }

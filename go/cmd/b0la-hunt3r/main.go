@@ -7,6 +7,8 @@
 // the library modules into one-command flows:
 //
 //	validate-config <file>     check an identities YAML file
+//	login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>
+//	                           log in every identity and write the identities file
 //	analyze <export.json> [...]  ownership map + access matrix +
 //	                           verdicts over recorded traffic
 //	coverage --spec <spec.json> <export.json> [...]
@@ -48,6 +50,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 )
 
@@ -73,6 +76,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		switch argv[0] {
 		case "validate-config":
 			return cmdValidateConfig(argv[1:], stdout, stderr)
+		case "login":
+			return cmdLogin(argv[1:], stdout, stderr)
 		case "analyze":
 			return cmdAnalyze(argv[1:], stdout, stderr)
 		case "coverage":
@@ -113,14 +118,15 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 	if target == "" {
 		fmt.Fprintln(stdout, "Status: recorder, ownership map, session values, mass-assignment")
 		fmt.Fprintln(stdout, "prober, spec coverage, the access matrix, the exposure")
-		fmt.Fprintln(stdout, "detector, the JWT claim inventory and the spec dependency")
-		fmt.Fprintln(stdout, "graph are built and wired into the subcommands below. The")
-		fmt.Fprintln(stdout, "cross-identity replay engine lands in Week 3; the Oracle in")
-		fmt.Fprintln(stdout, "Week 4 (see DESIGN.md).")
+		fmt.Fprintln(stdout, "detector, the JWT claim inventory, the spec dependency")
+		fmt.Fprintln(stdout, "graph and login flows with session management are built and")
+		fmt.Fprintln(stdout, "wired into the subcommands below. The cross-identity replay")
+		fmt.Fprintln(stdout, "engine lands in Week 3; the Oracle in Week 4 (see DESIGN.md).")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Usage:")
 		fmt.Fprintln(stdout, "  b0la-hunt3r <target-url>                  scope-check a target")
 		fmt.Fprintln(stdout, "  b0la-hunt3r validate-config <file>        check an identities file")
+		fmt.Fprintln(stdout, "  b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
 		fmt.Fprintln(stdout, "  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
@@ -632,6 +638,135 @@ func cmdValidateConfig(argv []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "  (names only — auth values are never printed)")
 	return 0
+}
+
+// cmdLogin logs in every identity from a flows file and writes the
+// identities YAML the other subcommands consume (Week 2 session
+// management). Credentials come from a separate file the operator
+// keeps gitignored; only labels and status codes are ever printed.
+func cmdLogin(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>"
+	flowsPath, credsPath, outPath, ok := parseLoginFlags(argv, usage, stderr)
+	if !ok {
+		return 2
+	}
+	flows, err := session.LoadLoginFlows(flowsPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot load login flows %s: %v\n", flowsPath, err)
+		return 2
+	}
+	if len(flows) < identities.MinIdentities {
+		fmt.Fprintf(stderr, "ERROR: login needs at least %d flows (one per identity); got %d\n", identities.MinIdentities, len(flows))
+		return 2
+	}
+	creds, err := session.LoadCredentials(credsPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot load credentials %s: %v\n", credsPath, err)
+		return 2
+	}
+	manager := session.NewSessionManager(nil, scope.DefaultScope())
+	for _, flow := range flows {
+		cred, ok := creds[flow.Label]
+		if !ok {
+			fmt.Fprintf(stderr, "ERROR: no credentials for identity '%s'\n", flow.Label)
+			return 2
+		}
+		if err := manager.Add(flow, cred); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot add login flow for '%s': %v\n", flow.Label, err)
+			return 2
+		}
+	}
+	// Credentials without a flow are refused: a stray password must
+	// never be silently ignored.
+	for label := range creds {
+		known := false
+		for _, flow := range flows {
+			if flow.Label == label {
+				known = true
+			}
+		}
+		if !known {
+			fmt.Fprintf(stderr, "ERROR: credentials for '%s' have no login flow\n", label)
+			return 2
+		}
+	}
+	if err := manager.LoginAll(); err != nil {
+		fmt.Fprintf(stderr, "ERROR: login failed: %v\n", err)
+		return 1
+	}
+	var logged []models.Identity
+	for _, label := range manager.Labels() {
+		id, _ := manager.Identity(label)
+		logged = append(logged, id)
+	}
+	if err := writeIdentitiesFile(logged, outPath); err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot write identities file %s: %v\n", outPath, err)
+		return 1
+	}
+	var labels []string
+	for _, id := range logged {
+		labels = append(labels, id.Label)
+	}
+	fmt.Fprintf(stdout, "Logged in: %s\n", strings.Join(labels, ", "))
+	fmt.Fprintf(stdout, "wrote %s\n", outPath)
+	fmt.Fprintln(stdout, "(tokens are never printed)")
+	return 0
+}
+
+// parseLoginFlags extracts the three required --flows/--creds/--out
+// flags; it prints a usage line and returns false on any problem.
+func parseLoginFlags(argv []string, usage string, stderr io.Writer) (flows, creds, out string, ok bool) {
+	for i := 0; i < len(argv); i++ {
+		var dst *string
+		switch argv[i] {
+		case "--flows":
+			dst = &flows
+		case "--creds":
+			dst = &creds
+		case "--out":
+			dst = &out
+		default:
+			fmt.Fprintln(stderr, usage)
+			return "", "", "", false
+		}
+		if i+1 >= len(argv) {
+			fmt.Fprintln(stderr, usage)
+			return "", "", "", false
+		}
+		i++
+		*dst = argv[i]
+	}
+	if flows == "" || creds == "" || out == "" {
+		fmt.Fprintln(stderr, usage)
+		return "", "", "", false
+	}
+	return flows, creds, out, true
+}
+
+// writeIdentitiesFile writes identities in the loader's YAML format
+// with 0600 permissions: the file holds live session tokens and must
+// never be committed. Values are double-quoted; tokens are
+// base64url, so no quoting edge cases arise.
+func writeIdentitiesFile(ids []models.Identity, path string) error {
+	var b strings.Builder
+	b.WriteString("# Written by `b0la-hunt3r login`. LOCAL ONLY — never commit: it holds live session tokens.\n")
+	b.WriteString("identities:\n")
+	for _, id := range ids {
+		fmt.Fprintf(&b, "  - label: %s\n", strconv.Quote(id.Label))
+		if len(id.AuthHeaders) > 0 {
+			b.WriteString("    auth_headers:\n")
+			for _, name := range sortedKeys(id.AuthHeaders) {
+				fmt.Fprintf(&b, "      %s: %s\n", name, strconv.Quote(id.AuthHeaders[name]))
+			}
+		}
+		if len(id.Cookies) > 0 {
+			b.WriteString("    cookies:\n")
+			for _, name := range sortedKeys(id.Cookies) {
+				fmt.Fprintf(&b, "      %s: %s\n", name, strconv.Quote(id.Cookies[name]))
+			}
+		}
+	}
+	return os.WriteFile(path, []byte(b.String()), 0o600)
 }
 
 // cmdImportHar converts a HAR capture into a Recorder export for one
