@@ -870,7 +870,7 @@ Go-specific mirrors of Python semantics:
 | `models.py` | `internal/models` | **ported** (all dataclasses) |
 | `scope.py` | `internal/scope` | **ported** (tests mirrored 4/4) |
 | `identities.py` | `internal/identities` | **ported** (tests mirrored 5/5) |
-| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`) plus the Go-first `login` and `record` subcommands; messages and exit codes mirror Python; CLI tests 28/28 |
+| `cli.py` | `cmd/b0la-hunt3r` | **ported** — legacy front end + all 9 subcommands (`validate-config`, `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph`, `import-har`, `ids`, `spec-security`) plus the Go-first `login` and `record` subcommands; messages and exit codes mirror Python; CLI tests 30/30 |
 | `recorder.py` | `internal/recorder` | **ported** (tests mirrored 13/13) |
 | `ownership.py` | `internal/ownership` | **ported** (tests mirrored 29/29) |
 | `massassign.py` | `internal/massassign` | **ported** (tests mirrored 13/13) |
@@ -1088,6 +1088,13 @@ seed aborts, non-2xx is recorded) and 3 new CLI tests for
 `record` → `analyze` round-trip, out-of-scope seed writes
 nothing, usage). Go suite: **193 tests passing**, `go vet ./...`
 clean; Python suite untouched at 158.
+
+2026-12-05 (evening, last): `record` takes seed URLs from a
+`--seeds-file` (one URL per line, `#` comments and blank lines
+ignored) as well as from the command line, file URLs first —
+benchmark runs should not need dozens of URLs on one command
+line. 2 new CLI tests (file + argv combined, missing file).
+Go suite: **197 tests passing**.
 
 2026-12-05 (continued): the crawl hardens, and speed becomes a
 requirement. `Crawler.Record` now refreshes the session exactly

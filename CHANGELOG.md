@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-05 — `record` takes a seeds file
+
+- `record --seeds-file <file>` reads seed URLs from a file (one
+  per line, `#` comments and blank lines ignored); file URLs come
+  first, command-line URLs after. 2 new CLI tests. Go suite:
+  **197 tests passing** (was 195). Python suite untouched at 158
+  passing.
+
 ## 2026-12-05 — Crawl hardening: 401 refresh + concurrent identities (Go)
 
 - **`Crawler.Record` refreshes once on a 401** mid-crawl and
