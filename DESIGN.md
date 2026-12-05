@@ -883,7 +883,7 @@ Go-specific mirrors of Python semantics:
 | `idanalysis.py` | `internal/idanalysis` | **ported** (tests mirrored 8/8) |
 | `specsecurity.py` | `internal/specsecurity` | **ported** (tests mirrored 6/6) |
 | — (no Python counterpart) | `internal/session` | **Go-first, Week 2** — login flows + session management (17/17); wired as the `login` subcommand (see below) |
-| — (no Python counterpart) | `internal/crawl` | **Go-first, Week 2** — per-identity crawl driver (4/4); wired as the `record` subcommand (see below) |
+| — (no Python counterpart) | `internal/crawl` | **Go-first, Week 2** — per-identity crawl driver (6/6, incl. 401-refresh + concurrency); wired as the `record` subcommand (see below) |
 
 Go test suite at migration start: 18 tests, all passing
 (`go test ./...`), `go vet ./...` clean.
@@ -1017,7 +1017,9 @@ ownership map would learn nothing, so the tool now logs in itself.
   `refreshed=true`, so the caller can retry the probe itself. Any
   other status returns the current Identity unchanged. Sessions
   are never shared across labels: refreshing alice leaves bob
-  untouched.
+  untouched. The manager is safe for concurrent use: a mutex
+  guards the maps only, never the network I/O, so parallel crawls
+  do not serialise on each other.
 - `LoadLoginFlows` / `ParseLoginFlows` and `LoadCredentials` /
   `ParseCredentials` — YAML loading for the `login` subcommand
   (flows file + credentials file; the credentials file holds live
@@ -1086,3 +1088,17 @@ seed aborts, non-2xx is recorded) and 3 new CLI tests for
 `record` → `analyze` round-trip, out-of-scope seed writes
 nothing, usage). Go suite: **193 tests passing**, `go vet ./...`
 clean; Python suite untouched at 158.
+
+2026-12-05 (continued): the crawl hardens, and speed becomes a
+requirement. `Crawler.Record` now refreshes the session exactly
+once when a seed URL answers 401 mid-crawl and retries that URL
+with the fresh session — both the 401 and the retry stay in the
+recording, a second 401 is recorded as-is and the crawl moves on,
+and a failed refresh aborts that identity. `SessionManager` is
+now safe for concurrent use (a mutex guards the maps only, never
+the network I/O), and `RecordAll` runs the identities
+concurrently — one goroutine each, requests within one identity
+still sequential so the recording order is preserved. The
+concurrency is pinned by a timing test (2 identities x 2 URLs at
+200ms each: ~400ms, bound 650ms) and the whole suite runs clean
+under `go test -race`. Go suite: **195 tests passing**.

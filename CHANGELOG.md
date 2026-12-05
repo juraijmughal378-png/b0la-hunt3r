@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-05 — Crawl hardening: 401 refresh + concurrent identities (Go)
+
+- **`Crawler.Record` refreshes once on a 401** mid-crawl and
+  retries the URL with the fresh session (both the 401 and the
+  retry stay in the recording; a second 401 is recorded and the
+  crawl moves on; a failed refresh aborts that identity).
+- **Speed (new official requirement):** `SessionManager` is now
+  safe for concurrent use (mutex guards the maps only, never the
+  network I/O) and `RecordAll` runs the identities concurrently —
+  one goroutine each, per-identity request order preserved. Pinned
+  by a timing test and verified with `go test -race` (clean). Go
+  suite: **195 tests passing** (was 193). Python suite untouched
+  at 158 passing. See DESIGN.md, `internal/crawl` /
+  `internal/session`.
+
 ## 2026-12-05 — Week 2, second step: per-identity crawl driver + `record` (Go)
 
 - **New Go package `internal/crawl`** (4/4 tests) — the Week 2
