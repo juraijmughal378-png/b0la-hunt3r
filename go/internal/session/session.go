@@ -36,6 +36,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
@@ -203,11 +204,15 @@ func buildIdentity(flow LoginFlow, token string) models.Identity {
 }
 
 // SessionManager holds one live session per identity label: the flow
-// and credentials that produced it, and the current Identity. One
-// manager is used by a single goroutine, like the rest of the tool.
+// and credentials that produced it, and the current Identity. It is
+// safe for concurrent use: the mutex guards the maps only, never the
+// network I/O, so parallel crawls log in and refresh without
+// serialising on each other (speed is an official requirement since
+// the 2026-12-05 scope expansion).
 type SessionManager struct {
 	client  *http.Client
 	scope   *scope.Scope
+	mu      sync.Mutex
 	flows   map[string]LoginFlow
 	creds   map[string]Credentials
 	current map[string]models.Identity
@@ -234,6 +239,8 @@ func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
 	if err := flow.Validate(); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if _, exists := m.flows[flow.Label]; exists {
 		return &LoginError{Label: flow.Label, Reason: "duplicate session label"}
 	}
@@ -245,16 +252,30 @@ func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
 // Login logs in as label and stores the resulting Identity,
 // replacing any previous session for that label.
 func (m *SessionManager) Login(label string) (models.Identity, error) {
-	flow, ok := m.flows[label]
+	flow, creds, ok := m.flowFor(label)
 	if !ok {
 		return models.Identity{}, &LoginError{Label: label, Reason: "unknown session label"}
 	}
-	id, err := Login(m.client, flow, m.creds[label], m.scope)
+	id, err := Login(m.client, flow, creds, m.scope)
 	if err != nil {
 		return models.Identity{}, err
 	}
+	m.mu.Lock()
 	m.current[label] = id
+	m.mu.Unlock()
 	return id, nil
+}
+
+// flowFor returns a copy of the registered flow and credentials for
+// label, so the network call happens outside the lock.
+func (m *SessionManager) flowFor(label string) (LoginFlow, Credentials, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	flow, ok := m.flows[label]
+	if !ok {
+		return LoginFlow{}, Credentials{}, false
+	}
+	return flow, m.creds[label], true
 }
 
 // LoginAll logs in every registered label, in label order for a
@@ -272,6 +293,8 @@ func (m *SessionManager) LoginAll() error {
 // Identity returns the current live Identity for label, or false
 // when that label has not logged in yet.
 func (m *SessionManager) Identity(label string) (models.Identity, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	id, ok := m.current[label]
 	return id, ok
 }
@@ -292,7 +315,7 @@ func (m *SessionManager) Refresh(label string) (models.Identity, error) {
 // status returns the current Identity with refreshed=false. An unknown
 // label, a missing session, or a probe error is an error.
 func (m *SessionManager) EnsureFresh(label string, probe func(models.Identity) (int, error)) (models.Identity, bool, error) {
-	current, ok := m.current[label]
+	current, ok := m.Identity(label)
 	if !ok {
 		return models.Identity{}, false, &LoginError{Label: label, Reason: "no live session for label"}
 	}
@@ -312,6 +335,8 @@ func (m *SessionManager) EnsureFresh(label string, probe func(models.Identity) (
 
 // labels returns the registered labels in sorted order.
 func (m *SessionManager) labels() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.flows))
 	for label := range m.flows {
 		out = append(out, label)
