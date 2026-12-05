@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 )
 
 // Mirrors the legacy-front-end cases of tests/test_cli.py, plus the
@@ -464,8 +466,9 @@ func TestSpecSecurityCommandOnCrapiSpec(t *testing.T) {
 }
 
 // loginTestServer mimics one lab login endpoint: it answers the
-// posted credentials with a token at the given JSON path.
-func loginTestServer(t *testing.T, tokenPath, token, password string) *httptest.Server {
+// posted credentials with a per-label token ("jwt-<label>-1") at the
+// given JSON path, so one server can serve every identity.
+func loginTestServer(t *testing.T, tokenPath, password string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -476,6 +479,8 @@ func loginTestServer(t *testing.T, tokenPath, token, password string) *httptest.
 			_, _ = w.Write([]byte(`{"message":"bad credentials"}`))
 			return
 		}
+		label := strings.SplitN(creds["email"], "@", 2)[0]
+		token := "jwt-" + label + "-1"
 		w.Header().Set("Content-Type", "application/json")
 		if tokenPath == "token" {
 			fmt.Fprintf(w, `{"token": %q}`, token)
@@ -495,9 +500,9 @@ func writeTempFile(t *testing.T, dir, name, content string) string {
 }
 
 func TestLoginCommandCrapiAndJuice(t *testing.T) {
-	crapi := loginTestServer(t, "token", "jwt-alice-1", "secret")
+	crapi := loginTestServer(t, "token", "secret")
 	defer crapi.Close()
-	juice := loginTestServer(t, "authentication.token", "jwt-bob-1", "secret")
+	juice := loginTestServer(t, "authentication.token", "secret")
 	defer juice.Close()
 	dir := t.TempDir()
 	flows := fmt.Sprintf(`
@@ -568,7 +573,7 @@ credentials:
 }
 
 func TestLoginCommandMissingCredentials(t *testing.T) {
-	crapi := loginTestServer(t, "token", "jwt-alice-1", "secret")
+	crapi := loginTestServer(t, "token", "secret")
 	defer crapi.Close()
 	dir := t.TempDir()
 	flows := fmt.Sprintf(`
@@ -605,7 +610,7 @@ credentials:
 }
 
 func TestLoginCommandBadPasswordFails(t *testing.T) {
-	crapi := loginTestServer(t, "token", "jwt-alice-1", "secret")
+	crapi := loginTestServer(t, "token", "secret")
 	defer crapi.Close()
 	dir := t.TempDir()
 	flows := fmt.Sprintf(`
@@ -685,6 +690,121 @@ func TestLoginCommandUsage(t *testing.T) {
 		t.Fatalf("exit = %d, want 2", code)
 	}
 	if !strings.Contains(errOut, "usage: b0la-hunt3r login") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
+
+// recordAppServer answers GETs with a body naming the caller from
+// its Authorization header, so a recording can prove which identity
+// made each request.
+func recordAppServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		label := strings.TrimPrefix(strings.TrimSuffix(auth, "-1"), "Bearer jwt-")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"path": %q, "seen_as": %q}`, r.URL.Path, label)
+	}))
+}
+
+func recordFlowsAndCreds(t *testing.T, dir, loginURL string) (string, string) {
+	t.Helper()
+	flows := fmt.Sprintf(`
+flows:
+  - label: alice
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+  - label: bob
+    login_url: %s/identity/api/auth/login
+    token_json_path: token
+    header_name: Authorization
+    bearer_prefix: true
+`, loginURL, loginURL)
+	creds := `
+credentials:
+  alice:
+    email: alice@lab.local
+    password: secret
+  bob:
+    email: bob@lab.local
+    password: secret
+`
+	return writeTempFile(t, dir, "flows.yaml", flows), writeTempFile(t, dir, "creds.yaml", creds)
+}
+
+func TestRecordCommandHappyPath(t *testing.T) {
+	login := loginTestServer(t, "token", "secret")
+	defer login.Close()
+	app := recordAppServer(t)
+	defer app.Close()
+	dir := t.TempDir()
+	flowsPath, credsPath := recordFlowsAndCreds(t, dir, login.URL)
+	outDir := filepath.Join(dir, "exports")
+	code, out, errOut := runCLI("record", "--flows", flowsPath, "--creds", credsPath, "--out-dir", outDir,
+		app.URL+"/api/things", app.URL+"/api/things/1")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	for _, label := range []string{"alice", "bob"} {
+		if !strings.Contains(out, "Recorded: "+label+": 2 exchanges") {
+			t.Fatalf("stdout missing 'Recorded: %s: 2 exchanges':\n%s", label, out)
+		}
+		path := filepath.Join(outDir, label+".json")
+		exchanges, err := recorder.LoadExchanges(path)
+		if err != nil {
+			t.Fatalf("LoadExchanges(%s): %v", path, err)
+		}
+		if len(exchanges) != 2 {
+			t.Fatalf("%s exchanges = %d, want 2", label, len(exchanges))
+		}
+		for _, ex := range exchanges {
+			if ex.IdentityLabel != label {
+				t.Fatalf("exchange label = %q, want %q", ex.IdentityLabel, label)
+			}
+			if !strings.Contains(ex.ResponseBody, `"seen_as": "`+label+`"`) {
+				t.Fatalf("%s response does not show its own label: %s", label, ex.ResponseBody)
+			}
+		}
+	}
+	// The exports feed straight into analyze.
+	code, out, errOut = runCLI("analyze", filepath.Join(outDir, "alice.json"), filepath.Join(outDir, "bob.json"))
+	if code != 0 {
+		t.Fatalf("analyze exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "identities seen: alice, bob") {
+		t.Fatalf("analyze stdout missing 'identities seen: alice, bob':\n%s", out)
+	}
+}
+
+func TestRecordCommandOutOfScope(t *testing.T) {
+	login := loginTestServer(t, "token", "secret")
+	defer login.Close()
+	app := recordAppServer(t)
+	defer app.Close()
+	dir := t.TempDir()
+	flowsPath, credsPath := recordFlowsAndCreds(t, dir, login.URL)
+	outDir := filepath.Join(dir, "exports")
+	code, _, errOut := runCLI("record", "--flows", flowsPath, "--creds", credsPath, "--out-dir", outDir,
+		app.URL+"/api/things", "http://example.com/api/things")
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(errOut, "record failed") || !strings.Contains(errOut, "not in scope") {
+		t.Fatalf("stderr missing record-failed scope error:\n%s", errOut)
+	}
+	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+		t.Fatal("out dir was created despite the failed record")
+	}
+}
+
+func TestRecordCommandUsage(t *testing.T) {
+	code, _, errOut := runCLI("record", "--flows", "flows.yaml", "--creds", "creds.yaml", "--out-dir", "out")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r record") {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }

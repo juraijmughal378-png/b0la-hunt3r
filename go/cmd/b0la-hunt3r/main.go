@@ -9,6 +9,8 @@
 //	validate-config <file>     check an identities YAML file
 //	login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>
 //	                           log in every identity and write the identities file
+//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> <url> [...]
+//	                           log in, visit each URL as each identity, write one export per identity
 //	analyze <export.json> [...]  ownership map + access matrix +
 //	                           verdicts over recorded traffic
 //	coverage --spec <spec.json> <export.json> [...]
@@ -35,12 +37,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
@@ -78,6 +82,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdValidateConfig(argv[1:], stdout, stderr)
 		case "login":
 			return cmdLogin(argv[1:], stdout, stderr)
+		case "record":
+			return cmdRecord(argv[1:], stdout, stderr)
 		case "analyze":
 			return cmdAnalyze(argv[1:], stdout, stderr)
 		case "coverage":
@@ -119,14 +125,16 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Status: recorder, ownership map, session values, mass-assignment")
 		fmt.Fprintln(stdout, "prober, spec coverage, the access matrix, the exposure")
 		fmt.Fprintln(stdout, "detector, the JWT claim inventory, the spec dependency")
-		fmt.Fprintln(stdout, "graph and login flows with session management are built and")
-		fmt.Fprintln(stdout, "wired into the subcommands below. The cross-identity replay")
-		fmt.Fprintln(stdout, "engine lands in Week 3; the Oracle in Week 4 (see DESIGN.md).")
+		fmt.Fprintln(stdout, "graph, login flows with session management and the")
+		fmt.Fprintln(stdout, "per-identity crawl driver are built and wired into the")
+		fmt.Fprintln(stdout, "subcommands below. The cross-identity replay engine lands")
+		fmt.Fprintln(stdout, "in Week 3; the Oracle in Week 4 (see DESIGN.md).")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Usage:")
 		fmt.Fprintln(stdout, "  b0la-hunt3r <target-url>                  scope-check a target")
 		fmt.Fprintln(stdout, "  b0la-hunt3r validate-config <file>        check an identities file")
 		fmt.Fprintln(stdout, "  b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> <url> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
 		fmt.Fprintln(stdout, "  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
@@ -640,40 +648,34 @@ func cmdValidateConfig(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// cmdLogin logs in every identity from a flows file and writes the
-// identities YAML the other subcommands consume (Week 2 session
-// management). Credentials come from a separate file the operator
-// keeps gitignored; only labels and status codes are ever printed.
-func cmdLogin(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>"
-	flowsPath, credsPath, outPath, ok := parseLoginFlags(argv, usage, stderr)
-	if !ok {
-		return 2
-	}
+// loadManager builds a SessionManager from a flows file and a
+// credentials file, shared by the `login` and `record` subcommands.
+// It returns nil and an exit code (2) on any configuration problem.
+func loadManager(flowsPath, credsPath string, stderr io.Writer) (*session.SessionManager, int) {
 	flows, err := session.LoadLoginFlows(flowsPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: cannot load login flows %s: %v\n", flowsPath, err)
-		return 2
+		return nil, 2
 	}
 	if len(flows) < identities.MinIdentities {
 		fmt.Fprintf(stderr, "ERROR: login needs at least %d flows (one per identity); got %d\n", identities.MinIdentities, len(flows))
-		return 2
+		return nil, 2
 	}
 	creds, err := session.LoadCredentials(credsPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: cannot load credentials %s: %v\n", credsPath, err)
-		return 2
+		return nil, 2
 	}
 	manager := session.NewSessionManager(nil, scope.DefaultScope())
 	for _, flow := range flows {
 		cred, ok := creds[flow.Label]
 		if !ok {
 			fmt.Fprintf(stderr, "ERROR: no credentials for identity '%s'\n", flow.Label)
-			return 2
+			return nil, 2
 		}
 		if err := manager.Add(flow, cred); err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot add login flow for '%s': %v\n", flow.Label, err)
-			return 2
+			return nil, 2
 		}
 	}
 	// Credentials without a flow are refused: a stray password must
@@ -687,8 +689,25 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 		}
 		if !known {
 			fmt.Fprintf(stderr, "ERROR: credentials for '%s' have no login flow\n", label)
-			return 2
+			return nil, 2
 		}
+	}
+	return manager, 0
+}
+
+// cmdLogin logs in every identity from a flows file and writes the
+// identities YAML the other subcommands consume (Week 2 session
+// management). Credentials come from a separate file the operator
+// keeps gitignored; only labels and status codes are ever printed.
+func cmdLogin(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>"
+	flowsPath, credsPath, outPath, ok := parseLoginFlags(argv, usage, stderr)
+	if !ok {
+		return 2
+	}
+	manager, code := loadManager(flowsPath, credsPath, stderr)
+	if code != 0 {
+		return code
 	}
 	if err := manager.LoginAll(); err != nil {
 		fmt.Fprintf(stderr, "ERROR: login failed: %v\n", err)
@@ -711,6 +730,82 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "wrote %s\n", outPath)
 	fmt.Fprintln(stdout, "(tokens are never printed)")
 	return 0
+}
+
+// cmdRecord logs in every identity, visits each seed URL as each
+// identity, and writes one Recorder export per identity into the
+// out directory (`<label>.json`). A failed login or a failed visit
+// exits 1 and writes nothing, so a partial crawl is never mistaken
+// for a complete recording.
+func cmdRecord(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> <url> [...]"
+	flowsPath, credsPath, outDir, urls, ok := parseRecordFlags(argv, usage, stderr)
+	if !ok || len(urls) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	manager, code := loadManager(flowsPath, credsPath, stderr)
+	if code != 0 {
+		return code
+	}
+	if err := manager.LoginAll(); err != nil {
+		fmt.Fprintf(stderr, "ERROR: login failed: %v\n", err)
+		return 1
+	}
+	crawler := crawl.NewCrawler(nil, scope.DefaultScope(), manager)
+	recorded, err := crawler.RecordAll(urls)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: record failed: %v\n", err)
+		return 1
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot create out directory %s: %v\n", outDir, err)
+		return 1
+	}
+	for _, label := range manager.Labels() {
+		path := filepath.Join(outDir, label+".json")
+		if err := recorder.DumpExchanges(recorded[label], path); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write export %s: %v\n", path, err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "Recorded: %s: %d exchanges -> %s\n", label, len(recorded[label]), path)
+	}
+	return 0
+}
+
+// parseRecordFlags extracts the --flows/--creds/--out-dir flags and
+// the positional seed URLs; it prints a usage line and returns false
+// on any problem.
+func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir string, urls []string, ok bool) {
+	for i := 0; i < len(argv); i++ {
+		var dst *string
+		switch argv[i] {
+		case "--flows":
+			dst = &flows
+		case "--creds":
+			dst = &creds
+		case "--out-dir":
+			dst = &outDir
+		default:
+			if strings.HasPrefix(argv[i], "-") {
+				fmt.Fprintln(stderr, usage)
+				return "", "", "", nil, false
+			}
+			urls = append(urls, argv[i])
+			continue
+		}
+		if i+1 >= len(argv) {
+			fmt.Fprintln(stderr, usage)
+			return "", "", "", nil, false
+		}
+		i++
+		*dst = argv[i]
+	}
+	if flows == "" || creds == "" || outDir == "" {
+		fmt.Fprintln(stderr, usage)
+		return "", "", "", nil, false
+	}
+	return flows, creds, outDir, urls, true
 }
 
 // parseLoginFlags extracts the three required --flows/--creds/--out
