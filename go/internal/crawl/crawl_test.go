@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
@@ -127,6 +128,138 @@ func TestRecordOutOfScopeAborts(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not in scope") {
 		t.Fatalf("error = %v, want a scope refusal", err)
+	}
+}
+
+// rotatingLoginServer issues a fresh token on every login: the
+// first login for a label returns "jwt-<label>-1", the second
+// "jwt-<label>-2", and so on. It counts logins per label.
+type rotatingLoginServer struct {
+	server *httptest.Server
+	logins map[string]int
+}
+
+func newRotatingLoginServer(t *testing.T) *rotatingLoginServer {
+	t.Helper()
+	srv := &rotatingLoginServer{logins: make(map[string]int)}
+	srv.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var creds map[string]string
+		_ = json.Unmarshal(raw, &creds)
+		label := strings.SplitN(creds["email"], "@", 2)[0]
+		if creds["password"] != "secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"bad credentials"}`))
+			return
+		}
+		srv.logins[label]++
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"token": "jwt-%s-%d"}`, label, srv.logins[label])
+	}))
+	return srv
+}
+
+// expiringAppServer accepts only the CURRENT token per label: the
+// token number the test says is current. An older token gets a 401,
+// which is how an expired session behaves.
+func expiringAppServer(t *testing.T, current map[string]int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Authorization: "Bearer jwt-<label>-<n>".
+		parts := strings.Split(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer jwt-"), "-")
+		label, n := "", 0
+		if len(parts) == 2 {
+			label = parts[0]
+			fmt.Sscanf(parts[1], "%d", &n)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if current[label] != n {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"token expired"}`))
+			return
+		}
+		fmt.Fprintf(w, `{"path": %q, "seen_as": %q}`, r.URL.Path, label)
+	}))
+}
+
+func TestRecordRefreshesOnceOn401(t *testing.T) {
+	login := newRotatingLoginServer(t)
+	defer login.server.Close()
+	// The app accepts the token number the login server last
+	// issued for each label; the crawl starts with token 1, which
+	// the test then expires by logging in again out of band.
+	current := map[string]int{"alice": 1, "bob": 1}
+	app := expiringAppServer(t, current)
+	defer app.Close()
+	m := session.NewSessionManager(nil, scope.NewScope("127.0.0.1"))
+	for _, label := range []string{"alice", "bob"} {
+		flow := session.LoginFlow{
+			Label:         label,
+			LoginURL:      login.server.URL + "/login",
+			TokenJSONPath: "token",
+			HeaderName:    "Authorization",
+			BearerPrefix:  true,
+		}
+		if err := m.Add(flow, session.Credentials{Email: label + "@lab.local", Password: "secret"}); err != nil {
+			t.Fatalf("Add %s: %v", label, err)
+		}
+	}
+	if err := m.LoginAll(); err != nil {
+		t.Fatalf("LoginAll: %v", err)
+	}
+	// Expire alice's token out of band: the next login issues
+	// token 2, so the app now only accepts token 2 for alice.
+	current["alice"] = 2
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), m)
+	exchanges, err := c.Record("alice", []string{app.URL + "/api/things", app.URL + "/api/other"})
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	// First URL: 401 with the stale token, refresh (login 2),
+	// retry 200. Second URL: 200 straight away.
+	if len(exchanges) != 3 {
+		t.Fatalf("exchanges = %d, want 3 (401 + retry + second URL)", len(exchanges))
+	}
+	if exchanges[0].Status != http.StatusUnauthorized || exchanges[1].Status != http.StatusOK || exchanges[2].Status != http.StatusOK {
+		t.Fatalf("statuses = %d, %d, %d, want 401, 200, 200", exchanges[0].Status, exchanges[1].Status, exchanges[2].Status)
+	}
+	if !strings.Contains(exchanges[1].ResponseBody, `"seen_as": "alice"`) {
+		t.Fatalf("retry response does not show alice: %s", exchanges[1].ResponseBody)
+	}
+	if login.logins["alice"] != 2 {
+		t.Fatalf("alice logins = %d, want 2 (initial + exactly one refresh)", login.logins["alice"])
+	}
+	if login.logins["bob"] != 1 {
+		t.Fatalf("bob logins = %d, want 1 (untouched)", login.logins["bob"])
+	}
+}
+
+func TestRecordAllRunsIdentitiesConcurrently(t *testing.T) {
+	login := loginServer(t)
+	defer login.Close()
+	// Each request takes 200ms. Sequentially, 2 identities x 2 URLs
+	// would take 800ms; concurrently it takes ~400ms. The bound
+	// (650ms) leaves generous headroom for a loaded machine while
+	// still catching a sequential implementation.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"path": %q}`, r.URL.Path)
+	}))
+	defer slow.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(t, login.URL+"/login"))
+	urls := []string{slow.URL + "/api/a", slow.URL + "/api/b"}
+	start := time.Now()
+	recorded, err := c.RecordAll(urls)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RecordAll: %v", err)
+	}
+	if len(recorded) != 2 || len(recorded["alice"]) != 2 || len(recorded["bob"]) != 2 {
+		t.Fatalf("recorded = %v, want 2 exchanges per identity", recorded)
+	}
+	if elapsed >= 650*time.Millisecond {
+		t.Fatalf("RecordAll took %v, want under 650ms (identities must run concurrently)", elapsed)
 	}
 }
 
