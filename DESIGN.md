@@ -1102,3 +1102,30 @@ still sequential so the recording order is preserved. The
 concurrency is pinned by a timing test (2 identities x 2 URLs at
 200ms each: ~400ms, bound 650ms) and the whole suite runs clean
 under `go test -race`. Go suite: **195 tests passing**.
+
+### Live verification (2026-12-05 evening, real labs)
+
+The session + crawl work was verified against the live labs, not
+just `httptest` servers. The native crAPI stack
+(`labs/native/start-crapi.sh`) and Juice Shop
+(`labs/juice-shop-runtime`) were started on this VM, accounts
+re-provisioned (`labs/reprovision.py`), and the Go binary drove
+the full flow:
+
+- crAPI: `login` (flat `token`) succeeded for alice + bob,
+  `validate-config` accepted the written identities file,
+  `record` captured the dashboard + vehicles list as each
+  identity, and `analyze` ran over the exports (2 files,
+  4 exchanges).
+- Juice Shop: `login` (nested `authentication.token` + `token`
+  cookie) succeeded for alice + bob, `record` captured
+  `/rest/products/search` + `/api/Products` as each identity.
+
+Exports were checked for leaked auth material (no `Bearer` /
+JWT-shaped strings present). Honest caveat, stated plainly: the
+`analyze` runs over these tiny 2-URL samples flag raw conflicts
+(crAPI: 1 `policy_violation` on object `0` in the dashboard;
+Juice: 46 conflicts on the public product list) — those are
+unfiltered ownership signals on shared/public data, NOT verified
+findings. Deterministic confirmation (canary + oracle + second
+clean run) is Week 3/4 work and was not claimed here.

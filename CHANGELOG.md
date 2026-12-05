@@ -408,3 +408,15 @@ checked before any traffic, lab targets and provisioned accounts only.
   under bare ID 4) — no genuine private-object leak is present
   in the saved set. Full account in DESIGN.md.
 - Tests: 78 → 91 (13 new access-matrix tests).
+
+## 2026-12-05 — Live verification against real crAPI + Juice Shop
+
+- The native crAPI stack and Juice Shop were started on this VM,
+  accounts re-provisioned, and the Go binary drove `login` →
+  `validate-config` → `record` → `analyze` live on both targets:
+  crAPI login (flat token) and Juice login (nested token +
+  cookie) both work; exports contain no auth material. Caveat:
+  the tiny 2-URL samples flag raw ownership conflicts that are
+  NOT verified findings (shared/public data) — the oracle
+  (Week 4) is what turns a signal into a finding. Labs left
+  running (loopback only). See DESIGN.md, "Live verification".
