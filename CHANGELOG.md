@@ -1,5 +1,72 @@
 # Changelog
 
+## 2026-12-06 — Parallel crawl + read-vs-write asymmetry check (Go)
+
+- **Parallel crawl (Week 2, speed requirement):** `record` now
+  takes `--workers N` (default 1, sequential — existing flows
+  unchanged). `RecordParallel` / `RecordAllParallel` run up to N
+  requests concurrently per identity with a bounded worker pool
+  and reassemble exchanges in seed order; each worker owns its
+  own Recorder, 401 refreshes are serialised (one login for two
+  simultaneous expiries). Pinned by 4 new crawl tests + 2 CLI
+  tests. Honest numbers: on loopback the parallel path is slower
+  (~1.55 ms vs ~0.89 ms for 10 URLs x 2 identities — overhead
+  dominates at ~0.08 ms/request); the win is on latent targets,
+  where 8 x 100 ms requests finish in ~200 ms instead of ~800 ms.
+- **Read-vs-write authorisation asymmetry (new `auth-asym`
+  subcommand):** from the spec alone, flags every write whose
+  declared auth is weaker than the GET on the same resource
+  (collection + item templates grouped; ladder
+  secured/global > undeclared > public). The pattern is the
+  CVE-2026-71507 Dolibarr shape, and the evidence behind it is
+  Kaur arXiv:2605.25865 (Action-Level BOLA 41.7%) + KushoAI State
+  of API Security 2026. A flag is a signal, not a finding — the
+  Week 4 oracle confirms it. Live on the crAPI spec: 0
+  asymmetries (honest negative). 7 new authasym tests + 2 CLI
+  tests. No replay, no canary: Week 3 stays stopped.
+- **Tests: 214 Go passing** (was 199), `go vet` clean,
+  `go test -race` clean (crawl, authasym, cmd); **158 Python
+  passing, untouched.**
+- **Research (rule 6):** today's intake saved at
+  `goals/crossaccount-verification-first-bola-agent/hidden_files/research/access-control-2026-12-06.md`.
+
+## 2026-12-05 — Shared-conflict split in `analyze` + benchmarks (Go)
+
+- **Conflicts on public objects are no longer counted as targets:**
+  the ownership map already marked shared objects, but `analyze`
+  printed every conflict as one undifferentiated "true conflicts"
+  count — the evening live run showed 46 conflicts on Juice Shop's
+  public product list, all of them public-data noise. New
+  `SharedConflicts()` / `NonSharedConflicts()` split the count
+  (Go only; the Python side is the frozen reference): `analyze`
+  now prints `true conflicts: N (M on shared/public objects — not
+  BOLA targets)`, lists the non-shared conflicts as the targets
+  and the shared ones under their own heading. The split labels,
+  never hides: together they partition `Conflicts()` exactly, and
+  the stored family (first recorded = path family) keeps the check
+  conservative — a body family shared on core projection alone
+  never hides a conflict whose path family differs.
+- **Benchmarks (speed requirement baseline):** `BenchmarkObserve`
+  ~83 ms for a 500-exchange map build, `BenchmarkExtractObjectRefs`
+  ~0.78 ms per 50-object list response, `BenchmarkRecordAll` ~0.80 ms
+  for 10 URLs x 2 identities on loopback (first numbers on this VM).
+- **Research (rule 6):** today's intake — arXiv:2605.25865 (107
+  HackerOne BOLA disclosures: action-level BOLA 41.7% of confirmed
+  cases) and verb-frequency data (PUT > PATCH > GET > DELETE) —
+  recorded in DESIGN.md as a Week 3 design input: the replay engine
+  must be verb-first, state-changing replays before GET reads.
+  Research note:
+  `goals/crossaccount-verification-first-bola-agent/hidden_files/research/access-control-2026-12-05-evening.md`.
+- **Live verification:** labs died mid-session (all ports refused)
+  and were restarted (crAPI via `start-crapi.sh`, Juice Shop via
+  `node start-localhost.js`), accounts re-provisioned, then the new
+  binary drove `login` → `record` → `analyze` on both: crAPI 27/27
+  conflicts shared, Juice Shop 46/46 shared, 0 `policy_violation`
+  verdicts on the public seeds — correct, no finding without proof.
+  Go suite: **199 tests passing** (was 197), `go vet` clean,
+  `go test -race` clean. Python suite untouched at 158 passing.
+  See DESIGN.md, `internal/ownership`.
+
 ## 2026-12-05 — `record` takes a seeds file
 
 - `record --seeds-file <file>` reads seed URLs from a file (one

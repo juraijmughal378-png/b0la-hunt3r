@@ -26,7 +26,15 @@ control looks weak; only the Oracle (pure code) may declare a finding.
    markers as one identity (profile fields, notes, orders where the app allows).
 6. **Replay engine** (`replay.py`) — replays identity A's requests using
    identity B's session; mutates identifiers in path, query, JSON body and
-   headers. Rate-limited, fully logged.
+   headers. Rate-limited, fully logged. Verb-first (research note,
+   2026-12-05): state-changing replays come first — PUT/PATCH/DELETE of
+   another identity's objects before GET reads. An empirical taxonomy of
+   107 HackerOne BOLA disclosures (Kaur, arXiv:2605.25865, May 2026)
+   puts Action-Level Object BOLA — unauthorised state-changing actions
+   on another user's objects — at 41.7% of confirmed cases, and
+   verb-frequency data (vibe-eval, Nov 2025–Apr 2026) ranks PUT highest,
+   then PATCH, GET, DELETE; read-only replay would miss the dominant
+   family. (Week 3, stopped until the user lifts it.)
 7. **Differ** (`differ.py`) — normalises dynamic content (timestamps, CSRF
    tokens, nonces, ads) before comparing responses, to kill false positives.
 8. **Oracle** (`oracle.py`) — a finding exists IFF a cross-identity response
@@ -240,6 +248,30 @@ Consumed by: `ownership.py` (takes `Exchange` lists) and the replay engine
   verdicts are the documented artefacts of other classes — the
   `video_id` 0 sentinel and the cross-family bare ID 3), Juice
   Shop unchanged.
+- Shared-conflict split (amendment, 2026-12-05, off-plan extra, Go
+  only — the Python side is the frozen reference). `Conflicts()` still
+  returns every conflict, but `analyze` now splits the count: a
+  conflict whose object is marked shared is printed under
+  "shared-object conflicts (public content, not BOLA targets)" and
+  excluded from the target list, because the evening live run showed
+  the raw count drowning the signal — 46 conflicts on Juice Shop's
+  public product list, all of them shared. The split is a label, not
+  a filter: `SharedConflicts()` / `NonSharedConflicts()` partition
+  `Conflicts()` exactly. The family stored on a conflict is the first
+  recorded one (path refs are extracted before body refs, so it is
+  the path family); the check is conservative in that direction — a
+  path family is shared only when whole response bodies match, which
+  also makes every body family shared, while a body family shared on
+  core projection alone never hides a conflict whose path family
+  differs. Live verification (2026-12-05, after a lab restart):
+  crAPI 27/27 conflicts shared, Juice Shop 46/46 shared, 0
+  `policy_violation` verdicts on the public seeds — correct, since
+  no finding exists without proof. Benchmarks added the same day
+  (`BenchmarkObserve` ~83 ms for a 500-exchange map build,
+  `BenchmarkExtractObjectRefs` ~0.78 ms per 50-object list,
+  `BenchmarkRecordAll` ~0.80 ms for 10 URLs x 2 identities on
+  loopback; first numbers on this VM, the baseline for the speed
+  requirement).
 
 Consumed by: the canary system and replay engine (Week 3 — they take target
 objects from `objects_owned_by` / `all_objects`) and the Oracle (Week 4 —
@@ -1109,6 +1141,78 @@ still sequential so the recording order is preserved. The
 concurrency is pinned by a timing test (2 identities x 2 URLs at
 200ms each: ~400ms, bound 650ms) and the whole suite runs clean
 under `go test -race`. Go suite: **195 tests passing**.
+
+2026-12-06: the crawl parallelises within one identity as well.
+`RecordParallel(label, urls, workers)` runs up to `workers`
+requests concurrently per identity with a bounded worker pool and
+reassembles the exchanges in seed order, so the ownership map sees
+identical input either way. Each worker owns its own Recorder
+bound to the same live identity (auth material is read-only once
+loaded; the HTTP client is safe for concurrent use); a 401
+refreshes once under a Crawler-level mutex, so two simultaneous
+expiries cost one login and the retry uses the fresh session.
+`workers <= 1` is exactly `Record`, and `RecordAllParallel` is
+`RecordAll` with the per-identity crawl parallelised. `record`
+takes `--workers N` (default 1, sequential — existing flows
+unchanged). Pinned by tests: seed order preserved across 8 URLs
+at 4 workers, a timing test (8 URLs at 100ms each: ~200ms,
+bound 550ms), workers=1 identical to sequential, out-of-scope
+aborts, plus a CLI test that `--workers 4` exports are identical
+to the sequential run. Honest benchmark note: on loopback with
+near-zero request latency the parallel path is *slower*
+(`BenchmarkRecordParallel` ~1.55 ms vs `BenchmarkRecordAll`
+~0.89 ms for 10 URLs x 2 identities — goroutine/channel
+overhead dominates when a request costs ~0.08 ms). The win is on
+targets with real latency, where the crawl is mostly network
+wait: that is what the timing test measures. Live timing on Juice
+Shop (8 seed URLs x 2 identities, two rounds each): sequential
+~635 ms average, `--workers 4` ~477 ms average — about 25%
+faster on loopback, with byte-identical export order. The gain is
+modest because Juice answers fast and login dominates both runs;
+the parallel path pays off more the slower the target is. Go
+suite: **214 tests passing** (see below).
+
+### `internal/authasym` — read-vs-write authorisation asymmetry (Go-first, extra, built 2026-12-06)
+
+Research-first intake, 2026-12-06 (rule 6): the pattern is
+confirmed in the wild. CVE-2026-71507 (Dolibarr, CVSS 6.5): the
+read route on a supplier bank account enforced the object-level
+check (403), but the create/update/delete routes on the same
+object checked only the general "can edit companies" right — a
+low-privilege API key could replace a supplier's IBAN and
+redirect the next SEPA payment run. In 107 classified HackerOne
+BOLA disclosures (Kaur, arXiv:2605.25865), Action-Level Object
+BOLA is 41.7% of confirmed cases and state-changing operations
+46.4% (deletions alone 15.5%); KushoAI's State of API Security
+2026 (1.4M test executions) finds 38% of security failures are
+auth/authz, BOLA 22%, and fewer than 30% of test suites verify
+authenticated scoping. Research note:
+`goals/crossaccount-verification-first-bola-agent/hidden_files/research/access-control-2026-12-06.md`.
+
+- `FindAsymmetries(inventory)` groups the specsecurity inventory
+  by resource — a path template with trailing `{param}` segments
+  stripped, so GET on a collection and PUT/DELETE on one of its
+  items are the same resource (the Dolibarr shape) — and flags
+  every write (PUT, PATCH, DELETE, POST) whose declared auth is
+  strictly weaker than the resource's strongest GET, on the
+  ladder secured/global > undeclared > public. The read baseline
+  is the strongest GET on the resource; a write stronger than
+  its read is never flagged.
+- A flag is a **signal, not a finding**: declared auth is
+  paperwork and the spec may lie. It becomes a finding only when
+  the Week 4 oracle confirms the write actually succeeds
+  cross-identity. Its job is to tell the replay engine (Week 3,
+  when it opens) which writes to try first, in the verb order
+  the evidence supports: PUT, PATCH, DELETE, POST.
+- CLI: `auth-asym --spec <spec.json>` prints the asymmetries
+  with a one-sentence explanation each, or reports none.
+  Checked live on the crAPI spec: **0 asymmetries** — every
+  multi-verb path declares the same auth on read and write (an
+  honest negative). The Dolibarr shape is pinned by unit tests
+  (4 asymmetries across the collection + item templates) and a
+  CLI test on a synthetic spec.
+- No replay, no canary, no live write traffic: this is analysis
+  over the spec alone. Week 3 stays stopped.
 
 ### Live verification (2026-12-05 evening, real labs)
 
