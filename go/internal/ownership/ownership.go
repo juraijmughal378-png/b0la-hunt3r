@@ -59,6 +59,13 @@
 // marking is the separate signal that says "this conflict is a
 // public object, not a map error and not a BOLA target".)
 //
+// Conflicts split the same way: SharedConflicts returns the
+// conflicts whose object is marked shared (public content both
+// identities legitimately read — noise, not a target), and
+// NonSharedConflicts returns the rest, the conflicts worth
+// investigating. Conflicts still returns every conflict, split or
+// not, so the split never hides a signal — it labels it.
+//
 // Mirrors b0la_hunt3r/ownership.py.
 package ownership
 
@@ -410,11 +417,23 @@ func sha256Hex(s string) string {
 }
 
 // conflict is one true ownership conflict: (objectID, keptOwner,
-// rejectedOwner).
+// rejectedOwner, family). The family is kept so the conflict can
+// be checked against the shared set, which is keyed by
+// (objectID, family). Deduplication is on the (objectID, kept,
+// rejected) triple only — the same bare ID can conflict in a path
+// family and in a per-field body family at once, and that is one
+// conflict, not two. The family stored is the first recorded one;
+// path refs are extracted before body refs, so it is the path
+// family, and the shared check is conservative in that direction:
+// a path family is shared only when whole response bodies match,
+// which also makes every body family shared, while a body family
+// shared on core projection alone never hides a conflict whose
+// path family differs.
 type conflict struct {
 	ObjectID      string
 	KeptOwner     string
 	RejectedOwner string
+	Family        string
 }
 
 // OwnershipMap is an (object ID, endpoint family) -> owning
@@ -560,7 +579,7 @@ func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoin
 	key := [2]string{objectID, family}
 	if existing, ok := m.objects[key]; ok {
 		if existing.OwnerLabel != ownerLabel {
-			m.recordConflict(objectID, existing.OwnerLabel, ownerLabel)
+			m.recordConflict(objectID, existing.OwnerLabel, ownerLabel, family)
 		}
 		return models.OwnedObject{}, false
 	}
@@ -579,10 +598,12 @@ func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoin
 	return obj, true
 }
 
-func (m *OwnershipMap) recordConflict(objectID, keptOwner, rejectedOwner string) {
-	c := conflict{objectID, keptOwner, rejectedOwner}
+func (m *OwnershipMap) recordConflict(objectID, keptOwner, rejectedOwner, family string) {
+	c := conflict{objectID, keptOwner, rejectedOwner, family}
 	for _, existing := range m.conflicts {
-		if existing == c {
+		// Dedupe on the triple: one conflict per (object, pair),
+		// however many families it was seen in.
+		if existing.ObjectID == c.ObjectID && existing.KeptOwner == c.KeptOwner && existing.RejectedOwner == c.RejectedOwner {
 			return
 		}
 	}
@@ -657,6 +678,36 @@ func (m *OwnershipMap) Conflicts() [][3]string {
 	out := make([][3]string, 0, len(m.conflicts))
 	for _, c := range m.conflicts {
 		out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
+	}
+	return out
+}
+
+// SharedConflicts returns the conflicts whose object is marked
+// shared (see IsShared): both identities fetched the same object
+// and received identical content, so the object is public content
+// both were supposed to read. These are not BOLA targets and not
+// map errors — they are the public-data noise a conflict count
+// must not be read as. First-seen order, same shape as Conflicts.
+func (m *OwnershipMap) SharedConflicts() [][3]string {
+	out := [][3]string{}
+	for _, c := range m.conflicts {
+		if m.shared[[2]string{c.ObjectID, c.Family}] {
+			out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
+		}
+	}
+	return out
+}
+
+// NonSharedConflicts returns the conflicts whose object is not
+// marked shared: the conflicts worth investigating as possible
+// BOLA targets. First-seen order, same shape as Conflicts.
+// Together with SharedConflicts it partitions Conflicts exactly.
+func (m *OwnershipMap) NonSharedConflicts() [][3]string {
+	out := [][3]string{}
+	for _, c := range m.conflicts {
+		if !m.shared[[2]string{c.ObjectID, c.Family}] {
+			out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
+		}
 	}
 	return out
 }

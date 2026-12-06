@@ -2,6 +2,7 @@ package ownership
 
 import (
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -591,5 +592,101 @@ func TestNotSharedWhenObjectCoreTooThin(t *testing.T) {
 		`{"things": [{"id": 5, "owner_id": 7, "meta": {"a": 2}}]}`, 200))
 	if omap.IsShared("5") {
 		t.Fatal("is_shared(5) = true, want false")
+	}
+}
+
+func TestSharedConflictsSplitFromPrivateConflicts(t *testing.T) {
+	// One public object (identical fetches by both identities) and
+	// one private object (different content per identity) both
+	// conflict — the split must label the public one as noise and
+	// keep the private one as a target, while Conflicts still
+	// returns both.
+	omap := NewOwnershipMap()
+	publicURL := "http://127.0.0.1:8888/community/posts/5"
+	publicBody := `{"id": 5, "title": "hello"}`
+	omap.Observe(exchange("alice", "GET", publicURL, "", publicBody, 200))
+	omap.Observe(exchange("bob", "GET", publicURL, "", publicBody, 200))
+	privateURL := "http://127.0.0.1:8888/api/things/42"
+	omap.Observe(exchange("alice", "GET", privateURL, "", `{"id": 42, "name": "alice-thing", "secret": "a-secret"}`, 200))
+	omap.Observe(exchange("bob", "GET", privateURL, "", `{"id": 42, "name": "alice-thing", "secret": "a-secret", "owner_email": "alice@example.com"}`, 200))
+	if got := omap.Conflicts(); !reflect.DeepEqual(got, [][3]string{{"5", "alice", "bob"}, {"42", "alice", "bob"}}) {
+		t.Fatalf("conflicts = %v, want both", got)
+	}
+	if got := omap.SharedConflicts(); !reflect.DeepEqual(got, [][3]string{{"5", "alice", "bob"}}) {
+		t.Fatalf("shared_conflicts = %v, want [[5 alice bob]]", got)
+	}
+	if got := omap.NonSharedConflicts(); !reflect.DeepEqual(got, [][3]string{{"42", "alice", "bob"}}) {
+		t.Fatalf("non_shared_conflicts = %v, want [[42 alice bob]]", got)
+	}
+}
+
+func TestSharedConflictsEmptyWhenNothingShared(t *testing.T) {
+	// Same route and ID, but each identity received different
+	// content — a per-user representation, so nothing is shared
+	// and the conflict stays a target.
+	omap := NewOwnershipMap()
+	url := "http://127.0.0.1:8888/api/orders/42"
+	omap.Observe(exchange("alice", "GET", url, "", `{"id": 42, "total": 10}`, 200))
+	omap.Observe(exchange("bob", "GET", url, "", `{"id": 42, "total": 99}`, 200))
+	if got := omap.SharedConflicts(); len(got) != 0 {
+		t.Fatalf("shared_conflicts = %v, want []", got)
+	}
+	if got := omap.NonSharedConflicts(); !reflect.DeepEqual(got, [][3]string{{"42", "alice", "bob"}}) {
+		t.Fatalf("non_shared_conflicts = %v, want [[42 alice bob]]", got)
+	}
+}
+
+// benchmarkExchanges is a realistic mid-size recording: 500
+// exchanges across two identities, list responses carrying ~20
+// objects each, so Observe does real ID extraction work.
+func benchmarkExchanges() []models.Exchange {
+	exchanges := make([]models.Exchange, 0, 500)
+	for i := 0; i < 250; i++ {
+		body := `{"things": [`
+		for j := 0; j < 20; j++ {
+			if j > 0 {
+				body += ","
+			}
+			body += `{"id": ` + strconv.Itoa(i*20+j) + `, "name": "thing", "owner_id": ` + strconv.Itoa(i) + `}`
+		}
+		body += `]}`
+		label := "alice"
+		if i%2 == 1 {
+			label = "bob"
+		}
+		exchanges = append(exchanges, exchange(label, "GET",
+			"http://127.0.0.1:8888/api/things?page="+strconv.Itoa(i), "", body, 200))
+	}
+	return exchanges
+}
+
+// BenchmarkObserve times a full ownership-map build over a
+// realistic recording: the hot path of `analyze`.
+func BenchmarkObserve(b *testing.B) {
+	exchanges := benchmarkExchanges()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		omap := NewOwnershipMap()
+		for _, e := range exchanges {
+			omap.Observe(e)
+		}
+	}
+}
+
+// BenchmarkExtractObjectRefs times ID extraction from one
+// list response carrying 50 objects.
+func BenchmarkExtractObjectRefs(b *testing.B) {
+	body := `{"things": [`
+	for j := 0; j < 50; j++ {
+		if j > 0 {
+			body += ","
+		}
+		body += `{"id": ` + strconv.Itoa(j) + `, "name": "thing", "owner_id": 7}`
+	}
+	body += `]}`
+	e := exchange("alice", "GET", "http://127.0.0.1:8888/api/things", "", body, 200)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ExtractObjectRefs(e)
 	}
 }
