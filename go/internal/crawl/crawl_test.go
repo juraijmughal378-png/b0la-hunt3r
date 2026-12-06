@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 // loginServer answers a POST with a token for the label named in
 // the email (alice@ / bob@), so one server can serve both flows.
-func loginServer(t *testing.T) *httptest.Server {
+func loginServer(t testing.TB) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -35,7 +36,7 @@ func loginServer(t *testing.T) *httptest.Server {
 
 // appServer answers GETs with a body naming the caller: it reads
 // the Authorization header and echoes the token's label back.
-func appServer(t *testing.T) *httptest.Server {
+func appServer(t testing.TB) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -45,7 +46,7 @@ func appServer(t *testing.T) *httptest.Server {
 	}))
 }
 
-func testManager(t *testing.T, loginURL string) *session.SessionManager {
+func testManager(t testing.TB, loginURL string) *session.SessionManager {
 	t.Helper()
 	m := session.NewSessionManager(nil, scope.NewScope("127.0.0.1"))
 	for _, label := range []string{"alice", "bob"} {
@@ -278,5 +279,145 @@ func TestRecordNon2xxIsRecorded(t *testing.T) {
 	}
 	if len(exchanges) != 1 || exchanges[0].Status != http.StatusNotFound {
 		t.Fatalf("exchanges = %+v, want one 404", exchanges)
+	}
+}
+
+func TestRecordParallelReturnsSeedOrder(t *testing.T) {
+	login := loginServer(t)
+	defer login.Close()
+	app := appServer(t)
+	defer app.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(t, login.URL+"/login"))
+	urls := []string{}
+	for i := 0; i < 8; i++ {
+		urls = append(urls, app.URL+"/api/things/"+strconv.Itoa(i))
+	}
+	exchanges, err := c.RecordParallel("alice", urls, 4)
+	if err != nil {
+		t.Fatalf("RecordParallel: %v", err)
+	}
+	if len(exchanges) != len(urls) {
+		t.Fatalf("exchanges = %d, want %d", len(exchanges), len(urls))
+	}
+	// Parallel execution must not reorder the recording: the
+	// ownership map consumes exchanges in seed order.
+	for i, ex := range exchanges {
+		if ex.URL != urls[i] {
+			t.Fatalf("exchange %d URL = %q, want %q (seed order lost)", i, ex.URL, urls[i])
+		}
+		if ex.IdentityLabel != "alice" {
+			t.Fatalf("exchange %d label = %q, want alice", i, ex.IdentityLabel)
+		}
+	}
+}
+
+// TestRecordParallelIsFaster proves the workers actually overlap:
+// with a 100ms-per-request server, 8 URLs take ~800ms sequential
+// and ~200ms with 4 workers. The 550ms bound leaves headroom for
+// a loaded machine while still catching a sequential implementation.
+func TestRecordParallelIsFaster(t *testing.T) {
+	login := loginServer(t)
+	defer login.Close()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"path": %q}`, r.URL.Path)
+	}))
+	defer slow.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(t, login.URL+"/login"))
+	urls := []string{}
+	for i := 0; i < 8; i++ {
+		urls = append(urls, slow.URL+"/api/things/"+strconv.Itoa(i))
+	}
+	start := time.Now()
+	exchanges, err := c.RecordParallel("alice", urls, 4)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("RecordParallel: %v", err)
+	}
+	if len(exchanges) != len(urls) {
+		t.Fatalf("exchanges = %d, want %d", len(exchanges), len(urls))
+	}
+	if elapsed >= 550*time.Millisecond {
+		t.Fatalf("RecordParallel took %v, want under 550ms (workers must overlap)", elapsed)
+	}
+}
+
+func TestRecordParallelOneWorkerIsSequential(t *testing.T) {
+	login := loginServer(t)
+	defer login.Close()
+	app := appServer(t)
+	defer app.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(t, login.URL+"/login"))
+	urls := []string{app.URL + "/api/a", app.URL + "/api/b"}
+	seq, err := c.Record("alice", urls)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	par, err := c.RecordParallel("alice", urls, 1)
+	if err != nil {
+		t.Fatalf("RecordParallel(1): %v", err)
+	}
+	if len(par) != len(seq) {
+		t.Fatalf("parallel(1) = %d exchanges, sequential = %d", len(par), len(seq))
+	}
+	for i := range seq {
+		if par[i].URL != seq[i].URL || par[i].ResponseBody != seq[i].ResponseBody {
+			t.Fatalf("exchange %d differs: parallel %+v vs sequential %+v", i, par[i], seq[i])
+		}
+	}
+}
+
+func TestRecordParallelOutOfScopeAborts(t *testing.T) {
+	login := loginServer(t)
+	defer login.Close()
+	app := appServer(t)
+	defer app.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(t, login.URL+"/login"))
+	urls := []string{app.URL + "/api/a", "http://example.com/api/b", app.URL + "/api/c"}
+	if _, err := c.RecordParallel("alice", urls, 3); err == nil {
+		t.Fatal("expected an out-of-scope error, got nil")
+	}
+}
+
+// BenchmarkRecordAll times a full two-identity recording of 10 seed
+// URLs against a loopback app server: the hot path of `record`,
+// and the number the speed requirement is measured against.
+func BenchmarkRecordAll(b *testing.B) {
+	login := loginServer(b)
+	defer login.Close()
+	app := appServer(b)
+	defer app.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(b, login.URL+"/login"))
+	urls := []string{}
+	for i := 0; i < 10; i++ {
+		urls = append(urls, app.URL+"/api/things/"+strconv.Itoa(i))
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.RecordAll(urls); err != nil {
+			b.Fatalf("RecordAll: %v", err)
+		}
+	}
+}
+
+// BenchmarkRecordParallel measures the same 10-URL recording with
+// 4 workers per identity: the gain the parallel crawl buys over
+// BenchmarkRecordAll on the same machine.
+func BenchmarkRecordParallel(b *testing.B) {
+	login := loginServer(b)
+	defer login.Close()
+	app := appServer(b)
+	defer app.Close()
+	c := NewCrawler(nil, scope.NewScope("127.0.0.1"), testManager(b, login.URL+"/login"))
+	urls := []string{}
+	for i := 0; i < 10; i++ {
+		urls = append(urls, app.URL+"/api/things/"+strconv.Itoa(i))
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.RecordAllParallel(urls, 4); err != nil {
+			b.Fatalf("RecordAllParallel: %v", err)
+		}
 	}
 }
