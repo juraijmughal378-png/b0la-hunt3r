@@ -9,7 +9,7 @@
 //	validate-config <file>     check an identities YAML file
 //	login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>
 //	                           log in every identity and write the identities file
-//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] <url> [...]
+//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] <url> [...]
 //	                           log in, visit each URL as each identity, write one export per identity
 //	analyze <export.json> [...]  ownership map + access matrix +
 //	                           verdicts over recorded traffic
@@ -26,6 +26,8 @@
 //	ids <export.json> [...]    identifier-format profile per endpoint family
 //	spec-security --spec <spec.json>
 //	                           declared-authentication inventory
+//	auth-asym --spec <spec.json>
+//	                           read-vs-write authorisation asymmetries
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -43,6 +45,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
@@ -100,6 +103,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdIds(argv[1:], stdout, stderr)
 		case "spec-security":
 			return cmdSpecSecurity(argv[1:], stdout, stderr)
+		case "auth-asym":
+			return cmdAuthAsym(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -134,12 +139,13 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r <target-url>                  scope-check a target")
 		fmt.Fprintln(stdout, "  b0la-hunt3r validate-config <file>        check an identities file")
 		fmt.Fprintln(stdout, "  b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>")
-		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] <url> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] [--workers N] <url> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
 		fmt.Fprintln(stdout, "  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r jwt-claims <identities.yaml>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r depgraph --spec <spec.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r auth-asym --spec <spec.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -281,9 +287,16 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	conflicts := own.Conflicts()
-	fmt.Fprintf(stdout, "  true conflicts: %d\n", len(conflicts))
-	for _, conflict := range conflicts {
+	sharedConflicts := own.SharedConflicts()
+	fmt.Fprintf(stdout, "  true conflicts: %d (%d on shared/public objects — not BOLA targets)\n", len(conflicts), len(sharedConflicts))
+	for _, conflict := range own.NonSharedConflicts() {
 		fmt.Fprintf(stdout, "    object %s: owner %s kept, also claimed by %s\n", conflict[0], conflict[1], conflict[2])
+	}
+	if len(sharedConflicts) > 0 {
+		fmt.Fprintln(stdout, "  shared-object conflicts (public content, not BOLA targets):")
+		for _, conflict := range sharedConflicts {
+			fmt.Fprintf(stdout, "    object %s: owner %s kept, also claimed by %s\n", conflict[0], conflict[1], conflict[2])
+		}
 	}
 	fmt.Fprintf(stdout, "  shared objects: %d\n", len(own.SharedObjects()))
 	fmt.Fprintf(stdout, "  ambiguous bare IDs: %d\n", len(own.AmbiguousIDs()))
@@ -606,6 +619,40 @@ func cmdSpecSecurity(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// cmdAuthAsym flags read-vs-write authorisation asymmetries in an
+// OpenAPI spec: write operations whose declared auth is weaker than
+// the GET on the same path (see internal/authasym). A flag is a
+// signal for the replay engine, not a finding — the spec may lie,
+// and only the Week 4 oracle can confirm a write actually succeeds
+// cross-identity. Exit 0 whether or not asymmetries are found.
+func cmdAuthAsym(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r auth-asym --spec <spec.json>"
+	specPath, positional, ok := parseSpecFlag(argv, usage, stderr)
+	if !ok || len(positional) != 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	spec := loadSpec(specPath, stderr)
+	if spec == nil {
+		return 2
+	}
+	inventory := specsecurity.SpecSecurityInventory(spec)
+	found := authasym.FindAsymmetries(inventory)
+	fmt.Fprintf(stdout, "Read-vs-write authorisation asymmetries for %s\n", specPath)
+	fmt.Fprintf(stdout, "  operations checked: %d\n", len(inventory))
+	fmt.Fprintf(stdout, "  asymmetries: %d\n", len(found))
+	for _, a := range found {
+		fmt.Fprintf(stdout, "  %s: %s %s (%s) vs %s %s (%s)\n",
+			a.Kind, a.ReadMethod, a.Path, a.ReadState, a.WriteMethod, a.Path, a.WriteState)
+		fmt.Fprintf(stdout, "    %s\n", a.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: every write declares auth at least as strong as its read")
+	}
+	fmt.Fprintln(stdout, "  note: asymmetries are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
 func joinOrNone(values []string) string {
 	if len(values) == 0 {
 		return "(none)"
@@ -739,9 +786,11 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 // for a complete recording. Seed URLs come from the command line,
 // from a --seeds-file (one URL per line; blank lines and lines
 // starting with # are ignored), or both, in that order.
+// --workers N parallelises the crawl within each identity (default
+// 1, sequential); identities already run concurrently.
 func cmdRecord(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] <url> [...]"
-	flowsPath, credsPath, outDir, seedsFile, urls, ok := parseRecordFlags(argv, usage, stderr)
+	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] <url> [...]"
+	flowsPath, credsPath, outDir, seedsFile, urls, workers, ok := parseRecordFlags(argv, usage, stderr)
 	if !ok {
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -767,7 +816,7 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	crawler := crawl.NewCrawler(nil, scope.DefaultScope(), manager)
-	recorded, err := crawler.RecordAll(urls)
+	recorded, err := crawler.RecordAllParallel(urls, workers)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: record failed: %v\n", err)
 		return 1
@@ -790,7 +839,8 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 // parseRecordFlags extracts the --flows/--creds/--out-dir/--seeds-file
 // flags and the positional seed URLs; it prints a usage line and
 // returns false on any problem.
-func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir, seedsFile string, urls []string, ok bool) {
+func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir, seedsFile string, urls []string, workers int, ok bool) {
+	workers = 1
 	for i := 0; i < len(argv); i++ {
 		var dst *string
 		switch argv[i] {
@@ -802,26 +852,39 @@ func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, cre
 			dst = &outDir
 		case "--seeds-file":
 			dst = &seedsFile
+		case "--workers":
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return "", "", "", "", nil, 0, false
+			}
+			i++
+			n, err := strconv.Atoi(argv[i])
+			if err != nil || n < 1 {
+				fmt.Fprintln(stderr, usage)
+				return "", "", "", "", nil, 0, false
+			}
+			workers = n
+			continue
 		default:
 			if strings.HasPrefix(argv[i], "-") {
 				fmt.Fprintln(stderr, usage)
-				return "", "", "", "", nil, false
+				return "", "", "", "", nil, 0, false
 			}
 			urls = append(urls, argv[i])
 			continue
 		}
 		if i+1 >= len(argv) {
 			fmt.Fprintln(stderr, usage)
-			return "", "", "", "", nil, false
+			return "", "", "", "", nil, 0, false
 		}
 		i++
 		*dst = argv[i]
 	}
 	if flows == "" || creds == "" || outDir == "" {
 		fmt.Fprintln(stderr, usage)
-		return "", "", "", "", nil, false
+		return "", "", "", "", nil, 0, false
 	}
-	return flows, creds, outDir, seedsFile, urls, true
+	return flows, creds, outDir, seedsFile, urls, workers, true
 }
 
 // loadSeedsFile reads seed URLs from a file: one URL per line,

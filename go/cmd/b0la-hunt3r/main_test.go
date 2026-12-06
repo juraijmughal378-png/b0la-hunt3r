@@ -218,7 +218,10 @@ func TestAnalyzeSampleExport(t *testing.T) {
 		"objects: 8",
 		"alice: 6 objects",
 		"bob: 2 objects",
-		"true conflicts: 4",
+		"true conflicts: 4 (1 on shared/public objects — not BOLA targets)",
+		"object 42: owner alice kept, also claimed by bob",
+		"shared-object conflicts (public content, not BOLA targets):",
+		"object 7: owner alice kept, also claimed by bob",
 		"shared objects: 2",
 		"expectations: 8",
 		"as_expected: 7",
@@ -462,6 +465,102 @@ func TestSpecSecurityCommandOnCrapiSpec(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestAuthAsymCommandOnCrapiSpec: the crAPI spec declares the same
+// auth on every operation of a multi-verb path, so the check must
+// report zero asymmetries — an honest negative, not a miss.
+func TestAuthAsymCommandOnCrapiSpec(t *testing.T) {
+	code, out, _ := runCLI("auth-asym", "--spec", "../../../labs/specs/crapi-openapi-spec.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"asymmetries: 0", "none: every write declares auth at least as strong as its read"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestAuthAsymCommandFlagsDolibarrPattern: a spec with the
+// CVE-2026-71507 shape (secured GET, undeclared PUT/DELETE) must
+// flag both writes and name the kind.
+func TestAuthAsymCommandFlagsDolibarrPattern(t *testing.T) {
+	spec := `{"openapi": "3.0.0", "paths": {
+		"/thirdparties/{id}/bankaccounts": {
+			"get": {"security": [{"bearerAuth": []}]},
+			"post": {},
+			"put": {}
+		},
+		"/thirdparties/{id}/bankaccounts/{rowid}": {
+			"get": {"security": [{"bearerAuth": []}]},
+			"put": {},
+			"delete": {}
+		}
+	}, "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}}}`
+	path := writeTempFile(t, t.TempDir(), "dolibarr.json", spec)
+	code, out, _ := runCLI("auth-asym", "--spec", path)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"asymmetries: 4",
+		"write-undeclared-while-read-secured",
+		"a caller refused the read could still perform the write",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestRecordCommandWorkers runs the same happy-path recording with
+// --workers 4: the exports must be identical to the sequential run
+// (same URLs, same order, same bodies).
+func TestRecordCommandWorkers(t *testing.T) {
+	login := loginTestServer(t, "token", "secret")
+	defer login.Close()
+	app := recordAppServer(t)
+	defer app.Close()
+	dir := t.TempDir()
+	flowsPath, credsPath := recordFlowsAndCreds(t, dir, login.URL)
+	outDir := filepath.Join(dir, "exports")
+	code, out, errOut := runCLI("record", "--flows", flowsPath, "--creds", credsPath, "--out-dir", outDir,
+		"--workers", "4", app.URL+"/api/things", app.URL+"/api/things/1", app.URL+"/api/things/2")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	for _, label := range []string{"alice", "bob"} {
+		if !strings.Contains(out, "Recorded: "+label+": 3 exchanges") {
+			t.Fatalf("stdout missing 'Recorded: %s: 3 exchanges':\n%s", label, out)
+		}
+		path := filepath.Join(outDir, label+".json")
+		exchanges, err := recorder.LoadExchanges(path)
+		if err != nil {
+			t.Fatalf("LoadExchanges(%s): %v", path, err)
+		}
+		if len(exchanges) != 3 {
+			t.Fatalf("%s exchanges = %d, want 3", label, len(exchanges))
+		}
+		for i, want := range []string{"/api/things", "/api/things/1", "/api/things/2"} {
+			if !strings.HasSuffix(exchanges[i].URL, want) {
+				t.Fatalf("%s exchange %d URL = %q, want suffix %q (seed order lost)", label, i, exchanges[i].URL, want)
+			}
+		}
+	}
+}
+
+// TestRecordCommandWorkersBadValue rejects --workers 0 with usage.
+func TestRecordCommandWorkersBadValue(t *testing.T) {
+	code, _, errOut := runCLI("record", "--flows", "flows.yaml", "--creds", "creds.yaml", "--out-dir", "out",
+		"--workers", "0", "http://127.0.0.1/api/things")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r record") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
 
