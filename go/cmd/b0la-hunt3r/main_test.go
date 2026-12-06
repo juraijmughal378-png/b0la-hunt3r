@@ -236,6 +236,56 @@ func TestAnalyzeSampleExport(t *testing.T) {
 	}
 }
 
+// The sample export yields exactly one policy_violation and one
+// inconclusive verdict, so --sarif must write a SARIF 2.1.0 log
+// with exactly those two results.
+func TestAnalyzeSarifFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.sarif")
+	code, out, _ := runCLI("analyze", "--sarif", path, "../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if !strings.Contains(out, "SARIF report: "+path+" (2 results)") {
+		t.Fatalf("stdout missing SARIF line:\n%s", out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("sarif file not written: %v", err)
+	}
+	var log struct {
+		Version string `json:"version"`
+		Runs    []struct {
+			Results []struct {
+				RuleID string `json:"ruleId"`
+				Level  string `json:"level"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(data, &log); err != nil {
+		t.Fatalf("sarif file is not valid JSON: %v", err)
+	}
+	if log.Version != "2.1.0" || len(log.Runs) != 1 || len(log.Runs[0].Results) != 2 {
+		t.Fatalf("unexpected sarif log: %+v", log)
+	}
+	levels := map[string]string{}
+	for _, result := range log.Runs[0].Results {
+		levels[result.RuleID] = result.Level
+	}
+	if levels["BOLA_POLICY_VIOLATION"] != "error" || levels["BOLA_INCONCLUSIVE"] != "note" {
+		t.Fatalf("unexpected result levels: %v", levels)
+	}
+}
+
+func TestAnalyzeSarifFlagNeedsValue(t *testing.T) {
+	code, _, errOut := runCLI("analyze", "--sarif")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage:") {
+		t.Fatalf("stderr %q missing usage", errOut)
+	}
+}
+
 func TestAnalyzeMissingExport(t *testing.T) {
 	code, _, errOut := runCLI("analyze", "does-not-exist.json")
 	if code != 2 {

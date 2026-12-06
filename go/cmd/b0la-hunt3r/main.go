@@ -56,6 +56,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
@@ -220,10 +221,28 @@ func loadSpec(path string, stderr io.Writer) map[string]any {
 
 // cmdAnalyze builds the ownership map and access matrix from
 // recorded exports and classifies every exchange (mirrors the
-// Python `analyze` subcommand).
+// Python `analyze` subcommand). The Go-only `--sarif <path>`
+// flag additionally writes the flagged verdicts as a SARIF
+// 2.1.0 log (internal/sarif) for CI / Code Scanning ingestion.
 func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
+	// --sarif <path> may appear anywhere among the export paths.
+	sarifPath := ""
+	paths := argv[:0]
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--sarif" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]")
+				return 2
+			}
+			sarifPath = argv[i+1]
+			i++
+			continue
+		}
+		paths = append(paths, argv[i])
+	}
+	argv = paths
 	if len(argv) == 0 {
-		fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze <export.json> [...]")
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]")
 		return 2
 	}
 	exchanges := loadExports(argv, stderr)
@@ -324,6 +343,22 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "      %s %s -> HTTP %d\n", item.exchange.Method, item.exchange.URL, item.exchange.Status)
 			fmt.Fprintf(stdout, "      %s\n", verdict.Detail)
 		}
+	}
+	if sarifPath != "" {
+		flaggedSarif := make([]sarif.FlaggedVerdict, 0, len(flagged))
+		for _, item := range flagged {
+			flaggedSarif = append(flaggedSarif, sarif.FlaggedVerdict{
+				Verdict: item.verdict,
+				Method:  item.exchange.Method,
+				URL:     item.exchange.URL,
+				Status:  item.exchange.Status,
+			})
+		}
+		if err := sarif.WriteLog(sarifPath, flaggedSarif, nil); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write SARIF report: %v\n", err)
+			return 2
+		}
+		fmt.Fprintf(stdout, "\nSARIF report: %s (%d results)\n", sarifPath, len(flaggedSarif))
 	}
 	return 0
 }
