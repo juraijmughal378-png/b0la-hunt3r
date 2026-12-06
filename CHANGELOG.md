@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-12-06 (extra session) — Response differ + SARIF export (Go)
+
+- **Response differ + dynamic-content normalisation (new
+  `internal/differ` package):** the pipeline's component 7,
+  built ahead of its consumers (extra-research round 3:
+  existence oracles + identifier-conflict angles). Masking by
+  name (volatile keys — the ownership core-projection rule —
+  and session-field names) and by value shape (ISO-8601
+  timestamps, JWTs verified by their `alg` header, plausible
+  epoch strings, long hex tokens); shape masking never applies
+  under ID-shaped keys, and UUIDs are never shape-masked in
+  JSON (a UUID is an object ID first). `Diff` is exact after
+  masking — no subset mode, so a field-stripped leak response
+  cannot compare equal to the full one (the shared-marking
+  lesson, pinned by a test). Differences carry structural
+  paths and normalised (never raw-secret) excerpts. Library
+  only, like the mass-assignment prober: its consumer is the
+  Week 3/4 replay→oracle path. Benchmarks on this VM:
+  normalise ~1.24 ms, diff ~2.45 ms per 50-object body.
+  10 new tests.
+- **SARIF 2.1.0 export (new `internal/sarif` package +
+  `analyze --sarif <path>`):** flagged verdicts and exposure
+  findings as a SARIF log for CI / GitHub Code Scanning —
+  policy_violation → error, inconclusive → note, exposure →
+  warning; stable `b0la/v1` fingerprints for dedupe;
+  deterministic result ordering. Field paths and verdict
+  metadata only — no values, no auth material. Smoke-tested
+  on the bundled sample: 2 results, 4 rules. 5 package tests
+  + 2 CLI tests.
+- **Tests: 231 Go passing** (was 214), `go vet` clean,
+  `go test -race` clean (differ, sarif, cmd); **158 Python
+  passing, untouched.**
+- **Research (extra session):** round-3 intake saved at
+  `goals/crossaccount-verification-first-bola-agent/hidden_files/research/bola-extra-research-20261206.md`
+  — existence oracles (403-vs-404 + body channel; the differ
+  is their comparison primitive) and cross-location identifier
+  conflicts (HPP's sibling; ranked as the next extra).
+
 ## 2026-12-06 — Parallel crawl + read-vs-write asymmetry check (Go)
 
 - **Parallel crawl (Week 2, speed requirement):** `record` now

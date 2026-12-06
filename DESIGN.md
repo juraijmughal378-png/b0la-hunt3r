@@ -859,6 +859,86 @@ recorded request. It stays library-only until a recorded-exchange
 source (an export file plus an exchange selector) is the input —
 that is a Week 3-adjacent design question, not a flag.
 
+### `differ` — response differ + dynamic-content normalisation (extra, built 2026-12-06, Go only)
+
+Component 7 of the pipeline, built ahead of its consumers
+(extra-research round 3,
+`goals/.../hidden_files/research/bola-extra-research-20261206.md`).
+The Python reference has no differ yet — this module is Go-first;
+the contract below is the one a Python port would mirror. Every
+comparison the project makes (oracle vs owner fetch, the
+existence-oracle body check, Week 5 FP control) dies without it:
+two fetches of the same object differ in timestamps, rotated
+session tokens and counters, and a naive byte diff reports
+noise — Autorize's documented false-positive hole.
+
+- `NormalizeBody(body string) string`
+  Deterministic rendering of one response body: for JSON,
+  canonical form (sorted keys, compact) after masking; for
+  anything else, the raw text with the recognisable shapes
+  masked in place. Two bodies differing only in masked content
+  render identically.
+- Masking rules. By NAME: values under volatile keys (the same
+  rule as ownership's core projection — `*_at`, `*_count`,
+  `timestamp`, `count`, `views`, `likes`, `downloads`, camelCase
+  normalised) become `<volatile>`; values under session-field
+  names (`sessionvalues.IsSessionField`) become `<session>`.
+  By SHAPE, for string scalars: ISO-8601 timestamps
+  (`<timestamp>`), JWTs (`<jwt>` — three base64url segments
+  whose header decodes to JSON with an `alg` key, so dotted
+  filenames are never masked), plausible epoch strings, 10 or
+  13 digits naming 2001–2100 (`<epoch>`), and long hex tokens
+  of 32+ chars (`<hex>`). Shape masking NEVER applies under an
+  ID-shaped key (`id`, `*_id`, `uuid`, `*_uuid`), and UUIDs are
+  not shape-masked in JSON at all — a UUID is the canonical
+  object ID, and masking one into equality could hide a foreign
+  object; a per-request UUID an API embeds surfaces as one named
+  difference instead. In free text, UUIDs ARE masked (there
+  they are overwhelmingly trace IDs in log/error lines).
+- `Diff(a, b string) Result`
+  Compares two bodies after normalisation. `Result.Equal` is
+  exact equality of the normalised trees — there is no subset
+  or similarity mode, deliberately: a response carrying less
+  (a private field stripped for a non-owner) must not compare
+  equal to the full one; the shared-marking work already paid
+  for that lesson once. Otherwise `Result.Differences` lists
+  each structural difference: dot/`[i]` paths (`items[2].owner_id`,
+  `$` for the root), kind `changed` / `added` / `removed`, and
+  the NORMALISED renderings of both sides (truncated) — a
+  masked secret can never appear in a diff. Non-JSON bodies
+  compare as masked text and report a single root difference.
+- Benchmarks (this VM, 2026-12-06): `BenchmarkNormalizeBody`
+  ~1.24 ms and `BenchmarkDiff` ~2.45 ms for a 50-object list
+  body — the differ is not the pipeline's bottleneck; the
+  crawl's network time is.
+
+No subcommand, deliberately, on the same reasoning as the
+mass-assignment prober: the differ has no honest standalone
+input until the replay engine (Week 3) produces the pairs it
+compares. It is groundwork, not a finding path — a difference
+is evidence to weigh, never a verdict.
+
+### `sarif` — SARIF 2.1.0 export of analysis results (extra, built 2026-12-06, Go only)
+
+- `BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log`
+  Builds the SARIF log for `analyze`'s flagged verdicts and/or
+  exposure findings. Level mapping: `policy_violation` →
+  `error` (rule `BOLA_POLICY_VIOLATION`), `inconclusive` →
+  `note` (`BOLA_INCONCLUSIVE`), exposure findings → `warning`
+  (`API3_EXPOSURE_UNDECLARED_FIELD` / `API3_EXPOSURE_SENSITIVE_FIELD`).
+  A policy_violation is still not a `Finding` — the rule text
+  says so; the word belongs to the Week 4 oracle. Locations
+  point at the producing request (URL as artifact, `METHOD
+  path` as logical location); every result carries a stable
+  `b0la/v1` partial fingerprint (sha256 over rule + identity +
+  object + request) so re-runs deduplicate in Code Scanning.
+  Results are sorted deterministically; empty inputs render an
+  empty (never null) results array.
+- `WriteLog(path, flagged, findings) error` — marshal + write
+  (0644). Wired into the CLI as `analyze --sarif <path>`
+  (verdicts only; the exposure subcommand's findings use the
+  same builder at library level until a flag is asked for).
+
 ## Go migration (started 2026-12-04)
 
 Language decision (user, 2026-12-04): the tool is being ported from
