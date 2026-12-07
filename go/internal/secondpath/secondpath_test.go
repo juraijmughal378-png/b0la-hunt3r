@@ -123,6 +123,22 @@ func TestWebhookClassification(t *testing.T) {
 	}
 }
 
+// TestAdminClassification: an admin/internal route to the same
+// object is the panel shape that bypasses the service layer.
+func TestAdminClassification(t *testing.T) {
+	exchanges := []models.Exchange{
+		ex("alice", "GET", "http://127.0.0.1:3000/api/documents/123", 200, "", `{"id": 123}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/admin/documents/123", 200, "", `{"id": 123}`),
+	}
+	got := Analyze(exchanges)
+	if len(got) != 1 || len(got[0].Paths) != 1 || got[0].Paths[0].Kind != KindAdmin {
+		t.Fatalf("Paths = %+v, want one admin path", got)
+	}
+	if !strings.Contains(got[0].Paths[0].Detail("123"), "bypasses the service layer") {
+		t.Fatalf("admin detail missing panel sentence: %q", got[0].Paths[0].Detail("123"))
+	}
+}
+
 // TestBulkIdsArray: a POST carrying an ids array is a bulk
 // second path with the largest array recorded as MaxBatch.
 func TestBulkIdsArray(t *testing.T) {

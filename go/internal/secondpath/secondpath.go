@@ -19,8 +19,8 @@
 // segments collapsed) that touched it. A family is one object
 // on one collection prefix; the shortest GET detail template is
 // the primary path and every other template is a second path,
-// classified as nested, bulk, export, search, webhook, or
-// other. For each second path the module records whether any
+// classified as nested, bulk, export, search, webhook, admin,
+// or other. For each second path the module records whether any
 // exchange on it ever returned 401/403/404 — evidence that
 // some authorisation check exists on that path at all. A second
 // path with no refusal evidence is the signal: the ownership
@@ -89,6 +89,7 @@ const (
 	KindExport  = "export"
 	KindSearch  = "search"
 	KindWebhook = "webhook"
+	KindAdmin   = "admin"
 	KindOther   = "other"
 )
 
@@ -132,12 +133,11 @@ func idCount(template string) int {
 }
 
 // objectRef is one (object ID, collection) pair from an exchange.
-// The collection is the path prefix that names the family the
-// object belongs to: for a path ID, the segments before it (with
-// earlier ID segments collapsed); for a body or query ID, the
-// full path template — a list response and its detail route then
-// share one family, which is the point: the list is a second
-// path to the same objects.
+// The collection is the segment immediately before the ID in
+// the path, or the last segment of the path template for a body
+// or query ID — a list response and its detail route then share
+// one family, which is the point: the list is a second path to
+// the same objects.
 //
 // A body/query ID whose object also has a path-anchored family
 // is attributed to that family when exactly one such family
@@ -153,9 +153,14 @@ type objectRef struct {
 }
 
 // anchoredRefs extracts the object IDs named in the URL path,
-// with the collection prefix of each. These are the firm
-// attributions: the path says which collection the object
-// belongs to.
+// with the collection of each: the single segment immediately
+// before the ID. /api/documents/123, /api/admin/documents/123
+// and /api/documents/123/comments all name the documents
+// family — the admin panel and the sub-resource route are
+// second paths to the same objects, which is the point. A
+// numeric 7 as a product and as an order stays distinct
+// ("products" vs "orders"). These are the firm attributions:
+// the path says which collection the object belongs to.
 func anchoredRefs(ex models.Exchange) []objectRef {
 	seen := map[string]bool{}
 	out := []objectRef{}
@@ -164,15 +169,10 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 		if !isIDShaped(seg) {
 			continue
 		}
-		prefix := []string{}
-		for _, earlier := range segments[:i] {
-			if isIDShaped(earlier) {
-				prefix = append(prefix, "{id}")
-			} else {
-				prefix = append(prefix, earlier)
-			}
+		collection := "/"
+		if i > 0 {
+			collection = segments[i-1]
 		}
-		collection := "/" + strings.Join(prefix, "/")
 		key := seg + "\x00" + collection
 		if seen[key] {
 			continue
@@ -185,22 +185,24 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 
 // floatingRefs extracts the object IDs named anywhere else in
 // the exchange — query-string id/*_id values, JSON request-body
-// IDs, JSON response-body IDs — with the full path template as
-// their provisional collection. Analyze re-attributes them to
-// a path-anchored family when exactly one exists for the ID.
+// IDs, JSON response-body IDs — with the last segment of the
+// path template as their provisional collection. Analyze
+// re-attributes them to a path-anchored family when exactly one
+// exists for the ID.
 func floatingRefs(ex models.Exchange) []objectRef {
 	seen := map[string]bool{}
 	out := []objectRef{}
+	collection := lastSegment(pathTemplate(ex.URL))
 	add := func(id string) {
 		if id == "" {
 			return
 		}
-		key := id + "\x00" + pathTemplate(ex.URL)
+		key := id + "\x00" + collection
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		out = append(out, objectRef{id: id, collection: pathTemplate(ex.URL)})
+		out = append(out, objectRef{id: id, collection: collection})
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
 		for key, values := range parsed.Query() {
@@ -213,16 +215,29 @@ func floatingRefs(ex models.Exchange) []objectRef {
 			}
 		}
 	}
-	template := pathTemplate(ex.URL)
 	for _, body := range []string{ex.RequestBody, ex.ResponseBody} {
 		if body == "" {
 			continue
 		}
 		if parsed, err := jsonx.Parse([]byte(body)); err == nil {
-			collectBodyIDs(parsed, template, &out, seen)
+			collectBodyIDs(parsed, collection, &out, seen)
 		}
 	}
 	return out
+}
+
+// lastSegment returns the last non-ID segment of a path
+// template, or "/" when the template has none. Skipping {id}
+// matters: a detail route's response-body IDs belong to the
+// collection named before the ID, not to "{id}" itself.
+func lastSegment(template string) string {
+	segments := strings.Split(strings.Trim(template, "/"), "/")
+	for i := len(segments) - 1; i >= 0; i-- {
+		if segments[i] != "" && segments[i] != "{id}" {
+			return segments[i]
+		}
+	}
+	return "/"
 }
 
 // collectBodyIDs walks a parsed JSON value in document order and
@@ -381,6 +396,8 @@ func classifyKind(template, method string, bulk bool, searchQuery bool) string {
 			return KindSearch
 		case "webhook", "webhooks", "hook", "hooks", "callback", "callbacks":
 			return KindWebhook
+		case "admin", "administrator", "internal", "manage", "management":
+			return KindAdmin
 		}
 	}
 	if searchQuery {
@@ -427,6 +444,8 @@ func (p SecondPath) Detail(objectID string) string {
 		return fmt.Sprintf("search %s reaches object %s through a search route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
 	case KindWebhook:
 		return fmt.Sprintf("webhook %s reaches object %s through a callback route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+	case KindAdmin:
+		return fmt.Sprintf("admin %s reaches object %s through an admin/internal route — the panel shape that bypasses the service layer%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
 	default:
 		return fmt.Sprintf("second path %s reaches object %s through a different route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
 	}
