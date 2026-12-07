@@ -11,6 +11,20 @@
 set -u
 cd "$(dirname "$0")"
 
+# Java is installed at /usr/lib/jvm but not on PATH after VM replacements
+# (2026-12-06: crAPI would not restart — `java: command not found`).
+# 2026-12-07: the apt Java package is unavailable (archive indexes
+# incomplete), so Java 21 is the Temurin JRE at $HOME/opt/java21
+# (downloaded from Adoptium, persists across restarts); /usr/lib/jvm
+# is only a symlink to it and manual /usr additions are wiped by
+# service restarts, so prefer the apt path when it exists and fall
+# back to $HOME/opt/java21.
+if [ -d /usr/lib/jvm/java-21-openjdk-amd64/bin ]; then
+    export PATH="/usr/lib/jvm/java-21-openjdk-amd64/bin:$PATH"
+elif [ -d "$HOME/opt/java21/bin" ]; then
+    export PATH="$HOME/opt/java21/bin:$PATH"
+fi
+
 log() { echo "[start-crapi] $*"; }
 
 # --- PostgreSQL 16 (system cluster, loopback only) -----------------------
