@@ -1,5 +1,44 @@
 # Changelog
 
+## 2026-12-07 (second extra session) — Standing-grant inventory (Go)
+
+- **Standing-grant inventory over recordings (new
+  `internal/grants` package + `grants` subcommand):** the
+  second build from the round-4 research note — the
+  implicit/standing-grant class (Frappe Document Follow chain
+  CVE-2026-66000/66058/66059: a follow/subscribe feature
+  converts a momentary read into a standing grant nobody
+  re-validates, outliving revocation). Designed before coding:
+  a grant-creating request is a POST/PUT whose body action or
+  path segment names a deferred-disclosure feature (follow,
+  subscribe, watch, share, notify, alert, digest, webhook,
+  schedule, reminder, saved-search); a revocation is never a
+  grant; the body action is the precise signal on generic
+  endpoints; `export` counts only with a schedule word; the
+  collection nouns `notifications`/`alerts` count on the path
+  only when the request names an object. The granted object is
+  the first ID in the request (path, then request-body
+  `id`/`*_id` — never the response, which names the new
+  subscription record). Per grant the lifetime pass tracks
+  revocation (DELETE on the grant route, the
+  subscription-record form, or an explicit un- action),
+  post-revocation delivery (a later 2xx exchange still serving
+  the object — short numeric IDs matched only as `id`/`*_id`
+  JSON values, never by bare substring), and re-validation (a
+  later 401/403/404 on the object). Verdicts:
+  `outlives_revocation` / `revoked_cleanly` / `revalidated` /
+  `unvalidated` / `inconclusive`. A flag is a signal, not a
+  finding: the live half (revoke, then watch the digest or
+  webhook fire) stays a Week 4 neighbour. Checked on the saved
+  lab recordings: 0 grants on crAPI (50 exchanges) and Juice
+  Shop (10 exchanges) — honest negative; a crafted 4-exchange
+  smoke export flags `outlives_revocation` end-to-end.
+  Benchmark: ~22 ms per 400 exchanges (request object IDs
+  extracted once per exchange). 18 package tests + 2 CLI
+  tests. Go suite: **282 tests passing** (was 262), `go vet`
+  clean, `go test -race` clean. Python suite untouched at 158
+  passing.
+
 ## 2026-12-07 (extra session) — Existence-oracle analysis (Go)
 
 - **Existence-oracle analysis over recordings (new

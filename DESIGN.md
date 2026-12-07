@@ -1396,6 +1396,84 @@ runs through the differ's normalisation, not raw bytes.
   `/api/users/{id}` (two distinct 404 bodies). Benchmark on
   this VM: ~2.45 ms per 400 exchanges.
 
+### `internal/grants` — standing-grant inventory over recordings (Go-first, extra, built 2026-12-07 evening)
+
+The second build from the round-4 note (§2–§3): the
+implicit/standing-grant class. A follow/subscribe/watch/share/
+notify feature converts a momentary read into a standing grant,
+and almost nobody re-validates that grant on each delivery.
+The Frappe/ERPNext Document Follow chain
+(CVE-2026-66000/66058/66059) is the canonical case: the follow
+endpoint never asked whether the caller could read the document,
+change notifications rendered field values without re-applying
+field permissions, and the subscription outlived the access
+that justified it — access revoked, follow still active, emails
+still flowing, because the digest job never called
+`has_permission()` for the recipient.
+
+- `Analyze(exchanges) []Grant` — inventories grant-creating
+  requests in first-seen (chronological) order; the order is
+  the lifetime, so it is kept, not sorted. A grant-creating
+  request is a POST or PUT whose body action (`action`/`type`
+  field) or path segment names a deferred-disclosure feature
+  (follow, subscribe, watch, share, notify, alert, digest,
+  webhook, schedule, reminder, saved-search). The body action
+  is consulted first — it is the precise signal on generic
+  endpoints — and a revocation (an `un-` word in the path or
+  the body action) is never a grant. `export` counts only with
+  schedule/scheduled/recurring (a one-off export download is a
+  read); the collection nouns `notifications`/`alerts` count
+  on the path only when the request also names an object
+  (creating a notification is not a grant). A GET never
+  creates a grant.
+- The granted object is the first ID in the *request* —
+  ID-shaped path segments first, then JSON request-body IDs
+  under `id`/`*_id` keys (the ownership extraction rule).
+  Response-body IDs are not used: the response names the new
+  subscription record, not the granted object. No extractable
+  ID → unscoped grant, still inventoried, verdict
+  `"inconclusive"`. Only the grant kind is recorded for shares
+  (beneficiary `other`) and webhooks (beneficiary `external`);
+  recipient values and webhook URLs are never recorded.
+- Per grant, the lifetime pass over the same identity's later
+  exchanges asks: was it revoked (DELETE on the grant route's
+  family, or the subscription-record form
+  `DELETE /api/follows/{id}`, or an explicit un- action
+  matching kind and object)? After revocation, was the object
+  still delivered (a later 2xx exchange serving the object —
+  path segment, or the ID in the response body as an `id`/`*_id`
+  JSON value, or any substring for IDs of 8+ characters;
+  short numeric IDs are never matched by bare substring, so a
+  body like `{"count": 3}` cannot count as delivery of object
+  `3`)? Was the grant ever re-validated (a later exchange
+  touching the same object that returns 401/403/404)? Verdicts,
+  in precedence order: `"outlives_revocation"` (revoked, then
+  delivered — the signal), `"revoked_cleanly"`,
+  `"revalidated"`, `"unvalidated"` (created, no revocation, no
+  later re-check — the common case, inventory only),
+  `"inconclusive"` (creation refused with a non-2xx, or the
+  granted object is unattributable).
+- A flag is a **signal, not a finding**: the module proves a
+  grant was created and whether the recording shows revocation
+  plus later delivery. It cannot prove the server keeps
+  delivering on a schedule — digest emails and webhook
+  callbacks are server-side, and recordings hold no scheduled
+  job — so the live half (revoke, then watch the digest or
+  webhook fire) stays a Week 4 neighbour needing Week 3-style
+  traffic, stopped by the user.
+- CLI: `grants <export.json> [...]` prints verdict counts
+  and every grant with its detail line, or reports none. Live
+  verification (2026-12-07 evening, saved recordings): crAPI
+  50 exchanges + Juice Shop 10 exchanges — **0 grants on
+  either lab** (neither lab's recorded traffic contains a
+  follow/subscribe-style feature; honest negative). A crafted
+  4-exchange smoke export flags the core path end-to-end:
+  follow → unfollow → digest still delivering the document
+  (`outlives_revocation`), beside an untouched subscribe
+  (`unvalidated`). Benchmark on this VM: ~22 ms per 400
+  exchanges (request object IDs extracted once per exchange,
+  not once per grant × exchange).
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
