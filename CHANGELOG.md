@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-12-07 — Identifier-conflict inventory (Go)
+
+- **Identifier conflicts across parameter locations (new
+  `internal/xloc` package + `xloc` subcommand):** the HPP
+  sibling for access control, ranked next extra in the
+  2026-12-06 extra research and confirmed by the 2026-12-07
+  research intake (FireCompass BOLA guide: test identifiers "in
+  path, query, body, headers and nested objects, including batch
+  endpoints that accept arrays of IDs"). Per recorded exchange
+  it flags cross-location conflicts (one identifier, different
+  values in path vs query vs body — `user_id`, `userId` and the
+  path segment before an ID are one parameter), duplicate
+  parameters in one location (`?user_id=123&user_id=456`), and
+  array-typed IDs (`{"user_id": [42, 99]}` — the batch shape).
+  A flag is a signal, not a finding: it proves ambiguity, never
+  access — only the Week 4 oracle can confirm it. Session/auth
+  names are never observations, so no auth material can land in
+  a report; headers stay out of reach (not in the Exchange
+  model). Checked on the bundled sample: 0 conflicts.
+  Benchmark: ~3.76 ms per 400 exchanges. 14 package tests + 2
+  CLI tests.
+- **Research intake 2026-12-07:** BOLA still #1 (API attacks
+  +137% 2024–2026, BOLA 31% of API breaches; BOLA+BFLA ~55% of
+  critical findings in 200+ SaaS pentests); scanners reliably
+  detect only 1 of 10 OWASP API categories. New Dolibarr
+  CVE-2026-71505 (CVSS 8.1, portal takeover) — same
+  read-vs-write asymmetry family as 71507, write path the more
+  damaging half. Deferred: existence-oracle check (needs Week 3
+  traffic), implicit-grant inventory (needs a design round),
+  GraphQL Global-ID handling (Phase 2 intake).
+
 ## 2026-12-06 (extra session) — Response differ + SARIF export (Go)
 
 - **Response differ + dynamic-content normalisation (new

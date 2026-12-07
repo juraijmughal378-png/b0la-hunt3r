@@ -1294,6 +1294,50 @@ authenticated scoping. Research note:
 - No replay, no canary, no live write traffic: this is analysis
   over the spec alone. Week 3 stays stopped.
 
+### `internal/xloc` — identifier-conflict inventory (Go-first, extra, built 2026-12-07)
+
+Research-first intake, 2026-12-07 (rule 6): the ranked next extra
+from the 2026-12-06 extra research, now confirmed by fresh
+sources. HTTP Parameter Pollution is a parser-discrepancy bug
+(PHP last-wins, ASP.NET joins, Express arrays, Flask/Java
+first-wins), and the access-control form needs no WAF: the same
+identifier in two locations with two values — path vs query,
+query vs JSON body, aliased body keys — creates the same
+check-vs-use gap inside one app. Practitioner guides test
+`?user_id=123&user_id=456` and array-wrapped IDs
+(`{"user_id": [42, 99]}`) for exactly this reason, and the
+FireCompass BOLA guide (updated 2026-12-02) tells testers to try
+identifiers "in path, query, body, headers and nested objects,
+including batch endpoints that accept arrays of IDs". Research
+note: `goals/crossaccount-verification-first-bola-agent/hidden_files/research/access-control-2026-12-07.md`.
+
+- `FindConflicts(exchanges)` inventories three shapes per
+  exchange, offline over recordings: **cross-location** (one
+  parameter, different values in path/query/body — names
+  normalised, so `user_id`, `userId` and the path segment before
+  an ID in `/users/7` are one parameter, and a bare `id` in the
+  body matches the path ID); **duplicate-param** (one parameter
+  repeated with different values in the query or a form body);
+  **array-id** (an ID parameter carrying an array of more than
+  one distinct ID — the batch shape). Non-ID parameters
+  (pagination, plain fields) are ignored; session/auth names
+  (token, session, csrf, auth, password, secret, api key) are
+  never observations, so no auth material can land in a report.
+  Headers are not in the Exchange model, so header-vs-query
+  conflicts stay out of reach.
+- A flag is a **signal, not a finding**: it proves ambiguity,
+  never access. Only the Week 4 oracle can confirm a
+  conflicting value actually reaches another user's object. Its
+  job is to tell the replay engine (Week 3, when it opens)
+  which exchanges to mutate first.
+- CLI: `xloc <export.json> [...]` prints the conflicts with
+  their values per location, or reports none. Checked on the
+  bundled sample export: **0 conflicts**. Benchmark on this VM:
+  ~3.76 ms per 400 exchanges (~9.4 µs each) — the inventory is
+  effectively free next to a recording run.
+- No replay, no canary, no live traffic: analysis over
+  recordings alone. Week 3 stays stopped.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
