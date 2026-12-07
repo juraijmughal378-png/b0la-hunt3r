@@ -1,0 +1,552 @@
+// Package bulk is the bulk-endpoint inventory over a spec and
+// recorded traffic: the fourth extra-session build of
+// 2026-12-07, from the round-4 research note
+// (hidden_files/research/bola-extra-research-20261207.md §1).
+//
+// SoundsCode's "Where it hides" names bulk endpoints that
+// accept arrays of IDs as a second path to the same data: the
+// reviewed GET /resource/:id route checks ownership per
+// object, but the batch route that takes fifty IDs in one
+// request may check once, or not at all, per item — and the
+// caller cannot tell from outside, because a single 200 hides
+// fifty per-item decisions. The question this module answers,
+// from the spec plus the recordings, is per bulk operation:
+//
+//   - what shape is it (a bare array body, or an object with
+//     an ids/*_ids array property; items as ID scalars or as
+//     objects carrying an id field)?
+//   - is there a single-item sibling (a GET detail operation
+//     on the same collection), and does the bulk operation
+//     declare the same authentication as its sibling — or
+//     weaker?
+//   - are per-item outcomes visible at all — does the spec
+//     declare a 207 multi-status, was one observed, or did
+//     the recordings show mixed statuses on the operation
+//     (some 2xx, some 4xx)? When nothing shows per-item
+//     outcomes, the server's per-item authorisation decisions
+//     are unverifiable from outside: a flag, not a finding.
+//
+// The module is pure and offline: it parses an OpenAPI spec
+// (JSON or YAML, via coverage.LoadSpec), matches recorded
+// exchanges onto operations (via coverage.OperationForURL),
+// and reads declared auth from specsecurity's inventory.
+// $ref schemas under #/components/schemas are resolved one
+// level at a time with a depth guard; allOf/anyOf/oneOf
+// compositions are not followed and are documented as a
+// limitation, not silently misread.
+//
+// Verdicts, two axes per bulk operation:
+//   - auth: auth_matches_single / auth_weaker_than_single /
+//     auth_stronger_than_single / no_single_sibling.
+//   - visibility: partial_success_visible (a 207 is declared
+//     or was observed, or the recordings show mixed statuses)
+//     / per_item_auth_unverifiable (no 207 anywhere and no
+//     mixed statuses — the per-item decisions are invisible)
+//     / unexercised (no recording hit the operation, so the
+//     traffic half is unknown; the spec half is still
+//     reported).
+//
+// A flag is a signal, not a finding — exactly the
+// xloc/authasym/existoracle/grants/secondpath rule. The
+// module proves a bulk operation exists, what it declares,
+// and whether per-item outcomes are visible. It cannot prove
+// the server checks each item: that needs cross-identity
+// probes (Week 3 traffic, stopped by the user) and the Week
+// 4 oracle — replay the same batch as a second identity and
+// see which items come back.
+//
+// Guardrails: pure and offline, spec + recorded exchanges
+// only, no network I/O, inputs never mutated.
+package bulk
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+)
+
+// Bulk shapes.
+const (
+	ShapeArrayBody   = "array-body"
+	ShapeIDsProperty = "ids-property"
+)
+
+// Item kinds.
+const (
+	ItemIDScalars = "id-scalars"
+	ItemIDObjects = "id-objects"
+)
+
+// Auth verdicts.
+const (
+	AuthMatches   = "auth_matches_single"
+	AuthWeaker    = "auth_weaker_than_single"
+	AuthStronger  = "auth_stronger_than_single"
+	AuthNoSibling = "no_single_sibling"
+)
+
+// Visibility verdicts.
+const (
+	VisibilityVisible      = "partial_success_visible"
+	VisibilityUnverifiable = "per_item_auth_unverifiable"
+	VisibilityUnexercised  = "unexercised"
+)
+
+// BulkOp is one bulk operation declared in the spec, with its
+// auth comparison against its single-item sibling and its
+// per-item visibility from spec + recordings.
+type BulkOp struct {
+	Operation       models.Operation
+	Shape           string
+	ItemKind        string
+	Sibling         *models.Operation // nil when no GET detail op shares the collection
+	AuthVerdict     string
+	Visibility      string
+	Declared207     bool
+	Observed207     bool
+	MixedStatuses   bool
+	Hits            int
+	MaxBatch        int
+	siblingAuthRank int
+	siblingSchemes  []string
+}
+
+// Detail explains the bulk operation in one sentence.
+func (b BulkOp) Detail() string {
+	sibling := "no single-item sibling exists in the spec, so the declared auth cannot be compared"
+	if b.Sibling != nil {
+		switch b.AuthVerdict {
+		case AuthMatches:
+			sibling = fmt.Sprintf("declares the same authentication as its single-item sibling %s %s", b.Sibling.Method, b.Sibling.Path)
+		case AuthWeaker:
+			sibling = fmt.Sprintf("declares WEAKER authentication than its single-item sibling %s %s — the batch route is the softer target", b.Sibling.Method, b.Sibling.Path)
+		case AuthStronger:
+			sibling = fmt.Sprintf("declares stronger authentication than its single-item sibling %s %s", b.Sibling.Method, b.Sibling.Path)
+		}
+	}
+	visibility := ""
+	switch b.Visibility {
+	case VisibilityVisible:
+		visibility = "per-item outcomes are visible (a 207 multi-status is declared or was observed, or the recordings show mixed statuses)"
+	case VisibilityUnverifiable:
+		visibility = "per-item outcomes are NOT visible — no 207 is declared or observed and no mixed statuses appear, so the server's per-item authorisation decisions cannot be checked from outside"
+	default:
+		visibility = "no recording exercised this operation, so the traffic half is unknown"
+	}
+	return fmt.Sprintf("%s %s takes %s (%s); %s; %s", b.Operation.Method, b.Operation.Path, b.Shape, b.ItemKind, sibling, visibility)
+}
+
+// resolveSchema follows a #/components/schemas/<Name> $ref one
+// level at a time, with a depth guard against reference
+// cycles. It returns the resolved schema, or the original when
+// the reference cannot be followed.
+func resolveSchema(schema map[string]any, spec map[string]any, depth int) map[string]any {
+	if depth <= 0 {
+		return schema
+	}
+	ref, _ := schema["$ref"].(string)
+	if !strings.HasPrefix(ref, "#/components/schemas/") {
+		return schema
+	}
+	name := strings.TrimPrefix(ref, "#/components/schemas/")
+	components, _ := spec["components"].(map[string]any)
+	schemas, _ := components["schemas"].(map[string]any)
+	target, _ := schemas[name].(map[string]any)
+	if target == nil {
+		return schema
+	}
+	return resolveSchema(target, spec, depth-1)
+}
+
+// requestBodySchema returns the operation's requestBody schema
+// (the application/json content type preferred), resolved
+// through $refs, or nil when the operation declares no
+// request body schema.
+func requestBodySchema(op map[string]any, spec map[string]any) map[string]any {
+	body, _ := op["requestBody"].(map[string]any)
+	if body == nil {
+		return nil
+	}
+	content, _ := body["content"].(map[string]any)
+	if content == nil {
+		return nil
+	}
+	media, _ := content["application/json"].(map[string]any)
+	if media == nil {
+		for _, v := range content {
+			media, _ = v.(map[string]any)
+			if media != nil {
+				break
+			}
+		}
+	}
+	if media == nil {
+		return nil
+	}
+	schema, _ := media["schema"].(map[string]any)
+	if schema == nil {
+		return nil
+	}
+	return resolveSchema(schema, spec, 5)
+}
+
+// itemKindOf names what an array's items are: ID scalars
+// (integers/strings) or objects carrying an id field. "" when
+// the items are neither — the array is data, not identifiers.
+func itemKindOf(items map[string]any, spec map[string]any) string {
+	items = resolveSchema(items, spec, 5)
+	switch items["type"] {
+	case "integer", "string":
+		return ItemIDScalars
+	case "object":
+		props, _ := items["properties"].(map[string]any)
+		if _, ok := props["id"]; ok {
+			return ItemIDObjects
+		}
+	}
+	return ""
+}
+
+// bulkShapeOf reports whether a requestBody schema is a bulk
+// shape: a bare array of IDs, or an object with an ids/*_ids
+// array property of IDs. allOf/anyOf/oneOf compositions are
+// not followed — a limitation, documented, not misread.
+func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind string, ok bool) {
+	if schema == nil {
+		return "", "", false
+	}
+	schema = resolveSchema(schema, spec, 5)
+	if schema["type"] == "array" {
+		items, _ := schema["items"].(map[string]any)
+		if items == nil {
+			return "", "", false
+		}
+		if kind := itemKindOf(items, spec); kind != "" {
+			return ShapeArrayBody, kind, true
+		}
+		return "", "", false
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for name, raw := range props {
+		lowered := strings.ToLower(name)
+		if lowered != "ids" && !strings.HasSuffix(lowered, "_ids") {
+			continue
+		}
+		prop, _ := raw.(map[string]any)
+		if prop == nil || prop["type"] != "array" {
+			continue
+		}
+		items, _ := prop["items"].(map[string]any)
+		if items == nil {
+			continue
+		}
+		if kind := itemKindOf(items, spec); kind != "" {
+			return ShapeIDsProperty, kind, true
+		}
+	}
+	return "", "", false
+}
+
+// declares207 reports whether the operation's responses
+// declare a 207 multi-status.
+func declares207(op map[string]any) bool {
+	responses, _ := op["responses"].(map[string]any)
+	if responses == nil {
+		return false
+	}
+	_, ok := responses["207"]
+	return ok
+}
+
+// operationDetails returns the raw operation object for a
+// (method, path) pair in a parsed spec, or nil.
+func operationDetails(spec map[string]any, method, path string) map[string]any {
+	paths, _ := spec["paths"].(map[string]any)
+	item, _ := paths[path].(map[string]any)
+	if item == nil {
+		return nil
+	}
+	details, _ := item[strings.ToLower(method)].(map[string]any)
+	return details
+}
+
+// collectionPrefix returns the path segments up to the bulk
+// route's collection: the last segment is dropped when it is
+// a verb word (batch, bulk, ...), so POST /api/documents/batch
+// and GET /api/documents/{id} share the prefix /api/documents.
+func collectionPrefix(path string) string {
+	segments := []string{}
+	for _, seg := range strings.Split(path, "/") {
+		if seg != "" {
+			segments = append(segments, seg)
+		}
+	}
+	isVerb := func(s string) bool {
+		lowered := strings.ToLower(s)
+		if lowered == "batch" || lowered == "bulk" || lowered == "multi" || lowered == "mass" {
+			return true
+		}
+		return strings.Contains(lowered, "bulk") || strings.Contains(lowered, "batch")
+	}
+	for len(segments) > 0 {
+		last := segments[len(segments)-1]
+		if strings.HasPrefix(last, "{") || !isVerb(last) {
+			break
+		}
+		segments = segments[:len(segments)-1]
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+// findSibling returns the GET detail operation on the same
+// collection as a bulk operation: same prefix, one {param}
+// segment after it. Nil when the spec declares no such
+// operation.
+func findSibling(operations []models.Operation, bulk models.Operation) *models.Operation {
+	prefix := collectionPrefix(bulk.Path)
+	for i := range operations {
+		op := &operations[i]
+		if op.Method != "GET" {
+			continue
+		}
+		if !strings.HasPrefix(op.Path, prefix+"/") {
+			continue
+		}
+		rest := strings.TrimPrefix(op.Path, prefix+"/")
+		if strings.HasPrefix(rest, "{") && !strings.Contains(rest, "/") {
+			return op
+		}
+	}
+	return nil
+}
+
+// authRank orders declared-auth states: secured and global
+// (the spec's top-level security applies) count as protected,
+// public is an explicit opt-out, undeclared is unwritten.
+func authRank(state string) int {
+	switch state {
+	case "secured", "global":
+		return 3
+	case "public":
+		return 1
+	default: // "undeclared"
+		return 0
+	}
+}
+
+// coversSchemes reports whether every scheme the sibling
+// requires is also required by the bulk operation.
+func coversSchemes(bulkSchemes, siblingSchemes []string) bool {
+	have := map[string]bool{}
+	for _, s := range bulkSchemes {
+		have[s] = true
+	}
+	for _, s := range siblingSchemes {
+		if !have[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// batchSize returns the largest array of IDs in a request
+// body: an array under an `ids` / `*_ids` key, or an array of
+// objects each carrying an `id` field. Zero when the body
+// carries no ID array — mirroring secondpath's rule, which
+// this module reuses for the recordings half.
+func batchSize(body string) int {
+	if body == "" {
+		return 0
+	}
+	parsed, err := jsonx.Parse([]byte(body))
+	if err != nil {
+		return 0
+	}
+	best := 0
+	var walk func(value any)
+	walk = func(value any) {
+		switch v := value.(type) {
+		case *jsonx.Object:
+			for _, key := range v.Keys {
+				item := v.Values[key]
+				if arr, ok := item.([]any); ok {
+					if n := idArrayLen(arr, key); n > best {
+						best = n
+					}
+				}
+				walk(item)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(parsed)
+	return best
+}
+
+// idArrayLen counts the IDs in one JSON array: every element
+// an ID-shaped scalar under an ids/*_ids key, or every element
+// an object with an `id` field.
+func idArrayLen(arr []any, key string) int {
+	if len(arr) == 0 {
+		return 0
+	}
+	lowered := strings.ToLower(key)
+	if lowered == "ids" || strings.HasSuffix(lowered, "_ids") {
+		for _, item := range arr {
+			if _, ok := idString(item); !ok {
+				return 0
+			}
+		}
+		return len(arr)
+	}
+	count := 0
+	for _, item := range arr {
+		obj, ok := item.(*jsonx.Object)
+		if !ok {
+			return 0
+		}
+		if _, ok := obj.Values["id"]; !ok {
+			return 0
+		}
+		count++
+	}
+	return count
+}
+
+// idString renders a JSON value as an ID candidate when it is
+// a string or an integer.
+func idString(value any) (string, bool) {
+	switch v := value.(type) {
+	case string:
+		return v, true
+	case json.Number:
+		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			return v.String(), true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+// Analyze inventories the bulk operations declared in a parsed
+// spec, in spec (path, method) order, with the auth comparison
+// against each operation's single-item sibling and the
+// per-item visibility from spec + recordings.
+func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
+	operations := coverage.SpecOperations(spec)
+	inventory := specsecurity.SpecSecurityInventory(spec)
+	authByOp := map[string]models.OperationSecurity{}
+	for _, entry := range inventory {
+		authByOp[entry.Method+" "+entry.Path] = entry
+	}
+	// Recordings half: match exchanges onto operations.
+	type traffic struct {
+		hits        int
+		maxBatch    int
+		observed207 bool
+		saw2xx      bool
+		saw4xx      bool
+	}
+	byOp := map[string]*traffic{}
+	for _, ex := range exchanges {
+		op := coverage.OperationForURL(operations, ex.Method, ex.URL)
+		if op == nil {
+			continue
+		}
+		key := op.Method + " " + op.Path
+		t, ok := byOp[key]
+		if !ok {
+			t = &traffic{}
+			byOp[key] = t
+		}
+		t.hits++
+		if n := batchSize(ex.RequestBody); n > t.maxBatch {
+			t.maxBatch = n
+		}
+		if ex.Status == 207 {
+			t.observed207 = true
+		}
+		if ex.Status >= 200 && ex.Status < 300 {
+			t.saw2xx = true
+		}
+		if ex.Status >= 400 && ex.Status < 500 {
+			t.saw4xx = true
+		}
+	}
+
+	out := []BulkOp{}
+	for _, op := range operations {
+		method := strings.ToUpper(op.Method)
+		if method != "POST" && method != "PUT" && method != "PATCH" {
+			continue
+		}
+		details := operationDetails(spec, method, op.Path)
+		schema := requestBodySchema(details, spec)
+		shape, itemKind, ok := bulkShapeOf(schema, spec)
+		if !ok {
+			continue
+		}
+		b := BulkOp{
+			Operation:   op,
+			Shape:       shape,
+			ItemKind:    itemKind,
+			Declared207: declares207(details),
+		}
+		if t := byOp[op.Method+" "+op.Path]; t != nil {
+			b.Hits = t.hits
+			b.MaxBatch = t.maxBatch
+			b.Observed207 = t.observed207
+			b.MixedStatuses = t.saw2xx && t.saw4xx
+		}
+		// Auth comparison against the single-item sibling.
+		if sib := findSibling(operations, op); sib != nil {
+			sibCopy := *sib
+			b.Sibling = &sibCopy
+			bulkAuth := authByOp[op.Method+" "+op.Path]
+			sibAuth := authByOp[sib.Method+" "+sib.Path]
+			b.siblingAuthRank = authRank(sibAuth.State)
+			b.siblingSchemes = sibAuth.Schemes
+			bulkRank := authRank(bulkAuth.State)
+			switch {
+			case bulkRank < b.siblingAuthRank:
+				b.AuthVerdict = AuthWeaker
+			case bulkRank > b.siblingAuthRank:
+				b.AuthVerdict = AuthStronger
+			case !coversSchemes(bulkAuth.Schemes, sibAuth.Schemes):
+				b.AuthVerdict = AuthWeaker
+			default:
+				b.AuthVerdict = AuthMatches
+			}
+		} else {
+			b.AuthVerdict = AuthNoSibling
+		}
+		// Per-item visibility.
+		switch {
+		case b.Hits == 0:
+			b.Visibility = VisibilityUnexercised
+		case b.Declared207 || b.Observed207 || b.MixedStatuses:
+			b.Visibility = VisibilityVisible
+		default:
+			b.Visibility = VisibilityUnverifiable
+		}
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Operation.Path != out[j].Operation.Path {
+			return out[i].Operation.Path < out[j].Operation.Path
+		}
+		return out[i].Operation.Method < out[j].Operation.Method
+	})
+	return out
+}
