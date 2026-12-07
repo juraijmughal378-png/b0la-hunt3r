@@ -39,6 +39,11 @@
 //	secondpath <export.json> [...]  second-path inventory: the same
 //	                           object family reachable through more
 //	                           than one route (signals only)
+//	bulk --spec <spec.json> <export.json> [...]
+//	                           bulk-endpoint inventory: batch routes
+//	                           taking arrays of IDs, auth vs the
+//	                           single-item sibling, per-item
+//	                           visibility (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -57,6 +62,7 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
@@ -129,6 +135,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdGrants(argv[1:], stdout, stderr)
 		case "secondpath":
 			return cmdSecondpath(argv[1:], stdout, stderr)
+		case "bulk":
+			return cmdBulk(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -174,6 +182,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r existoracle <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r grants <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r secondpath <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r bulk --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -909,6 +918,71 @@ func cmdSecondpath(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: every object observed was reached through a single route")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdBulk runs the bulk-endpoint inventory over a spec and
+// recorded exports (see internal/bulk): batch operations
+// taking arrays of IDs, their declared auth against the
+// single-item sibling, and whether per-item outcomes are
+// visible at all. A flag is a signal, not a finding — only
+// the Week 4 oracle can confirm a batch route actually serves
+// another user's items. Exit 0 whether or not any bulk
+// operation is declared.
+func cmdBulk(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r bulk --spec <spec.json> <export.json> [...]"
+	specPath, positional, ok := parseSpecFlag(argv, usage, stderr)
+	if !ok || len(positional) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	spec := loadSpec(specPath, stderr)
+	if spec == nil {
+		return 2
+	}
+	exchanges := loadExports(positional, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := bulk.Analyze(spec, exchanges)
+	fmt.Fprintln(stdout, "Bulk-endpoint inventory")
+	fmt.Fprintf(stdout, "  spec: %s\n", specPath)
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  bulk operations: %d\n", len(found))
+	byAuth := map[string]int{}
+	byVisibility := map[string]int{}
+	for _, b := range found {
+		byAuth[b.AuthVerdict]++
+		byVisibility[b.Visibility]++
+	}
+	for _, verdict := range []string{
+		bulk.AuthWeaker, bulk.AuthMatches, bulk.AuthStronger, bulk.AuthNoSibling,
+	} {
+		if n := byAuth[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, verdict := range []string{
+		bulk.VisibilityVisible, bulk.VisibilityUnverifiable, bulk.VisibilityUnexercised,
+	} {
+		if n := byVisibility[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, b := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s, %s] (%s/%s, hits: %d, max batch: %d)\n",
+			b.Operation.Method, b.Operation.Path, b.AuthVerdict, b.Visibility,
+			b.Shape, b.ItemKind, b.Hits, b.MaxBatch)
+		fmt.Fprintf(stdout, "    %s\n", b.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: the spec declares no bulk operation")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0

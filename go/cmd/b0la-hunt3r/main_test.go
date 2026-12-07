@@ -748,6 +748,48 @@ func TestSecondpathCommandOnSampleExport(t *testing.T) {
 	}
 }
 
+// TestBulkCommandFlagsSampleFixtures: the bundled bulk spec
+// declares a public batch op with a 207 (weaker auth, visible
+// outcomes) and a secured bulk-update op with no 207 (matching
+// auth, per-item outcomes unverifiable).
+func TestBulkCommandFlagsSampleFixtures(t *testing.T) {
+	code, out, _ := runCLI("bulk", "--spec", "../../../examples/bulk-sample-spec.json", "../../../examples/bulk-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 6",
+		"bulk operations: 2",
+		"auth_weaker_than_single: 1",
+		"auth_matches_single: 1",
+		"partial_success_visible: 1",
+		"per_item_auth_unverifiable: 1",
+		"POST /api/documents/batch [auth_weaker_than_single, partial_success_visible] (ids-property/id-scalars, hits: 2, max batch: 3)",
+		"PUT /api/orders/bulk-update [auth_matches_single, per_item_auth_unverifiable] (array-body/id-objects, hits: 2, max batch: 2)",
+		"declares WEAKER authentication",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestBulkCommandOnLabSpecs: neither lab spec declares a bulk
+// operation, so the inventory is empty on real specs — an
+// honest negative, not a missing feature.
+func TestBulkCommandOnLabSpecs(t *testing.T) {
+	code, out, _ := runCLI("bulk", "--spec", "../../../labs/specs/crapi-openapi-spec.json", "../../../labs/recordings/crapi-alice.har.json", "../../../labs/recordings/crapi-bob.har.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"bulk operations: 0", "the spec declares no bulk operation"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestRecordCommandWorkers runs the same happy-path recording with
 // --workers 4: the exports must be identical to the sequential run
 // (same URLs, same order, same bodies).
