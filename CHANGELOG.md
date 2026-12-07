@@ -1,5 +1,39 @@
 # Changelog
 
+## 2026-12-07 (third extra session, continued) — Bulk-endpoint inventory (Go)
+
+- **Bulk-endpoint inventory over spec + recordings (new
+  `internal/bulk` package + `bulk` subcommand):** the fourth
+  build from the round-4 research note — bulk endpoints that
+  accept arrays of IDs are a second path to the same data,
+  and the batch route taking fifty IDs in one request may
+  check once, or not at all, per item, while a single 200
+  hides fifty per-item decisions. Per bulk operation the
+  module reports its shape (`array-body` / `ids-property`;
+  items `id-scalars` / `id-objects`, with `#/components/
+  schemas` $refs resolved and allOf/anyOf/oneOf documented
+  as not followed), its declared auth against its
+  single-item sibling (`auth_matches_single` /
+  `auth_weaker_than_single` / `auth_stronger_than_single` /
+  `no_single_sibling`, from specsecurity's inventory), and
+  its per-item visibility (`partial_success_visible` when a
+  207 is declared or observed or the recordings show mixed
+  statuses; `per_item_auth_unverifiable` when nothing shows
+  per-item outcomes; `unexercised` when no recording hit
+  it), plus hits and MaxBatch. A flag is a signal, not a
+  finding: proving the server checks each item needs
+  cross-identity probes (Week 3, stopped) and the Week 4
+  oracle. Live verification — see
+  `labs/verification/bulk-2026-12-07.md`: neither lab spec
+  declares a bulk operation (crAPI 65 operations, Juice Shop
+  1), so the lab half is an honest zero; the module is proven
+  on the bundled fixtures, where the public batch op with a
+  declared 207 flags weaker auth + visible outcomes and the
+  secured bulk-update op with no 207 flags matching auth +
+  unverifiable outcomes. 18 package tests + 2 CLI tests. Go
+  suite: **324 tests passing** (was 304), `go vet` clean, `go
+  test -race` clean. Python suite untouched at 158 passing.
+
 ## 2026-12-07 (third extra session) — Second-path inventory (Go)
 
 - **Second-path inventory over recordings (new

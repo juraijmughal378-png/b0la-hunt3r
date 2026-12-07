@@ -1561,6 +1561,63 @@ data needs its own ownership check."
   observed there. Benchmark on this VM: ~5.5 ms per 400
   exchanges.
 
+### `internal/bulk` — bulk-endpoint inventory over spec + recordings (Go-first, extra, built 2026-12-07 evening)
+
+The fourth build from the round-4 note (§1): bulk endpoints
+that accept arrays of IDs are a second path to the same data,
+and the batch route that takes fifty IDs in one request may
+check once, or not at all, per item — while a single 200
+hides fifty per-item decisions. Per bulk operation declared
+in the spec, the module answers three questions from the spec
+plus the recordings:
+
+- `Analyze(spec, exchanges) []BulkOp` — a bulk operation is
+  a POST/PUT/PATCH whose requestBody schema is a bare array
+  of IDs (`array-body`) or an object with an `ids`/`*_ids`
+  array property (`ids-property`); items are `id-scalars`
+  (integers/strings) or `id-objects` (objects carrying an
+  `id` field). `$ref` schemas under `#/components/schemas`
+  are resolved with a depth guard; allOf/anyOf/oneOf
+  compositions are not followed — a limitation, documented,
+  not silently misread.
+- Auth comparison: the single-item sibling is the GET detail
+  operation on the same collection (the bulk route's last
+  segment is dropped when it is a verb word — batch, bulk,
+  ... — so POST /api/documents/batch pairs with GET
+  /api/documents/{id}). Declared auth comes from
+  specsecurity's inventory; states rank secured/global (3) >
+  public (1) > undeclared (0). Verdicts:
+  `"auth_matches_single"` / `"auth_weaker_than_single"`
+  (lower rank, or the sibling's schemes not covered) /
+  `"auth_stronger_than_single"` / `"no_single_sibling"`.
+- Per-item visibility: is a 207 multi-status declared for
+  the operation, was one observed in the recordings, or did
+  the recordings show mixed statuses (some 2xx, some 4xx)
+  on it? Verdicts: `"partial_success_visible"` /
+  `"per_item_auth_unverifiable"` (no 207 anywhere and no
+  mixed statuses — the server's per-item decisions are
+  invisible from outside) / `"unexercised"` (no recording
+  hit the operation; the spec half is still reported).
+  Recordings also supply hits and MaxBatch (largest ID array
+  in one request, mirroring secondpath's rule).
+- A flag is a **signal, not a finding**: the module proves a
+  bulk operation exists, what it declares, and whether
+  per-item outcomes are visible. It cannot prove the server
+  checks each item — that needs cross-identity probes (Week
+  3 traffic, stopped by the user) and the Week 4 oracle:
+  replay the same batch as a second identity and see which
+  items come back.
+- CLI: `bulk --spec <spec.json> <export.json> [...]` prints
+  verdict counts and every bulk operation with its detail
+  line, or reports none. Live verification (2026-12-07
+  evening): see `labs/verification/bulk-2026-12-07.md` —
+  neither lab spec declares a bulk operation (crAPI's 65
+  operations, Juice Shop's 1), so the lab half is an honest
+  zero and the module is proven on the bundled fixtures
+  (`examples/bulk-sample-spec.json` +
+  `examples/bulk-sample-export.json`). Benchmark on this VM:
+  ~2.7 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
