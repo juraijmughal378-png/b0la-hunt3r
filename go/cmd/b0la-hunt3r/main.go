@@ -30,6 +30,8 @@
 //	                           read-vs-write authorisation asymmetries
 //	xloc <export.json> [...]   identifier conflicts across parameter
 //	                           locations (HPP sibling, signals only)
+//	existoracle <export.json> [...]  existence-oracle analysis per
+//	                           endpoint template (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -51,6 +53,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
@@ -111,6 +114,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdAuthAsym(argv[1:], stdout, stderr)
 		case "xloc":
 			return cmdXloc(argv[1:], stdout, stderr)
+		case "existoracle":
+			return cmdExistoracle(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -153,6 +158,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r depgraph --spec <spec.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r auth-asym --spec <spec.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r xloc <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r existoracle <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -733,6 +739,51 @@ func cmdXloc(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  none: no identifier carries conflicting values across locations")
 	}
 	fmt.Fprintln(stdout, "  note: conflicts are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdExistoracle runs the existence-oracle analysis over recorded
+// exports (see internal/existoracle): per endpoint template, whether
+// the 403/404 error responses distinguish "exists but not yours"
+// from "does not exist" — by status, by normalised body, or across
+// the two classes. A flag is a signal, not a finding — only the
+// Week 4 oracle can confirm a foreign object is actually
+// enumerable. Exit 0 whether or not any split is found.
+func cmdExistoracle(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r existoracle <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := existoracle.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Existence-oracle analysis")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  templates with 403/404 errors: %d\n", len(found))
+	for _, a := range found {
+		counts := []string{}
+		for _, sc := range a.StatusCounts() {
+			counts = append(counts, fmt.Sprintf("%d: %d", sc[0], sc[1]))
+		}
+		fmt.Fprintf(stdout, "  %s [%s] (errors: %d, %s)\n", a.Template, a.Verdict, a.ErrorCount, strings.Join(counts, ", "))
+		if len(a.Bodies403) > 0 {
+			fmt.Fprintf(stdout, "    403 bodies: %s\n", strings.Join(a.Bodies403, " | "))
+		}
+		if len(a.Bodies404) > 0 {
+			fmt.Fprintf(stdout, "    404 bodies: %s\n", strings.Join(a.Bodies404, " | "))
+		}
+		fmt.Fprintf(stdout, "    %s\n", a.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no 403/404 error responses in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
 

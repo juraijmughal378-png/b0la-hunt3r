@@ -608,6 +608,51 @@ func TestXlocCommandOnSampleExport(t *testing.T) {
 	}
 }
 
+// TestExistoracleCommandFlagsStatusSplit: an export where one
+// endpoint template returns both 403 and 404 must flag the status
+// split, and a second template with only identical 404s must
+// report no split.
+func TestExistoracleCommandFlagsStatusSplit(t *testing.T) {
+	export := `[
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/orders/1043", "status": 403, "request_body": "", "response_body": "{\"error\":\"forbidden\"}"},
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/orders/1044", "status": 404, "request_body": "", "response_body": "{\"error\":\"not_found\"}"},
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/users/7", "status": 404, "request_body": "", "response_body": "{\"error\":\"not_found\"}"},
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/users/8", "status": 404, "request_body": "", "response_body": "{\"error\":\"not_found\"}"}
+	]`
+	path := writeTempFile(t, t.TempDir(), "existoracle.json", export)
+	code, out, _ := runCLI("existoracle", path)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"templates with 403/404 errors: 2",
+		"GET /api/orders/{id} [status_split]",
+		"GET /api/users/{id} [no_split_observed]",
+		"maps which IDs exist",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestExistoracleCommandOnSampleExport: the bundled sample has a
+// single 403 on one template, so the analysis reports it as
+// inconclusive — too few errors to compare.
+func TestExistoracleCommandOnSampleExport(t *testing.T) {
+	code, out, _ := runCLI("existoracle", "../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"templates with 403/404 errors: 1", "GET /api/things/{id} [inconclusive]", "too few to compare"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestRecordCommandWorkers runs the same happy-path recording with
 // --workers 4: the exports must be identical to the sequential run
 // (same URLs, same order, same bodies).
