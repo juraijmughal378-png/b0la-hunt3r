@@ -28,6 +28,8 @@
 //	                           declared-authentication inventory
 //	auth-asym --spec <spec.json>
 //	                           read-vs-write authorisation asymmetries
+//	xloc <export.json> [...]   identifier conflicts across parameter
+//	                           locations (HPP sibling, signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -60,6 +62,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
 
 // version mirrors b0la_hunt3r/__init__.py __version__.
@@ -106,6 +109,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdSpecSecurity(argv[1:], stdout, stderr)
 		case "auth-asym":
 			return cmdAuthAsym(argv[1:], stdout, stderr)
+		case "xloc":
+			return cmdXloc(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -147,6 +152,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r jwt-claims <identities.yaml>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r depgraph --spec <spec.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r auth-asym --spec <spec.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r xloc <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -685,6 +691,48 @@ func cmdAuthAsym(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  none: every write declares auth at least as strong as its read")
 	}
 	fmt.Fprintln(stdout, "  note: asymmetries are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdXloc inventories identifier conflicts across parameter
+// locations in recorded exports (see internal/xloc): the same
+// identifier with different values in path vs query vs body, a
+// parameter repeated with different values in one location, or
+// an ID parameter carrying an array of IDs. A flag is a signal
+// for the replay engine, not a finding — only the Week 4 oracle
+// can confirm a conflicting value actually reaches another
+// user's object. Exit 0 whether or not conflicts are found.
+func cmdXloc(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r xloc <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := xloc.FindConflicts(exchanges)
+	fmt.Fprintln(stdout, "Identifier-conflict inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  conflicts: %d\n", len(found))
+	for _, c := range found {
+		fmt.Fprintf(stdout, "  [%s] %s %s (%s)\n", c.Kind, c.Method, c.URL, c.IdentityLabel)
+		fmt.Fprintf(stdout, "    parameter %q\n", c.Parameter)
+		for _, loc := range []string{"path", "query", "body"} {
+			if values, ok := c.Locations[loc]; ok {
+				fmt.Fprintf(stdout, "      %s: %s\n", loc, strings.Join(values, ", "))
+			}
+		}
+		fmt.Fprintf(stdout, "    %s\n", c.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no identifier carries conflicting values across locations")
+	}
+	fmt.Fprintln(stdout, "  note: conflicts are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
 

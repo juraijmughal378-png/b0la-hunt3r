@@ -566,6 +566,48 @@ func TestAuthAsymCommandFlagsDolibarrPattern(t *testing.T) {
 	}
 }
 
+// TestXlocCommandFlagsConflicts: an export with a path-vs-query
+// conflict, a duplicate query parameter and an array ID must flag
+// all three shapes.
+func TestXlocCommandFlagsConflicts(t *testing.T) {
+	export := `[
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/orders/1043?order_id=1044", "status": 200, "request_body": "", "response_body": "{}"},
+		{"identity_label": "bob", "method": "GET", "url": "http://127.0.0.1:3000/api/order?user_id=123&user_id=456", "status": 200, "request_body": "", "response_body": "{}"},
+		{"identity_label": "alice", "method": "POST", "url": "http://127.0.0.1:3000/api/users", "status": 200, "request_body": "{\"user_id\": [42, 99]}", "response_body": "{}"}
+	]`
+	path := writeTempFile(t, t.TempDir(), "xloc.json", export)
+	code, out, _ := runCLI("xloc", path)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 3",
+		"conflicts: 3",
+		"[cross-location]",
+		"[duplicate-param]",
+		"[array-id]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestXlocCommandOnSampleExport: the bundled sample has no
+// cross-location identifiers, so the inventory is empty.
+func TestXlocCommandOnSampleExport(t *testing.T) {
+	code, out, _ := runCLI("xloc", "../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"conflicts: 0", "no identifier carries conflicting values"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestRecordCommandWorkers runs the same happy-path recording with
 // --workers 4: the exports must be identical to the sequential run
 // (same URLs, same order, same bodies).
