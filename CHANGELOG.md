@@ -1,5 +1,58 @@
 # Changelog
 
+## 2026-12-07 (third extra session) — Second-path inventory (Go)
+
+- **Second-path inventory over recordings (new
+  `internal/secondpath` package + `secondpath` subcommand):**
+  the third build from the round-4 research note — SoundsCode's
+  "second path to the same data": the reviewed `GET
+  /resource/:id` route is usually fine, and the bugs live where
+  the same object is reachable another way (nested routes, bulk
+  endpoints, exports, search indexes, webhook payloads, admin
+  panels that bypass the service layer). Per object family
+  (one object ID on one collection — the segment immediately
+  before the ID in the path, so `/api/documents/123`,
+  `/api/admin/documents/123` and `/api/documents/123/comments`
+  all name the documents family, while numeric 7 as a product
+  and as an order stays distinct), the module reports the
+  primary route (the detail shape: a GET with exactly one ID
+  segment wins first) and every second path, classified as
+  `nested` / `bulk` / `export` / `search` / `webhook` /
+  `admin` / `other`, with MaxBatch and 207 partial-success
+  evidence on bulk paths and a 401/403/404 check-evidence flag
+  on every path. Verdicts: `second_path_checked` /
+  `second_path_unchecked`. Object IDs come from path segments,
+  query `id`/`*_id` values, and JSON request/response bodies
+  under `id`/`*_id` keys (plus `ids`/`*_ids` arrays); unlike
+  grants, the response body is consulted, because the question
+  is "was this object served here". Attribution is strict on
+  purpose: a body/query ID joins the single anchored family
+  only with positive evidence (a long UUID/24-hex ID, a
+  field-name hint naming the collection, the route's own
+  collection matching, or the route naming the collection
+  anywhere in its path) — the live run caught the reason: the
+  crAPI recordings carry a bare `"id": 6` in the dashboard,
+  vehicles and contact-mechanic replies that is NOT order 6,
+  and the first attribution rule merged them. Two test-caught
+  refinements followed (the collection is the segment before
+  the ID, not the full prefix; the last-segment rule must skip
+  `{id}`). A flag is a signal, not a finding: the spec-side
+  half (whether the alternate operation declares the same auth
+  as the primary) is Phase 2 intake, and GraphQL resolvers are
+  a named second path the module does not cover. Checked on
+  the saved lab recordings — see
+  `labs/verification/secondpath-2026-12-07.md`: 11 families
+  on crAPI (50 exchanges), 2 on Juice Shop (10 exchanges),
+  all `second_path_unchecked`, all second paths kind `other`
+  (the labs' recorded traffic is plain CRUD — no bulk, export,
+  search, webhook or admin route appears in it); the bundled
+  sample export has 0 families. A crafted 4-exchange smoke
+  export flags a nested + bulk + export family end-to-end.
+  Benchmark: ~5.5 ms per 400 exchanges. 20 package tests + 2
+  CLI tests. Go suite: **304 tests passing** (was 282), `go
+  vet` clean, `go test -race` clean. Python suite untouched at
+  158 passing.
+
 ## 2026-12-07 (second extra session) — Standing-grant inventory (Go)
 
 - **Standing-grant inventory over recordings (new

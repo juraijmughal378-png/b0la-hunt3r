@@ -1474,6 +1474,93 @@ still flowing, because the digest job never called
   exchanges (request object IDs extracted once per exchange,
   not once per grant × exchange).
 
+### `internal/secondpath` — second-path inventory over recordings (Go-first, extra, built 2026-12-07 evening)
+
+The third build from the round-4 note (§1): SoundsCode's
+"second path to the same data". The reviewed `GET
+/resource/:id` route is usually fine; the bugs live where the
+same object is reachable another way — nested routes, bulk
+endpoints that accept arrays of IDs, exports, search indexes,
+webhook payloads, and admin panels that bypass the service
+layer. "Every ticket that adds a new way to read existing
+data needs its own ownership check."
+
+- `Analyze(exchanges) []Family` — groups the recorded
+  exchanges by object family and reports the families
+  reachable through more than one endpoint template (METHOD +
+  path with ID-shaped segments collapsed). A family is one
+  object ID on one collection: the collection is the segment
+  immediately before the ID in the path, so
+  `/api/documents/123`, `/api/admin/documents/123` and
+  `/api/documents/123/comments` all name the documents
+  family, while numeric 7 as a product and as an order stays
+  distinct. Object IDs are extracted from path segments,
+  query-string `id`/`*_id` values, and JSON request/response
+  bodies under `id`/`*_id` keys (the ownership extraction
+  rule, plus `ids`/`*_ids` arrays, whose elements are objects
+  too). Unlike grants, the response body IS consulted: the
+  question is "was this object served here", not "what did
+  the caller ask for" — a list response serving fifty objects
+  is fifty second-path touches. A body/query ID is attributed
+  to the single path-anchored family for that ID only with
+  positive evidence: the ID is long (UUID / 24-hex, where
+  collision is negligible), the field name hints at the
+  family's collection (`document_id` → documents), the route's
+  own collection segment matches it (a list response), or the
+  route names the collection anywhere in its path
+  (`/api/documents/annotate` acts on documents). A short
+  numeric ID with none of those stays in its own template
+  family: in the crAPI recordings the dashboard, the vehicles
+  list and the contact-mechanic reply all carry a bare
+  `"id": 6` that is NOT order 6, and attributing them would
+  invent a second path. When the ID is anchored in two or
+  more collections, or in none, the hit stays in its own
+  template family instead of guessing. Families seen on a
+  single template are not reported — one path is not a second
+  path.
+- The primary route is the detail shape: a GET with exactly
+  one ID segment wins first, then any GET, then fewer ID
+  segments, then shorter path, then first seen. Every other
+  template is a second path, classified as `nested` (two or
+  more ID segments, or a sub-resource segment after the
+  object ID), `bulk` (any exchange on the template carried
+  an array of IDs — an `ids`/`*_ids` array, or an array of
+  objects each with an `id` field; a mixed array is a data
+  payload, not a bulk call), `export` (export/download/
+  report/pdf/csv), `search` (search/query path segment, or a
+  `q`/`query`/`search` parameter), `webhook` (webhook/hook/
+  callback), `admin` (admin/administrator/internal/manage/
+  management — the panel shape that bypasses the service
+  layer), or `other`. For bulk paths the module records the
+  largest ID array in one request (MaxBatch) and whether a
+  207 multi-status was ever observed (per-item outcomes
+  visible). For every second path it records whether any
+  exchange on it returned 401/403/404 — evidence that some
+  authorisation check exists on that path at all.
+- Verdicts per family: `"second_path_checked"` (every second
+  path showed a refusal at least once) / `"second_path_unchecked"` (at
+  least one second path never showed one — no evidence the
+  primary route's ownership check is replicated there).
+- A flag is a **signal, not a finding**: the module proves an
+  object is reachable through more than one route and whether
+  the recordings show any check on the alternate route. It
+  cannot prove the alternate route enforces the same
+  ownership rule as the primary one — that needs
+  cross-identity probes (Week 3 traffic, stopped by the
+  user) and the Week 4 oracle. The spec-side half — whether
+  the alternate operation even declares the same auth as the
+  primary — is Phase 2 intake, not built here. GraphQL
+  resolvers are a named second path the module does not
+  cover: neither lab exposes GraphQL in the recordings.
+- CLI: `secondpath <export.json> [...]` prints verdict
+  counts and every family with its second paths and detail
+  lines, or reports none. Live verification (2026-12-07
+  evening, saved recordings): see
+  `labs/verification/secondpath-2026-12-07.md` — crAPI and
+  Juice Shop exports run through the CLI, with the counts
+  observed there. Benchmark on this VM: ~5.5 ms per 400
+  exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
