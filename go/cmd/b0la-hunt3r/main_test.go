@@ -653,6 +653,52 @@ func TestExistoracleCommandOnSampleExport(t *testing.T) {
 	}
 }
 
+// TestGrantsCommandFlagsOutlivingGrant: an export where a follow
+// is revoked and the digest still delivers the document must flag
+// outlives_revocation, while a second grant that is never touched
+// again reports unvalidated.
+func TestGrantsCommandFlagsOutlivingGrant(t *testing.T) {
+	export := `[
+		{"identity_label": "alice", "method": "POST", "url": "http://127.0.0.1:3000/api/documents/123/follow", "status": 201, "request_body": "", "response_body": "{\"id\": 9}"},
+		{"identity_label": "alice", "method": "POST", "url": "http://127.0.0.1:3000/api/documents/123/unfollow", "status": 200, "request_body": "", "response_body": "{\"ok\": true}"},
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/digest", "status": 200, "request_body": "", "response_body": "{\"items\": [{\"document_id\": 123}]}"},
+		{"identity_label": "bob", "method": "POST", "url": "http://127.0.0.1:3000/api/documents/456/subscribe", "status": 200, "request_body": "{\"frequency\": \"daily\"}", "response_body": "{\"ok\": true}"}
+	]`
+	path := writeTempFile(t, t.TempDir(), "grants.json", export)
+	code, out, _ := runCLI("grants", path)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"grants found: 2",
+		"outlives_revocation: 1",
+		"unvalidated: 1",
+		"follow POST /api/documents/{id}/follow by alice on 123 [outlives_revocation]",
+		"subscribe POST /api/documents/{id}/subscribe by bob on 456 [unvalidated]",
+		"the grant outlived its revocation",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestGrantsCommandOnSampleExport: the bundled sample holds only
+// plain reads, so the inventory is empty.
+func TestGrantsCommandOnSampleExport(t *testing.T) {
+	code, out, _ := runCLI("grants", "../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"grants found: 0", "no grant-creating requests in the recordings"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestRecordCommandWorkers runs the same happy-path recording with
 // --workers 4: the exports must be identical to the sequential run
 // (same URLs, same order, same bodies).

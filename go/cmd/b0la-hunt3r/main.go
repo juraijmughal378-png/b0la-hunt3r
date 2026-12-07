@@ -32,6 +32,10 @@
 //	                           locations (HPP sibling, signals only)
 //	existoracle <export.json> [...]  existence-oracle analysis per
 //	                           endpoint template (signals only)
+//	grants <export.json> [...]     standing-grant inventory: follow /
+//	                           subscribe / watch / share grants and
+//	                           whether they outlive revocation
+//	                           (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -55,6 +59,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
@@ -116,6 +121,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdXloc(argv[1:], stdout, stderr)
 		case "existoracle":
 			return cmdExistoracle(argv[1:], stdout, stderr)
+		case "grants":
+			return cmdGrants(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -159,6 +166,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r auth-asym --spec <spec.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r xloc <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r existoracle <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r grants <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -782,6 +790,59 @@ func cmdExistoracle(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no 403/404 error responses in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdGrants runs the standing-grant inventory over recorded
+// exports (see internal/grants): follow/subscribe/watch/share
+// grants and whether each was revoked, re-validated, or kept
+// delivering after revocation. A flag is a signal, not a
+// finding — only the Week 4 oracle can confirm a grant that
+// outlives revocation. Exit 0 whether or not any grant is found.
+func cmdGrants(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r grants <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := grants.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Standing-grant inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  grants found: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, g := range found {
+		byVerdict[g.Verdict]++
+	}
+	for _, verdict := range []string{
+		grants.VerdictOutlivesRevocation,
+		grants.VerdictRevokedCleanly,
+		grants.VerdictRevalidated,
+		grants.VerdictUnvalidated,
+		grants.VerdictInconclusive,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, g := range found {
+		object := g.ObjectID
+		if object == "" {
+			object = "(unscoped)"
+		}
+		fmt.Fprintf(stdout, "  %s %s by %s on %s [%s] (beneficiary: %s)\n", g.Kind, g.Endpoint, g.IdentityLabel, object, g.Verdict, g.Beneficiary)
+		fmt.Fprintf(stdout, "    %s\n", g.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no grant-creating requests in the recordings")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
