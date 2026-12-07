@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-07 (extra session) — Existence-oracle analysis (Go)
+
+- **Existence-oracle analysis over recordings (new
+  `internal/existoracle` package + `existoracle` subcommand):**
+  the offline half of the check from the 2026-12-06 extra
+  research, refined by the round-4 intake (atomicvulns DIFF.md:
+  the fix is one guard with one exit; SoundsCode: the bugs live
+  on the second path to the same data). Per endpoint template it
+  flags the status split (same template returns both 403 and
+  404 — the canonical CWE-566 leak), the body split (distinct
+  normalised error bodies within one status class, compared
+  through the differ so timestamps and tokens cannot fake a
+  split), and the cross-class split (every 403 body different
+  from every 404 body — collapsing the statuses alone would not
+  close the channel). A flag is a signal, not a finding: the
+  full check needs foreign-object and nonexistent-object probes
+  (Week 3 traffic, stopped by the user), so the live half stays
+  a Week 4 neighbour. Only 403/404 are oracle classes; 401 and
+  other 4xx are ignored. Checked on the saved lab recordings:
+  0 templates with 403/404 errors on crAPI (50 exchanges) and
+  Juice Shop (10 exchanges) — honest negative; a crafted
+  4-exchange smoke export flags both channels end-to-end.
+  Benchmark: ~2.45 ms per 400 exchanges. 13 package tests + 2
+  CLI tests.
+- **Research intake, round 4:** existence-oracle refinement
+  (one guard, one exit; second-path inventory as a Phase 2
+  intake) and the implicit/standing-grant class — Frappe
+  Document Follow chain CVE-2026-66000/66058/66059: a
+  follow/subscribe feature converts a momentary read into a
+  standing grant nobody re-validates, outliving revocation.
+  Design sketched for a grant inventory as the ranked next
+  extra; it needs a design round first.
+
 ## 2026-12-07 — Identifier-conflict inventory (Go)
 
 - **Identifier conflicts across parameter locations (new

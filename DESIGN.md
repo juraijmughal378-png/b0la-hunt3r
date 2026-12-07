@@ -1338,6 +1338,64 @@ note: `goals/crossaccount-verification-first-bola-agent/hidden_files/research/ac
 - No replay, no canary, no live traffic: analysis over
   recordings alone. Week 3 stays stopped.
 
+### `internal/existoracle` — existence-oracle analysis over recordings (Go-first, extra, built 2026-12-07 evening)
+
+The offline half of the existence-oracle check from the
+2026-12-06 extra research (round 3, §1), refined in the
+2026-12-07 round-4 note
+(`goals/crossaccount-verification-first-bola-agent/hidden_files/research/bola-extra-research-20261207.md`).
+Before an attacker reads a foreign object, they map which IDs
+exist: 403 for a foreign object + 404 for a missing one is the
+canonical leak (CWE-566), and the fix is one guard with one exit
+(`if (!obj || obj.owner !== caller) return 404`, RFC 9110
+§15.5.4; atomicvulns' DIFF.md shows the vulnerable and fixed
+handlers differ in exactly that one place). The status is only
+the coarsest channel — different error bodies for the same
+status still split the two cases, which is why the comparison
+runs through the differ's normalisation, not raw bytes.
+
+- `EndpointTemplate(method, url) string` — method + path with
+  ID-shaped segments collapsed (`/orders/1043` and
+  `/orders/1044` are one template; same ID-shape rule as
+  ownership: numeric, UUID, 24-hex), query dropped.
+  Unparseable URLs are carried verbatim rather than dropped.
+- `Analyze(exchanges) []TemplateAnalysis` — groups the 403/404
+  responses per template (sorted), and reports per template:
+  per-status counts, the distinct normalised error bodies per
+  class (truncated to 200 chars), and three booleans:
+  **StatusSplit** (both 403 and 404 seen), **BodySplit** (more
+  than one distinct normalised body within a class), and
+  **CrossClassSplit** (no normalised 403 body equals any
+  normalised 404 body — the classes stay distinguishable even
+  if the statuses were ever collapsed). Verdicts, in precedence
+  order: `"status_split"`, `"body_split"`,
+  `"no_split_observed"` (≥2 errors, one normalised body per
+  class — evidence the channel is collapsed for the observed
+  class, not proof for the unobserved one), `"inconclusive"`
+  (fewer than 2 error exchanges — no comparison is possible).
+- Only 403 and 404 are oracle classes: 401 is an
+  authentication failure, not an existence signal, and other
+  4xx codes are application errors outside the channel.
+- A flag is a **signal, not a finding**: it proves a template
+  distinguishes error cases, never that a foreign object is
+  enumerable. The full check needs three request classes per
+  family (own object, foreign object, nonexistent object);
+  recordings hold the first plus incidental errors, so the live
+  half stays a Week 4 neighbour — it needs cross-identity
+  probes (Week 3 traffic, stopped by the user), and is
+  documented here, not built.
+- CLI: `existoracle <export.json> [...]` prints per-template
+  verdicts with their evidence bodies, or reports none. Live
+  verification (2026-12-07 evening, saved recordings): crAPI
+  50 exchanges + Juice Shop 10 exchanges — **0 templates with
+  403/404 errors on either lab** (own-object traffic that
+  succeeded; honest negative). A crafted 4-exchange smoke
+  export flags both channels end-to-end: status_split on
+  `/api/orders/{id}` (403 forbidden vs 404 not_found, timestamp
+  masked by the differ in the evidence) and body_split on
+  `/api/users/{id}` (two distinct 404 bodies). Benchmark on
+  this VM: ~2.45 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
