@@ -76,6 +76,27 @@ definition for a normal Docker host. On this VM the labs must run natively:
 
 ### Native run (no Docker) — crAPI, verified 2026-12-03
 
+**Restored 2026-12-07 after a VM replacement wiped the system
+packages:** Java, PostgreSQL, nginx and Docker were all gone.
+Java 21 is now the Temurin JRE at `~/opt/java21` (downloaded from
+Adoptium; apt's `openjdk-21-jre-headless` is unlocatable — the
+Ubuntu archive indexes never download from the configured mirror,
+though `azure.archive.ubuntu.com` works for the main archive).
+PostgreSQL 16 + nginx were reinstalled from the Ubuntu archive
+(`apt-get install -y postgresql-16 nginx`) and the cluster, role
+and `crapi` database recreated by `start-crapi.sh`. Two fixes
+landed the same day: `start-crapi.sh` now falls back to
+`$HOME/opt/java21/bin` (a manual `/usr/lib/jvm` symlink is wiped
+by service restarts, as `/usr` additions are ephemeral — the
+symlink is still recreated for the apt path, but the script no
+longer depends on it), and the fresh nginx install runs as
+`www-data`, which cannot read the workspace — `/etc/nginx/nginx.conf`
+now sets `user root;` as this README always documented. After the
+restore, accounts were re-provisioned (`labs/reprovision.py`) and
+the workshop migrations + seed re-run; all six services pass the
+smoke test. Juice Shop had died during the same restarts and was
+restarted; its accounts were re-registered too.
+
 The full upstream stack runs natively from the service images (JARs/binaries
 extracted with `docker create` + `docker cp` — no container ever starts):
 
