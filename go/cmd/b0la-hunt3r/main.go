@@ -36,6 +36,9 @@
 //	                           subscribe / watch / share grants and
 //	                           whether they outlive revocation
 //	                           (signals only)
+//	secondpath <export.json> [...]  second-path inventory: the same
+//	                           object family reachable through more
+//	                           than one route (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -68,6 +71,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
@@ -123,6 +127,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdExistoracle(argv[1:], stdout, stderr)
 		case "grants":
 			return cmdGrants(argv[1:], stdout, stderr)
+		case "secondpath":
+			return cmdSecondpath(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -167,6 +173,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r xloc <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r existoracle <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r grants <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r secondpath <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -843,6 +850,65 @@ func cmdGrants(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no grant-creating requests in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSecondpath runs the second-path inventory over recorded
+// exports (see internal/secondpath): object families reachable
+// through more than one route — nested routes, bulk endpoints,
+// exports, search, webhooks — with per-path evidence of any
+// authorisation check. A flag is a signal, not a finding — only
+// the Week 4 oracle can confirm a second path actually serves
+// another user's object. Exit 0 whether or not any family is
+// found.
+func cmdSecondpath(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r secondpath <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := secondpath.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Second-path inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  families with second paths: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, f := range found {
+		byVerdict[f.Verdict]++
+	}
+	for _, verdict := range []string{
+		secondpath.VerdictChecked,
+		secondpath.VerdictUnchecked,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, f := range found {
+		fmt.Fprintf(stdout, "  object %s [%s] (primary: %s)\n", f.ObjectID, f.Verdict, f.Primary)
+		for _, p := range f.Paths {
+			extra := ""
+			if p.Kind == secondpath.KindBulk {
+				extra = fmt.Sprintf(", max batch %d", p.MaxBatch)
+				if p.PartialSuccess {
+					extra += ", 207 observed"
+				}
+			}
+			fmt.Fprintf(stdout, "    [%s] %s (%d exchanges, %s%s)\n", p.Kind, p.Template, p.Exchanges, joinOrNone(p.Identities), extra)
+			fmt.Fprintf(stdout, "      %s\n", p.Detail(f.ObjectID))
+		}
+		fmt.Fprintf(stdout, "    %s\n", f.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: every object observed was reached through a single route")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0

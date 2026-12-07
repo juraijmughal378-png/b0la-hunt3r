@@ -699,6 +699,55 @@ func TestGrantsCommandOnSampleExport(t *testing.T) {
 	}
 }
 
+// TestSecondpathCommandFlagsMultiRouteFamily: an export where one
+// object is reached through the detail route, a nested route, a
+// bulk call, and an export route must flag the family, classify
+// each second path, and report the unchecked verdict (no refusal
+// observed anywhere).
+func TestSecondpathCommandFlagsMultiRouteFamily(t *testing.T) {
+	export := `[
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/documents/123", "status": 200, "request_body": "", "response_body": "{\"id\": 123}"},
+		{"identity_label": "alice", "method": "GET", "url": "http://127.0.0.1:3000/api/documents/123/comments", "status": 200, "request_body": "", "response_body": "{\"items\": []}"},
+		{"identity_label": "alice", "method": "POST", "url": "http://127.0.0.1:3000/api/documents/batch", "status": 200, "request_body": "{\"ids\": [123, 124]}", "response_body": "{}"},
+		{"identity_label": "bob", "method": "GET", "url": "http://127.0.0.1:3000/api/documents/123/export", "status": 200, "request_body": "", "response_body": "{\"id\": 123}"}
+	]`
+	path := writeTempFile(t, t.TempDir(), "secondpath.json", export)
+	code, out, _ := runCLI("secondpath", path)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"families with second paths: 1",
+		"second_path_unchecked: 1",
+		"object 123 [second_path_unchecked] (primary: GET /api/documents/{id})",
+		"[nested] GET /api/documents/{id}/comments",
+		"[bulk] POST /api/documents/batch",
+		"max batch 2",
+		"[export] GET /api/documents/{id}/export",
+		"no 401/403/404 was ever observed",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestSecondpathCommandOnSampleExport: the bundled sample holds
+// each object on a single route, so the inventory is empty.
+func TestSecondpathCommandOnSampleExport(t *testing.T) {
+	code, out, _ := runCLI("secondpath", "../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"families with second paths: 0", "reached through a single route"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
 // TestRecordCommandWorkers runs the same happy-path recording with
 // --workers 4: the exports must be identical to the sequential run
 // (same URLs, same order, same bodies).
