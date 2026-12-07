@@ -89,9 +89,11 @@ func TestExportClassification(t *testing.T) {
 }
 
 func TestSearchByPathSegment(t *testing.T) {
+	// A UUID in the search response: long IDs attribute freely,
+	// because a collision across collections is negligible.
 	exchanges := []models.Exchange{
-		ex("alice", "GET", "http://127.0.0.1:3000/api/documents/123", 200, "", `{"id": 123}`),
-		ex("alice", "GET", "http://127.0.0.1:3000/api/search?q=report", 200, "", `{"items": [{"id": 123}]}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/documents/11111111-1111-1111-1111-111111111111", 200, "", `{"id": "11111111-1111-1111-1111-111111111111"}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/search?q=report", 200, "", `{"items": [{"id": "11111111-1111-1111-1111-111111111111"}]}`),
 	}
 	got := Analyze(exchanges)
 	if len(got) != 1 || len(got[0].Paths) != 1 || got[0].Paths[0].Kind != KindSearch {
@@ -100,11 +102,12 @@ func TestSearchByPathSegment(t *testing.T) {
 }
 
 // TestSearchByQueryParam: a plain list route with a q= query
-// parameter is a search route, not a plain list route.
+// parameter is a search route, not a plain list route. The
+// object is a UUID, so the search hit attributes to its family.
 func TestSearchByQueryParam(t *testing.T) {
 	exchanges := []models.Exchange{
-		ex("alice", "GET", "http://127.0.0.1:3000/api/documents/123", 200, "", `{"id": 123}`),
-		ex("alice", "GET", "http://127.0.0.1:3000/api/documents?q=123", 200, "", `{"items": [{"id": 123}]}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/documents/11111111-1111-1111-1111-111111111111", 200, "", `{"id": "11111111-1111-1111-1111-111111111111"}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/documents?q=11111111-1111-1111-1111-111111111111", 200, "", `{"items": [{"id": "11111111-1111-1111-1111-111111111111"}]}`),
 	}
 	got := Analyze(exchanges)
 	if len(got) != 1 || len(got[0].Paths) != 1 || got[0].Paths[0].Kind != KindSearch {
@@ -256,6 +259,37 @@ func TestNumericCollisionAcrossCollections(t *testing.T) {
 	got := Analyze(exchanges)
 	if len(got) != 2 {
 		t.Fatalf("families = %d, want 2 (products/7 and orders/7 are distinct)", len(got))
+	}
+}
+
+// TestShortNumericNotMergedAcrossCollections: the crAPI case
+// that forced the attribution rule — a bare "id": 6 in the
+// dashboard and vehicles responses is NOT order 6, so with no
+// hint and no collection match the dashboard hit must not join
+// the orders family.
+func TestShortNumericNotMergedAcrossCollections(t *testing.T) {
+	exchanges := []models.Exchange{
+		ex("alice", "PUT", "http://127.0.0.1:3000/api/orders/6", 200, `{"product_id": 3}`, `{"id": 6}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/dashboard", 200, "", `{"id": 6, "name": "alice"}`),
+		ex("alice", "GET", "http://127.0.0.1:3000/api/vehicles", 200, "", `{"items": [{"id": 6}]}`),
+	}
+	got := Analyze(exchanges)
+	if len(got) != 0 {
+		t.Fatalf("families = %+v, want none — bare numeric 6 must not merge dashboard/vehicles into orders", got)
+	}
+}
+
+// TestHintMatchesCollection: a bulk call naming document_ids
+// joins the documents family — the field name is positive
+// evidence even for a short numeric ID.
+func TestHintMatchesCollection(t *testing.T) {
+	exchanges := []models.Exchange{
+		ex("alice", "GET", "http://127.0.0.1:3000/api/documents/123", 200, "", `{"id": 123}`),
+		ex("alice", "POST", "http://127.0.0.1:3000/api/documents/batch", 200, `{"document_ids": [123, 124]}`, `{}`),
+	}
+	got := Analyze(exchanges)
+	if len(got) != 1 || len(got[0].Paths) != 1 || got[0].Paths[0].Kind != KindBulk {
+		t.Fatalf("Paths = %+v, want one bulk path via the field hint", got)
 	}
 }
 

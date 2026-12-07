@@ -139,17 +139,56 @@ func idCount(template string) int {
 // one family, which is the point: the list is a second path to
 // the same objects.
 //
-// A body/query ID whose object also has a path-anchored family
-// is attributed to that family when exactly one such family
-// exists for the ID (see Analyze): a search hit or a webhook
-// payload naming document 123 belongs to the documents family,
-// not to a family of its own. When the ID is anchored in two
-// or more collections (numeric 7 as both a product and an
-// order), the attribution is ambiguous and the body/query hit
+// A body/query ID is attributed to the single path-anchored
+// family for that ID only with positive evidence: the ID is
+// long (UUID / 24-hex, where collision is negligible), the
+// field name hints at the family's collection
+// (`document_id` → documents), the route's own collection
+// segment matches it (a list response), or the route names the
+// collection anywhere in its path (`/api/documents/annotate`
+// acts on documents). A short numeric ID with none of those
+// stays in its own template family: in the crAPI recordings
+// the dashboard, the vehicles list and the contact-mechanic
+// reply all carry a bare `"id": 6` that is NOT order 6, and
+// attributing them would invent a second path. When the ID is
+// anchored in two or more collections, or in none, the hit
 // stays in its own template family instead of guessing.
 type objectRef struct {
 	id         string
 	collection string
+	hint       string // singularised field-name hint, "" for bare id/ids
+}
+
+// singularise lowercases a word and strips trailing s's, so
+// "documents", "document" and the Juice Shop typo "Addresss"
+// all compare equal to their singular. Crude, but both sides
+// get the same treatment, so equality is what matters.
+func singularise(s string) string {
+	return strings.TrimRight(strings.ToLower(s), "s")
+}
+
+// isLongID reports whether an ID is long enough that a
+// collision across collections is negligible: a UUID or a
+// 24-hex ObjectId.
+func isLongID(id string) bool {
+	return uuidRe.MatchString(id) || objectIDRe.MatchString(id)
+}
+
+// hintOf derives the collection hint from a JSON/query key:
+// "document_id" → "document", "order_ids" → "order", bare
+// "id" / "ids" → "" (no hint).
+func hintOf(key string) string {
+	lowered := strings.ToLower(key)
+	if lowered == "id" || lowered == "ids" {
+		return ""
+	}
+	if strings.HasSuffix(lowered, "_id") {
+		return singularise(strings.TrimSuffix(lowered, "_id"))
+	}
+	if strings.HasSuffix(lowered, "_ids") {
+		return singularise(strings.TrimSuffix(lowered, "_ids"))
+	}
+	return ""
 }
 
 // anchoredRefs extracts the object IDs named in the URL path,
@@ -183,17 +222,42 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 	return out
 }
 
+// templateCollection names the collection a route acts on: the
+// last non-ID path segment, skipping trailing verb/list words
+// (batch, bulk, all, list, recent, search, export, download,
+// import) — /api/documents/batch acts on documents, and
+// /workshop/api/shop/orders/all lists orders.
+func templateCollection(template string) string {
+	skip := map[string]bool{
+		"all": true, "list": true, "recent": true, "search": true,
+		"export": true, "download": true, "import": true,
+		"batch": true, "bulk": true,
+	}
+	segments := strings.Split(strings.Trim(template, "/"), "/")
+	for i := len(segments) - 1; i >= 0; i-- {
+		seg := segments[i]
+		if seg == "" || seg == "{id}" || skip[seg] {
+			continue
+		}
+		if strings.Contains(seg, "bulk") || strings.Contains(seg, "batch") {
+			continue
+		}
+		return seg
+	}
+	return "/"
+}
+
 // floatingRefs extracts the object IDs named anywhere else in
 // the exchange — query-string id/*_id values, JSON request-body
-// IDs, JSON response-body IDs — with the last segment of the
-// path template as their provisional collection. Analyze
-// re-attributes them to a path-anchored family when exactly one
-// exists for the ID.
+// IDs, JSON response-body IDs — with the route's collection as
+// their provisional collection. Analyze re-attributes them to
+// a path-anchored family only with positive evidence (see the
+// objectRef comment).
 func floatingRefs(ex models.Exchange) []objectRef {
 	seen := map[string]bool{}
 	out := []objectRef{}
-	collection := lastSegment(pathTemplate(ex.URL))
-	add := func(id string) {
+	collection := templateCollection(pathTemplate(ex.URL))
+	add := func(id, hint string) {
 		if id == "" {
 			return
 		}
@@ -202,7 +266,7 @@ func floatingRefs(ex models.Exchange) []objectRef {
 			return
 		}
 		seen[key] = true
-		out = append(out, objectRef{id: id, collection: collection})
+		out = append(out, objectRef{id: id, collection: collection, hint: hint})
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
 		for key, values := range parsed.Query() {
@@ -211,7 +275,7 @@ func floatingRefs(ex models.Exchange) []objectRef {
 				continue
 			}
 			for _, v := range values {
-				add(v)
+				add(v, hintOf(key))
 			}
 		}
 	}
@@ -226,27 +290,16 @@ func floatingRefs(ex models.Exchange) []objectRef {
 	return out
 }
 
-// lastSegment returns the last non-ID segment of a path
-// template, or "/" when the template has none. Skipping {id}
-// matters: a detail route's response-body IDs belong to the
-// collection named before the ID, not to "{id}" itself.
-func lastSegment(template string) string {
-	segments := strings.Split(strings.Trim(template, "/"), "/")
-	for i := len(segments) - 1; i >= 0; i-- {
-		if segments[i] != "" && segments[i] != "{id}" {
-			return segments[i]
-		}
-	}
-	return "/"
-}
-
 // collectBodyIDs walks a parsed JSON value in document order and
 // appends ID-shaped values found under id/*_id keys, mirroring
 // ownership's idsFromJSON rule (string or integer values). Bare
 // UUID strings anywhere in the document are also collected:
 // a UUID is an ID by shape alone, whatever key carries it.
+// Each ref carries the field-name hint of the key that named
+// it ("" for a bare "id"), so Analyze can tell a document_id
+// from a user_id.
 func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[string]bool) {
-	add := func(id string) {
+	add := func(id, hint string) {
 		if id == "" {
 			return
 		}
@@ -255,7 +308,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 			return
 		}
 		seen[key] = true
-		*out = append(*out, objectRef{id: id, collection: collection})
+		*out = append(*out, objectRef{id: id, collection: collection, hint: hint})
 	}
 	switch v := value.(type) {
 	case *jsonx.Object:
@@ -264,7 +317,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 			lowered := strings.ToLower(key)
 			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
 				if s, ok := idString(item); ok {
-					add(s)
+					add(s, hintOf(key))
 				}
 			}
 			// An ids/*_ids array names its elements as objects:
@@ -275,7 +328,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 				if arr, ok := item.([]any); ok {
 					for _, elem := range arr {
 						if s, ok := idString(elem); ok {
-							add(s)
+							add(s, hintOf(key))
 						}
 					}
 				}
@@ -288,7 +341,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 		}
 	case string:
 		if uuidRe.MatchString(v) {
-			add(v)
+			add(v, "")
 		}
 	}
 }
@@ -502,11 +555,11 @@ type templateStats struct {
 // Attribution runs in two passes. The first pass collects the
 // path-anchored families for every object ID. The second pass
 // attributes each body/query ID to the single anchored family
-// for that ID when exactly one exists; when the ID is anchored
-// in two or more collections, or in none, the hit stays in its
-// own template family. An exchange that touches one family
-// through several refs (path ID and response ID together) is
-// counted once per family.
+// for that ID only with positive evidence — a long ID, a
+// field-name hint naming the collection, or a route whose own
+// collection matches it (see the objectRef comment). An
+// exchange that touches one family through several refs (path
+// ID and response ID together) is counted once per family.
 func Analyze(exchanges []models.Exchange) []Family {
 	// Pass 1: anchored collections per object ID.
 	anchored := map[string]map[string]bool{}
@@ -557,11 +610,36 @@ func Analyze(exchanges []models.Exchange) []Family {
 		for _, ref := range anchoredRefs(ex) {
 			addKey(ref.id, ref.collection)
 		}
+		// Does the route itself name the anchored collection?
+		// /api/documents/annotate acts on documents even
+		// though its last segment is a verb.
+		routeSegments := pathSegments(ex.URL)
 		for _, ref := range floatingRefs(ex) {
 			collection := ref.collection
 			if cols := anchored[ref.id]; len(cols) == 1 {
+				var anchoredCollection string
 				for c := range cols {
-					collection = c
+					anchoredCollection = c
+				}
+				// Positive evidence only (see the objectRef
+				// comment): a long ID, a field-name hint that
+				// names the anchored collection, a route whose
+				// own collection matches it, or a route that
+				// names the collection anywhere in its path.
+				// A short numeric ID with none of those stays
+				// in its own template family.
+				routeNamesCollection := false
+				for _, seg := range routeSegments {
+					if singularise(seg) == singularise(anchoredCollection) {
+						routeNamesCollection = true
+						break
+					}
+				}
+				if isLongID(ref.id) ||
+					(ref.hint != "" && singularise(ref.hint) == singularise(anchoredCollection)) ||
+					singularise(ref.collection) == singularise(anchoredCollection) ||
+					routeNamesCollection {
+					collection = anchoredCollection
 				}
 			}
 			addKey(ref.id, collection)
