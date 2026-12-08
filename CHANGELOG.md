@@ -1,5 +1,54 @@
 # Changelog
 
+## 2026-12-08 (daily build, resumed) — Action-level BOLA inventory + spec↔runtime drift inventory (Go)
+
+- **Action-level BOLA inventory over recordings (new
+  `internal/actionlevel` package + `actionlevel`
+  subcommand):** from the day's research — Kaur (2026)
+  puts Action-Level Object BOLA (state-changing actions on
+  another user's object) at 41.7% of confirmed HackerOne
+  BOLA cases, with PUT the most frequent verb. Per object
+  family the module inventories which state-changing verbs
+  were exercised (PUT/PATCH/DELETE plus POST sub-actions,
+  reported in research priority order), by which
+  identities, and whether any write landed cross-identity
+  — on an object another identity also touched. Verdicts:
+  `write_cross_identity_succeeded` /
+  `write_cross_identity_inconclusive` /
+  `write_cross_identity_refused` /
+  `write_own_identity_only` / `write_unexercised`, plus a
+  re-read-after-cross-write check (verify changes from the
+  owner's account). A flag is a signal, not a finding:
+  recordings cannot prove ownership. Live verification —
+  see `labs/verification/actionlevel-2026-12-08.md`: no
+  cross-identity write exists in either lab recording
+  (crAPI orders PUT is own-identity only; vehicle, Addresss
+  and basket families are read-only), so the loud verdict
+  is proven on the bundled fixture. 17 package tests + 2
+  CLI tests.
+- **Spec↔runtime drift inventory (new `internal/shadow`
+  package + `shadow` subcommand):** the extra build from
+  the same research note — shadow, zombie and orphan
+  endpoints linger after deprecation, and spec-only
+  inventories are incomplete. Recorded routes matching no
+  declared operation flag `shadow_route_open` (serving, no
+  refusal ever) / `shadow_route_inconclusive` /
+  `shadow_route_refused`; declared operations no recording
+  exercised flag `zombie_operation`. Matching reuses the
+  coverage module, so drift and coverage can never
+  disagree. Live verification — see
+  `labs/verification/shadow-2026-12-08.md`: crAPI has 0
+  shadow routes and 20 zombie operations of 44 declared
+  (24 exercised, matching the recorded coverage figure);
+  the Juice Shop spec declares 1 operation and all 10
+  recorded exchanges are shadow traffic across 5 open
+  templates. 10 package tests + 2 CLI tests.
+- Go suite: **355 tests passing** (was 324), `go vet`
+  clean. Python suite untouched at 158 passing. The
+  morning session was blocked by a system safety check on
+  the workspace and resumed only after the user's explicit
+  go-ahead; the research half had already been saved.
+
 ## 2026-12-07 (third extra session, continued) — Bulk-endpoint inventory (Go)
 
 - **Bulk-endpoint inventory over spec + recordings (new
