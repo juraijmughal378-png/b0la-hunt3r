@@ -1228,3 +1228,80 @@ func TestRecordCommandMissingSeedsFile(t *testing.T) {
 		t.Fatalf("stderr missing seeds-file error:\n%s", errOut)
 	}
 }
+
+// TestActionlevelCommandFlagsSampleFixture: the bundled
+// actionlevel export carries a cross-identity PUT that
+// succeeded (documents), a cross-identity DELETE that was
+// refused (orders), and a read-only family (invoices).
+func TestActionlevelCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("actionlevel", "../../../examples/actionlevel-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 6",
+		"object families: 3",
+		"write_cross_identity_succeeded: 1",
+		"write_cross_identity_refused: 1",
+		"write_unexercised: 1",
+		"/api/documents/{id} [write_cross_identity_succeeded]",
+		"PUT: 1 attempt(s), 1 success(es), 0 refusal(s); cross-identity 1 attempt(s), 1 success(es), 0 refusal(s)",
+		"/api/orders/{id} [write_cross_identity_refused]",
+		"/api/invoices/{id} [write_unexercised]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestActionlevelCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestActionlevelCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("actionlevel")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r actionlevel") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
+
+// TestShadowCommandFlagsSampleFixtures: the bundled shadow
+// spec declares two operations; the export exercises one,
+// hits an undocumented admin route that serves, and an
+// undocumented legacy route that refuses.
+func TestShadowCommandFlagsSampleFixtures(t *testing.T) {
+	code, out, _ := runCLI("shadow", "--spec", "../../../examples/shadow-sample-spec.json", "../../../examples/shadow-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 3 (matched to declared operations: 1)",
+		"declared operations: 2 (exercised: 1, zombie: 1)",
+		"shadow routes: 2",
+		"shadow_route_open: 1",
+		"shadow_route_refused: 1",
+		"GET /api/admin/users [shadow_route_open]",
+		"DELETE /api/legacy/{id} [shadow_route_refused]",
+		"GET /api/orders/{id} [zombie_operation]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestShadowCommandUsageError: no spec flag is a usage
+// error, exit 2.
+func TestShadowCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("shadow")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r shadow") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}

@@ -44,6 +44,14 @@
 //	                           taking arrays of IDs, auth vs the
 //	                           single-item sibling, per-item
 //	                           visibility (signals only)
+//	actionlevel <export.json> [...]  action-level BOLA inventory:
+//	                           state-changing verbs per object
+//	                           family, cross-identity write
+//	                           evidence (signals only)
+//	shadow --spec <spec.json> <export.json> [...]
+//	                           spec↔runtime drift inventory:
+//	                           shadow routes and zombie
+//	                           operations (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -61,6 +69,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
@@ -79,6 +88,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
@@ -137,6 +147,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdSecondpath(argv[1:], stdout, stderr)
 		case "bulk":
 			return cmdBulk(argv[1:], stdout, stderr)
+		case "actionlevel":
+			return cmdActionlevel(argv[1:], stdout, stderr)
+		case "shadow":
+			return cmdShadow(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -183,6 +197,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r grants <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r secondpath <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bulk --spec <spec.json> <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r actionlevel <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r shadow --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -983,6 +999,123 @@ func cmdBulk(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: the spec declares no bulk operation")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdActionlevel runs the action-level BOLA inventory over
+// recorded exports (see internal/actionlevel): per object
+// family, which state-changing verbs were exercised, and
+// whether any write landed cross-identity. A flag is a
+// signal, not a finding — only the Week 4 oracle can confirm
+// a write actually changed another user's object. Exit 0
+// whether or not any family is found.
+func cmdActionlevel(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r actionlevel <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := actionlevel.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Action-level BOLA inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  object families: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, f := range found {
+		byVerdict[f.Verdict]++
+	}
+	for _, verdict := range []string{
+		actionlevel.VerdictCrossWriteSucceeded,
+		actionlevel.VerdictCrossWriteInconclusive,
+		actionlevel.VerdictCrossWriteRefused,
+		actionlevel.VerdictOwnOnly,
+		actionlevel.VerdictUnexercised,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, f := range found {
+		fmt.Fprintf(stdout, "  %s [%s] (objects: %d, reads: %d, writes: %d, identities: %s)\n",
+			f.Template, f.Verdict, f.Objects, f.Reads, f.Writes, joinOrNone(f.Identities))
+		for _, v := range f.Verbs {
+			fmt.Fprintf(stdout, "    %s: %d attempt(s), %d success(es), %d refusal(s); cross-identity %d attempt(s), %d success(es), %d refusal(s)\n",
+				v.Verb, v.Attempts, v.Successes, v.Refusals,
+				v.CrossAttempts, v.CrossSuccesses, v.CrossRefusals)
+		}
+		fmt.Fprintf(stdout, "    %s\n", f.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no exchange named an object in its path")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdShadow runs the spec↔runtime drift inventory over a
+// spec and recorded exports (see internal/shadow): shadow
+// routes the spec does not declare, and zombie operations no
+// recording exercised. A flag is a signal, not a finding —
+// only the Week 4 oracle can confirm a shadow route actually
+// serves another user's data. Exit 0 whether or not drift is
+// found.
+func cmdShadow(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r shadow --spec <spec.json> <export.json> [...]"
+	specPath, positional, ok := parseSpecFlag(argv, usage, stderr)
+	if !ok || len(positional) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	spec := loadSpec(specPath, stderr)
+	if spec == nil {
+		return 2
+	}
+	exchanges := loadExports(positional, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	report := shadow.Analyze(spec, exchanges)
+	fmt.Fprintln(stdout, "Spec↔runtime drift inventory")
+	fmt.Fprintf(stdout, "  spec: %s\n", specPath)
+	fmt.Fprintf(stdout, "  exchanges scanned: %d (matched to declared operations: %d)\n", report.Exchanges, report.MatchedExchanges)
+	fmt.Fprintf(stdout, "  declared operations: %d (exercised: %d, zombie: %d)\n", report.SpecOperations, report.ExercisedOps, len(report.Zombie))
+	fmt.Fprintf(stdout, "  shadow routes: %d\n", len(report.Shadow))
+	byVerdict := map[string]int{}
+	for _, route := range report.Shadow {
+		byVerdict[route.Verdict]++
+	}
+	for _, verdict := range []string{
+		shadow.VerdictShadowOpen,
+		shadow.VerdictShadowInconclusive,
+		shadow.VerdictShadowRefused,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, route := range report.Shadow {
+		fmt.Fprintf(stdout, "  %s %s [%s] (hits: %d, successes: %d, refusals: %d, identities: %s)\n",
+			route.Method, route.Template, route.Verdict,
+			route.Hits, route.Successes, route.Refusals, joinOrNone(route.Identities))
+		fmt.Fprintf(stdout, "    %s\n", route.Detail())
+	}
+	if len(report.Shadow) == 0 {
+		fmt.Fprintln(stdout, "  none: every recorded route is declared in the spec")
+	}
+	for _, zombie := range report.Zombie {
+		fmt.Fprintf(stdout, "  %s %s [%s]\n", zombie.Operation.Method, zombie.Operation.Path, zombie.Verdict)
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
