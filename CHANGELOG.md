@@ -1,5 +1,47 @@
 # Changelog
 
+## 2026-12-08 (second extra block) — Privileged-route (BFLA) + field-visibility inventories (Go)
+
+- **Privileged-route inventory over recordings (new
+  `internal/adminpath` package + `adminpath` subcommand):**
+  Broken Function Level Authorization (OWASP API5:2023),
+  the vertical sibling of BOLA — the admin button is
+  hidden, the endpoint answers anyone with a valid
+  session. Every recorded route carrying a privileged
+  segment (admin/internal/manage/management/support/ops/
+  console/backoffice/superuser/root) is inventoried with
+  identities, methods, successes, write successes,
+  refusals, and validation failures counted apart (the
+  suspicious class: passed authorisation, failed later).
+  Verdicts: `privileged_route_open` /
+  `privileged_route_inconclusive` /
+  `privileged_route_refused`. A flag is a signal, not a
+  finding: recordings do not carry caller roles. Live
+  verification — see
+  `labs/verification/adminpath-2026-12-08.md`: crAPI's
+  `/workshop/api/management/users/all` flags open (served
+  both identities, no refusal ever); Juice Shop recordings
+  carry no privileged route. 10 package tests + 2 CLI
+  tests.
+- **Response field-visibility inventory over recordings
+  (new `internal/fieldvis` package + `fieldvis`
+  subcommand):** excessive data exposure (OWASP API3:2023),
+  the read-side mirror of mass assignment — the serializer
+  emits the whole model and UI filtering is cosmetic. Per
+  template, the JSON field paths each identity actually
+  received (nested dot paths, arrays traversed), flagging
+  `sensitive_fields_exposed` (password/token/secret/hash/
+  role/admin/ssn/... by name), `field_set_differs`
+  (server projects by caller; the differing fields are the
+  role-gated ones) and `field_set_uniform`. Field names
+  only, never values. Live verification — see
+  `labs/verification/fieldvis-2026-12-08.md`: crAPI
+  dashboard serves a `role` field to both identities
+  (1 of 23 templates sensitive); Juice Shop Cards serves
+  `data.cardNum` (1 of 5). 10 package tests + 2 CLI tests.
+- Go suite: **392 tests passing** (was 368), `go vet`
+  clean. Python suite untouched at 158 passing.
+
 ## 2026-12-08 (extra session) — API-version drift inventory (Go)
 
 - **API-version drift inventory over recordings (new
