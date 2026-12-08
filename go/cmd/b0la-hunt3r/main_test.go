@@ -1452,3 +1452,75 @@ func TestTenantidCommandUsageError(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+// TestRedirectCommandFlagsSampleFixture: the bundled
+// redirect export carries an external next with a 302, a
+// relative next on the same parameter, and an external url
+// with no redirect.
+func TestRedirectCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("redirect", "../../../examples/redirect-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 3",
+		"redirect parameters: 2",
+		"redirect_external_observed: 1",
+		"redirect_external_sent: 1",
+		"/login next (query) [redirect_external_observed]",
+		"evil.example",
+		"/go url (query) [redirect_external_sent]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestRedirectCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestRedirectCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("redirect")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r redirect") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
+
+// TestEnumerationCommandFlagsSampleFixture: the bundled
+// enumeration export carries bob walking user IDs 100-107
+// and alice spread across document IDs.
+func TestEnumerationCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("enumeration", "../../../examples/enumeration-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 14",
+		"enumeration entries: 2",
+		"enumeration_walk: 1",
+		"enumeration_spread: 1",
+		"bob /api/users/{id} [enumeration_walk]",
+		"alice /api/documents/{id} [enumeration_spread]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestEnumerationCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestEnumerationCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("enumeration")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r enumeration") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}

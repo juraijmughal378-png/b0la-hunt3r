@@ -67,6 +67,12 @@
 //	tenantid <export.json> [...]  client-supplied tenant-ID
 //	                           inventory: tenant context taken
 //	                           from the request (signals only)
+//	redirect <export.json> [...]  open-redirect parameter
+//	                           inventory: external redirect
+//	                           targets (signals only)
+//	enumeration <export.json> [...]  ID-enumeration pattern
+//	                           inventory: sequential ID walks
+//	                           (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -91,6 +97,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
@@ -101,6 +108,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
@@ -178,6 +186,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdFieldvis(argv[1:], stdout, stderr)
 		case "tenantid":
 			return cmdTenantid(argv[1:], stdout, stderr)
+		case "redirect":
+			return cmdRedirect(argv[1:], stdout, stderr)
+		case "enumeration":
+			return cmdEnumeration(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -230,6 +242,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r adminpath <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r fieldvis <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r tenantid <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r redirect <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r enumeration <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1355,6 +1369,104 @@ func cmdTenantid(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no request carried a tenant-shaped identifier from the client")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdRedirect runs the open-redirect parameter inventory
+// over recorded exports (see internal/redirect):
+// redirect-shaped parameters, value shapes, external hosts,
+// and whether a 3xx followed. A flag is a signal, not a
+// finding — the export has no Location header, so only a
+// live probe can confirm the redirect target. Exit 0
+// whether or not any entry is found.
+func cmdRedirect(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r redirect <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := redirect.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Open-redirect parameter inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  redirect parameters: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		redirect.VerdictExternalObserved,
+		redirect.VerdictExternalSent,
+		redirect.VerdictRelativeOnly,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s (%s) [%s] (hits: %d, redirects: %d, external hosts: %s, identities: %s)\n",
+			e.Template, e.Param, e.Location, e.Verdict, e.Hits,
+			e.Redirects, joinOrNone(e.ExternalHosts), joinOrNone(e.Identities))
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no request carried a redirect-shaped parameter")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdEnumeration runs the ID-enumeration pattern inventory
+// over recorded exports (see internal/enumeration): per
+// identity and family, distinct numeric IDs and walk shape.
+// A flag is a signal, not a finding — a crawler or export
+// walks IDs identically; ownership decides. Exit 0 whether
+// or not any entry is found.
+func cmdEnumeration(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r enumeration <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := enumeration.Analyze(exchanges)
+	fmt.Fprintln(stdout, "ID-enumeration pattern inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  enumeration entries: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		enumeration.VerdictWalk,
+		enumeration.VerdictSpread,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (distinct IDs: %d, longest run: %d, monotonic steps: %d, successes: %d, refusals: %d)\n",
+			e.Identity, e.Family, e.Verdict, e.DistinctIDs,
+			e.LongestRun, e.MonotonicSteps, e.Successes, e.Refusals)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no identity touched five or more distinct numeric IDs in any family")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
