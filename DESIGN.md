@@ -1926,6 +1926,33 @@ authorisation failures.
   the bundled fixture. Benchmark: ~0.7 ms per 400
   exchanges.
 
+### `internal/errorleak` — verbose-error disclosure inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The fourth extra-block build from the afternoon research
+note (§1): a stack trace, SQL query or file path in an
+error response hands the attacker the stack, versions and
+query shape (CWE-209).
+
+- `Analyze(exchanges) []Entry` — per template over error
+  responses (status ≥400), leak categories matched in
+  bodies: stack_trace, sql_error, file_path,
+  internal_host, framework_debug, version_banner.
+  Patterns are specific; a generic "error" word never
+  matches. Category names and counts only — body text is
+  never copied into the inventory.
+- Verdicts: `"error_leak_observed"` / `"error_generic"`.
+  The CLI prints leaking templates; generic ones are
+  counted only.
+- A flag is a **signal, not a finding**: a human reads the
+  original recording before anything is reported
+  externally.
+- CLI: `errorleak <export.json> [...]`. Live verification
+  (2026-12-08): see
+  `labs/verification/errorleak-methodmix-2026-12-08.md` —
+  crAPI errors all generic, Juice Shop none recorded.
+  Benchmark: ~10.7 ms per 400 exchanges (regex-heavy; the
+  slowest inventory module, still offline-trivial).
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
