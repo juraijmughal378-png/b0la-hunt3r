@@ -64,6 +64,9 @@
 //	                           inventory: sensitive fields and
 //	                           per-identity field sets
 //	                           (signals only)
+//	tenantid <export.json> [...]  client-supplied tenant-ID
+//	                           inventory: tenant context taken
+//	                           from the request (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -104,6 +107,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
@@ -172,6 +176,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdAdminpath(argv[1:], stdout, stderr)
 		case "fieldvis":
 			return cmdFieldvis(argv[1:], stdout, stderr)
+		case "tenantid":
+			return cmdTenantid(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -223,6 +229,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r versiondrift <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r adminpath <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r fieldvis <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r tenantid <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1298,6 +1305,56 @@ func cmdFieldvis(argv []string, stdout, stderr io.Writer) int {
 	}
 	if byVerdict[fieldvis.VerdictSensitive]+byVerdict[fieldvis.VerdictDiffers] == 0 {
 		fmt.Fprintln(stdout, "  none: no sensitive-named fields and no per-identity field differences")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdTenantid runs the client-supplied tenant-identifier
+// inventory over recorded exports (see internal/tenantid):
+// tenant-shaped IDs taken from the query string or request
+// body, and whether one identity sent several distinct
+// values. Values are never printed. A flag is a signal, not
+// a finding — the server may ignore the field and derive
+// the tenant from the session. Exit 0 whether or not any
+// entry is found.
+func cmdTenantid(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r tenantid <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := tenantid.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Client-supplied tenant-ID inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  tenant-ID entries: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		tenantid.VerdictVaries,
+		tenantid.VerdictClientSupplied,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s (%s) [%s] (hits: %d, successes: %d, refusals: %d, max distinct values per identity: %d, identities: %s)\n",
+			e.Template, e.Field, e.Location, e.Verdict, e.Hits,
+			e.Successes, e.Refusals, e.MaxDistinct, joinOrNone(e.Identities))
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no request carried a tenant-shaped identifier from the client")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
