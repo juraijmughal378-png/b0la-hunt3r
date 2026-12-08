@@ -79,6 +79,10 @@
 //	methodmix <export.json> [...]  HTTP verb-mix inventory:
 //	                           unusual methods and verb
 //	                           asymmetry (signals only)
+//	signals [--spec <spec.json>] <export.json> [...]
+//	                           unified signal roll-up over
+//	                           every inventory module,
+//	                           loudest first (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -122,6 +126,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
@@ -202,6 +207,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdErrorleak(argv[1:], stdout, stderr)
 		case "methodmix":
 			return cmdMethodmix(argv[1:], stdout, stderr)
+		case "signals":
+			return cmdSignals(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -258,6 +265,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r enumeration <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r errorleak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r methodmix <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1589,6 +1597,73 @@ func cmdMethodmix(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  none: no unusual method was observed on any template")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSignals runs the unified signal roll-up over recorded
+// exports (see internal/signals): every inventory module's
+// non-quiet verdicts in one list, loudest first. The
+// optional --spec adds the spec-side shadow and bulk
+// inventories. Signals are not findings. Exit 0 whether or
+// not any signal is found.
+func cmdSignals(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]"
+	var specPath string
+	var exports []string
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--spec" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			specPath = argv[i]
+			continue
+		}
+		if strings.HasPrefix(argv[i], "-") {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		exports = append(exports, argv[i])
+	}
+	if len(exports) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	exchanges := loadExports(exports, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	var spec map[string]any
+	if specPath != "" {
+		spec = loadSpec(specPath, stderr)
+		if spec == nil {
+			return 2
+		}
+	}
+	found := signals.Collect(exchanges, spec)
+	fmt.Fprintln(stdout, "Unified signal roll-up")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	if spec != nil {
+		fmt.Fprintln(stdout, "  spec-side inventories included: shadow, bulk")
+	}
+	fmt.Fprintf(stdout, "  %s\n", signals.Summary(found))
+	for _, s := range found {
+		marker := " "
+		if s.Loud {
+			marker = "!"
+		}
+		fmt.Fprintf(stdout, "  %s [%s] %s %s\n", marker, s.Module, s.Subject, s.Verdict)
+		fmt.Fprintf(stdout, "      %s\n", s.Detail)
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: every inventory was quiet on these recordings")
+	}
+	fmt.Fprintln(stdout, "  note: signals are not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
 

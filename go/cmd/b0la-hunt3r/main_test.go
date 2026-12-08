@@ -1594,3 +1594,35 @@ func TestMethodmixCommandUsageError(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+// TestSignalsCommandRollsUpFixtures: the adminpath fixture
+// through the unified roll-up surfaces the loud
+// privileged-route signals.
+func TestSignalsCommandRollsUpFixtures(t *testing.T) {
+	code, out, _ := runCLI("signals", "../../../examples/adminpath-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"loud",
+		"[adminpath] /api/admin/users privileged_route_open",
+		"signals are not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestSignalsCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestSignalsCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("signals")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r signals") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
