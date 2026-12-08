@@ -1790,6 +1790,42 @@ vertical privilege failures.
   carry no privileged route. Benchmark: ~0.5 ms per 400
   exchanges.
 
+### `internal/fieldvis` — response field-visibility inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The second extra-block build from the afternoon research
+note (§2): excessive data exposure (OWASP API3:2023) is
+the read-side mirror of mass assignment — the serializer
+emits the whole model, the UI displays three fields of
+thirty, and the surplus is already on the wire. The
+exposure module is the spec-side half; this is the
+recordings-side half.
+
+- `Analyze(exchanges) []Template` — per (method,
+  template) over 2xx JSON responses, the field paths each
+  identity actually received: nested objects by dot path,
+  arrays traversed into object elements, depth-capped.
+  Sensitive-named fields match name fragments (password,
+  token, secret, hash, role, admin, ssn, internal, ...)
+  against the last path component.
+- Verdicts: `"sensitive_fields_exposed"` /
+  `"field_set_differs"` (server projects by caller; the
+  differing fields are the role-gated ones) /
+  `"field_set_uniform"`. The CLI prints flagged templates
+  with per-identity field lists; uniform templates are
+  counted only.
+- A flag is a **signal, not a finding**: a `role` field
+  may be the caller's own. Field names only are recorded,
+  never values, so the inventory cannot leak what it
+  inventories. Confirmation needs canary comparison
+  across identities (Week 4 oracle).
+- CLI: `fieldvis <export.json> [...]`. Live verification
+  (2026-12-08): see
+  `labs/verification/fieldvis-2026-12-08.md` — crAPI
+  dashboard serves a `role` field to both identities (1 of
+  23 templates sensitive); Juice Shop Cards serves
+  `data.cardNum` (1 of 5). Benchmark: ~3.0 ms per 400
+  exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
