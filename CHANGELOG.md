@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-08 (extra session) — API-version drift inventory (Go)
+
+- **API-version drift inventory over recordings (new
+  `internal/versiondrift` package + `versiondrift`
+  subcommand):** from the afternoon research — version
+  drift is a classic authorisation bypass (refused on
+  `/api/v2/images`, served on unversioned `/api/images`;
+  old versions deprecated but still deployed, OWASP API9).
+  Per version-stripped family the module inventories the
+  variants observed (v1/v2/v2.7/beta/legacy/unversioned)
+  with identities, successes and refusals. Verdicts:
+  `version_asymmetry` (one variant refuses while another
+  serves with no refusal ever — the version-stripping
+  shape) / `version_uniform`. Single-variant families are
+  omitted. A flag is a signal, not a finding. Live
+  verification — see
+  `labs/verification/versiondrift-2026-12-08.md`: 0
+  multi-variant families in either lab recording, so the
+  asymmetry verdict is proven on the bundled fixture.
+  11 package tests + 2 CLI tests. Go suite: **368 tests
+  passing** (was 355), `go vet` clean. Python suite
+  untouched at 158 passing.
+
 ## 2026-12-08 (daily build, resumed) — Action-level BOLA inventory + spec↔runtime drift inventory (Go)
 
 - **Action-level BOLA inventory over recordings (new
