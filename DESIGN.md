@@ -1896,6 +1896,36 @@ values.
   proven on the bundled fixture. Benchmark: ~1.5 ms per
   400 exchanges.
 
+### `internal/enumeration` — ID-enumeration pattern inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The third extra-block build from the afternoon research
+note (§2): enumeration is BOLA's scale sibling —
+sequential IDs with no rate limit turn one IDOR into a
+full database walk. The log pattern is sequential
+iteration through object IDs with clusters of
+authorisation failures.
+
+- `Analyze(exchanges) []Entry` — per identity and object
+  family (template up to the last numeric ID segment):
+  distinct numeric IDs touched, longest consecutive run,
+  monotonic +1 steps in recording order, success/refusal
+  split. Families below five distinct IDs for one identity
+  are omitted — ordinary use and probing are
+  indistinguishable below that.
+- Verdicts: `"enumeration_walk"` (run ≥4 or ≥4 monotonic
+  steps) / `"enumeration_spread"` (wide, not sequential).
+- A flag is a **signal, not a finding**: a crawler, admin
+  export or list-then-detail client walks identically;
+  the IDs may all belong to the caller. Ownership and the
+  Week 4 oracle decide. ID values are counted, never
+  listed.
+- CLI: `enumeration <export.json> [...]`. Live
+  verification (2026-12-08): see
+  `labs/verification/redirect-enumeration-2026-12-08.md` —
+  0 entries in either lab recording; verdicts proven on
+  the bundled fixture. Benchmark: ~0.7 ms per 400
+  exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
