@@ -1953,6 +1953,31 @@ query shape (CWE-209).
   Benchmark: ~10.7 ms per 400 exchanges (regex-heavy; the
   slowest inventory module, still offline-trivial).
 
+### `internal/methodmix` — HTTP verb-mix inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The fourth extra-block build from the afternoon research
+note (§2): verb tampering exploits authorisation scoped
+to specific verbs — verbs not enumerated bypass entirely,
+and HEAD is the classic case.
+
+- `Analyze(exchanges) []Entry` — per template with an
+  unusual method observed (anything outside GET/POST/PUT/
+  PATCH/DELETE): per-method hits, successes and refusals.
+  Standard-only templates are omitted.
+- Verdicts: `"verb_asymmetry"` (unusual method succeeded
+  while a standard method was refused on the same
+  template) / `"unusual_method_open"` /
+  `"unusual_method_refused"`.
+- A flag is a **signal, not a finding**: HEAD succeeding
+  where GET succeeds is correct HTTP; confirmation needs a
+  live verb sweep and the Week 4 oracle checking the
+  effect.
+- CLI: `methodmix <export.json> [...]`. Live verification
+  (2026-12-08): see
+  `labs/verification/errorleak-methodmix-2026-12-08.md` —
+  no unusual methods in either lab recording. Benchmark:
+  ~0.4 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
