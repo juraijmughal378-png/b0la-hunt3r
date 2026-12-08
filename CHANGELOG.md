@@ -1,5 +1,35 @@
 # Changelog
 
+## 2026-12-08 (fourth extra block) — Verbose-error + verb-mix inventories (Go)
+
+- **Verbose-error disclosure inventory over recordings
+  (new `internal/errorleak` package + `errorleak`
+  subcommand):** a stack trace, SQL query or file path in
+  an error response hands the attacker the stack, versions
+  and query shape (CWE-209). Per template over error
+  responses, leak categories matched in bodies
+  (stack_trace, sql_error, file_path, internal_host,
+  framework_debug, version_banner); category names and
+  counts only, body text never copied. Verdicts:
+  `error_leak_observed` / `error_generic`. 10 package
+  tests + 2 CLI tests.
+- **HTTP verb-mix inventory over recordings (new
+  `internal/methodmix` package + `methodmix` subcommand):**
+  verb tampering exploits authorisation scoped to specific
+  verbs; HEAD/OPTIONS/TRACE are the forgotten gaps. Per
+  template with an unusual method observed: method
+  outcomes and verdicts `verb_asymmetry` (unusual method
+  succeeded where a standard method was refused) /
+  `unusual_method_open` / `unusual_method_refused`.
+  9 package tests + 2 CLI tests.
+- Live verification — see
+  `labs/verification/errorleak-methodmix-2026-12-08.md`:
+  crAPI errors all generic, Juice Shop none recorded, no
+  unusual methods in either lab; verdicts proven on the
+  bundled fixtures. Go suite: **451 tests passing** (was
+  428), `go vet` clean. Python suite untouched at 158
+  passing.
+
 ## 2026-12-08 (third extra block) — Open-redirect + ID-enumeration inventories (Go)
 
 - **Open-redirect parameter inventory over recordings

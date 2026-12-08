@@ -36,6 +36,10 @@ bob's thing 43.
   external next with a 302, an external url without one.
 - `enumeration-sample-export.json` — the `enumeration` subcommand:
   bob walking user IDs 100–107, alice spread across document IDs.
+- `errorleak-sample-export.json` — the `errorleak` subcommand: a
+  stack trace on users, a generic 404 on documents.
+- `methodmix-sample-export.json` — the `methodmix` subcommand:
+  HEAD succeeding where GET was refused, an open OPTIONS.
 
 Try:
 
