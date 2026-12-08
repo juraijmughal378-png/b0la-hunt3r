@@ -15,6 +15,23 @@ bob's thing 43.
   recordings never touch `GET /api/admin/users`).
 - `identities.example.yaml` — the config shape, with placeholder
   tokens. Never commit a filled copy with real credentials.
+- `bulk-sample-spec.json` + `bulk-sample-export.json` — the `bulk`
+  subcommand: a public batch op with a 207 and a secured bulk-update
+  op without one.
+- `actionlevel-sample-export.json` — the `actionlevel` subcommand:
+  a cross-identity PUT that succeeded, a refused DELETE, a read-only
+  family.
+- `shadow-sample-spec.json` + `shadow-sample-export.json` — the
+  `shadow` subcommand: an undocumented admin route, a refused legacy
+  route, a zombie operation.
+- `versiondrift-sample-export.json` — the `versiondrift` subcommand:
+  version-stripping asymmetry on images, uniform versions on users.
+- `adminpath-sample-export.json` — the `adminpath` subcommand: two
+  open privileged routes, one refused internal route.
+- `fieldvis-sample-export.json` — the `fieldvis` subcommand:
+  sensitive fields on users, differing field sets on profile.
+- `tenantid-sample-export.json` — the `tenantid` subcommand: one
+  identity sending two tenant values, a single-value body orgId.
 
 Try:
 

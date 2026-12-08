@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-08 (second extra block, continued) — Client-supplied tenant-ID inventory (Go)
+
+- **Client-supplied tenant-ID inventory over recordings
+  (new `internal/tenantid` package + `tenantid`
+  subcommand):** tenant isolation is a separate control
+  from authentication, and deriving the tenant from the
+  client — a tenant/org/account/workspace/company/customer
+  ID in the query string or JSON body — is a recurring
+  break: if the browser sends it, an attacker can change
+  it. Per (template, field, location) the module records
+  identities and distinct-value counts (values never
+  recorded). Verdicts: `tenant_id_varies_per_identity`
+  (one identity sent ≥2 distinct values) /
+  `tenant_id_client_supplied`. A flag is a signal, not a
+  finding: the server may ignore the field and derive the
+  tenant from the session. Live verification — see
+  `labs/verification/tenantid-2026-12-08.md`: 0 entries in
+  either lab recording; both verdicts proven on the
+  bundled fixture. 10 package tests + 2 CLI tests. Go
+  suite: **404 tests passing** (was 392), `go vet` clean.
+  Python suite untouched at 158 passing.
+- **Examples README** now lists every bundled fixture and
+  the subcommand each one exercises.
+
 ## 2026-12-08 (second extra block) — Privileged-route (BFLA) + field-visibility inventories (Go)
 
 - **Privileged-route inventory over recordings (new
