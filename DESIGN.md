@@ -1618,6 +1618,62 @@ plus the recordings:
   `examples/bulk-sample-export.json`). Benchmark on this VM:
   ~2.7 ms per 400 exchanges.
 
+### `internal/actionlevel` — action-level BOLA inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The build from the 2026-12-08 research note (§1–2): Kaur
+(2026) found Action-Level Object BOLA — unauthorised
+state-changing actions on another user's object — is 41.7%
+of confirmed HackerOne BOLA cases, and the vibe-eval CRUD
+study weights the verbs PUT > PATCH > DELETE > POST. The
+existing modules inventory reads, second paths and batch
+routes; writes are the severe half and were
+under-inventoried. Per object family in the recordings (the
+path template up to the last ID-shaped segment, e.g.
+`/api/documents/{id}`):
+
+- `Analyze(exchanges) []Family` — object IDs are anchored
+  in the URL path only (the firm attribution, as in
+  secondpath); body/query IDs are not followed, and
+  collection creates (POST with no object ID) are not
+  action-level writes. A write is PUT/PATCH/DELETE, or a
+  POST sub-action (`/documents/{id}/share`). A write is
+  cross-identity when another identity also touched the
+  same object anywhere in the recordings — the
+  offline-measurable shadow of "someone else's object".
+  Verb stats are reported in research priority order
+  (PUT, PATCH, DELETE, POST) with attempts, successes,
+  refusals (401/403/404) and the cross-identity split; a
+  successful cross-identity write also records whether a
+  later re-read by a different identity followed it
+  (verify changes from the owner's account).
+- Verdicts: `"write_cross_identity_succeeded"` (a
+  cross-identity write returned 2xx) /
+  `"write_cross_identity_inconclusive"` (cross-identity
+  writes attempted, none succeeded, not every one refused)
+  / `"write_cross_identity_refused"` (every cross-identity
+  write refused — evidence a check exists) /
+  `"write_own_identity_only"` (writes observed, never
+  cross-identity — untested) / `"write_unexercised"`
+  (reads only). Families sort by verdict severity, then
+  template.
+- A flag is a **signal, not a finding**: recordings cannot
+  prove the object belonged to the other identity — it may
+  be shared, public or transferred, and a 2xx write may
+  have changed nothing. Confirmation needs canary objects,
+  cross-identity replay (Week 3 traffic, stopped by the
+  user) and the Week 4 oracle.
+- CLI: `actionlevel <export.json> [...]` prints verdict
+  counts and every family with per-verb stats and its
+  detail line. Live verification (2026-12-08): see
+  `labs/verification/actionlevel-2026-12-08.md` — crAPI
+  recordings (50 exchanges) give 2 families (orders PUT
+  own-identity only, vehicle read-only), Juice Shop (10
+  exchanges) 2 read-only families; no cross-identity write
+  exists in either lab recording, so the loud verdict is
+  proven on the bundled fixture
+  (`examples/actionlevel-sample-export.json`). Benchmark
+  on this VM: ~0.9 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
