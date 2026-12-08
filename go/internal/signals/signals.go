@@ -1,0 +1,213 @@
+// Package signals is the unified signal roll-up over every
+// recordings-side inventory module: the integration build
+// of 2026-12-08, chosen by the assistant when the user
+// delegated the steering ("okai wo karo jo tom chata ho").
+//
+// B0LA-HUNT3R now carries a shelf of single-axis inventory
+// modules — actionlevel, versiondrift, adminpath, fieldvis,
+// tenantid, redirect, enumeration, errorleak, methodmix,
+// existoracle, grants, secondpath, xloc, plus the
+// spec-side shadow and bulk. Each answers one question well
+// and prints its own report. An operator triaging a target
+// should not have to run fifteen commands and merge the
+// output by eye: this package runs them all over the same
+// recordings and rolls the non-quiet verdicts into one
+// list, loudest first.
+//
+// A signal is loud when its verdict is the module's
+// strongest shape — the one that most deserves a Week 3
+// probe: a cross-identity write that succeeded, a
+// privileged route with no refusal, an external redirect
+// followed by a 3xx, a grant outliving revocation. Lesser
+// verdicts (inconclusive, client-supplied, spread) are
+// included but ranked below. Quiet verdicts — refused,
+// uniform, generic, checked — are omitted: the roll-up is
+// a triage list, not a transcript. Each module's own
+// command still prints its full inventory.
+//
+// Signals are signals, not findings — the standing rule of
+// every module rolled up here. The roll-up adds no new
+// evidence and confirms nothing; it orders the questions
+// the Week 3 replay engine and Week 4 oracle will answer.
+// Detail lines are each module's own, carried verbatim.
+//
+// Guardrails: pure and offline, recorded exchanges (and an
+// optional parsed spec for shadow/bulk) only, no network
+// I/O, inputs never mutated.
+package signals
+
+import (
+	"fmt"
+	"sort"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
+)
+
+// Signal is one non-quiet verdict from one inventory
+// module, normalised for triage.
+type Signal struct {
+	Module  string
+	Verdict string
+	Subject string
+	Detail  string
+	Loud    bool
+}
+
+// Collect runs every recordings-side inventory over the
+// exchanges and rolls up the non-quiet verdicts, loud
+// first, then module, then subject. When spec is non-nil,
+// the spec-side shadow and bulk inventories join the
+// roll-up.
+func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
+	out := []Signal{}
+	add := func(module, verdict, subject, detail string, loud bool) {
+		out = append(out, Signal{Module: module, Verdict: verdict, Subject: subject, Detail: detail, Loud: loud})
+	}
+
+	for _, f := range actionlevel.Analyze(exchanges) {
+		switch f.Verdict {
+		case actionlevel.VerdictCrossWriteSucceeded:
+			add("actionlevel", f.Verdict, f.Template, f.Detail(), true)
+		case actionlevel.VerdictCrossWriteInconclusive:
+			add("actionlevel", f.Verdict, f.Template, f.Detail(), false)
+		}
+	}
+	for _, f := range versiondrift.Analyze(exchanges) {
+		if f.Verdict == versiondrift.VerdictAsymmetry {
+			add("versiondrift", f.Verdict, f.Template, f.Detail(), true)
+		}
+	}
+	for _, r := range adminpath.Analyze(exchanges) {
+		switch r.Verdict {
+		case adminpath.VerdictOpen:
+			add("adminpath", r.Verdict, r.Template, r.Detail(), true)
+		case adminpath.VerdictInconclusive:
+			add("adminpath", r.Verdict, r.Template, r.Detail(), false)
+		}
+	}
+	for _, t := range fieldvis.Analyze(exchanges) {
+		switch t.Verdict {
+		case fieldvis.VerdictSensitive:
+			add("fieldvis", t.Verdict, t.Method+" "+t.Template, t.Detail(), true)
+		case fieldvis.VerdictDiffers:
+			add("fieldvis", t.Verdict, t.Method+" "+t.Template, t.Detail(), false)
+		}
+	}
+	for _, e := range tenantid.Analyze(exchanges) {
+		switch e.Verdict {
+		case tenantid.VerdictVaries:
+			add("tenantid", e.Verdict, e.Template+" "+e.Field, e.Detail(), true)
+		case tenantid.VerdictClientSupplied:
+			add("tenantid", e.Verdict, e.Template+" "+e.Field, e.Detail(), false)
+		}
+	}
+	for _, e := range redirect.Analyze(exchanges) {
+		switch e.Verdict {
+		case redirect.VerdictExternalObserved:
+			add("redirect", e.Verdict, e.Template+" "+e.Param, e.Detail(), true)
+		case redirect.VerdictExternalSent:
+			add("redirect", e.Verdict, e.Template+" "+e.Param, e.Detail(), false)
+		}
+	}
+	for _, e := range enumeration.Analyze(exchanges) {
+		switch e.Verdict {
+		case enumeration.VerdictWalk:
+			add("enumeration", e.Verdict, e.Identity+" "+e.Family, e.Detail(), true)
+		case enumeration.VerdictSpread:
+			add("enumeration", e.Verdict, e.Identity+" "+e.Family, e.Detail(), false)
+		}
+	}
+	for _, e := range errorleak.Analyze(exchanges) {
+		if e.Verdict == errorleak.VerdictLeak {
+			add("errorleak", e.Verdict, e.Template, e.Detail(), true)
+		}
+	}
+	for _, e := range methodmix.Analyze(exchanges) {
+		switch e.Verdict {
+		case methodmix.VerdictAsymmetry:
+			add("methodmix", e.Verdict, e.Template, e.Detail(), true)
+		case methodmix.VerdictOpen:
+			add("methodmix", e.Verdict, e.Template, e.Detail(), false)
+		}
+	}
+	for _, a := range existoracle.Analyze(exchanges) {
+		if a.Verdict == existoracle.VerdictStatusSplit || a.Verdict == existoracle.VerdictBodySplit {
+			add("existoracle", a.Verdict, a.Method+" "+a.Template, a.Detail(), true)
+		}
+	}
+	for _, g := range grants.Analyze(exchanges) {
+		switch g.Verdict {
+		case grants.VerdictOutlivesRevocation:
+			add("grants", g.Verdict, g.Endpoint, g.Detail(), true)
+		case grants.VerdictUnvalidated:
+			add("grants", g.Verdict, g.Endpoint, g.Detail(), false)
+		}
+	}
+	for _, f := range secondpath.Analyze(exchanges) {
+		if f.Verdict == secondpath.VerdictUnchecked {
+			add("secondpath", f.Verdict, f.Primary, f.Detail(), false)
+		}
+	}
+	for _, c := range xloc.FindConflicts(exchanges) {
+		add("xloc", c.Kind, c.Method+" "+c.URL, c.Detail(), true)
+	}
+	if spec != nil {
+		report := shadow.Analyze(spec, exchanges)
+		for _, r := range report.Shadow {
+			switch r.Verdict {
+			case shadow.VerdictShadowOpen:
+				add("shadow", r.Verdict, r.Method+" "+r.Template, r.Detail(), true)
+			case shadow.VerdictShadowInconclusive:
+				add("shadow", r.Verdict, r.Method+" "+r.Template, r.Detail(), false)
+			}
+		}
+		for _, b := range bulk.Analyze(spec, exchanges) {
+			subject := b.Operation.Method + " " + b.Operation.Path
+			if b.AuthVerdict == bulk.AuthWeaker {
+				add("bulk", b.AuthVerdict, subject, b.Detail(), true)
+			} else if b.Visibility == bulk.VisibilityUnverifiable {
+				add("bulk", b.Visibility, subject, b.Detail(), false)
+			}
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Loud != out[j].Loud {
+			return out[i].Loud
+		}
+		if out[i].Module != out[j].Module {
+			return out[i].Module < out[j].Module
+		}
+		if out[i].Subject != out[j].Subject {
+			return out[i].Subject < out[j].Subject
+		}
+		return out[i].Verdict < out[j].Verdict
+	})
+	return out
+}
+
+// Summary counts loud and total signals for reporting.
+func Summary(signals []Signal) string {
+	loud := 0
+	for _, s := range signals {
+		if s.Loud {
+			loud++
+		}
+	}
+	return fmt.Sprintf("%d signal(s), %d loud", len(signals), loud)
+}
