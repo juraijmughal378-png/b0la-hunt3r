@@ -1862,6 +1862,40 @@ sends it, an attacker can change it.
   bundled fixture (`examples/tenantid-sample-export.json`).
   Benchmark: ~1.0 ms per 400 exchanges.
 
+### `internal/redirect` — open-redirect parameter inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The third extra-block build from the afternoon research
+note (§1): open redirect (CWE-601) launders trust — the
+link starts on the legitimate domain and bounces the
+victim to an attacker page, or chains into OAuth
+redirect_uri validation. Naive startsWith("/") validators
+fall to protocol-relative `//evil.com` and backslash
+values.
+
+- `Analyze(exchanges) []Entry` — redirect-shaped
+  parameters (next, return_to, returnUrl, redirect,
+  redirect_uri, url, goto, continue, destination, back,
+  target, callback, forward, redir) in query string or
+  JSON body; each value classified by shape (relative /
+  absolute_external / protocol_relative / backslash /
+  absolute_same_host / other) against the request's own
+  host; 3xx outcomes recorded. Values are classified,
+  never recorded verbatim; external hosts are named.
+- Verdicts: `"redirect_external_observed"` (external
+  value sent and a 3xx followed) /
+  `"redirect_external_sent"` / `"redirect_relative_only"`.
+- A flag is a **signal, not a finding**: the Recorder
+  export carries no Location header, so the 3xx target is
+  unproven; an allowlist may have rewritten it.
+  Confirmation needs a live probe watching Location
+  (Week 3 traffic, stopped by the user).
+- CLI: `redirect <export.json> [...]`. Live verification
+  (2026-12-08): see
+  `labs/verification/redirect-enumeration-2026-12-08.md` —
+  0 redirect parameters in either lab recording; verdicts
+  proven on the bundled fixture. Benchmark: ~1.5 ms per
+  400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
