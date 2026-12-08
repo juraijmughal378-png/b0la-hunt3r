@@ -32,6 +32,10 @@ bob's thing 43.
   sensitive fields on users, differing field sets on profile.
 - `tenantid-sample-export.json` — the `tenantid` subcommand: one
   identity sending two tenant values, a single-value body orgId.
+- `redirect-sample-export.json` — the `redirect` subcommand: an
+  external next with a 302, an external url without one.
+- `enumeration-sample-export.json` — the `enumeration` subcommand:
+  bob walking user IDs 100–107, alice spread across document IDs.
 
 Try:
 

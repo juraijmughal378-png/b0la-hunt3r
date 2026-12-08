@@ -1,5 +1,39 @@
 # Changelog
 
+## 2026-12-08 (third extra block) — Open-redirect + ID-enumeration inventories (Go)
+
+- **Open-redirect parameter inventory over recordings
+  (new `internal/redirect` package + `redirect`
+  subcommand):** open redirect (CWE-601) launders trust
+  through login/post-action parameters and chains into
+  OAuth redirect_uri validation; naive validators fall to
+  protocol-relative and backslash values. Redirect-shaped
+  parameters in query/body are inventoried with value
+  shapes (relative / absolute_external /
+  protocol_relative / backslash / absolute_same_host),
+  external hosts named, 3xx outcomes recorded. Verdicts:
+  `redirect_external_observed` / `redirect_external_sent`
+  / `redirect_relative_only`. A flag is a signal, not a
+  finding: the export has no Location header. 10 package
+  tests + 2 CLI tests.
+- **ID-enumeration pattern inventory over recordings
+  (new `internal/enumeration` package + `enumeration`
+  subcommand):** enumeration is BOLA's scale sibling —
+  sequential IDs with no rate limit turn one IDOR into a
+  database walk. Per identity and family: distinct numeric
+  IDs, longest consecutive run, monotonic +1 steps,
+  success/refusal split; families below five distinct IDs
+  are omitted. Verdicts: `enumeration_walk` /
+  `enumeration_spread`. A flag is a signal, not a finding:
+  a crawler or export walks identically; ownership
+  decides. 10 package tests + 2 CLI tests.
+- Live verification — see
+  `labs/verification/redirect-enumeration-2026-12-08.md`:
+  honest negatives on both modules in both lab recordings;
+  verdicts proven on the bundled fixtures. Go suite:
+  **428 tests passing** (was 404), `go vet` clean. Python
+  suite untouched at 158 passing.
+
 ## 2026-12-08 (second extra block, continued) — Client-supplied tenant-ID inventory (Go)
 
 - **Client-supplied tenant-ID inventory over recordings
