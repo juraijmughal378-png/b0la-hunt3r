@@ -1674,6 +1674,48 @@ path template up to the last ID-shaped segment, e.g.
   (`examples/actionlevel-sample-export.json`). Benchmark
   on this VM: ~0.9 ms per 400 exchanges.
 
+### `internal/shadow` — spec↔runtime drift inventory over spec + recordings (Go-first, extra, built 2026-12-08)
+
+The extra build from the same research note (§3, steering
+item 4): shadow, zombie and orphan endpoints linger after
+deprecation, and inventories built from specs alone are
+incomplete. The coverage module answers one direction —
+declared operations never exercised. This module reports
+both directions as one drift inventory:
+
+- `Analyze(spec, exchanges) Report` — matching reuses
+  `coverage.OperationForURL`, so drift and coverage can
+  never disagree about what matched. Shadow routes are
+  recorded (method, template) pairs matching no declared
+  operation, with ID-shaped segments collapsed to `{id}`;
+  zombie operations are declared operations no recording
+  exercised. The report carries the counts both came from
+  (declared, exercised, exchanges, matched).
+- Verdicts per shadow route: `"shadow_route_open"`
+  (successes observed, no refusal 401/403/404 ever —
+  undocumented and serving) / `"shadow_route_inconclusive"`
+  (neither success nor refusal) / `"shadow_route_refused"`
+  (at least one refusal — some check exists, or the route
+  is dead). Zombie operations carry `"zombie_operation"`.
+  Shadow routes sort by verdict severity, then template.
+- A flag is a **signal, not a finding**: a shadow route
+  may be a health check, a deliberately undocumented
+  internal route, or spec lag; a zombie operation may be
+  alive and merely unrecorded. Whether a shadow route
+  enforces ownership needs cross-identity probes (Week 3
+  traffic, stopped by the user) and the Week 4 oracle.
+- CLI: `shadow --spec <spec.json> <export.json> [...]`
+  prints the drift counts, every shadow route with its
+  detail line, and every zombie operation. Live
+  verification (2026-12-08): see
+  `labs/verification/shadow-2026-12-08.md` — crAPI has 0
+  shadow routes (all 50 exchanges matched) and 20 zombie
+  operations of 44 declared, matching the recorded 24/44
+  coverage figure; the Juice Shop spec declares 1
+  operation and all 10 recorded exchanges are shadow
+  traffic across 5 open templates. Benchmark on this VM:
+  ~1.2 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
