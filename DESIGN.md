@@ -1756,6 +1756,40 @@ first version segment removed):
   (`examples/versiondrift-sample-export.json`).
   Benchmark on this VM: ~0.5 ms per 400 exchanges.
 
+### `internal/adminpath` — privileged-route (BFLA) inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The second extra-block build from the afternoon research
+note (§1): Broken Function Level Authorization (OWASP
+API5:2023) is the vertical sibling of BOLA — the admin
+button is hidden, the endpoint answers anyone with a valid
+session. Kaur (2026): 11.9% of confirmed cases were
+vertical privilege failures.
+
+- `Analyze(exchanges) []Route` — every recorded route
+  carrying a privileged segment (admin, internal, manage,
+  management, support, ops, console, backoffice,
+  superuser, root), ID-shaped segments collapsed, with
+  identities, methods, successes, write successes,
+  refusals (401/403/404) and validation failures
+  (400/409/422 — the BFLA literature's suspicious class:
+  passed authorisation, failed later; counted apart from
+  refusals, never merged).
+- Verdicts: `"privileged_route_open"` (successes, no
+  refusal ever) / `"privileged_route_inconclusive"` /
+  `"privileged_route_refused"` (some check exists).
+- A flag is a **signal, not a finding**: recordings do not
+  carry caller roles — the successful identities may all
+  be administrators. Confirmation needs a low-privilege
+  probe (Week 3 traffic, stopped by the user) and the
+  Week 4 oracle.
+- CLI: `adminpath <export.json> [...]`. Live verification
+  (2026-12-08): see
+  `labs/verification/adminpath-2026-12-08.md` — crAPI's
+  `/workshop/api/management/users/all` flags open (served
+  both identities, no refusal); Juice Shop recordings
+  carry no privileged route. Benchmark: ~0.5 ms per 400
+  exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
