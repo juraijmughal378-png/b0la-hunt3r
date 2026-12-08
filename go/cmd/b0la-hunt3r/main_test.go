@@ -1524,3 +1524,73 @@ func TestEnumerationCommandUsageError(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+// TestErrorleakCommandFlagsSampleFixture: the bundled
+// errorleak export carries a stack trace on users and a
+// generic 404 on documents.
+func TestErrorleakCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("errorleak", "../../../examples/errorleak-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 2",
+		"templates with errors: 2",
+		"error_leak_observed: 1",
+		"error_generic: 1",
+		"/api/users/{id} [error_leak_observed]",
+		"stack_trace",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestErrorleakCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestErrorleakCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("errorleak")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r errorleak") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
+
+// TestMethodmixCommandFlagsSampleFixture: the bundled
+// methodmix export carries HEAD succeeding where GET was
+// refused, and an open OPTIONS.
+func TestMethodmixCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("methodmix", "../../../examples/methodmix-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 3",
+		"templates with unusual methods: 2",
+		"verb_asymmetry: 1",
+		"unusual_method_open: 1",
+		"/admin/users/{id} [verb_asymmetry]",
+		"/api/documents/{id} [unusual_method_open]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestMethodmixCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestMethodmixCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("methodmix")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r methodmix") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}

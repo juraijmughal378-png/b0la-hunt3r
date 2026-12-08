@@ -73,6 +73,12 @@
 //	enumeration <export.json> [...]  ID-enumeration pattern
 //	                           inventory: sequential ID walks
 //	                           (signals only)
+//	errorleak <export.json> [...]  verbose-error disclosure
+//	                           inventory: leak categories in
+//	                           error bodies (signals only)
+//	methodmix <export.json> [...]  HTTP verb-mix inventory:
+//	                           unusual methods and verb
+//	                           asymmetry (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -98,6 +104,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
@@ -105,6 +112,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
@@ -190,6 +198,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdRedirect(argv[1:], stdout, stderr)
 		case "enumeration":
 			return cmdEnumeration(argv[1:], stdout, stderr)
+		case "errorleak":
+			return cmdErrorleak(argv[1:], stdout, stderr)
+		case "methodmix":
+			return cmdMethodmix(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -244,6 +256,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r tenantid <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r redirect <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r enumeration <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r errorleak <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r methodmix <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1467,6 +1481,112 @@ func cmdEnumeration(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no identity touched five or more distinct numeric IDs in any family")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdErrorleak runs the verbose-error disclosure inventory
+// over recorded exports (see internal/errorleak): leak
+// categories matched in error bodies, per template.
+// Category names only — body text is never printed. A flag
+// is a signal, not a finding. Exit 0 whether or not any
+// leak is found.
+func cmdErrorleak(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r errorleak <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := errorleak.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Verbose-error disclosure inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  templates with errors: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		errorleak.VerdictLeak,
+		errorleak.VerdictGeneric,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		if e.Verdict == errorleak.VerdictGeneric {
+			continue
+		}
+		categories := []string{}
+		for name, count := range e.Categories {
+			categories = append(categories, fmt.Sprintf("%s x%d", name, count))
+		}
+		sort.Strings(categories)
+		fmt.Fprintf(stdout, "  %s [%s] (errors: %d, leak hits: %d, categories: %s)\n",
+			e.Template, e.Verdict, e.ErrorHits, e.LeakHits, joinOrNone(categories))
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if byVerdict[errorleak.VerdictLeak] == 0 {
+		fmt.Fprintln(stdout, "  none: no error body matched a leak category")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdMethodmix runs the HTTP verb-mix inventory over
+// recorded exports (see internal/methodmix): templates
+// where an unusual method was observed, and whether it
+// succeeded while a standard method was refused. A flag is
+// a signal, not a finding. Exit 0 whether or not any entry
+// is found.
+func cmdMethodmix(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r methodmix <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := methodmix.Analyze(exchanges)
+	fmt.Fprintln(stdout, "HTTP verb-mix inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  templates with unusual methods: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		methodmix.VerdictAsymmetry,
+		methodmix.VerdictOpen,
+		methodmix.VerdictRefused,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		parts := []string{}
+		for _, m := range e.Methods {
+			parts = append(parts, fmt.Sprintf("%s %d/%d ok", m.Method, m.Successes, m.Hits))
+		}
+		fmt.Fprintf(stdout, "  %s [%s] (%s)\n", e.Template, e.Verdict, joinOrNone(parts))
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no unusual method was observed on any template")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
