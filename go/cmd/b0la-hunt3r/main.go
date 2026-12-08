@@ -52,6 +52,10 @@
 //	                           spec↔runtime drift inventory:
 //	                           shadow routes and zombie
 //	                           operations (signals only)
+//	versiondrift <export.json> [...]  API-version drift
+//	                           inventory: version variants per
+//	                           family, refusal asymmetry
+//	                           (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -90,6 +94,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
 
@@ -151,6 +156,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdActionlevel(argv[1:], stdout, stderr)
 		case "shadow":
 			return cmdShadow(argv[1:], stdout, stderr)
+		case "versiondrift":
+			return cmdVersiondrift(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -199,6 +206,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r bulk --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r actionlevel <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r shadow --spec <spec.json> <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r versiondrift <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1116,6 +1124,58 @@ func cmdShadow(argv []string, stdout, stderr io.Writer) int {
 	}
 	for _, zombie := range report.Zombie {
 		fmt.Fprintf(stdout, "  %s %s [%s]\n", zombie.Operation.Method, zombie.Operation.Path, zombie.Verdict)
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdVersiondrift runs the API-version drift inventory over
+// recorded exports (see internal/versiondrift): families
+// served under more than one version variant, and whether
+// refusal evidence is asymmetric between variants. A flag
+// is a signal, not a finding — only the Week 4 oracle can
+// confirm an open variant actually serves another user's
+// data. Exit 0 whether or not any family is found.
+func cmdVersiondrift(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r versiondrift <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := versiondrift.Analyze(exchanges)
+	fmt.Fprintln(stdout, "API-version drift inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  multi-variant families: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, f := range found {
+		byVerdict[f.Verdict]++
+	}
+	for _, verdict := range []string{
+		versiondrift.VerdictAsymmetry,
+		versiondrift.VerdictUniform,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, f := range found {
+		fmt.Fprintf(stdout, "  %s [%s]\n", f.Template, f.Verdict)
+		for _, v := range f.Variants {
+			fmt.Fprintf(stdout, "    %s: %d hit(s), %d success(es), %d refusal(s), methods: %s, identities: %s\n",
+				v.Name, v.Hits, v.Successes, v.Refusals,
+				joinOrNone(v.Methods), joinOrNone(v.Identities))
+		}
+		fmt.Fprintf(stdout, "    %s\n", f.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: every family was observed under a single version variant")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0

@@ -1305,3 +1305,41 @@ func TestShadowCommandUsageError(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+// TestVersiondriftCommandFlagsSampleFixture: the bundled
+// versiondrift export carries a version-stripping asymmetry
+// (images: v2 refuses, unversioned serves) and a uniform
+// multi-version family (users: v1 and v2 both serve).
+func TestVersiondriftCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("versiondrift", "../../../examples/versiondrift-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"multi-variant families: 2",
+		"version_asymmetry: 1",
+		"version_uniform: 1",
+		"/api/images/{id} [version_asymmetry]",
+		"unversioned: 1 hit(s), 1 success(es), 0 refusal(s)",
+		"v2: 1 hit(s), 0 success(es), 1 refusal(s)",
+		"/api/users/{id} [version_uniform]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestVersiondriftCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestVersiondriftCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("versiondrift")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r versiondrift") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
