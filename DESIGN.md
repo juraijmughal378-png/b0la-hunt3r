@@ -1978,6 +1978,31 @@ and HEAD is the classic case.
   no unusual methods in either lab recording. Benchmark:
   ~0.4 ms per 400 exchanges.
 
+### `internal/signals` — unified signal roll-up (Go-first, extra, built 2026-12-08)
+
+The integration build chosen when the user delegated the
+steering: an operator should not run fifteen inventory
+commands and merge output by eye.
+
+- `Collect(exchanges, spec) []Signal` — runs actionlevel,
+  versiondrift, adminpath, fieldvis, tenantid, redirect,
+  enumeration, errorleak, methodmix, existoracle, grants,
+  secondpath and xloc over the same recordings; with a
+  spec, shadow and bulk join. Non-quiet verdicts roll up
+  as `Signal{Module, Verdict, Subject, Detail, Loud}`;
+  quiet verdicts (refused, uniform, generic, checked) are
+  omitted. Loud = the module's strongest shape. Order:
+  loud first, then module, subject, verdict. Detail lines
+  are each module's own, verbatim.
+- Signals are **not findings**: the roll-up adds no
+  evidence and confirms nothing; it orders the questions
+  Week 3/4 will answer.
+- CLI: `signals [--spec <spec.json>] <export.json> [...]`.
+  Live verification (2026-12-08): see
+  `labs/verification/signals-2026-12-08.md` — crAPI 13
+  signals, 2 loud (adminpath management route, fieldvis
+  role field); Juice Shop 3 signals, 1 loud (cardNum).
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
