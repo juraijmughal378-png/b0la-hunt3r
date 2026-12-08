@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-08 (fifth extra block) — Unified signal roll-up (Go)
+
+- **Unified signal roll-up (new `internal/signals` package
+  + `signals` subcommand):** the integration build chosen
+  when the user delegated the steering. Runs every
+  recordings-side inventory (actionlevel, versiondrift,
+  adminpath, fieldvis, tenantid, redirect, enumeration,
+  errorleak, methodmix, existoracle, grants, secondpath,
+  xloc) over the same exports and rolls the non-quiet
+  verdicts into one triage list, loudest first; `--spec`
+  adds shadow and bulk. Quiet verdicts are omitted; detail
+  lines are each module's own. Signals are not findings.
+  Live verification — see
+  `labs/verification/signals-2026-12-08.md`: crAPI 13
+  signals, 2 loud; Juice Shop 3 signals, 1 loud.
+  6 package tests + 2 CLI tests. Go suite: **459 tests
+  passing** (was 451), `go vet` clean. Python suite
+  untouched at 158 passing.
+
 ## 2026-12-08 (fourth extra block) — Verbose-error + verb-mix inventories (Go)
 
 - **Verbose-error disclosure inventory over recordings
