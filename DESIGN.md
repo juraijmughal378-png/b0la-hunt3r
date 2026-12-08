@@ -1826,6 +1826,42 @@ recordings-side half.
   `data.cardNum` (1 of 5). Benchmark: ~3.0 ms per 400
   exchanges.
 
+### `internal/tenantid` — client-supplied tenant-ID inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The second extra-block build from the afternoon research
+note (§2): tenant isolation is a separate control from
+authentication, and one recurring break is deriving the
+tenant from the client — a tenant/org/account ID in the
+query string or body that the server trusts instead of
+deriving tenant context from the session. If the browser
+sends it, an attacker can change it.
+
+- `Analyze(exchanges) []Entry` — tenant-shaped fields
+  (tenant/org/organisation/organization/account/
+  workspace/company/customer ID, snake_case and camelCase)
+  in query parameters and JSON request bodies (nested
+  objects walked). Per (template, field, location):
+  identities, distinct-value count per identity,
+  successes and refusals. Values are never recorded, only
+  counts. Headers are not in the Recorder export, so
+  header-carried tenant IDs are out of scope.
+- Verdicts: `"tenant_id_varies_per_identity"` (one
+  identity sent ≥2 distinct values — client-chosen tenant
+  context, or a genuinely multi-tenant account) /
+  `"tenant_id_client_supplied"` (single value per
+  identity; still worth removing from the request).
+- A flag is a **signal, not a finding**: the server may
+  ignore the field and derive the tenant from the
+  session, which is the correct design. Confirmation
+  needs a probe changing only the tenant value (Week 3
+  traffic, stopped by the user) plus the Week 4 oracle.
+- CLI: `tenantid <export.json> [...]`. Live verification
+  (2026-12-08): see
+  `labs/verification/tenantid-2026-12-08.md` — 0 entries
+  in either lab recording; both verdicts proven on the
+  bundled fixture (`examples/tenantid-sample-export.json`).
+  Benchmark: ~1.0 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
