@@ -1716,6 +1716,46 @@ both directions as one drift inventory:
   traffic across 5 open templates. Benchmark on this VM:
   ~1.2 ms per 400 exchanges.
 
+### `internal/versiondrift` — API-version drift inventory over recordings (Go-first, extra, built 2026-12-08)
+
+The extra-session build from the afternoon research note
+(§1): version drift is a classic authorisation bypass — a
+low-privileged user refused on `/api/v2/images` is served
+on the unversioned `/api/images`, because the check was
+applied only on routes matching the version segment.
+Per version-stripped family (ID-shaped segments collapsed,
+first version segment removed):
+
+- `Analyze(exchanges) []Family` — a version segment is
+  `v<digits>` with optional `.<digits>` (v2, v2.7, v4.0)
+  or the named legacy/beta; no version segment is the
+  `unversioned` variant. Each variant records hits,
+  identities, methods, successes and refusals
+  (401/403/404). Single-variant families are omitted —
+  one version is not drift.
+- Verdicts: `"version_asymmetry"` (one variant refused
+  while another served successes with no refusal ever —
+  the version-stripping shape) / `"version_uniform"`
+  (multiple variants, no such asymmetry). Families sort
+  by verdict severity, then template; variants report
+  oldest-first (legacy, beta, unversioned, numeric).
+- A flag is a **signal, not a finding**: variants may
+  serve different data and the open variant may check
+  ownership perfectly. Confirmation needs cross-identity
+  probes per variant (Week 3 traffic, stopped by the
+  user) and the Week 4 oracle.
+- CLI: `versiondrift <export.json> [...]` prints verdict
+  counts and every multi-variant family with per-variant
+  stats and its detail line. Live verification
+  (2026-12-08): see
+  `labs/verification/versiondrift-2026-12-08.md` — 0
+  multi-variant families in either lab recording (crAPI's
+  v2.7/v3/v4.0 auth variants exist in the spec, not the
+  traffic), so the asymmetry verdict is proven on the
+  bundled fixture
+  (`examples/versiondrift-sample-export.json`).
+  Benchmark on this VM: ~0.5 ms per 400 exchanges.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
