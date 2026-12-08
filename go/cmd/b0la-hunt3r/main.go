@@ -56,6 +56,14 @@
 //	                           inventory: version variants per
 //	                           family, refusal asymmetry
 //	                           (signals only)
+//	adminpath <export.json> [...]  privileged-route (BFLA)
+//	                           inventory: admin-ish routes and
+//	                           role-check evidence
+//	                           (signals only)
+//	fieldvis <export.json> [...]  response field-visibility
+//	                           inventory: sensitive fields and
+//	                           per-identity field sets
+//	                           (signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -74,6 +82,7 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
@@ -81,6 +90,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
@@ -158,6 +168,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdShadow(argv[1:], stdout, stderr)
 		case "versiondrift":
 			return cmdVersiondrift(argv[1:], stdout, stderr)
+		case "adminpath":
+			return cmdAdminpath(argv[1:], stdout, stderr)
+		case "fieldvis":
+			return cmdFieldvis(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -207,6 +221,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r actionlevel <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r shadow --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r versiondrift <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r adminpath <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r fieldvis <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1176,6 +1192,112 @@ func cmdVersiondrift(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: every family was observed under a single version variant")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdAdminpath runs the privileged-route (BFLA) inventory
+// over recorded exports (see internal/adminpath): routes
+// carrying an admin-ish segment, with refusal evidence. A
+// flag is a signal, not a finding — recordings do not carry
+// caller roles, so only a low-privilege probe plus the Week
+// 4 oracle can confirm. Exit 0 whether or not any
+// privileged route is found.
+func cmdAdminpath(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r adminpath <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := adminpath.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Privileged-route (BFLA) inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  privileged routes: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, r := range found {
+		byVerdict[r.Verdict]++
+	}
+	for _, verdict := range []string{
+		adminpath.VerdictOpen,
+		adminpath.VerdictInconclusive,
+		adminpath.VerdictRefused,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, r := range found {
+		fmt.Fprintf(stdout, "  %s [%s] (segment: %s, hits: %d, successes: %d, write successes: %d, refusals: %d, validation failures: %d, methods: %s, identities: %s)\n",
+			r.Template, r.Verdict, r.Segment, r.Hits, r.Successes,
+			r.WriteSuccesses, r.Refusals, r.ValidationFailures,
+			joinOrNone(r.Methods), joinOrNone(r.Identities))
+		fmt.Fprintf(stdout, "    %s\n", r.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no recorded route carries a privileged segment")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdFieldvis runs the response field-visibility inventory
+// over recorded exports (see internal/fieldvis): per
+// template, sensitive-named fields served and whether field
+// sets differ between identities. Field names only, never
+// values. A flag is a signal, not a finding — only the Week
+// 4 oracle can confirm whose data the fields describe. Exit
+// 0 whether or not any template is flagged.
+func cmdFieldvis(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r fieldvis <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := fieldvis.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Response field-visibility inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  templates with JSON fields: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, t := range found {
+		byVerdict[t.Verdict]++
+	}
+	for _, verdict := range []string{
+		fieldvis.VerdictSensitive,
+		fieldvis.VerdictDiffers,
+		fieldvis.VerdictUniform,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, t := range found {
+		if t.Verdict == fieldvis.VerdictUniform {
+			continue
+		}
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s)\n",
+			t.Method, t.Template, t.Verdict, joinOrNone(t.Identities))
+		for _, identity := range t.Identities {
+			fmt.Fprintf(stdout, "    %s fields: %s\n", identity, joinOrNone(t.FieldsByID[identity]))
+		}
+		fmt.Fprintf(stdout, "    %s\n", t.Detail())
+	}
+	if byVerdict[fieldvis.VerdictSensitive]+byVerdict[fieldvis.VerdictDiffers] == 0 {
+		fmt.Fprintln(stdout, "  none: no sensitive-named fields and no per-identity field differences")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0

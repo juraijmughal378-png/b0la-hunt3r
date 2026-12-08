@@ -1343,3 +1343,77 @@ func TestVersiondriftCommandUsageError(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+// TestAdminpathCommandFlagsSampleFixture: the bundled
+// adminpath export carries two open privileged routes and
+// one refused internal route.
+func TestAdminpathCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("adminpath", "../../../examples/adminpath-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"privileged routes: 3",
+		"privileged_route_open: 2",
+		"privileged_route_refused: 1",
+		"/api/admin/users [privileged_route_open]",
+		"/api/admin/invites [privileged_route_open]",
+		"/api/internal/cache/{id} [privileged_route_refused]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestAdminpathCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestAdminpathCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("adminpath")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r adminpath") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
+
+// TestFieldvisCommandFlagsSampleFixture: the bundled
+// fieldvis export carries sensitive fields on users, a
+// per-identity field difference on profile, and a uniform
+// documents template.
+func TestFieldvisCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("fieldvis", "../../../examples/fieldvis-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 5",
+		"templates with JSON fields: 3",
+		"sensitive_fields_exposed: 1",
+		"field_set_differs: 1",
+		"field_set_uniform: 1",
+		"GET /api/users/{id} [sensitive_fields_exposed]",
+		"passwordHash",
+		"GET /api/profile [field_set_differs]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestFieldvisCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestFieldvisCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("fieldvis")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2", code)
+	}
+	if !strings.Contains(errOut, "usage: b0la-hunt3r fieldvis") {
+		t.Fatalf("stderr missing usage:\n%s", errOut)
+	}
+}
