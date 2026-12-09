@@ -79,6 +79,14 @@
 //	methodmix <export.json> [...]  HTTP verb-mix inventory:
 //	                           unusual methods and verb
 //	                           asymmetry (signals only)
+//	chainleak <export.json> [...]  chained-disclosure
+//	                           inventory: IDs disclosed to one
+//	                           identity, used by another
+//	                           (signals only)
+//	workflow <export.json> [...]   workflow-context inventory:
+//	                           state-transition action routes,
+//	                           cross-identity transitions
+//	                           (signals only)
 //	signals [--spec <spec.json>] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
@@ -104,6 +112,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
@@ -130,6 +139,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
 
@@ -207,6 +217,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdErrorleak(argv[1:], stdout, stderr)
 		case "methodmix":
 			return cmdMethodmix(argv[1:], stdout, stderr)
+		case "chainleak":
+			return cmdChainleak(argv[1:], stdout, stderr)
+		case "workflow":
+			return cmdWorkflow(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -265,6 +279,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r enumeration <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r errorleak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r methodmix <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r chainleak <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -1595,6 +1611,98 @@ func cmdMethodmix(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no unusual method was observed on any template")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdChainleak runs the chained-disclosure inventory over
+// recorded exports (see internal/chainleak): identifier values
+// first disclosed to one identity and later used by another
+// that never received them. Signals only, never findings.
+func cmdChainleak(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r chainleak <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := chainleak.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Chained-disclosure inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  chained entries: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		chainleak.VerdictServed,
+		chainleak.VerdictInconclusive,
+		chainleak.VerdictRefused,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s [%s] (%s -> %s, field %s, uses: %d, served: %d, refused: %d)\n",
+			e.Template, e.Verdict, e.SourceIdentity, e.UsingIdentity, e.Field, e.Uses, e.Served, e.Refused)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no identifier crossed identities without own disclosure")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdWorkflow runs the workflow-context inventory over
+// recorded exports (see internal/workflow): state-transition
+// action routes and whether the same object was transitioned
+// by more than one identity. Signals only, never findings.
+func cmdWorkflow(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r workflow <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := workflow.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Workflow-context (state-transition) inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  transition templates: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		workflow.VerdictCrossServed,
+		workflow.VerdictServed,
+		workflow.VerdictRefusedOnly,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s [%s] (transitions: %s, hits: %d, served: %d, refused: %d, objects: %d, crossed: %d)\n",
+			e.Template, e.Verdict, joinOrNone(e.Transitions), e.Hits, e.Served, e.Refused, e.DistinctObjects, e.CrossObjects)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no state-transition route was observed")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
