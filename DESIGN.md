@@ -2003,6 +2003,33 @@ commands and merge output by eye.
   signals, 2 loud (adminpath management route, fieldvis
   role field); Juice Shop 3 signals, 1 loud (cardNum).
 
+### `internal/chainleak` + `internal/workflow` — chained-disclosure & workflow-context inventories (Go-first, built 2026-12-09)
+
+- Research steering (2026-12-09 note): the 84-report BOLA
+  taxonomy's two families with no module yet were Chained
+  Disclosure and Workflow-Context. Both built as offline
+  inventories over recordings; Week 3 replay stays stopped.
+- `chainleak`: identifier provenance in recording order. A
+  value disclosed in an id-like field of one identity's 2xx
+  response and later used (path/query/body) by an identity
+  never disclosed it is a chain; verdicts served /
+  inconclusive / refused. Only strong values tracked (UUID,
+  ObjectId, >=8-char strings, >=4-digit numbers); values are
+  never printed — opaque alphanumeric path segments collapse
+  to `{id}` in templates.
+- `workflow`: state-transition action routes (POST/PUT/
+  PATCH/DELETE with a transition word in the path — cancel,
+  approve, refund, ...), the shape verb-based actionlevel
+  misses. Verdicts: same object served to >=2 identities /
+  served / refused-only. Object IDs counted, never listed.
+- CLI: `chainleak <export.json> [...]`,
+  `workflow <export.json> [...]`; both joined the `signals`
+  roll-up (served/cross = loud).
+- Lab verification: `labs/verification/chainleak-workflow-2026-12-09.md`
+  — crAPI 1 chained entry (public community post, documented
+  artefact), Juice Shop 0; workflow 0 templates on both labs
+  (honest negative). Signals: crAPI 14/3 loud, Juice 3/1.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
