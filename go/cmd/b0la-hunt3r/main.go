@@ -90,7 +90,7 @@
 //	rebind <export.json> [...]     object-rebinding inventory:
 //	                           foreign-key references sent
 //	                           in writes (signals only)
-//	signals [--spec <spec.json>] <export.json> [...]
+//	signals [--spec <spec.json>] [--json] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
@@ -108,6 +108,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -297,7 +298,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r chainleak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -1785,10 +1786,15 @@ func cmdRebind(argv []string, stdout, stderr io.Writer) int {
 // inventories. Signals are not findings. Exit 0 whether or
 // not any signal is found.
 func cmdSignals(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]"
+	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]"
 	var specPath string
+	var jsonOut bool
 	var exports []string
 	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--json" {
+			jsonOut = true
+			continue
+		}
 		if argv[i] == "--spec" {
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
@@ -1824,6 +1830,34 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	found := signals.Collect(exchanges, spec)
+	if jsonOut {
+		type jsonSignal struct {
+			Module  string `json:"module"`
+			Verdict string `json:"verdict"`
+			Subject string `json:"subject"`
+			Loud    bool   `json:"loud"`
+		}
+		seen := map[jsonSignal]bool{}
+		outSignals := []jsonSignal{}
+		for _, signal := range found {
+			item := jsonSignal{Module: signal.Module, Verdict: signal.Verdict, Subject: signal.Subject, Loud: signal.Loud}
+			if seen[item] {
+				continue
+			}
+			seen[item] = true
+			outSignals = append(outSignals, item)
+		}
+		encoded, err := json.MarshalIndent(map[string]any{
+			"schema_version": calibrate.SchemaVersion,
+			"signals":        outSignals,
+		}, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: encode signals: %v\n", err)
+			return 2
+		}
+		fmt.Fprintln(stdout, string(encoded))
+		return 0
+	}
 	fmt.Fprintln(stdout, "Unified signal roll-up")
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
 	if spec != nil {

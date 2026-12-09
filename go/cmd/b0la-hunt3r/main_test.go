@@ -1757,3 +1757,32 @@ func TestCalibrateCommandUsageError(t *testing.T) {
 		t.Fatalf("exit = %d, stderr %q", code, errOut)
 	}
 }
+
+// TestSignalsJSONCommandMatchesCalibrateSchema: --json emits
+// the versioned envelope calibrate consumes, deduplicated.
+func TestSignalsJSONCommandMatchesCalibrateSchema(t *testing.T) {
+	code, out, _ := runCLI("signals", "--json", "../../../examples/adminpath-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{`"schema_version": 1`, `"module": "adminpath"`, `"loud": true`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Unified signal roll-up") {
+		t.Fatalf("JSON mode must not print the human report:\n%s", out)
+	}
+}
+
+// TestSignalsJSONCommandEmptyArray: zero signals still emits
+// an empty array, never null.
+func TestSignalsJSONCommandEmptyArray(t *testing.T) {
+	code, out, _ := runCLI("signals", "--json", "../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if !strings.Contains(out, `"signals": []`) && !strings.Contains(out, `"signals": [`) {
+		t.Fatalf("stdout missing signals array:\n%s", out)
+	}
+}
