@@ -2079,6 +2079,23 @@ commands and merge output by eye.
   — bundled fixture TP/FP/FN/TN 1/1/1/1,
   precision/recall/F1 0.500, one unlabelled signal.
 
+### Lab calibration scorecards (multi-AI extra, built 2026-12-09)
+
+- `signals --json` emits the versioned calibrate envelope,
+  deduplicated by module+subject+verdict+loud; zero signals
+  emit an empty array. Human output is unchanged.
+- `labs/calibration/` carries provenance-labelled crAPI and
+  Juice Shop truth cases and generated signal JSON.
+  `expected: signal` means suspicious shape requiring
+  verification, not a proven vulnerability. Labels derived
+  from documented lab artefacts measure development-lab
+  consistency, not held-out generalisation or field
+  precision.
+- Scores: crAPI precision 0.714, recall 1.000, F1 0.833
+  (TP 5, FP 2, FN 0, TN 0); Juice Shop 1.000 across all
+  three on two labelled cases. Verification:
+  `labs/verification/lab-calibration-2026-12-09.md`.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not

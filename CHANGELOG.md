@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-09 (more multi-AI extra work) — Lab calibration scorecards (Go)
+
+- **`signals --json`** emits the versioned calibrate schema,
+  deduplicated by module+subject+verdict+loud, with an empty
+  array for zero signals. Human roll-up output is unchanged.
+- **Lab calibration files** under `labs/calibration/`:
+  provenance-labelled crAPI and Juice Shop truth cases plus
+  generated signal JSON. `expected: signal` means suspicious
+  shape requiring verification, not a proven vulnerability.
+  Methodology reviewed with Gemini and an OpenRouter free
+  model; both warned these are development-lab consistency
+  scores, not held-out generalisation.
+- Scores: crAPI TP 5, FP 2, FN 0, TN 0, precision 0.714,
+  recall 1.000, F1 0.833; Juice Shop TP 2, FP 0, FN 0,
+  TN 0, precision/recall/F1 1.000 on two cases. See
+  `labs/verification/lab-calibration-2026-12-09.md`.
+  2 CLI tests. Go suite: **514 tests passing** (was 512),
+  `go vet` clean, race clean on CLI + calibrate + signals.
+  Python untouched at 158. CLI subcommands: 31.
+
 ## 2026-12-09 (multi-AI extra work) — Signal calibration (Go)
 
 - **Signal calibration (new `internal/calibrate` package +
