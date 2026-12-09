@@ -1,0 +1,59 @@
+{
+    "cases": [
+        {
+            "expected": "signal",
+            "expected_verdict": "privileged_route_open",
+            "id": "crapi-adminpath-management-users",
+            "module": "adminpath",
+            "note": "Provenance: privileged management route served both provisioned identities with no refusal in recordings; suspicious shape requiring verification, not a proven vulnerability.",
+            "subject": "/workshop/api/management/users/all"
+        },
+        {
+            "expected": "quiet",
+            "id": "crapi-chainleak-public-post",
+            "module": "chainleak",
+            "note": "Provenance: documented public community-post artefact; public objects disclose IDs legitimately.",
+            "subject": "/community/api/v2/community/posts/{id}"
+        },
+        {
+            "expected": "quiet",
+            "id": "crapi-fieldvis-own-role",
+            "module": "fieldvis",
+            "note": "Provenance: dashboard role field describes the signed-in caller in the recorded traffic.",
+            "subject": "GET /identity/api/v2/user/dashboard"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "second_path_unchecked",
+            "id": "crapi-secondpath-community-recent",
+            "module": "secondpath",
+            "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
+            "subject": "GET /community/api/v2/community/posts/recent"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "second_path_unchecked",
+            "id": "crapi-secondpath-vehicle-location",
+            "module": "secondpath",
+            "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
+            "subject": "GET /identity/api/v2/vehicle/{id}/location"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "second_path_unchecked",
+            "id": "crapi-secondpath-orders-all",
+            "module": "secondpath",
+            "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
+            "subject": "GET /workshop/api/shop/orders/all"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "second_path_unchecked",
+            "id": "crapi-secondpath-products",
+            "module": "secondpath",
+            "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
+            "subject": "GET /workshop/api/shop/products"
+        }
+    ],
+    "schema_version": 1
+}

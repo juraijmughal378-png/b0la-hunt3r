@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "adminpath",
+      "verdict": "privileged_route_open",
+      "subject": "/workshop/api/management/users/all",
+      "loud": true
+    },
+    {
+      "module": "chainleak",
+      "verdict": "chained_disclosure_served",
+      "subject": "/community/api/v2/community/posts/{id}",
+      "loud": true
+    },
+    {
+      "module": "fieldvis",
+      "verdict": "sensitive_fields_exposed",
+      "subject": "GET /identity/api/v2/user/dashboard",
+      "loud": true
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /community/api/v2/community/posts/recent",
+      "loud": false
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /identity/api/v2/vehicle/{id}/location",
+      "loud": false
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /workshop/api/shop/orders/all",
+      "loud": false
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /workshop/api/shop/products",
+      "loud": false
+    }
+  ]
+}

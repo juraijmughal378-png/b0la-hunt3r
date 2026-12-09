@@ -1,0 +1,21 @@
+{
+    "cases": [
+        {
+            "expected": "signal",
+            "expected_verdict": "sensitive_fields_exposed",
+            "id": "juice-fieldvis-card-number",
+            "module": "fieldvis",
+            "note": "Provenance: recorded response served data.cardNum; sensitive field exposure shape requiring verification.",
+            "subject": "GET /api/Cards"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "second_path_unchecked",
+            "id": "juice-secondpath-addresses",
+            "module": "secondpath",
+            "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
+            "subject": "GET /api/Addresss/{id}"
+        }
+    ],
+    "schema_version": 1
+}

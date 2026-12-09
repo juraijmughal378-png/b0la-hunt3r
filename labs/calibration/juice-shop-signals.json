@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "fieldvis",
+      "verdict": "sensitive_fields_exposed",
+      "subject": "GET /api/Cards",
+      "loud": true
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /api/Addresss/{id}",
+      "loud": false
+    }
+  ]
+}
