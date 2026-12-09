@@ -1,24 +1,145 @@
-# B0LA-HUNT3R
+<p align="center"><img src="docs/assets/banner.svg" alt="B0LA-HUNT3R — Proof Before Findings" width="100%"></p>
 
-**The verification-first BOLA / access-control testing agent.**
-*No finding without proof.*
+<h1 align="center">B0LA-HUNT3R — Verification-First BOLA Agent</h1>
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24779286.svg)](https://doi.org/10.5281/zenodo.24779286)
+<p align="center"><b>Cross-account access testing with deterministic proof.</b><br>
+Signals are cheap. Findings need evidence.</p>
 
-General-purpose security agents are good at finding missing headers and known CVEs — and demonstrably bad at access control. They miss most BOLA/IDOR flaws, and when they do "find" one, they grade their own homework: in one published evaluation an agent reported 111 XSS findings of which only 10 were real.
+<p align="center">
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-red"></a>
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.23-00ADD8">
+  <img alt="Go tests" src="https://img.shields.io/badge/Go%20tests-514%20passing-brightgreen">
+  <img alt="CLI commands" src="https://img.shields.io/badge/CLI%20commands-31-orange">
+  <a href="https://doi.org/10.5281/zenodo.24779286"><img alt="DOI" src="https://zenodo.org/badge/DOI/10.5281/zenodo.24779286.svg"></a>
+  <a href="https://github.com/juraijmughal378-png/b0la-hunt3r/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/juraijmughal378-png/b0la-hunt3r?style=flat&color=yellow"></a>
+</p>
 
-B0LA-HUNT3R does one thing, deeply:
+<p align="center">
+  <a href="#quickstart"><b>Quickstart</b></a> ·
+  <a href="#what-it-does"><b>What it does</b></a> ·
+  <a href="#calibration"><b>Calibration</b></a> ·
+  <a href="DESIGN.md"><b>Design</b></a> ·
+  <a href="CHANGELOG.md"><b>Changelog</b></a> ·
+  <a href="https://juraijmughal378-png.github.io/juraij-cyber-portfolio/"><b>Author portfolio</b></a>
+</p>
 
-1. You give it **2–3 test accounts that you own** on a target you are authorised to test.
-2. It crawls and records the application **as each identity**, and builds an **ownership map**: which objects belong to which user.
-3. It plants **canary objects** — unique markers owned by one identity.
-4. It replays and mutates requests **across identities** (ID swaps in path, query, body and headers).
-5. A finding is reported **only when a deterministic oracle confirms it**: identity A's session actually received identity B's canary or private data — reproduced on a second clean run.
-6. Every finding ships as a **replayable evidence pack**: the exact requests, responses and a replay script, so anyone can verify it independently.
+> **Project status:** Active development, Dec 2026 → Jan 2027. The identity engine, recorder, ownership map, 31-command CLI, signal inventories and calibration layer are built and tested. The canary + cross-identity replay engine, deterministic oracle and replayable evidence packs are the next core milestones — they are **not claimed as finished**.
 
-The language model proposes. Deterministic code disposes. That is the whole thesis.
+*"Another access-control scanner? Let us guess — it swaps an ID and calls every 200 a finding."*
 
-## Status
+B0LA-HUNT3R is built to reject that shortcut. It records an authorised application as 2–3 owned identities, maps which objects belong to whom, inventories access-control risk signals, calibrates those signals against seeded ground truth, and is designed to report a finding only when deterministic code proves one identity received another identity's private data.
+
+**The model proposes. Deterministic code disposes.**
+
+## Demo
+
+```text
+$ b0la-hunt3r analyze examples/sample-export.json
+
+B0LA-HUNT3R analysis
+  exports: 1 file(s), 9 exchanges
+  identities seen: alice, bob
+
+Ownership map
+  objects: 8
+    alice: 6 objects
+    bob: 2 objects
+
+Access matrix
+  expectations: 8 (allowed 5, denied 3)
+
+Verdicts
+  as_expected: 7
+  inconclusive: 1
+  policy_violation: 1
+```
+
+## Quickstart
+
+Prerequisites: Go 1.23+.
+
+```bash
+git clone https://github.com/juraijmughal378-png/b0la-hunt3r.git
+cd b0la-hunt3r/go
+go build -o b0la-hunt3r ./cmd/b0la-hunt3r
+./b0la-hunt3r analyze ../examples/sample-export.json
+./b0la-hunt3r signals ../examples/sample-export.json
+./b0la-hunt3r calibrate ../labs/calibration/crapi-truth.json ../labs/calibration/crapi-signals.json
+```
+
+Run the test suite:
+
+```bash
+go test ./...
+go vet ./...
+```
+
+The Python implementation remains in the repository as the preserved reference implementation (158 tests).
+
+## What it does
+
+| Layer | Capability |
+|---|---|
+| **Scope guard** | Machine-checked allowlist; out-of-scope targets are refused before traffic |
+| **Identity engine** | Login flows, session refresh, per-identity crawl and recording |
+| **Ownership map** | Object → owner attribution with shared/public and conflict handling |
+| **Access matrix** | Expected allowed/denied access with deterministic verdicts |
+| **Signal inventories** | BOLA, BFLA, workflow, rebinding, second-path, chain-leak, field-visibility and more |
+| **Calibration** | Precision, recall and F1 against seeded lab ground truth |
+| **Reporting** | Human output, JSON signals and SARIF 2.1.0 export |
+| **Proof core — next** | Canaries, cross-identity replay, deterministic oracle, evidence packs |
+
+## Calibration
+
+Signals are scored against labelled development-lab cases. These numbers measure consistency on the seeded labs, not held-out field performance.
+
+| Lab | Cases | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|
+| OWASP crAPI | 7 | 0.714 | 1.000 | 0.833 |
+| OWASP Juice Shop | 2 | 1.000 | 1.000 | 1.000 |
+
+See [`labs/calibration/`](labs/calibration/) for the truth files, observed signals and labelling rules.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Owned identities] --> B[Scope guard]
+    B --> C[Per-identity recorder]
+    C --> D[Ownership map]
+    D --> E[Access matrix]
+    C --> F[Signal inventories]
+    F --> G[Calibration]
+    E --> H[Deterministic oracle]
+    G --> H
+    H --> I[Evidence pack]
+```
+
+The oracle and evidence-pack stages are the designed proof core and remain roadmap work until implemented and verified.
+
+## Guardrails
+
+- **Authorised targets only.** Default scope is local labs: OWASP crAPI and OWASP Juice Shop.
+- **Owned accounts only.** No credential guessing and no third-party accounts.
+- **Secrets stay out of exports.** Auth material, token values and sensitive field values are not printed.
+- **Signals are not findings.** A loud signal is a reason to verify, never proof by itself.
+- **Non-destructive proof design.** Canary objects belong to the test identities themselves.
+
+## Roadmap
+
+| Milestone | Status |
+|---|---|
+| Scope, identities, recorder, ownership map | Built |
+| Signal inventories + unified roll-up | Built |
+| Lab calibration scorecards | Built |
+| Canary objects + cross-identity replay | Next core |
+| Deterministic oracle + clean-run reproduction | Planned |
+| Replayable evidence packs | Planned |
+| crAPI benchmark vs Autorize | Planned |
+| Client-grade report + v1.0 | Planned |
+
+<details>
+<summary><b>Development log — detailed build history</b></summary>
 
 🚧 **In active development** — Dec 2026 → Jan 2027 build. Follow the commits; every day adds working code, not promises.
 
@@ -57,6 +178,8 @@ Progress so far:
 - **Signal calibration** (2026-12-09, multi-AI extra work) — new `calibrate` subcommand: scores observed signals against seeded lab ground truth with overall and per-module TP/FP/FN/TN, precision, recall and F1, verdict mismatches, unlabelled coverage gaps and input SHA-256 hashes. Undefined metrics print `n/a`, conflicting labels are hard errors, and unlabelled signals are excluded rather than silently counted as false positives. Signals are not findings; see `labs/verification/calibrate-2026-12-09.md`. Lab scorecards now live in `labs/calibration/` via `signals --json`: crAPI precision 0.714 / recall 1.000 / F1 0.833 on seven labelled cases, Juice Shop 1.000/1.000/1.000 on two cases; development-lab consistency only, not held-out performance.
 - **Unified signal roll-up** (2026-12-08, fifth extra block) — new `signals` subcommand: every inventory module's non-quiet verdicts in one triage list, loudest first (`--spec` adds shadow + bulk). crAPI: 13 signals, 2 loud. Juice Shop: 3 signals, 1 loud. Signals are not findings; see `labs/verification/signals-2026-12-08.md`.
 
+</details>
+
 ## Command line
 
 ```bash
@@ -93,6 +216,8 @@ b0la-hunt3r chainleak alice.json bob.json   # chained disclosure: IDs disclosed 
 b0la-hunt3r workflow alice.json bob.json   # workflow-context transitions, cross-identity served (signals, not findings)
 b0la-hunt3r rebind alice.json bob.json   # object rebinding: foreign-key references in writes by provenance (signals, not findings)
 b0la-hunt3r signals alice.json bob.json   # unified signal roll-up, loudest first (signals, not findings)
+b0la-hunt3r signals --json alice.json bob.json   # versioned JSON for calibration
+b0la-hunt3r calibrate labs/calibration/crapi-truth.json labs/calibration/crapi-signals.json   # precision / recall / F1
 ```
 
 Try the bundled sample on a fresh clone:
