@@ -1,0 +1,33 @@
+{
+    "cases": [
+        {
+            "expected": "signal",
+            "expected_verdict": "privileged_route_open",
+            "id": "admin-open",
+            "module": "adminpath",
+            "note": "seeded privileged route",
+            "subject": "/api/admin/users"
+        },
+        {
+            "expected": "signal",
+            "id": "admin-missed",
+            "module": "adminpath",
+            "note": "seeded privileged route",
+            "subject": "/api/admin/reports"
+        },
+        {
+            "expected": "quiet",
+            "id": "dashboard-public-role",
+            "module": "fieldvis",
+            "note": "role field is intended for the signed-in user",
+            "subject": "GET /dashboard"
+        },
+        {
+            "expected": "quiet",
+            "id": "profile-quiet",
+            "module": "fieldvis",
+            "subject": "GET /profile"
+        }
+    ],
+    "schema_version": 1
+}

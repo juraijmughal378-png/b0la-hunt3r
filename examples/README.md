@@ -51,6 +51,10 @@ bob's thing 43.
   binds a project only alice was disclosed (served), sends an
   unknown parent reference (served), and is refused a
   workspace binding.
+- `calibrate-truth.json` + `calibrate-signals.json` — the
+  `calibrate` subcommand: seeded ground truth scored against
+  observed signals (one TP, FP, FN and TN, plus one unlabelled
+  coverage gap).
 
 Try:
 

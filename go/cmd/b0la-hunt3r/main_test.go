@@ -1727,3 +1727,33 @@ func TestRebindCommandUsageError(t *testing.T) {
 		t.Fatalf("exit = %d, stderr %q", code, errOut)
 	}
 }
+
+// TestCalibrateCommandScoresFixtures: the bundled truth and
+// signals produce one TP, FP, FN and TN, plus one unlabelled
+// coverage gap.
+func TestCalibrateCommandScoresFixtures(t *testing.T) {
+	code, out, _ := runCLI("calibrate", "../../../examples/calibrate-truth.json", "../../../examples/calibrate-signals.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"truth sha256:",
+		"overall: TP 1, FP 1, FN 1, TN 1, precision 0.500, recall 0.500, F1 0.500",
+		"false positives: 1",
+		"false negatives: 1",
+		"unlabelled signals: 1",
+		"signals are not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestCalibrateCommandUsageError: both files are required.
+func TestCalibrateCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("calibrate")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r calibrate") {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+}

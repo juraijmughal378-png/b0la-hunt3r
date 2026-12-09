@@ -1,0 +1,23 @@
+{
+    "schema_version": 1,
+    "signals": [
+        {
+            "loud": true,
+            "module": "adminpath",
+            "subject": "/api/admin/users",
+            "verdict": "privileged_route_open"
+        },
+        {
+            "loud": true,
+            "module": "fieldvis",
+            "subject": "GET /dashboard",
+            "verdict": "sensitive_fields_exposed"
+        },
+        {
+            "loud": true,
+            "module": "rebind",
+            "subject": "POST /orders owner_id",
+            "verdict": "rebind_cross_identity_served"
+        }
+    ]
+}

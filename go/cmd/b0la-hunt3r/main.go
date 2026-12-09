@@ -94,6 +94,10 @@
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
+//	calibrate <truth.json> <signals.json>
+//	                           score signals against seeded
+//	                           lab ground truth (precision,
+//	                           recall, F1; signals only)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -102,6 +106,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -115,6 +121,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
@@ -229,6 +236,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdRebind(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
+		case "calibrate":
+			return cmdCalibrate(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -289,6 +298,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1833,6 +1843,94 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "  note: signals are not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
+}
+
+// cmdCalibrate scores observed signals against seeded lab
+// ground truth (see internal/calibrate). It prints a
+// deterministic calibration attestation with input hashes,
+// overall and per-module precision/recall/F1, false
+// positives, false negatives, verdict mismatches and
+// unlabelled coverage gaps. Signals are not findings.
+func cmdCalibrate(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r calibrate <truth.json> <signals.json>"
+	if len(argv) != 2 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	truthData, err := os.ReadFile(argv[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot read ground truth %s: %v\n", argv[0], err)
+		return 2
+	}
+	signalsData, err := os.ReadFile(argv[1])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot read signals %s: %v\n", argv[1], err)
+		return 2
+	}
+	cases, err := calibrate.ParseTruth(truthData)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	observed, err := calibrate.ParseSignals(signalsData)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	report, err := calibrate.Analyze(cases, observed)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	truthHash := sha256.Sum256(truthData)
+	signalsHash := sha256.Sum256(signalsData)
+	fmt.Fprintln(stdout, "Signal calibration")
+	fmt.Fprintf(stdout, "  truth sha256: %s\n", hex.EncodeToString(truthHash[:]))
+	fmt.Fprintf(stdout, "  signals sha256: %s\n", hex.EncodeToString(signalsHash[:]))
+	fmt.Fprintf(stdout, "  duplicate cases ignored: %d\n", report.DuplicateCases)
+	fmt.Fprintf(stdout, "  duplicate signals ignored: %d\n", report.DuplicateSignals)
+	printMetrics := func(label string, m calibrate.Metrics) {
+		fmt.Fprintf(stdout, "  %s: TP %d, FP %d, FN %d, TN %d, precision %s, recall %s, F1 %s",
+			label, m.TruePositives, m.FalsePositives, m.FalseNegatives, m.TrueNegatives,
+			formatMetric(m.Precision), formatMetric(m.Recall), formatMetric(m.F1))
+		if m.HighNoise {
+			fmt.Fprint(stdout, " [high noise]")
+		}
+		fmt.Fprintln(stdout)
+	}
+	printMetrics("overall", report.Overall)
+	for _, module := range report.Modules {
+		printMetrics(module.Module, module.Metrics)
+	}
+	printEntries := func(label string, entries []calibrate.Entry) {
+		fmt.Fprintf(stdout, "  %s: %d\n", label, len(entries))
+		for _, e := range entries {
+			fmt.Fprintf(stdout, "    [%s] %s", e.Module, e.Subject)
+			if e.Verdict != "" {
+				fmt.Fprintf(stdout, " %s", e.Verdict)
+			}
+			if e.CaseID != "" {
+				fmt.Fprintf(stdout, " (case %s)", e.CaseID)
+			}
+			if e.Detail != "" {
+				fmt.Fprintf(stdout, " — %s", e.Detail)
+			}
+			fmt.Fprintln(stdout)
+		}
+	}
+	printEntries("false positives", report.FalsePositives)
+	printEntries("false negatives", report.FalseNegatives)
+	printEntries("verdict mismatches", report.VerdictMismatches)
+	printEntries("unlabelled signals", report.Unlabelled)
+	fmt.Fprintln(stdout, "  note: calibration scores signals against seeded truth; signals are not findings")
+	return 0
+}
+
+func formatMetric(value *float64) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.FormatFloat(*value, 'f', 3, 64)
 }
 
 func joinOrNone(values []string) string {
