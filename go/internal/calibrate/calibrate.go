@@ -1,0 +1,351 @@
+// Package calibrate scores B0LA-HUNT3R signals against
+// seeded lab ground truth.
+//
+// The multi-AI review on 2026-12-09 identified the same
+// gap from two independent models: the tool has breadth
+// of signals but no trusted proof surface. Before Week 3
+// replay work, the existing signals need calibration.
+// This package is that offline scorecard. It compares
+// labelled ground-truth cases with observed signals and
+// reports true positives, false positives, false
+// negatives, true negatives, precision, recall and F1,
+// overall and per module.
+//
+// Signals are signals, not findings. A true positive here
+// means only that a signal matched a seeded case that was
+// expected to signal. It does not confirm a vulnerability.
+// Observed signals with no ground-truth case are reported
+// as unlabelled coverage gaps and excluded from the
+// confusion matrix, because incomplete truth must not be
+// silently treated as a false positive.
+//
+// Guardrails: pure and offline, JSON inputs only, no
+// network I/O, deterministic sorted output, inputs never
+// mutated. Conflicting labels are hard errors rather than
+// order-dependent guesses.
+package calibrate
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+const SchemaVersion = 1
+
+const (
+	ExpectedSignal = "signal"
+	ExpectedQuiet  = "quiet"
+)
+
+// Case is one seeded ground-truth label.
+type Case struct {
+	ID              string `json:"id"`
+	Module          string `json:"module"`
+	Subject         string `json:"subject"`
+	Expected        string `json:"expected"`
+	ExpectedVerdict string `json:"expected_verdict,omitempty"`
+	Note            string `json:"note,omitempty"`
+}
+
+// Signal is one observed non-quiet signal.
+type Signal struct {
+	Module  string `json:"module"`
+	Verdict string `json:"verdict"`
+	Subject string `json:"subject"`
+	Loud    *bool  `json:"loud"`
+}
+
+// TruthFile is the versioned ground-truth envelope.
+type TruthFile struct {
+	SchemaVersion int    `json:"schema_version"`
+	Cases         []Case `json:"cases"`
+}
+
+// SignalsFile is the versioned observed-signal envelope.
+type SignalsFile struct {
+	SchemaVersion int      `json:"schema_version"`
+	Signals       []Signal `json:"signals"`
+}
+
+// Metrics is one confusion matrix and its derived scores.
+// Precision, Recall and F1 are nil when undefined.
+type Metrics struct {
+	TruePositives  int
+	FalsePositives int
+	FalseNegatives int
+	TrueNegatives  int
+	Precision      *float64
+	Recall         *float64
+	F1             *float64
+	HighNoise      bool
+}
+
+// ModuleReport is the scorecard for one module.
+type ModuleReport struct {
+	Module  string
+	Metrics Metrics
+}
+
+// Entry identifies one scored or unlabelled item.
+type Entry struct {
+	CaseID  string
+	Module  string
+	Subject string
+	Verdict string
+	Detail  string
+}
+
+// Report is the complete calibration result.
+type Report struct {
+	Overall           Metrics
+	Modules           []ModuleReport
+	FalsePositives    []Entry
+	FalseNegatives    []Entry
+	VerdictMismatches []Entry
+	Unlabelled        []Entry
+	DuplicateCases    int
+	DuplicateSignals  int
+}
+
+type key struct {
+	module  string
+	subject string
+}
+
+func decodeStrict(data []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("trailing JSON value")
+		}
+		return err
+	}
+	return nil
+}
+
+// ParseTruth parses and validates a ground-truth file.
+func ParseTruth(data []byte) ([]Case, error) {
+	var file TruthFile
+	if err := decodeStrict(data, &file); err != nil {
+		return nil, fmt.Errorf("parse ground truth: %w", err)
+	}
+	if file.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("unsupported ground-truth schema_version %d", file.SchemaVersion)
+	}
+	if file.Cases == nil {
+		return nil, fmt.Errorf("ground truth cases must be an array")
+	}
+	return file.Cases, nil
+}
+
+// ParseSignals parses and validates an observed-signal file.
+func ParseSignals(data []byte) ([]Signal, error) {
+	var file SignalsFile
+	if err := decodeStrict(data, &file); err != nil {
+		return nil, fmt.Errorf("parse signals: %w", err)
+	}
+	if file.SchemaVersion != SchemaVersion {
+		return nil, fmt.Errorf("unsupported signals schema_version %d", file.SchemaVersion)
+	}
+	if file.Signals == nil {
+		return nil, fmt.Errorf("signals must be an array")
+	}
+	return file.Signals, nil
+}
+
+func normaliseCase(c Case) (Case, error) {
+	c.ID = strings.TrimSpace(c.ID)
+	c.Module = strings.TrimSpace(c.Module)
+	c.Subject = strings.TrimSpace(c.Subject)
+	c.Expected = strings.TrimSpace(c.Expected)
+	c.ExpectedVerdict = strings.TrimSpace(c.ExpectedVerdict)
+	c.Note = strings.TrimSpace(c.Note)
+	if c.ID == "" || c.Module == "" || c.Subject == "" {
+		return Case{}, fmt.Errorf("ground-truth case requires id, module and subject")
+	}
+	if c.Expected != ExpectedSignal && c.Expected != ExpectedQuiet {
+		return Case{}, fmt.Errorf("case %s has invalid expected %q", c.ID, c.Expected)
+	}
+	return c, nil
+}
+
+func normaliseSignal(s Signal) (Signal, error) {
+	s.Module = strings.TrimSpace(s.Module)
+	s.Verdict = strings.TrimSpace(s.Verdict)
+	s.Subject = strings.TrimSpace(s.Subject)
+	if s.Module == "" || s.Verdict == "" || s.Subject == "" {
+		return Signal{}, fmt.Errorf("observed signal requires module, verdict and subject")
+	}
+	if s.Loud == nil {
+		return Signal{}, fmt.Errorf("observed signal %s %s requires loud", s.Module, s.Subject)
+	}
+	return s, nil
+}
+
+func finishMetrics(m *Metrics) {
+	if m.TruePositives+m.FalsePositives > 0 {
+		value := float64(m.TruePositives) / float64(m.TruePositives+m.FalsePositives)
+		m.Precision = &value
+	}
+	if m.TruePositives+m.FalseNegatives > 0 {
+		value := float64(m.TruePositives) / float64(m.TruePositives+m.FalseNegatives)
+		m.Recall = &value
+	}
+	if m.Precision != nil && m.Recall != nil {
+		if *m.Precision+*m.Recall == 0 {
+			value := 0.0
+			m.F1 = &value
+		} else {
+			value := 2 * (*m.Precision) * (*m.Recall) / (*m.Precision + *m.Recall)
+			m.F1 = &value
+		}
+	}
+	m.HighNoise = m.FalsePositives > m.TruePositives
+}
+
+func sortEntries(entries []Entry) {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Module != entries[j].Module {
+			return entries[i].Module < entries[j].Module
+		}
+		if entries[i].Subject != entries[j].Subject {
+			return entries[i].Subject < entries[j].Subject
+		}
+		if entries[i].CaseID != entries[j].CaseID {
+			return entries[i].CaseID < entries[j].CaseID
+		}
+		return entries[i].Verdict < entries[j].Verdict
+	})
+}
+
+// Analyze scores observed signals against ground truth.
+// Matching is exact on module+subject after trimming
+// surrounding whitespace. Case sensitivity is preserved.
+func Analyze(cases []Case, signals []Signal) (Report, error) {
+	report := Report{
+		Modules:           []ModuleReport{},
+		FalsePositives:    []Entry{},
+		FalseNegatives:    []Entry{},
+		VerdictMismatches: []Entry{},
+		Unlabelled:        []Entry{},
+	}
+
+	truthByKey := map[key]Case{}
+	truthByID := map[string]Case{}
+	for _, raw := range cases {
+		c, err := normaliseCase(raw)
+		if err != nil {
+			return Report{}, err
+		}
+		if previous, ok := truthByID[c.ID]; ok {
+			if previous == c {
+				report.DuplicateCases++
+				continue
+			}
+			return Report{}, fmt.Errorf("ground-truth id %s is reused with different content", c.ID)
+		}
+		k := key{c.Module, c.Subject}
+		if previous, ok := truthByKey[k]; ok {
+			if previous.Expected != c.Expected || previous.ExpectedVerdict != c.ExpectedVerdict {
+				return Report{}, fmt.Errorf("conflicting ground truth for %s %s", c.Module, c.Subject)
+			}
+			report.DuplicateCases++
+			truthByID[c.ID] = c
+			continue
+		}
+		truthByID[c.ID] = c
+		truthByKey[k] = c
+	}
+
+	observedByKey := map[key]Signal{}
+	for _, raw := range signals {
+		s, err := normaliseSignal(raw)
+		if err != nil {
+			return Report{}, err
+		}
+		k := key{s.Module, s.Subject}
+		if previous, ok := observedByKey[k]; ok {
+			if previous.Verdict == s.Verdict && *previous.Loud == *s.Loud {
+				report.DuplicateSignals++
+				continue
+			}
+			return Report{}, fmt.Errorf("conflicting observed signals for %s %s", s.Module, s.Subject)
+		}
+		observedByKey[k] = s
+	}
+
+	metricsByModule := map[string]*Metrics{}
+	metricsFor := func(module string) *Metrics {
+		if metricsByModule[module] == nil {
+			metricsByModule[module] = &Metrics{}
+		}
+		return metricsByModule[module]
+	}
+
+	for k, c := range truthByKey {
+		observed, found := observedByKey[k]
+		moduleMetrics := metricsFor(c.Module)
+		switch {
+		case c.Expected == ExpectedSignal && found:
+			report.Overall.TruePositives++
+			moduleMetrics.TruePositives++
+			if c.ExpectedVerdict != "" && c.ExpectedVerdict != observed.Verdict {
+				report.VerdictMismatches = append(report.VerdictMismatches, Entry{
+					CaseID: c.ID, Module: c.Module, Subject: c.Subject, Verdict: observed.Verdict,
+					Detail: "expected verdict " + c.ExpectedVerdict,
+				})
+			}
+		case c.Expected == ExpectedSignal && !found:
+			report.Overall.FalseNegatives++
+			moduleMetrics.FalseNegatives++
+			report.FalseNegatives = append(report.FalseNegatives, Entry{
+				CaseID: c.ID, Module: c.Module, Subject: c.Subject, Detail: c.Note,
+			})
+		case c.Expected == ExpectedQuiet && found:
+			report.Overall.FalsePositives++
+			moduleMetrics.FalsePositives++
+			report.FalsePositives = append(report.FalsePositives, Entry{
+				CaseID: c.ID, Module: c.Module, Subject: c.Subject, Verdict: observed.Verdict, Detail: c.Note,
+			})
+		default:
+			report.Overall.TrueNegatives++
+			moduleMetrics.TrueNegatives++
+		}
+	}
+
+	for k, s := range observedByKey {
+		if _, labelled := truthByKey[k]; !labelled {
+			metricsFor(s.Module)
+			report.Unlabelled = append(report.Unlabelled, Entry{
+				Module: s.Module, Subject: s.Subject, Verdict: s.Verdict,
+				Detail: "no ground-truth case; excluded from confusion matrix",
+			})
+		}
+	}
+
+	finishMetrics(&report.Overall)
+	modules := make([]string, 0, len(metricsByModule))
+	for module := range metricsByModule {
+		modules = append(modules, module)
+	}
+	sort.Strings(modules)
+	for _, module := range modules {
+		metrics := metricsByModule[module]
+		finishMetrics(metrics)
+		report.Modules = append(report.Modules, ModuleReport{Module: module, Metrics: *metrics})
+	}
+	sortEntries(report.FalsePositives)
+	sortEntries(report.FalseNegatives)
+	sortEntries(report.VerdictMismatches)
+	sortEntries(report.Unlabelled)
+	return report, nil
+}
