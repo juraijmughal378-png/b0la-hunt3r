@@ -43,6 +43,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
@@ -55,6 +56,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
 
@@ -143,6 +145,22 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("methodmix", e.Verdict, e.Template, e.Detail(), true)
 		case methodmix.VerdictOpen:
 			add("methodmix", e.Verdict, e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range chainleak.Analyze(exchanges) {
+		switch e.Verdict {
+		case chainleak.VerdictServed:
+			add("chainleak", e.Verdict, e.Template, e.Detail(), true)
+		case chainleak.VerdictInconclusive:
+			add("chainleak", e.Verdict, e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range workflow.Analyze(exchanges) {
+		switch e.Verdict {
+		case workflow.VerdictCrossServed:
+			add("workflow", e.Verdict, e.Template, e.Detail(), true)
+		case workflow.VerdictServed:
+			add("workflow", e.Verdict, e.Template, e.Detail(), false)
 		}
 	}
 	for _, a := range existoracle.Analyze(exchanges) {
