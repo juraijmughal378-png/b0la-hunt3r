@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-09 (extra session) — Object-rebinding inventory (Go)
+
+- **Object-rebinding inventory (new `internal/rebind`
+  package + `rebind` subcommand):** the remaining named
+  family from the 84-report BOLA taxonomy. Inventories
+  named foreign-key references sent in state-changing
+  requests, split by disclosure provenance
+  (cross-identity / unknown) and outcome (served /
+  inconclusive / refused). Strong values only, counted and
+  never printed; own/shared disclosures omitted. Joined
+  the `signals` roll-up.
+- Lab verification — see
+  `labs/verification/rebind-2026-12-09.md`: 0 entries on
+  crAPI and Juice Shop recordings, signals unchanged
+  (crAPI 14/3 loud, Juice Shop 3/1). Honest negative;
+  verdicts proven on the bundled fixture.
+  11 package tests + 2 CLI tests. Go suite: **496 tests
+  passing** (was 483), `go vet` clean, race clean on
+  rebind + signals + CLI. Python untouched at 158.
+  CLI subcommands: 30.
+
 ## 2026-12-09 — Chained-disclosure + workflow-context inventories (Go)
 
 - **Chained-disclosure inventory (new `internal/chainleak`
