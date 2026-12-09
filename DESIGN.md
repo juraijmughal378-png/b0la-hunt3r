@@ -2030,6 +2030,28 @@ commands and merge output by eye.
   artefact), Juice Shop 0; workflow 0 templates on both labs
   (honest negative). Signals: crAPI 14/3 loud, Juice 3/1.
 
+### `internal/rebind` — object-rebinding inventory (Go-first, extra, built 2026-12-09)
+
+- Research steering (2026-12-09 extra note): Object
+  Rebinding was the remaining named family in the 84-report
+  taxonomy after chainleak/workflow. A write can authorise
+  the path object while accepting a body/query foreign key
+  after checking only existence, attaching another account's
+  object or moving the caller's object across a boundary.
+- `rebind` inventories named reference fields in
+  state-changing requests only. Strong values only; values
+  counted, never printed. Provenance is disclosure in
+  earlier 2xx responses: cross-identity (disclosed to
+  another identity, never the caller), unknown provenance,
+  or own/shared (omitted). Verdicts split served /
+  inconclusive / refused within cross and unknown classes.
+- CLI: `rebind <export.json> [...]`; joined `signals`
+  (cross served = loud; cross inconclusive and unknown
+  served = non-loud).
+- Lab verification: `labs/verification/rebind-2026-12-09.md`
+  — 0 entries on both labs, signals unchanged (crAPI 14/3
+  loud, Juice 3/1). Honest negative; fixture proves shapes.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
