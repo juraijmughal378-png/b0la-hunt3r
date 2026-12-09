@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#160b12"/><stop offset=".55" stop-color="#0b0f16"/><stop offset="1" stop-color="#241005"/></linearGradient><linearGradient id="r" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#ff2a2a"/><stop offset="1" stop-color="#ffb86b"/></linearGradient></defs>
+<rect width="1280" height="360" fill="url(#g)"/>
+<circle cx="205" cy="170" r="96" fill="none" stroke="#ff2a2a" stroke-width="5" opacity=".9"/>
+<circle cx="205" cy="170" r="58" fill="none" stroke="#ffb86b" stroke-width="3" opacity=".8"/>
+<path d="M205 42v62M205 236v62M77 170h62M271 170h62" stroke="#ff2a2a" stroke-width="6" stroke-linecap="round"/>
+<circle cx="205" cy="170" r="17" fill="#ff2a2a"/>
+<path d="M176 205c18-30 40-30 58 0-18 12-40 12-58 0z" fill="#0b0f16" stroke="#ffb86b" stroke-width="4"/>
+<text x="360" y="172" font-family="Arial Black,Arial,sans-serif" font-size="92" font-weight="900" font-style="italic" letter-spacing="-3" fill="url(#r)">B0LA-HUNT3R</text>
+<text x="366" y="228" font-family="Consolas,monospace" font-size="27" letter-spacing="5" fill="#f5efe3">PROOF BEFORE FINDINGS</text>
+<text x="366" y="272" font-family="Arial,sans-serif" font-size="22" fill="#b8aec0">Verification-first BOLA / access-control testing</text>
+</svg>
