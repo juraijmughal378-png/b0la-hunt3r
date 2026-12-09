@@ -41,6 +41,13 @@ bob's thing 43.
 - `methodmix-sample-export.json` — the `methodmix` subcommand:
   HEAD succeeding where GET was refused, an open OPTIONS.
 
+- `chainleak-sample-export.json` — the `chainleak` subcommand: bob
+  using a vehicle UUID only alice was disclosed (served), and an
+  order ID only alice was disclosed (refused).
+- `workflow-sample-export.json` — the `workflow` subcommand: the
+  same order cancelled by both identities, a single-identity
+  approve, a refused refund.
+
 Try:
 
 ```bash
