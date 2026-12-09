@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-09 (multi-AI extra work) — Signal calibration (Go)
+
+- **Signal calibration (new `internal/calibrate` package +
+  `calibrate` subcommand):** scores observed signals against
+  seeded lab ground truth. Versioned strict JSON envelopes,
+  exact module+subject matching, deterministic deduplication,
+  hard errors on conflicting labels, overall and per-module
+  TP/FP/FN/TN with precision/recall/F1 (`n/a` when undefined),
+  verdict mismatches, high-noise flags, unlabelled coverage
+  gaps excluded from the confusion matrix, and input SHA-256
+  hashes in the report. Design reviewed with Gemini and an
+  OpenRouter free model; Claude, OpenAI and DeepSeek were
+  attempted but had insufficient credit/balance.
+- Verification — see `labs/verification/calibrate-2026-12-09.md`:
+  bundled fixture scores TP 1, FP 1, FN 1, TN 1,
+  precision/recall/F1 0.500, one unlabelled signal.
+  14 package tests + 2 CLI tests. Go suite: **512 tests
+  passing** (was 496), `go vet` clean, race clean on
+  calibrate + CLI. Python untouched at 158.
+  CLI subcommands: 31.
+
 ## 2026-12-09 (extra session) — Object-rebinding inventory (Go)
 
 - **Object-rebinding inventory (new `internal/rebind`

@@ -2052,6 +2052,33 @@ commands and merge output by eye.
   — 0 entries on both labs, signals unchanged (crAPI 14/3
   loud, Juice 3/1). Honest negative; fixture proves shapes.
 
+### `internal/calibrate` — signal calibration (Go-first, multi-AI extra, built 2026-12-09)
+
+- Research steering (2026-12-09 multi-AI panel): Gemini and
+  an OpenRouter free model independently identified signal
+  calibration/proof readiness as the highest-value work
+  before Week 3. Claude, OpenAI and DeepSeek were attempted
+  but had insufficient credit/balance.
+- `calibrate` scores observed signals against seeded lab
+  ground truth from versioned strict JSON envelopes. Matching
+  is exact on module+subject after trimming whitespace;
+  case sensitivity is preserved. Identical duplicates are
+  deduplicated and counted; conflicting truth or observed
+  signals are hard errors.
+- Output is overall and per-module TP/FP/FN/TN, precision,
+  recall and F1. Undefined metrics are `n/a`, never zero.
+  Verdict mismatches are reported separately while still
+  counting as true positives in v1. Modules with FP > TP
+  are flagged high noise. Observed signals without a truth
+  case are unlabelled coverage gaps, excluded from the
+  confusion matrix rather than silently counted as false
+  positives. Input SHA-256 hashes make the report a
+  reproducible calibration attestation.
+- CLI: `calibrate <truth.json> <signals.json>`.
+- Verification: `labs/verification/calibrate-2026-12-09.md`
+  — bundled fixture TP/FP/FN/TN 1/1/1/1,
+  precision/recall/F1 0.500, one unlabelled signal.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not
