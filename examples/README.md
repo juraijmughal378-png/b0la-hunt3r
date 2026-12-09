@@ -47,6 +47,10 @@ bob's thing 43.
 - `workflow-sample-export.json` — the `workflow` subcommand: the
   same order cancelled by both identities, a single-identity
   approve, a refused refund.
+- `rebind-sample-export.json` — the `rebind` subcommand: bob
+  binds a project only alice was disclosed (served), sends an
+  unknown parent reference (served), and is refused a
+  workspace binding.
 
 Try:
 
