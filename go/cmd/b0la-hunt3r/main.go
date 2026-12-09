@@ -87,6 +87,9 @@
 //	                           state-transition action routes,
 //	                           cross-identity transitions
 //	                           (signals only)
+//	rebind <export.json> [...]     object-rebinding inventory:
+//	                           foreign-key references sent
+//	                           in writes (signals only)
 //	signals [--spec <spec.json>] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
@@ -128,6 +131,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
@@ -221,6 +225,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdChainleak(argv[1:], stdout, stderr)
 		case "workflow":
 			return cmdWorkflow(argv[1:], stdout, stderr)
+		case "rebind":
+			return cmdRebind(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -281,6 +287,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r methodmix <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r chainleak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -1703,6 +1710,59 @@ func cmdWorkflow(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no state-transition route was observed")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdRebind runs the object-rebinding inventory over
+// recorded exports (see internal/rebind): named foreign-key
+// references sent in state-changing requests, split by
+// disclosure provenance. Signals only, never findings.
+func cmdRebind(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r rebind <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := rebind.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Object-rebinding inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  rebinding entries: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		rebind.VerdictCrossServed,
+		rebind.VerdictCrossInconclusive,
+		rebind.VerdictUnknownServed,
+		rebind.VerdictUnknownInconc,
+		rebind.VerdictCrossRefused,
+		rebind.VerdictUnknownRefused,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		source := e.SourceIdentity
+		if source == "" {
+			source = "unknown"
+		}
+		fmt.Fprintf(stdout, "  %s %s [%s] (field %s, %s, %s -> %s, hits: %d, served: %d, refused: %d, values: %d)\n",
+			e.Method, e.Template, e.Verdict, e.Field, e.Location, source, e.UsingIdentity, e.Hits, e.Served, e.Refused, e.DistinctValues)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no cross-identity or unknown-provenance reference binding was observed")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0

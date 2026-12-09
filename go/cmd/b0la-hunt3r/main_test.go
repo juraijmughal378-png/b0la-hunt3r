@@ -1693,3 +1693,37 @@ func TestWorkflowCommandUsageError(t *testing.T) {
 		t.Fatalf("exit = %d, stderr %q", code, errOut)
 	}
 }
+
+// TestRebindCommandFlagsSampleFixture: bob binds a project
+// only alice was disclosed (served), sends an unknown parent
+// reference (served), and is refused a workspace binding.
+func TestRebindCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("rebind", "../../../examples/rebind-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"rebinding entries: 3",
+		"rebind_cross_identity_served: 1",
+		"rebind_unknown_provenance_served: 1",
+		"rebind_cross_identity_refused: 1",
+		"PATCH /api/documents/{id} [rebind_cross_identity_served]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "209f5b8b") {
+		t.Fatalf("stdout must never print identifier values:\n%s", out)
+	}
+}
+
+// TestRebindCommandUsageError: no exports is a usage error.
+func TestRebindCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("rebind")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r rebind") {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+}

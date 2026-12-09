@@ -51,6 +51,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
@@ -161,6 +162,14 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("workflow", e.Verdict, e.Template, e.Detail(), true)
 		case workflow.VerdictServed:
 			add("workflow", e.Verdict, e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range rebind.Analyze(exchanges) {
+		switch e.Verdict {
+		case rebind.VerdictCrossServed:
+			add("rebind", e.Verdict, e.Method+" "+e.Template+" "+e.Field, e.Detail(), true)
+		case rebind.VerdictCrossInconclusive, rebind.VerdictUnknownServed:
+			add("rebind", e.Verdict, e.Method+" "+e.Template+" "+e.Field, e.Detail(), false)
 		}
 	}
 	for _, a := range existoracle.Analyze(exchanges) {
