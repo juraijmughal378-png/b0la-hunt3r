@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-09 — Chained-disclosure + workflow-context inventories (Go)
+
+- **Chained-disclosure inventory (new `internal/chainleak`
+  package + `chainleak` subcommand):** the Chained Disclosure
+  family from the 84-report BOLA taxonomy — the identifier is
+  harvested from an earlier response, not guessed. Tracks
+  strong identifier values disclosed in id-like fields of 2xx
+  responses and flags later use by an identity never
+  disclosed the value; verdicts served / inconclusive /
+  refused. Values are never printed (opaque path segments
+  collapse to `{id}`; a first lab run leaked one into the
+  template and was fixed with a regression test).
+- **Workflow-context inventory (new `internal/workflow`
+  package + `workflow` subcommand):** state-transition action
+  routes (POST /orders/{id}/cancel and kin) that verb-based
+  actionlevel misses; verdicts cross-identity served /
+  served / refused-only.
+- Both joined the `signals` roll-up. Lab verification — see
+  `labs/verification/chainleak-workflow-2026-12-09.md`: crAPI
+  1 chained entry (public community post, documented
+  artefact), Juice Shop 0; workflow 0 templates on both labs
+  (honest negative, verdicts proven on the bundled fixture).
+  Signals now crAPI 14 (3 loud), Juice Shop 3 (1 loud).
+  11 + 9 package tests + 4 CLI tests. Go suite: **483 tests
+  passing** (was 459), `go vet` clean, race clean on the new
+  packages + signals + CLI. Python suite untouched at 158.
+  CLI subcommands: 29.
+
 ## 2026-12-08 (fifth extra block) — Unified signal roll-up (Go)
 
 - **Unified signal roll-up (new `internal/signals` package
