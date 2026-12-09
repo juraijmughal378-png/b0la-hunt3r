@@ -1626,3 +1626,70 @@ func TestSignalsCommandUsageError(t *testing.T) {
 		t.Fatalf("stderr missing usage:\n%s", errOut)
 	}
 }
+
+// TestChainleakCommandFlagsSampleFixture: the bundled
+// chainleak export carries bob using a vehicle UUID only
+// alice was disclosed (served) and an order ID only alice
+// was disclosed (refused).
+func TestChainleakCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("chainleak", "../../../examples/chainleak-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"chained entries: 2",
+		"chained_disclosure_served: 1",
+		"chained_disclosure_refused: 1",
+		"/api/vehicle/{id}/location [chained_disclosure_served]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "209f5b8b") {
+		t.Fatalf("stdout must never print identifier values:\n%s", out)
+	}
+}
+
+// TestChainleakCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestChainleakCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("chainleak")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r chainleak") {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+}
+
+// TestWorkflowCommandFlagsSampleFixture: the bundled
+// workflow export carries the same order cancelled by both
+// identities, a single-identity approve and a refused refund.
+func TestWorkflowCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("workflow", "../../../examples/workflow-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"transition templates: 3",
+		"transition_cross_identity_served: 1",
+		"transition_served: 1",
+		"transition_refused_only: 1",
+		"/api/orders/{id}/cancel [transition_cross_identity_served]",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestWorkflowCommandUsageError: no exports is a usage
+// error, exit 2.
+func TestWorkflowCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("workflow")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r workflow") {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+}
