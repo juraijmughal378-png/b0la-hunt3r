@@ -1987,3 +1987,42 @@ func TestSignalsHTMLCalibrationSection(t *testing.T) {
 		t.Fatalf("bad calibration spec exit = %d, want 2", code)
 	}
 }
+
+func TestUploadCommand(t *testing.T) {
+	code, out, _ := runCLI("upload", "../../../examples/upload-sample-export.json")
+	if code != 0 || !strings.Contains(out, "executable_upload_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "shell.php") {
+		t.Fatalf("filename leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("upload"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestLoginThrottleCommand(t *testing.T) {
+	code, out, _ := runCLI("login-throttle", "../../../examples/loginthrottle-sample-export.json")
+	if code != 0 || !strings.Contains(out, "no_throttle_observed") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "wrong") {
+		t.Fatalf("credential leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("login-throttle"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSSRFCommand(t *testing.T) {
+	code, out, _ := runCLI("ssrf", "../../../examples/ssrf-sample-export.json")
+	if code != 0 || !strings.Contains(out, "metadata_endpoint_referenced") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "169.254") {
+		t.Fatalf("destination value leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("ssrf"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
