@@ -44,6 +44,8 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
@@ -65,6 +67,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
 
@@ -250,6 +253,25 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), true)
 		case ssrf.VerdictURLParamServed:
 			add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), false)
+		}
+	}
+	for _, e := range debugpath.Analyze(exchanges) {
+		if e.Verdict == debugpath.VerdictServed {
+			add("debugpath", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range xxe.Analyze(exchanges) {
+		switch e.Verdict {
+		case xxe.VerdictExternalEntityServed, xxe.VerdictDeserializationMarkerServed:
+			add("xxe", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range corspreflight.Analyze(exchanges) {
+		switch e.Verdict {
+		case corspreflight.VerdictOriginParamReflected:
+			add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case corspreflight.VerdictPreflightServedMultiIdentity:
+			add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
