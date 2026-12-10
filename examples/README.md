@@ -77,3 +77,9 @@ alice's thing 42 content).
 - `graphql-sample-export.json` — the `graphql` subcommand:
   the same user ID served to alice and bob, answered
   introspection, one quiet mutation.
+- `websocket-sample-export.json` — the `websocket`
+  subcommand: token in a wss URL served to two identities,
+  one plaintext ws endpoint.
+- `recovery-sample-export.json` — the `recovery`
+  subcommand: forgot-password enumeration split (200 vs
+  404) and a reset token in the URL.
