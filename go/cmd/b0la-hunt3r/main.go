@@ -90,6 +90,10 @@
 //	rebind <export.json> [...]     object-rebinding inventory:
 //	                           foreign-key references sent
 //	                           in writes (signals only)
+//	graphql <export.json> [...]    GraphQL access-control
+//	                           inventory: operations, root
+//	                           fields, cross-identity object
+//	                           IDs, introspection (signals only)
 //	signals [--spec <spec.json>] [--json] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
@@ -133,6 +137,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
@@ -235,6 +240,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdWorkflow(argv[1:], stdout, stderr)
 		case "rebind":
 			return cmdRebind(argv[1:], stdout, stderr)
+		case "graphql":
+			return cmdGraphql(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
 		case "calibrate":
@@ -298,6 +305,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r chainleak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
@@ -1779,6 +1787,57 @@ func cmdRebind(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// cmdGraphql runs the GraphQL access-control inventory over
+// recorded exports (see internal/graphql): operations, root
+// fields, cross-identity object-ID values, introspection and
+// sensitive-field selection. Signals only, never findings.
+func cmdGraphql(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r graphql <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := graphql.Analyze(exchanges)
+	fmt.Fprintln(stdout, "GraphQL access-control inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  GraphQL root fields: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		graphql.VerdictCrossIDServed,
+		graphql.VerdictIntrospectionServed,
+		graphql.VerdictSensitiveServed,
+		graphql.VerdictMutationMulti,
+		graphql.VerdictServed,
+		graphql.VerdictInconclusive,
+		graphql.VerdictRefusedOnly,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (%s, identities: %s, hits: %d, served: %d, refused: %d, inconclusive: %d)\n",
+			e.Operation, e.RootField, e.Verdict, e.Endpoint,
+			strings.Join(e.Identities, ","), e.Hits, e.Served, e.Refused, e.Inconclusive)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no GraphQL operations were observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings \u2014 the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
 // cmdSignals runs the unified signal roll-up over recorded
 // exports (see internal/signals): every inventory module's
 // non-quiet verdicts in one list, loudest first. The
@@ -1871,6 +1930,7 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "  %s [%s] %s %s\n", marker, s.Module, s.Subject, s.Verdict)
 		fmt.Fprintf(stdout, "      %s\n", s.Detail)
+		fmt.Fprintf(stdout, "      fix if confirmed: %s\n", signals.Remediation(s.Module, s.Verdict))
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: every inventory was quiet on these recordings")
