@@ -1885,3 +1885,23 @@ func TestSignalsSarifExport(t *testing.T) {
 		t.Fatalf("secret leaked into SARIF:\n%s", data)
 	}
 }
+
+func TestSignalsMarkdownReport(t *testing.T) {
+	path := t.TempDir() + "/report.md"
+	code, _, _ := runCLI("signals", "--md", path, "../../../examples/safetypolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"triage report", "Signals are not findings", "secret_in_url"} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("report missing %q:\n%s", want, data)
+		}
+	}
+	if strings.Contains(string(data), "example-secret-value") {
+		t.Fatalf("secret leaked into report:\n%s", data)
+	}
+}
