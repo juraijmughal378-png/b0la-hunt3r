@@ -15,6 +15,20 @@
             "module": "secondpath",
             "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
             "subject": "GET /api/Addresss/{id}"
+        },
+        {
+            "expected": "quiet",
+            "id": "juice-safetypolicy-no-secret-in-url",
+            "module": "safetypolicy",
+            "note": "Provenance: absence true negative \u2014 2026-12-10 safety-policy audit found 0 signals on these recordings; whoami was recorded without a token parameter.",
+            "subject": "GET /rest/user/whoami ?token"
+        },
+        {
+            "expected": "quiet",
+            "id": "juice-graphql-no-operations",
+            "module": "graphql",
+            "note": "Provenance: absence true negative \u2014 Juice Shop recordings are REST; GraphQL inventory verified 0 operations on 2026-12-10.",
+            "subject": "query user"
         }
     ],
     "schema_version": 1

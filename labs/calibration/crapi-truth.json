@@ -53,6 +53,20 @@
             "module": "secondpath",
             "note": "Provenance: alternate route family with no refusal evidence in recordings; suspicious shape requiring verification.",
             "subject": "GET /workshop/api/shop/products"
+        },
+        {
+            "expected": "quiet",
+            "id": "crapi-safetypolicy-no-secret-in-url",
+            "module": "safetypolicy",
+            "note": "Provenance: absence true negative \u2014 2026-12-10 safety-policy audit of these recordings found no secret_in_url; dashboard was recorded without a token parameter.",
+            "subject": "GET /identity/api/v2/user/dashboard ?access_token"
+        },
+        {
+            "expected": "quiet",
+            "id": "crapi-graphql-no-operations",
+            "module": "graphql",
+            "note": "Provenance: absence true negative \u2014 crAPI recordings are REST; GraphQL inventory verified 0 operations on 2026-12-10.",
+            "subject": "query user"
         }
     ],
     "schema_version": 1
