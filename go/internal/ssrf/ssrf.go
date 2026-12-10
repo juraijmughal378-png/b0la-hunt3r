@@ -1,0 +1,689 @@
+// Package ssrf is the SSRF-surface inventory over recorded
+// traffic: the parameters that hand the server a destination
+// to fetch.
+//
+// Server-side request forgery starts with a parameter the
+// server dereferences — an image importer fetching
+// image_url, a webhook registration storing callback, a
+// feed reader polling feed, an avatar service proxying
+// avatar_url. Pointed at a public host that is the feature;
+// pointed at loopback, a private address or a cloud
+// metadata endpoint it is the vulnerability. The recording
+// already shows which parameters carry destinations and
+// what category of host was named, so this package
+// inventories that surface offline.
+//
+// A parameter is inventoried when its value is a URL or
+// host: either the parameter name is destination-shaped
+// (url, uri, callback, webhook, fetch, proxy, image_url,
+// avatar_url, feed, import, host, target, destination,
+// redirect_uri and kin, including any name ending in url,
+// uri, host, endpoint, callback or webhook) and the value
+// parses as an absolute URL, a protocol-relative URL or a
+// bare host, or any parameter at all whose value parses as
+// an absolute URL with a host. Query parameters and body
+// parameters (JSON fields at any nesting depth, and
+// form-encoded fields) are both read. Relative values
+// (/dashboard), bare words (feed=news) and other non-URL
+// parameters are ignored.
+//
+// Entries are grouped by (method, endpoint template,
+// parameter name) — the endpoint is scheme://host/path with
+// numeric and UUID path segments folded to {id} and the
+// query string and userinfo stripped — and judged, loudest
+// first:
+//
+//   - metadata_endpoint_referenced: a value named a cloud
+//     metadata endpoint (169.254.169.254,
+//     metadata.google.internal or 100.100.100.200, including
+//     nonstandard IP encodings of the two addresses).
+//   - internal_host_referenced: a value named loopback, a
+//     private or link-local IP, localhost, a .local or
+//     .internal host, or a single-label intranet hostname.
+//   - url_param_served: only external hosts were named and
+//     at least one attempt was served 2xx — the quiet,
+//     feature-shaped case, inventoried so the surface is
+//     known.
+//   - url_param_inconclusive: only external hosts were
+//     named, with no 2xx serve and not only 4xx refusals
+//     (3xx, 5xx, …) — cannot be judged from the recording.
+//   - url_param_refused: only external hosts were named
+//     and every recorded attempt was refused with a 4xx —
+//     consistent with destination validation being present.
+//
+// A verdict is a signal, never a finding. The recording
+// cannot prove the server fetched the value (it may store,
+// validate, allowlist or ignore it), models.Exchange
+// records no headers, and offline analysis cannot see DNS
+// resolution, so a public hostname resolving to an internal
+// address, or a redirect chain landing on one, is invisible
+// here. Confirmation needs a live probe; the oracle — never
+// this inventory — decides.
+//
+// Guardrails: pure and offline, recorded exchanges only, no
+// network I/O, inputs never mutated, and parameter values
+// never recorded — an entry keeps the parameter name and
+// the host category (metadata, internal or external) only,
+// never the value, its host or its full URL.
+package ssrf
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+// Verdicts, in reporting (severity) order.
+const (
+	VerdictMetadataEndpointReferenced = "metadata_endpoint_referenced"
+	VerdictInternalHostReferenced     = "internal_host_referenced"
+	VerdictURLParamServed             = "url_param_served"
+	VerdictURLParamInconclusive       = "url_param_inconclusive"
+	VerdictURLParamRefused            = "url_param_refused"
+)
+
+var (
+	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe = regexp.MustCompile(`^\d+$`)
+	labelRe   = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]*[a-zA-Z0-9])?$`)
+)
+
+// destinationParams are normalised parameter names that mark
+// a client-supplied destination. Normalisation lowercases
+// and drops "_", "-" and ".", so image_url, imageUrl and
+// Image-URL all land on "imageurl".
+var destinationParams = map[string]bool{
+	"url": true, "uri": true, "callback": true,
+	"webhook": true, "fetch": true, "proxy": true,
+	"imageurl": true, "avatarurl": true, "feed": true,
+	"import": true, "host": true, "target": true,
+	"destination": true, "redirecturi": true,
+	"redirect": true, "redirecturl": true,
+	"endpoint": true, "server": true, "domain": true,
+	"source": true, "remote": true, "link": true,
+	"file": true, "download": true, "resource": true,
+	"location": true, "site": true, "page": true,
+	"next": true, "returnto": true, "returnurl": true,
+	"continue": true, "goto": true, "forward": true,
+	"href": true, "picture": true, "photo": true,
+	"icon": true, "logo": true, "thumbnail": true,
+	"media": true, "document": true, "address": true,
+}
+
+// destinationSuffixes catch the long tail of destination
+// names (profile_image_url, webhook_endpoint,
+// callback_host, …) without enumerating every compound.
+var destinationSuffixes = []string{
+	"url", "uri", "host", "endpoint", "callback", "webhook",
+}
+
+// strongHostParams name a host so directly that a bare
+// single-label value (host=redis) is a host, where the same
+// value under a weaker name (feed=news) is just a word.
+var strongHostParams = map[string]bool{
+	"host": true, "hostname": true, "server": true,
+	"domain": true, "endpoint": true,
+}
+
+func normaliseParam(name string) string {
+	lowered := strings.ToLower(name)
+	lowered = strings.ReplaceAll(lowered, "_", "")
+	lowered = strings.ReplaceAll(lowered, "-", "")
+	lowered = strings.ReplaceAll(lowered, ".", "")
+	return lowered
+}
+
+func isDestinationParam(name string) bool {
+	normalised := normaliseParam(name)
+	if destinationParams[normalised] {
+		return true
+	}
+	for _, suffix := range destinationSuffixes {
+		if strings.HasSuffix(normalised, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hostCategory is all that is ever kept about a parameter
+// value's destination: which class of host it named.
+type hostCategory int
+
+const (
+	categoryNone hostCategory = iota
+	categoryExternal
+	categoryInternal
+	categoryMetadata
+)
+
+// Entry is one (method, endpoint template, parameter)
+// inventory row: who sent it, the statuses seen, the hit
+// count and the loudest verdict. The parameter value, its
+// host and its full URL are never recorded.
+type Entry struct {
+	Method     string   // uppercased recorded method
+	Endpoint   string   // scheme://host/path template; no query, no userinfo
+	Verdict    string   // one of the Verdict* constants
+	Param      string   // parameter name as sent; never its value
+	Identities []string // every identity that sent it, sorted
+	Hits       int      // recorded parameter occurrences in the group
+	Statuses   []int    // distinct statuses seen, sorted
+}
+
+// Detail explains the entry in one sentence. It is
+// value-free: the parameter name and the host category
+// only, never the parameter value, its host or its URL.
+func (e Entry) Detail() string {
+	where := fmt.Sprintf("%s %s parameter %q", e.Method, e.Endpoint, e.Param)
+	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
+		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	switch e.Verdict {
+	case VerdictMetadataEndpointReferenced:
+		return fmt.Sprintf("%s referenced a cloud metadata endpoint category destination (%s; value not recorded) — signal only: confirm live whether the server fetches it; fix if confirmed: block metadata and link-local egress and allowlist fetch destinations", where, seen)
+	case VerdictInternalHostReferenced:
+		return fmt.Sprintf("%s referenced an internal host category destination (%s; value not recorded) — signal only: confirm live whether the server fetches it; fix if confirmed: reject loopback/private/link-local destinations after DNS resolution and allowlist fetch destinations", where, seen)
+	case VerdictURLParamServed:
+		return fmt.Sprintf("%s carried an external host category URL and was served 2xx (%s; value not recorded) — the feature-shaped SSRF surface, inventoried for coverage; check destination allowlisting and egress controls live", where, seen)
+	case VerdictURLParamRefused:
+		return fmt.Sprintf("%s carried an external host category URL and every recorded attempt was refused 4xx (%s; value not recorded) — consistent with destination validation being present", where, seen)
+	default:
+		return fmt.Sprintf("%s carried an external host category URL with no 2xx serve and not only 4xx refusals (%s; value not recorded) — cannot be judged from the recording alone", where, seen)
+	}
+}
+
+func joinStatuses(statuses []int) string {
+	parts := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		parts = append(parts, strconv.Itoa(status))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// Analyze inventories URL/host parameters in the
+// recordings, loudest verdict first, then method, endpoint
+// and parameter order.
+func Analyze(exchanges []models.Exchange) []Entry {
+	type entryAgg struct {
+		entry          Entry
+		identities     map[string]bool
+		statuses       map[int]bool
+		metadata       bool
+		internal       bool
+		externalServed bool
+	}
+	groups := map[string]*entryAgg{}
+	record := func(method, endpoint, param, identity string, status int, category hostCategory) {
+		key := method + "\x00" + endpoint + "\x00" + param
+		agg, ok := groups[key]
+		if !ok {
+			agg = &entryAgg{
+				entry:      Entry{Method: method, Endpoint: endpoint, Param: param},
+				identities: map[string]bool{},
+				statuses:   map[int]bool{},
+			}
+			groups[key] = agg
+		}
+		agg.entry.Hits++
+		agg.identities[identity] = true
+		agg.statuses[status] = true
+		switch category {
+		case categoryMetadata:
+			agg.metadata = true
+		case categoryInternal:
+			agg.internal = true
+		case categoryExternal:
+			if status >= 200 && status < 300 {
+				agg.externalServed = true
+			}
+		}
+	}
+	for _, ex := range exchanges {
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		endpoint, query := endpointAndQuery(ex.URL)
+		for _, param := range query {
+			if category, ok := classifyParam(param.name, param.value); ok {
+				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, category)
+			}
+		}
+		for _, param := range bodyParams(ex.RequestBody) {
+			if category, ok := classifyParam(param.name, param.value); ok {
+				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, category)
+			}
+		}
+	}
+	out := []Entry{}
+	for _, agg := range groups {
+		entry := agg.entry
+		entry.Identities = sortedKeys(agg.identities)
+		entry.Statuses = sortedStatuses(agg.statuses)
+		switch {
+		case agg.metadata:
+			entry.Verdict = VerdictMetadataEndpointReferenced
+		case agg.internal:
+			entry.Verdict = VerdictInternalHostReferenced
+		case agg.externalServed:
+			entry.Verdict = VerdictURLParamServed
+		case onlyRefused(entry.Statuses):
+			entry.Verdict = VerdictURLParamRefused
+		default:
+			entry.Verdict = VerdictURLParamInconclusive
+		}
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if rank(out[i].Verdict) != rank(out[j].Verdict) {
+			return rank(out[i].Verdict) < rank(out[j].Verdict)
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Endpoint != out[j].Endpoint {
+			return out[i].Endpoint < out[j].Endpoint
+		}
+		return out[i].Param < out[j].Param
+	})
+	return out
+}
+
+func rank(verdict string) int {
+	switch verdict {
+	case VerdictMetadataEndpointReferenced:
+		return 0
+	case VerdictInternalHostReferenced:
+		return 1
+	case VerdictURLParamServed:
+		return 2
+	case VerdictURLParamInconclusive:
+		return 3
+	default: // VerdictURLParamRefused
+		return 4
+	}
+}
+
+func onlyRefused(statuses []int) bool {
+	if len(statuses) == 0 {
+		return false
+	}
+	for _, status := range statuses {
+		if status < 400 || status >= 500 {
+			return false
+		}
+	}
+	return true
+}
+
+type paramValue struct {
+	name  string
+	value string
+}
+
+// endpointAndQuery renders the endpoint template
+// (scheme://host/path, numeric and UUID segments folded to
+// {id}, query string, fragment and userinfo stripped,
+// scheme and host lowercased) and returns the query
+// parameters in name order. A recording without a host
+// templates to its path alone.
+func endpointAndQuery(rawURL string) (string, []paramValue) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "/", nil
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if seg == "" {
+			continue
+		}
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+			segments = append(segments, "{id}")
+		} else {
+			segments = append(segments, seg)
+		}
+	}
+	endpoint := "/" + strings.Join(segments, "/")
+	if parsed.Host != "" {
+		endpoint = strings.ToLower(parsed.Scheme) + "://" +
+			strings.ToLower(parsed.Host) + endpoint
+	}
+	query := parsed.Query()
+	names := make([]string, 0, len(query))
+	for name := range query {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	params := []paramValue{}
+	for _, name := range names {
+		for _, value := range query[name] {
+			params = append(params, paramValue{name, value})
+		}
+	}
+	return endpoint, params
+}
+
+// bodyParams returns the string fields of a request body:
+// JSON object fields at any nesting depth (array elements
+// keep their field's name), or form-encoded fields when the
+// body is not JSON. Field names are as sent; values are
+// classified by the caller and never recorded.
+func bodyParams(body string) []paramValue {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		parsed, err := jsonx.Parse([]byte(trimmed))
+		if err != nil {
+			return nil
+		}
+		out := []paramValue{}
+		var walk func(value any, name string, depth int)
+		walk = func(value any, name string, depth int) {
+			if depth <= 0 {
+				return
+			}
+			switch v := value.(type) {
+			case *jsonx.Object:
+				for _, key := range v.Keys {
+					walk(v.Values[key], key, depth-1)
+				}
+			case []any:
+				for _, item := range v {
+					walk(item, name, depth-1)
+				}
+			case string:
+				if name != "" {
+					out = append(out, paramValue{name, v})
+				}
+			}
+		}
+		walk(parsed, "", 6)
+		return out
+	}
+	if !strings.Contains(trimmed, "=") {
+		return nil
+	}
+	form, _ := url.ParseQuery(trimmed)
+	names := make([]string, 0, len(form))
+	for name := range form {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := []paramValue{}
+	for _, name := range names {
+		for _, value := range form[name] {
+			out = append(out, paramValue{name, value})
+		}
+	}
+	return out
+}
+
+// classifyParam reports whether a parameter value is a URL
+// or host worth inventorying, and the category of host it
+// names. Any parameter qualifies on an absolute URL value;
+// a destination-shaped name also qualifies on a
+// protocol-relative URL or a bare host.
+func classifyParam(name, value string) (hostCategory, bool) {
+	destination := isDestinationParam(name)
+	host, ok := extractHost(value, destination, strongHostParams[normaliseParam(name)])
+	if !ok {
+		return categoryNone, false
+	}
+	return classifyHost(host), true
+}
+
+// extractHost pulls the hostname out of a parameter value:
+// an absolute URL (any name), or — for destination-shaped
+// names only — a protocol-relative URL or bare host with
+// optional port and path. One round of percent-decoding is
+// tried when the raw value does not parse, since fetchers
+// commonly decode before dereferencing.
+func extractHost(value string, destination, strongHost bool) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	trimmed = strings.Trim(trimmed, `"'`)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", false
+	}
+	if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
+		return host, true
+	}
+	if strings.Contains(trimmed, "%") {
+		if decoded, err := url.QueryUnescape(trimmed); err == nil && decoded != trimmed {
+			return extractHostOnce(strings.TrimSpace(decoded), destination, strongHost)
+		}
+	}
+	return "", false
+}
+
+func extractHostOnce(value string, destination, strongHost bool) (string, bool) {
+	// Backslash spellings (http:\\host, /\host, \\host) are
+	// normalised by many fetchers; treat them as slashes.
+	normalised := strings.ReplaceAll(value, "\\", "/")
+	if parsed, err := url.Parse(normalised); err == nil &&
+		parsed.Scheme != "" && parsed.Host != "" {
+		if host := parsed.Hostname(); validHost(host, true) {
+			return host, true
+		}
+		return "", false
+	}
+	if !destination {
+		return "", false
+	}
+	if strings.HasPrefix(normalised, "//") {
+		if parsed, err := url.Parse(normalised); err == nil {
+			if host := parsed.Hostname(); validHost(host, true) {
+				return host, true
+			}
+		}
+		return "", false
+	}
+	// Bare host: authority up to the first path/query/fragment
+	// delimiter, userinfo dropped.
+	authority := normalised
+	if cut := strings.IndexAny(authority, "/?#"); cut >= 0 {
+		authority = authority[:cut]
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if authority == "" {
+		return "", false
+	}
+	if ip := net.ParseIP(authority); ip != nil {
+		return authority, true
+	}
+	parsed, err := url.Parse("//" + authority)
+	if err != nil || parsed.Host == "" {
+		return "", false
+	}
+	host := parsed.Hostname()
+	hasPort := parsed.Port() != ""
+	if !validHost(host, hasPort || strongHost) {
+		return "", false
+	}
+	return host, true
+}
+
+// validHost reports whether a hostname is well-formed
+// enough to inventory. allowSingleLabel permits a dotless
+// name (an absolute URL's host, a host:port value, or a
+// strong host parameter); without it a bare word is not a
+// host. All-numeric names must decode as an IP: a standard
+// dotted quad always counts, while nonstandard encodings
+// (integer, hex, octal, shortened forms) count only when
+// they decode to a metadata or internal address, so a
+// version string like feed=1.2 stays ignored.
+func validHost(host string, allowSingleLabel bool) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" {
+		return false
+	}
+	if host == "0" {
+		return true // shorthand for the unspecified address
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	if ip, ok := parseLooseIP(host); ok {
+		return classifyIP(ip) != categoryExternal
+	}
+	if isAllNumericLabels(host) {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) == 1 && !allowSingleLabel {
+		return false
+	}
+	for _, label := range labels {
+		if !labelRe.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllNumericLabels(host string) bool {
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+		for _, r := range label {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// classifyHost names the category of a hostname: a cloud
+// metadata endpoint, an internal host (loopback, private
+// or link-local IP, localhost, .local/.internal, or a
+// single-label intranet name), or an external host. A
+// public name that merely resolves internally is external
+// here — offline, the name is all the recording proves.
+func classifyHost(host string) hostCategory {
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if host == "metadata.google.internal" {
+		return categoryMetadata
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return classifyIP(ip)
+	}
+	if ip, ok := parseLooseIP(host); ok {
+		return classifyIP(ip)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return categoryInternal
+	}
+	if !strings.Contains(host, ".") {
+		return categoryInternal
+	}
+	return categoryExternal
+}
+
+func classifyIP(ip net.IP) hostCategory {
+	if ip.Equal(net.ParseIP("169.254.169.254")) ||
+		ip.Equal(net.ParseIP("100.100.100.200")) {
+		return categoryMetadata
+	}
+	if ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() {
+		return categoryInternal
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
+		// 0.0.0.0/8, "this host on this network".
+		return categoryInternal
+	}
+	return categoryExternal
+}
+
+// parseLooseIP decodes inet_aton-style IPv4 spellings the
+// standard parser rejects: 1–4 dot-separated parts in
+// decimal, octal (leading 0) or hex (0x), the last part
+// filling the remaining bytes — 2130706433, 0x7f000001,
+// 0177.0.0.1 and 127.1 all name loopback. A single small
+// integer is not an address spelling and is rejected.
+func parseLooseIP(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		value, ok := parseIPPart(part)
+		if !ok {
+			return nil, false
+		}
+		values[i] = value
+	}
+	if len(parts) == 1 && values[0] < 1<<24 {
+		return nil, false
+	}
+	for _, value := range values[:len(values)-1] {
+		if value > 255 {
+			return nil, false
+		}
+	}
+	last := values[len(values)-1]
+	remaining := 4 - (len(values) - 1)
+	if last >= uint64(1)<<(8*remaining) {
+		return nil, false
+	}
+	bytes := []byte{}
+	for _, value := range values[:len(values)-1] {
+		bytes = append(bytes, byte(value))
+	}
+	for shift := remaining - 1; shift >= 0; shift-- {
+		bytes = append(bytes, byte(last>>(8*shift)))
+	}
+	return net.IPv4(bytes[0], bytes[1], bytes[2], bytes[3]), true
+}
+
+func parseIPPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(digits, base, 32)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStatuses(set map[int]bool) []int {
+	out := make([]int, 0, len(set))
+	for status := range set {
+		out = append(out, status)
+	}
+	sort.Ints(out)
+	return out
+}
