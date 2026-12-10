@@ -1,0 +1,57 @@
+package signals
+
+// Remediation returns the fix an operator applies if the
+// Week 4 oracle confirms a signal of this module. The
+// commercial bar set 2026-12-05: findings carry fix
+// recommendations, not just accusations. The text is
+// deliberately conditional — a signal is not a finding,
+// and the fix is written for the confirmed case. Every
+// module Collect can emit has an entry; the fallback is
+// the generic ownership rule, never empty.
+func Remediation(module, verdict string) string {
+	switch module {
+	case "actionlevel":
+		return "authorise the object, not just the verb: load it scoped to the caller (owner/tenant in the query) before any PUT/PATCH/DELETE, and add a cross-identity write test per family"
+	case "adminpath":
+		return "deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
+	case "bulk":
+		return "apply the single-item ownership check to every ID in the batch, return per-item refusals, and never let the bulk route be weaker than its single-item sibling"
+	case "chainleak":
+		return "stop disclosing other identities' object IDs in responses, and re-check ownership when an ID is used, wherever it was learned"
+	case "enumeration":
+		return "scope list/detail queries to the caller and rate-limit ID walks per identity; unguessable IDs are defence in depth, not the fix"
+	case "errorleak":
+		return "return generic error bodies to clients (no stack traces, SQL, paths or framework detail) and log the detail server-side only"
+	case "existoracle":
+		return "make foreign and non-existent objects indistinguishable: same status and same body shape (404 for both), so existence cannot be probed"
+	case "fieldvis":
+		return "return per-role response shapes (DTOs/serialisers) instead of the full record, and strip sensitive fields before the response leaves the data layer"
+	case "grants":
+		return "re-validate standing grants on every use and revoke them server-side when access is withdrawn; a grant must not outlive its revocation"
+	case "graphql":
+		if verdict == "introspection_served" {
+			return "disable GraphQL introspection outside development or gate it behind an admin role"
+		}
+		return "enforce ownership inside every resolver/data-layer lookup, not only the REST handler, and apply field-level authorisation per role"
+	case "methodmix":
+		return "enforce authentication and authorisation in middleware before routing so every verb on a path gets the same check"
+	case "rebind":
+		return "validate foreign keys against the caller's ownership, not mere existence, before binding another object into a write"
+	case "redirect":
+		return "allowlist redirect targets to relative paths or known hosts; never reflect a client-supplied absolute URL into a Location header"
+	case "secondpath":
+		return "route every path to the same record through one authorisation layer — export, search, bulk and nested routes included"
+	case "shadow":
+		return "inventory every served route, declare it in the spec with its auth policy, and remove or gate undocumented and zombie operations"
+	case "tenantid":
+		return "derive tenant context from the validated session/token, never from a client-supplied field, header or parameter"
+	case "versiondrift":
+		return "apply the same authorisation policy to every API version of a family and retire old versions that cannot enforce it"
+	case "workflow":
+		return "check ownership and state-transition permission together: only the owner (or an authorised role) may move an object through its workflow"
+	case "xloc":
+		return "accept each identifier from exactly one location and reject conflicting duplicates, so a second copy cannot override the checked one"
+	default:
+		return "enforce object-level authorisation in the data layer: scope every lookup by the caller's identity from the validated session, never from request parameters"
+	}
+}
