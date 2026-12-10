@@ -39,11 +39,13 @@
 - **Calibration snapshots regenerated** after safety-policy
   joined the roll-up (crAPI signals 7 -> 20, 13 unlabelled
   unsafe-write signals excluded from the matrix).
-  **Absence true negatives added** where audits verified
-  the shape is absent: no secret-in-URL and no GraphQL
-  operations on either lab. Scorecards: crAPI TP 5 / FP 2 /
-  FN 0 / TN 2 (precision 0.714, recall 1.000, F1 0.833);
-  Juice Shop TP 2 / FP 0 / FN 0 / TN 2 (1.000 across).
+  **True negatives added** only for evaluated quiet
+  verdicts with independent justification (generic-500
+  error body, catalogue-only fields, own-identity whoami);
+  absence-only labels rejected as guaranteed TNs.
+  Scorecards: crAPI TP 5 / FP 2 / FN 0 / TN 2 (precision
+  0.714, recall 1.000, F1 0.833); Juice Shop TP 2 / FP 0 /
+  FN 0 / TN 1 (1.000 across).
   Development-lab consistency only.
 - **Property + benchmark tests** for the new modules:
   secrets never emitted, deterministic analysis,
