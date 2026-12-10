@@ -39,6 +39,8 @@ func Remediation(module, verdict string) string {
 		return "validate foreign keys against the caller's ownership, not mere existence, before binding another object into a write"
 	case "redirect":
 		return "allowlist redirect targets to relative paths or known hosts; never reflect a client-supplied absolute URL into a Location header"
+	case "safetypolicy":
+		return "bind credentials to one origin and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
 	case "secondpath":
 		return "route every path to the same record through one authorisation layer — export, search, bulk and nested routes included"
 	case "shadow":

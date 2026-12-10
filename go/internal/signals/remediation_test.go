@@ -6,7 +6,7 @@ func TestRemediationCoversEveryModule(t *testing.T) {
 	modules := []string{
 		"actionlevel", "adminpath", "bulk", "chainleak",
 		"enumeration", "errorleak", "existoracle", "fieldvis",
-		"grants", "graphql", "methodmix", "rebind", "redirect",
+		"grants", "graphql", "methodmix", "rebind", "redirect", "safetypolicy",
 		"secondpath", "shadow", "tenantid", "versiondrift",
 		"workflow", "xloc",
 	}
