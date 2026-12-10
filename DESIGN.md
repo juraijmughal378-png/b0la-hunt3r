@@ -2077,6 +2077,29 @@ commands and merge output by eye.
   unchanged (crAPI 14/3 loud, Juice 3/1). Honest negative;
   no GraphQL lab target exists yet.
 
+### `internal/proofcontract` — offline evidence-pack contract (Go-first, extra session 2026-12-10)
+
+- The proof bar defined before the engine: a versioned,
+  strict-JSON evidence-pack schema with a validator.
+  Required: distinct owner/accessed-as identities, canary
+  marker as SHA-256 only, owner-baseline + accessed +
+  reproduction exchanges (method, URL, status, redacted
+  request/response SHA-256 hashes), oracle verdict
+  (confirmed/refused/inconclusive) with its deterministic
+  rule, confirmed verdicts requiring >= 2 runs with the
+  second independently confirming, safety attestation
+  cross-checked against the exchanges (scope hosts,
+  allowed methods, redirects not followed, writes
+  excluded), redaction attestation with named fields,
+  and mandatory remediation text.
+- CLI: `proof-contract <pack.json>` (34th subcommand);
+  exit 0 valid, 1 contract problems (all listed, sorted),
+  2 usage/read/parse errors. Unknown JSON fields are
+  errors.
+- Contract only: this validates packs offline; it does
+  not replay traffic, run an oracle, or confirm findings
+  (Week 3/4 remain stopped by the user).
+
 ### `internal/safetypolicy` — offline replay-safety audit (Go-first, extra session 2026-12-10)
 
 - Steering: the 2026-12-09 multi-AI synthesis put

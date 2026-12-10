@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-10 (extra session) — Offline proof contract (Go)
+
+- **Proof contract (new `internal/proofcontract` package +
+  `proof-contract` subcommand, 34th):** the evidence-pack
+  bar, defined in code before the Week 3/4 engine exists.
+  Strict versioned JSON validation: distinct owner /
+  accessed-as identities, canary marker as SHA-256 only,
+  owner-baseline + accessed + reproduction exchanges with
+  request/response hashes, oracle verdict with its
+  deterministic rule, confirmed verdicts requiring a
+  second confirming run, safety attestation checked
+  against the exchanges themselves (scope hosts, methods,
+  no redirect following, writes excluded), redaction
+  attestation, mandatory remediation. Contract only —
+  nothing is replayed or confirmed by this command.
+- Example fixture `examples/proof-contract-example.json`
+  (labelled fixture, not a real finding).
+- Go suite: **574 tests passing** (was 554; 18 module +
+  2 CLI), `go vet` clean. Python untouched at 158.
+  CLI subcommands: 34.
+
 ## 2026-12-10 (extra session) — Safety-policy audit (Go)
 
 - **Safety-policy audit (new `internal/safetypolicy`
