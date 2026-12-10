@@ -1,0 +1,1 @@
+[{"identity_label":"alice","method":"OPTIONS","request_body":"","response_body":"","status":204,"url":"http://127.0.0.1:4000/api/things"},{"identity_label":"bob","method":"OPTIONS","request_body":"","response_body":"","status":204,"url":"http://127.0.0.1:4000/api/things"}]

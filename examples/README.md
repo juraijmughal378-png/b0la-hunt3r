@@ -89,3 +89,7 @@ alice's thing 42 content).
   executable extension served, benign image served.
 - `loginthrottle-sample-export.json` — the
   `login-throttle` subcommand: 9 failed logins, no 429.
+- `debugpath-sample-export.json` — actuator health served,
+  env refused. `xxe-sample-export.json` — external entity
+  served. `corspreflight-sample-export.json` — preflight
+  served to two identities.
