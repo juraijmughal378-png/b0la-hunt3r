@@ -33,6 +33,8 @@ func Remediation(module, verdict string) string {
 			return "disable GraphQL introspection outside development or gate it behind an admin role"
 		}
 		return "enforce ownership inside every resolver/data-layer lookup, not only the REST handler, and apply field-level authorisation per role"
+	case "loginthrottle":
+		return "rate-limit and progressively lock out repeated login failures per account and IP, with generic errors that do not reveal whether the account exists"
 	case "methodmix":
 		return "enforce authentication and authorisation in middleware before routing so every verb on a path gets the same check"
 	case "rebind":
@@ -47,8 +49,12 @@ func Remediation(module, verdict string) string {
 		return "route every path to the same record through one authorisation layer — export, search, bulk and nested routes included"
 	case "shadow":
 		return "inventory every served route, declare it in the spec with its auth policy, and remove or gate undocumented and zombie operations"
+	case "ssrf":
+		return "allowlist outbound destinations, block private/link-local/metadata addresses at fetch time (including after redirects and DNS resolution), and never fetch a client-supplied URL unchecked"
 	case "tenantid":
 		return "derive tenant context from the validated session/token, never from a client-supplied field, header or parameter"
+	case "upload":
+		return "allowlist upload types by content, store files outside the web root with random names, serve them with safe Content-Type/Content-Disposition, and reject traversal in filenames"
 	case "versiondrift":
 		return "apply the same authorisation policy to every API version of a family and retire old versions that cannot enforce it"
 	case "websocket":
