@@ -2026,3 +2026,24 @@ func TestSSRFCommand(t *testing.T) {
 		t.Fatalf("usage exit=%d", code)
 	}
 }
+
+func TestUsageListsEveryCommand(t *testing.T) {
+	code, out, _ := runCLI()
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	for _, cmd := range []string{
+		"validate-config", "login", "record", "analyze", "coverage",
+		"exposure", "jwt-claims", "depgraph", "import-har", "ids",
+		"spec-security", "auth-asym", "xloc", "existoracle", "grants",
+		"secondpath", "bulk", "actionlevel", "shadow", "versiondrift",
+		"adminpath", "fieldvis", "tenantid", "redirect", "enumeration",
+		"errorleak", "methodmix", "chainleak", "workflow", "rebind",
+		"graphql", "websocket", "recovery", "upload", "login-throttle",
+		"ssrf", "safety-policy", "signals", "proof-contract", "calibrate",
+	} {
+		if !strings.Contains(out, "b0la-hunt3r "+cmd+" ") && !strings.Contains(out, "b0la-hunt3r "+cmd+"\n") {
+			t.Errorf("usage missing command %s", cmd)
+		}
+	}
+}
