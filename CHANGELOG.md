@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-10 (extra session) — Markdown triage report (Go)
+
+- **`signals --md <report.md>`** (new `internal/report`
+  package): client-readable Markdown triage report from
+  the unified roll-up — summary table, loudest first,
+  observed shape plus fix-if-confirmed per signal, and
+  the guardrails on its face. Explicitly a triage report:
+  signals are not findings. Toward the Week 7
+  client-grade report.
+- Go suite: **585 tests passing** (was 581; 3 report +
+  1 CLI), `go vet` clean. Python untouched.
+
 ## 2026-12-10 (extra session) — Signals SARIF export (Go)
 
 - **`signals --sarif <report.sarif>`:** the unified roll-up
