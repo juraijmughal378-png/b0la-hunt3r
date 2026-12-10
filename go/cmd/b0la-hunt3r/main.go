@@ -94,12 +94,19 @@
 //	                           inventory: operations, root
 //	                           fields, cross-identity object
 //	                           IDs, introspection (signals only)
+//	websocket <export.json> [...]  WebSocket surface inventory:
+//	                           plaintext ws, tokens in socket
+//	                           URLs, cross-identity upgrades
+//	                           (signals only)
+//	recovery <export.json> [...]   account-recovery inventory:
+//	                           reset tokens in URL/response,
+//	                           enumeration splits (signals only)
 //	safety-policy [--allow <host,host>] <export.json> [...]
 //	                           offline replay-safety audit:
 //	                           secrets in URLs, credentials
 //	                           across hosts, scope escapes,
 //	                           unsafe writes (signals only)
-//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] <export.json> [...]
+//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
@@ -155,6 +162,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/report"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
@@ -167,6 +175,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
@@ -253,6 +262,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdRebind(argv[1:], stdout, stderr)
 		case "graphql":
 			return cmdGraphql(argv[1:], stdout, stderr)
+		case "websocket":
+			return cmdWebsocket(argv[1:], stdout, stderr)
+		case "recovery":
+			return cmdRecovery(argv[1:], stdout, stderr)
 		case "safety-policy":
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
@@ -321,8 +334,10 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r websocket <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r recovery <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
@@ -1855,6 +1870,72 @@ func cmdGraphql(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+
+// cmdWebsocket inventories the recorded WebSocket surface
+// (see internal/websocket). Recordings carry no headers, so
+// upgrade auth/Origin checks are not observable and never
+// claimed. Signals only.
+func cmdWebsocket(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r websocket <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := websocket.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebSocket surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  socket endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s [%s] (identities: %s, hits: %d)\n",
+			e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no WebSocket endpoints were observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdRecovery inventories recorded account-recovery flows
+// (see internal/recovery): reset tokens in URLs/responses
+// and enumeration splits. Signals only.
+func cmdRecovery(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r recovery <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := recovery.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Account-recovery inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  recovery endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no account-recovery endpoints were observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
 // cmdSafetyPolicy runs the offline replay-safety audit over
 // recorded exports (see internal/safetypolicy): secrets in
 // URLs, the same credential sent to multiple hosts,
@@ -1936,10 +2017,11 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 // inventories. Signals are not findings. Exit 0 whether or
 // not any signal is found.
 func cmdSignals(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] <export.json> [...]"
+	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] <export.json> [...]"
 	var specPath string
 	var sarifPath string
 	var mdPath string
+	var htmlPath string
 	var jsonOut bool
 	var exports []string
 	for i := 0; i < len(argv); i++ {
@@ -1963,6 +2045,15 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			}
 			i++
 			mdPath = argv[i]
+			continue
+		}
+		if argv[i] == "--html" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			htmlPath = argv[i]
 			continue
 		}
 		if argv[i] == "--sarif" {
@@ -2021,6 +2112,15 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		})
 		if err := os.WriteFile(mdPath, []byte(md), 0644); err != nil {
 			fmt.Fprintf(stderr, "ERROR: write Markdown report: %v\n", err)
+			return 2
+		}
+	}
+	if htmlPath != "" {
+		html := report.HTML(found, report.Meta{
+			ExchangesScanned: len(exchanges), SpecIncluded: spec != nil,
+		})
+		if err := os.WriteFile(htmlPath, []byte(html), 0644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write HTML report: %v\n", err)
 			return 2
 		}
 	}
