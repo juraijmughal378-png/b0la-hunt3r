@@ -36,3 +36,21 @@ b0la-hunt3r signals --json \
 b0la-hunt3r calibrate labs/calibration/crapi-truth.json labs/calibration/crapi-signals.json
 b0la-hunt3r calibrate labs/calibration/juice-shop-truth.json labs/calibration/juice-shop-signals.json
 ```
+
+## Scorecards (regenerated 2026-12-10, extra session)
+
+Signals snapshots were regenerated after the safety-policy
+module joined the roll-up; the crAPI snapshot now carries
+13 unlabelled `unsafe_write_no_idempotency` signals
+(excluded from the confusion matrix, listed by `calibrate`).
+
+Absence true negatives were added where an audit verified
+the shape is not in the recordings: no `secret_in_url` on
+either lab, and no GraphQL operations in either REST lab.
+
+- crAPI: TP 5, FP 2, FN 0, TN 2 — precision 0.714,
+  recall 1.000, F1 0.833 (9 labelled cases, 13 unlabelled).
+- Juice Shop: TP 2, FP 0, FN 0, TN 2 — precision 1.000,
+  recall 1.000, F1 1.000 (4 labelled cases, 0 unlabelled).
+
+Development-lab consistency only, as above.

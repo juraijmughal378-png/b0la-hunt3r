@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-10 (extra session) — Calibration hardening + property tests (Go)
+
+- **Calibration snapshots regenerated** after safety-policy
+  joined the roll-up (crAPI signals 7 -> 20, 13 unlabelled
+  unsafe-write signals excluded from the matrix).
+  **Absence true negatives added** where audits verified
+  the shape is absent: no secret-in-URL and no GraphQL
+  operations on either lab. Scorecards: crAPI TP 5 / FP 2 /
+  FN 0 / TN 2 (precision 0.714, recall 1.000, F1 0.833);
+  Juice Shop TP 2 / FP 0 / FN 0 / TN 2 (1.000 across).
+  Development-lab consistency only.
+- **Property + benchmark tests** for the new modules:
+  secrets never emitted, deterministic analysis,
+  single-field proof-pack mutations always invalidate;
+  benchmarks ~21.7ms per 1000 exchanges (safety-policy)
+  and ~8.7us per pack validation (proof-contract).
+- Go suite: **577 tests passing** (was 574; 3 property),
+  `go vet` clean. Python untouched at 158.
+
 ## 2026-12-10 (extra session) — Offline proof contract (Go)
 
 - **Proof contract (new `internal/proofcontract` package +
