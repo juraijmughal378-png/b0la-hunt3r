@@ -1816,3 +1816,34 @@ func TestGraphqlCommandUsageError(t *testing.T) {
 		t.Fatalf("exit/stderr = %d/%q", code, errOut)
 	}
 }
+
+func TestSafetyPolicyCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("safety-policy", "../../../examples/safetypolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 6",
+		"credential_cross_host: 1",
+		"secret_in_url: 1",
+		"redirect_leaves_scope: 1",
+		"destructive_write_recorded: 1",
+		"scope_escape: 1",
+		"unsafe_write_no_idempotency: 3",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "example-shared-secret") || strings.Contains(out, "example-secret-value") {
+		t.Fatalf("secret value leaked into CLI output:\n%s", out)
+	}
+}
+
+func TestSafetyPolicyCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("safety-policy")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r safety-policy") {
+		t.Fatalf("exit/stderr = %d/%q", code, errOut)
+	}
+}
