@@ -83,3 +83,9 @@ alice's thing 42 content).
 - `recovery-sample-export.json` — the `recovery`
   subcommand: forgot-password enumeration split (200 vs
   404) and a reset token in the URL.
+- `ssrf-sample-export.json` — the `ssrf` subcommand:
+  metadata endpoint referenced in a fetch URL parameter.
+- `upload-sample-export.json` — the `upload` subcommand:
+  executable extension served, benign image served.
+- `loginthrottle-sample-export.json` — the
+  `login-throttle` subcommand: 9 failed logins, no 429.
