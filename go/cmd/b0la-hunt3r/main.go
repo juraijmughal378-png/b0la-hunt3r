@@ -143,7 +143,9 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
@@ -181,6 +183,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
 )
 
 // version mirrors b0la_hunt3r/__init__.py __version__.
@@ -275,6 +278,12 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdLoginThrottle(argv[1:], stdout, stderr)
 		case "ssrf":
 			return cmdSSRF(argv[1:], stdout, stderr)
+		case "debugpath":
+			return cmdDebugpath(argv[1:], stdout, stderr)
+		case "xxe":
+			return cmdXXE(argv[1:], stdout, stderr)
+		case "cors-preflight":
+			return cmdCorsPreflight(argv[1:], stdout, stderr)
 		case "safety-policy":
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
@@ -351,6 +360,9 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "  b0la-hunt3r upload <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r login-throttle <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r ssrf <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r debugpath <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r xxe <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r cors-preflight <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
@@ -2041,6 +2053,102 @@ func cmdSSRF(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no client-supplied destination parameters were observed")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdDebugpath inventories recorded traffic (see internal/debugpath).
+// Signals only.
+func cmdDebugpath(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r debugpath <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := debugpath.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Debug/info endpoint inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  debug endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdXXE inventories recorded traffic (see internal/xxe).
+// Signals only.
+func cmdXXE(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r xxe <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := xxe.Analyze(exchanges)
+	fmt.Fprintln(stdout, "XXE/deserialization marker inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  marker endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdCorsPreflight inventories recorded traffic (see internal/corspreflight).
+// Signals only.
+func cmdCorsPreflight(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r cors-preflight <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := corspreflight.Analyze(exchanges)
+	fmt.Fprintln(stdout, "CORS preflight inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  preflight endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
