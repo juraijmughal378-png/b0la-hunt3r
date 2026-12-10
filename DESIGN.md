@@ -2052,6 +2052,31 @@ commands and merge output by eye.
   — 0 entries on both labs, signals unchanged (crAPI 14/3
   loud, Juice 3/1). Honest negative; fixture proves shapes.
 
+### `internal/graphql` — GraphQL access-control inventory (Go-first, built 2026-12-10)
+
+- Research steering (2026-12-10): inconsistent authorisation
+  across alternate routes to the same record — export, bulk,
+  webhook replay, GraphQL resolver — is the dominant real
+  BOLA shape in recent pentest data. REST alternate routes
+  were covered; GraphQL was completely absent.
+- `graphql` inventories recorded GraphQL operations (JSON
+  body, batched arrays, GET `?query=`, persisted-query
+  envelopes) per root field: operation type, identities,
+  object-ID variables/inline arguments, sensitive selected
+  fields, introspection. Verdicts: `cross_id_served` (same
+  ID value served to 2+ identities — shared/public objects
+  look identical, so a probe target, never a finding),
+  `introspection_served`, `sensitive_field_served`,
+  `mutation_multi_identity`, quiet served/refused/
+  inconclusive. HTTP 200 with GraphQL `errors[]` and no
+  data for the root field counts as refused, not served.
+- CLI: `graphql <export.json> [...]` (32nd subcommand);
+  joined `signals` (cross-ID and introspection = loud).
+- Lab verification: `labs/verification/graphql-2026-12-10.md`
+  — 0 GraphQL operations on both REST labs, signals
+  unchanged (crAPI 14/3 loud, Juice 3/1). Honest negative;
+  no GraphQL lab target exists yet.
+
 ### `internal/calibrate` — signal calibration (Go-first, multi-AI extra, built 2026-12-09)
 
 - Research steering (2026-12-09 multi-AI panel): Gemini and

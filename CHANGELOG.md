@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-10 — GraphQL access-control inventory (Go)
+
+- **GraphQL inventory (new `internal/graphql` package +
+  `graphql` subcommand, 32nd):** the alternate-route gap
+  from today's research — REST second paths were covered,
+  GraphQL resolvers were invisible. Parses recorded
+  operations (body, batch, GET, persisted-query), root
+  fields, object-ID variables and inline arguments,
+  sensitive selected fields and introspection. Loudest
+  verdict `cross_id_served`: same object-ID value served
+  to 2+ identities (signal only; shared/public objects
+  look identical). GraphQL `errors[]` on HTTP 200 with no
+  data counts as refused. Joined the `signals` roll-up.
+- Example fixture `examples/graphql-sample-export.json`;
+  lab verification honest negative (both labs are REST:
+  0 GraphQL operations, signals unchanged).
+- Go suite: **536 tests passing** (was 514; 16 module + 3 remediation +
+  2 CLI + 1 signals), `go vet` clean. Python untouched
+  at 158. CLI subcommands: 32.
+
 ## 2026-12-09 (more multi-AI extra work) — Lab calibration scorecards (Go)
 
 - **`signals --json`** emits the versioned calibrate schema,
