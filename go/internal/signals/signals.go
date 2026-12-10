@@ -50,6 +50,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
@@ -58,7 +59,9 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
@@ -226,6 +229,27 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
 		case recovery.VerdictServedCrossIdentity:
 			add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range upload.Analyze(exchanges) {
+		switch e.Verdict {
+		case upload.VerdictExecutableUploadServed, upload.VerdictTraversalFilenameServed:
+			add("upload", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case upload.VerdictSVGUploadServed:
+			add("upload", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range loginthrottle.Analyze(exchanges) {
+		if e.Verdict == loginthrottle.VerdictNoThrottleObserved {
+			add("loginthrottle", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range ssrf.Analyze(exchanges) {
+		switch e.Verdict {
+		case ssrf.VerdictMetadataEndpointReferenced, ssrf.VerdictInternalHostReferenced:
+			add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), true)
+		case ssrf.VerdictURLParamServed:
+			add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
