@@ -106,7 +106,7 @@
 //	                           secrets in URLs, credentials
 //	                           across hosts, scope escapes,
 //	                           unsafe writes (signals only)
-//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] <export.json> [...]
+//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
@@ -337,7 +337,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r websocket <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r recovery <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
@@ -2017,11 +2017,12 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 // inventories. Signals are not findings. Exit 0 whether or
 // not any signal is found.
 func cmdSignals(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] <export.json> [...]"
+	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]"
 	var specPath string
 	var sarifPath string
 	var mdPath string
 	var htmlPath string
+	var calibrationSpecs []string
 	var jsonOut bool
 	var exports []string
 	for i := 0; i < len(argv); i++ {
@@ -2054,6 +2055,15 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			}
 			i++
 			htmlPath = argv[i]
+			continue
+		}
+		if argv[i] == "--calibration" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			calibrationSpecs = append(calibrationSpecs, argv[i])
 			continue
 		}
 		if argv[i] == "--sarif" {
@@ -2116,9 +2126,50 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if htmlPath != "" {
-		html := report.HTML(found, report.Meta{
+		var calibrations []report.Calibration
+		for _, specArg := range calibrationSpecs {
+			label, paths, ok := strings.Cut(specArg, "=")
+			truthPath, signalsPath, ok2 := strings.Cut(paths, ":")
+			if !ok || !ok2 || label == "" || truthPath == "" || signalsPath == "" {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			truthData, err := os.ReadFile(truthPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "ERROR: cannot read ground truth %s: %v\n", truthPath, err)
+				return 2
+			}
+			signalsData, err := os.ReadFile(signalsPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "ERROR: cannot read signals %s: %v\n", signalsPath, err)
+				return 2
+			}
+			cases, err := calibrate.ParseTruth(truthData)
+			if err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
+			observed, err := calibrate.ParseSignals(signalsData)
+			if err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
+			calReport, err := calibrate.Analyze(cases, observed)
+			if err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
+			m := calReport.Overall
+			calibrations = append(calibrations, report.Calibration{
+				Label: label, Precision: formatMetric(m.Precision),
+				Recall: formatMetric(m.Recall), F1: formatMetric(m.F1),
+				TP: m.TruePositives, FP: m.FalsePositives,
+				FN: m.FalseNegatives, TN: m.TrueNegatives,
+			})
+		}
+		html := report.HTMLWithCalibration(found, report.Meta{
 			ExchangesScanned: len(exchanges), SpecIncluded: spec != nil,
-		})
+		}, calibrations)
 		if err := os.WriteFile(htmlPath, []byte(html), 0644); err != nil {
 			fmt.Fprintf(stderr, "ERROR: write HTML report: %v\n", err)
 			return 2
