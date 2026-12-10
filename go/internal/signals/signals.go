@@ -49,6 +49,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
@@ -188,6 +189,14 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 	for _, f := range secondpath.Analyze(exchanges) {
 		if f.Verdict == secondpath.VerdictUnchecked {
 			add("secondpath", f.Verdict, f.Primary, f.Detail(), false)
+		}
+	}
+	for _, e := range graphql.Analyze(exchanges) {
+		switch e.Verdict {
+		case graphql.VerdictCrossIDServed, graphql.VerdictIntrospectionServed:
+			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), true)
+		case graphql.VerdictSensitiveServed, graphql.VerdictMutationMulti:
+			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {

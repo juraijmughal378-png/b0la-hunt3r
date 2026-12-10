@@ -91,3 +91,23 @@ func TestEmptyInput(t *testing.T) {
 		t.Fatalf("signals = %+v", signals)
 	}
 }
+
+func TestCollectIncludesGraphqlLoud(t *testing.T) {
+	req := `{"query":"query($id: ID!) { user(id: $id) { id } }","variables":{"id":"42"}}`
+	resp := `{"data":{"user":{"id":"42"}}}`
+	mk := func(identity string) models.Exchange {
+		return models.Exchange{IdentityLabel: identity, Method: "POST",
+			URL: "http://127.0.0.1:4000/graphql", Status: 200,
+			RequestBody: req, ResponseBody: resp}
+	}
+	signals := Collect([]models.Exchange{mk("alice"), mk("bob")}, nil)
+	found := false
+	for _, s := range signals {
+		if s.Module == "graphql" && s.Verdict == "cross_id_served" && s.Loud {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("graphql cross_id_served loud signal missing: %+v", signals)
+	}
+}
