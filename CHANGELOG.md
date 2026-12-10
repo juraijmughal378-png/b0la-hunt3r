@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-10 (extra session) — Signals SARIF export (Go)
+
+- **`signals --sarif <report.sarif>`:** the unified roll-up
+  now exports SARIF 2.1.0 for CI / GitHub Code Scanning,
+  alongside `analyze --sarif`. Conservative mapping: loud
+  signals are `warning`, lesser signals `note`, nothing is
+  ever `error` — signals are not findings, and the rule
+  text says so. Per module+verdict rules, remediation in
+  the message, stable fingerprints for deduplication.
+- Go suite: **581 tests passing** (was 577; 3 SARIF +
+  1 CLI), `go vet` and race clean. Python untouched.
+
 ## 2026-12-10 (extra session) — Calibration hardening + property tests (Go)
 
 - **Calibration snapshots regenerated** after safety-policy
