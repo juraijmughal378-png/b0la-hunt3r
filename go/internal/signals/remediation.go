@@ -18,6 +18,10 @@ func Remediation(module, verdict string) string {
 		return "apply the single-item ownership check to every ID in the batch, return per-item refusals, and never let the bulk route be weaker than its single-item sibling"
 	case "chainleak":
 		return "stop disclosing other identities' object IDs in responses, and re-check ownership when an ID is used, wherever it was learned"
+	case "corspreflight":
+		return "allowlist CORS origins explicitly, never reflect arbitrary Origin values, and only send credentialed CORS headers to trusted origins"
+	case "debugpath":
+		return "disable debug/info endpoints outside development or gate them behind admin auth and network allowlists; never expose env/heapdump/metrics publicly"
 	case "enumeration":
 		return "scope list/detail queries to the caller and rate-limit ID walks per identity; unguessable IDs are defence in depth, not the fix"
 	case "errorleak":
@@ -61,6 +65,8 @@ func Remediation(module, verdict string) string {
 		return "serve sockets over wss only, authenticate the upgrade and authorise every channel/topic per identity, validate Origin, and keep tokens out of socket URLs (use a short-lived ticket or header)"
 	case "workflow":
 		return "check ownership and state-transition permission together: only the owner (or an authorised role) may move an object through its workflow"
+	case "xxe":
+		return "disable XML external entities/DTD processing and never deserialize untrusted native formats; use safe parsers and signed, schema-checked payloads"
 	case "xloc":
 		return "accept each identifier from exactly one location and reject conflicting duplicates, so a second copy cannot override the checked one"
 	default:
