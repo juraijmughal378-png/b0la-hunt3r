@@ -2040,7 +2040,7 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		"adminpath", "fieldvis", "tenantid", "redirect", "enumeration",
 		"errorleak", "methodmix", "chainleak", "workflow", "rebind",
 		"graphql", "websocket", "recovery", "upload", "login-throttle",
-		"ssrf", "debugpath", "xxe", "cors-preflight", "safety-policy", "signals", "proof-contract", "calibrate",
+		"ssrf", "debugpath", "xxe", "cors-preflight", "sensitive-file", "cache-deception", "oauth", "safety-policy", "signals", "proof-contract", "calibrate",
 	} {
 		if !strings.Contains(out, "b0la-hunt3r "+cmd+" ") && !strings.Contains(out, "b0la-hunt3r "+cmd+"\n") {
 			t.Errorf("usage missing command %s", cmd)
@@ -2069,5 +2069,32 @@ func TestCorsPreflightCommand(t *testing.T) {
 	code, out, _ := runCLI("cors-preflight", "../../../examples/corspreflight-sample-export.json")
 	if code != 0 || !strings.Contains(out, "preflight_served_multi_identity") {
 		t.Fatalf("exit=%d out=%s", code, out)
+	}
+}
+
+func TestSensitiveFileCommand(t *testing.T) {
+	code, out, _ := runCLI("sensitive-file", "../../../examples/sensitivefile-sample-export.json")
+	if code != 0 || !strings.Contains(out, "sensitive_file_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "APP_KEY") {
+		t.Fatalf("file content leaked:\n%s", out)
+	}
+}
+
+func TestCacheDeceptionCommand(t *testing.T) {
+	code, out, _ := runCLI("cache-deception", "../../../examples/cachedeception-sample-export.json")
+	if code != 0 || !strings.Contains(out, "private_with_static_suffix_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+}
+
+func TestOAuthCommand(t *testing.T) {
+	code, out, _ := runCLI("oauth", "../../../examples/oauth-sample-export.json")
+	if code != 0 || !strings.Contains(out, "external_redirect_uri_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "evil.example.test") {
+		t.Fatalf("redirect_uri leaked:\n%s", out)
 	}
 }
