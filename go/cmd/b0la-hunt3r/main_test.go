@@ -2040,10 +2040,34 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		"adminpath", "fieldvis", "tenantid", "redirect", "enumeration",
 		"errorleak", "methodmix", "chainleak", "workflow", "rebind",
 		"graphql", "websocket", "recovery", "upload", "login-throttle",
-		"ssrf", "safety-policy", "signals", "proof-contract", "calibrate",
+		"ssrf", "debugpath", "xxe", "cors-preflight", "safety-policy", "signals", "proof-contract", "calibrate",
 	} {
 		if !strings.Contains(out, "b0la-hunt3r "+cmd+" ") && !strings.Contains(out, "b0la-hunt3r "+cmd+"\n") {
 			t.Errorf("usage missing command %s", cmd)
 		}
+	}
+}
+
+func TestDebugpathCommand(t *testing.T) {
+	code, out, _ := runCLI("debugpath", "../../../examples/debugpath-sample-export.json")
+	if code != 0 || !strings.Contains(out, "debug_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+}
+
+func TestXXECommand(t *testing.T) {
+	code, out, _ := runCLI("xxe", "../../../examples/xxe-sample-export.json")
+	if code != 0 || !strings.Contains(out, "external_entity_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "/etc/passwd") {
+		t.Fatalf("entity target leaked:\n%s", out)
+	}
+}
+
+func TestCorsPreflightCommand(t *testing.T) {
+	code, out, _ := runCLI("cors-preflight", "../../../examples/corspreflight-sample-export.json")
+	if code != 0 || !strings.Contains(out, "preflight_served_multi_identity") {
+		t.Fatalf("exit=%d out=%s", code, out)
 	}
 }
