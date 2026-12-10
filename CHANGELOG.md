@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-10 (extra session 2) — HTML report, WebSocket + recovery inventories, coverage (Go)
+
+- **`signals --html <report.html>`**: self-contained client
+  HTML triage report (inline CSS only, no scripts/external
+  resources, XSS-escaped signal text, summary + per-module
+  counts, loud first, fix-if-confirmed, optional calibration
+  section). Usage guide: `docs/usage-signals-reports.md`.
+- **WebSocket inventory** (new `internal/websocket`, 35th
+  CLI): plaintext ws, tokens in socket URLs, cross-identity
+  served upgrades. **Account-recovery inventory** (new
+  `internal/recovery`, 36th CLI): reset tokens in
+  URL/response, enumeration splits. Cache/CORS header
+  verdicts are unobservable in headerless recordings, so
+  the planned cache module pivoted to recovery. Both joined
+  `signals` + remediation. Labs: 0 endpoints on crAPI/Juice
+  Shop recordings (honest negative, fixture-verified).
+- **Coverage hardening**: signals 59.7% -> 88.2% (fixture
+  roll-up test), crawl 68.2% -> 85.3% (RecordAllParallel),
+  massassign 76.4% -> 92.9%, identities 76.7% -> 80.0%.
+- Go suite: **646 tests passing** (was 593), `go vet` and
+  race (touched packages) clean. Python untouched.
+
 ## 2026-12-10 (extra session) — Fuzz targets (Go)
 
 - **Fuzz targets** for the new parsers:

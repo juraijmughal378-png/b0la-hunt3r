@@ -2077,6 +2077,28 @@ commands and merge output by eye.
   unchanged (crAPI 14/3 loud, Juice 3/1). Honest negative;
   no GraphQL lab target exists yet.
 
+### `internal/websocket` + `internal/recovery` — socket & recovery inventories (Go-first, extra session 2, 2026-12-10)
+
+- `websocket` (35th subcommand) inventories recorded socket
+  endpoints: plaintext `ws://` to non-loopback, credential
+  parameters in socket URLs (names only), upgrades served to
+  multiple identities. `recovery` (36th) inventories account
+  recovery: reset tokens in URL/response (names only),
+  enumeration splits (2xx vs 404 on one template),
+  cross-identity served flows. Both joined `signals` with
+  remediation text. Recordings carry no headers, so upgrade
+  auth/Origin and cache/CORS header verdicts are unobservable
+  and never claimed — that constraint pivoted the planned
+  cache module to recovery.
+- `signals --html` renders the roll-up as a self-contained
+  client HTML report (inline CSS, no scripts/external
+  resources, all signal text escaped, optional calibration
+  section) beside `--md`/`--sarif`.
+- Lab verification:
+  `labs/verification/websocket-recovery-2026-12-10.md` — 0
+  socket/recovery endpoints on crAPI (50 exchanges) and
+  Juice Shop (10). Honest negative; fixtures prove shapes.
+
 ### `internal/proofcontract` — offline evidence-pack contract (Go-first, extra session 2026-12-10)
 
 - The proof bar defined before the engine: a versioned,
