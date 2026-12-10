@@ -27,7 +27,12 @@
   for secret-leak invariants. HTML report gained
   `--calibration` scorecards; recorder/sessionvalues/
   specsecurity coverage raised (82->91%, 81->89%, 81->94%).
-- Go suite: **742 tests passing** (was 593), `go vet` and
+- **Debugpath / XXE / CORS-preflight inventories**
+  (40th-42nd CLI) joined the roll-up; 0 endpoints on lab
+  recordings, fixture-verified. Usage list now complete
+  (import-har/ids/spec-security were missing) with a
+  completeness test.
+- Go suite: **794 tests passing** (was 593), `go vet` and
   race (touched packages) clean. Python untouched.
 
 ## 2026-12-10 (extra session) — Fuzz targets (Go)

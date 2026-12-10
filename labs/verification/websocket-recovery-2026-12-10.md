@@ -28,3 +28,6 @@ planned cache module to recovery (see research note).
 The crAPI SSRF signals are the known lab shape (mechanic API
 URL supplied by the client); values are not recorded in the
 output. Signal only — live confirmation is Week 3+ work.
+
+Debugpath / XXE / CORS-preflight: 0 endpoints on both labs
+(crAPI 50, Juice Shop 10 exchanges). Fixture-verified only.
