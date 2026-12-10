@@ -30,6 +30,7 @@ Options (combinable, any order):
 | `--sarif <report.sarif>` | SARIF 2.1.0 log for Code Scanning / CI |
 | `--md <report.md>` | client-readable Markdown triage report |
 | `--html <report.html>` | self-contained HTML triage report (inline CSS, no scripts, no external resources; all signal text escaped) |
+| `--calibration <label=truth.json:signals.json>` | add a labelled calibration scorecard to the HTML report (repeatable) |
 
 Multiple exports are merged: `signals alice.json bob.json`.
 Exit code is 0 whether or not signals are found; 2 on usage or
@@ -39,6 +40,7 @@ read errors.
 
 ```sh
 ./b0la-hunt3r signals --md report.md --html report.html \
+  --calibration crAPI=../labs/calibration/crapi-truth.json:../labs/calibration/crapi-signals.json \
   --sarif report.sarif alice.json bob.json
 ```
 

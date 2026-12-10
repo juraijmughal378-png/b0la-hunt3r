@@ -19,7 +19,15 @@
 - **Coverage hardening**: signals 59.7% -> 88.2% (fixture
   roll-up test), crawl 68.2% -> 85.3% (RecordAllParallel),
   massassign 76.4% -> 92.9%, identities 76.7% -> 80.0%.
-- Go suite: **646 tests passing** (was 593), `go vet` and
+- **SSRF / upload / login-throttle inventories** (37th-39th
+  CLI): destination parameters referencing metadata/internal
+  hosts (crAPI lab: 2 internal-host signals), executable/
+  traversal uploads served, login failures with no throttle
+  observed. All joined `signals` + remediation, fuzz targets
+  for secret-leak invariants. HTML report gained
+  `--calibration` scorecards; recorder/sessionvalues/
+  specsecurity coverage raised (82->91%, 81->89%, 81->94%).
+- Go suite: **742 tests passing** (was 593), `go vet` and
   race (touched packages) clean. Python untouched.
 
 ## 2026-12-10 (extra session) — Fuzz targets (Go)

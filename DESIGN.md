@@ -2098,6 +2098,10 @@ commands and merge output by eye.
   `labs/verification/websocket-recovery-2026-12-10.md` — 0
   socket/recovery endpoints on crAPI (50 exchanges) and
   Juice Shop (10). Honest negative; fixtures prove shapes.
+- Same session: `ssrf`, `upload`, `login-throttle`
+  inventories (37th-39th subcommands) joined the roll-up;
+  crAPI recordings carry 2 internal-host SSRF signals
+  (`mechanic_api`, `image_url`), upload/login surfaces 0.
 
 ### `internal/proofcontract` — offline evidence-pack contract (Go-first, extra session 2026-12-10)
 

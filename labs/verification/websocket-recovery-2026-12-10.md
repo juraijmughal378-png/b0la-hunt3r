@@ -17,3 +17,14 @@ on lab traffic. Recordings carry no headers: upgrade
 auth/Origin and cache/CORS header verdicts are not observable
 and are never claimed — the same constraint that pivoted the
 planned cache module to recovery (see research note).
+
+## Upload / login-throttle / SSRF (same session)
+
+| Lab | Upload | Login-throttle | SSRF |
+|---|---:|---:|---:|
+| crAPI (50) | 0 | 0 | **2 internal_host_referenced** (`mechanic_api`, `image_url`, served 200 to alice+bob) |
+| Juice Shop (10) | 0 | 0 | 0 |
+
+The crAPI SSRF signals are the known lab shape (mechanic API
+URL supplied by the client); values are not recorded in the
+output. Signal only — live confirmation is Week 3+ work.
