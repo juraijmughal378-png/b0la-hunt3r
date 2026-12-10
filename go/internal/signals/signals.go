@@ -53,12 +53,14 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 )
@@ -207,6 +209,23 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), true)
 		case safetypolicy.VerdictScopeEscape, safetypolicy.VerdictUnsafeWrite:
 			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), false)
+		}
+	}
+	for _, e := range websocket.Analyze(exchanges) {
+		switch e.Verdict {
+		case websocket.VerdictPlaintextWS, websocket.VerdictTokenInURL:
+			add("websocket", e.Verdict, e.Endpoint, e.Detail(), true)
+		case websocket.VerdictCrossIdentityServed:
+			add("websocket", e.Verdict, e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range recovery.Analyze(exchanges) {
+		switch e.Verdict {
+		case recovery.VerdictResetTokenInResponse, recovery.VerdictResetTokenInURL,
+			recovery.VerdictEnumerationSplit:
+			add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case recovery.VerdictServedCrossIdentity:
+			add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
