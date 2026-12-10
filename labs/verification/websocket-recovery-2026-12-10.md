@@ -31,3 +31,5 @@ output. Signal only — live confirmation is Week 3+ work.
 
 Debugpath / XXE / CORS-preflight: 0 endpoints on both labs
 (crAPI 50, Juice Shop 10 exchanges). Fixture-verified only.
+Sensitive-file / cache-deception / OAuth: 0 endpoints on
+both labs. Fixture-verified only.

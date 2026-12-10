@@ -32,7 +32,10 @@
   recordings, fixture-verified. Usage list now complete
   (import-har/ids/spec-security were missing) with a
   completeness test.
-- Go suite: **794 tests passing** (was 593), `go vet` and
+- **OAuth / cache-deception / sensitive-file inventories**
+  (43rd-45th CLI) joined the roll-up; 0 endpoints on lab
+  recordings. Calibrate/scope coverage raised.
+- Go suite: **841 tests passing** (was 593), `go vet` and
   race (touched packages) clean. Python untouched.
 
 ## 2026-12-10 (extra session) — Fuzz targets (Go)
