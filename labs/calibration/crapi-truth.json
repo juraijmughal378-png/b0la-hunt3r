@@ -56,17 +56,17 @@
         },
         {
             "expected": "quiet",
-            "id": "crapi-safetypolicy-no-secret-in-url",
-            "module": "safetypolicy",
-            "note": "Provenance: absence true negative \u2014 2026-12-10 safety-policy audit of these recordings found no secret_in_url; dashboard was recorded without a token parameter.",
-            "subject": "GET /identity/api/v2/user/dashboard ?access_token"
+            "id": "crapi-errorleak-generic-500",
+            "module": "errorleak",
+            "note": "Provenance: evaluated quiet verdict error_generic \u2014 apply_coupon returned a generic 500 body to both identities with no stack/SQL/path/debug/version markers on independent inspection.",
+            "subject": "/workshop/api/shop/apply_coupon"
         },
         {
             "expected": "quiet",
-            "id": "crapi-graphql-no-operations",
-            "module": "graphql",
-            "note": "Provenance: absence true negative \u2014 crAPI recordings are REST; GraphQL inventory verified 0 operations on 2026-12-10.",
-            "subject": "query user"
+            "id": "crapi-fieldvis-products-catalogue",
+            "module": "fieldvis",
+            "note": "Provenance: evaluated quiet verdict field_set_uniform \u2014 POST products response fields are catalogue data only (id, image_url, name, price), no personal/sensitive fields.",
+            "subject": "POST /workshop/api/shop/products"
         }
     ],
     "schema_version": 1

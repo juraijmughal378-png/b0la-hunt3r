@@ -18,17 +18,10 @@
         },
         {
             "expected": "quiet",
-            "id": "juice-safetypolicy-no-secret-in-url",
-            "module": "safetypolicy",
-            "note": "Provenance: absence true negative \u2014 2026-12-10 safety-policy audit found 0 signals on these recordings; whoami was recorded without a token parameter.",
-            "subject": "GET /rest/user/whoami ?token"
-        },
-        {
-            "expected": "quiet",
-            "id": "juice-graphql-no-operations",
-            "module": "graphql",
-            "note": "Provenance: absence true negative \u2014 Juice Shop recordings are REST; GraphQL inventory verified 0 operations on 2026-12-10.",
-            "subject": "query user"
+            "id": "juice-fieldvis-whoami-own-data",
+            "module": "fieldvis",
+            "note": "Provenance: evaluated quiet verdict field_set_uniform \u2014 whoami returned each caller's own identity data (distinct user IDs per identity), the caller's-own-data quiet shape.",
+            "subject": "GET /rest/user/whoami"
         }
     ],
     "schema_version": 1
