@@ -93,3 +93,6 @@ alice's thing 42 content).
   env refused. `xxe-sample-export.json` — external entity
   served. `corspreflight-sample-export.json` — preflight
   served to two identities.
+- `oauth-sample-export.json`, `cachedeception-sample-export.json`,
+  `sensitivefile-sample-export.json` — OAuth external
+  redirect_uri, private page with .css suffix, .env served.
