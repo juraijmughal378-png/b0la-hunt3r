@@ -1964,3 +1964,26 @@ func TestRecoveryCommand(t *testing.T) {
 		t.Fatalf("usage exit = %d, want 2", code)
 	}
 }
+
+func TestSignalsHTMLCalibrationSection(t *testing.T) {
+	path := t.TempDir() + "/report.html"
+	code, _, _ := runCLI("signals", "--html", path,
+		"--calibration", "crAPI=../../../labs/calibration/crapi-truth.json:../../../labs/calibration/crapi-signals.json",
+		"../../../examples/safetypolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Calibration", "crAPI", "0.714"} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("html missing %q", want)
+		}
+	}
+	if code, _, _ := runCLI("signals", "--html", path, "--calibration", "bad-spec",
+		"../../../examples/safetypolicy-sample-export.json"); code != 2 {
+		t.Fatalf("bad calibration spec exit = %d, want 2", code)
+	}
+}
