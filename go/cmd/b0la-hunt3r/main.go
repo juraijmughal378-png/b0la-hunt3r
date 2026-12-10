@@ -99,7 +99,7 @@
 //	                           secrets in URLs, credentials
 //	                           across hosts, scope escapes,
 //	                           unsafe writes (signals only)
-//	signals [--spec <spec.json>] [--json] <export.json> [...]
+//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
@@ -321,7 +321,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
@@ -1935,8 +1935,9 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 // inventories. Signals are not findings. Exit 0 whether or
 // not any signal is found.
 func cmdSignals(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]"
+	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] <export.json> [...]"
 	var specPath string
+	var sarifPath string
 	var jsonOut bool
 	var exports []string
 	for i := 0; i < len(argv); i++ {
@@ -1951,6 +1952,15 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			}
 			i++
 			specPath = argv[i]
+			continue
+		}
+		if argv[i] == "--sarif" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			sarifPath = argv[i]
 			continue
 		}
 		if strings.HasPrefix(argv[i], "-") {
@@ -1979,6 +1989,21 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	found := signals.Collect(exchanges, spec)
+	if sarifPath != "" {
+		inputs := make([]sarif.SignalInput, 0, len(found))
+		for _, signal := range found {
+			inputs = append(inputs, sarif.SignalInput{
+				Module: signal.Module, Verdict: signal.Verdict,
+				Subject: signal.Subject, Detail: signal.Detail,
+				Remediation: signals.Remediation(signal.Module, signal.Verdict),
+				Loud:        signal.Loud,
+			})
+		}
+		if err := sarif.WriteSignalLog(sarifPath, inputs); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write SARIF report: %v\n", err)
+			return 2
+		}
+	}
 	if jsonOut {
 		type jsonSignal struct {
 			Module  string `json:"module"`
