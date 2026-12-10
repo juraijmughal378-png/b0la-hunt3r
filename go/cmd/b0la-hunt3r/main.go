@@ -141,6 +141,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
@@ -161,6 +162,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
@@ -172,6 +174,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
@@ -284,6 +287,12 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdXXE(argv[1:], stdout, stderr)
 		case "cors-preflight":
 			return cmdCorsPreflight(argv[1:], stdout, stderr)
+		case "sensitive-file":
+			return cmdSensitiveFile(argv[1:], stdout, stderr)
+		case "cache-deception":
+			return cmdCacheDeception(argv[1:], stdout, stderr)
+		case "oauth":
+			return cmdOAuth(argv[1:], stdout, stderr)
 		case "safety-policy":
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
@@ -363,6 +372,9 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "  b0la-hunt3r debugpath <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r xxe <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r cors-preflight <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r sensitive-file <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r cache-deception <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r oauth <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
@@ -2142,6 +2154,102 @@ func cmdCorsPreflight(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "CORS preflight inventory")
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
 	fmt.Fprintf(stdout, "  preflight endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdSensitiveFile inventories recorded traffic (see internal/sensitivefile).
+// Signals only.
+func cmdSensitiveFile(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r sensitive-file <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := sensitivefile.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Sensitive-file inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  sensitive files: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdCacheDeception inventories recorded traffic (see internal/cachedeception).
+// Signals only.
+func cmdCacheDeception(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r cache-deception <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := cachedeception.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web-cache-deception inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  cache-deception shapes: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdOAuth inventories recorded OAuth/OIDC flows
+// (see internal/oauth). Signals only.
+func cmdOAuth(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r oauth <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := oauth.Analyze(exchanges)
+	fmt.Fprintln(stdout, "OAuth/OIDC flow inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  oauth endpoints: %d\n", len(found))
 	for _, e := range found {
 		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
 			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
