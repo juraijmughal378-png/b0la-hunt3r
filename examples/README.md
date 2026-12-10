@@ -67,6 +67,9 @@ b0la-hunt3r validate-config examples/identities.example.yaml
 Expected `analyze` verdicts: 7 as_expected, 1 inconclusive (bob's
 empty-shell read of thing 44), 1 policy_violation (bob received
 alice's thing 42 content).
+- `proof-contract-example.json` — the `proof-contract`
+  subcommand: a labelled fixture evidence pack meeting
+  the contract (not a real finding).
 - `safetypolicy-sample-export.json` — the `safety-policy`
   subcommand: secret in URL, one credential sent to two
   hosts, external redirect, recorded DELETE, writes with

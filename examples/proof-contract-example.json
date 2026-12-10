@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "tool": {
+    "name": "B0LA-HUNT3R",
+    "version": "0.1.0"
+  },
+  "finding": {
+    "title": "Example only: cross-identity object read (fixture, not a real finding)",
+    "severity": "high",
+    "owasp": "API1:2023",
+    "cwe": "CWE-359"
+  },
+  "identities": {
+    "owner": "alice",
+    "accessed_as": "bob"
+  },
+  "canary": {
+    "marker_sha256": "bf06865a718f20c4eb41cb876428247d0acaa336f3c130577448d27bfeb1e7e6"
+  },
+  "exchanges": [
+    {
+      "role": "owner_baseline",
+      "identity": "alice",
+      "method": "GET",
+      "url": "https://api.example.test/items/42",
+      "status": 200,
+      "request_sha256": "3ad1546e7a055d024ddfd9e91d0cd99bc731528fa724fc26417175e3b7a67a16",
+      "response_sha256": "6bcb1baaaa42698a8869b14a24b9369df3845ae48f173989f888b9ea72fabccd",
+      "redacted": true
+    },
+    {
+      "role": "accessed",
+      "identity": "bob",
+      "method": "GET",
+      "url": "https://api.example.test/items/42",
+      "status": 200,
+      "request_sha256": "6053686f9fb74547b1d823c8babe4a2599a69939e67f99c1eecb21d688647f86",
+      "response_sha256": "167adc6e8e8ba57b892b23e4f8e2ae56a5f8546ebd1e1a3c68c82cd2db9e5fc7",
+      "redacted": true
+    },
+    {
+      "role": "reproduction",
+      "identity": "bob",
+      "method": "GET",
+      "url": "https://api.example.test/items/42",
+      "status": 200,
+      "request_sha256": "f9b270e0a6e2204e2c4a1592c9a992b6c3da48a8dd882d5011c6d46a1435969d",
+      "response_sha256": "ddf03a131593f0566c7b4844204631ef218583c0fa6038e1a967f41a92741be7",
+      "redacted": true
+    }
+  ],
+  "oracle": {
+    "verdict": "confirmed",
+    "rule": "canary marker hash present in accessed response and absent from public baseline",
+    "detail": "fixture example of the contract shape"
+  },
+  "reproduction": {
+    "runs": 2,
+    "second_run_confirmed": true
+  },
+  "safety": {
+    "scope_hosts": [
+      "api.example.test"
+    ],
+    "methods": [
+      "GET"
+    ],
+    "redirects_followed": false,
+    "writes_excluded": true
+  },
+  "redaction": {
+    "attested": true,
+    "fields": [
+      "authorization",
+      "cookie"
+    ]
+  },
+  "remediation": "Scope every object lookup by the caller identity in the data layer and return 404 for foreign objects."
+}
