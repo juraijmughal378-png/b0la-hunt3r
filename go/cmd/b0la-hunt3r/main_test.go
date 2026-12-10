@@ -1905,3 +1905,62 @@ func TestSignalsMarkdownReport(t *testing.T) {
 		t.Fatalf("secret leaked into report:\n%s", data)
 	}
 }
+
+func TestSignalsHTMLReport(t *testing.T) {
+	path := t.TempDir() + "/report.html"
+	code, _, _ := runCLI("signals", "--html", path, "../../../examples/safetypolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"<!DOCTYPE html>", "Signals are not findings", "secret_in_url", "Fix if confirmed"} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("html report missing %q", want)
+		}
+	}
+	if strings.Contains(string(data), "example-secret-value") || strings.Contains(string(data), "<script") {
+		t.Fatalf("secret or script in html report")
+	}
+	if code, _, _ := runCLI("signals", "--html"); code != 2 {
+		t.Fatalf("missing --html value exit = %d, want 2", code)
+	}
+}
+
+func TestWebsocketCommand(t *testing.T) {
+	code, out, _ := runCLI("websocket", "../../../examples/websocket-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"WebSocket surface inventory", "token_in_url", "plaintext_ws"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "example-token-value") {
+		t.Fatalf("token value leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("websocket"); code != 2 {
+		t.Fatalf("usage exit = %d, want 2", code)
+	}
+}
+
+func TestRecoveryCommand(t *testing.T) {
+	code, out, _ := runCLI("recovery", "../../../examples/recovery-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{"Account-recovery inventory", "recovery_enumeration_split", "reset_token_in_url"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "example-reset-value") {
+		t.Fatalf("reset token leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("recovery"); code != 2 {
+		t.Fatalf("usage exit = %d, want 2", code)
+	}
+}
