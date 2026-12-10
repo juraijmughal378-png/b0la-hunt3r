@@ -99,7 +99,7 @@
 //	                           secrets in URLs, credentials
 //	                           across hosts, scope escapes,
 //	                           unsafe writes (signals only)
-//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] <export.json> [...]
+//	signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
@@ -156,6 +156,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/report"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
@@ -321,7 +322,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
@@ -1935,9 +1936,10 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 // inventories. Signals are not findings. Exit 0 whether or
 // not any signal is found.
 func cmdSignals(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] <export.json> [...]"
+	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] <export.json> [...]"
 	var specPath string
 	var sarifPath string
+	var mdPath string
 	var jsonOut bool
 	var exports []string
 	for i := 0; i < len(argv); i++ {
@@ -1952,6 +1954,15 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			}
 			i++
 			specPath = argv[i]
+			continue
+		}
+		if argv[i] == "--md" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			mdPath = argv[i]
 			continue
 		}
 		if argv[i] == "--sarif" {
@@ -2001,6 +2012,15 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		}
 		if err := sarif.WriteSignalLog(sarifPath, inputs); err != nil {
 			fmt.Fprintf(stderr, "ERROR: write SARIF report: %v\n", err)
+			return 2
+		}
+	}
+	if mdPath != "" {
+		md := report.Markdown(found, report.Meta{
+			ExchangesScanned: len(exchanges), SpecIncluded: spec != nil,
+		})
+		if err := os.WriteFile(mdPath, []byte(md), 0644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write Markdown report: %v\n", err)
 			return 2
 		}
 	}
