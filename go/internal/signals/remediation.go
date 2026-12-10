@@ -37,6 +37,8 @@ func Remediation(module, verdict string) string {
 		return "enforce authentication and authorisation in middleware before routing so every verb on a path gets the same check"
 	case "rebind":
 		return "validate foreign keys against the caller's ownership, not mere existence, before binding another object into a write"
+	case "recovery":
+		return "make recovery responses indistinguishable for known and unknown accounts, deliver reset tokens only out-of-band with short expiry and single use, and never echo a reset token in an API response or URL that gets logged"
 	case "redirect":
 		return "allowlist redirect targets to relative paths or known hosts; never reflect a client-supplied absolute URL into a Location header"
 	case "safetypolicy":
@@ -49,6 +51,8 @@ func Remediation(module, verdict string) string {
 		return "derive tenant context from the validated session/token, never from a client-supplied field, header or parameter"
 	case "versiondrift":
 		return "apply the same authorisation policy to every API version of a family and retire old versions that cannot enforce it"
+	case "websocket":
+		return "serve sockets over wss only, authenticate the upgrade and authorise every channel/topic per identity, validate Origin, and keep tokens out of socket URLs (use a short-lived ticket or header)"
 	case "workflow":
 		return "check ownership and state-transition permission together: only the owner (or an authorised role) may move an object through its workflow"
 	case "xloc":
