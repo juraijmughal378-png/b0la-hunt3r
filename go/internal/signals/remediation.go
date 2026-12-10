@@ -16,6 +16,8 @@ func Remediation(module, verdict string) string {
 		return "deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
 	case "bulk":
 		return "apply the single-item ownership check to every ID in the batch, return per-item refusals, and never let the bulk route be weaker than its single-item sibling"
+	case "cachedeception":
+		return "never cache authenticated responses, set Cache-Control: no-store on private data, and make the origin ignore static suffixes on dynamic routes"
 	case "chainleak":
 		return "stop disclosing other identities' object IDs in responses, and re-check ownership when an ID is used, wherever it was learned"
 	case "corspreflight":
@@ -41,6 +43,8 @@ func Remediation(module, verdict string) string {
 		return "rate-limit and progressively lock out repeated login failures per account and IP, with generic errors that do not reveal whether the account exists"
 	case "methodmix":
 		return "enforce authentication and authorisation in middleware before routing so every verb on a path gets the same check"
+	case "oauth":
+		return "use authorization code flow with PKCE, exact-match redirect URIs against a registered allowlist, and short-lived tokens"
 	case "rebind":
 		return "validate foreign keys against the caller's ownership, not mere existence, before binding another object into a write"
 	case "recovery":
@@ -51,6 +55,8 @@ func Remediation(module, verdict string) string {
 		return "bind credentials to one origin and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
 	case "secondpath":
 		return "route every path to the same record through one authorisation layer — export, search, bulk and nested routes included"
+	case "sensitivefile":
+		return "remove sensitive files from the web root, block dotfiles/backups at the server, and rotate any secret that was served"
 	case "shadow":
 		return "inventory every served route, declare it in the spec with its auth policy, and remove or gate undocumented and zombie operations"
 	case "ssrf":
