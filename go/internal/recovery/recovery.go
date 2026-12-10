@@ -1,0 +1,505 @@
+// Package recovery is the account-recovery inventory over
+// recorded traffic: the pivot module after cache/CORS header
+// verdicts proved unobservable in recordings.
+//
+// models.Exchange records only identity, method, URL, status
+// and the request/response bodies — no headers are recorded.
+// Cache-Control, CORS, Referrer-Policy, Set-Cookie flags and
+// every other header verdict are therefore unobservable from
+// a recording, and this package does not pretend otherwise:
+// it inventories what the recording does carry about the
+// account-recovery surface (forgot/reset/recover/unlock
+// flows), which is where account takeover usually starts.
+// A reset token in a URL lands in server logs, browser
+// history and Referer headers; a reset token echoed in a
+// response body hands the secret to whoever can read that
+// response; a recovery endpoint that answers 2xx for one
+// identity and 404 for another is an account-existence
+// oracle shape.
+//
+// Detection is by exact path segment, case-insensitive:
+// forgot, reset, recover, recovery, password-reset,
+// reset-password, account-recovery, unlock. Exchanges are
+// grouped by endpoint template — method + host + path with
+// numeric/UUID segments folded to {id} and long-token (or
+// token-shaped, after a recovery segment) segments folded
+// to {token} — so per-account and per-token URLs collapse
+// into one inventory row. Scheme is not part of the
+// template.
+//
+// Verdicts, loudest first; one per template, so a louder
+// verdict masks quieter shapes on the same template (the
+// underlying identities/statuses/parameter names stay on
+// the Entry for the operator to read):
+//
+//   - reset_token_in_response: a 2xx response JSON body
+//     carried a reset_token/token field with a scalar
+//     value. Field name only is recorded.
+//   - reset_token_in_url: the query string carried a
+//     token/reset_token/code parameter, or the path carried
+//     a token segment. Parameter name only is recorded;
+//     an unnamed path token is reported as "path_token".
+//   - recovery_enumeration_split: some identities were
+//     served 2xx while others got only 404 on the same
+//     template+method — the existence-oracle shape.
+//   - recovery_served_cross_identity: 2xx served to two or
+//     more identities. Normal for a public forgot-password
+//     form; listed so token-binding can be checked.
+//   - recovery_served: 2xx served to a single identity.
+//   - recovery_refused: no 2xx served (the quiet shape;
+//     in the recordings this is usually only 4xx).
+//
+// A flag is a signal, not a finding — exactly the
+// redirect/graphql rule. The recording cannot show token
+// expiry, single-use, email delivery, rate limiting or
+// whether a served page was bound to the right account;
+// confirmation needs a live probe (Week 3 traffic, stopped
+// by the user). Value-free throughout: token/secret values
+// are never recorded or printed, only parameter and field
+// names, and token-shaped path segments are templated away
+// before an endpoint string is built.
+//
+// Guardrails: pure and offline, recorded exchanges only, no
+// network I/O, inputs never mutated.
+package recovery
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+// Verdicts, in reporting (severity) order.
+const (
+	VerdictResetTokenInResponse = "reset_token_in_response"
+	VerdictResetTokenInURL      = "reset_token_in_url"
+	VerdictEnumerationSplit     = "recovery_enumeration_split"
+	VerdictServedCrossIdentity  = "recovery_served_cross_identity"
+	VerdictServed               = "recovery_served"
+	VerdictRefused              = "recovery_refused"
+)
+
+// recoverySegments are the exact path segments (lowercase)
+// that mark an account-recovery endpoint.
+var recoverySegments = map[string]bool{
+	"forgot": true, "reset": true, "recover": true,
+	"recovery": true, "password-reset": true,
+	"reset-password": true, "account-recovery": true,
+	"unlock": true, "forgot-password": true,
+	"forgot_password": true, "password_recovery": true,
+	"recover-password": true, "reset_password": true,
+}
+
+// safeSegments are ordinary flow-step words that may follow
+// a recovery segment without being mistaken for a token
+// value.
+var safeSegments = map[string]bool{
+	"confirm": true, "verify": true, "request": true,
+	"complete": true, "submit": true, "email": true,
+	"sms": true, "otp": true, "mfa": true,
+	"callback": true, "success": true, "done": true,
+	"form": true, "page": true, "check": true,
+	"validate": true, "send": true, "resend": true,
+	"change": true, "update": true, "new": true,
+	"set": true, "enter": true,
+}
+
+// tokenParamNames maps a normalised parameter/field name
+// (lowercase, "_" and "-" removed) to the canonical name
+// recorded for it. Query/path parameters accept all three;
+// response fields accept token/reset_token only.
+var tokenParamNames = map[string]string{
+	"token": "token", "resettoken": "reset_token",
+	"code": "code",
+}
+
+var (
+	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe = regexp.MustCompile(`^\d+$`)
+	hexRe     = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+)
+
+func normaliseName(name string) string {
+	lowered := strings.ToLower(name)
+	lowered = strings.ReplaceAll(lowered, "_", "")
+	lowered = strings.ReplaceAll(lowered, "-", "")
+	return lowered
+}
+
+// isLongToken reports whether a path segment is shaped like
+// a long opaque token: at least 20 token characters with a
+// digit or mixed case, or at least 16 hex characters mixing
+// digits and letters. Plain long words (account-recovery,
+// password-reset-confirmation) do not qualify.
+func isLongToken(segment string) bool {
+	if len(segment) >= 16 && hexRe.MatchString(segment) {
+		hasDigit, hasLetter := false, false
+		for _, r := range segment {
+			switch {
+			case r >= '0' && r <= '9':
+				hasDigit = true
+			default:
+				hasLetter = true
+			}
+		}
+		if hasDigit && hasLetter {
+			return true
+		}
+	}
+	if len(segment) < 20 {
+		return false
+	}
+	hasDigit, hasUpper, hasLower := false, false, false
+	for _, r := range segment {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r == '-' || r == '_' || r == '.' || r == '~':
+		default:
+			return false
+		}
+	}
+	return hasDigit || (hasUpper && hasLower)
+}
+
+// isTokenShaped is the looser test applied to segments
+// after a recovery segment, where a shorter value is
+// likely a code or token rather than a flow step: at
+// least 6 token characters containing a digit, at least
+// 12 mixed-case token characters, or an email-shaped
+// segment (an account identifier, templated away
+// value-free). Plain lowercase words of any length are
+// flow steps, not tokens.
+func isTokenShaped(segment string) bool {
+	if strings.Contains(segment, "@") {
+		return true
+	}
+	if len(segment) < 6 {
+		return false
+	}
+	hasDigit, hasUpper, hasLower := false, false, false
+	for _, r := range segment {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r == '-' || r == '_' || r == '.' || r == '~':
+		default:
+			return false
+		}
+	}
+	return hasDigit || (len(segment) >= 12 && hasUpper && hasLower)
+}
+
+// templateOf folds a parsed URL into its endpoint template
+// and reports whether it is a recovery endpoint and which
+// token parameters its path carries (names only). A literal
+// token/reset_token/code segment followed by a value
+// segment names that parameter; any other token or
+// id-shaped segment after a recovery segment is reported
+// as "path_token".
+func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams []string) {
+	raw := []string{}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg != "" {
+			raw = append(raw, seg)
+		}
+	}
+	params := map[string]bool{}
+	segments := make([]string, 0, len(raw))
+	seenRecovery := false
+	for i, seg := range raw {
+		lowered := strings.ToLower(seg)
+		switch {
+		case recoverySegments[lowered]:
+			isRecovery = true
+			seenRecovery = true
+			segments = append(segments, lowered)
+		case tokenParamNames[normaliseName(seg)] != "" && i+1 < len(raw):
+			// A named token parameter in the path; the
+			// next segment is its value and is folded
+			// below. The canonical name itself is kept.
+			params[tokenParamNames[normaliseName(seg)]] = true
+			segments = append(segments, tokenParamNames[normaliseName(seg)])
+		case i > 0 && tokenParamNames[normaliseName(raw[i-1])] != "":
+			// Value of a named path parameter.
+			segments = append(segments, "{token}")
+		case numericRe.MatchString(seg) || uuidRe.MatchString(seg):
+			if seenRecovery {
+				params["path_token"] = true
+			}
+			segments = append(segments, "{id}")
+		case isLongToken(seg):
+			params["path_token"] = true
+			segments = append(segments, "{token}")
+		case seenRecovery && !safeSegments[lowered] && isTokenShaped(seg):
+			params["path_token"] = true
+			segments = append(segments, "{token}")
+		default:
+			segments = append(segments, seg)
+		}
+	}
+	endpoint = "/" + strings.Join(segments, "/")
+	if parsed.Host != "" {
+		endpoint = strings.ToLower(parsed.Host) + endpoint
+	}
+	return endpoint, isRecovery, sortedKeys(params)
+}
+
+// queryTokenParams returns the canonical token parameter
+// names present in the query string. Values are never read.
+func queryTokenParams(parsed *url.URL) []string {
+	params := map[string]bool{}
+	for name := range parsed.Query() {
+		if canonical := tokenParamNames[normaliseName(name)]; canonical != "" {
+			params[canonical] = true
+		}
+	}
+	return sortedKeys(params)
+}
+
+// responseTokenFields returns the canonical reset-token
+// field names carrying a scalar value in a JSON response
+// body, at any nesting depth up to a bound. Field names
+// only; values are never recorded.
+func responseTokenFields(body string) []string {
+	fields := map[string]bool{}
+	if body == "" {
+		return nil
+	}
+	parsed, err := jsonx.Parse([]byte(body))
+	if err != nil {
+		return nil
+	}
+	var walk func(value any, depth int)
+	walk = func(value any, depth int) {
+		if depth <= 0 {
+			return
+		}
+		switch v := value.(type) {
+		case *jsonx.Object:
+			for _, key := range v.Keys {
+				if canonical := tokenParamNames[normaliseName(key)]; canonical == "token" || canonical == "reset_token" {
+					switch field := v.Values[key].(type) {
+					case string:
+						if strings.TrimSpace(field) != "" {
+							fields[canonical] = true
+						}
+					case json.Number:
+						fields[canonical] = true
+					}
+				}
+				walk(v.Values[key], depth-1)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item, depth-1)
+			}
+		}
+	}
+	walk(parsed, 10)
+	return sortedKeys(fields)
+}
+
+// Entry is one recovery endpoint template's inventory row:
+// who hit it, who it was served to, the statuses seen, and
+// the token parameter/field names observed — never values.
+type Entry struct {
+	Method   string
+	Endpoint string // host + templated path; path only when the recording has no host
+	Verdict  string
+	// Identities lists every identity that hit the
+	// template, sorted.
+	Identities []string
+	Hits       int
+	// Statuses lists the distinct response statuses
+	// seen, sorted.
+	Statuses []int
+	// ServedTo lists the identities served a 2xx, sorted.
+	ServedTo []string
+	// TokenParams lists token parameter names seen in
+	// the URL (query or path), sorted; an unnamed path
+	// token appears as "path_token".
+	TokenParams []string
+	// ResponseTokenFields lists reset-token field names
+	// seen in 2xx JSON response bodies, sorted.
+	ResponseTokenFields []string
+}
+
+func (e Entry) subject() string {
+	if e.Method == "" {
+		return e.Endpoint
+	}
+	return e.Method + " " + e.Endpoint
+}
+
+func statusList(statuses []int) string {
+	parts := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		parts = append(parts, strconv.Itoa(status))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// Detail explains the entry in one sentence, value-free:
+// parameter and field names only, never token values.
+func (e Entry) Detail() string {
+	switch e.Verdict {
+	case VerdictResetTokenInResponse:
+		return fmt.Sprintf("%s returned reset-token field(s) %s in a 2xx response body (served to %s) — the token should travel out-of-band to the account owner, not in an API response; field names only are recorded here", e.subject(), strings.Join(e.ResponseTokenFields, ", "), strings.Join(e.ServedTo, ", "))
+	case VerdictResetTokenInURL:
+		return fmt.Sprintf("%s carries token parameter(s) %s in the URL — URLs land in logs, browser history and Referer headers (headers are not recorded, so Referrer-Policy is unobservable); prefer a POST body and short-lived single-use tokens", e.subject(), strings.Join(e.TokenParams, ", "))
+	case VerdictEnumerationSplit:
+		return fmt.Sprintf("%s was served 2xx to %s but answered 404 to other identities (statuses %s) — an account-existence oracle shape; recovery responses should be uniform whether or not the account exists", e.subject(), strings.Join(e.ServedTo, ", "), statusList(e.Statuses))
+	case VerdictServedCrossIdentity:
+		return fmt.Sprintf("%s was served 2xx to %d identities (%s) — normal for a public recovery form; listed so token-to-account binding can be checked live", e.subject(), len(e.ServedTo), strings.Join(e.ServedTo, ", "))
+	case VerdictServed:
+		return fmt.Sprintf("%s was served 2xx to %s, single identity — the quiet shape", e.subject(), strings.Join(e.ServedTo, ", "))
+	default:
+		only4xx := len(e.Statuses) > 0
+		for _, status := range e.Statuses {
+			if status < 400 || status >= 500 {
+				only4xx = false
+			}
+		}
+		if only4xx {
+			return fmt.Sprintf("%s was never served 2xx; only 4xx seen (statuses %s) — the quiet shape", e.subject(), statusList(e.Statuses))
+		}
+		return fmt.Sprintf("%s was never served 2xx in the recordings (statuses %s)", e.subject(), statusList(e.Statuses))
+	}
+}
+
+// Analyze inventories account-recovery endpoints in the
+// recordings, in verdict-severity order, then method and
+// endpoint order. Non-recovery exchanges are ignored.
+func Analyze(exchanges []models.Exchange) []Entry {
+	type entryAgg struct {
+		entry        Entry
+		identities   map[string]bool
+		servedTo     map[string]bool
+		notFoundOnly map[string]bool
+		statuses     map[int]bool
+		tokenParams  map[string]bool
+		respFields   map[string]bool
+	}
+	entries := map[string]*entryAgg{}
+	for _, ex := range exchanges {
+		parsed, err := url.Parse(ex.URL)
+		if err != nil {
+			continue
+		}
+		endpoint, isRecovery, pathParams := templateOf(parsed)
+		if !isRecovery {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		key := method + "\x00" + endpoint
+		agg, ok := entries[key]
+		if !ok {
+			agg = &entryAgg{
+				entry:        Entry{Method: method, Endpoint: endpoint},
+				identities:   map[string]bool{},
+				servedTo:     map[string]bool{},
+				notFoundOnly: map[string]bool{},
+				statuses:     map[int]bool{},
+				tokenParams:  map[string]bool{},
+				respFields:   map[string]bool{},
+			}
+			entries[key] = agg
+		}
+		agg.entry.Hits++
+		agg.identities[ex.IdentityLabel] = true
+		agg.statuses[ex.Status] = true
+		if ex.Status >= 200 && ex.Status < 300 {
+			agg.servedTo[ex.IdentityLabel] = true
+			for _, field := range responseTokenFields(ex.ResponseBody) {
+				agg.respFields[field] = true
+			}
+		}
+		if ex.Status == 404 {
+			agg.notFoundOnly[ex.IdentityLabel] = true
+		}
+		for _, param := range pathParams {
+			agg.tokenParams[param] = true
+		}
+		for _, param := range queryTokenParams(parsed) {
+			agg.tokenParams[param] = true
+		}
+	}
+	out := []Entry{}
+	for _, agg := range entries {
+		entry := agg.entry
+		entry.Identities = sortedKeys(agg.identities)
+		entry.ServedTo = sortedKeys(agg.servedTo)
+		entry.TokenParams = sortedKeys(agg.tokenParams)
+		entry.ResponseTokenFields = sortedKeys(agg.respFields)
+		for status := range agg.statuses {
+			entry.Statuses = append(entry.Statuses, status)
+		}
+		sort.Ints(entry.Statuses)
+		// An identity served 2xx at least once is not a
+		// 404-only identity, even if another attempt 404'd.
+		enumerationSplit := false
+		for identity := range agg.notFoundOnly {
+			if !agg.servedTo[identity] && len(agg.servedTo) > 0 {
+				enumerationSplit = true
+			}
+		}
+		switch {
+		case len(entry.ResponseTokenFields) > 0:
+			entry.Verdict = VerdictResetTokenInResponse
+		case len(entry.TokenParams) > 0:
+			entry.Verdict = VerdictResetTokenInURL
+		case enumerationSplit:
+			entry.Verdict = VerdictEnumerationSplit
+		case len(entry.ServedTo) >= 2:
+			entry.Verdict = VerdictServedCrossIdentity
+		case len(entry.ServedTo) == 1:
+			entry.Verdict = VerdictServed
+		default:
+			entry.Verdict = VerdictRefused
+		}
+		out = append(out, entry)
+	}
+	severity := map[string]int{
+		VerdictResetTokenInResponse: 0,
+		VerdictResetTokenInURL:      1,
+		VerdictEnumerationSplit:     2,
+		VerdictServedCrossIdentity:  3,
+		VerdictServed:               4,
+		VerdictRefused:              5,
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if severity[out[i].Verdict] != severity[out[j].Verdict] {
+			return severity[out[i].Verdict] < severity[out[j].Verdict]
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		return out[i].Endpoint < out[j].Endpoint
+	})
+	return out
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
