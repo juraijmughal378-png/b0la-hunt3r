@@ -54,6 +54,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
@@ -197,6 +198,15 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), true)
 		case graphql.VerdictSensitiveServed, graphql.VerdictMutationMulti:
 			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), false)
+		}
+	}
+	for _, e := range safetypolicy.Analyze(exchanges, nil) {
+		switch e.Verdict {
+		case safetypolicy.VerdictCredentialCrossHost, safetypolicy.VerdictSecretInURL,
+			safetypolicy.VerdictRedirectLeavesScope, safetypolicy.VerdictDestructiveWrite:
+			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), true)
+		case safetypolicy.VerdictScopeEscape, safetypolicy.VerdictUnsafeWrite:
+			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
