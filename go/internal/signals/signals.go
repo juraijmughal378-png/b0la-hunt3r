@@ -43,6 +43,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
@@ -55,11 +56,13 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
@@ -272,6 +275,27 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
 		case corspreflight.VerdictPreflightServedMultiIdentity:
 			add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range sensitivefile.Analyze(exchanges) {
+		if e.Verdict == sensitivefile.VerdictServed {
+			add("sensitivefile", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range cachedeception.Analyze(exchanges) {
+		switch e.Verdict {
+		case cachedeception.VerdictPrivateWithStaticSuffixServed:
+			add("cachedeception", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case cachedeception.VerdictStaticSuffixServed:
+			add("cachedeception", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range oauth.Analyze(exchanges) {
+		switch e.Verdict {
+		case oauth.VerdictImplicitFlowServed, oauth.VerdictExternalRedirectURIServed:
+			add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case oauth.VerdictPKCEMissingServed:
+			add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
