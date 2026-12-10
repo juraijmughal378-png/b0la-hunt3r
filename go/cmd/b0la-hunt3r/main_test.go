@@ -1847,3 +1847,17 @@ func TestSafetyPolicyCommandUsageError(t *testing.T) {
 		t.Fatalf("exit/stderr = %d/%q", code, errOut)
 	}
 }
+
+func TestProofContractCommandValidFixture(t *testing.T) {
+	code, out, _ := runCLI("proof-contract", "../../../examples/proof-contract-example.json")
+	if code != 0 || !strings.Contains(out, "valid: pack meets") {
+		t.Fatalf("exit/out = %d/%q", code, out)
+	}
+}
+
+func TestProofContractCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("proof-contract")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r proof-contract") {
+		t.Fatalf("exit/stderr = %d/%q", code, errOut)
+	}
+}
