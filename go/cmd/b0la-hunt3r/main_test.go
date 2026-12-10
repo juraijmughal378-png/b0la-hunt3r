@@ -1786,3 +1786,33 @@ func TestSignalsJSONCommandEmptyArray(t *testing.T) {
 		t.Fatalf("stdout missing signals array:\n%s", out)
 	}
 }
+
+// TestGraphqlCommandFlagsSampleFixture: the bundled GraphQL
+// export carries the same user ID served to two identities
+// and an answered introspection query.
+func TestGraphqlCommandFlagsSampleFixture(t *testing.T) {
+	code, out, _ := runCLI("graphql", "../../../examples/graphql-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	for _, want := range []string{
+		"exchanges scanned: 4",
+		"GraphQL root fields: 3",
+		"cross_id_served: 1",
+		"introspection_served: 1",
+		"query user [cross_id_served]",
+		"not a finding",
+		"signals, not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestGraphqlCommandUsageError(t *testing.T) {
+	code, _, errOut := runCLI("graphql")
+	if code != 2 || !strings.Contains(errOut, "usage: b0la-hunt3r graphql") {
+		t.Fatalf("exit/stderr = %d/%q", code, errOut)
+	}
+}
