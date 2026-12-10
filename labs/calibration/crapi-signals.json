@@ -20,6 +20,84 @@
       "loud": true
     },
     {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /community/api/v2/community/posts",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /community/api/v2/community/posts/G3ykBueLgkxBnRBkUmdZxW/comment",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /community/api/v2/community/posts/LWqdNCx7kjfWsDSHoqx2TJ/comment",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /community/api/v2/coupon/new-coupon",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /community/api/v2/coupon/validate-coupon",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /identity/api/auth/forget-password",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /identity/api/v2/vehicle/add_vehicle",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /identity/api/v2/vehicle/resend_email",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /workshop/api/merchant/contact_mechanic",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /workshop/api/shop/orders",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /workshop/api/shop/orders/return_order",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /workshop/api/shop/products",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "PUT /workshop/api/shop/orders/{id}",
+      "loud": false
+    },
+    {
       "module": "secondpath",
       "verdict": "second_path_unchecked",
       "subject": "GET /community/api/v2/community/posts/recent",
