@@ -156,6 +156,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
@@ -173,7 +174,9 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
@@ -266,6 +269,12 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdWebsocket(argv[1:], stdout, stderr)
 		case "recovery":
 			return cmdRecovery(argv[1:], stdout, stderr)
+		case "upload":
+			return cmdUpload(argv[1:], stdout, stderr)
+		case "login-throttle":
+			return cmdLoginThrottle(argv[1:], stdout, stderr)
+		case "ssrf":
+			return cmdSSRF(argv[1:], stdout, stderr)
 		case "safety-policy":
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
@@ -336,6 +345,9 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r websocket <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r recovery <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r upload <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r login-throttle <export.json> [...]")
+	fmt.Fprintln(stdout, "  b0la-hunt3r ssrf <export.json> [...]")
 	fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
@@ -1931,6 +1943,101 @@ func cmdRecovery(argv []string, stdout, stderr io.Writer) int {
 	}
 	if len(found) == 0 {
 		fmt.Fprintln(stdout, "  none: no account-recovery endpoints were observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdUpload inventories recorded file-upload surface
+// (see internal/upload). Signals only.
+func cmdUpload(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r upload <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := upload.Analyze(exchanges)
+	fmt.Fprintln(stdout, "File-upload surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  upload endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no file-upload endpoints were observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdLoginThrottle inventories recorded login throttling
+// (see internal/loginthrottle). Signals only.
+func cmdLoginThrottle(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r login-throttle <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := loginthrottle.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Login-throttling inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  auth endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no auth endpoints were observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+
+// cmdSSRF inventories recorded SSRF surface
+// (see internal/ssrf). Signals only.
+func cmdSSRF(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r ssrf <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := ssrf.Analyze(exchanges)
+	fmt.Fprintln(stdout, "SSRF surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  destination parameters: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Param, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no client-supplied destination parameters were observed")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
