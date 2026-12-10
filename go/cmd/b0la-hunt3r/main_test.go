@@ -1861,3 +1861,27 @@ func TestProofContractCommandUsageError(t *testing.T) {
 		t.Fatalf("exit/stderr = %d/%q", code, errOut)
 	}
 }
+
+func TestSignalsSarifExport(t *testing.T) {
+	path := t.TempDir() + "/signals.sarif"
+	code, out, _ := runCLI("signals", "--sarif", path, "../../../examples/safetypolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; out:\n%s", code, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"version": "2.1.0"`,
+		"BOLA_SIGNAL_SAFETYPOLICY_SECRET_IN_URL",
+		`"level": "warning"`,
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("sarif missing %q:\n%s", want, data)
+		}
+	}
+	if strings.Contains(string(data), "example-secret-value") {
+		t.Fatalf("secret leaked into SARIF:\n%s", data)
+	}
+}
