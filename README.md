@@ -9,7 +9,7 @@ Signals are cheap. Findings need evidence.</p>
   <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-red"></a>
   <img alt="Go" src="https://img.shields.io/badge/Go-1.23-00ADD8">
   <img alt="Go tests" src="https://img.shields.io/badge/Go%20tests-577%20passing-brightgreen">
-  <img alt="CLI commands" src="https://img.shields.io/badge/CLI%20commands-32-orange">
+  <img alt="CLI commands" src="https://img.shields.io/badge/CLI%20commands-34-orange">
   <a href="https://doi.org/10.5281/zenodo.24779286"><img alt="DOI" src="https://zenodo.org/badge/DOI/10.5281/zenodo.24779286.svg"></a>
   <a href="https://github.com/juraijmughal378-png/b0la-hunt3r/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/juraijmughal378-png/b0la-hunt3r?style=flat&color=yellow"></a>
 </p>
@@ -23,7 +23,7 @@ Signals are cheap. Findings need evidence.</p>
   <a href="https://juraijmughal378-png.github.io/juraij-cyber-portfolio/"><b>Author portfolio</b></a>
 </p>
 
-> **Project status:** Active development, Dec 2026 → Jan 2027. The identity engine, recorder, ownership map, 32-command CLI, signal inventories and calibration layer are built and tested. The canary + cross-identity replay engine, deterministic oracle and replayable evidence packs are the next core milestones — they are **not claimed as finished**.
+> **Project status:** Active development, Dec 2026 → Jan 2027. The identity engine, recorder, ownership map, 34-command CLI, signal inventories, calibration layer, offline safety-policy audit and proof contract are built and tested. The canary + cross-identity replay engine, deterministic oracle and replayable evidence packs are the next core milestones — they are **not claimed as finished**.
 
 *"Another access-control scanner? Let us guess — it swaps an ID and calls every 200 a finding."*
 
@@ -65,6 +65,8 @@ go build -o b0la-hunt3r ./cmd/b0la-hunt3r
 ./b0la-hunt3r analyze ../examples/sample-export.json
 ./b0la-hunt3r signals ../examples/sample-export.json
 ./b0la-hunt3r calibrate ../labs/calibration/crapi-truth.json ../labs/calibration/crapi-signals.json
+./b0la-hunt3r safety-policy ../examples/safetypolicy-sample-export.json
+./b0la-hunt3r proof-contract ../examples/proof-contract-example.json
 ```
 
 Run the test suite:
@@ -86,6 +88,8 @@ The Python implementation remains in the repository as the preserved reference i
 | **Access matrix** | Expected allowed/denied access with deterministic verdicts |
 | **Signal inventories** | BOLA, BFLA, workflow, rebinding, second-path, chain-leak, field-visibility and more |
 | **Calibration** | Precision, recall and F1 against seeded lab ground truth |
+| **Safety policy** | Offline audit of recordings for replay hazards: secrets in URLs, credentials across hosts, scope escapes, unsafe writes |
+| **Proof contract** | Versioned evidence-pack schema + validator: identity/canary binding, exchange hashes, oracle verdict, second-run reproduction, redaction attestation |
 | **Reporting** | Human output, JSON signals and SARIF 2.1.0 export |
 | **Proof core — next** | Canaries, cross-identity replay, deterministic oracle, evidence packs |
 
@@ -95,8 +99,8 @@ Signals are scored against labelled development-lab cases. These numbers measure
 
 | Lab | Cases | Precision | Recall | F1 |
 |---|---:|---:|---:|---:|
-| OWASP crAPI | 7 | 0.714 | 1.000 | 0.833 |
-| OWASP Juice Shop | 2 | 1.000 | 1.000 | 1.000 |
+| OWASP crAPI | 9 | 0.714 | 1.000 | 0.833 |
+| OWASP Juice Shop | 4 | 1.000 | 1.000 | 1.000 |
 
 See [`labs/calibration/`](labs/calibration/) for the truth files, observed signals and labelling rules.
 
@@ -175,7 +179,9 @@ Progress so far:
 - **ID-enumeration pattern inventory** (2026-12-08, third extra block) — new `enumeration` subcommand: per identity and family, distinct numeric IDs, consecutive runs and monotonic steps — BOLA's scale sibling. A flag is a signal, not a finding (a crawler walks identically); see `labs/verification/redirect-enumeration-2026-12-08.md`.
 - **Verbose-error disclosure inventory** (2026-12-08, fourth extra block) — new `errorleak` subcommand: leak categories in error bodies (stack traces, SQL errors, file paths, internal hosts, debug pages, version banners), category names only, never body text. A flag is a signal, not a finding; see `labs/verification/errorleak-methodmix-2026-12-08.md`.
 - **HTTP verb-mix inventory** (2026-12-08, fourth extra block) — new `methodmix` subcommand: unusual methods (HEAD/OPTIONS/TRACE/other) per template and verb asymmetry against refused standard methods. A flag is a signal, not a finding; see `labs/verification/errorleak-methodmix-2026-12-08.md`.
-- **Signal calibration** (2026-12-09, multi-AI extra work) — new `calibrate` subcommand: scores observed signals against seeded lab ground truth with overall and per-module TP/FP/FN/TN, precision, recall and F1, verdict mismatches, unlabelled coverage gaps and input SHA-256 hashes. Undefined metrics print `n/a`, conflicting labels are hard errors, and unlabelled signals are excluded rather than silently counted as false positives. Signals are not findings; see `labs/verification/calibrate-2026-12-09.md`. Lab scorecards now live in `labs/calibration/` via `signals --json`: crAPI precision 0.714 / recall 1.000 / F1 0.833 on seven labelled cases, Juice Shop 1.000/1.000/1.000 on two cases; development-lab consistency only, not held-out performance.
+- **Signal calibration** (2026-12-09, multi-AI extra work) — new `calibrate` subcommand: scores observed signals against seeded lab ground truth with overall and per-module TP/FP/FN/TN, precision, recall and F1, verdict mismatches, unlabelled coverage gaps and input SHA-256 hashes. Undefined metrics print `n/a`, conflicting labels are hard errors, and unlabelled signals are excluded rather than silently counted as false positives. Signals are not findings; see `labs/verification/calibrate-2026-12-09.md`. Lab scorecards now live in `labs/calibration/` via `signals --json`: crAPI precision 0.714 / recall 1.000 / F1 0.833 on nine labelled cases (TN 2), Juice Shop 1.000/1.000/1.000 on four cases (TN 2); development-lab consistency only, not held-out performance.
+- **GraphQL inventory** (2026-12-10) — new `graphql` subcommand: recorded GraphQL operations per root field, cross-identity object-ID values, introspection and sensitive-field selection; `errors[]` on HTTP 200 counts as refused. Both labs are REST (0 operations, honest negative).
+- **Safety-policy audit + proof contract** (2026-12-10, extra session) — new `safety-policy` subcommand audits recordings offline for replay hazards (same credential across hosts by hash, secrets in URLs, redirects leaving scope, scope escapes, destructive/non-idempotent writes; crAPI 13 unsafe-write signals, Juice Shop 0), and `proof-contract` validates evidence packs against the versioned offline contract (identity/canary binding, exchange hashes, oracle verdict, second-run reproduction, safety + redaction attestation). Contract only — no replay or oracle execution.
 - **Unified signal roll-up** (2026-12-08, fifth extra block) — new `signals` subcommand: every inventory module's non-quiet verdicts in one triage list, loudest first (`--spec` adds shadow + bulk). crAPI: 13 signals, 2 loud. Juice Shop: 3 signals, 1 loud. Signals are not findings; see `labs/verification/signals-2026-12-08.md`.
 
 </details>
@@ -215,6 +221,9 @@ b0la-hunt3r methodmix alice.json bob.json   # unusual HTTP methods + verb asymme
 b0la-hunt3r chainleak alice.json bob.json   # chained disclosure: IDs disclosed to one identity, used by another (signals, not findings)
 b0la-hunt3r workflow alice.json bob.json   # workflow-context transitions, cross-identity served (signals, not findings)
 b0la-hunt3r rebind alice.json bob.json   # object rebinding: foreign-key references in writes by provenance (signals, not findings)
+b0la-hunt3r graphql alice.json bob.json   # GraphQL access-control inventory: root fields, cross-identity IDs, introspection (signals, not findings)
+b0la-hunt3r safety-policy alice.json bob.json   # offline replay-safety audit (signals, not findings)
+b0la-hunt3r proof-contract pack.json   # validate an evidence pack against the offline proof contract (no replay)
 b0la-hunt3r signals alice.json bob.json   # unified signal roll-up, loudest first (signals, not findings)
 b0la-hunt3r signals --json alice.json bob.json   # versioned JSON for calibration
 b0la-hunt3r calibrate labs/calibration/crapi-truth.json labs/calibration/crapi-signals.json   # precision / recall / F1
