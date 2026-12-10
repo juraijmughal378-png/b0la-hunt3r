@@ -94,6 +94,11 @@
 //	                           inventory: operations, root
 //	                           fields, cross-identity object
 //	                           IDs, introspection (signals only)
+//	safety-policy [--allow <host,host>] <export.json> [...]
+//	                           offline replay-safety audit:
+//	                           secrets in URLs, credentials
+//	                           across hosts, scope escapes,
+//	                           unsafe writes (signals only)
 //	signals [--spec <spec.json>] [--json] <export.json> [...]
 //	                           unified signal roll-up over
 //	                           every inventory module,
@@ -147,6 +152,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
@@ -242,6 +248,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdRebind(argv[1:], stdout, stderr)
 		case "graphql":
 			return cmdGraphql(argv[1:], stdout, stderr)
+		case "safety-policy":
+			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
 		case "calibrate":
@@ -306,6 +314,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r workflow <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
@@ -1835,6 +1844,80 @@ func cmdGraphql(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  none: no GraphQL operations were observed in the recordings")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings \u2014 the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSafetyPolicy runs the offline replay-safety audit over
+// recorded exports (see internal/safetypolicy): secrets in
+// URLs, the same credential sent to multiple hosts,
+// redirects leaving scope, scope escapes, and recorded
+// writes that would be unsafe to replay. Signals only.
+func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]"
+	var allowed []string
+	var exports []string
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--allow" {
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			for _, h := range strings.Split(argv[i], ",") {
+				if h = strings.TrimSpace(h); h != "" {
+					allowed = append(allowed, h)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(argv[i], "-") {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		exports = append(exports, argv[i])
+	}
+	if len(exports) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	exchanges := loadExports(exports, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := safetypolicy.Analyze(exchanges, allowed)
+	fmt.Fprintln(stdout, "Safety-policy audit (offline, recorded traffic only)")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  safety signals: %d\n", len(found))
+	byVerdict := map[string]int{}
+	for _, e := range found {
+		byVerdict[e.Verdict]++
+	}
+	for _, verdict := range []string{
+		safetypolicy.VerdictCredentialCrossHost,
+		safetypolicy.VerdictSecretInURL,
+		safetypolicy.VerdictRedirectLeavesScope,
+		safetypolicy.VerdictDestructiveWrite,
+		safetypolicy.VerdictScopeEscape,
+		safetypolicy.VerdictUnsafeWrite,
+	} {
+		if n := byVerdict[verdict]; n > 0 {
+			fmt.Fprintf(stdout, "  %s: %d\n", verdict, n)
+		}
+	}
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s [%s] (identities: %s, hosts: %s, hits: %d)\n",
+			e.Subject, e.Verdict, strings.Join(e.Identities, ","),
+			strings.Join(e.Hosts, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no replay-safety hazard was visible in the recordings (headers are not recorded, so header credential forwarding is not observable)")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
 
