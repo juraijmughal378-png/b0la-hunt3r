@@ -103,6 +103,9 @@
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
+//	proof-contract <pack.json>     validate an evidence
+//	                           pack against the offline
+//	                           proof contract (no replay)
 //	calibrate <truth.json> <signals.json>
 //	                           score signals against seeded
 //	                           lab ground truth (precision,
@@ -149,6 +152,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
@@ -252,6 +256,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
+		case "proof-contract":
+			return cmdProofContract(argv[1:], stdout, stderr)
 		case "calibrate":
 			return cmdCalibrate(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -316,6 +322,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -2020,6 +2027,42 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "  note: signals are not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
+}
+
+// cmdProofContract validates an evidence pack against the
+// offline proof contract (see internal/proofcontract).
+// Contract only: nothing is replayed and no finding is
+// confirmed here. Exit 0 when valid, 1 when the pack
+// breaks the contract, 2 on usage/read/parse errors.
+func cmdProofContract(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r proof-contract <pack.json>"
+	if len(argv) != 1 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	data, err := os.ReadFile(argv[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot read proof pack %s: %v\n", argv[0], err)
+		return 2
+	}
+	pack, err := proofcontract.Parse(data)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	result := proofcontract.Validate(pack)
+	fmt.Fprintln(stdout, "Proof contract validation (offline, no replay)")
+	fmt.Fprintf(stdout, "  schema_version: %d\n", pack.SchemaVersion)
+	fmt.Fprintf(stdout, "  oracle verdict: %s\n", pack.Oracle.Verdict)
+	if result.Valid {
+		fmt.Fprintln(stdout, "  valid: pack meets the evidence-pack contract")
+		return 0
+	}
+	fmt.Fprintf(stdout, "  invalid: %d problem(s)\n", len(result.Problems))
+	for _, problem := range result.Problems {
+		fmt.Fprintf(stdout, "    - %s\n", problem)
+	}
+	return 1
 }
 
 // cmdCalibrate scores observed signals against seeded lab
