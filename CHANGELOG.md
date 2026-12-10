@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-10 (extra session) — Safety-policy audit (Go)
+
+- **Safety-policy audit (new `internal/safetypolicy`
+  package + `safety-policy` subcommand, 33rd):** the
+  pre-replay safety question — is it safe to point this
+  tool at a client? Offline audit of recorded traffic for
+  the same credential sent to multiple hosts (compared by
+  hash, never printed), secrets in URLs/userinfo,
+  redirects leaving scope, scope escapes, recorded
+  destructive/financial writes, and successful writes
+  with no idempotency key observed. Joined the `signals`
+  roll-up with remediation guidance. Honest limit: the
+  Exchange model records no headers, so header credential
+  forwarding is not observable.
+- Example fixture `examples/safetypolicy-sample-export.json`;
+  lab verification `labs/verification/safetypolicy-2026-12-10.md`
+  (crAPI: 13 unsafe-write signals, signals roll-up now
+  27/3 loud; Juice Shop: 0, unchanged 3/1).
+- Go suite: **554 tests passing** (was 536; 16 module +
+  2 CLI), `go vet` clean. Python untouched at 158.
+  CLI subcommands: 33.
+
 ## 2026-12-10 — GraphQL access-control inventory (Go)
 
 - **GraphQL inventory (new `internal/graphql` package +

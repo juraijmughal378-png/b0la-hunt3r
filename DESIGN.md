@@ -2077,6 +2077,31 @@ commands and merge output by eye.
   unchanged (crAPI 14/3 loud, Juice 3/1). Honest negative;
   no GraphQL lab target exists yet.
 
+### `internal/safetypolicy` — offline replay-safety audit (Go-first, extra session 2026-12-10)
+
+- Steering: the 2026-12-09 multi-AI synthesis put
+  safety-policy tests ahead of more inventory. Before any
+  Week 3 replay exists, recorded traffic is audited for
+  what would make replay dangerous: the same secret value
+  sent to multiple hosts (SHA-256 compared, never stored
+  or printed), secrets in URL query/userinfo (CWE-598),
+  3xx redirects on external-shaped targets, hosts outside
+  the allowed set (explicit `--allow`, else modal-host
+  baseline), recorded destructive/financial writes, and
+  successful writes with no idempotency key observed.
+- CLI: `safety-policy [--allow <host,host>] <export.json>
+  [...]` (33rd subcommand); joined `signals`
+  (cross-host credential, secret-in-URL, redirect and
+  destructive write = loud; scope escape and unsafe
+  write = non-loud) with remediation text.
+- Honest limit: recordings carry no headers, so
+  Authorization/Cookie forwarding cannot be observed; a
+  clean audit means no hazard visible in the recording,
+  not proof of safety.
+- Lab verification: `labs/verification/safetypolicy-2026-12-10.md`
+  — crAPI 13 unsafe-write signals (signals roll-up now
+  27/3 loud), Juice Shop 0 (unchanged 3/1).
+
 ### `internal/calibrate` — signal calibration (Go-first, multi-AI extra, built 2026-12-09)
 
 - Research steering (2026-12-09 multi-AI panel): Gemini and
