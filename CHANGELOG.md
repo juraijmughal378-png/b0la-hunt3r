@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-10 (extra session) — Fuzz targets (Go)
+
+- **Fuzz targets** for the new parsers:
+  `FuzzAnalyzeNeverLeaksSecrets` (safety-policy: arbitrary
+  recorded traffic never crashes the audit or leaks a
+  planted secret; 60s run, ~225k execs, PASS) and
+  `FuzzParseValidate` (proof-contract: arbitrary bytes
+  never crash strict parsing/validation; 60s run,
+  ~572k execs, PASS).
+
 ## 2026-12-10 (extra session) — Markdown triage report (Go)
 
 - **`signals --md <report.md>`** (new `internal/report`
