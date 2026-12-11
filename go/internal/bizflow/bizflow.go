@@ -1,0 +1,646 @@
+// Package bizflow is the sensitive business-flow
+// inventory over recorded traffic: OWASP API6:2023
+// (Unrestricted Access to Sensitive Business Flows) as
+// seen from traffic alone.
+//
+// Business-logic flaws have no wrong line of code: every
+// request is well-formed, every input passes validation,
+// nothing throws — yet the outcome breaks a rule the
+// business assumed always holds ("a coupon can be
+// redeemed once"). OWASP's testing guide is blunt that
+// this class "cannot be detected by a vulnerability
+// scanner", and the 2026 guides agree: scanners miss
+// double-redeem races, client-trusted pricing, skippable
+// multi-step workflows, reusable reset tokens and
+// negative quantities, because the traffic is legitimate
+// by every technical measure. What a tool can do offline
+// is inventory the flows and flag the shapes that make
+// abuse cheap — which is what this module does.
+//
+// Flows are recognised from path-segment tokens
+// (segments split on "-" and "_", exact token match —
+// never substring, so "compromise" does not match
+// "promo"):
+//   - money: checkout, purchase, buy, pay, payment,
+//     billing, refund, coupon, voucher, promo, redeem,
+//     reward, loyalty, transfer, payout, withdraw
+//   - identity: reset, forgot, register, signup,
+//     invite, verify, otp
+//   - scarcity/automation: booking, reserve,
+//     reservation, appointment, vote, review, export,
+//     subscribe
+//
+// One-time-shaped flows (coupon, redeem, refund, reset,
+// verify, otp) are the ones where repetition is itself
+// the abuse shape.
+//
+// Signals per (flow, method, template):
+//   - bizflow_sensitive_flow: the flow exists in the
+//     recording (inventory, quiet).
+//   - bizflow_repeated_use: one identity hit the same
+//     flow endpoint 5+ times — automation-shaped. Loud
+//     for one-time flows, quiet otherwise. The entry
+//     notes whether the repeated bodies were identical
+//     (a client retry loop is the legitimate shape) or
+//     varied, judged by body hash — hashes only, bodies
+//     never recorded (2026-12-11 Gemini panel review).
+//   - bizflow_distributed_use: the same flow endpoint
+//     was hit by 5+ distinct identities with no single
+//     identity reaching the repeat threshold — the
+//     distributed shape (a botnet stays under every
+//     per-identity limit). Loud for one-time flows,
+//     quiet otherwise (2026-12-11 Gemini panel review).
+//     Recordings carry no timestamps, so rate cannot be
+//     judged — identity spread is the only evidence.
+//   - bizflow_client_priced: a money flow's request
+//     body carries a price-shaped key (price, total,
+//     amount, subtotal, discount, currency, cost, fee)
+//     on a state-mutating request (POST/PUT/PATCH/
+//     DELETE) — the client-trusted pricing shape. Key
+//     names only, never values. Loud. Read-only methods
+//     are excluded: an estimate/quote endpoint
+//     legitimately accepts price-shaped keys to
+//     calculate, not to charge (2026-12-11 Gemini panel
+//     review).
+//   - bizflow_negative_quantity: a request body carries
+//     a quantity-shaped key (quantity, qty, units,
+//     count) with a JSON number at or below zero —
+//     the negative-quantity credit shape. The field
+//     name and the shape (negative/zero) are recorded;
+//     the literal number is not. Loud.
+//   - bizflow_step_skip: a later step of a known chain
+//     (cart → checkout → payment → confirm;
+//     forgot → reset) was served (2xx) to an identity
+//     whose trace shows no earlier step of the chain,
+//     while another identity's trace does show the
+//     earlier step — so the step exists in the
+//     recording and this identity skipped it. Loud.
+//     A reset reached from an emailed link is the
+//     legitimate shape; the signal says so.
+//
+// A verdict is a signal, never a finding: repetition
+// may be a legitimate retry loop, a price key may be
+// echoed back and ignored server-side, and a skipped
+// step may be a resumed session. Confirmation needs
+// the misuse cases run live (replay with edited prices
+// and quantities, concurrent coupon redemption, direct
+// step calls) and the Week 4 oracle.
+//
+// Guardrails: pure and offline, recorded exchanges
+// only, no network I/O, inputs never mutated. Values
+// are never recorded — only flow names, templates,
+// field names, shapes, identities and counts.
+package bizflow
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+var (
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+)
+
+// Verdicts, in reporting (severity) order.
+const (
+	VerdictClientPriced   = "bizflow_client_priced"
+	VerdictNegativeQty    = "bizflow_negative_quantity"
+	VerdictStepSkip       = "bizflow_step_skip"
+	VerdictRepeatedUse    = "bizflow_repeated_use"
+	VerdictDistributedUse = "bizflow_distributed_use"
+	VerdictSensitiveFlow  = "bizflow_sensitive_flow"
+)
+
+// RepeatedThreshold is the per-identity hit count that
+// makes a flow endpoint automation-shaped.
+const RepeatedThreshold = 5
+
+// DistributedThreshold is the distinct-identity count
+// that makes a flow endpoint distributed-shaped.
+const DistributedThreshold = 5
+
+// flowOf maps a path token to its flow name and class.
+// class "money" | "identity" | "automation".
+var flowOf = map[string][2]string{
+	"checkout": {"checkout", "money"}, "purchase": {"purchase", "money"},
+	"buy": {"purchase", "money"}, "pay": {"payment", "money"},
+	"payment": {"payment", "money"}, "billing": {"payment", "money"},
+	"refund": {"refund", "money"}, "coupon": {"coupon", "money"},
+	"voucher": {"coupon", "money"}, "promo": {"coupon", "money"},
+	"redeem": {"coupon", "money"}, "reward": {"coupon", "money"},
+	"loyalty": {"coupon", "money"}, "transfer": {"transfer", "money"},
+	"payout": {"transfer", "money"}, "withdraw": {"transfer", "money"},
+	"reset": {"password-reset", "identity"}, "forgot": {"password-reset", "identity"},
+	"register": {"registration", "identity"}, "signup": {"registration", "identity"},
+	"invite": {"registration", "identity"}, "verify": {"verification", "identity"},
+	"otp":     {"verification", "identity"},
+	"booking": {"booking", "automation"}, "reserve": {"booking", "automation"},
+	"reservation": {"booking", "automation"}, "appointment": {"booking", "automation"},
+	"vote": {"voting", "automation"}, "review": {"review", "automation"},
+	"export": {"export", "automation"}, "subscribe": {"subscription", "automation"},
+}
+
+// oneTimeFlows are flows where repetition is itself the
+// abuse shape (a coupon redeemed twice, a reset reused).
+var oneTimeFlows = map[string]bool{
+	"coupon": true, "refund": true,
+	"password-reset": true, "verification": true,
+}
+
+// priceKeys are request-body keys that make a money
+// flow client-priced when the client supplies them on a
+// state-mutating request. Read-only methods (GET/HEAD)
+// are excluded: an estimate/quote endpoint legitimately
+// accepts price-shaped keys to calculate, not to charge
+// (2026-12-11 Gemini panel review).
+var priceKeys = map[string]bool{
+	"price": true, "total": true, "amount": true,
+	"subtotal": true, "discount": true, "currency": true,
+	"cost": true, "fee": true,
+}
+
+// mutatingMethods are the verbs under which a
+// client-supplied price key is a pricing shape at all.
+var mutatingMethods = map[string]bool{
+	"POST": true, "PUT": true, "PATCH": true, "DELETE": true,
+}
+
+// quantityKeys are request-body keys whose numeric value
+// decides the negative-quantity shape.
+var quantityKeys = map[string]bool{
+	"quantity": true, "qty": true, "units": true, "count": true,
+}
+
+// chains are ordered multi-step flows. A later step
+// served with no earlier step in the same identity's
+// trace is the step-skip shape.
+var chains = map[string][]string{
+	"purchase":       {"cart", "checkout", "payment", "confirm"},
+	"password-reset": {"forgot", "reset"},
+}
+
+func isIDShaped(segment string) bool {
+	return numericRe.MatchString(segment) ||
+		uuidRe.MatchString(segment) ||
+		objectIDRe.MatchString(segment)
+}
+
+func isSuccess(status int) bool {
+	return status >= 200 && status < 300
+}
+
+// tokens splits a path segment into matchable tokens
+// on "-" and "_", lowercased.
+func tokens(segment string) []string {
+	return strings.FieldsFunc(strings.ToLower(segment), func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+}
+
+// templateOf collapses ID-shaped segments of a URL path
+// to {id} and folds token-shaped segments, so one entry
+// covers every object of a flow endpoint.
+func templateOf(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "/"
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" {
+			continue
+		}
+		if isIDShaped(seg) {
+			segments = append(segments, "{id}")
+		} else {
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+// flowTokens returns the flow tokens present in a URL
+// path, in path order, deduplicated.
+func flowTokens(rawURL string) []string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		for _, tok := range tokens(seg) {
+			if _, ok := flowOf[tok]; ok && !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+// bodyKeys walks a request body as JSON and returns the
+// price-shaped keys present, the quantity-shaped keys
+// with a non-positive number (field name + shape), and
+// whether the body parsed as JSON at all. Key names
+// only; values are never returned.
+func bodyKeys(body string) (prices []string, quantities map[string]string, ok bool) {
+	quantities = map[string]string{}
+	if body == "" {
+		return nil, quantities, false
+	}
+	parsed, err := jsonx.Parse([]byte(body))
+	if err != nil {
+		return nil, quantities, false
+	}
+	walkBody(parsed, 0, &prices, quantities)
+	sort.Strings(prices)
+	return prices, quantities, true
+}
+
+func walkBody(value any, depth int, prices *[]string, quantities map[string]string) {
+	if depth > 4 {
+		return
+	}
+	switch v := value.(type) {
+	case *jsonx.Object:
+		walkObject(v.Values, depth, prices, quantities)
+	case []any:
+		for _, child := range v {
+			walkBody(child, depth+1, prices, quantities)
+		}
+	}
+}
+
+func walkObject(obj map[string]any, depth int, prices *[]string, quantities map[string]string) {
+	for key, child := range obj {
+		lowered := strings.ToLower(key)
+		if priceKeys[lowered] {
+			*prices = append(*prices, lowered)
+		}
+		if quantityKeys[lowered] {
+			if num, ok := child.(json.Number); ok {
+				if f, err := num.Float64(); err == nil {
+					if f < 0 {
+						quantities[lowered] = "negative"
+					} else if f == 0 {
+						quantities[lowered] = "zero"
+					}
+				}
+			}
+		}
+		walkBody(child, depth+1, prices, quantities)
+	}
+}
+
+// IsOneTime reports whether the flow is one-time-shaped
+// (a coupon redeemed twice, a reset reused): repetition
+// of such a flow is loud in the signals roll-up, while
+// repetition of other flows is quiet.
+func IsOneTime(flow string) bool {
+	return oneTimeFlows[flow]
+}
+
+// Entry is one business-flow inventory row.
+type Entry struct {
+	Flow       string // flow name, e.g. "checkout"
+	Class      string // "money" | "identity" | "automation"
+	Template   string
+	Method     string
+	Verdict    string
+	Field      string // price/quantity key name, "" when none
+	Shape      string // "negative"/"zero" for quantities, "" otherwise
+	Step       string // step token for step-skip, "" otherwise
+	RetryShape string // "identical"/"varied" request bodies, repeated-use only
+	Identities []string
+	Hits       int
+	Statuses   []int
+}
+
+// Detail explains the entry in one sentence, value-free.
+func (e Entry) Detail() string {
+	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
+		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	switch e.Verdict {
+	case VerdictClientPriced:
+		return fmt.Sprintf("%s %s is a %s flow whose request body carries price key %q (%s) — signal only: the client supplies a price-shaped value the server must recompute, not trust; fix if confirmed: price, discount and currency on the server from item IDs and quantities, in integer minor units",
+			e.Method, e.Template, e.Flow, e.Field, seen)
+	case VerdictNegativeQty:
+		return fmt.Sprintf("%s %s is a %s flow whose request body carries quantity key %q with a %s number (%s) — signal only: a zero or negative quantity can turn a basket total into a credit; fix if confirmed: validate quantities server-side (positive integers within bounds) and recompute totals",
+			e.Method, e.Template, e.Flow, e.Field, e.Shape, seen)
+	case VerdictStepSkip:
+		return fmt.Sprintf("%s %s served the %q step of the %s flow with no earlier step in this identity's trace, while another identity's trace shows the earlier step (%s) — signal only: a multi-step flow may be skippable (a reset reached from an emailed link is the legitimate shape); fix if confirmed: keep workflow state server-side and allow only listed transitions",
+			e.Method, e.Template, e.Step, e.Flow, seen)
+	case VerdictRepeatedUse:
+		return fmt.Sprintf("%s %s is a %s flow hit %d times by one identity with %s request bodies (%s) — signal only: repetition at this rate is automation-shaped for a one-time flow (identical bodies may be a client retry loop — check idempotency keys before treating it as abuse); fix if confirmed: limit the flow per account and per instrument, with cooldowns and abuse monitoring",
+			e.Method, e.Template, e.Flow, e.Hits, e.RetryShape, seen)
+	case VerdictDistributedUse:
+		return fmt.Sprintf("%s %s is a %s flow hit by %d distinct identities with no single identity reaching the repeat threshold (%s) — signal only: the spread across identities is the distributed-automation shape (a botnet stays under every per-identity limit); recordings carry no timestamps so rate cannot be judged; fix if confirmed: limit the flow per account and per instrument, correlate identities by device/payment linkage, and monitor aggregate velocity",
+			e.Method, e.Template, e.Flow, len(e.Identities), seen)
+	default:
+		return fmt.Sprintf("%s %s is a %s flow (%s) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls)",
+			e.Method, e.Template, e.Flow, seen)
+	}
+}
+
+func joinStatuses(statuses []int) string {
+	parts := make([]string, 0, len(statuses))
+	for _, s := range statuses {
+		parts = append(parts, fmt.Sprintf("%d", s))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// Analyze inventories sensitive business flows in the
+// recordings: one entry per (flow, method, template)
+// with its loudest verdict, plus step-skip entries per
+// identity, loudest verdict first, then flow, then
+// template.
+func Analyze(exchanges []models.Exchange) []Entry {
+	type agg struct {
+		class      string
+		identities map[string]bool
+		statuses   map[int]bool
+		hits       int
+		perIdent   map[string]int
+		prices     map[string]bool
+		quantities map[string]string
+		bodyHashes map[string]bool // distinct request-body hashes (retry shape)
+	}
+	groups := map[string]*agg{}
+	// Per-identity chain steps observed, and per-chain
+	// which identities served a later step.
+	type stepSeen struct {
+		present      map[string]bool // step token -> seen in this identity's trace
+		served       map[string]bool // step token -> served (2xx) in this identity's trace
+		servedTempl  map[string]string
+		servedMethod map[string]string
+		servedHits   map[string]int
+		servedStatus map[string]map[int]bool
+	}
+	identSteps := map[string]*stepSeen{}
+	chainHasStep := map[string]map[string]bool{} // chain -> step -> seen by any identity
+	for _, ex := range exchanges {
+		// Chain steps are tracked for every exchange,
+		// whether or not it is a recognised flow.
+		toks := flowTokens(ex.URL)
+		identity := ex.IdentityLabel
+		st, ok := identSteps[identity]
+		if !ok {
+			st = &stepSeen{present: map[string]bool{}, served: map[string]bool{},
+				servedTempl: map[string]string{}, servedMethod: map[string]string{},
+				servedHits: map[string]int{}, servedStatus: map[string]map[int]bool{}}
+			identSteps[identity] = st
+		}
+		for chain, steps := range chains {
+			for _, step := range steps {
+				for _, tok := range toks {
+					if tok != step {
+						continue
+					}
+					st.present[chain+"\x00"+step] = true
+					if isSuccess(ex.Status) {
+						key := chain + "\x00" + step
+						st.served[key] = true
+						st.servedHits[key]++
+						if st.servedStatus[key] == nil {
+							st.servedStatus[key] = map[int]bool{}
+						}
+						st.servedStatus[key][ex.Status] = true
+						if _, seen := st.servedTempl[key]; !seen {
+							st.servedTempl[key] = templateOf(ex.URL)
+							st.servedMethod[key] = strings.ToUpper(strings.TrimSpace(ex.Method))
+						}
+					}
+					if chainHasStep[chain] == nil {
+						chainHasStep[chain] = map[string]bool{}
+					}
+					chainHasStep[chain][step] = true
+				}
+			}
+		}
+		if len(toks) == 0 {
+			continue
+		}
+		// One exchange can carry several flow tokens
+		// (e.g. /checkout/coupon); attribute it to each
+		// flow once — two tokens of the same flow (coupon
+		// + redeem) must not double-count one hit.
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		template := templateOf(ex.URL)
+		prices, quantities, _ := bodyKeys(ex.RequestBody)
+		seenFlows := map[string]bool{}
+		for _, tok := range toks {
+			flow, class := flowOf[tok][0], flowOf[tok][1]
+			if seenFlows[flow] {
+				continue
+			}
+			seenFlows[flow] = true
+			key := flow + "\x00" + method + "\x00" + template
+			a, ok := groups[key]
+			if !ok {
+				a = &agg{class: class, identities: map[string]bool{},
+					statuses: map[int]bool{}, perIdent: map[string]int{},
+					prices: map[string]bool{}, quantities: map[string]string{},
+					bodyHashes: map[string]bool{}}
+				groups[key] = a
+			}
+			a.hits++
+			a.identities[identity] = true
+			a.statuses[ex.Status] = true
+			a.perIdent[identity]++
+			sum := sha256.Sum256([]byte(ex.RequestBody))
+			a.bodyHashes[hex.EncodeToString(sum[:])] = true
+			if class == "money" && mutatingMethods[method] {
+				for _, p := range prices {
+					a.prices[p] = true
+				}
+				for field, shape := range quantities {
+					if _, exists := a.quantities[field]; !exists {
+						a.quantities[field] = shape
+					}
+				}
+			}
+		}
+	}
+	out := []Entry{}
+	for key, a := range groups {
+		parts := strings.SplitN(key, "\x00", 3)
+		flow, method, template := parts[0], parts[1], parts[2]
+		base := Entry{
+			Flow: flow, Class: a.class, Template: template, Method: method,
+			Identities: sortedKeys(a.identities), Statuses: sortedStatuses(a.statuses),
+			Hits: a.hits,
+		}
+		// Loudest first: client-priced, negative quantity,
+		// repeated use, then the inventory entry.
+		if len(a.prices) > 0 {
+			for _, field := range sortedKeys(a.prices) {
+				e := base
+				e.Verdict = VerdictClientPriced
+				e.Field = field
+				out = append(out, e)
+			}
+		}
+		for _, field := range sortedStringKeys(a.quantities) {
+			e := base
+			e.Verdict = VerdictNegativeQty
+			e.Field = field
+			e.Shape = a.quantities[field]
+			out = append(out, e)
+		}
+		maxRepeat := 0
+		repeatIdentities := []string{}
+		for ident, n := range a.perIdent {
+			if n > maxRepeat {
+				maxRepeat = n
+				repeatIdentities = []string{ident}
+			} else if n == maxRepeat && maxRepeat >= RepeatedThreshold {
+				repeatIdentities = append(repeatIdentities, ident)
+			}
+		}
+		sort.Strings(repeatIdentities)
+		if maxRepeat >= RepeatedThreshold {
+			e := base
+			e.Verdict = VerdictRepeatedUse
+			e.Hits = maxRepeat
+			e.Identities = repeatIdentities
+			if len(a.bodyHashes) <= 1 {
+				e.RetryShape = "identical"
+			} else {
+				e.RetryShape = "varied"
+			}
+			out = append(out, e)
+		} else if len(a.identities) >= DistributedThreshold {
+			// Distributed shape: many identities, none
+			// repeated enough to trip the per-identity
+			// threshold on its own.
+			e := base
+			e.Verdict = VerdictDistributedUse
+			out = append(out, e)
+		}
+		e := base
+		e.Verdict = VerdictSensitiveFlow
+		out = append(out, e)
+	}
+	// Step-skip entries: per identity, per chain, the
+	// first later step served with no earlier step in
+	// that identity's trace, where the earlier step
+	// exists in another identity's trace.
+	for identity, st := range identSteps {
+		for chain, steps := range chains {
+			for j := 1; j < len(steps); j++ {
+				if !st.served[chain+"\x00"+steps[j]] {
+					continue
+				}
+				earlier := false
+				for i := 0; i < j; i++ {
+					if st.present[chain+"\x00"+steps[i]] {
+						earlier = true
+						break
+					}
+				}
+				if earlier {
+					continue
+				}
+				// The earlier step must exist somewhere
+				// in the recording, in another identity.
+				proven := false
+				for i := 0; i < j; i++ {
+					if chainHasStep[chain][steps[i]] {
+						proven = true
+					}
+				}
+				if !proven {
+					continue
+				}
+				// Find the flow name and class for the chain.
+				flow := chain
+				class := "money"
+				if chain == "password-reset" {
+					class = "identity"
+				}
+				key := chain + "\x00" + steps[j]
+				out = append(out, Entry{
+					Flow: flow, Class: class,
+					Template:   st.servedTempl[key],
+					Method:     st.servedMethod[key],
+					Verdict:    VerdictStepSkip,
+					Step:       steps[j],
+					Identities: []string{identity},
+					Hits:       st.servedHits[key],
+					Statuses:   sortedStatuses(st.servedStatus[key]),
+				})
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if rank(out[i].Verdict) != rank(out[j].Verdict) {
+			return rank(out[i].Verdict) < rank(out[j].Verdict)
+		}
+		if out[i].Flow != out[j].Flow {
+			return out[i].Flow < out[j].Flow
+		}
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		return out[i].Field < out[j].Field
+	})
+	return out
+}
+
+func rank(verdict string) int {
+	switch verdict {
+	case VerdictClientPriced:
+		return 0
+	case VerdictNegativeQty:
+		return 1
+	case VerdictStepSkip:
+		return 2
+	case VerdictRepeatedUse:
+		return 3
+	case VerdictDistributedUse:
+		return 4
+	default:
+		return 5
+	}
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStringKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStatuses(set map[int]bool) []int {
+	out := make([]int, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Ints(out)
+	return out
+}
