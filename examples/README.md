@@ -133,6 +133,23 @@ alice's thing 42 content).
   (total supplied by the client), a payment step served
   to an identity with no cart/checkout in its trace, a
   negative quantity, and a coupon redemption.
+- `pageable-sample-export.json` — the `pageable`
+  subcommand (2026-12-11 extra): a 5000-record page
+  served, a 20000 offset served, an 11-item list served
+  with no pagination parameter, and a 9000-record page
+  refused (evidence the cap works there).
+- `piileak-sample-export.json` — the `pii-leak`
+  subcommand (2026-12-11 extra): a user record carrying
+  an email field, a password hash and a role; an order
+  carrying a Luhn-valid test card number and a contact
+  email under generic field names; a clean widget record.
+  All values are fake test data; the tool records shapes
+  only, never values.
+- `searchfilter-sample-export.json` — the
+  `search-filter` subcommand (2026-12-11 extra): a
+  search with a sort parameter, a 3-level deep filter,
+  a wildcard search term, and a deep filter refused
+  (evidence the validation works there).
 - Any export above also feeds `bench` (offline signals
   roll-up timing), e.g.
   `b0la-hunt3r bench --iterations 20 examples/sample-export.json`.
