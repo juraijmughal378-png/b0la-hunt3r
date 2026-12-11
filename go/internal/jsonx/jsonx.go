@@ -55,6 +55,10 @@ func parseValue(dec *json.Decoder) (any, error) {
 				return nil, err
 			}
 			key, ok := keyTok.(string)
+			// Unreachable by design: encoding/json only
+			// ever returns a string token for an object
+			// key. Kept as a defensive return, not faked
+			// with a test.
 			if !ok {
 				return nil, fmt.Errorf("non-string object key %v", keyTok)
 			}
@@ -83,6 +87,10 @@ func parseValue(dec *json.Decoder) (any, error) {
 		}
 		return arr, nil
 	default:
+		// Unreachable by design: encoding/json reports
+		// a stray '}' or ']' as a syntax error before
+		// ever returning it as a token. Kept as a
+		// defensive return, not faked with a test.
 		return nil, fmt.Errorf("unexpected delimiter %v", delim)
 	}
 }

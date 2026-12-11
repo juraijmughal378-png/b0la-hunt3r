@@ -2033,7 +2033,7 @@ func TestSSRFCommand(t *testing.T) {
 // dispatch table in main.go, the printed usage, the
 // package header comment and docs/cli-catalogue.md: all
 // four must name exactly the same subcommands. The true
-// count is 58 — the historical ordinal chain calls
+// count is 61 — the historical ordinal chain calls
 // signed-url the "52nd CLI" because signals (added
 // 2026-12-08) was never given an ordinal, and bench /
 // header-policy / api-key-leak / deserial followed it;
@@ -2066,8 +2066,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 58 {
-		t.Errorf("dispatch table has %d named subcommands, want 58: %v",
+	if len(dispatch) != 61 {
+		t.Errorf("dispatch table has %d named subcommands, want 61: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2312,6 +2312,50 @@ func TestBusinessFlowCommand(t *testing.T) {
 		}
 	}
 	if code, _, _ := runCLI("business-flow"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPageableCommand(t *testing.T) {
+	code, out, _ := runCLI("pageable", "../../../examples/pageable-sample-export.json")
+	if code != 0 || !strings.Contains(out, "pageable_large_page_served") ||
+		!strings.Contains(out, "pageable_deep_offset") ||
+		!strings.Contains(out, "pageable_list_served_unpaged") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("pageable"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPIILeakCommand(t *testing.T) {
+	code, out, _ := runCLI("pii-leak", "../../../examples/piileak-sample-export.json")
+	if code != 0 || !strings.Contains(out, "piileak_secret_field") ||
+		!strings.Contains(out, "piileak_pii_field") ||
+		!strings.Contains(out, "piileak_pii_value_shape") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	// Values never reach the output: no email, no test
+	// card number, no password hash.
+	for _, leak := range []string{"alice@example.test", "4111111111111111", "deadbeef"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("value leaked %q:\n%s", leak, out)
+		}
+	}
+	if code, _, _ := runCLI("pii-leak"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSearchFilterCommand(t *testing.T) {
+	code, out, _ := runCLI("search-filter", "../../../examples/searchfilter-sample-export.json")
+	if code != 0 || !strings.Contains(out, "searchfilter_endpoint") ||
+		!strings.Contains(out, "searchfilter_deep_filter") ||
+		!strings.Contains(out, "searchfilter_wildcard") ||
+		!strings.Contains(out, "searchfilter_sort_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("search-filter"); code != 2 {
 		t.Fatalf("usage exit=%d", code)
 	}
 }

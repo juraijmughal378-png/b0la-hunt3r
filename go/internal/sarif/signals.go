@@ -111,7 +111,10 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 }
 
 // WriteSignalLog builds the signal log and writes it to
-// path (0644).
+// path (0644). The Marshal error branch is unreachable
+// by design: json.MarshalIndent of a plain struct of
+// strings/ints cannot fail. It is kept as a defensive
+// return, not faked with a test.
 func WriteSignalLog(path string, inputs []SignalInput) error {
 	data, err := BuildSignalLog(inputs).Marshal()
 	if err != nil {

@@ -152,6 +152,10 @@ func toFloat(v any) (float64, bool) {
 	case float64:
 		return n, true
 	default:
+		// Unreachable by design: callers pass json.Number
+		// or a Go numeric type (int/int64/float64); no
+		// other type reaches it. Kept as a defensive
+		// return, not faked with a test.
 		return 0, false
 	}
 }

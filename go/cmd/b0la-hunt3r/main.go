@@ -195,6 +195,22 @@
 //	                           quantities, repeated one-time
 //	                           flows, skipped steps
 //	                           (signals only)
+//	pageable <export.json> [...]  unbounded-pagination
+//	                           inventory (59th): large pages,
+//	                           deep offsets, unpaged lists and
+//	                           large unpaged bodies served
+//	                           (signals only)
+//	pii-leak <export.json> [...]  excessive-data-exposure
+//	                           inventory (60th): secret and
+//	                           personal-data fields, PII-shaped
+//	                           values in served responses;
+//	                           values never recorded
+//	                           (signals only)
+//	search-filter <export.json> [...]  expensive-search
+//	                           inventory (61st): search
+//	                           endpoints, deep filter nesting,
+//	                           sort parameters, wildcard terms
+//	                           (signals only)
 //	bench [--iterations N] [--spec <spec.json>] <export.json> [...]
 //	                           offline timing of the signals
 //	                           roll-up over recordings
@@ -256,6 +272,8 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
@@ -266,6 +284,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
@@ -419,6 +438,12 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdZombieAPI(argv[1:], stdout, stderr)
 		case "business-flow":
 			return cmdBusinessFlow(argv[1:], stdout, stderr)
+		case "pageable":
+			return cmdPageable(argv[1:], stdout, stderr)
+		case "pii-leak":
+			return cmdPIILeak(argv[1:], stdout, stderr)
+		case "search-filter":
+			return cmdSearchFilter(argv[1:], stdout, stderr)
 		case "bench":
 			return cmdBench(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -510,6 +535,9 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r deserial <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r zombie-api <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r business-flow <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r pageable <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r pii-leak <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r search-filter <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -2737,6 +2765,106 @@ func cmdBusinessFlow(argv []string, stdout, stderr io.Writer) int {
 	for _, e := range found {
 		fmt.Fprintf(stdout, "  %s %s %s [%s] (identities: %s, hits: %d)\n",
 			e.Method, e.Flow, e.Template, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPageable inventories unbounded pagination in
+// recorded traffic (see internal/pageable): large pages,
+// deep offsets, unpaged lists and large unpaged bodies.
+// Signals only.
+func cmdPageable(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r pageable <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := pageable.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Unbounded-pagination inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  pagination signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPIILeak inventories excessive data exposure in
+// recorded traffic (see internal/piileak): secret and
+// personal-data fields, and PII-shaped values under
+// generic field names. Values are never printed.
+// Signals only.
+func cmdPIILeak(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r pii-leak <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := piileak.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Excessive-data-exposure inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  exposure signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSearchFilter inventories expensive search shapes
+// in recorded traffic (see internal/searchfilter):
+// search endpoints, deep filter nesting, sort
+// parameters and wildcard terms. Signals only.
+func cmdSearchFilter(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r search-filter <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := searchfilter.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Expensive-search inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  search signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
 		fmt.Fprintf(stdout, "    %s\n", e.Detail())
 	}
 	if len(found) == 0 {

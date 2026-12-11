@@ -229,6 +229,10 @@ func (l *Log) Marshal() ([]byte, error) {
 }
 
 // WriteLog builds the log and writes it to path (0644).
+// The Marshal error branch is unreachable by design:
+// json.MarshalIndent of a plain struct of strings/ints
+// cannot fail. It is kept as a defensive return, not
+// faked with a test.
 func WriteLog(path string, flagged []FlaggedVerdict, findings []models.ExposureFinding) error {
 	data, err := BuildLog(flagged, findings).Marshal()
 	if err != nil {

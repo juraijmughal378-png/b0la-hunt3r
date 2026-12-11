@@ -33,6 +33,8 @@ var inventoryCommands = []string{
 	"cache-deception", "oauth", "jwt-alg", "host-inject",
 	"proto-pollution", "api-cost", "webhook", "signed-url",
 	"header-policy", "api-key-leak", "deserial",
+	"zombie-api", "business-flow", "pageable", "pii-leak",
+	"search-filter",
 }
 
 func TestInventoryCommandsRequireExports(t *testing.T) {

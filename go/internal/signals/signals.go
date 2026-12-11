@@ -65,11 +65,14 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
@@ -384,6 +387,25 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), bizflow.IsOneTime(e.Flow))
 		case bizflow.VerdictSensitiveFlow:
 			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range pageable.Analyze(exchanges) {
+		switch e.Verdict {
+		case pageable.VerdictLargePage, pageable.VerdictDeepOffset, pageable.VerdictLargeBody:
+			add("pageable", e.Verdict, e.Method+" "+e.Template, e.Detail(), true)
+		case pageable.VerdictListUnpaged:
+			add("pageable", e.Verdict, e.Method+" "+e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range piileak.Analyze(exchanges) {
+		add("piileak", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range searchfilter.Analyze(exchanges) {
+		switch e.Verdict {
+		case searchfilter.VerdictDeepFilter, searchfilter.VerdictWildcard:
+			add("searchfilter", e.Verdict, e.Method+" "+e.Template, e.Detail(), true)
+		case searchfilter.VerdictEndpoint, searchfilter.VerdictSort:
+			add("searchfilter", e.Verdict, e.Method+" "+e.Template, e.Detail(), false)
 		}
 	}
 	for _, e := range headerpolicy.Analyze(exchanges) {

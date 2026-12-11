@@ -81,6 +81,24 @@ func Remediation(module, verdict string) string {
 		return "enforce authentication and authorisation in middleware before routing so every verb on a path gets the same check"
 	case "oauth":
 		return "use authorization code flow with PKCE, exact-match redirect URIs against a registered allowlist, and short-lived tokens"
+	case "pageable":
+		switch verdict {
+		case "pageable_large_page_served":
+			return "enforce a hard maximum page size server-side (clamp or reject above it) and return the effective page size in the response, so one call cannot return a whole table"
+		case "pageable_deep_offset":
+			return "cap the total result window and prefer cursor pagination for large collections; deep offset paging gets slower the deeper it goes"
+		case "pageable_large_unpaged_body":
+			return "paginate or stream large list responses and cap the response size per call; an unpaged endpoint must not be able to move a whole table in one response"
+		}
+		return "give every list endpoint a default page size and a hard maximum, and record the limit in the API spec"
+	case "piileak":
+		switch verdict {
+		case "piileak_secret_field":
+			return "strip secrets from responses at the serialiser (DTOs, never the full record), rotate any credential that was served, and add a response-shape test that fails if a secret field reappears"
+		case "piileak_pii_value_shape":
+			return "return per-role response shapes and strip personal data the caller does not need; a value that looks like a card or SSN must never appear under a generic field name"
+		}
+		return "return per-role response shapes (DTOs/serialisers) instead of the full record, and strip personal data before the response leaves the data layer"
 	case "protopollution":
 		return "strip __proto__/constructor/prototype keys before merging user JSON, and merge into null-prototype objects or Maps"
 	case "rebind":
@@ -91,6 +109,14 @@ func Remediation(module, verdict string) string {
 		return "allowlist redirect targets to relative paths or known hosts; never reflect a client-supplied absolute URL into a Location header"
 	case "safetypolicy":
 		return "bind credentials to one origin (never forward Authorization/Cookie headers to a second host) and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
+	case "searchfilter":
+		switch verdict {
+		case "searchfilter_deep_filter":
+			return "validate filter structure server-side (allowlisted fields and operators, bounded nesting depth and key count) and reject operator objects the query builder does not expect"
+		case "searchfilter_wildcard":
+			return "require a minimum search term and cap the result set server-side; a bare wildcard must not trigger a full-table scan"
+		}
+		return "bound search cost server-side: maximum filter complexity, sort only over allowlisted indexed fields, and a hard result cap on every search endpoint"
 	case "secondpath":
 		return "route every path to the same record through one authorisation layer — export, search, bulk and nested routes included"
 	case "sensitivefile":

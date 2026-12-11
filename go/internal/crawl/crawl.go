@@ -167,6 +167,12 @@ func (c *Crawler) RecordParallel(label string, urls []string, workers int) ([]mo
 					exchanges, err := c.recordOne(label, id, urls[j.index])
 					select {
 					case results <- outcome{index: j.index, exchanges: exchanges, err: err}:
+					// Unreachable by design: the results
+					// channel is buffered to the full job
+					// count, so a send can never block and
+					// this case can never fire. Kept as a
+					// defensive return, not faked with a
+					// test.
 					case <-done:
 						return
 					}

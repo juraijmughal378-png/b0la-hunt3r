@@ -23,14 +23,21 @@ func TestCollectRollsUpLoudFirst(t *testing.T) {
 		ex("alice", "GET", "http://lab/api/profile", 200, `{"id":1,"email":"a@x"}`),
 		ex("bob", "GET", "http://lab/api/profile", 200, `{"id":2}`),
 	}, nil)
-	if len(signals) != 2 {
+	// The fixture now yields 3 signals: the loud adminpath
+	// route first, then the quiet fieldvis difference and
+	// the quiet piileak email field on the same profile
+	// response (2026-12-11 extra: piileak joined the
+	// roll-up). Loud-first ordering is unchanged.
+	if len(signals) != 3 {
 		t.Fatalf("signals = %+v", signals)
 	}
 	if !signals[0].Loud || signals[0].Module != "adminpath" {
 		t.Fatalf("first signal = %+v", signals[0])
 	}
-	if signals[1].Loud || signals[1].Module != "fieldvis" {
-		t.Fatalf("second signal = %+v", signals[1])
+	for _, sig := range signals[1:] {
+		if sig.Loud {
+			t.Fatalf("quiet signal marked loud: %+v", sig)
+		}
 	}
 }
 
