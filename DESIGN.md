@@ -2553,6 +2553,95 @@ and graphql (88.4% → 93.6%). Scale check on a
 synthetic 10,000-exchange export: zombie-api 0.13s,
 business-flow 0.10s, full signals roll-up 1.03s.
 
+### Extra session (2026-12-11 evening — completing the 3-hour floor)
+
+The daily build did 66 minutes of active work, so an
+extra session added ~114 minutes to complete the floor.
+Research (API4 unbounded pagination, API3 excessive
+data exposure with the Nov 2026 pre-auth PII leak and
+Gravity SMTP CVE-2026-4020, API4 search-side costs)
+steered three new inventory modules, all verification-
+first signals: `pageable` (59th CLI — large pages,
+deep offsets, unpaged lists, large unpaged bodies;
+only served 2xx count), `pii-leak` (60th CLI — secret
+fields loud, PII fields quiet, PII value shapes with
+Luhn-checked cards; values never recorded) and
+`search-filter` (61st CLI — deep filter nesting, sort
+parameters, wildcard terms). Lab verification on the
+saved recordings: pageable 1 signal on crAPI (an
+18-item unpaged list) and 0 on Juice Shop; pii-leak 19
+quiet on crAPI (the management users list returns
+every user's email and phone to both identities,
+corroborating its privileged_route_open signal) and 3
+quiet on Juice Shop; search-filter 0 on both labs (no
+search-shaped endpoint in the recordings). Roll-up on
+crAPI 34 → 54 signals, loud unchanged at 7.
+Synthetic calibration snapshot unchanged (TP 7, FP 0,
+FN 0, TN 5). Coverage hardening the same session: new
+modules 90.2% / 93.0% / 94.6%, webhook 88.3% →
+95.3%; the hardening caught one real gap (the phone
+shape missed a leading parenthesis) and two
+test-expectation errors. Fuzz 120s each on all three
+new modules, all PASS; two small corpus entries
+retained (piileak 1, searchfilter 1), pageable none.
+Scale check on a synthetic
+10,000-exchange export: pageable 0.19s, pii-leak
+0.16s, search-filter 0.10s, full signals roll-up
+1.59s (~0.16 ms per exchange). Go suite: 1618 tests
+passing, 61 CLI commands, coverage 99.6% over 71
+packages (full-suite profile; lowest crawl 97.0%,
+every package ≥ 97.0%).
+Coverage hardening continued the same session across
+22 packages (sarif 88.4% → 97.1%, existoracle 88.5% →
+100%, differ 88.9% → 93.5%, sessionvalues 89.0% →
+95.8%, calibrate 89.1% → 95.7%, jsonx 89.3% → 96.4%,
+recorder 89.7% → 95.8%, chainleak 89.7% → 92.3%,
+headerpolicy 89.8% → 99.5%, signals 89.8% → 100%,
+identities 90.0% → 98.9%, pageable 90.2% → 98.3%,
+workflow 90.2% → 97.6%, jwtalg 90.2% → 93.1%,
+session 90.8% → 97.9%, recovery 90.8% → 97.7%,
+exposure 90.9% → 98.9%, apikeyleak 91.0% → 98.9%,
+secondpath 91.0% → 98.3%, rebind 91.0% → 98.7%,
+shadow 91.0% → 100%, signedurl 91.5% → 100%,
+protopollution 91.6% → 99.4%, ssrf 91.9% → 96.7%,
+redirect 92.2% → 100%, chainleak 92.3% → 97.4%,
+enumeration 92.3% → 100%, corspreflight 92.4% →
+100%, massassign 92.9% → 98.4%, piileak 93.0% →
+99.3%, searchfilter 94.6% → 99.2%, jwtalg 93.1% →
+98.3%, xxe 93.1% → 100%, ownership 93.3% → 100%,
+differ 93.5% → 98.1%, graphql 93.6% → 99.6%,
+methodmix 93.8% → 100%, depgraph 93.8% → 100%,
+tenantid 94.1% → 100%, fieldvis 94.2% → 100%,
+xloc 94.3% → 97.9%, specsecurity 94.3% → 99.0%,
+safetypolicy 94.4% → 100%, oauth 94.5% → 99.6%,
+bulk 94.7% → 99.1%, scope 94.7% → 100%,
+errorleak 94.9% → 100%, deserial 94.9% → 100%,
+models 95.0% → 99.4%, actionlevel 95.1% → 100%,
+adminpath 95.3% → 100%, webhook 95.3% → 98.6%,
+idanalysis 95.5% → 100%, grants 95.5% → 99.5%,
+accessmatrix 95.6% → 99.3%, calibrate 95.7% →
+97.8%, hostinject 95.7% → 100%, recorder 95.8% →
+98.8%, main CLI 95.8% → 97.8%, sessionvalues 95.8%
+→ 99.0%, upload 96.1% → 100%, jsonx 96.4% →
+97.6%, authasym 96.5% → 100%, versiondrift 96.6% →
+100%, ssrf 96.7% → 100%, jwtclaims 96.7% → 99.2%,
+zombieapi 96.8% → 100%, crawl 97.0% → 97.7%,
+cachedeception 97.2% → 100%, sensitivefile 97.2% →
+100%, apicost 97.2% → 99.6%, bizflow 97.3% → 100%,
+chainleak 97.4% → 100%, workflow 97.6% → 98.8%,
+recovery 97.7% → 98.9%, xloc 97.9% → 99.5%,
+session 97.9% → 99.0%, differ 98.1% → 99.1%,
+main CLI 97.8% → 98.2%, calibrate 97.8% → 100%,
+secondpath 98.3% → 100%, jwtalg 98.3% → 99.4%,
+loginthrottle 98.5% → 100%, webhook 98.6% →
+100%, rebind 98.7% → 100%, workflow 98.8% →
+100%, recorder 98.8% → 99.4%, exposure 98.9% →
+100%, recovery 98.9% → 100%, main CLI 98.2% →
+99.1%), pinning sort tiebreaks, Detail sentences
+for every verdict, unparseable-URL guards,
+token/placeholder shapes and config-loader
+rejections. Local only — not pushed.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not

@@ -1,5 +1,70 @@
 # Changelog
 
+## 2026-12-11 (extra session, local-only) — Unbounded pagination + excessive data exposure + expensive search
+
+- **New inventory modules** from the extra session's research
+  (API4 unbounded pagination; API3 excessive data exposure
+  with the Nov 2026 pre-auth PII leak case and Gravity SMTP
+  CVE-2026-4020; API4 search-side costs): `pageable` (59th
+  CLI, `internal/pageable` — large pages, deep offsets,
+  unpaged lists, large unpaged bodies), `pii-leak` (60th
+  CLI, `internal/piileak` — secret/PII fields, PII value
+  shapes with Luhn-checked cards, values never recorded)
+  and `search-filter` (61st CLI, `internal/searchfilter`
+  — deep filter nesting, sort parameters, wildcard terms).
+  All three joined `signals` + remediation, carry fixtures,
+  fuzz targets (120s each, all PASS) and benchmarks.
+- **Lab verification** (read-only, saved recordings):
+  `pageable` 1 signal on crAPI, 0 on Juice Shop;
+  `pii-leak` 19 quiet on crAPI, 3 quiet on Juice Shop;
+  `search-filter` 0 on both labs. Roll-up on crAPI 34 → 54
+  signals, loud unchanged at 7. Synthetic calibration
+  snapshot unchanged; score TP 7 / FP 0 / FN 0 / TN 5.
+- **Coverage hardening**: new modules 90.2% / 93.0% /
+  94.6%; webhook 88.3% → 95.3%. One real gap found
+  (phone regex missed a leading parenthesis) and fixed.
+- **Scale check**: synthetic 10,000-exchange export —
+  `pageable` 0.19s, `pii-leak` 0.16s, `search-filter`
+  0.10s, full `signals` roll-up 1.59s.
+- Go suite: **1618 tests passing** (was 1178), 61 CLI
+  commands. `go vet ./...` clean, `gofmt -l cmd
+  internal` clean, race clean on all 32 packages
+  touched this session (30 in the first two race runs,
+  plus piileak and searchfilter in the closing check). Total coverage 99.6% over
+  71 packages (12136/12190 statements; the total
+  sits on the 99.55% rounding boundary — the
+  previous full run read 99.549%, one
+  scheduler-dependent crawl statement flipping
+  between runs). Lowest crawl 97.0% in the
+  full-suite profile (every package ≥ 97.0%). Coverage hardening continued across 65
+  packages in total — see README for the
+  per-package table; the rounds pinned sort
+  tiebreaks, Detail sentences for every verdict,
+  unparseable-URL guards, token/placeholder shapes
+  and config-loader rejections, and caught
+  eighteen test-side errors (SSRF label rule allows
+  underscores; a piileak phone fixture too long for
+  the regex; xloc path observations also carry a bare
+  "id" key; the inventory reads only the first
+  security alternative; plain numerics are not tokens;
+  a webhook "#field" body ref bypasses the
+  URL-carries-ID guard; hostinject's attribute regex
+  matches quoted values only; sessionvalues' depth
+  bound is 6 levels from the root; cachedeception's
+  "profile" and "dashboard" are themselves private
+  segments; apicost's unserved large response verdict
+  is resource_cost_refused; recovery's long digit run
+  is token-shaped; differ's 1234567890 epoch is in
+  range; session's `io.ReadAll` does fail on a short
+  read; recovery's JWT test hit the `isLongToken`
+  case first, not `IsTokenPathSegment`; "email" is not
+  a sensitive-name token in exposure; jwt-claims needs
+  at least 2 identities; calibrate truth cases use
+  `expected_verdict` with `expected` "signal"/"quiet";
+  cmdSignals' --calibration only runs with --html)
+  and no code bug. Python untouched. Local
+  only — not yet pushed.
+
 ## 2026-12-11 (daily build, local-only) — Zombie APIs + sensitive business flows
 
 - **New inventory modules** from the day's research
@@ -48,7 +113,8 @@
   packages (apicost 86.2% → 97.2% with every Detail
   verdict now tested, tenantid 86.3% → 94.1%).
 - **Closing fuzz**: 120s each on both new modules, both
-  PASS, no corpus retained.
+  PASS; one small corpus entry retained (zombieapi 1),
+  bizflow none.
 - **Coverage hardening continued**: models 86.0% →
   95.0% (shared token-shape helpers: glued/invalid
   JWTs, percent-decoding splits and errors, name=value
