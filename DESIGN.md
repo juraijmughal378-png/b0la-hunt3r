@@ -2195,6 +2195,364 @@ commands and merge output by eye.
   three on two labelled cases. Verification:
   `labs/verification/lab-calibration-2026-12-09.md`.
 
+### `internal/apicost` / `internal/webhook` / `internal/signedurl` — API4, webhook-trust, presigned-URL lifetime (Go-first, built 2026-12-10 evening wave 2)
+
+- `api-cost` (50th CLI) is the OWASP API4 inventory:
+  client-chosen cost shapes with fixed exported
+  thresholds (page ≥ 1000 or -1, unpaginated list ≥ 100,
+  GraphQL depth ≥ 10 / aliases ≥ 20 where query text is
+  observable, response ≥ 1 MB, repeated identical
+  expensive ≥ 5 × ≥ 100 KB). Cost itself (CPU, timing,
+  compression, caching) is not recorded and never
+  claimed; details are names and numbers only.
+- `webhook` (51st CLI) judges only observable data:
+  callback destination category, cross-identity webhook
+  writes, and unsigned-looking receivers. Signature
+  headers are unobservable in headerless recordings, so
+  the verdict name and detail state that a signature may
+  have been present and valid; privilege is likewise
+  never claimed for cross-identity registration.
+- `signed-url` (52nd in the historical ordinal chain;
+  `signals` was never numbered, so the dispatch table
+  holds 53 named subcommands) is its own module, not folded
+  into apicost or safetypolicy: presigned-URL lifetime
+  is a server-minted capability's expiry axis, neither
+  resource consumption nor a client-sent secret.
+  Lifetime is proven only from the recording (duration
+  expiry or paired issue/expiry timestamps); epoch-only
+  expiry is `signed_url_expiry_unjudgeable`, never
+  compared to the wall clock. Entries keep
+  scheme://host only — no object path, no signature.
+- All three joined `signals` + remediation, carry
+  fixtures, 60s value-leak fuzz runs and benchmarks.
+  Lab verification (read-only): 0 shapes on the crAPI
+  (50 exchanges) and Juice Shop (10) recordings for all
+  three — honest negative; the recordings contain none
+  of these shapes, which is not evidence either lab is
+  safe against them.
+
+### Header capture + `internal/headerpolicy` — recorded header policy (Go-first, built 2026-12-10 evening wave 5)
+
+- Recordings carried no headers, so cache-privacy and
+  credentialed-CORS verdicts were unjudgeable and even
+  "was this request authenticated?" was invisible. The
+  fix is opt-in capture, never raw headers: per header,
+  lower-cased name + presence flag, with values stored
+  only for a conservative allowlist of policy headers
+  (content-type, cache-control, access-control-allow-*,
+  origin, accept, vary, pragma, expires, hardening
+  directives). Authorization/Cookie/Set-Cookie/API-key
+  and any unclassified header are presence-only —
+  allowlist, not denylist, so a novel secret-bearing
+  header is redacted by default. CSP (nonces), Location
+  (reset tokens) and ETag (private-content hash) are
+  deliberately excluded. `Exchange.RequestHeaders` /
+  `ResponseHeaders` are nil unless capture was opted
+  into (`Recorder.SetHeaderCapture`, `record --headers`,
+  `import-har --headers`); nil means unjudgeable, never
+  "absent". JSON is backward-compatible (omitempty
+  `request_headers`/`response_headers`); default
+  recordings are byte-for-byte the old format.
+  Sanitisation re-runs at capture, export, load and HAR
+  import, so a foreign export cannot smuggle a secret
+  value in or re-export one; over-long values drop to
+  presence-only. Planted-secret tests pin all of it.
+  Limits: header names are stored; Go transport-added
+  request headers may be missing; Host/Content-Length
+  are not recorded.
+- `internal/headerpolicy` is a new module rather than a
+  safetypolicy extension: safetypolicy asks "is it safe
+  to replay this recording?", headerpolicy asks "is the
+  target's header policy exposing private data?" —
+  different questions, different remediation.
+  Verdicts: `private_response_public_cache`,
+  `private_response_shared_cacheable` (s-maxage > 0),
+  `cors_wildcard_with_credentials`,
+  `cors_null_origin_with_credentials`,
+  `cors_credentialed_external_origin` (non-loud; may be
+  a legitimate trusted frontend). Each requires the
+  recorded value; absent/uncaptured headers are counted
+  unjudgeable (`CoverageOf`), never claimed. Cache
+  verdicts require authentication presence evidence and
+  a 2xx GET/HEAD. Joined `signals` + remediation;
+  `header-policy` is the 54th named subcommand.
+- `docs/security.md` records the tool's own threat model
+  (recording handling, redaction, scope guard) and the
+  dependency note: one direct dependency,
+  `gopkg.in/yaml.v3 v3.0.1`.
+
+### Hardening posture + cookie flags + credential presence (Go-first, built 2026-12-10 evening wave 6)
+
+- `internal/headerpolicy` was extended rather than a new
+  module started: hardening posture is the same question
+  (the target's declared header policy) over the same
+  opt-in records as cache/CORS, and one report keeps the
+  posture together. Absent hardening headers are judged
+  only when response-header capture was on (non-nil
+  records) — absence is the posture, but nil capture stays
+  unjudgeable and is counted, never claimed. Verdicts:
+  HSTS missing/weak on https (max-age < 31536000;
+  includeSubDomains/preload not required),
+  X-Content-Type-Options missing/invalid, frame protection
+  missing/weak, Referrer-Policy missing/weak (effective
+  token unsafe-url or unrecognised), Permissions-Policy
+  missing (legacy Feature-Policy counts). A header present
+  with no recorded value (over-long, dropped at capture)
+  is neither missing nor weak.
+- Frame protection vs CSP is handled honestly: the CSP
+  value is never recorded (nonces), so a present
+  Content-Security-Policy suppresses both frame verdicts —
+  frame-ancestors may be doing the job and cannot be
+  verified — and `Coverage.FrameCSPOnly` counts those
+  exchanges instead of claiming either way.
+- Set-Cookie capture stores attribute flags only: Secure,
+  HttpOnly, SameSite as a category ("", lax, strict, none,
+  invalid), Path presence, and a `session_like` boolean
+  computed from the cookie name at capture time. The name
+  and value are discarded before the record exists — the
+  boolean approach was chosen over storing the name
+  (usually safe, but not needed) and over judging all
+  cookies generically (preference cookies legitimately
+  lack HttpOnly). Limits: an opaquely-named session cookie
+  is missed, an "auth_*" preference cookie is flagged for
+  review. The sanitiser keeps flags only on set-cookie
+  records and coerces planted SameSite text to `invalid`
+  at every boundary (capture/export/load/HAR), pinned by
+  planted-secret tests. Session-cookie verdicts:
+  missing Secure/HttpOnly/SameSite, invalid SameSite, and
+  SameSite=None without Secure (which replaces, not
+  duplicates, the generic missing-Secure verdict).
+- `internal/safetypolicy` gains
+  `credential_header_cross_host`: Authorization/Cookie
+  presence for one identity appearing on a different host
+  than the host it was first seen on (per identity, per
+  header, recording order). This is the observable shape
+  of credential forwarding under presence-only capture —
+  it cannot prove the same value travelled, and the
+  detail line says so. Without capture it is unjudgeable
+  (`CoverageOf`, printed by the CLI), never clean.
+- Verification: headerpolicy fuzz 120s (1,399,444 execs)
+  and header-sanitiser fuzz 120s (706,069 execs), both
+  PASS with value-leak invariants; a deterministic
+  random-header property test pins that planted secrets
+  never survive on non-allowlisted headers or in cookie
+  fields. Fixture now yields 5 header-policy signals;
+  tutorial output recaptured from the binary.
+
+### API-key leakage, deserialization split, report a11y, E2E + stress (Go-first, built 2026-12-10 evening wave 7)
+
+- `internal/apikeyleak` is a new module rather than a
+  safetypolicy/errorleak extension: safetypolicy judges
+  replay hazards by parameter name, errorleak judges
+  verbose-error categories; this module judges the
+  value's shape — provider prefix formats (AWS,
+  GitHub, GitLab, Slack, Stripe live, Google,
+  OpenAI-style, PEM private-key headers) and labelled
+  secret fields — in request URLs, request/response
+  bodies and error responses, and resolves ownership
+  by SHA-256 value hash across the recording. Verdicts:
+  `cross_identity_key_served` (sent by one identity,
+  served 2xx to another), `public_endpoint_key_exposure`
+  (anonymous identity, `public` path segment, or the
+  same value served to ≥2 identities with no sender),
+  `key_in_error_response`, `key_in_url_served` (loud);
+  `key_in_response_body` (non-loud — legitimate
+  issuance looks identical); `own_key_echo`,
+  `key_in_request_body`, unserved shapes (quiet,
+  omitted from the roll-up). Stripe test keys,
+  placeholders and labelled JWTs are not inventoried;
+  a bare `token` field is not labelled. Values are
+  hashed at scan time and never stored or printed —
+  pattern kind and location only. Shape is not
+  validity. `api-key-leak` is the 55th named
+  subcommand. An exact literal-hint prefilter keeps
+  benign bodies out of the provider regexes.
+- Deserialization split: `internal/xxe` conflated XML
+  external-reference resolution with native object
+  reconstruction. The Java/PHP/.NET/YAML/pickle markers
+  moved unchanged to `internal/deserial` with their own
+  verdict family (`deserialization_marker_served`),
+  CLI command (`deserial`, 56th), signals module name
+  and remediation; `xxe` keeps only the XML shapes.
+  Tests were split with the code, and each module now
+  pins that the other's markers are ignored.
+- HTML report accessibility/print: semantic landmarks
+  (header/main/footer, `aria-labelledby` sections,
+  captioned tables with `scope="col"`), skip link to
+  `#main`, contrast-safe palette (loud marker
+  `#9c1c0e` on white; loudness also carried by the
+  `[loud]` text), visible focus outline, and print
+  CSS (`@page` margins, white/black, break-inside
+  avoid). Golden HTML regenerated and the diff
+  reviewed: structure/palette only, report content
+  unchanged. Escaping tests extended, not weakened.
+- End-to-end CLI integration test drives the synthetic
+  calibration export through the dispatch table:
+  signals text/JSON (byte-identical to the committed
+  snapshot)/Markdown/HTML/SARIF, calibrate
+  (TP 7 FP 0 FN 0 TN 5), bench, header-policy (fixture
+  judged; synthetic unjudgeable) and proof-contract,
+  asserting exit codes and key substrings.
+- Large-input stress: 10,000 synthetic exchanges
+  through `signals.Collect` in ≈1.4–1.7 s
+  (≈0.14–0.17 ms/exchange, machine-local), asserted
+  under a generous 30 s anti-quadratic bound and
+  deterministic across runs; `BenchmarkCollect10k`
+  added. See `docs/benchmarks.md`.
+- Verification: fuzz apikeyleak 120s (1,061,210 execs)
+  and deserial 60s (171,877 execs), both PASS with
+  value-leak invariants, no corpus retained. Lab
+  recordings (read-only): `api-key-leak`, `deserial`
+  and `xxe` all 0 shapes on crAPI (50 exchanges) and
+  Juice Shop (10) — honest negative. Synthetic
+  calibration snapshot byte-identical after the wave.
+
+### Timing side-channel — design only (2026-12-10 evening wave 8)
+
+No module was built: `models.Exchange`, the recorder
+export and HAR import carry no timing fields (HAR
+`time`/`timings`/`startedDateTime` are dropped on
+import), so every readable recording is timing-blind and
+a verdict could only be fabricated from order/status/body
+size. `docs/timing-side-channel.md` records the design
+for when opt-in, duration-only capture exists:
+operator-declared auth/enumeration cohorts (never inferred
+from bodies), a minimum-samples floor per cohort below
+which the cohort is unjudgeable, median ratio **and**
+absolute median difference thresholds, an IQR-overlap
+inconclusive rule, like-for-like interleaved collection,
+and fixed deterministic thresholds to calibrate against
+labelled synthetic/lab data before any verdict ships.
+`docs/timing-synthetic-schema.json` is the schema
+proposal; no command reads it. The same wave's
+self-review of the day's modules (bench, apicost,
+webhook, signedurl, headerpolicy, apikeyleak, deserial)
+fixed two value-leak paths (headerpolicy raw-URL echo on
+parse error; apikeyleak key-shaped path segment in the
+endpoint template), two map-order nondeterminisms
+(signedurl expiry choice; webhook signature field), an
+apicost huge-float wrap, and a quadratic deserial
+raw-pickle scan — each pinned by a regression test.
+
+### Endpoint-template redaction (2026-12-10 evening wave 9)
+
+Wave 8's residual — non-key-shaped token path segments
+rendered verbatim in endpoint templates codebase-wide —
+is closed by one shared rule in `internal/models`
+(`template.go`): `FoldPathSegment` folds a token-shaped
+segment to `{redacted}` and leaves route structure
+unchanged; every template renderer applies it to the
+segments it would otherwise keep, after its own `{id}`
+fold. Token shape is deliberately conservative in the
+slug direction: JWT-shaped, hex ≥32 with a letter,
+base64url ≥24 with upper+lower+digit (≥32 relaxes to
+digit+one letter class with distinct-character floor, or
+upper+lower at ≥4.2 bits/byte entropy), percent-decoded
+and `name=value` forms, and email-shaped segments
+qualify; hyphenated slugs, camelCase route words,
+filenames, numeric IDs, UUIDs and 24-hex ObjectIds do
+not. Recovery keeps its semantic `{token}` placeholder
+and jwtalg its `{jwt}`, both now also gated by the
+shared detection. `RedactURL` (scheme/host kept, path
+folded, query/fragment/userinfo dropped) covers the
+verbatim-URL surfaces the planted-token regression test
+exposed: xloc conflict URL, SARIF artifact URI and
+logical location, and the `analyze` flagged-verdict
+print; existoracle/chainleak/workflow template an
+unparseable URL to `/` instead of echoing it. Internal
+identity keys (ownership `SourceEndpoint`) are unchanged
+— they are never printed, only folded into families.
+Calibration snapshots and report goldens are unchanged.
+Fuzz: models folding 120s (2,902,990 execs), signals
+collect with a planted token segment 120s (154,400
+execs), both PASS.
+
+### Closing fuzz + coverage + docs audit (2026-12-10 evening wave 10, closing)
+
+No new module or command. The least-fuzzed parsers gained
+targets: bench argument parsing and calibrate
+truth/signals parsing+scoring, both with planted-secret
+error-echo invariants — which surfaced operator-text
+echoes in bench and calibrate error messages, now removed
+(module name at most). The proof-contract validator
+target gained sorted/deterministic invariants. Coverage
+final: 92.2% of statements over 66 packages, lowest
+own-package crawl 85.0%; models 76.0% → 86.0% via header
+lookup tests, nothing under 80%. Docs audit verified
+dev-log/CHANGELOG waves 1–10, CLI catalogue parity
+(56 named subcommands) and relative links. Go suite:
+1056 tests passing, 56 CLI commands.
+
+### True-closing fuzz + crawl coverage (2026-12-10 evening wave 11, true closing)
+
+New fuzz targets for the three previously unfuzzed pure
+packages chosen from the wave-10 lowest-coverage list
+(crawl needs a network mock; the models/recorder header
+sanitiser was already 120s-fuzzed in wave 6): jwtclaims
+(planted claim values never reach the name/type-only
+inventory or comparison), sarif (planted token segment
+and query never reach the marshalled log; deterministic
+valid JSON), bulk (arbitrary spec/bodies; closed verdict
+sets; canary never in Detail; spec unmutated) — 120s
+each, all PASS, no corpus, no production change. Crawl
+gained genuine logic-path tests (header-capture
+plumbing, second-401 recorded as-is, refresh-failure
+aborts, parallel 401 retry in seed order,
+unknown-label/empty/workers>seeds, RecordAll partial
+map): crawl 85.0% → 97.0%, total 92.2% → 92.4% over 66
+packages, lowest now models 86.0%. Go suite: 1078 tests
+passing, 56 CLI commands.
+
+### Zombie APIs + sensitive business flows (2026-12-11 daily build)
+
+Research-first (OWASP API Top 10 2023 still current;
+Langflow CVE-2026-55255 BOLA, Hoppscotch CVE-2026-50160
+mass assignment CVSS 10.0) pointed at the two classes
+the inventory had not covered. `zombie-api` (57th CLI)
+is the API9 inventory over traffic alone, no spec:
+deprecation evidence (Deprecation/Sunset header
+presence, or `"deprecated": true` in a JSON body),
+an old version still serving successes beside a newer
+one, and the same family on a non-production host.
+It is distinct from versiondrift (auth asymmetry
+across variants) and shadow (needs a spec). `business-flow`
+(58th CLI) is the API6 inventory: money/identity/
+automation flows recognised from path tokens, with
+client-priced keys on mutating requests only, negative
+or zero quantities, repeated one-time flows (body-hash
+note: identical retry-shaped vs varied), and skipped
+multi-step steps proven against another identity's
+trace. A Gemini panel review applied two fixes the same
+day (mutating-method-only pricing; the retry-shape
+note); OpenRouter's key is expired (401) and the other
+three panel services remain credit-blocked. Lab
+verification (read-only, saved recordings): zombie-api
+0 families on both labs; business-flow 5 signals on
+crAPI (2 loud client-priced coupon endpoints, one
+honestly ambiguous coupon-creation case) and 0 on Juice
+Shop. The same verification caught a real bug: `signals
+--json` deduped on the printed fields alone and silently
+dropped 7 of 11 secondpath signals; the dedupe key now
+includes Detail (schema unchanged) with a regression
+test pinning text == JSON at 34 signals / 7 loud on
+crAPI. Synthetic snapshot gained one quiet bizflow
+signal; score unchanged (TP 7, FP 0, FN 0, TN 5, 2
+unlabelled). Go suite: 1178 tests passing, 58 CLI
+commands, coverage 93.7% over 68 packages (new modules
+96.8% / 97.2%), lowest webhook 88.3%. Closing fuzz 120s
+each on both new modules, both PASS, no corpus
+retained. Panel follow-up the same day added
+`bizflow_distributed_use`, a `LowTraffic` canary note
+on zombie families seen once in 50+ exchanges, and
+hardened apicost (86.2% → 97.2%), tenantid
+(86.3% → 94.1%), models (86.0% → 95.0%), grants
+(87.4% → 95.5%), bulk (87.3% → 94.7%), session
+(87.7% → 90.8%), jwtclaims (87.8% → 96.7%),
+secondpath (87.8% → 91.0%), coverage (88.1% → 99.0%)
+and graphql (88.4% → 93.6%). Scale check on a
+synthetic 10,000-exchange export: zombie-api 0.13s,
+business-flow 0.10s, full signals roll-up 1.03s.
+
 ### Live verification (2026-12-05 evening, real labs)
 
 The session + crawl work was verified against the live labs, not

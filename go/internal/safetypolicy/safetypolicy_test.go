@@ -186,3 +186,74 @@ func TestNestedBodySecret(t *testing.T) {
 		t.Fatalf("nested secret reuse must be caught, got %+v", got)
 	}
 }
+
+func credEx(identity, url string, headers ...string) models.Exchange {
+	e := ex(identity, "GET", url, 200, "")
+	e.RequestHeaders = []models.HeaderRecord{} // capture on
+	for _, h := range headers {
+		e.RequestHeaders = append(e.RequestHeaders,
+			models.HeaderRecord{Name: h, Present: true})
+	}
+	return e
+}
+
+func TestCredentialHeaderCrossHost(t *testing.T) {
+	got := verdicts(Analyze([]models.Exchange{
+		credEx("alice", "https://api.test/a", "authorization"),
+		credEx("alice", "https://api.test/b", "authorization"),
+		credEx("alice", "https://other.test/c", "authorization"),
+		credEx("alice", "https://other.test/d", "authorization"),
+	}, []string{"api.test", "other.test"}))
+	entries := got[VerdictCredentialHeader]
+	if len(entries) != 1 || entries[0].Hits != 2 ||
+		strings.Join(entries[0].Hosts, ",") != "api.test,other.test" {
+		t.Fatalf("want one cross-host presence entry, got %+v", got)
+	}
+	if !strings.Contains(entries[0].Detail(), "cannot prove the same value") {
+		t.Fatalf("detail overclaims: %q", entries[0].Detail())
+	}
+}
+
+func TestCredentialHeaderSameHostAndPerIdentity(t *testing.T) {
+	// Same host quiet; bob's first host is his own baseline,
+	// not alice's.
+	got := verdicts(Analyze([]models.Exchange{
+		credEx("alice", "https://api.test/a", "cookie"),
+		credEx("alice", "https://api.test/b", "cookie"),
+		credEx("bob", "https://other.test/c", "cookie"),
+	}, []string{"api.test", "other.test"}))
+	if len(got[VerdictCredentialHeader]) != 0 {
+		t.Fatalf("same-host / per-identity baseline claimed: %+v", got)
+	}
+	// Cookie and authorization tracked separately.
+	got = verdicts(Analyze([]models.Exchange{
+		credEx("alice", "https://api.test/a", "authorization", "cookie"),
+		credEx("alice", "https://other.test/b", "cookie"),
+	}, []string{"api.test", "other.test"}))
+	entries := got[VerdictCredentialHeader]
+	if len(entries) != 1 || !strings.HasPrefix(entries[0].Subject, "cookie header") {
+		t.Fatalf("want cookie-only entry, got %+v", got)
+	}
+}
+
+func TestCredentialHeaderUnjudgeableWithoutCapture(t *testing.T) {
+	exchanges := []models.Exchange{
+		ex("alice", "GET", "https://api.test/a", 200, ""),
+		ex("alice", "GET", "https://other.test/b", 200, ""),
+	}
+	got := verdicts(Analyze(exchanges, []string{"api.test", "other.test"}))
+	if len(got[VerdictCredentialHeader]) != 0 {
+		t.Fatalf("claimed without capture: %+v", got)
+	}
+	cov := CoverageOf(exchanges)
+	if cov.Scanned != 2 || cov.HeaderJudged != 0 || cov.Unjudgeable != 2 {
+		t.Fatalf("coverage = %+v", cov)
+	}
+	cov = CoverageOf([]models.Exchange{
+		credEx("alice", "https://api.test/a", "authorization"),
+		credEx("alice", "https://api.test/b"),
+	})
+	if cov.HeaderJudged != 2 || cov.Unjudgeable != 0 {
+		t.Fatalf("coverage = %+v", cov)
+	}
+}

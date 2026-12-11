@@ -1,0 +1,95 @@
+{
+    "proposed_exchange_timing_object": {
+        "cohort_label": "operator-supplied short label, e.g. known_account / unknown_account / existing_object / missing_object; never inferred from bodies",
+        "semantics": {
+            "absent_timing_object": "not captured; unjudgeable, never zero",
+            "durations_only": "no wall-clock timestamps are stored",
+            "sanitisation": "only known numeric fields survive capture/export/load, clamped to a sane range"
+        },
+        "timing": {
+            "clock": "monotonic",
+            "duration_ms": 0.0,
+            "source": "recorder | har_import",
+            "ttfb_ms": 0.0
+        }
+    },
+    "proposed_verdict_rules_unvalidated": {
+        "absolute_median_difference_ms_at_least": 20,
+        "iqr_overlap": "heavy overlap means inconclusive even if medians differ",
+        "like_for_like": "same method, endpoint template, status class, response-size bucket; cohorts interleaved during collection",
+        "median_ratio_at_least": 1.5,
+        "min_samples_per_cohort": 30
+    },
+    "purpose": "Synthetic schema proposal for a future timing side-channel inventory. No command reads this file; the current exchange model has no timing fields. See timing-side-channel.md.",
+    "status": "proposal_only_not_implemented",
+    "synthetic_cohorts_illustration_only": [
+        {
+            "cohort_label": "known_account",
+            "duration_ms_samples": [
+                182,
+                190,
+                175,
+                188,
+                201,
+                179,
+                186,
+                193,
+                177,
+                184
+            ],
+            "endpoint_template": "POST https://lab.example.test/login",
+            "note": "10 samples shown for shape only; below the proposed 30-sample floor this cohort would be unjudgeable, not a verdict"
+        },
+        {
+            "cohort_label": "unknown_account",
+            "duration_ms_samples": [
+                41,
+                38,
+                45,
+                40,
+                43,
+                39,
+                42,
+                44,
+                40,
+                41
+            ],
+            "endpoint_template": "POST https://lab.example.test/login",
+            "note": "illustrative split shape only; synthetic numbers, not a measurement"
+        },
+        {
+            "cohort_label": "existing_object",
+            "duration_ms_samples": [
+                52,
+                55,
+                49,
+                58,
+                51,
+                54,
+                50,
+                56,
+                53,
+                52
+            ],
+            "endpoint_template": "GET https://lab.example.test/api/items/{id}",
+            "note": "illustrative no-split shape only"
+        },
+        {
+            "cohort_label": "missing_object",
+            "duration_ms_samples": [
+                50,
+                53,
+                48,
+                55,
+                52,
+                49,
+                54,
+                51,
+                50,
+                53
+            ],
+            "endpoint_template": "GET https://lab.example.test/api/items/{id}",
+            "note": "illustrative no-split shape only"
+        }
+    ]
+}

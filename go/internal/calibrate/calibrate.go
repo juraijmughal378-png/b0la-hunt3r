@@ -173,7 +173,9 @@ func normaliseCase(c Case) (Case, error) {
 		return Case{}, fmt.Errorf("ground-truth case requires id, module and subject")
 	}
 	if c.Expected != ExpectedSignal && c.Expected != ExpectedQuiet {
-		return Case{}, fmt.Errorf("case %s has invalid expected %q", c.ID, c.Expected)
+		// Name no operator text: ids, subjects and label
+		// values can carry secrets, and errors get logged.
+		return Case{}, fmt.Errorf("ground-truth case has invalid expected (want %s or %s)", ExpectedSignal, ExpectedQuiet)
 	}
 	return c, nil
 }
@@ -186,7 +188,7 @@ func normaliseSignal(s Signal) (Signal, error) {
 		return Signal{}, fmt.Errorf("observed signal requires module, verdict and subject")
 	}
 	if s.Loud == nil {
-		return Signal{}, fmt.Errorf("observed signal %s %s requires loud", s.Module, s.Subject)
+		return Signal{}, fmt.Errorf("observed signal in module %s requires loud", s.Module)
 	}
 	return s, nil
 }
@@ -251,12 +253,12 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 				report.DuplicateCases++
 				continue
 			}
-			return Report{}, fmt.Errorf("ground-truth id %s is reused with different content", c.ID)
+			return Report{}, fmt.Errorf("ground-truth id is reused with different content")
 		}
 		k := key{c.Module, c.Subject}
 		if previous, ok := truthByKey[k]; ok {
 			if previous.Expected != c.Expected || previous.ExpectedVerdict != c.ExpectedVerdict {
-				return Report{}, fmt.Errorf("conflicting ground truth for %s %s", c.Module, c.Subject)
+				return Report{}, fmt.Errorf("conflicting ground truth in module %s", c.Module)
 			}
 			report.DuplicateCases++
 			truthByID[c.ID] = c
@@ -278,7 +280,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 				report.DuplicateSignals++
 				continue
 			}
-			return Report{}, fmt.Errorf("conflicting observed signals for %s %s", s.Module, s.Subject)
+			return Report{}, fmt.Errorf("conflicting observed signals in module %s", s.Module)
 		}
 		observedByKey[k] = s
 	}

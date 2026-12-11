@@ -12,16 +12,36 @@ func Remediation(module, verdict string) string {
 	switch module {
 	case "actionlevel":
 		return "authorise the object, not just the verb: load it scoped to the caller (owner/tenant in the query) before any PUT/PATCH/DELETE, and add a cross-identity write test per family"
+	case "apikeyleak":
+		return "revoke and rotate any exposed credential, never return key material in responses or error bodies, keep secrets out of URLs, and scope every key to one identity with least privilege"
+	case "apicost":
+		return "cap page size and list length server-side, bound GraphQL depth/aliases/query cost, paginate or stream large answers, and rate-limit expensive routes per identity"
 	case "adminpath":
 		return "deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
 	case "bulk":
 		return "apply the single-item ownership check to every ID in the batch, return per-item refusals, and never let the bulk route be weaker than its single-item sibling"
+	case "bizflow":
+		switch verdict {
+		case "bizflow_client_priced":
+			return "price, discount and currency on the server from item IDs and quantities, in integer minor units; never trust a client-supplied total"
+		case "bizflow_negative_quantity":
+			return "validate quantities server-side (positive integers within bounds) and recompute totals from the catalog"
+		case "bizflow_step_skip":
+			return "keep workflow state server-side and allow only listed transitions; a later step must verify the earlier steps completed"
+		case "bizflow_repeated_use":
+			return "limit the flow per account and per instrument, with cooldowns and abuse monitoring, and make one-time actions idempotent with a single-use token"
+		case "bizflow_distributed_use":
+			return "limit the flow per account and per instrument, correlate identities by device/payment linkage, and monitor aggregate velocity across identities, not only per-account counts"
+		}
+		return "cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits"
 	case "cachedeception":
 		return "never cache authenticated responses, set Cache-Control: no-store on private data, and make the origin ignore static suffixes on dynamic routes"
 	case "chainleak":
 		return "stop disclosing other identities' object IDs in responses, and re-check ownership when an ID is used, wherever it was learned"
 	case "corspreflight":
 		return "allowlist CORS origins explicitly, never reflect arbitrary Origin values, and only send credentialed CORS headers to trusted origins"
+	case "deserial":
+		return "never deserialize untrusted native formats (Java/PHP/.NET BinaryFormatter/pickle/YAML object tags); use data-only formats with schema validation, or sign payloads and allowlist types"
 	case "debugpath":
 		return "disable debug/info endpoints outside development or gate them behind admin auth and network allowlists; never expose env/heapdump/metrics publicly"
 	case "enumeration":
@@ -39,12 +59,30 @@ func Remediation(module, verdict string) string {
 			return "disable GraphQL introspection outside development or gate it behind an admin role"
 		}
 		return "enforce ownership inside every resolver/data-layer lookup, not only the REST handler, and apply field-level authorisation per role"
+	case "headerpolicy":
+		switch verdict {
+		case "session_cookie_missing_secure", "session_cookie_missing_httponly",
+			"session_cookie_missing_samesite", "session_cookie_samesite_invalid",
+			"session_cookie_samesite_none_without_secure":
+			return "set session cookies with Secure, HttpOnly and an explicit SameSite=Lax/Strict (None only with Secure, for deliberate cross-site use), ideally with the __Host- prefix"
+		case "hsts_missing", "hsts_weak", "frame_protection_missing", "frame_protection_weak",
+			"content_type_options_missing", "content_type_options_invalid",
+			"referrer_policy_missing", "referrer_policy_weak", "permissions_policy_missing":
+			return "send the hardening set on every response: Strict-Transport-Security: max-age=31536000; includeSubDomains, X-Content-Type-Options: nosniff, X-Frame-Options: DENY/SAMEORIGIN or CSP frame-ancestors, Referrer-Policy: strict-origin-when-cross-origin, and a Permissions-Policy disabling unused features"
+		}
+		return "set Cache-Control: no-store (or private) on every authenticated response, and allowlist exact trusted origins for credentialed CORS — never a wildcard or the null origin"
+	case "hostinject":
+		return "never build links or redirects from client-supplied host values; use a configured canonical base URL and allowlist hosts"
+	case "jwtalg":
+		return "pin the JWT algorithm server-side, reject alg=none, and resolve kid only against a fixed key registry"
 	case "loginthrottle":
 		return "rate-limit and progressively lock out repeated login failures per account and IP, with generic errors that do not reveal whether the account exists"
 	case "methodmix":
 		return "enforce authentication and authorisation in middleware before routing so every verb on a path gets the same check"
 	case "oauth":
 		return "use authorization code flow with PKCE, exact-match redirect URIs against a registered allowlist, and short-lived tokens"
+	case "protopollution":
+		return "strip __proto__/constructor/prototype keys before merging user JSON, and merge into null-prototype objects or Maps"
 	case "rebind":
 		return "validate foreign keys against the caller's ownership, not mere existence, before binding another object into a write"
 	case "recovery":
@@ -52,11 +90,13 @@ func Remediation(module, verdict string) string {
 	case "redirect":
 		return "allowlist redirect targets to relative paths or known hosts; never reflect a client-supplied absolute URL into a Location header"
 	case "safetypolicy":
-		return "bind credentials to one origin and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
+		return "bind credentials to one origin (never forward Authorization/Cookie headers to a second host) and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
 	case "secondpath":
 		return "route every path to the same record through one authorisation layer — export, search, bulk and nested routes included"
 	case "sensitivefile":
 		return "remove sensitive files from the web root, block dotfiles/backups at the server, and rotate any secret that was served"
+	case "signedurl":
+		return "mint presigned URLs with minutes-scale expiry, scope them to one object and method, and prefer authenticated download routes for private data"
 	case "shadow":
 		return "inventory every served route, declare it in the spec with its auth policy, and remove or gate undocumented and zombie operations"
 	case "ssrf":
@@ -67,14 +107,18 @@ func Remediation(module, verdict string) string {
 		return "allowlist upload types by content, store files outside the web root with random names, serve them with safe Content-Type/Content-Disposition, and reject traversal in filenames"
 	case "versiondrift":
 		return "apply the same authorisation policy to every API version of a family and retire old versions that cannot enforce it"
+	case "webhook":
+		return "verify an HMAC signature over the raw webhook body with a per-endpoint secret, allowlist callback destinations and block private/metadata egress, and authorise webhook registration per owner/role"
 	case "websocket":
 		return "serve sockets over wss only, authenticate the upgrade and authorise every channel/topic per identity, validate Origin, and keep tokens out of socket URLs (use a short-lived ticket or header)"
 	case "workflow":
 		return "check ownership and state-transition permission together: only the owner (or an authorised role) may move an object through its workflow"
 	case "xxe":
-		return "disable XML external entities/DTD processing and never deserialize untrusted native formats; use safe parsers and signed, schema-checked payloads"
+		return "disable XML external entities and DTD processing in the parser (disallow DOCTYPE or external-general/parameter entities) and use a hardened, schema-checked parser configuration"
 	case "xloc":
 		return "accept each identifier from exactly one location and reject conflicting duplicates, so a second copy cannot override the checked one"
+	case "zombieapi":
+		return "retire old API versions deliberately with a sunset date, route all traffic through the gateway inventory, and require a spec entry for every route in CI"
 	default:
 		return "enforce object-level authorisation in the data layer: scope every lookup by the caller's identity from the validated session, never from request parameters"
 	}

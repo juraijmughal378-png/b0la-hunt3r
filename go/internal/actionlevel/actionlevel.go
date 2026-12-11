@@ -163,7 +163,7 @@ func familyOf(rawURL string) (template, collection, objectID string, ok bool) {
 		if isIDShaped(segments[i]) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, segments[i])
+			parts = append(parts, models.FoldPathSegment(segments[i]))
 		}
 	}
 	collection = "/"

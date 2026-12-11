@@ -1,0 +1,54 @@
+# Documentation index
+
+Start with the [README](../README.md) for the overview
+and quickstart, then:
+
+## Using the tool
+
+- [Architecture](architecture.md) — command groups,
+  data flow from recordings to signals to reports, and
+  what is deliberately not built yet.
+- [CLI catalogue](cli-catalogue.md) — every subcommand's
+  usage line, generated from the binary.
+- [Tutorial](tutorial.md) — offline end-to-end
+  walkthrough on the bundled sample, verified outputs.
+- [Security](security.md) — threat model for the tool
+  itself: recording handling, header redaction, scope
+  guard, dependency note.
+- [Usage guide — signals, reports, safety-policy,
+  proof-contract](usage-signals-reports.md) — the
+  offline report workflow.
+- [Benchmarks](benchmarks.md) — roll-up timing over the
+  lab recordings, with reproduction commands and the
+  machine-local caveat.
+- [Release checklist](release-checklist.md) — what stands
+  between the current tree and v1.0 (proof core,
+  benchmark, licensing decision), stated without claims.
+- [Timing side-channel design](timing-side-channel.md) —
+  why no timing module exists yet (recordings carry no
+  timing fields) and the statistical rules a future one
+  must meet; synthetic schema proposal alongside it.
+- [Examples](../examples/README.md) — sanitised fixtures
+  for trying the CLI on a fresh clone.
+
+## Labs and calibration
+
+- [Lab targets](../labs/README.md) — the crAPI and
+  Juice Shop lab setup.
+- [Lab signal calibration](../labs/calibration/README.md)
+  — truth files, observed signals, labelling rules and
+  scorecards. Development-lab consistency only, not
+  held-out performance.
+- [Lab ownership-map findings](lab-ownership-findings.md)
+  — what the ownership map contains on the lab
+  recordings (2026-12-03).
+
+## Design and research
+
+- [DESIGN.md](../DESIGN.md) — module contracts and the
+  design record.
+- [Autorize — study notes](autorize-study.md) — the
+  incumbent access-control testing tool.
+- [Strix — study notes](strix-study.md) — the
+  general-purpose AI pentesting agent.
+- [CHANGELOG.md](../CHANGELOG.md) — dated build history.

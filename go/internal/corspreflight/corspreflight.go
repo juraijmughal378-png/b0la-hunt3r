@@ -110,13 +110,13 @@ type Entry struct {
 func (e Entry) Detail() string {
 	switch e.Verdict {
 	case VerdictPreflightServedMultiIdentity:
-		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to multiple identities (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: no headers are recorded, so Access-Control-Allow-Origin/-Credentials are unobservable and this may be a deliberate public CORS policy; confirm live with an Origin header before calling it exposure",
+		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to multiple identities (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: headers are not judged by this module, so Access-Control-Allow-Origin/-Credentials are judged by header-policy, not here, and this may be a deliberate public CORS policy; confirm live with an Origin header before calling it exposure",
 			e.Method, e.Endpoint, strings.Join(e.Identities, ", "), e.Hits, joinStatuses(e.Statuses))
 	case VerdictPreflightServed:
-		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to a single identity (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: no headers are recorded, so which origins are allowed cannot be told from the recording",
+		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to a single identity (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: headers are not judged by this module, so which origins are allowed cannot be told from the recording",
 			e.Method, e.Endpoint, strings.Join(e.Identities, ", "), e.Hits, joinStatuses(e.Statuses))
 	case VerdictOriginParamReflected:
-		return fmt.Sprintf("%s %s: an origin parameter value from the query/body (value not recorded) appears verbatim in the response body (%d hit(s), identities %s, statuses %s) — body echo only: no headers are recorded, so this does not prove reflection in Access-Control-Allow-Origin; check the live response headers",
+		return fmt.Sprintf("%s %s: an origin parameter value from the query/body (value not recorded) appears verbatim in the response body (%d hit(s), identities %s, statuses %s) — body echo only: headers are not judged by this module, so this does not prove reflection in Access-Control-Allow-Origin; check the live response headers",
 			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	default: // VerdictPreflightRefused
 		return fmt.Sprintf("%s %s: every recorded OPTIONS exchange was refused 4xx (%d hit(s), identities %s, statuses %s) — consistent with no CORS preflight handling on this route, though the unrecorded headers are what would prove it",
@@ -335,7 +335,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	path := "/" + strings.Join(segments, "/")

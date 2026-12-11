@@ -117,7 +117,7 @@ func pathTemplate(rawURL string) (string, bool) {
 			segments = append(segments, "{id}")
 			hasID = true
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/"), hasID

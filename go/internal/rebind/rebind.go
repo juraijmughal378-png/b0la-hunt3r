@@ -223,10 +223,12 @@ func templateOf(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || opaqueIDSegment(seg) {
+		if models.IsTokenPathSegment(seg) {
+			parts = append(parts, "{redacted}")
+		} else if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || opaqueIDSegment(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, seg)
+			parts = append(parts, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(parts, "/")

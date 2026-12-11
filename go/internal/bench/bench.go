@@ -1,0 +1,204 @@
+// Package bench is the offline benchmark harness for the
+// unified signal roll-up: it runs signals.Collect over the
+// same recorded exchanges N times and reports the elapsed
+// time honestly — total, per iteration and per exchange.
+//
+// Speed is an official requirement (2026-12-05), but until
+// now the roll-up's cost was only visible through Go
+// benchmarks inside individual packages. This harness gives
+// an operator one command over their own recordings file.
+// It makes no speed claim by itself: timing is local to the
+// machine and run, and every other reported field
+// (iterations, exchanges, signal and loud counts) is
+// deterministic for the same inputs. If the signal count
+// ever differed between iterations the run is an error, not
+// a number — the roll-up is deterministic by design and a
+// drift would be a bug worth surfacing, not averaging over.
+//
+// Guardrails: pure and offline, recorded exchanges (and an
+// optional parsed spec, mirroring `signals --spec`) only, no
+// network I/O, inputs never mutated, no signal detail text
+// is printed (counts only).
+package bench
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
+)
+
+// DefaultIterations is the roll-up repetition count when
+// --iterations is not given.
+const DefaultIterations = 10
+
+// MaxIterations caps --iterations so a typo cannot turn a
+// local timing run into an accidental soak test.
+const MaxIterations = 10000
+
+// Clock supplies the current time; tests inject a fake so
+// the aggregation math is verified exactly. A nil clock in
+// Run means time.Now.
+type Clock func() time.Time
+
+// Args is the parsed `bench` command line.
+type Args struct {
+	Iterations int
+	SpecPath   string
+	Exports    []string
+}
+
+// ParseArgs parses bench flags in any order:
+//
+//	[--iterations N | --iterations=N] [--spec <spec.json>] <export.json> [...]
+//
+// It returns an error for unknown flags, a missing flag
+// value, a non-integer or out-of-range iteration count, or
+// no export files. It performs no file I/O.
+func ParseArgs(argv []string) (Args, error) {
+	args := Args{Iterations: DefaultIterations}
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		switch {
+		case arg == "--iterations":
+			if i+1 >= len(argv) {
+				return Args{}, errors.New("--iterations needs a value")
+			}
+			i++
+			n, err := parseIterations(argv[i])
+			if err != nil {
+				return Args{}, err
+			}
+			args.Iterations = n
+		case strings.HasPrefix(arg, "--iterations="):
+			n, err := parseIterations(strings.TrimPrefix(arg, "--iterations="))
+			if err != nil {
+				return Args{}, err
+			}
+			args.Iterations = n
+		case arg == "--spec":
+			if i+1 >= len(argv) {
+				return Args{}, errors.New("--spec needs a value")
+			}
+			i++
+			args.SpecPath = argv[i]
+		case strings.HasPrefix(arg, "-"):
+			// Name no operator text: a mistyped flag can
+			// carry a secret value, and errors get logged.
+			return Args{}, errors.New("unknown flag (want --iterations or --spec)")
+		default:
+			args.Exports = append(args.Exports, arg)
+		}
+	}
+	if len(args.Exports) == 0 {
+		return Args{}, errors.New("no export files given")
+	}
+	return args, nil
+}
+
+func parseIterations(text string) (int, error) {
+	n, err := strconv.Atoi(text)
+	if err != nil {
+		return 0, errors.New("--iterations value is not an integer")
+	}
+	if n < 1 || n > MaxIterations {
+		return 0, fmt.Errorf("--iterations must be between 1 and %d, got %d", MaxIterations, n)
+	}
+	return n, nil
+}
+
+// Result is one benchmark run. Iterations, Exchanges,
+// Signals and Loud are deterministic for the same inputs;
+// Total (and the derived per-iteration / per-exchange
+// figures) is the only timing-dependent part.
+type Result struct {
+	Iterations int
+	Exchanges  int
+	Signals    int
+	Loud       int
+	Total      time.Duration
+}
+
+// PerIterationMs is the mean roll-up time per iteration, in
+// milliseconds.
+func (r Result) PerIterationMs() float64 {
+	if r.Iterations <= 0 {
+		return 0
+	}
+	return float64(r.Total) / float64(time.Millisecond) / float64(r.Iterations)
+}
+
+// PerExchangeMs is the mean roll-up time per recorded
+// exchange, in milliseconds: total divided by
+// iterations × exchanges.
+func (r Result) PerExchangeMs() float64 {
+	if r.Iterations <= 0 || r.Exchanges <= 0 {
+		return 0
+	}
+	return float64(r.Total) / float64(time.Millisecond) /
+		float64(r.Iterations) / float64(r.Exchanges)
+}
+
+// Text renders the result as the CLI prints it. Every line
+// except the three timing lines is deterministic.
+func (r Result) Text() string {
+	var b strings.Builder
+	b.WriteString("Signals roll-up benchmark (offline, recorded traffic only)\n")
+	fmt.Fprintf(&b, "  iterations: %d\n", r.Iterations)
+	fmt.Fprintf(&b, "  exchanges per iteration: %d\n", r.Exchanges)
+	fmt.Fprintf(&b, "  signals per iteration: %d (%d loud)\n", r.Signals, r.Loud)
+	fmt.Fprintf(&b, "  total: %.3f ms\n", float64(r.Total)/float64(time.Millisecond))
+	fmt.Fprintf(&b, "  per iteration: %.3f ms\n", r.PerIterationMs())
+	fmt.Fprintf(&b, "  per exchange: %.3f ms\n", r.PerExchangeMs())
+	b.WriteString("  note: timing is local to this machine and run; counts are deterministic. Signals are not findings.\n")
+	return b.String()
+}
+
+// Run executes the roll-up iterations times over exchanges
+// (spec may be nil, mirroring `signals` without --spec) and
+// times the whole loop with now (nil means time.Now). File
+// loading is the caller's job and is not timed. It errors
+// on an out-of-range iteration count, zero exchanges, or a
+// signal count that drifts between iterations.
+func Run(exchanges []models.Exchange, spec map[string]any, iterations int, now Clock) (Result, error) {
+	if iterations < 1 || iterations > MaxIterations {
+		return Result{}, fmt.Errorf("iterations must be between 1 and %d, got %d", MaxIterations, iterations)
+	}
+	if len(exchanges) == 0 {
+		return Result{}, errors.New("no exchanges to benchmark")
+	}
+	if now == nil {
+		now = time.Now
+	}
+	start := now()
+	var signalCount, loudCount int
+	for i := 0; i < iterations; i++ {
+		found := signals.Collect(exchanges, spec)
+		loud := 0
+		for _, s := range found {
+			if s.Loud {
+				loud++
+			}
+		}
+		if i == 0 {
+			signalCount, loudCount = len(found), loud
+			continue
+		}
+		if len(found) != signalCount || loud != loudCount {
+			return Result{}, fmt.Errorf(
+				"signal count drifted between iterations (%d/%d loud, then %d/%d loud); the roll-up must be deterministic",
+				signalCount, loudCount, len(found), loud)
+		}
+	}
+	return Result{
+		Iterations: iterations,
+		Exchanges:  len(exchanges),
+		Signals:    signalCount,
+		Loud:       loudCount,
+		Total:      now().Sub(start),
+	}, nil
+}

@@ -97,14 +97,15 @@ func isIDShaped(segment string) bool {
 // EndpointTemplate renders an exchange's endpoint as
 // "METHOD /path/{id}/..." with ID-shaped path segments collapsed
 // and the query dropped, so /orders/1043 and /orders/1044 are one
-// template. An unparseable URL is carried verbatim (method +
-// raw URL) rather than dropped — a template that cannot be built
-// is still evidence, just ungrouped.
+// template. Token-shaped segments fold to "{redacted}"
+// (models.FoldPathSegment, wave 9). An unparseable URL
+// templates to "METHOD /" — never carried verbatim, so a
+// credential in a malformed URL cannot land in a report.
 func EndpointTemplate(method, rawURL string) string {
 	method = strings.ToUpper(method)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return method + " " + rawURL
+		return method + " /"
 	}
 	path := parsed.Path
 	if path == "" {
@@ -114,6 +115,8 @@ func EndpointTemplate(method, rawURL string) string {
 	for i, seg := range segments {
 		if isIDShaped(seg) {
 			segments[i] = "{id}"
+		} else {
+			segments[i] = models.FoldPathSegment(seg)
 		}
 	}
 	return method + " /" + strings.Join(segments, "/")

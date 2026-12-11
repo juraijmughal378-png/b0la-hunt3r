@@ -141,7 +141,7 @@ func (e Entry) Detail() string {
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictAlgNoneServed:
-		return fmt.Sprintf("%s: JWT with %s visible in recorded traffic answered 2xx (%s) — signal only: no headers are recorded and the token may have been issued rather than accepted, so verify live whether unsigned tokens are accepted; fix if confirmed: reject alg=none and pin the expected algorithm",
+		return fmt.Sprintf("%s: JWT with %s visible in recorded traffic answered 2xx (%s) — signal only: headers are not judged by this module and the token may have been issued rather than accepted, so verify live whether unsigned tokens are accepted; fix if confirmed: reject alg=none and pin the expected algorithm",
 			subject, shape, seen)
 	case VerdictKidInjectionShapedServed:
 		return fmt.Sprintf("%s: JWT with %s visible in recorded traffic answered 2xx (%s) — signal only: a 2xx does not prove the kid reached a path or query, so verify live; fix if confirmed: treat kid as an opaque key identifier from an allowlist, never as a filesystem path or SQL fragment",
@@ -313,6 +313,15 @@ func shapesInExchange(ex models.Exchange) []headerShape {
 	seenTokens := map[string]bool{}
 	shapes := []headerShape{}
 	for _, source := range sources {
+		// Exact prefilter: a candidate needs two dots and
+		// at least 8+1+2+1 bytes, so shorter or dot-poor
+		// sources cannot match candidateRe. This skips the
+		// regex scan (the roll-up's top hotspot on the
+		// crAPI recordings) for most URLs and small bodies
+		// without changing which tokens are found.
+		if len(source) < 12 || strings.Count(source, ".") < 2 {
+			continue
+		}
 		for _, loc := range candidateRe.FindAllStringIndex(source, -1) {
 			if !standalone(source, loc[0], loc[1]) {
 				continue
@@ -447,7 +456,7 @@ func endpointTemplate(rawURL string) string {
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg):
 			segments = append(segments, "{id}")
 		default:
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	path := "/" + strings.Join(segments, "/")

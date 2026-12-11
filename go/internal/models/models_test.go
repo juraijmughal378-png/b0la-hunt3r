@@ -47,3 +47,40 @@ func TestDefaultsMirrorDataclasses(t *testing.T) {
 		t.Fatal("core projection must default to nil (Python None)")
 	}
 }
+
+// TestHeaderLookupPresenceAndValue pins the wave-5 header
+// contract: presence is case-insensitive, a present but
+// redacted (non-allowlisted) header reports no value, a
+// not-present record matches nothing, and nil headers
+// (capture not opted into) match nothing.
+func TestHeaderLookupPresenceAndValue(t *testing.T) {
+	headers := []HeaderRecord{
+		{Name: "cache-control", Present: true, Value: "public"},
+		{Name: "authorization", Present: true},
+		{Name: "x-frame-options", Present: false, Value: "DENY"},
+	}
+	if !HasHeader(headers, "Cache-Control") {
+		t.Fatal("present header not found case-insensitively")
+	}
+	if !HasHeader(headers, "AUTHORIZATION") {
+		t.Fatal("present redacted header not found")
+	}
+	if HasHeader(headers, "x-frame-options") {
+		t.Fatal("not-present record reported as present")
+	}
+	if HasHeader(headers, "cache-contro") || HasHeader(nil, "cache-control") {
+		t.Fatal("absent header reported as present")
+	}
+	if value, ok := HeaderValue(headers, "CACHE-CONTROL"); !ok || value != "public" {
+		t.Fatalf("allowlisted value = %q, %v; want public, true", value, ok)
+	}
+	if value, ok := HeaderValue(headers, "authorization"); ok || value != "" {
+		t.Fatalf("redacted header value = %q, %v; want empty, false", value, ok)
+	}
+	if _, ok := HeaderValue(headers, "x-frame-options"); ok {
+		t.Fatal("not-present record reported a value")
+	}
+	if _, ok := HeaderValue(nil, "cache-control"); ok {
+		t.Fatal("nil headers reported a value")
+	}
+}

@@ -164,21 +164,25 @@ func opaqueIDSegment(seg string) bool {
 	return hasLetter && hasDigit
 }
 
-// templateOf collapses ID-shaped path segments to {id}.
+// templateOf collapses ID-shaped path segments to {id}
+// and token-shaped segments to {redacted} (wave 9). An
+// unparseable URL templates to "/" — never verbatim.
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return rawURL
+		return "/"
 	}
 	parts := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		if seg == "" {
 			continue
 		}
-		if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || opaqueIDSegment(seg) {
+		if models.IsTokenPathSegment(seg) {
+			parts = append(parts, "{redacted}")
+		} else if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || opaqueIDSegment(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, seg)
+			parts = append(parts, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(parts, "/")

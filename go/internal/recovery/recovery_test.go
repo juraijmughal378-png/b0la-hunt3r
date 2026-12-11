@@ -291,3 +291,72 @@ func TestEmptyInput(t *testing.T) {
 		t.Fatalf("entries = %+v", entries)
 	}
 }
+
+// TestDetailCoversEveryVerdict: Detail must render for
+// every verdict Analyze can assign, without leaking the
+// token value that triggered it.
+func TestDetailCoversEveryVerdict(t *testing.T) {
+	scenarios := []struct {
+		verdict   string
+		exchanges []models.Exchange
+	}{
+		{VerdictResetTokenInResponse, []models.Exchange{
+			ex("alice", "POST", "http://lab/auth/forgot-password", 200, `{"reset_token":"tok-value-123"}`)}},
+		{VerdictResetTokenInURL, []models.Exchange{
+			ex("alice", "GET", "http://lab/auth/reset-password?token=tok-value-123", 200, `{}`)}},
+		{VerdictEnumerationSplit, []models.Exchange{
+			ex("alice", "POST", "http://lab/auth/forgot-password", 200, `{}`),
+			ex("bob", "POST", "http://lab/auth/forgot-password", 404, `{}`)}},
+		{VerdictServedCrossIdentity, []models.Exchange{
+			ex("alice", "GET", "http://lab/auth/reset-password", 200, `{}`),
+			ex("bob", "GET", "http://lab/auth/reset-password", 200, `{}`)}},
+		{VerdictServed, []models.Exchange{
+			ex("alice", "GET", "http://lab/auth/reset-password", 200, `{}`)}},
+		{VerdictRefused, []models.Exchange{
+			ex("alice", "GET", "http://lab/auth/reset-password", 403, `{}`)}},
+	}
+	for _, sc := range scenarios {
+		e := only(t, Analyze(sc.exchanges))
+		if e.Verdict != sc.verdict {
+			t.Fatalf("verdict = %s, want %s", e.Verdict, sc.verdict)
+		}
+		if d := e.Detail(); d == "" || strings.Contains(d, "tok-value-123") {
+			t.Fatalf("detail for %s: %q", sc.verdict, d)
+		}
+	}
+}
+
+// TestPathTokenShapes: segments after a recovery segment
+// are folded as path tokens when token-shaped (email,
+// short digit code, mixed-case), while plain flow words
+// stay literal.
+func TestPathTokenShapes(t *testing.T) {
+	cases := []struct {
+		url      string
+		endpoint string
+		token    bool
+	}{
+		{"http://lab/auth/reset-password/alice@example.test",
+			"lab/auth/reset-password/{token}", true},
+		{"http://lab/auth/reset-password/abc123",
+			"lab/auth/reset-password/{token}", true},
+		{"http://lab/auth/reset-password/AbCdEfGhIjKl",
+			"lab/auth/reset-password/{token}", true},
+		{"http://lab/auth/reset-password/confirm",
+			"lab/auth/reset-password/confirm", false},
+		{"http://lab/auth/reset-password/password-reset-confirmation",
+			"lab/auth/reset-password/password-reset-confirmation", false},
+	}
+	for _, c := range cases {
+		e := only(t, Analyze([]models.Exchange{
+			ex("alice", "GET", c.url, 200, `{}`),
+		}))
+		if e.Endpoint != c.endpoint {
+			t.Fatalf("%s: endpoint = %s, want %s", c.url, e.Endpoint, c.endpoint)
+		}
+		hasToken := len(e.TokenParams) > 0
+		if hasToken != c.token {
+			t.Fatalf("%s: token params = %v, want token=%v", c.url, e.TokenParams, c.token)
+		}
+	}
+}

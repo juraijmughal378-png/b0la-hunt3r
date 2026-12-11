@@ -173,7 +173,7 @@ func (e Entry) failureBreakdown() string {
 func (e Entry) Detail() string {
 	switch e.Verdict {
 	case VerdictNoThrottleObserved:
-		return fmt.Sprintf("%s: %d failed login attempt(s) (401/403; per identity %s) with no 429 or lockout-shaped response observed — signal only: failures may be spread across identities or time and no headers are recorded, so check throttling/lockout live; fix if confirmed: rate-limit and lock out repeated failures per account and source",
+		return fmt.Sprintf("%s: %d failed login attempt(s) (401/403; per identity %s) with no 429 or lockout-shaped response observed — signal only: failures may be spread across identities or time and headers are not judged by this module, so check throttling/lockout live; fix if confirmed: rate-limit and lock out repeated failures per account and source",
 			e.subject(), e.TotalFailures(), e.failureBreakdown())
 	case VerdictFewFailures:
 		return fmt.Sprintf("%s: %d failed login attempt(s) (401/403; per identity %s) and no 429 or lockout-shaped response — below the %d-failure threshold, too few to judge whether throttling exists",
@@ -393,7 +393,7 @@ func endpointTemplate(parsed *url.URL) string {
 			authSegmentPairs[[2]string{strings.ToLower(decoded[i-1]), lowered}]:
 			segments = append(segments, lowered)
 		default:
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")

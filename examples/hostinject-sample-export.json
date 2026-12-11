@@ -1,0 +1,1 @@
+[{"identity_label":"alice","method":"POST","request_body":"{\"host\":\"evil.example.test\"}","response_body":"{\"ok\":true}","status":200,"url":"http://127.0.0.1:4000/api/password-reset"}]

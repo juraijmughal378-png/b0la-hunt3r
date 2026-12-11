@@ -39,24 +39,33 @@ package signals
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apicost"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apikeyleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bizflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/headerpolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
@@ -64,14 +73,17 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webhook"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/zombieapi"
 )
 
 // Signal is one non-quiet verdict from one inventory
@@ -213,7 +225,8 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 	}
 	for _, e := range safetypolicy.Analyze(exchanges, nil) {
 		switch e.Verdict {
-		case safetypolicy.VerdictCredentialCrossHost, safetypolicy.VerdictSecretInURL,
+		case safetypolicy.VerdictCredentialCrossHost, safetypolicy.VerdictCredentialHeader,
+			safetypolicy.VerdictSecretInURL,
 			safetypolicy.VerdictRedirectLeavesScope, safetypolicy.VerdictDestructiveWrite:
 			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), true)
 		case safetypolicy.VerdictScopeEscape, safetypolicy.VerdictUnsafeWrite:
@@ -264,9 +277,22 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 		}
 	}
 	for _, e := range xxe.Analyze(exchanges) {
-		switch e.Verdict {
-		case xxe.VerdictExternalEntityServed, xxe.VerdictDeserializationMarkerServed:
+		if e.Verdict == xxe.VerdictExternalEntityServed {
 			add("xxe", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range deserial.Analyze(exchanges) {
+		if e.Verdict == deserial.VerdictDeserializationMarkerServed {
+			add("deserial", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range apikeyleak.Analyze(exchanges) {
+		switch e.Verdict {
+		case apikeyleak.VerdictCrossIdentityServed, apikeyleak.VerdictPublicExposure,
+			apikeyleak.VerdictErrorResponse, apikeyleak.VerdictURLServed:
+			add("apikeyleak", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case apikeyleak.VerdictResponseBody:
+			add("apikeyleak", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
 		}
 	}
 	for _, e := range corspreflight.Analyze(exchanges) {
@@ -296,6 +322,82 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
 		case oauth.VerdictPKCEMissingServed:
 			add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range jwtalg.Analyze(exchanges) {
+		switch e.Verdict {
+		case jwtalg.VerdictAlgNoneServed, jwtalg.VerdictKidInjectionShapedServed:
+			add("jwtalg", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		}
+	}
+	for _, e := range hostinject.Analyze(exchanges) {
+		switch e.Verdict {
+		case hostinject.VerdictHostParamServed, hostinject.VerdictUserinfoURLServed:
+			add("hostinject", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range protopollution.Analyze(exchanges) {
+		if e.Verdict == protopollution.VerdictProtoKeyServed {
+			add("protopollution", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range apicost.Analyze(exchanges) {
+		switch e.Verdict {
+		case apicost.VerdictLargePageServed, apicost.VerdictUnpaginatedListServed,
+			apicost.VerdictExpensiveGraphQLServe:
+			add("apicost", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case apicost.VerdictLargeResponseServed, apicost.VerdictRepeatedExpensive:
+			add("apicost", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range webhook.Analyze(exchanges) {
+		switch e.Verdict {
+		case webhook.VerdictMetadataCallback, webhook.VerdictInternalCallback:
+			add("webhook", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case webhook.VerdictCrossIdentityServed, webhook.VerdictUnsignedLookingServe:
+			add("webhook", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range signedurl.Analyze(exchanges) {
+		switch e.Verdict {
+		case signedurl.VerdictLongLived:
+			add("signedurl", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		case signedurl.VerdictNoExpiry, signedurl.VerdictExtended:
+			add("signedurl", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+		}
+	}
+	for _, e := range zombieapi.Analyze(exchanges) {
+		switch e.Verdict {
+		case zombieapi.VerdictDeprecatedServed, zombieapi.VerdictOldVersionServed:
+			add("zombieapi", e.Verdict, strings.Join(e.Methods, ",")+" "+e.Template, e.Detail(), true)
+		case zombieapi.VerdictNonProdHost:
+			add("zombieapi", e.Verdict, strings.Join(e.Methods, ",")+" "+e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range bizflow.Analyze(exchanges) {
+		switch e.Verdict {
+		case bizflow.VerdictClientPriced, bizflow.VerdictNegativeQty, bizflow.VerdictStepSkip:
+			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), true)
+		case bizflow.VerdictRepeatedUse:
+			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), bizflow.IsOneTime(e.Flow))
+		case bizflow.VerdictDistributedUse:
+			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), bizflow.IsOneTime(e.Flow))
+		case bizflow.VerdictSensitiveFlow:
+			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), false)
+		}
+	}
+	for _, e := range headerpolicy.Analyze(exchanges) {
+		switch e.Verdict {
+		case headerpolicy.VerdictPrivatePublicCache, headerpolicy.VerdictPrivateSharedCache,
+			headerpolicy.VerdictCORSWildcardCreds, headerpolicy.VerdictCORSNullOriginCreds,
+			headerpolicy.VerdictSessionCookieNoSecure,
+			headerpolicy.VerdictSessionCookieNoHTTPOnly,
+			headerpolicy.VerdictSessionCookieNoneNoSec:
+			add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+		default:
+			// Credentialed external CORS, hardening posture
+			// and SameSite shape: real, but ranked below.
+			add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
 		}
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {

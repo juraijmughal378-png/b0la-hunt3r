@@ -62,7 +62,8 @@ or non-idempotent writes that must be excluded from a replay set.
 #   safety signals: 8
 ```
 
-Limit: recordings carry no headers, so header credential
+Limit: header values are never recorded (opt-in capture
+stores auth-header presence only), so header credential
 forwarding is not observable and is never claimed.
 
 ## Proof contract
@@ -82,3 +83,225 @@ Contract only — nothing is replayed and no finding is confirmed.
 
 Exit codes: 0 valid, 1 contract broken (problems listed),
 2 usage/read/parse error.
+
+## Benchmark harness
+
+Times the unified signal roll-up offline over recordings.
+File loading is not timed; counts are deterministic and
+timing is local to the machine and run — it reports a
+measurement, not a speed claim.
+
+```sh
+./b0la-hunt3r bench --iterations 20 ../examples/sample-export.json
+# Signals roll-up benchmark (offline, recorded traffic only)
+#   iterations: 20
+#   exchanges per iteration: 9
+#   signals per iteration: 1 (1 loud)
+#   total: <local> ms
+#   per iteration: <local> ms
+#   per exchange: <local> ms
+```
+
+`--iterations` defaults to 10 and is capped at 10000;
+`--spec <spec.json>` adds the spec-side inventories, as in
+`signals`. Exit code is 0 on success, 2 on usage or read
+errors.
+
+## API4, webhook-trust and presigned-URL inventories
+
+Three offline inventories joined the roll-up on
+2026-12-10 (50th-52nd in the historical ordinal chain;
+`signals` was never numbered, 53 named subcommands in
+total). All emit signals, not
+findings, and keep values out of their output.
+
+```sh
+./b0la-hunt3r api-cost ../examples/apicost-sample-export.json
+# API4 resource-consumption inventory
+#   costly shapes: 2 (large_page_served, unpaginated_list_served)
+./b0la-hunt3r webhook ../examples/webhook-sample-export.json
+# Webhook-trust inventory
+#   webhook shapes: 3 (metadata callback, cross-identity, unsigned-looking)
+./b0la-hunt3r signed-url ../examples/signedurl-sample-export.json
+# Presigned-URL lifetime inventory
+#   presigned URLs: 1 (signed_url_long_lived)
+```
+
+Limits, stated plainly: `api-cost` thresholds are fixed
+constants (page ≥ 1000, list ≥ 100, GraphQL depth ≥ 10 /
+aliases ≥ 20, response ≥ 1 MB, repeats ≥ 5 × ≥ 100 KB)
+and cost itself is never measured; `webhook` cannot see
+signature headers (recordings carry none), so
+"unsigned-looking" never claims a signature was absent;
+`signed-url` proves lifetime only from the recording
+(duration expiry or paired timestamps) and reports
+epoch-only expiry as unjudgeable rather than guessing
+against the wall clock.
+
+## Header capture and header-policy
+
+Header capture is opt-in: `record --headers` and
+`import-har --headers` store header names + presence for
+every header, values only for an allowlist of policy
+headers (cache-control, CORS, content-type, hardening
+directives, …). Authorization/Cookie and any unclassified
+header are presence-only; Set-Cookie stores attribute flags
+only (Secure/HttpOnly/SameSite category/Path presence plus
+a `session_like` boolean computed from the cookie name at
+capture — name and value discarded). Secret values are
+never stored (see `security.md`). Default recordings carry
+no header records and parse exactly as before.
+
+```sh
+./b0la-hunt3r header-policy ../examples/headerpolicy-sample-export.json
+# Header-policy inventory (recorded header policy only)
+#   exchanges scanned: 4
+#   cache judged: 3, CORS judged: 1, hardening judged: 3, cookie judged: 1, frame CSP-only (unjudgeable): 0, unjudgeable (no header capture): 1
+#   header-policy signals: 5 (private_response_public_cache,
+#     cors_wildcard_with_credentials, session_cookie_missing_secure,
+#     session_cookie_missing_httponly, hsts_missing)
+```
+
+Cache/CORS verdicts are judged only from recorded values.
+Hardening absence (HSTS on https, X-Content-Type-Options,
+frame protection, Referrer-Policy, Permissions-Policy) and
+session-cookie flags are judged only when response-header
+capture was on; uncaptured exchanges are counted
+unjudgeable, never claimed as violations or as clean. A
+recorded Content-Security-Policy suppresses the frame
+verdict (frame-ancestors cannot be verified from
+presence-only capture) and counts as frame CSP-only. The
+module is separate from `safety-policy` on purpose —
+target header posture is not replay safety; safety-policy
+separately flags `credential_header_cross_host` when
+Authorization/Cookie presence for one identity appears on
+a different host than first seen. Full walkthrough:
+`tutorial.md`.
+
+## API-key leakage and deserialization split
+
+Wave 7 (2026-12-10) added `api-key-leak` (55th named
+subcommand) and split unsafe deserialization out of
+`xxe` into `deserial` (56th): the combined module
+conflated XML external-reference resolution with
+native object reconstruction — different parsers,
+different fixes — so each now has its own verdict
+family, signals module name and remediation. Marker
+detection is unchanged; `xxe` keeps
+`external_entity_served`, `deserial` owns
+`deserialization_marker_served` (Java/PHP/.NET
+BinaryFormatter/YAML `!!python/object`/pickle shapes).
+
+```sh
+./b0la-hunt3r api-key-leak ../examples/apikeyleak-sample-export.json
+# API-key leakage inventory
+#   key shapes: 6 (cross_identity_key_served,
+#     public_endpoint_key_exposure, key_in_error_response,
+#     key_in_url_served, own_key_echo, key_in_request_body)
+./b0la-hunt3r deserial ../examples/deserial-sample-export.json
+# Deserialization marker inventory
+#   marker endpoints: 2 (deserialization_marker_served,
+#     marker_refused)
+```
+
+`api-key-leak` judges value shape (provider prefix
+formats — AWS/GitHub/GitLab/Slack/Stripe-live/Google/
+OpenAI-style/PEM — plus labelled secret fields), not
+parameter name alone, and resolves ownership by value
+hash across the recording: a value one identity sent
+and another was served is `cross_identity_key_served`;
+the same value echoed back to its sender is the quiet
+`own_key_echo`. Values are never printed — pattern
+kind and location only. Shape is not validity, a
+shared team key looks cross-identity, and a
+publishable key looks public-exposed; all are signals.
+On the lab recordings both new commands observe 0
+shapes (crAPI 50 exchanges, Juice Shop 10) — honest
+negative, fixture-verified.
+
+## Zombie APIs and sensitive business flows
+
+2026-12-11 added `zombie-api` (57th named subcommand)
+and `business-flow` (58th): the two OWASP API Top 10
+classes the inventory had not covered — API9 improper
+inventory management and API6 unrestricted access to
+sensitive business flows.
+
+```sh
+./b0la-hunt3r zombie-api ../examples/zombieapi-sample-export.json
+# Deprecated/zombie-API inventory
+#   zombie families: 2 (zombie_deprecated_served,
+#     zombie_nonprod_host_served)
+./b0la-hunt3r business-flow ../examples/bizflow-sample-export.json
+# Sensitive business-flow inventory
+#   business-flow signals: 7 (bizflow_client_priced,
+#     bizflow_negative_quantity, bizflow_step_skip,
+#     bizflow_sensitive_flow)
+```
+
+`zombie-api` needs no spec: deprecation evidence
+(`Deprecation`/`Sunset` header presence, or a JSON
+`"deprecated": true` marker), an old version still
+serving successes beside a newer one, and the same
+family served from a non-production host. It does not
+duplicate `versiondrift` (which flags authorisation
+asymmetry across variants) or `shadow` (which needs a
+declared spec): a still-served old version is inventory
+even when every variant refuses alike. `business-flow`
+recognises money, identity and automation flows from
+path tokens and flags client-supplied price keys on
+mutating requests only (a GET estimate endpoint
+legitimately calculates with a price key), negative or
+zero quantities, repetition of one-time flows (noting
+by body hash whether the repeats were identical retry
+shaped or varied), and skipped multi-step workflow
+steps proven against another identity's trace. Values
+are never recorded — field names, shapes and counts
+only.
+
+A zombie family seen exactly once in a recording of
+50 or more exchanges carries a low-traffic note: it
+could be a canary route or a rarely-hit endpoint rather
+than a forgotten one, so the note says to confirm it is
+not intentional before retiring. The verdict and its
+loudness do not change — the signal is kept, the
+judgement is left to the operator.
+
+Scale, checked the same day on a synthetic 10,000-
+exchange export: `zombie-api` 0.13s, `business-flow`
+0.10s, and the full `signals` roll-up 1.03s — about
+0.1 ms per exchange.
+
+Lab verification (2026-12-11, read-only, saved
+recordings): `zombie-api` observes 0 families on both
+labs — honest negative. `business-flow` observes 5
+signals on crAPI (2 loud: `bizflow_client_priced` on
+`POST /community/api/v2/coupon/new-coupon` and `POST
+/workshop/api/shop/apply_coupon`, both carrying an
+`amount` key; 3 quiet inventory entries for the coupon
+flows) and 0 on Juice Shop. The `new-coupon` case is
+the honest ambiguity: a coupon *creation* endpoint
+legitimately takes an amount from its caller, so the
+signal means "check live whether the server
+recomputes", not "this is a pricing flaw" — the
+`apply_coupon` case is the true client-priced shape.
+The unified roll-up on crAPI is now 34 signals / 7
+loud (the Dec 8–10 notes recorded 13–14 / 2–3; the
+growth is the modules that joined the roll-up since —
+safetypolicy 13 quiet, ssrf 2 loud, chainleak 1 loud,
+bizflow 5 — on top of the 11 secondpath families
+already counted then). The same run exposed a real
+bug — `signals --json` had been deduping on the
+printed fields alone and silently dropping 7 of 11
+secondpath signals — fixed the same day with a
+regression test. The synthetic calibration snapshot
+gained one quiet signal from the new roll-up (a
+registration flow in the fixture); the score is
+unchanged (TP 7, FP 0, FN 0, TN 5) with 2 unlabelled
+signals.
+
+The HTML report (`signals --html`) carries semantic
+landmarks (header/main/footer, labelled sections,
+captioned tables), a skip link, a contrast-safe
+palette (loudness is text, never colour alone) and
+print CSS (white/black, no break inside a signal).

@@ -20,6 +20,18 @@
       "loud": true
     },
     {
+      "module": "ssrf",
+      "verdict": "internal_host_referenced",
+      "subject": "POST http://127.0.0.1:8888/workshop/api/merchant/contact_mechanic mechanic_api",
+      "loud": true
+    },
+    {
+      "module": "ssrf",
+      "verdict": "internal_host_referenced",
+      "subject": "POST http://127.0.0.1:8888/workshop/api/shop/products image_url",
+      "loud": true
+    },
+    {
       "module": "safetypolicy",
       "verdict": "unsafe_write_no_idempotency",
       "subject": "POST /community/api/v2/community/posts",

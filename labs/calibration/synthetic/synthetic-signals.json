@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "chainleak",
+      "verdict": "chained_disclosure_served",
+      "subject": "/harbor/api/ledger-entries/{id}",
+      "loud": true
+    },
+    {
+      "module": "enumeration",
+      "verdict": "enumeration_walk",
+      "subject": "jonas /harbor/api/parcels/{id}",
+      "loud": true
+    },
+    {
+      "module": "recovery",
+      "verdict": "recovery_enumeration_split",
+      "subject": "POST 127.0.0.1:4100/harbor/api/account-recovery/request",
+      "loud": true
+    },
+    {
+      "module": "signedurl",
+      "verdict": "signed_url_long_lived",
+      "subject": "GET https://vault-files.example.test",
+      "loud": true
+    },
+    {
+      "module": "ssrf",
+      "verdict": "metadata_endpoint_referenced",
+      "subject": "POST http://127.0.0.1:4100/harbor/api/integrations/webhooks callback_url",
+      "loud": true
+    },
+    {
+      "module": "webhook",
+      "verdict": "webhook_metadata_callback_referenced",
+      "subject": "POST http://127.0.0.1:4100/harbor/api/integrations/webhooks",
+      "loud": true
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "POST registration /harbor/api/partner-hooks/register",
+      "loud": false
+    },
+    {
+      "module": "enumeration",
+      "verdict": "enumeration_spread",
+      "subject": "mara /harbor/api/parcels/{id}",
+      "loud": false
+    },
+    {
+      "module": "ssrf",
+      "verdict": "url_param_served",
+      "subject": "POST http://127.0.0.1:4100/harbor/api/partner-hooks/register callback_url",
+      "loud": false
+    }
+  ]
+}

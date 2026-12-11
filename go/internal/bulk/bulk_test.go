@@ -344,3 +344,61 @@ func BenchmarkAnalyze(b *testing.B) {
 		Analyze(spec, exchanges)
 	}
 }
+
+// TestDetailCoversAuthAndVisibilityShapes: Detail must
+// name the auth comparison and the per-item visibility
+// for every shape Analyze can produce.
+func TestDetailCoversAuthAndVisibilityShapes(t *testing.T) {
+	ops := Analyze(parseSpec(t, baseSpec), []models.Exchange{
+		ex("alice", "POST", "http://lab/api/documents/batch", 207, `{"document_ids":[1,2]}`),
+	})
+	byPath := map[string]BulkOp{}
+	for _, op := range ops {
+		byPath[op.Operation.Path] = op
+	}
+	weaker := byPath["/api/documents/batch"].Detail()
+	if !strings.Contains(weaker, "WEAKER authentication") ||
+		!strings.Contains(weaker, "per-item outcomes are visible") {
+		t.Fatalf("weaker detail: %s", weaker)
+	}
+	matches := byPath["/api/orders/bulk-update"].Detail()
+	if !strings.Contains(matches, "same authentication") ||
+		!strings.Contains(matches, "no recording exercised") {
+		t.Fatalf("matches detail: %s", matches)
+	}
+	// Stronger than sibling + unverifiable visibility:
+	// bulk route authenticated, sibling open, exercised
+	// with a single uniform status and no 207.
+	spec := parseSpec(t, `{
+	  "openapi": "3.0.0", "info": {"title": "t", "version": "1"},
+	  "paths": {
+	    "/api/things/batch": {"post": {
+	      "security": [{"bearerAuth": []}],
+	      "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}}}}}},
+	      "responses": {"200": {"description": "ok"}}}},
+	    "/api/things/{id}": {"get": {
+	      "security": [], "responses": {"200": {"description": "ok"}}}},
+	    "/api/orphans/batch": {"post": {
+	      "security": [{"bearerAuth": []}],
+	      "requestBody": {"content": {"application/json": {"schema": {"type": "array", "items": {"type": "string"}}}}},
+	      "responses": {"200": {"description": "ok"}}}}
+	  },
+	  "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}}
+	}`)
+	ops = Analyze(spec, []models.Exchange{
+		ex("alice", "POST", "http://lab/api/things/batch", 200, `{"ids":[1,2]}`),
+	})
+	byPath = map[string]BulkOp{}
+	for _, op := range ops {
+		byPath[op.Operation.Path] = op
+	}
+	stronger := byPath["/api/things/batch"].Detail()
+	if !strings.Contains(stronger, "stronger authentication") ||
+		!strings.Contains(stronger, "NOT visible") {
+		t.Fatalf("stronger detail: %s", stronger)
+	}
+	orphan := byPath["/api/orphans/batch"].Detail()
+	if !strings.Contains(orphan, "no single-item sibling") {
+		t.Fatalf("orphan detail: %s", orphan)
+	}
+}

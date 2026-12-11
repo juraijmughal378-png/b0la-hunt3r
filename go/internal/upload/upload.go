@@ -573,7 +573,7 @@ func endpointTemplate(parsed *url.URL) string {
 		case !versionRe.MatchString(seg) && extensionOf(seg) != "":
 			segments = append(segments, "{file}")
 		default:
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +

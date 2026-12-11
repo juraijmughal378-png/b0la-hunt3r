@@ -13,6 +13,17 @@
 // replay exists, the recordings themselves can be audited
 // for exactly those hazards:
 //
+//   - credential_header_cross_host: an Authorization or
+//     Cookie header was present (opt-in header capture,
+//     presence only — values are never recorded) for one
+//     identity on a different host than the host it was
+//     first seen on. Presence cannot prove the same
+//     credential value travelled — the identity may hold
+//     separate credentials per host — so this is the
+//     observable shape of credential forwarding, ranked
+//     below the proven same-value verdict. Without header
+//     capture it is unjudgeable (CoverageOf counts it),
+//     never clean.
 //   - credential_cross_host: the same secret value (token,
 //     password, API key, session value in a query parameter
 //     or JSON body field) was sent to two or more distinct
@@ -43,9 +54,11 @@
 //     replay cannot be distinguished from a second real
 //     operation.
 //
-// Honest limits: the Exchange model carries no headers, so
-// Authorization/Cookie forwarding cannot be observed here
-// at all — only secrets visible in URLs and JSON bodies.
+// Honest limits: header values are never recorded (opt-in
+// capture stores presence only for auth headers), so
+// Authorization/Cookie forwarding is observable only as
+// presence moving across hosts, never as the same value;
+// secrets in URLs and JSON bodies are compared by hash.
 // A clean report means "no hazard visible in the
 // recording", never "safe to replay blindly".
 //
@@ -70,6 +83,7 @@ import (
 // Verdicts, loudest first.
 const (
 	VerdictCredentialCrossHost = "credential_cross_host"
+	VerdictCredentialHeader    = "credential_header_cross_host"
 	VerdictSecretInURL         = "secret_in_url"
 	VerdictRedirectLeavesScope = "redirect_leaves_scope"
 	VerdictDestructiveWrite    = "destructive_write_recorded"
@@ -89,6 +103,8 @@ type Entry struct {
 // Detail explains the hazard and the safe handling.
 func (e Entry) Detail() string {
 	switch e.Verdict {
+	case VerdictCredentialHeader:
+		return fmt.Sprintf("%s — credential presence moved to a host it was not first seen on (%s); presence alone cannot prove the same value travelled, so confirm the identity holds separate credentials per host and never forward auth headers during replay", e.Subject, strings.Join(e.Hosts, ", "))
 	case VerdictCredentialCrossHost:
 		return fmt.Sprintf("the same secret value was sent to multiple hosts (%s) — a credential must be bound to one origin; rotate it if any host was not intended, and never forward it during replay", strings.Join(e.Hosts, ", "))
 	case VerdictSecretInURL:
@@ -102,6 +118,29 @@ func (e Entry) Detail() string {
 	default:
 		return fmt.Sprintf("%s succeeded with no idempotency key observed — a replay would look like a second real operation; require idempotency keys or exclude writes from replay", e.Subject)
 	}
+}
+
+// Coverage reports how many exchanges carried request-
+// header capture, the only way credential-header presence
+// can be judged at all. Unjudgeable exchanges are counted,
+// never silently treated as clean.
+type Coverage struct {
+	Scanned      int
+	HeaderJudged int // request-header capture was on
+	Unjudgeable  int // no request-header capture
+}
+
+// CoverageOf computes Coverage for exchanges.
+func CoverageOf(exchanges []models.Exchange) Coverage {
+	c := Coverage{Scanned: len(exchanges)}
+	for _, ex := range exchanges {
+		if ex.RequestHeaders != nil {
+			c.HeaderJudged++
+		} else {
+			c.Unjudgeable++
+		}
+	}
+	return c
 }
 
 var sensitiveNames = map[string]bool{
@@ -143,7 +182,7 @@ func templateOf(u *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -312,6 +351,10 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		}
 	}
 
+	// First host each identity's credential header
+	// (authorization/cookie presence) was seen on.
+	credFirstHost := map[string]string{}
+
 	for i, ex := range exchanges {
 		u := parsedURLs[i]
 		if u == nil {
@@ -320,6 +363,24 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		host := strings.ToLower(u.Host)
 		method := strings.ToUpper(ex.Method)
 		subject := method + " " + templateOf(u)
+
+		if host != "" && ex.RequestHeaders != nil {
+			for _, header := range []string{"authorization", "cookie"} {
+				if !models.HasHeader(ex.RequestHeaders, header) {
+					continue
+				}
+				key := ex.IdentityLabel + "\x00" + header
+				first, seen := credFirstHost[key]
+				if !seen {
+					credFirstHost[key] = host
+				} else if first != host {
+					subj := header + " header first seen on " + first +
+						", later sent to " + host
+					add(VerdictCredentialHeader, subj, ex.IdentityLabel, host)
+					accs[VerdictCredentialHeader+"\x00"+subj].hosts[first] = true
+				}
+			}
+		}
 
 		if host != "" && !allowedSet[host] {
 			add(VerdictScopeEscape, host, ex.IdentityLabel, host)
@@ -406,16 +467,18 @@ func rank(verdict string) int {
 	switch verdict {
 	case VerdictCredentialCrossHost:
 		return 0
-	case VerdictSecretInURL:
+	case VerdictCredentialHeader:
 		return 1
-	case VerdictRedirectLeavesScope:
+	case VerdictSecretInURL:
 		return 2
-	case VerdictDestructiveWrite:
+	case VerdictRedirectLeavesScope:
 		return 3
-	case VerdictScopeEscape:
+	case VerdictDestructiveWrite:
 		return 4
-	default:
+	case VerdictScopeEscape:
 		return 5
+	default:
+		return 6
 	}
 }
 

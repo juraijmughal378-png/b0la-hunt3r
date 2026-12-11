@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "adminpath",
+      "verdict": "privileged_route_open",
+      "subject": "/api/admin/invites",
+      "loud": true
+    },
+    {
+      "module": "adminpath",
+      "verdict": "privileged_route_open",
+      "subject": "/api/admin/users",
+      "loud": true
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /api/admin/invites",
+      "loud": false
+    }
+  ]
+}

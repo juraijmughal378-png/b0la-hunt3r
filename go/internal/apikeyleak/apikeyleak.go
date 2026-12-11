@@ -1,0 +1,561 @@
+// Package apikeyleak is the API-key / token leakage
+// inventory over recorded traffic: credential-shaped
+// values turning up where they can be logged, cached or
+// read by the wrong identity.
+//
+// Why its own module rather than folded into safetypolicy
+// or errorleak: safetypolicy judges replay hazards by
+// parameter name (a secret-shaped name in a URL), and
+// errorleak judges verbose-error categories. This module
+// judges the value's shape — known provider prefix
+// formats and labelled secret fields — wherever it
+// appears (request URL, request/response body, error
+// response), and, crucially, whose key it is: the same
+// hashed value sent by one identity and later served to
+// another is a different signal from a server echoing a
+// caller its own key, and neither is visible to a
+// name-only or category-only scan.
+//
+// Patterns are prefix shapes, never values. Recognised:
+// AWS access key IDs, GitHub tokens, GitLab personal
+// access tokens, Slack tokens, Stripe live secret /
+// restricted keys, Google API keys, OpenAI-style secret
+// keys, PEM private-key headers, and labelled fields
+// (api_key, client_secret, secret_key, access_token,
+// auth_token, …) carrying a long opaque value. Stripe
+// test keys and placeholder values (example, redacted,
+// changeme, …) are not inventoried: they are not
+// credentials. A bare "token" field is not labelled
+// either — login responses legitimately mint session
+// tokens, and JWT shape is jwtalg's axis.
+//
+// Ownership is by hash: a value is hashed (SHA-256) at
+// scan time and only the hash is compared across
+// exchanges; the value itself is never stored in an
+// entry, printed, or included in a detail line. An entry
+// keeps the pattern kind and location only.
+//
+// Verdicts, loudest first:
+//
+//   - cross_identity_key_served: a value one identity
+//     sent (request URL or body) was served 2xx in a
+//     response to a different identity.
+//   - public_endpoint_key_exposure: a key-shaped value
+//     was served 2xx to an anonymous-like identity
+//     (anonymous/public/guest/…), on a path with a
+//     "public" segment, or the same value was served to
+//     two or more identities with no sender recorded —
+//     the public/shared exposure shape.
+//   - key_in_error_response: a key-shaped value in a
+//     response body with status >= 400 — errors get
+//     logged, pasted into tickets and shown to callers
+//     who should never see a credential.
+//   - key_in_url_served: a key-shaped value in the
+//     request URL of a 2xx exchange — URLs land in logs,
+//     history, referers and caches.
+//   - key_in_response_body: a key-shaped value served
+//     2xx to one identity that never sent it. This may
+//     be legitimate issuance of the caller's own new key;
+//     inventoried non-loud for review.
+//   - own_key_echo: the response echoes a value the
+//     same identity sent. Inventoried quiet, omitted
+//     from the signals roll-up.
+//   - key_in_request_body / key_in_url_unserved /
+//     key_in_response_unserved: inventoried quiet.
+//
+// A verdict is a signal, never a finding: shape is not
+// validity (a revoked, fake or honeypot key matches the
+// same prefixes), a "cross-identity" serve may be a
+// deliberately shared team key, and a public-endpoint
+// key may be a publishable key by design. Confirmation
+// is a live, authorised check; the oracle decides.
+//
+// Guardrails: pure and offline, recorded exchanges only,
+// no network I/O, inputs never mutated, values never
+// recorded — pattern kind, location and endpoint
+// template (query and userinfo stripped) only.
+package apikeyleak
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+// Verdicts, in reporting (severity) order.
+const (
+	VerdictCrossIdentityServed = "cross_identity_key_served"
+	VerdictPublicExposure      = "public_endpoint_key_exposure"
+	VerdictErrorResponse       = "key_in_error_response"
+	VerdictURLServed           = "key_in_url_served"
+	VerdictResponseBody        = "key_in_response_body"
+	VerdictOwnKeyEcho          = "own_key_echo"
+	VerdictRequestBody         = "key_in_request_body"
+	VerdictURLUnserved         = "key_in_url_unserved"
+	VerdictResponseUnserved    = "key_in_response_unserved"
+)
+
+// Pattern kinds. These are all that is ever kept about a
+// value: which shape it matched, never the value or any
+// part of it beyond the generic format name.
+const (
+	PatternAWSAccessKeyID   = "aws_access_key_id"
+	PatternGitHubToken      = "github_token"
+	PatternGitLabToken      = "gitlab_token"
+	PatternSlackToken       = "slack_token"
+	PatternStripeLiveSecret = "stripe_live_secret"
+	PatternGoogleAPIKey     = "google_api_key"
+	PatternOpenAISecret     = "openai_secret_key"
+	PatternPrivateKeyPEM    = "private_key_pem"
+	PatternLabelledSecret   = "labelled_secret_field"
+)
+
+// Locations a pattern can be observed in.
+const (
+	LocationRequestURL    = "request_url"
+	LocationRequestBody   = "request_body"
+	LocationResponseBody  = "response_body"
+	LocationErrorResponse = "error_response"
+)
+
+type patternDef struct {
+	kind string
+	// hints are literals at least one of which must
+	// appear for re to match; they let benign bodies
+	// skip the regex entirely (exact prefilter).
+	hints []string
+	re    *regexp.Regexp
+}
+
+// Provider prefix shapes. Lengths follow each provider's
+// documented format; the boundary guards keep a prefix
+// inside a longer identifier from matching.
+var providerPatterns = []patternDef{
+	{PatternAWSAccessKeyID, []string{"AKIA", "ASIA"}, regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
+	{PatternGitHubToken, []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b`)},
+	{PatternGitLabToken, []string{"glpat-"}, regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
+	{PatternSlackToken, []string{"xox"}, regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)},
+	{PatternStripeLiveSecret, []string{"k_live_"}, regexp.MustCompile(`\b[rs]k_live_[A-Za-z0-9]{16,}\b`)},
+	{PatternGoogleAPIKey, []string{"AIza"}, regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
+	{PatternOpenAISecret, []string{"sk-"}, regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`)},
+	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----`)},
+}
+
+// labelledRe matches a secret-named field carrying a long
+// opaque value, in JSON, form or query spelling. The
+// value is captured only to hash and placeholder-check
+// it; it is never retained.
+var labelledRe = regexp.MustCompile(
+	`(?i)(?:api[_-]?key|apikey|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._\-+/=]{15,})`)
+
+var (
+	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe = regexp.MustCompile(`^\d+$`)
+)
+
+// placeholderFragments mark values that are documentation
+// or redaction, not credentials.
+var placeholderFragments = []string{
+	"example", "placeholder", "redacted", "changeme",
+	"your-", "your_", "dummy", "xxxx", "00000000",
+	"12345678", "abcdefgh",
+}
+
+var anonymousIdentities = map[string]bool{
+	"": true, "anonymous": true, "anon": true,
+	"public": true, "guest": true,
+	"unauthenticated": true, "none": true,
+}
+
+// Entry is one (method, endpoint template, verdict,
+// pattern, location) inventory row. No part of any key
+// value is recorded.
+type Entry struct {
+	Method     string   // uppercased recorded method
+	Endpoint   string   // scheme://host/path template; no query, no userinfo
+	Verdict    string   // one of the Verdict* constants
+	Pattern    string   // one of the Pattern* constants; shape only
+	Location   string   // one of the Location* constants
+	Identities []string // identities the shape was observed for, sorted
+	Hits       int      // recorded exchanges in the group carrying the shape
+	Statuses   []int    // distinct statuses seen, sorted
+}
+
+// Detail explains the entry in one sentence. It is
+// value-free: pattern kind and location only.
+func (e Entry) Detail() string {
+	where := fmt.Sprintf("%s %s carried a %s-shaped value in the %s",
+		e.Method, e.Endpoint, e.Pattern, locationLabel(e.Location))
+	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; value not recorded",
+		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	fix := "fix if confirmed: revoke and rotate the exposed credential, stop returning key material in responses, and keep secrets out of URLs and error bodies"
+	switch e.Verdict {
+	case VerdictCrossIdentityServed:
+		return fmt.Sprintf("%s and the same value (compared by hash) was served to a different identity than the one that sent it (%s) — signal only: shape is not validity and a shared team key looks identical; %s",
+			where, seen, fix)
+	case VerdictPublicExposure:
+		return fmt.Sprintf("%s on a public-shaped surface (anonymous identity, public path segment, or the same value served to multiple identities) (%s) — signal only: a publishable key by design looks identical; %s",
+			where, seen, fix)
+	case VerdictErrorResponse:
+		return fmt.Sprintf("%s (%s) — signal only: errors are logged and pasted into tickets; %s",
+			where, seen, fix)
+	case VerdictURLServed:
+		return fmt.Sprintf("%s of a served exchange (%s) — signal only: URLs land in logs, history and referers; move the credential to a header and rotate it if it was ever real",
+			where, seen)
+	case VerdictResponseBody:
+		return fmt.Sprintf("%s served to an identity that never sent it (%s) — inventoried for review: legitimate issuance of the caller's own new key looks identical",
+			where, seen)
+	case VerdictOwnKeyEcho:
+		return fmt.Sprintf("%s echoing a value the same identity sent, compared by hash (%s) — inventoried quiet",
+			where, seen)
+	default:
+		return fmt.Sprintf("%s (%s) — inventoried quiet", where, seen)
+	}
+}
+
+func locationLabel(location string) string {
+	switch location {
+	case LocationRequestURL:
+		return "request URL"
+	case LocationRequestBody:
+		return "request body"
+	case LocationErrorResponse:
+		return "error response"
+	default:
+		return "response body"
+	}
+}
+
+func joinStatuses(statuses []int) string {
+	parts := make([]string, 0, len(statuses))
+	for _, status := range statuses {
+		parts = append(parts, strconv.Itoa(status))
+	}
+	return strings.Join(parts, ", ")
+}
+
+type occurrence struct {
+	exchange int
+	pattern  string
+	location string
+	hash     [sha256.Size]byte
+}
+
+// Analyze inventories key-shaped values in recorded
+// URLs and bodies, loudest verdict first. Ownership is
+// resolved across the whole recording by value hash:
+// who sent a value (request URL/body) versus who was
+// served it (response body).
+func Analyze(exchanges []models.Exchange) []Entry {
+	var occs []occurrence
+	senders := map[[sha256.Size]byte]map[string]bool{}
+	servedTo := map[[sha256.Size]byte]map[string]bool{}
+	for i, ex := range exchanges {
+		for _, occ := range scan(ex.URL, LocationRequestURL) {
+			occ.exchange = i
+			occs = append(occs, occ)
+			addIdentity(senders, occ.hash, ex.IdentityLabel)
+		}
+		for _, occ := range scan(ex.RequestBody, LocationRequestBody) {
+			occ.exchange = i
+			occs = append(occs, occ)
+			addIdentity(senders, occ.hash, ex.IdentityLabel)
+		}
+		location := LocationResponseBody
+		if ex.Status >= 400 {
+			location = LocationErrorResponse
+		}
+		for _, occ := range scan(ex.ResponseBody, location) {
+			occ.exchange = i
+			occs = append(occs, occ)
+			if ex.Status >= 200 && ex.Status < 300 {
+				addIdentity(servedTo, occ.hash, ex.IdentityLabel)
+			}
+		}
+	}
+
+	type entryAgg struct {
+		entry      Entry
+		identities map[string]bool
+		statuses   map[int]bool
+		seenIn     map[int]bool // one hit per exchange per group
+	}
+	groups := map[string]*entryAgg{}
+	for _, occ := range occs {
+		ex := exchanges[occ.exchange]
+		verdict := classify(ex, occ, senders[occ.hash], servedTo[occ.hash])
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		endpoint := endpointTemplate(ex.URL)
+		key := strings.Join([]string{method, endpoint, verdict, occ.pattern, occ.location}, "\x00")
+		agg, ok := groups[key]
+		if !ok {
+			agg = &entryAgg{
+				entry: Entry{Method: method, Endpoint: endpoint,
+					Verdict: verdict, Pattern: occ.pattern, Location: occ.location},
+				identities: map[string]bool{},
+				statuses:   map[int]bool{},
+				seenIn:     map[int]bool{},
+			}
+			groups[key] = agg
+		}
+		if !agg.seenIn[occ.exchange] {
+			agg.seenIn[occ.exchange] = true
+			agg.entry.Hits++
+		}
+		agg.identities[ex.IdentityLabel] = true
+		agg.statuses[ex.Status] = true
+	}
+	out := []Entry{}
+	for _, agg := range groups {
+		entry := agg.entry
+		entry.Identities = sortedKeys(agg.identities)
+		entry.Statuses = sortedStatuses(agg.statuses)
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if rank(out[i].Verdict) != rank(out[j].Verdict) {
+			return rank(out[i].Verdict) < rank(out[j].Verdict)
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Endpoint != out[j].Endpoint {
+			return out[i].Endpoint < out[j].Endpoint
+		}
+		if out[i].Pattern != out[j].Pattern {
+			return out[i].Pattern < out[j].Pattern
+		}
+		return out[i].Location < out[j].Location
+	})
+	return out
+}
+
+func rank(verdict string) int {
+	switch verdict {
+	case VerdictCrossIdentityServed:
+		return 0
+	case VerdictPublicExposure:
+		return 1
+	case VerdictErrorResponse:
+		return 2
+	case VerdictURLServed:
+		return 3
+	case VerdictResponseBody:
+		return 4
+	case VerdictOwnKeyEcho:
+		return 5
+	case VerdictRequestBody:
+		return 6
+	case VerdictURLUnserved:
+		return 7
+	default: // VerdictResponseUnserved
+		return 8
+	}
+}
+
+// classify judges one occurrence. Response occurrences
+// are judged against who sent the same hashed value and
+// who else was served it; request occurrences against
+// where the value travelled.
+func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool) string {
+	served2xx := ex.Status >= 200 && ex.Status < 300
+	switch occ.location {
+	case LocationRequestURL:
+		if served2xx {
+			return VerdictURLServed
+		}
+		return VerdictURLUnserved
+	case LocationRequestBody:
+		return VerdictRequestBody
+	case LocationErrorResponse:
+		return VerdictErrorResponse
+	}
+	// Response body.
+	if !served2xx {
+		return VerdictResponseUnserved
+	}
+	recipient := ex.IdentityLabel
+	if len(sentBy) > 0 && !sentBy[recipient] {
+		return VerdictCrossIdentityServed
+	}
+	if anonymousIdentities[strings.ToLower(strings.TrimSpace(recipient))] ||
+		hasPublicSegment(ex.URL) ||
+		(len(sentBy) == 0 && len(served) >= 2) {
+		return VerdictPublicExposure
+	}
+	if sentBy[recipient] {
+		return VerdictOwnKeyEcho
+	}
+	return VerdictResponseBody
+}
+
+func addIdentity(m map[[sha256.Size]byte]map[string]bool, hash [sha256.Size]byte, identity string) {
+	set, ok := m[hash]
+	if !ok {
+		set = map[string]bool{}
+		m[hash] = set
+	}
+	set[identity] = true
+}
+
+// scan finds key-shaped values in one text. Each distinct
+// (pattern, value hash) is returned once; a labelled
+// field whose value already matched a provider pattern
+// is not double-counted. Values are hashed immediately
+// and never retained.
+func scan(text, location string) []occurrence {
+	if text == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []occurrence
+	add := func(pattern, value string) {
+		hash := sha256.Sum256([]byte(value))
+		key := pattern + "\x00" + string(hash[:])
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, occurrence{pattern: pattern, location: location, hash: hash})
+	}
+	providerHashes := map[[sha256.Size]byte]bool{}
+	for _, def := range providerPatterns {
+		hinted := false
+		for _, hint := range def.hints {
+			if strings.Contains(text, hint) {
+				hinted = true
+				break
+			}
+		}
+		if !hinted {
+			continue
+		}
+		for _, value := range def.re.FindAllString(text, -1) {
+			if isPlaceholder(value) {
+				continue
+			}
+			providerHashes[sha256.Sum256([]byte(value))] = true
+			add(def.kind, value)
+		}
+	}
+	lowered := strings.ToLower(text)
+	if !strings.Contains(lowered, "key") && !strings.Contains(lowered, "secret") &&
+		!strings.Contains(lowered, "token") {
+		return out
+	}
+	for _, m := range labelledRe.FindAllStringSubmatch(text, -1) {
+		value := strings.TrimRight(m[1], ".,;")
+		if isPlaceholder(value) || isJWTShaped(value) {
+			continue
+		}
+		if providerHashes[sha256.Sum256([]byte(value))] {
+			continue
+		}
+		add(PatternLabelledSecret, value)
+	}
+	return out
+}
+
+// isPlaceholder reports whether a value is documentation
+// or redaction rather than a credential. The PEM header
+// is a shape with no value, never a placeholder.
+func isPlaceholder(value string) bool {
+	if strings.HasPrefix(value, "-----BEGIN") {
+		return false
+	}
+	lowered := strings.ToLower(value)
+	for _, fragment := range placeholderFragments {
+		if strings.Contains(lowered, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+// isJWTShaped keeps labelled JWTs out: token shape is
+// jwtalg's axis, and login/OAuth issuance is legitimate.
+func isJWTShaped(value string) bool {
+	return strings.HasPrefix(value, "eyJ") && strings.Count(value, ".") >= 2
+}
+
+func hasPublicSegment(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if strings.EqualFold(seg, "public") {
+			return true
+		}
+	}
+	return false
+}
+
+// endpointTemplate renders scheme://host/path with
+// numeric and UUID segments folded to {id}. The query
+// string, fragment and any userinfo are stripped, and a
+// segment that itself carries a key-shaped value (a key
+// riding in the path) is redacted, so no credential value
+// can land in an entry.
+func endpointTemplate(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "/"
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if seg == "" {
+			continue
+		}
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+			segments = append(segments, "{id}")
+		} else if segmentCarriesKey(seg) {
+			segments = append(segments, "{redacted}")
+		} else {
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+	}
+	endpoint := "/" + strings.Join(segments, "/")
+	if parsed.Host != "" {
+		endpoint = strings.ToLower(parsed.Scheme) + "://" +
+			strings.ToLower(parsed.Host) + endpoint
+	}
+	return endpoint
+}
+
+// segmentCarriesKey reports whether one path segment
+// contains a key-shaped value, as recorded or after one
+// percent-decoding pass.
+func segmentCarriesKey(seg string) bool {
+	if len(scan(seg, LocationRequestURL)) > 0 {
+		return true
+	}
+	if decoded, err := url.PathUnescape(seg); err == nil && decoded != seg {
+		return len(scan(decoded, LocationRequestURL)) > 0
+	}
+	return false
+}
+
+func sortedKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStatuses(set map[int]bool) []int {
+	out := make([]int, 0, len(set))
+	for status := range set {
+		out = append(out, status)
+	}
+	sort.Ints(out)
+	return out
+}

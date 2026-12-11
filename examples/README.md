@@ -96,3 +96,43 @@ alice's thing 42 content).
 - `oauth-sample-export.json`, `cachedeception-sample-export.json`,
   `sensitivefile-sample-export.json` — OAuth external
   redirect_uri, private page with .css suffix, .env served.
+- `jwtalg-sample-export.json`, `protopollution-sample-export.json`,
+  `hostinject-sample-export.json` — alg=none JWT served,
+  __proto__ key served, host parameter served.
+- `apicost-sample-export.json` — the `api-cost`
+  subcommand: limit=100000 served, unpaginated
+  150-element list. `webhook-sample-export.json` — the
+  `webhook` subcommand: metadata callback, cross-identity
+  registration, unsigned-looking receiver.
+  `signedurl-sample-export.json` — the `signed-url`
+  subcommand: 30-day presigned URL in a response.
+- `headerpolicy-sample-export.json` — the `header-policy`
+  subcommand: opt-in header records (names/presence,
+  allowlisted policy values only, Set-Cookie attribute
+  flags with no name/value) with a public-cache private
+  response, wildcard credentialed CORS, one response
+  missing HSTS and setting an unflagged session-like
+  cookie, and one unjudgeable headerless exchange (5
+  signals), e.g.
+  `b0la-hunt3r header-policy examples/headerpolicy-sample-export.json`.
+- `apikeyleak-sample-export.json` — the `api-key-leak`
+  subcommand: fake shape-only keys cross-identity served,
+  on a public endpoint, in an error response and in a
+  served URL, plus an own-key echo (6 shapes, 4 loud in
+  the roll-up).
+- `deserial-sample-export.json` — the `deserial`
+  subcommand (split from `xxe` in wave 7): a Java
+  serialized marker served, a PHP object marker refused.
+- `zombieapi-sample-export.json` — the `zombie-api`
+  subcommand (2026-12-11): a deprecated v1 invoice
+  endpoint still served beside v3, and a v2 widget
+  family served from a staging host as well as the
+  production host.
+- `bizflow-sample-export.json` — the `business-flow`
+  subcommand (2026-12-11): a client-priced checkout
+  (total supplied by the client), a payment step served
+  to an identity with no cart/checkout in its trace, a
+  negative quantity, and a coupon redemption.
+- Any export above also feeds `bench` (offline signals
+  roll-up timing), e.g.
+  `b0la-hunt3r bench --iterations 20 examples/sample-export.json`.

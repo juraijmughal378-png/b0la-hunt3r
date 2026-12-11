@@ -251,7 +251,7 @@ func verdictResult(item FlaggedVerdict) Result {
 		Message: Text{message},
 		Locations: []Location{{
 			PhysicalLocation: PhysicalLocation{
-				ArtifactLocation: ArtifactLocation{URI: item.URL}},
+				ArtifactLocation: ArtifactLocation{URI: artifactURI(item.URL)}},
 			LogicalLocations: []LogicalLocation{{
 				Name: endpointName(item.Method, item.URL), Kind: "function"}},
 		}},
@@ -290,7 +290,7 @@ func exposureResult(finding models.ExposureFinding) Result {
 		Message: Text{message},
 		Locations: []Location{{
 			PhysicalLocation: PhysicalLocation{
-				ArtifactLocation: ArtifactLocation{URI: finding.URL}},
+				ArtifactLocation: ArtifactLocation{URI: artifactURI(finding.URL)}},
 			LogicalLocations: []LogicalLocation{{
 				Name: endpointName(finding.Method, finding.URL), Kind: "function"}},
 		}},
@@ -307,12 +307,24 @@ func exposureResult(finding models.ExposureFinding) Result {
 	}
 }
 
-// endpointName renders "METHOD /path" for a request URL.
+// artifactURI renders a request URL as a SARIF artifact
+// location via models.RedactURL (wave 9): token-shaped
+// path segments fold to "{redacted}" and query, fragment
+// and userinfo are dropped.
+func artifactURI(rawURL string) string {
+	return models.RedactURL(rawURL)
+}
+
+// endpointName renders "METHOD /path" for a request URL,
+// with token-shaped path segments folded to "{redacted}"
+// (models.RedactPath, wave 9). An unparseable or pathless
+// URL renders "METHOD /" — never the raw URL, which could
+// carry userinfo or a credential.
 func endpointName(method, rawURL string) string {
 	if parsed, err := url.Parse(rawURL); err == nil && parsed.Path != "" {
-		return method + " " + parsed.Path
+		return method + " " + models.RedactPath(parsed.Path)
 	}
-	return method + " " + rawURL
+	return method + " /"
 }
 
 // fingerprint is the stable dedupe key for one result.

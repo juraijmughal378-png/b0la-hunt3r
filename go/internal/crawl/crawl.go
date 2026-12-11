@@ -41,6 +41,22 @@ type Crawler struct {
 	// workers expiring at once must not each burn a login, and the
 	// retry must use the freshest session, not a stale one.
 	refreshMu sync.Mutex
+	// captureHeaders opts every recorder this crawler
+	// creates into sanitised header capture (recorder
+	// headers.go). Default off.
+	captureHeaders bool
+}
+
+// SetHeaderCapture opts the crawl into header capture for
+// every identity/worker recorder. Call before recording.
+func (c *Crawler) SetHeaderCapture(on bool) { c.captureHeaders = on }
+
+// newRecorder builds a recorder honouring the crawler's
+// header-capture setting.
+func (c *Crawler) newRecorder(id models.Identity) *recorder.Recorder {
+	rec := recorder.NewRecorderWithClient(id, c.scope, c.client)
+	rec.SetHeaderCapture(c.captureHeaders)
+	return rec
 }
 
 // NewCrawler returns a Crawler over the given session manager. A nil
@@ -69,7 +85,7 @@ func (c *Crawler) Record(label string, urls []string) ([]models.Exchange, error)
 	if !ok {
 		return nil, fmt.Errorf("no live session for identity '%s': log in first", label)
 	}
-	rec := recorder.NewRecorderWithClient(id, c.scope, c.client)
+	rec := c.newRecorder(id)
 	recorded := make([]models.Exchange, 0, len(urls))
 	for _, url := range urls {
 		ex, err := rec.Request(http.MethodGet, url, nil, "")
@@ -84,7 +100,7 @@ func (c *Crawler) Record(label string, urls []string) ([]models.Exchange, error)
 		if err != nil {
 			return nil, fmt.Errorf("identity '%s': refresh failed: %w", label, err)
 		}
-		rec = recorder.NewRecorderWithClient(fresh, c.scope, c.client)
+		rec = c.newRecorder(fresh)
 		retry, err := rec.Request(http.MethodGet, url, nil, "")
 		if err != nil {
 			return nil, fmt.Errorf("identity '%s': %w", label, err)
@@ -197,7 +213,7 @@ func (c *Crawler) RecordParallel(label string, urls []string, workers int) ([]mo
 // recorded exchange(s): one normally, two when a 401 triggers a
 // refresh and retry. A transport or scope failure is an error.
 func (c *Crawler) recordOne(label string, id models.Identity, url string) ([]models.Exchange, error) {
-	rec := recorder.NewRecorderWithClient(id, c.scope, c.client)
+	rec := c.newRecorder(id)
 	ex, err := rec.Request(http.MethodGet, url, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("identity '%s': %w", label, err)
@@ -211,7 +227,7 @@ func (c *Crawler) recordOne(label string, id models.Identity, url string) ([]mod
 	if err != nil {
 		return nil, fmt.Errorf("identity '%s': refresh failed: %w", label, err)
 	}
-	rec = recorder.NewRecorderWithClient(fresh, c.scope, c.client)
+	rec = c.newRecorder(fresh)
 	retry, err := rec.Request(http.MethodGet, url, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("identity '%s': %w", label, err)

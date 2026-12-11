@@ -385,7 +385,8 @@ func ExtractObjectIDs(exchange models.Exchange) []string {
 
 // EndpointFamily normalises an endpoint ("<METHOD> <url>") to its
 // route family: the URL path with every ID-shaped segment (and the
-// segment equal to objectID, when given) replaced by "{id}". Two
+// segment equal to objectID, when given) replaced by "{id}" and
+// every token-shaped segment by "{redacted}" (wave 9). Two
 // calls to the same route for different objects share a family.
 func EndpointFamily(endpoint, objectID string) string {
 	raw := endpoint
@@ -402,9 +403,14 @@ func EndpointFamily(endpoint, objectID string) string {
 		if segment == "" {
 			continue
 		}
-		if segment == objectID || isIDShaped(segment) || len(segment) >= 20 {
+		switch {
+		case segment == objectID && objectID != "" || isIDShaped(segment):
 			parts = append(parts, "{id}")
-		} else {
+		case models.IsTokenPathSegment(segment):
+			parts = append(parts, "{redacted}")
+		case len(segment) >= 20:
+			parts = append(parts, "{id}")
+		default:
 			parts = append(parts, segment)
 		}
 	}

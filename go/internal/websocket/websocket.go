@@ -165,7 +165,7 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s: credential-shaped query parameter(s) %s in the URL (names only, values not recorded) — URLs land in logs, history and Referer headers; prefer subprotocol or first-message authentication, or a short-lived single-use ticket",
 			e.Endpoint, strings.Join(e.TokenParams, ", "))
 	case VerdictCrossIdentityServed:
-		return fmt.Sprintf("%s: served (101/200) to multiple identities (%s) — signal only: shared/public channels look identical and no headers are recorded, so check per-identity authorisation on channel joins and messages live; fix if confirmed: authorise every subscribe/join and message against the identity, not only the handshake",
+		return fmt.Sprintf("%s: served (101/200) to multiple identities (%s) — signal only: shared/public channels look identical and headers are not judged by this module, so check per-identity authorisation on channel joins and messages live; fix if confirmed: authorise every subscribe/join and message against the identity, not only the handshake",
 			e.Endpoint, strings.Join(e.ServedTo, ", "))
 	case VerdictServed:
 		return fmt.Sprintf("%s: served (101/200) to a single identity (%s) — inventoried for coverage; no cross-identity serve observed",
@@ -356,7 +356,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +

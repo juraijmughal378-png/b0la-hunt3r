@@ -150,10 +150,10 @@ func (e Entry) Detail() string {
 	subject := strings.TrimSpace(e.Method + " " + e.Endpoint + e.Suffix)
 	switch e.Verdict {
 	case VerdictPrivateWithStaticSuffixServed:
-		return fmt.Sprintf("%s: private-looking path with static suffix %s served 200 with private-looking JSON field name(s) (email/balance/token; names only, values not recorded) (%d hit(s), identities %s, statuses %s) — signal only: no headers are recorded, so cache headers are unobservable and caching is not proven; confirm live whether the suffixed URL is stored and served unauthenticated; fix if confirmed: send Cache-Control: private, no-store on authenticated responses, vary on Cookie/Authorization, and reject or normalise static suffixes on dynamic routes so the cache key cannot diverge from the origin route",
+		return fmt.Sprintf("%s: private-looking path with static suffix %s served 200 with private-looking JSON field name(s) (email/balance/token; names only, values not recorded) (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module, so declared cache policy is judged by header-policy, not here, and caching is not proven; confirm live whether the suffixed URL is stored and served unauthenticated; fix if confirmed: send Cache-Control: private, no-store on authenticated responses, vary on Cookie/Authorization, and reject or normalise static suffixes on dynamic routes so the cache key cannot diverge from the origin route",
 			subject, e.Suffix, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	case VerdictStaticSuffixServed:
-		return fmt.Sprintf("%s: private-looking path with static suffix %s served a 2xx response but no 200 carried private-looking JSON (%d hit(s), identities %s, statuses %s) — shape only, consistent with a normal asset under a private-looking prefix; no headers are recorded, so check cacheability live before treating it as exposure",
+		return fmt.Sprintf("%s: private-looking path with static suffix %s served a 2xx response but no 200 carried private-looking JSON (%d hit(s), identities %s, statuses %s) — shape only, consistent with a normal asset under a private-looking prefix; headers are not judged by this module, so check cacheability live before treating it as exposure",
 			subject, e.Suffix, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	default: // VerdictStaticSuffixRefused
 		return fmt.Sprintf("%s: private-looking path with static suffix %s showed no 2xx serve in the recordings (statuses %s) — the deception spelling was not served",
@@ -360,7 +360,7 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 		case i == len(segments)-1 && privateSegments[strings.ToLower(seg)]:
 			rendered = append(rendered, strings.ToLower(seg))
 		default:
-			rendered = append(rendered, seg)
+			rendered = append(rendered, models.FoldPathSegment(seg))
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +

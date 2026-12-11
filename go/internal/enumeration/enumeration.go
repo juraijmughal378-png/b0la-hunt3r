@@ -107,7 +107,7 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, seg)
+			parts = append(parts, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(parts, "/") + "/{id}", value, true

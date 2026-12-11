@@ -117,11 +117,18 @@ func opaqueIDSegment(seg string) bool {
 func parsePath(rawURL string) (template, transition, objectID string) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return rawURL, "", ""
+		return "/", "", ""
 	}
 	parts := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		if seg == "" {
+			continue
+		}
+		if models.IsTokenPathSegment(seg) {
+			parts = append(parts, "{redacted}")
+			if isIDSegment(seg) {
+				objectID = seg
+			}
 			continue
 		}
 		if isIDSegment(seg) {

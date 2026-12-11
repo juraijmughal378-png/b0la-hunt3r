@@ -1,0 +1,141 @@
+{
+  "version": "2.1.0",
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "B0LA-HUNT3R",
+          "version": "0.1.0",
+          "informationUri": "https://github.com/juraijmughal378-png/b0la-hunt3r",
+          "rules": [
+            {
+              "id": "BOLA_SIGNAL_ADMINPATH_PRIVILEGED_ROUTE_OPEN",
+              "name": "Signal_adminpath",
+              "shortDescription": {
+                "text": "Access-control signal privileged_route_open from the adminpath inventory — a reason to verify, not a finding."
+              },
+              "fullDescription": {
+                "text": "B0LA-HUNT3R signals are deterministic shapes in recorded traffic that deserve verification. A signal becomes a finding only when the oracle confirms it under the second-run reproduction rule."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "BOLA_SIGNAL_SAFETYPOLICY_UNSAFE_WRITE_NO_IDEMPOTENCY",
+              "name": "Signal_safetypolicy",
+              "shortDescription": {
+                "text": "Access-control signal unsafe_write_no_idempotency from the safetypolicy inventory — a reason to verify, not a finding."
+              },
+              "fullDescription": {
+                "text": "B0LA-HUNT3R signals are deterministic shapes in recorded traffic that deserve verification. A signal becomes a finding only when the oracle confirms it under the second-run reproduction rule."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            }
+          ],
+          "fullDescription": {
+            "text": "The verification-first BOLA / access-control testing agent. No finding without proof."
+          }
+        }
+      },
+      "results": [
+        {
+          "ruleId": "BOLA_SIGNAL_ADMINPATH_PRIVILEGED_ROUTE_OPEN",
+          "level": "warning",
+          "message": {
+            "text": "/api/admin/invites carries a privileged segment (admin) and served 1 success(es) to bob with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm Fix if confirmed: deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/api/admin/invites"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/api/admin/invites",
+                  "kind": "function"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "b0la/v1": "4466eccea0d85686604480c06fce4543713b0c3afdf248557f37b4eda88b5604"
+          },
+          "properties": {
+            "loud": true,
+            "module": "adminpath",
+            "subject": "/api/admin/invites",
+            "verdict": "privileged_route_open"
+          }
+        },
+        {
+          "ruleId": "BOLA_SIGNAL_ADMINPATH_PRIVILEGED_ROUTE_OPEN",
+          "level": "warning",
+          "message": {
+            "text": "/api/admin/users carries a privileged segment (admin) and served 1 success(es) to alice with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm Fix if confirmed: deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/api/admin/users"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/api/admin/users",
+                  "kind": "function"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "b0la/v1": "5c0e4a1393ccb6e23e35031e40779ecbfbe14dd6a77ad98779c92632e2ee6703"
+          },
+          "properties": {
+            "loud": true,
+            "module": "adminpath",
+            "subject": "/api/admin/users",
+            "verdict": "privileged_route_open"
+          }
+        },
+        {
+          "ruleId": "BOLA_SIGNAL_SAFETYPOLICY_UNSAFE_WRITE_NO_IDEMPOTENCY",
+          "level": "note",
+          "message": {
+            "text": "POST /api/admin/invites succeeded with no idempotency key observed — a replay would look like a second real operation; require idempotency keys or exclude writes from replay Fix if confirmed: bind credentials to one origin (never forward Authorization/Cookie headers to a second host) and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "POST /api/admin/invites"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "POST /api/admin/invites",
+                  "kind": "function"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "b0la/v1": "5812bb008208e2299619d483d514e02778346d8abf5f402121d714f7249f2da1"
+          },
+          "properties": {
+            "loud": false,
+            "module": "safetypolicy",
+            "subject": "POST /api/admin/invites",
+            "verdict": "unsafe_write_no_idempotency"
+          }
+        }
+      ]
+    }
+  ]
+}

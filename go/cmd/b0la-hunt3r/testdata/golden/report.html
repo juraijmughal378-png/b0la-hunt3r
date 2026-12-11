@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B0LA-HUNT3R access-control triage report</title>
+<style>
+body{margin:0;background:#f6f7f9;color:#1a1d21;
+font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+line-height:1.5}
+.skip-link{position:absolute;left:-9999px;top:0;background:#ffffff;color:#0b5394;
+padding:10px 16px;border:2px solid #0b5394;border-radius:0 0 6px 0;font-weight:700}
+.skip-link:focus{left:0}
+a:focus-visible{outline:3px solid #0b5394;outline-offset:2px}
+.page-header,main,footer{max-width:880px;margin:0 auto;padding-left:20px;padding-right:20px}
+.page-header{padding-top:32px}
+main{padding-bottom:8px}
+footer{padding-bottom:48px}
+h1{font-size:26px;margin:0 0 16px}
+h2{font-size:19px;margin:32px 0 12px;border-bottom:2px solid #8a94a0;padding-bottom:6px}
+h3{font-size:16px;margin:0 0 8px;word-break:break-word}
+.banner{background:#fff4d6;color:#1a1d21;border:1px solid #8a6d00;border-left:6px solid #8a6d00;
+border-radius:6px;padding:14px 16px;margin:0}
+.counts{list-style:none;display:flex;flex-wrap:wrap;gap:12px;padding:0;margin:0 0 16px}
+.counts li{background:#ffffff;border:1px solid #8a94a0;border-radius:6px;padding:10px 14px}
+table{border-collapse:collapse;background:#ffffff;min-width:280px}
+caption{text-align:left;font-weight:700;padding:0 0 8px}
+th,td{border:1px solid #8a94a0;padding:7px 12px;text-align:left}
+th{background:#eceff3;color:#1a1d21}
+.signal{background:#ffffff;border:1px solid #8a94a0;border-left:6px solid #5b6672;
+border-radius:6px;padding:16px;margin:0 0 14px}
+.signal.loud{border-left-color:#9c1c0e}
+.loud-marker{color:#9c1c0e;font-weight:700}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+background:#eceff3;color:#1a1d21;border-radius:4px;padding:1px 5px}
+dl{margin:0}
+dt{font-weight:700;margin-top:10px}
+dd{margin:2px 0 0}
+.empty{background:#ffffff;border:1px solid #8a94a0;border-radius:6px;padding:16px}
+@media print{
+@page{margin:18mm}
+body{background:#ffffff;color:#000000;font-size:11pt}
+.skip-link{display:none}
+.page-header,main,footer{max-width:none;padding-left:0;padding-right:0}
+.page-header{padding-top:0}
+footer{padding-bottom:0}
+.banner,.counts li,table,.signal,.empty{background:#ffffff;color:#000000}
+.signal,table,tr{break-inside:avoid;page-break-inside:avoid}
+h2,h3{break-after:avoid;page-break-after:avoid}
+a{color:#000000;text-decoration:none}
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to report content</a>
+<header class="page-header">
+<h1>B0LA-HUNT3R access-control triage report</h1>
+<p class="banner"><strong>Signals are not findings.</strong> Every item below is a deterministic shape observed in recorded traffic that deserves verification; it becomes a finding only when the oracle confirms it under the second-run reproduction rule. Fixes are written for the confirmed case.</p>
+</header>
+<main id="main" tabindex="-1">
+<section aria-labelledby="summary-heading">
+<h2 id="summary-heading">Summary</h2>
+<ul class="counts">
+<li>Exchanges scanned: <strong>4</strong></li>
+<li>Signals: <strong>3</strong></li>
+<li>Loud signals: <strong>2</strong></li>
+</ul>
+<table>
+<caption>Signals by module</caption>
+<thead><tr><th scope="col">Module</th><th scope="col">Signals</th></tr></thead>
+<tbody>
+<tr><td>adminpath</td><td>2</td></tr>
+<tr><td>safetypolicy</td><td>1</td></tr>
+</tbody>
+</table>
+</section>
+<section aria-labelledby="signals-heading">
+<h2 id="signals-heading">Signals (loudest first)</h2>
+<article class="signal loud" aria-labelledby="signal-1-heading">
+<h3 id="signal-1-heading"><code>/api/admin/invites</code> — privileged_route_open <span class="loud-marker">[loud]</span></h3>
+<dl>
+<dt>Module</dt><dd><code>adminpath</code></dd>
+<dt>Observed</dt><dd>/api/admin/invites carries a privileged segment (admin) and served 1 success(es) to bob with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm</dd>
+<dt>Fix if confirmed</dt><dd>deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI</dd>
+</dl>
+</article>
+<article class="signal loud" aria-labelledby="signal-2-heading">
+<h3 id="signal-2-heading"><code>/api/admin/users</code> — privileged_route_open <span class="loud-marker">[loud]</span></h3>
+<dl>
+<dt>Module</dt><dd><code>adminpath</code></dd>
+<dt>Observed</dt><dd>/api/admin/users carries a privileged segment (admin) and served 1 success(es) to alice with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm</dd>
+<dt>Fix if confirmed</dt><dd>deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI</dd>
+</dl>
+</article>
+<article class="signal" aria-labelledby="signal-3-heading">
+<h3 id="signal-3-heading"><code>POST /api/admin/invites</code> — unsafe_write_no_idempotency</h3>
+<dl>
+<dt>Module</dt><dd><code>safetypolicy</code></dd>
+<dt>Observed</dt><dd>POST /api/admin/invites succeeded with no idempotency key observed — a replay would look like a second real operation; require idempotency keys or exclude writes from replay</dd>
+<dt>Fix if confirmed</dt><dd>bind credentials to one origin (never forward Authorization/Cookie headers to a second host) and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead</dd>
+</dl>
+</article>
+</section>
+</main>
+<footer aria-labelledby="guardrails-heading">
+<h2 id="guardrails-heading">Guardrails</h2>
+<ul>
+<li>Authorised targets and owned test accounts only.</li>
+<li>Recorded traffic only; this report sent no requests.</li>
+<li>Secret values are never printed; credentials are compared by hash.</li>
+<li>Destructive and non-idempotent writes are excluded from any replay set.</li>
+</ul>
+</footer>
+</body>
+</html>

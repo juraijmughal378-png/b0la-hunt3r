@@ -43,7 +43,7 @@ func TestPrivateWithStaticSuffixServed(t *testing.T) {
 		!reflect.DeepEqual(e.Statuses, []int{200}) {
 		t.Fatalf("entry = %+v", e)
 	}
-	if !strings.Contains(e.Detail(), "cache headers are unobservable") {
+	if !strings.Contains(e.Detail(), "declared cache policy is judged by header-policy") {
 		t.Fatalf("detail must state the header limit: %s", e.Detail())
 	}
 }

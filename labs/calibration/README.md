@@ -37,12 +37,30 @@ b0la-hunt3r calibrate labs/calibration/crapi-truth.json labs/calibration/crapi-s
 b0la-hunt3r calibrate labs/calibration/juice-shop-truth.json labs/calibration/juice-shop-signals.json
 ```
 
-## Scorecards (regenerated 2026-12-10, extra session)
+## Scorecards (regenerated 2026-12-10, wave 3)
 
-Signals snapshots were regenerated after the safety-policy
-module joined the roll-up; the crAPI snapshot now carries
-13 unlabelled `unsafe_write_no_idempotency` signals
-(excluded from the confusion matrix, listed by `calibrate`).
+Wave 3 re-ran `signals --json` over the local recordings
+with the current roll-up (including bench-era modules:
+api-cost, webhook, signed-url, graphql, safety-policy and
+ssrf). The Juice Shop snapshot was byte-identical, so it
+was left untouched. The crAPI snapshot changed: the ssrf
+module now contributes 2 loud
+`internal_host_referenced` signals
+(`contact_mechanic mechanic_api`, `shop/products
+image_url`), so only `crapi-signals.json` was
+regenerated. api-cost, webhook, signed-url and graphql
+each observed 0 shapes on both labs (50 crAPI / 10 Juice
+Shop exchanges) — an honest negative, not a label.
+
+The crAPI snapshot now carries 15 unlabelled signals
+(13 safetypolicy `unsafe_write_no_idempotency` + 2 ssrf),
+excluded from the confusion matrix and listed by
+`calibrate`. The ssrf pair was deliberately **not**
+labelled after the fact: adding `expected: signal` cases
+for signals already seen would inflate recall by
+construction. They stay unlabelled until a label can be
+justified independently of the observed output.
+Labelled scores are therefore unchanged.
 
 True negatives were added only where a module evaluated
 the subject and produced an explicit quiet verdict with an
@@ -54,8 +72,15 @@ fired) were deliberately not used — they would be
 guaranteed TNs by construction.
 
 - crAPI: TP 5, FP 2, FN 0, TN 2 — precision 0.714,
-  recall 1.000, F1 0.833 (9 labelled cases, 13 unlabelled).
+  recall 1.000, F1 0.833 (9 labelled cases, 15 unlabelled).
 - Juice Shop: TP 2, FP 0, FN 0, TN 1 — precision 1.000,
   recall 1.000, F1 1.000 (3 labelled cases, 0 unlabelled).
 
 Development-lab consistency only, as above.
+
+A separate synthetic set lives in
+[`synthetic/`](synthetic/): hand-authored shapes labelled
+from construction intent before running the roll-up
+(TP 7, FP 0, FN 0, TN 5, 2 unlabelled since 2026-12-11).
+Synthetic
+consistency, not field performance — see its README.

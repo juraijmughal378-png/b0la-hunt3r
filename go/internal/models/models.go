@@ -62,14 +62,103 @@ type ObjectRef struct {
 	CoreProjection []CoreProjectionPair
 }
 
+// CookieFlags is the attribute-only record of one
+// Set-Cookie header (wave 6, 2026-12-10). It carries no
+// cookie name and no cookie value — both are discarded at
+// capture. SessionLike is computed at capture time from the
+// cookie name (session/auth/token-shaped names) and the
+// name is then thrown away, so cookie verdicts can be
+// scoped to session-like cookies without storing the name.
+// SameSite is a category only: "", "lax", "strict", "none"
+// or "invalid" — never the raw attribute text.
+type CookieFlags struct {
+	SessionLike bool
+	Secure      bool
+	HTTPOnly    bool
+	SameSite    string // "", "lax", "strict", "none", "invalid"
+	PathPresent bool
+}
+
+// HeaderRecord is one opt-in captured HTTP header (wave 5,
+// 2026-12-10; see docs/security.md and DESIGN.md "Header
+// capture"). Name is lower-cased. Present records that the
+// header was sent/received. Value is non-empty only for the
+// recorder's conservative allowlist of non-secret headers
+// (content-type, cache-control, access-control-allow-origin,
+// …); for every other header — Authorization, Cookie,
+// Set-Cookie, any API-key or token header, and any header
+// nobody has classified yet — Value is always empty. The
+// rule is allowlist, not denylist: an unrecognised header
+// can never leak its value into a recording. Cookies is
+// non-empty only on a set-cookie record: attribute flags
+// per cookie, never a name or value (CookieFlags).
+type HeaderRecord struct {
+	Name    string
+	Present bool
+	Value   string // allowlisted headers only; empty otherwise
+	Cookies []CookieFlags
+}
+
 // Exchange is one recorded request/response, tagged with its identity.
+//
+// RequestHeaders/ResponseHeaders are nil unless header
+// capture was explicitly opted into for the recording (or
+// the HAR import). Nil means "not captured" — header-based
+// verdicts must treat it as unjudgeable, never as "header
+// absent". Recordings written before header capture existed
+// parse with both fields nil, unchanged.
 type Exchange struct {
-	IdentityLabel string
-	Method        string
-	URL           string
-	Status        int
-	RequestBody   string
-	ResponseBody  string
+	IdentityLabel   string
+	Method          string
+	URL             string
+	Status          int
+	RequestBody     string
+	ResponseBody    string
+	RequestHeaders  []HeaderRecord
+	ResponseHeaders []HeaderRecord
+}
+
+// HasHeader reports whether headers contains a present
+// record for name (case-insensitive).
+func HasHeader(headers []HeaderRecord, name string) bool {
+	for _, h := range headers {
+		if h.Present && equalFoldASCII(h.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// HeaderValue returns the recorded value for name and
+// whether a value was recorded at all. A present but
+// redacted (non-allowlisted) header returns ("", false):
+// presence is known, the value is not, by design.
+func HeaderValue(headers []HeaderRecord, name string) (string, bool) {
+	for _, h := range headers {
+		if h.Present && equalFoldASCII(h.Name, name) && h.Value != "" {
+			return h.Value, true
+		}
+	}
+	return "", false
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // Finding is a candidate the Oracle confirmed. Nothing becomes a

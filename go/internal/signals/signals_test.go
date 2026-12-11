@@ -111,3 +111,94 @@ func TestCollectIncludesGraphqlLoud(t *testing.T) {
 		t.Fatalf("graphql cross_id_served loud signal missing: %+v", signals)
 	}
 }
+
+func TestCollectHeaderHardeningAndCredentialPresence(t *testing.T) {
+	strong := []models.HeaderRecord{
+		{Name: "x-content-type-options", Present: true, Value: "nosniff"},
+		{Name: "x-frame-options", Present: true, Value: "DENY"},
+		{Name: "referrer-policy", Present: true, Value: "same-origin"},
+		{Name: "permissions-policy", Present: true, Value: "camera=()"},
+		{Name: "set-cookie", Present: true, Cookies: []models.CookieFlags{
+			{SessionLike: true, SameSite: "lax"},
+		}},
+	}
+	exchanges := []models.Exchange{
+		{IdentityLabel: "alice", Method: "GET", Status: 200,
+			URL: "https://api.example.test/a",
+			RequestHeaders: []models.HeaderRecord{
+				{Name: "authorization", Present: true}},
+			ResponseHeaders: strong},
+		{IdentityLabel: "alice", Method: "GET", Status: 200,
+			URL: "https://other.example.test/b",
+			RequestHeaders: []models.HeaderRecord{
+				{Name: "authorization", Present: true}},
+			ResponseHeaders: strong},
+	}
+	byVerdict := map[string]Signal{}
+	for _, s := range Collect(exchanges, nil) {
+		byVerdict[s.Verdict] = s
+	}
+	// Loud: credential presence cross-host, session cookie
+	// missing Secure/HttpOnly. Non-loud: hsts_missing.
+	for verdict, loud := range map[string]bool{
+		"credential_header_cross_host":    true,
+		"session_cookie_missing_secure":   true,
+		"session_cookie_missing_httponly": true,
+		"hsts_missing":                    false,
+	} {
+		s, ok := byVerdict[verdict]
+		if !ok || s.Loud != loud {
+			t.Errorf("%s = %+v (present %v), want loud=%v", verdict, s, ok, loud)
+		}
+		if Remediation(s.Module, s.Verdict) == "" {
+			t.Errorf("%s has no remediation", verdict)
+		}
+	}
+}
+
+func TestCollectIncludesAPIKeyLeakAndDeserial(t *testing.T) {
+	aws := "AKIAZZZZZZZZZZZZZZZZ"
+	exchanges := []models.Exchange{
+		{IdentityLabel: "alice", Method: "POST", Status: 200,
+			URL:         "https://api.example.test/keys",
+			RequestBody: `{"api_key":"` + aws + `"}`},
+		{IdentityLabel: "bob", Method: "GET", Status: 200,
+			URL:          "https://api.example.test/keys/1",
+			ResponseBody: `{"api_key":"` + aws + `"}`},
+		{IdentityLabel: "alice", Method: "POST", Status: 200,
+			URL:         "https://api.example.test/load",
+			RequestBody: `{"data":"rO0ABXNyABFqYXZh"}`},
+		{IdentityLabel: "alice", Method: "POST", Status: 200,
+			URL:         "https://api.example.test/import",
+			RequestBody: `<!DOCTYPE root [<!ENTITY x SYSTEM "file:///etc/passwd">]><root>&x;</root>`},
+	}
+	byModuleVerdict := map[string]Signal{}
+	for _, s := range Collect(exchanges, nil) {
+		byModuleVerdict[s.Module+"/"+s.Verdict] = s
+		if strings.Contains(s.Detail, aws) {
+			t.Fatalf("key value leaked in signal detail: %s", s.Detail)
+		}
+	}
+	for _, key := range []string{
+		"apikeyleak/cross_identity_key_served",
+		"deserial/deserialization_marker_served",
+		"xxe/external_entity_served",
+	} {
+		s, ok := byModuleVerdict[key]
+		if !ok || !s.Loud {
+			t.Errorf("%s = %+v (present %v), want loud", key, s, ok)
+		}
+		if Remediation(s.Module, s.Verdict) == "" {
+			t.Errorf("%s has no remediation", key)
+		}
+	}
+	// Quiet apikeyleak verdicts stay out of the roll-up.
+	for _, key := range []string{
+		"apikeyleak/own_key_echo",
+		"apikeyleak/key_in_request_body",
+	} {
+		if _, ok := byModuleVerdict[key]; ok {
+			t.Errorf("quiet verdict %s in roll-up", key)
+		}
+	}
+}

@@ -185,7 +185,7 @@ func (e Entry) Detail() string {
 	var detail string
 	switch e.Verdict {
 	case VerdictImplicitFlowServed:
-		detail = fmt.Sprintf("%s: implicit/hybrid response_type served (2xx) — signal only, a login page looks identical and no headers are recorded; confirm live whether tokens are issued into the URL fragment, and if so migrate clients to authorisation code with PKCE",
+		detail = fmt.Sprintf("%s: implicit/hybrid response_type served (2xx) — signal only, a login page looks identical and headers are not judged by this module; confirm live whether tokens are issued into the URL fragment, and if so migrate clients to authorisation code with PKCE",
 			subject)
 	case VerdictPKCEMissingServed:
 		detail = fmt.Sprintf("%s: authorisation-code flow served (2xx) with no code_challenge on at least one exchange — signal only; confirm live whether PKCE is enforced at redemption, and require code_challenge (S256) for public clients if not",
@@ -583,7 +583,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	path := "/" + strings.Join(segments, "/")

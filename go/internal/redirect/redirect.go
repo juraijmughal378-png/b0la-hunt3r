@@ -137,7 +137,7 @@ func templateOf(rawURL string) string {
 		if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")

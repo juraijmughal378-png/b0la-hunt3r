@@ -45,7 +45,7 @@
 // the analyst which endpoints canonicalise their identifiers
 // before authorisation and which do not.
 //
-// Guardrails: headers are not in the Exchange model (exports
+// Guardrails: header values are not judged here (exports
 // never carry auth material), so header-vs-query conflicts stay
 // out of reach, the same boundary the tenant/header analysis hit
 // in round 2. Only ID-shaped names and ID-shaped values are
@@ -94,7 +94,12 @@ type Conflict struct {
 	ExchangeIndex int
 	IdentityLabel string
 	Method        string
-	URL           string
+	// URL is the exchange URL rendered safe to print
+	// (models.RedactURL, wave 9): token-shaped path
+	// segments fold to "{redacted}", query/fragment/
+	// userinfo are dropped. The conflicting values
+	// themselves are in Locations.
+	URL string
 	// Parameter is the canonical parameter key that conflicted.
 	Parameter string
 	Kind      string
@@ -476,7 +481,7 @@ func FindConflicts(exchanges []models.Exchange) []Conflict {
 						ExchangeIndex: i,
 						IdentityLabel: exchange.IdentityLabel,
 						Method:        exchange.Method,
-						URL:           exchange.URL,
+						URL:           models.RedactURL(exchange.URL),
 						Parameter:     key,
 						Kind:          KindArrayID,
 						Locations:     map[string][]string{"body": o.values},
@@ -503,7 +508,7 @@ func FindConflicts(exchanges []models.Exchange) []Conflict {
 						ExchangeIndex: i,
 						IdentityLabel: exchange.IdentityLabel,
 						Method:        exchange.Method,
-						URL:           exchange.URL,
+						URL:           models.RedactURL(exchange.URL),
 						Parameter:     key,
 						Kind:          KindDuplicateParam,
 						Locations:     map[string][]string{loc: values},
@@ -526,7 +531,7 @@ func FindConflicts(exchanges []models.Exchange) []Conflict {
 						ExchangeIndex: i,
 						IdentityLabel: exchange.IdentityLabel,
 						Method:        exchange.Method,
-						URL:           exchange.URL,
+						URL:           models.RedactURL(exchange.URL),
 						Parameter:     key,
 						Kind:          KindCrossLocation,
 						Locations:     locations,

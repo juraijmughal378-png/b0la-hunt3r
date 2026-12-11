@@ -134,7 +134,7 @@ func (e Entry) Detail() string {
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictHostParamServed:
-		return fmt.Sprintf("%s carried a client-supplied host value and was served 2xx (%s; value not recorded) — signal only: the host may be ignored or allowlisted, and no headers are recorded, so check live whether generated absolute URLs (password-reset, canonical, redirect) or cache keys trust it; fix if confirmed: derive absolute URLs from a configured canonical origin and allowlist any client-supplied host", where, seen)
+		return fmt.Sprintf("%s carried a client-supplied host value and was served 2xx (%s; value not recorded) — signal only: the host may be ignored or allowlisted, and headers are not judged by this module, so check live whether generated absolute URLs (password-reset, canonical, redirect) or cache keys trust it; fix if confirmed: derive absolute URLs from a configured canonical origin and allowlist any client-supplied host", where, seen)
 	case VerdictUserinfoURLServed:
 		return fmt.Sprintf("%s %s carried userinfo in the URL authority and was served 2xx (%s; username and password not recorded) — signal only: parsers disagree on userinfo@host, so check live which host the application and any downstream fetcher or link generator read; fix if confirmed: reject or strip userinfo in request URLs and build absolute URLs from a configured canonical origin", e.Method, e.Endpoint, seen)
 	default: // VerdictHostParamRefused
@@ -288,7 +288,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")

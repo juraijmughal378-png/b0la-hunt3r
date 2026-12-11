@@ -122,6 +122,8 @@ func pathTemplate(rawURL string) string {
 	for i, seg := range segments {
 		if isIDShaped(seg) {
 			segments[i] = "{id}"
+		} else {
+			segments[i] = models.FoldPathSegment(seg)
 		}
 	}
 	return "/" + strings.Join(segments, "/")

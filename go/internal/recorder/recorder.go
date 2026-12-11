@@ -10,10 +10,14 @@
 // *OutOfScopeError and nothing is recorded. The recording can be
 // exported as HAR-like JSON for offline ownership building and
 // benchmarking; auth material (headers, cookies) is never written
-// to the export. Traffic captured elsewhere (a real browser, Burp,
-// mitmproxy) enters through LoadHar, which converts a HAR 1.2 file
-// into the same Exchange shape — headers and cookies from the
-// capture are dropped by construction, never imported.
+// to the export. Header capture is opt-in (SetHeaderCapture):
+// names + presence for every header, values only for a small
+// allowlist of policy headers — see headers.go. Traffic captured
+// elsewhere (a real browser, Burp, mitmproxy) enters through
+// LoadHar, which converts a HAR 1.2 file into the same Exchange
+// shape — headers and cookies from the capture are dropped by
+// construction unless LoadHarWithHeaders opts in, and even then
+// only sanitised records are imported.
 //
 // Mirrors b0la_hunt3r/recorder.py.
 package recorder
@@ -34,8 +38,10 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 )
 
-// exchangeFields is the exact field set an export carries —
-// nothing else, so no auth material can leak into a recording file.
+// exchangeFields is the required field set an export carries.
+// request_headers/response_headers are optional (opt-in header
+// capture, omitempty) so pre-capture recordings still parse and
+// default recordings stay byte-for-byte the old format.
 var exchangeFields = []string{
 	"identity_label",
 	"method",
@@ -47,11 +53,20 @@ var exchangeFields = []string{
 
 // Recorder records one identity's HTTP traffic as Exchange values.
 type Recorder struct {
-	identity  models.Identity
-	scope     *scope.Scope
-	client    *http.Client
-	exchanges []models.Exchange
+	identity       models.Identity
+	scope          *scope.Scope
+	client         *http.Client
+	exchanges      []models.Exchange
+	captureHeaders bool
 }
+
+// SetHeaderCapture opts this recorder into header capture
+// (names + presence, allowlisted values only; headers.go).
+// Default off: recordings carry no header records at all.
+func (r *Recorder) SetHeaderCapture(on bool) { r.captureHeaders = on }
+
+// HeaderCapture reports whether header capture is on.
+func (r *Recorder) HeaderCapture() bool { return r.captureHeaders }
 
 // NewRecorder returns a Recorder bound to identity, scope-checked
 // by s, with a default HTTP client that never uses an environment
@@ -115,6 +130,13 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		RequestBody:   body,
 		ResponseBody:  string(respBody),
 	}
+	if r.captureHeaders {
+		// Snapshot after auth headers/cookies are set, so
+		// their presence is recorded; their values are
+		// dropped inside captureHTTPHeaders.
+		exchange.RequestHeaders = captureHTTPHeaders(req.Header)
+		exchange.ResponseHeaders = captureHTTPHeaders(resp.Header)
+	}
 	r.exchanges = append(r.exchanges, exchange)
 	return exchange, nil
 }
@@ -129,8 +151,9 @@ func (r *Recorder) Exchanges() []models.Exchange {
 
 // Export writes the recording as HAR-like JSON.
 //
-// The file is a list of objects with only the Exchange fields. Auth
-// material is never exported: headers and cookies stay out.
+// The file is a list of objects with the Exchange fields. Auth
+// material is never exported; header records appear only when
+// capture was opted into, and only in sanitised form.
 func (r *Recorder) Export(path string) error {
 	return DumpExchanges(r.exchanges, path)
 }
@@ -142,29 +165,75 @@ func (r *Recorder) Close() {
 
 // exchangeRecord is the on-disk shape of one Exchange: exactly the
 // exported fields, snake_case, in the Python field order.
+// cookieRecord is the on-disk cookie-flags shape: booleans
+// and a SameSite category only — no name, no value, ever.
+type cookieRecord struct {
+	SessionLike bool   `json:"session_like,omitempty"`
+	Secure      bool   `json:"secure,omitempty"`
+	HTTPOnly    bool   `json:"httponly,omitempty"`
+	SameSite    string `json:"samesite,omitempty"`
+	PathPresent bool   `json:"path_present,omitempty"`
+}
+
+type headerRecord struct {
+	Name    string         `json:"name"`
+	Present bool           `json:"present"`
+	Value   string         `json:"value,omitempty"`
+	Cookies []cookieRecord `json:"cookies,omitempty"`
+}
+
 type exchangeRecord struct {
-	IdentityLabel string `json:"identity_label"`
-	Method        string `json:"method"`
-	URL           string `json:"url"`
-	Status        int    `json:"status"`
-	RequestBody   string `json:"request_body"`
-	ResponseBody  string `json:"response_body"`
+	IdentityLabel   string         `json:"identity_label"`
+	Method          string         `json:"method"`
+	URL             string         `json:"url"`
+	Status          int            `json:"status"`
+	RequestBody     string         `json:"request_body"`
+	ResponseBody    string         `json:"response_body"`
+	RequestHeaders  []headerRecord `json:"request_headers,omitempty"`
+	ResponseHeaders []headerRecord `json:"response_headers,omitempty"`
+}
+
+func toHeaderRecords(in []models.HeaderRecord) []headerRecord {
+	// Re-sanitise at the export boundary: an Exchange built
+	// by hand (or loaded from a foreign file) must not be
+	// able to smuggle a secret header value into an export.
+	clean := SanitizeHeaders(in)
+	if len(clean) == 0 {
+		return nil
+	}
+	out := make([]headerRecord, 0, len(clean))
+	for _, h := range clean {
+		rec := headerRecord{Name: h.Name, Present: h.Present, Value: h.Value}
+		for _, c := range h.Cookies {
+			rec.Cookies = append(rec.Cookies, cookieRecord{
+				SessionLike: c.SessionLike, Secure: c.Secure,
+				HTTPOnly: c.HTTPOnly, SameSite: c.SameSite,
+				PathPresent: c.PathPresent,
+			})
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 func toRecord(e models.Exchange) exchangeRecord {
 	return exchangeRecord{
-		IdentityLabel: e.IdentityLabel,
-		Method:        e.Method,
-		URL:           e.URL,
-		Status:        e.Status,
-		RequestBody:   e.RequestBody,
-		ResponseBody:  e.ResponseBody,
+		IdentityLabel:   e.IdentityLabel,
+		Method:          e.Method,
+		URL:             e.URL,
+		Status:          e.Status,
+		RequestBody:     e.RequestBody,
+		ResponseBody:    e.ResponseBody,
+		RequestHeaders:  toHeaderRecords(e.RequestHeaders),
+		ResponseHeaders: toHeaderRecords(e.ResponseHeaders),
 	}
 }
 
 // DumpExchanges writes exchanges in the Recorder.Export format: a
-// JSON list of objects with only the Exchange fields — no headers,
-// no cookies, no auth material.
+// JSON list of objects with the Exchange fields. Header records
+// are written only when present on the Exchange, re-sanitised so
+// no non-allowlisted value can be exported; cookies and auth
+// material are never written.
 func DumpExchanges(exchanges []models.Exchange, path string) error {
 	records := make([]exchangeRecord, 0, len(exchanges))
 	for _, e := range exchanges {
@@ -242,14 +311,111 @@ func recordToExchange(item map[string]any) (models.Exchange, bool) {
 	if !ok {
 		return models.Exchange{}, false
 	}
+	reqHeaders, ok := parseHeaderRecords(item, "request_headers")
+	if !ok {
+		return models.Exchange{}, false
+	}
+	respHeaders, ok := parseHeaderRecords(item, "response_headers")
+	if !ok {
+		return models.Exchange{}, false
+	}
 	return models.Exchange{
-		IdentityLabel: label,
-		Method:        method,
-		URL:           url,
-		Status:        status,
-		RequestBody:   reqBody,
-		ResponseBody:  respBody,
+		IdentityLabel:   label,
+		Method:          method,
+		URL:             url,
+		Status:          status,
+		RequestBody:     reqBody,
+		ResponseBody:    respBody,
+		RequestHeaders:  reqHeaders,
+		ResponseHeaders: respHeaders,
 	}, true
+}
+
+// parseHeaderRecords reads one optional header-record list.
+// Absent means not captured (nil, ok). A present but
+// malformed list rejects the record. Values are sanitised
+// on load, so a foreign export carrying a secret value for
+// a non-allowlisted header loses it here.
+func parseHeaderRecords(item map[string]any, field string) ([]models.HeaderRecord, bool) {
+	raw, present := item[field]
+	if !present || raw == nil {
+		return nil, true
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]models.HeaderRecord, 0, len(list))
+	for _, entry := range list {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		name, ok := m["name"].(string)
+		if !ok || name == "" {
+			return nil, false
+		}
+		presentFlag, _ := m["present"].(bool)
+		value, _ := m["value"].(string)
+		cookies, ok := parseCookieRecords(m)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, models.HeaderRecord{
+			Name: name, Present: presentFlag, Value: value, Cookies: cookies,
+		})
+	}
+	return SanitizeHeaders(out), true
+}
+
+// parseCookieRecords reads the optional cookie-flags list
+// of one header record. Only the known boolean/category
+// fields are read — a foreign "name"/"value" field inside
+// a cookie entry is ignored here and can never re-export.
+// A present but malformed list rejects the record.
+// Sanitisation (SanitizeHeaders, called by the caller)
+// then drops flags on non-set-cookie records and coerces
+// SameSite to a category.
+func parseCookieRecords(m map[string]any) ([]models.CookieFlags, bool) {
+	raw, present := m["cookies"]
+	if !present || raw == nil {
+		return nil, true
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]models.CookieFlags, 0, len(list))
+	for _, entry := range list {
+		cm, ok := entry.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		var flags models.CookieFlags
+		for field, dst := range map[string]*bool{
+			"session_like": &flags.SessionLike,
+			"secure":       &flags.Secure,
+			"httponly":     &flags.HTTPOnly,
+			"path_present": &flags.PathPresent,
+		} {
+			if v, present := cm[field]; present {
+				b, ok := v.(bool)
+				if !ok {
+					return nil, false
+				}
+				*dst = b
+			}
+		}
+		if v, present := cm["samesite"]; present {
+			sv, ok := v.(string)
+			if !ok {
+				return nil, false
+			}
+			flags.SameSite = sv
+		}
+		out = append(out, flags)
+	}
+	return out, true
 }
 
 // numberToInt converts a JSON number (decoded with UseNumber) to an
@@ -283,6 +449,15 @@ func numberToInt(v any) (int, bool) {
 // Returns an error when the file is not a HAR document with a
 // log.entries list, or when a base64 body cannot be decoded.
 func LoadHar(path, identityLabel string) ([]models.Exchange, error) {
+	return LoadHarWithHeaders(path, identityLabel, false)
+}
+
+// LoadHarWithHeaders is LoadHar with opt-in header capture:
+// when captureHeaders is true, sanitised header records
+// (names + presence, allowlisted values only) are imported
+// from the capture; secret values are dropped by
+// SanitizeHeaders and never reach the Exchange.
+func LoadHarWithHeaders(path, identityLabel string, captureHeaders bool) ([]models.Exchange, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -311,7 +486,7 @@ func LoadHar(path, identityLabel string) ([]models.Exchange, error) {
 		if !ok {
 			continue
 		}
-		exchange, ok, err := harEntryToExchange(entryMap, identityLabel, path)
+		exchange, ok, err := harEntryToExchange(entryMap, identityLabel, path, captureHeaders)
 		if err != nil {
 			return nil, err
 		}
@@ -327,7 +502,7 @@ func LoadHar(path, identityLabel string) ([]models.Exchange, error) {
 // The second return value is false for entries to skip (missing
 // method, URL or integer status); err is non-nil only for an
 // undecodable base64 response body.
-func harEntryToExchange(entry map[string]any, identityLabel, path string) (models.Exchange, bool, error) {
+func harEntryToExchange(entry map[string]any, identityLabel, path string, captureHeaders bool) (models.Exchange, bool, error) {
 	request, ok := entry["request"].(map[string]any)
 	if !ok {
 		return models.Exchange{}, false, nil
@@ -363,14 +538,19 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string) (model
 			}
 		}
 	}
-	return models.Exchange{
+	exchange := models.Exchange{
 		IdentityLabel: identityLabel,
 		Method:        method,
 		URL:           url,
 		Status:        status,
 		RequestBody:   requestBody,
 		ResponseBody:  responseBody,
-	}, true, nil
+	}
+	if captureHeaders {
+		exchange.RequestHeaders = harHeaders(request["headers"])
+		exchange.ResponseHeaders = harHeaders(response["headers"])
+	}
+	return exchange, true, nil
 }
 
 func sortedKeys(m map[string]string) []string {

@@ -1,0 +1,96 @@
+{
+    "cases": [
+        {
+            "expected": "signal",
+            "expected_verdict": "chained_disclosure_served",
+            "id": "synthetic-bola-served-ledger",
+            "module": "chainleak",
+            "note": "Construction intent, labelled before running signals: mara was disclosed a ledger entry ID, jonas (never disclosed it) used it and was served the private note. Suspicious shape requiring verification, not a proven vulnerability.",
+            "subject": "/harbor/api/ledger-entries/{id}"
+        },
+        {
+            "expected": "quiet",
+            "id": "synthetic-bola-refused-sealed-note",
+            "module": "chainleak",
+            "note": "Construction intent, labelled before running signals: mara was disclosed a sealed-note ID, jonas used it and was refused 403; the check held.",
+            "subject": "/harbor/api/sealed-notes/{id}"
+        },
+        {
+            "expected": "quiet",
+            "id": "synthetic-public-catalogue-ferries",
+            "module": "fieldvis",
+            "note": "Construction intent, labelled before running signals: public ferry catalogue, identical non-sensitive fields served to both identities.",
+            "subject": "GET /harbor/api/catalogue/ferries"
+        },
+        {
+            "expected": "quiet",
+            "id": "synthetic-own-data-preferences",
+            "module": "fieldvis",
+            "note": "Construction intent, labelled before running signals: each caller received only their own preferences, uniform non-sensitive field set.",
+            "subject": "GET /harbor/api/me/preferences"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "recovery_enumeration_split",
+            "id": "synthetic-recovery-enumeration-split",
+            "module": "recovery",
+            "note": "Construction intent, labelled before running signals: account-recovery request answered 200 for mara and 404 for jonas on the same template, an account-existence oracle shape.",
+            "subject": "POST 127.0.0.1:4100/harbor/api/account-recovery/request"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "enumeration_walk",
+            "id": "synthetic-enumeration-walk-parcels",
+            "module": "enumeration",
+            "note": "Construction intent, labelled before running signals: jonas touched six consecutive parcel IDs, all served.",
+            "subject": "jonas /harbor/api/parcels/{id}"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "enumeration_spread",
+            "id": "synthetic-enumeration-spread-parcels",
+            "module": "enumeration",
+            "note": "Construction intent, labelled before running signals: mara touched five widely scattered parcel IDs, all served, with no sequential shape.",
+            "subject": "mara /harbor/api/parcels/{id}"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "signed_url_long_lived",
+            "id": "synthetic-signed-url-long",
+            "module": "signedurl",
+            "note": "Construction intent, labelled before running signals: presigned URL with proven 14-day lifetime (X-Amz-Expires=1209600), over the 7-day threshold.",
+            "subject": "GET https://vault-files.example.test"
+        },
+        {
+            "expected": "quiet",
+            "id": "synthetic-signed-url-short",
+            "module": "signedurl",
+            "note": "Construction intent, labelled before running signals: presigned URL with proven 10-minute lifetime (X-Amz-Expires=600), inventoried quiet.",
+            "subject": "GET https://receipt-files.example.test"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "webhook_metadata_callback_referenced",
+            "id": "synthetic-webhook-metadata-callback",
+            "module": "webhook",
+            "note": "Construction intent, labelled before running signals: webhook registration naming a cloud metadata callback destination, served 201.",
+            "subject": "POST http://127.0.0.1:4100/harbor/api/integrations/webhooks"
+        },
+        {
+            "expected": "signal",
+            "expected_verdict": "metadata_endpoint_referenced",
+            "id": "synthetic-ssrf-metadata-callback",
+            "module": "ssrf",
+            "note": "Construction intent, labelled before running signals: the same metadata callback_url is also an SSRF destination shape; both modules are expected to flag it.",
+            "subject": "POST http://127.0.0.1:4100/harbor/api/integrations/webhooks callback_url"
+        },
+        {
+            "expected": "quiet",
+            "id": "synthetic-webhook-external-callback",
+            "module": "webhook",
+            "note": "Construction intent, labelled before running signals: webhook registration naming an ordinary external partner callback, served 201; the feature shape, inventoried quiet by the webhook module.",
+            "subject": "POST http://127.0.0.1:4100/harbor/api/partner-hooks/register"
+        }
+    ],
+    "schema_version": 1
+}

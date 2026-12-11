@@ -148,7 +148,7 @@ func (e Entry) Detail() string {
 	}
 	switch e.Verdict {
 	case VerdictServed:
-		return fmt.Sprintf("%s: sensitive file (%s)%s served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: no headers are recorded and bodies are not inspected, so confirm the file content was disclosed and who may reach it live; fix if confirmed: remove the file from the web root or deny it at the server, and rotate anything it contained",
+		return fmt.Sprintf("%s: sensitive file (%s)%s served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module and bodies are not inspected, so confirm the file content was disclosed and who may reach it live; fix if confirmed: remove the file from the web root or deny it at the server, and rotate anything it contained",
 			subject, e.Kind, lower, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	case VerdictRefused:
 		return fmt.Sprintf("%s: sensitive file (%s)%s refused every recorded attempt (%s) — consistent with the file being denied or gated",
@@ -432,6 +432,8 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 	for _, seg := range segments {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			parts = append(parts, "{id}")
+		} else if models.IsTokenPathSegment(seg) {
+			parts = append(parts, "{redacted}")
 		} else {
 			parts = append(parts, url.PathEscape(seg))
 		}

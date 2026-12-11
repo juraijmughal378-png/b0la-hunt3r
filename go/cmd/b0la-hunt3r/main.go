@@ -9,7 +9,7 @@
 //	validate-config <file>     check an identities YAML file
 //	login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>
 //	                           log in every identity and write the identities file
-//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] <url> [...]
+//	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]
 //	                           log in, visit each URL as each identity, write one export per identity
 //	analyze <export.json> [...]  ownership map + access matrix +
 //	                           verdicts over recorded traffic
@@ -21,7 +21,7 @@
 //	                           passive JWT claim inventory per identity
 //	depgraph --spec <spec.json>
 //	                           producer -> consumer edges from the spec
-//	import-har <file.har> --as <label> --out <export.json>
+//	import-har <file.har> --as <label> --out <export.json> [--headers]
 //	                           convert a HAR capture into a Recorder export
 //	ids <export.json> [...]    identifier-format profile per endpoint family
 //	spec-security --spec <spec.json>
@@ -101,6 +101,40 @@
 //	recovery <export.json> [...]   account-recovery inventory:
 //	                           reset tokens in URL/response,
 //	                           enumeration splits (signals only)
+//	upload <export.json> [...]     upload inventory:
+//	                           executable/traversal/SVG
+//	                           uploads served (signals only)
+//	login-throttle <export.json> [...]  login-throttle
+//	                           inventory: failed logins with
+//	                           no throttle observed
+//	                           (signals only)
+//	ssrf <export.json> [...]       SSRF-surface inventory:
+//	                           destination parameters naming
+//	                           metadata/internal hosts
+//	                           (signals only)
+//	debugpath <export.json> [...]  debug/actuator-path
+//	                           inventory (signals only)
+//	xxe <export.json> [...]        XXE inventory: external
+//	                           entities served (signals only)
+//	cors-preflight <export.json> [...]  CORS preflight
+//	                           inventory (signals only)
+//	sensitive-file <export.json> [...]  sensitive-file
+//	                           inventory: .env/.git-style
+//	                           files served (signals only)
+//	cache-deception <export.json> [...]  cache-deception
+//	                           inventory: private pages with
+//	                           static suffixes (signals only)
+//	oauth <export.json> [...]      OAuth inventory: implicit
+//	                           flow, external redirect_uri,
+//	                           missing PKCE (signals only)
+//	jwt-alg <export.json> [...]    JWT header inventory:
+//	                           alg=none / injection-shaped
+//	                           kid served (signals only)
+//	host-inject <export.json> [...]  host-injection
+//	                           inventory (signals only)
+//	proto-pollution <export.json> [...]  prototype-pollution
+//	                           inventory: __proto__ keys
+//	                           served (signals only)
 //	safety-policy [--allow <host,host>] <export.json> [...]
 //	                           offline replay-safety audit:
 //	                           secrets in URLs, credentials
@@ -117,6 +151,56 @@
 //	                           score signals against seeded
 //	                           lab ground truth (precision,
 //	                           recall, F1; signals only)
+//	api-cost <export.json> [...]   API4 resource-consumption
+//	                           inventory: large pages,
+//	                           unpaginated lists, expensive
+//	                           GraphQL, large/repeated
+//	                           answers (signals only)
+//	webhook <export.json> [...]    webhook-trust inventory:
+//	                           callback destination
+//	                           category, unsigned-looking
+//	                           receivers (headers are not
+//	                           recorded), cross-identity
+//	                           registration (signals only)
+//	signed-url <export.json> [...] presigned-URL lifetime
+//	                           inventory: proven expiry
+//	                           lifetime, no-expiry links
+//	                           (signals only)
+//	header-policy <export.json> [...] cache/CORS +
+//	                           hardening posture + session-
+//	                           cookie flags from recorded
+//	                           headers (opt-in capture;
+//	                           absent judged only when
+//	                           captured; signals only)
+//	api-key-leak <export.json> [...] API-key/token
+//	                           leakage inventory: provider
+//	                           prefix shapes in URLs,
+//	                           bodies and error responses,
+//	                           cross-identity/public
+//	                           exposure by value hash
+//	                           (signals only)
+//	deserial <export.json> [...] unsafe-deserialization
+//	                           inventory: Java/PHP/.NET/
+//	                           YAML/pickle markers served
+//	                           (split from xxe; signals
+//	                           only)
+//	zombie-api <export.json> [...]  deprecated/zombie-API
+//	                           inventory: deprecation
+//	                           evidence, old versions still
+//	                           served, non-production hosts
+//	                           (signals only)
+//	business-flow <export.json> [...]  sensitive business-flow
+//	                           inventory: client-priced
+//	                           checkouts, negative
+//	                           quantities, repeated one-time
+//	                           flows, skipped steps
+//	                           (signals only)
+//	bench [--iterations N] [--spec <spec.json>] <export.json> [...]
+//	                           offline timing of the signals
+//	                           roll-up over recordings
+//	                           (total / per-iteration /
+//	                           per-exchange ms; counts
+//	                           deterministic, timing local)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -139,16 +223,21 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apicost"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apikeyleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bench"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bizflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
@@ -156,8 +245,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/headerpolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
@@ -165,6 +257,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
@@ -178,15 +271,18 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webhook"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/zombieapi"
 )
 
 // version mirrors b0la_hunt3r/__init__.py __version__.
@@ -293,6 +389,12 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdCacheDeception(argv[1:], stdout, stderr)
 		case "oauth":
 			return cmdOAuth(argv[1:], stdout, stderr)
+		case "jwt-alg":
+			return cmdJWTAlg(argv[1:], stdout, stderr)
+		case "host-inject":
+			return cmdHostInject(argv[1:], stdout, stderr)
+		case "proto-pollution":
+			return cmdProtoPollution(argv[1:], stdout, stderr)
 		case "safety-policy":
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
@@ -301,6 +403,24 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdProofContract(argv[1:], stdout, stderr)
 		case "calibrate":
 			return cmdCalibrate(argv[1:], stdout, stderr)
+		case "api-cost":
+			return cmdAPICost(argv[1:], stdout, stderr)
+		case "webhook":
+			return cmdWebhook(argv[1:], stdout, stderr)
+		case "signed-url":
+			return cmdSignedURL(argv[1:], stdout, stderr)
+		case "header-policy":
+			return cmdHeaderPolicy(argv[1:], stdout, stderr)
+		case "api-key-leak":
+			return cmdAPIKeyLeak(argv[1:], stdout, stderr)
+		case "deserial":
+			return cmdDeserial(argv[1:], stdout, stderr)
+		case "zombie-api":
+			return cmdZombieAPI(argv[1:], stdout, stderr)
+		case "business-flow":
+			return cmdBusinessFlow(argv[1:], stdout, stderr)
+		case "bench":
+			return cmdBench(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -335,13 +455,13 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r <target-url>                  scope-check a target")
 		fmt.Fprintln(stdout, "  b0la-hunt3r validate-config <file>        check an identities file")
 		fmt.Fprintln(stdout, "  b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>")
-		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] [--workers N] <url> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
 		fmt.Fprintln(stdout, "  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r jwt-claims <identities.yaml>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r depgraph --spec <spec.json>")
-		fmt.Fprintln(stdout, "  b0la-hunt3r import-har <file.har> --as <label> --out <export.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r ids <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r spec-security --spec <spec.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r auth-asym --spec <spec.json>")
@@ -365,20 +485,32 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r rebind <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r graphql <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r websocket <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r recovery <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r upload <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r login-throttle <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r ssrf <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r debugpath <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r xxe <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r cors-preflight <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r sensitive-file <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r cache-deception <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r oauth <export.json> [...]")
-	fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r recovery <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r upload <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r login-throttle <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r ssrf <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r debugpath <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r xxe <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r cors-preflight <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r sensitive-file <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r cache-deception <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r oauth <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r jwt-alg <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r host-inject <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r proto-pollution <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r api-cost <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webhook <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r signed-url <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r header-policy <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r api-key-leak <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r deserial <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r zombie-api <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r business-flow <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -572,7 +704,7 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 		for _, item := range flagged {
 			verdict := item.verdict
 			fmt.Fprintf(stdout, "  [%s] %s -> object %s (expected %s)\n", verdict.Verdict, verdict.IdentityLabel, verdict.ObjectID, verdict.Expected)
-			fmt.Fprintf(stdout, "      %s %s -> HTTP %d\n", item.exchange.Method, item.exchange.URL, item.exchange.Status)
+			fmt.Fprintf(stdout, "      %s %s -> HTTP %d\n", item.exchange.Method, models.RedactURL(item.exchange.URL), item.exchange.Status)
 			fmt.Fprintf(stdout, "      %s\n", verdict.Detail)
 		}
 	}
@@ -1909,7 +2041,6 @@ func cmdGraphql(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-
 // cmdWebsocket inventories the recorded WebSocket surface
 // (see internal/websocket). Recordings carry no headers, so
 // upgrade auth/Origin checks are not observable and never
@@ -1975,7 +2106,6 @@ func cmdRecovery(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-
 // cmdUpload inventories recorded file-upload surface
 // (see internal/upload). Signals only.
 func cmdUpload(argv []string, stdout, stderr io.Writer) int {
@@ -2038,7 +2168,6 @@ func cmdLoginThrottle(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-
 // cmdSSRF inventories recorded SSRF surface
 // (see internal/ssrf). Signals only.
 func cmdSSRF(argv []string, stdout, stderr io.Writer) int {
@@ -2069,7 +2198,6 @@ func cmdSSRF(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
-
 
 // cmdDebugpath inventories recorded traffic (see internal/debugpath).
 // Signals only.
@@ -2102,7 +2230,6 @@ func cmdDebugpath(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-
 // cmdXXE inventories recorded traffic (see internal/xxe).
 // Signals only.
 func cmdXXE(argv []string, stdout, stderr io.Writer) int {
@@ -2119,7 +2246,7 @@ func cmdXXE(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	found := xxe.Analyze(exchanges)
-	fmt.Fprintln(stdout, "XXE/deserialization marker inventory")
+	fmt.Fprintln(stdout, "XXE marker inventory")
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
 	fmt.Fprintf(stdout, "  marker endpoints: %d\n", len(found))
 	for _, e := range found {
@@ -2133,7 +2260,6 @@ func cmdXXE(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
-
 
 // cmdCorsPreflight inventories recorded traffic (see internal/corspreflight).
 // Signals only.
@@ -2166,7 +2292,6 @@ func cmdCorsPreflight(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-
 // cmdSensitiveFile inventories recorded traffic (see internal/sensitivefile).
 // Signals only.
 func cmdSensitiveFile(argv []string, stdout, stderr io.Writer) int {
@@ -2197,7 +2322,6 @@ func cmdSensitiveFile(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
 }
-
 
 // cmdCacheDeception inventories recorded traffic (see internal/cachedeception).
 // Signals only.
@@ -2230,7 +2354,6 @@ func cmdCacheDeception(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-
 // cmdOAuth inventories recorded OAuth/OIDC flows
 // (see internal/oauth). Signals only.
 func cmdOAuth(argv []string, stdout, stderr io.Writer) int {
@@ -2253,6 +2376,367 @@ func cmdOAuth(argv []string, stdout, stderr io.Writer) int {
 	for _, e := range found {
 		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
 			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdJWTAlg inventories recorded traffic (see internal/jwtalg).
+// Signals only.
+func cmdJWTAlg(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r jwt-alg <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := jwtalg.Analyze(exchanges)
+	fmt.Fprintln(stdout, "JWT algorithm inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  jwt endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdHostInject inventories recorded traffic (see internal/hostinject).
+// Signals only.
+func cmdHostInject(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r host-inject <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := hostinject.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Host-injection inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  host-injection shapes: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdProtoPollution inventories recorded traffic (see internal/protopollution).
+// Signals only.
+func cmdProtoPollution(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r proto-pollution <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := protopollution.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Prototype-pollution inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  proto-pollution shapes: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdAPICost inventories recorded traffic (see
+// internal/apicost). Signals only.
+func cmdAPICost(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r api-cost <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := apicost.Analyze(exchanges)
+	fmt.Fprintln(stdout, "API4 resource-consumption inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  costly shapes: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdWebhook inventories recorded traffic (see
+// internal/webhook). Signals only; signature headers are
+// not recorded.
+func cmdWebhook(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webhook <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webhook.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Webhook-trust inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webhook shapes: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSignedURL inventories recorded traffic (see
+// internal/signedurl). Signals only.
+func cmdSignedURL(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r signed-url <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := signedurl.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Presigned-URL lifetime inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  presigned URLs: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdHeaderPolicy judges recorded header policy (see
+// internal/headerpolicy): cache privacy, credentialed
+// CORS, hardening posture and session-cookie flags from
+// opt-in header records. Absent hardening headers are
+// judged only when capture was on; uncaptured exchanges
+// are counted unjudgeable, never claimed clean. Signals
+// only.
+func cmdHeaderPolicy(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r header-policy <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := headerpolicy.Analyze(exchanges)
+	cov := headerpolicy.CoverageOf(exchanges)
+	fmt.Fprintln(stdout, "Header-policy inventory (recorded header policy only)")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", cov.Scanned)
+	fmt.Fprintf(stdout, "  cache judged: %d, CORS judged: %d, hardening judged: %d, cookie judged: %d, frame CSP-only (unjudgeable): %d, unjudgeable (no header capture): %d\n",
+		cov.CacheJudged, cov.CORSJudged, cov.HardeningJudged,
+		cov.CookieJudged, cov.FrameCSPOnly, cov.Unjudgeable)
+	fmt.Fprintf(stdout, "  header-policy signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: no header-policy violation was visible in the recorded header values")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdAPIKeyLeak inventories key-shaped values in
+// recorded traffic (see internal/apikeyleak): provider
+// prefix shapes and labelled secret fields in URLs,
+// bodies and error responses, judged by value hash for
+// cross-identity and public exposure. Values are never
+// printed. Signals only.
+func cmdAPIKeyLeak(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r api-key-leak <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := apikeyleak.Analyze(exchanges)
+	fmt.Fprintln(stdout, "API-key leakage inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  key shapes: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdDeserial inventories unsafe-deserialization markers
+// in recorded traffic (see internal/deserial; split
+// from xxe in wave 7). Signals only.
+func cmdDeserial(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r deserial <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := deserial.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Deserialization marker inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  marker endpoints: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Endpoint, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdZombieAPI inventories deprecated/zombie APIs in
+// recorded traffic (see internal/zombieapi): deprecation
+// evidence, old versions still served, non-production
+// hosts. Signals only.
+func cmdZombieAPI(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r zombie-api <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := zombieapi.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Deprecated/zombie-API inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  zombie families: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			strings.Join(e.Methods, ","), e.Template, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdBusinessFlow inventories sensitive business flows
+// in recorded traffic (see internal/bizflow):
+// client-priced checkouts, negative quantities,
+// repeated one-time flows, skipped workflow steps.
+// Signals only.
+func cmdBusinessFlow(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r business-flow <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := bizflow.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Sensitive business-flow inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  business-flow signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Flow, e.Template, e.Verdict, strings.Join(e.Identities, ","), e.Hits)
 		fmt.Fprintf(stdout, "    %s\n", e.Detail())
 	}
 	if len(found) == 0 {
@@ -2304,8 +2788,11 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	found := safetypolicy.Analyze(exchanges, allowed)
+	scov := safetypolicy.CoverageOf(exchanges)
 	fmt.Fprintln(stdout, "Safety-policy audit (offline, recorded traffic only)")
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  credential-header presence judged: %d, unjudgeable (no header capture): %d\n",
+		scov.HeaderJudged, scov.Unjudgeable)
 	fmt.Fprintf(stdout, "  safety signals: %d\n", len(found))
 	byVerdict := map[string]int{}
 	for _, e := range found {
@@ -2313,6 +2800,7 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 	}
 	for _, verdict := range []string{
 		safetypolicy.VerdictCredentialCrossHost,
+		safetypolicy.VerdictCredentialHeader,
 		safetypolicy.VerdictSecretInURL,
 		safetypolicy.VerdictRedirectLeavesScope,
 		safetypolicy.VerdictDestructiveWrite,
@@ -2330,7 +2818,7 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "    %s\n", e.Detail())
 	}
 	if len(found) == 0 {
-		fmt.Fprintln(stdout, "  none: no replay-safety hazard was visible in the recordings (headers are not recorded, so header credential forwarding is not observable)")
+		fmt.Fprintln(stdout, "  none: no replay-safety hazard was visible in the recordings (header values are never recorded; credential-header forwarding is judged by presence only, and only with header capture)")
 	}
 	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
 	return 0
@@ -2508,14 +2996,28 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			Subject string `json:"subject"`
 			Loud    bool   `json:"loud"`
 		}
-		seen := map[jsonSignal]bool{}
+		// Dedupe on the full signal, Detail included:
+		// two signals can share module, verdict, subject
+		// and loudness yet differ in Detail (secondpath
+		// reports one signal per object reached through
+		// the same route). Deduping on the printed fields
+		// alone silently dropped 7 of 11 secondpath
+		// signals from the crAPI JSON (2026-12-11) while
+		// the text roll-up listed all 34. The output
+		// schema is unchanged.
+		type dedupeKey struct {
+			jsonSignal
+			Detail string
+		}
+		seen := map[dedupeKey]bool{}
 		outSignals := []jsonSignal{}
 		for _, signal := range found {
 			item := jsonSignal{Module: signal.Module, Verdict: signal.Verdict, Subject: signal.Subject, Loud: signal.Loud}
-			if seen[item] {
+			key := dedupeKey{item, signal.Detail}
+			if seen[key] {
 				continue
 			}
-			seen[item] = true
+			seen[key] = true
 			outSignals = append(outSignals, item)
 		}
 		encoded, err := json.MarshalIndent(map[string]any{
@@ -2668,6 +3170,44 @@ func cmdCalibrate(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// cmdBench times the unified signal roll-up offline over
+// recorded exports (see internal/bench): N iterations over
+// the same exchanges, reporting total, per-iteration and
+// per-exchange milliseconds. Counts are deterministic;
+// timing is local to this machine and run. File loading is
+// not timed. Exit 0 on success, 2 on usage/read errors.
+func cmdBench(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]"
+	args, err := bench.ParseArgs(argv)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	exchanges := loadExports(args.Exports, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	var spec map[string]any
+	if args.SpecPath != "" {
+		spec = loadSpec(args.SpecPath, stderr)
+		if spec == nil {
+			return 2
+		}
+	}
+	result, err := bench.Run(exchanges, spec, args.Iterations, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	fmt.Fprint(stdout, result.Text())
+	return 0
+}
+
 func formatMetric(value *float64) string {
 	if value == nil {
 		return "n/a"
@@ -2811,8 +3351,8 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 // --workers N parallelises the crawl within each identity (default
 // 1, sequential); identities already run concurrently.
 func cmdRecord(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] <url> [...]"
-	flowsPath, credsPath, outDir, seedsFile, urls, workers, ok := parseRecordFlags(argv, usage, stderr)
+	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]"
+	flowsPath, credsPath, outDir, seedsFile, urls, workers, headers, ok := parseRecordFlags(argv, usage, stderr)
 	if !ok {
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -2838,6 +3378,7 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	crawler := crawl.NewCrawler(nil, scope.DefaultScope(), manager)
+	crawler.SetHeaderCapture(headers)
 	recorded, err := crawler.RecordAllParallel(urls, workers)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: record failed: %v\n", err)
@@ -2861,7 +3402,7 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 // parseRecordFlags extracts the --flows/--creds/--out-dir/--seeds-file
 // flags and the positional seed URLs; it prints a usage line and
 // returns false on any problem.
-func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir, seedsFile string, urls []string, workers int, ok bool) {
+func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir, seedsFile string, urls []string, workers int, headers bool, ok bool) {
 	workers = 1
 	for i := 0; i < len(argv); i++ {
 		var dst *string
@@ -2874,39 +3415,42 @@ func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, cre
 			dst = &outDir
 		case "--seeds-file":
 			dst = &seedsFile
+		case "--headers":
+			headers = true
+			continue
 		case "--workers":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
-				return "", "", "", "", nil, 0, false
+				return "", "", "", "", nil, 0, false, false
 			}
 			i++
 			n, err := strconv.Atoi(argv[i])
 			if err != nil || n < 1 {
 				fmt.Fprintln(stderr, usage)
-				return "", "", "", "", nil, 0, false
+				return "", "", "", "", nil, 0, false, false
 			}
 			workers = n
 			continue
 		default:
 			if strings.HasPrefix(argv[i], "-") {
 				fmt.Fprintln(stderr, usage)
-				return "", "", "", "", nil, 0, false
+				return "", "", "", "", nil, 0, false, false
 			}
 			urls = append(urls, argv[i])
 			continue
 		}
 		if i+1 >= len(argv) {
 			fmt.Fprintln(stderr, usage)
-			return "", "", "", "", nil, 0, false
+			return "", "", "", "", nil, 0, false, false
 		}
 		i++
 		*dst = argv[i]
 	}
 	if flows == "" || creds == "" || outDir == "" {
 		fmt.Fprintln(stderr, usage)
-		return "", "", "", "", nil, 0, false
+		return "", "", "", "", nil, 0, false, false
 	}
-	return flows, creds, outDir, seedsFile, urls, workers, true
+	return flows, creds, outDir, seedsFile, urls, workers, headers, true
 }
 
 // loadSeedsFile reads seed URLs from a file: one URL per line,
@@ -2989,35 +3533,38 @@ func writeIdentitiesFile(ids []models.Identity, path string) error {
 // capture's headers and cookies are dropped, never stored.
 func cmdImportHar(argv []string, stdout, stderr io.Writer) int {
 	var file, label, out string
+	var headers bool
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
+		case "--headers":
+			headers = true
 		case "--as":
 			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json>")
+				fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]")
 				return 2
 			}
 			i++
 			label = argv[i]
 		case "--out":
 			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json>")
+				fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]")
 				return 2
 			}
 			i++
 			out = argv[i]
 		default:
 			if strings.HasPrefix(argv[i], "-") || file != "" {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json>")
+				fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]")
 				return 2
 			}
 			file = argv[i]
 		}
 	}
 	if file == "" || label == "" || out == "" {
-		fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json>")
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]")
 		return 2
 	}
-	exchanges, err := recorder.LoadHar(file, label)
+	exchanges, err := recorder.LoadHarWithHeaders(file, label, headers)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: cannot import HAR %s: %v\n", file, err)
 		return 2
@@ -3027,7 +3574,11 @@ func cmdImportHar(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	fmt.Fprintf(stdout, "Imported %d exchanges from %s as '%s' -> %s\n", len(exchanges), file, label, out)
-	fmt.Fprintln(stdout, "  (headers and cookies from the capture were dropped, not stored)")
+	if headers {
+		fmt.Fprintln(stdout, "  (header names/presence and allowlisted policy values stored; secret values and cookies dropped)")
+	} else {
+		fmt.Fprintln(stdout, "  (headers and cookies from the capture were dropped, not stored)")
+	}
 	return 0
 }
 

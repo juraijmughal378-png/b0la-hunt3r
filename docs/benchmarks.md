@@ -1,0 +1,103 @@
+# Benchmarks
+
+Offline timing of the unified signals roll-up
+(`bench` subcommand) over recorded exports. File
+loading is not timed; each iteration re-runs the full
+roll-up over the same exchanges.
+
+**Machine-local caveat:** these numbers were measured
+on one development VM (Linux x86_64, 4 vCPUs,
+2026-12-10) and will differ on other hardware, under
+load, and between runs. The counts (iterations,
+exchanges, signals, loud) are deterministic; the
+milliseconds are not a performance claim or a
+comparison against any other tool. Reproduce before
+quoting.
+
+## Results (2026-12-10, wave 3)
+
+Largest available input is the crAPI lab recording pair
+(25 + 25 = 50 exchanges); the bundled example exports
+are all ≤ 14 exchanges.
+
+| Input | Exchanges | Signals/iter | ms/iteration | ms/exchange |
+|---|---:|---:|---:|---:|
+| crAPI recordings + spec | 50 | 29 (5 loud) | 25.695 / 24.254 (two runs) | 0.514 / 0.485 |
+| crAPI recordings, no spec | 50 | 29 (5 loud) | 21.891 | 0.438 |
+| Juice Shop recordings | 10 | 3 (1 loud) | 1.529 | 0.153 |
+| `examples/sample-export.json` | 9 | 1 (1 loud) | 0.779 | 0.087 |
+
+100 iterations each. Note the signal count is the raw
+roll-up count; `signals --json` deduplicates identical
+(module, verdict, subject, loud) entries, which is why
+the crAPI calibration snapshot holds 22 entries for the
+same recordings. Signals are not findings.
+
+## Profile + optimisation (2026-12-10, wave 4)
+
+`go test ./internal/signals/ -bench CollectCrAPI
+-cpuprofile` over the crAPI recordings: the top module
+hotspot was jwtalg (~15% cumulative, its candidate-token
+regex scanning every URL and body; `jsonx.Parse` was
+~36% across all modules). The regex now skips sources
+that cannot match it (under 12 bytes, or fewer than two
+dots — exact, same tokens found). Bench command, crAPI
+50 exchanges, 100 iterations, before/after interleaved
+in one session: 0.418/0.401 → 0.371/0.375 ms/exchange;
+with `--spec` 0.483 before, 0.457 after. Machine-local,
+same caveat as above.
+
+## Reproduce
+
+Recordings are gitignored and stay local, so the lab
+rows need a provisioned lab (see
+[`../labs/README.md`](../labs/README.md)). The example
+row runs on a fresh clone:
+
+```bash
+cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r && cd ..
+
+/tmp/b0la-hunt3r bench --iterations 100 \
+  --spec labs/specs/crapi-openapi-spec.json \
+  labs/recordings/crapi-alice.har.json \
+  labs/recordings/crapi-bob.har.json
+
+/tmp/b0la-hunt3r bench --iterations 100 \
+  labs/recordings/juice-alice.har.json \
+  labs/recordings/juice-bob.har.json
+
+/tmp/b0la-hunt3r bench --iterations 100 examples/sample-export.json
+```
+
+Per-module Go benchmarks (`go test -bench .` in
+`go/internal/<module>`) cover the individual
+inventories; this page covers the end-to-end roll-up
+an operator actually waits for.
+
+## Large-input stress (2026-12-10, wave 7)
+
+The lab recordings are small (≤ 50 exchanges), so
+large-recording behaviour is pinned synthetically:
+`TestCollectLargeInputStress` builds 10,000
+deterministic synthetic exchanges (two identities, 25
+endpoint families, JSON bodies with IDs) and runs the
+full signals roll-up. Observed on this VM:
+**≈1.4–1.7 s total, ≈0.14–0.17 ms/exchange**, 10,051
+signals, deterministic across runs. The test asserts
+only a generous 30 s bound — it exists to catch
+quadratic blowups (a per-exchange scan over all
+previous exchanges), not to pin a performance figure;
+the same machine-local caveat applies. Reproduce:
+
+```bash
+cd go
+go test ./internal/signals/ -run TestCollectLargeInputStress -v
+go test ./internal/signals/ -bench Collect10k -run '^$'
+# BenchmarkCollect10k-4   3   ~1.94e9 ns/op (machine-local)
+```
+
+Per-module benchmarks for the wave-7 modules
+(1,000 exchanges, 100 iterations, machine-local):
+`apikeyleak` ≈11.0 ms/op (after an exact literal-hint
+prefilter; ≈24.8 ms/op before it), `deserial`
+≈10.4 ms/op.

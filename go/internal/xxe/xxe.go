@@ -1,81 +1,66 @@
-// Package xxe is the XXE and unsafe-deserialization
-// surface inventory over recorded traffic: the request
-// bodies that hand the server a document or object graph
-// to reconstruct.
+// Package xxe is the XXE surface inventory over
+// recorded traffic: request bodies that hand the server
+// an XML document with an external reference to resolve.
 //
-// Two families ride in recorded request bodies. The first
-// is XML with an external reference: a DOCTYPE declaring
-// an ENTITY (plain or parameter, %name) with a SYSTEM or
-// PUBLIC identifier, or a DOCTYPE naming an external DTD
-// subset — the shapes that make a parser fetch a file or
-// URL the sender chose (XXE) when DTD processing is on.
-// The second is a serialized object in a format whose
-// decoder rebuilds arbitrary types: Java serialization
-// (base64 rO0AB…, hex aced0005…, or the raw AC ED 00 05
-// magic), a PHP serialized object (O:<len>:"…"), .NET
-// BinaryFormatter (its base64 AAEAAAD/////… header, the
-// raw/hex header bytes, or its fully qualified type
-// name), a YAML !!python/object tag (including the
-// /apply and /new forms), and a Python pickle — raw
-// protocol-0 text with a strong opcode prefix, raw
-// protocol 2–5 bytes, or a contiguous base64-ish token
-// that decodes to a protocol 0–5 pickle stream ending in
-// the STOP opcode. One percent-decoding pass is tried as
-// well as the body as recorded, so a form-encoded XML or
-// serialized field is not invisible merely for being
-// encoded.
+// A marker is XML with a DOCTYPE declaring an ENTITY
+// (plain or parameter, %name) with a SYSTEM or PUBLIC
+// identifier, or a DOCTYPE naming an external DTD
+// subset — the shapes that make a parser fetch a file
+// or URL the sender chose (XXE) when DTD processing is
+// on. One percent-decoding pass is tried as well as the
+// body as recorded, so a form-encoded XML field is not
+// invisible merely for being encoded.
+//
+// Split note (2026-12-10, wave 7): this module
+// previously also carried the unsafe-deserialization
+// markers (Java/PHP/.NET/YAML/pickle). Those moved to
+// internal/deserial with their own verdict family, CLI
+// command and remediation — XML external-reference
+// resolution and native object reconstruction are
+// different parsers with different fixes. Detection of
+// the XML shapes here is unchanged.
 //
 // Entries are grouped by (method, endpoint template,
-// marker kind) — the endpoint is scheme://host/path with
-// numeric and UUID path segments folded to {id} and the
-// query string and userinfo stripped; a recording without
-// a host templates to its path alone — and judged,
-// loudest first:
+// marker kind) — the endpoint is scheme://host/path
+// with numeric and UUID path segments folded to {id}
+// and the query string and userinfo stripped; a
+// recording without a host templates to its path alone
+// — and judged, loudest first:
 //
 //   - external_entity_served: an external entity or
-//     external DTD declaration (DOCTYPE ENTITY SYSTEM /
-//     PUBLIC) was served 2xx at least once.
-//   - deserialization_marker_served: a deserialization
-//     marker was served 2xx at least once.
-//   - marker_inconclusive: no 2xx serve and not only 4xx
-//     refusals (3xx, 5xx, status 0, a refusal mixed with
-//     another failure, …) — cannot be judged from the
-//     recording alone.
-//   - marker_refused: every recorded attempt was refused
-//     with a 4xx — consistent with the marker being
-//     rejected, still inventoried.
+//     external DTD declaration was served 2xx at least
+//     once.
+//   - marker_inconclusive: no 2xx serve and not only
+//     4xx refusals (3xx, 5xx, status 0, a refusal mixed
+//     with another failure, …) — cannot be judged from
+//     the recording alone.
+//   - marker_refused: every recorded attempt was
+//     refused with a 4xx — consistent with the marker
+//     being rejected, still inventoried.
 //
-// A verdict is a signal, never a finding. models.Exchange
-// records no headers, so there is no Content-Type to show
-// which parser, if any, the body reached; a 2xx does not
-// prove the entity was resolved or the object
-// deserialized (the server may store, ignore or
-// field-reject the body and still answer 200), and a 4xx
-// may be unrelated validation. Confirmation needs a live
-// probe; the oracle — never this inventory — decides.
+// A verdict is a signal, never a finding. Content-Type
+// is not judged here, so nothing shows which parser, if
+// any, the body reached; a 2xx does not prove the
+// entity was resolved (the server may store, ignore or
+// field-reject the body and still answer 200), and a
+// 4xx may be unrelated validation. Confirmation needs a
+// live probe; the oracle — never this inventory —
+// decides.
 //
 // Limits, stated plainly: internal ENTITY declarations
 // alone and bare entity references (&name;) are not
-// inventoried — only external SYSTEM/PUBLIC declarations
-// are — so internal-entity expansion (billion laughs) is
-// out of scope here. Pickle detection is deliberately
-// conservative ("safely detectable"): a base64-ish token
-// must decode whole to a recognised pickle header ending
-// in STOP, so a pickle split across lines, truncated, or
-// nested inside another encoding is missed rather than
-// guessed at. Java hex must carry the full aced0005
-// magic-and-version at a token boundary, not a bare aced
-// substring inside a longer hex value. Benign XML, JSON
-// and YAML without these markers are ignored.
+// inventoried — only external SYSTEM/PUBLIC
+// declarations are — so internal-entity expansion
+// (billion laughs) is out of scope here. Benign XML
+// without these markers is ignored.
 //
 // Guardrails: pure and offline, recorded exchanges only,
-// no network I/O, inputs never mutated, and bodies never
-// recorded — an entry keeps the marker kind only, never
-// any part of the body that carried it.
+// no network I/O, inputs never mutated, and bodies
+// never recorded — an entry keeps the marker kind only,
+// never any part of the body that carried it.
 package xxe
 
 import (
-	"encoding/base64"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -88,22 +73,16 @@ import (
 
 // Verdicts, in reporting (severity) order.
 const (
-	VerdictExternalEntityServed        = "external_entity_served"
-	VerdictDeserializationMarkerServed = "deserialization_marker_served"
-	VerdictMarkerInconclusive          = "marker_inconclusive"
-	VerdictMarkerRefused               = "marker_refused"
+	VerdictExternalEntityServed = "external_entity_served"
+	VerdictMarkerInconclusive   = "marker_inconclusive"
+	VerdictMarkerRefused        = "marker_refused"
 )
 
 // Marker kinds. These are all that is ever kept about a
 // body: which kind of marker it carried, never the body.
 const (
-	MarkerXMLExternalEntity     = "xml_external_entity"
-	MarkerXMLExternalDTD        = "xml_external_dtd"
-	MarkerJavaSerialized        = "java_serialized"
-	MarkerPHPSerializedObject   = "php_serialized_object"
-	MarkerDotNetBinaryFormatter = "dotnet_binary_formatter"
-	MarkerYAMLUnsafeTag         = "yaml_python_object_tag"
-	MarkerPythonPickle          = "python_pickle"
+	MarkerXMLExternalEntity = "xml_external_entity"
+	MarkerXMLExternalDTD    = "xml_external_dtd"
 )
 
 var (
@@ -121,45 +100,6 @@ var (
 	doctypeRe        = regexp.MustCompile(`(?i)<!DOCTYPE\s`)
 	externalEntityRe = regexp.MustCompile(`(?i)<!ENTITY\s+(?:%\s*)?\S+\s+(?:SYSTEM|PUBLIC)\s+\\?["']`)
 	externalDTDRe    = regexp.MustCompile(`(?i)<!DOCTYPE\s+\S+\s+(?:SYSTEM|PUBLIC)\s+\\?["']`)
-
-	// Java hex: the AC ED magic plus 00 05 stream version
-	// at a token boundary (a quote, '=', whitespace, …),
-	// so aced inside a longer hex identifier is ignored
-	// while a hex stream continuing past the magic counts.
-	javaHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])aced0005`)
-	// .NET BinaryFormatter header bytes in hex, likewise
-	// at a token boundary.
-	dotNetHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])0001000000ffffffff`)
-
-	// PHP serialized object: O:<class-name length>:"…",
-	// with the quote optionally JSON-escaped, at a token
-	// boundary so the tail of a longer word cannot match.
-	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])O:\d+:\\?"`)
-
-	// YAML unsafe construction tags: !!python/object and
-	// its /apply and /new forms, plus the expanded
-	// tag:yaml.org spelling. RE2 has no lookahead, so the
-	// following delimiter is consumed.
-	yamlTagRe = regexp.MustCompile(`(?:!!python/object(?:/(?:apply|new))?(?:$|[\s:\]\},])|!<tag:yaml\.org,2002:python/object(?:/(?:apply|new))?(?::[^>\s]+)?>)`)
-
-	// Pickle protocol 0 in raw text: only strong opcode
-	// prefixes (dict/list memo, GLOBAL of a module whose
-	// reconstruction is the classic payload shape, INST),
-	// with real or JSON-escaped newlines.
-	pickleTextRe = regexp.MustCompile(`(?:^|[\s"':=(\[{,;])(?:\(dp\d+|\(lp\d+|c(?:__builtin__|__main__|builtins|posix|os|subprocess)(?:\n|\\n)|\(i[\w.]+(?:\n|\\n)[\w]+(?:\n|\\n))`)
-
-	// Contiguous base64-ish tokens (standard or URL-safe
-	// alphabet) long enough to hold a pickle stream.
-	base64TokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]{12,}`)
-)
-
-// Raw magic/header bytes as they appear in a recorded
-// body string.
-const (
-	javaRawMagic    = "\xac\xed\x00\x05"
-	dotNetRawHeader = "\x00\x01\x00\x00\x00\xff\xff\xff\xff"
-	dotNetTypeName  = "System.Runtime.Serialization.Formatters.Binary.BinaryFormatter"
-	maxBase64Token  = 1 << 20 // decode cap; longer tokens are not guessed at
 )
 
 // Entry is one (method, endpoint template, marker kind)
@@ -187,9 +127,6 @@ func (e Entry) Detail() string {
 	case VerdictExternalEntityServed:
 		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the external reference was resolved; confirm live whether the parser fetches it; fix if confirmed: disable DTD processing and external entities in the XML parser",
 			where, seen)
-	case VerdictDeserializationMarkerServed:
-		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the server deserialized it; confirm live whether the format reaches a decoder; fix if confirmed: do not deserialize untrusted input — use a data-only format, or sign and allowlist types",
-			where, seen)
 	case VerdictMarkerRefused:
 		return fmt.Sprintf("%s and every recorded attempt was refused 4xx (%s) — consistent with the marker being rejected",
 			where, seen)
@@ -207,11 +144,12 @@ func joinStatuses(statuses []int) string {
 	return strings.Join(parts, ", ")
 }
 
-// Analyze inventories XXE/deserialization markers in the
-// recorded request bodies, loudest verdict first, then
-// method, endpoint and marker order. Response bodies are
-// not read: a marker the server sent is not a surface the
-// client can reach.
+// Analyze inventories XXE markers in the recorded
+// request bodies, loudest verdict first, then method,
+// endpoint and marker order. Response bodies are not
+// read: a marker the server sent is not a surface the
+// client can reach. Deserialization markers are
+// internal/deserial's axis, not this module's.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type entryAgg struct {
 		entry      Entry
@@ -252,10 +190,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		entry.Identities = sortedKeys(agg.identities)
 		entry.Statuses = sortedStatuses(agg.statuses)
 		switch {
-		case agg.served && isXMLMarker(entry.Marker):
-			entry.Verdict = VerdictExternalEntityServed
 		case agg.served:
-			entry.Verdict = VerdictDeserializationMarkerServed
+			entry.Verdict = VerdictExternalEntityServed
 		case onlyRefused(entry.Statuses):
 			entry.Verdict = VerdictMarkerRefused
 		default:
@@ -282,17 +218,11 @@ func rank(verdict string) int {
 	switch verdict {
 	case VerdictExternalEntityServed:
 		return 0
-	case VerdictDeserializationMarkerServed:
-		return 1
 	case VerdictMarkerInconclusive:
-		return 2
+		return 1
 	default: // VerdictMarkerRefused
-		return 3
+		return 2
 	}
-}
-
-func isXMLMarker(marker string) bool {
-	return marker == MarkerXMLExternalEntity || marker == MarkerXMLExternalDTD
 }
 
 // onlyRefused reports whether every status is a 4xx
@@ -311,9 +241,9 @@ func onlyRefused(statuses []int) bool {
 }
 
 // detectMarkers returns the marker kinds present in one
-// request body, in a fixed order, each at most once. The
-// body as recorded and one percent-decoded pass are both
-// read; the body itself is never retained.
+// request body, in a fixed order, each at most once.
+// The body as recorded and one percent-decoded pass are
+// both read; the body itself is never retained.
 func detectMarkers(body string) []string {
 	if body == "" {
 		return nil
@@ -321,11 +251,6 @@ func detectMarkers(body string) []string {
 	found := map[string]bool{}
 	scanBody(body, found)
 	if strings.Contains(body, "%") {
-		// Both decodings are tried and unioned with the body
-		// as recorded: PathUnescape preserves '+', so a
-		// base64 field is not corrupted by decoding a
-		// neighbouring field, while QueryUnescape reads a
-		// form-encoded field's '+' as the space it encodes.
 		for _, unescape := range []func(string) (string, error){
 			url.PathUnescape, url.QueryUnescape,
 		} {
@@ -338,11 +263,6 @@ func detectMarkers(body string) []string {
 	for _, marker := range []string{
 		MarkerXMLExternalEntity,
 		MarkerXMLExternalDTD,
-		MarkerJavaSerialized,
-		MarkerPHPSerializedObject,
-		MarkerDotNetBinaryFormatter,
-		MarkerYAMLUnsafeTag,
-		MarkerPythonPickle,
 	} {
 		if found[marker] {
 			out = append(out, marker)
@@ -361,127 +281,16 @@ func scanBody(body string, found map[string]bool) {
 			found[MarkerXMLExternalDTD] = true
 		}
 	}
-	if strings.Contains(body, "rO0AB") ||
-		strings.Contains(body, javaRawMagic) ||
-		javaHexRe.MatchString(body) {
-		found[MarkerJavaSerialized] = true
-	}
-	if phpObjectRe.MatchString(body) {
-		found[MarkerPHPSerializedObject] = true
-	}
-	if strings.Contains(body, "AAEAAAD/////") ||
-		strings.Contains(body, "AAEAAAD_____") ||
-		strings.Contains(body, dotNetRawHeader) ||
-		strings.Contains(body, dotNetTypeName) ||
-		dotNetHexRe.MatchString(body) {
-		found[MarkerDotNetBinaryFormatter] = true
-	}
-	if yamlTagRe.MatchString(body) {
-		found[MarkerYAMLUnsafeTag] = true
-	}
-	if pickleTextRe.MatchString(body) || hasRawPickle(body) || hasBase64Pickle(body) {
-		found[MarkerPythonPickle] = true
-	}
-}
-
-// hasRawPickle reports whether the body carries raw
-// protocol 2–5 pickle bytes: the 0x80 protocol byte, a
-// plausible first opcode, and a STOP opcode somewhere
-// after it. The protocol byte alone is common in binary
-// data; the opcode-and-STOP shape is what makes it a
-// pickle marker rather than a guess.
-func hasRawPickle(body string) bool {
-	for i := 0; i+2 < len(body); i++ {
-		if body[i] != 0x80 || body[i+1] < 2 || body[i+1] > 5 {
-			continue
-		}
-		if !isPickleOpcode(body[i+2]) {
-			continue
-		}
-		if strings.IndexByte(body[i+3:], '.') >= 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// hasBase64Pickle reports whether any contiguous
-// base64-ish token in the body decodes whole to a pickle
-// stream. Tokens are tried as recorded and, when they
-// carry URL-safe characters, translated; padding may be
-// present or omitted.
-func hasBase64Pickle(body string) bool {
-	for _, token := range base64TokenRe.FindAllString(body, -1) {
-		if len(token) > maxBase64Token {
-			continue
-		}
-		trimmed := strings.TrimRight(token, "=")
-		if strings.ContainsAny(trimmed, "-_") {
-			trimmed = strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
-		}
-		decoded, err := base64.RawStdEncoding.DecodeString(trimmed)
-		if err != nil {
-			continue
-		}
-		if isPickleStream(decoded) {
-			return true
-		}
-	}
-	return false
-}
-
-// isPickleStream reports whether decoded bytes are a
-// whole pickle stream: a protocol 2–5 header with a
-// plausible first opcode, or a protocol-0 strong prefix,
-// ending in the STOP opcode '.'.
-func isPickleStream(b []byte) bool {
-	if len(b) < 4 || b[len(b)-1] != '.' {
-		return false
-	}
-	if b[0] == 0x80 && b[1] >= 2 && b[1] <= 5 {
-		return isPickleOpcode(b[2])
-	}
-	s := string(b)
-	for _, prefix := range []string{
-		"(dp", "(lp",
-		"c__builtin__\n", "c__main__\n", "cbuiltins\n",
-		"cposix\n", "cos\n", "csubprocess\n",
-	} {
-		if strings.HasPrefix(s, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// isPickleOpcode reports whether a byte is a plausible
-// first opcode after a protocol header: FRAME (protocol
-// 4/5), GLOBAL, the empty-container opcodes, memo and
-// string/number/bool constructors, and the protocol 4/5
-// stack opcodes.
-func isPickleOpcode(op byte) bool {
-	switch op {
-	case 0x95, // FRAME
-		'c',           // GLOBAL
-		'}', ']', ')', // EMPTY_DICT / EMPTY_LIST / EMPTY_TUPLE
-		'q', 'r', // BINPUT / LONG_BINPUT
-		0x8c, 'X', 'T', 'U', 'S', // SHORT_BINUNICODE / BINUNICODE / BINSTRING / SHORT_BINSTRING / STRING
-		'N', 0x88, 0x89, // NONE / NEWTRUE / NEWFALSE
-		'K', 'M', 'J', 'G', 'F', 'I', 'L', // int/float constructors
-		0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94: // EMPTY_SET … MEMOIZE
-		return true
-	}
-	return false
 }
 
 // endpointTemplate renders scheme://host/path with
 // numeric and UUID segments folded to {id}. The query
 // string, fragment and any userinfo are stripped, so no
-// credential value can land in an entry; scheme and host
-// are lowercased and a trailing slash is dropped so
-// spellings of one endpoint group together. A recording
-// without a host templates to its path alone, and a
-// malformed URL to "/".
+// credential value can land in an entry; scheme and
+// host are lowercased and a trailing slash is dropped
+// so spellings of one endpoint group together. A
+// recording without a host templates to its path alone,
+// and a malformed URL to "/".
 func endpointTemplate(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -495,7 +304,7 @@ func endpointTemplate(rawURL string) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")

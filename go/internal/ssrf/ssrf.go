@@ -53,8 +53,8 @@
 //
 // A verdict is a signal, never a finding. The recording
 // cannot prove the server fetched the value (it may store,
-// validate, allowlist or ignore it), models.Exchange
-// records no headers, and offline analysis cannot see DNS
+// validate, allowlist or ignore it), headers are not
+// judged here, and offline analysis cannot see DNS
 // resolution, so a public hostname resolving to an internal
 // address, or a redirect chain landing on one, is invisible
 // here. Confirmation needs a live probe; the oracle — never
@@ -344,7 +344,7 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")

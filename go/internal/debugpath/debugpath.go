@@ -141,7 +141,7 @@ func (e Entry) Detail() string {
 	subject := strings.TrimSpace(e.Method + " " + e.Endpoint)
 	switch e.Verdict {
 	case VerdictServed:
-		return fmt.Sprintf("%s: debug/info surface (%s) served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: no headers are recorded and bodies are not inspected, so confirm what it discloses and who may reach it live; fix if confirmed: disable it outside development or gate it behind an operator role and network controls",
+		return fmt.Sprintf("%s: debug/info surface (%s) served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module and bodies are not inspected, so confirm what it discloses and who may reach it live; fix if confirmed: disable it outside development or gate it behind an operator role and network controls",
 			subject, e.Kind, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	case VerdictRefused:
 		return fmt.Sprintf("%s: debug/info surface (%s) refused every recorded attempt (%s) — consistent with an authentication/authorisation check being present",
@@ -314,7 +314,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +

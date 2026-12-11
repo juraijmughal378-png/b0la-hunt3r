@@ -1,0 +1,247 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// End-to-end CLI integration (wave 7, 2026-12-10): one
+// synthetic calibration export driven through the whole
+// offline operator workflow via the dispatch table —
+// signals in every report format, calibrate against the
+// synthetic truth, bench, header-policy and
+// proof-contract — asserting exit codes and the key
+// substrings an operator relies on. Dispatch (run) is
+// used rather than building the binary in-test: it is
+// the same code path main() exits through, without a
+// compiler dependency inside the test suite.
+func TestEndToEndSyntheticWorkflow(t *testing.T) {
+	export := "../../../labs/calibration/synthetic/synthetic-export.json"
+	truth := "../../../labs/calibration/synthetic/synthetic-truth.json"
+	signalsFile := "../../../labs/calibration/synthetic/synthetic-signals.json"
+
+	// signals (text): 25 exchanges, 9 signals, 6 loud.
+	code, out, errOut := runCLI("signals", export)
+	if code != 0 {
+		t.Fatalf("signals exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"Unified signal roll-up",
+		"exchanges scanned: 25",
+		"9 signal(s), 6 loud",
+		"chained_disclosure_served",
+		"signed_url_long_lived",
+		"signals are not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("signals output missing %q:\n%s", want, out)
+		}
+	}
+
+	// signals --json: schema_version 1, 9 entries,
+	// loud first, byte-identical to the committed
+	// synthetic snapshot the calibrate step scores.
+	code, out, errOut = runCLI("signals", "--json", export)
+	if code != 0 {
+		t.Fatalf("signals --json exit=%d stderr=%s", code, errOut)
+	}
+	var decoded struct {
+		SchemaVersion int `json:"schema_version"`
+		Signals       []struct {
+			Module  string `json:"module"`
+			Verdict string `json:"verdict"`
+			Loud    bool   `json:"loud"`
+		} `json:"signals"`
+	}
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("decode signals JSON: %v\n%s", err, out)
+	}
+	if decoded.SchemaVersion != 1 || len(decoded.Signals) != 9 ||
+		!decoded.Signals[0].Loud {
+		t.Fatalf("signals JSON = %+v", decoded)
+	}
+	snapshot, err := os.ReadFile(signalsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != string(snapshot) {
+		t.Fatalf("signals --json drifted from synthetic snapshot:\n%s", out)
+	}
+
+	// signals --md/--html/--sarif in one invocation.
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "report.md")
+	htmlPath := filepath.Join(dir, "report.html")
+	sarifPath := filepath.Join(dir, "report.sarif")
+	code, _, errOut = runCLI("signals",
+		"--md", mdPath, "--html", htmlPath, "--sarif", sarifPath, export)
+	if code != 0 {
+		t.Fatalf("signals reports exit=%d stderr=%s", code, errOut)
+	}
+	reports := map[string][]string{
+		mdPath: {
+			"# B0LA-HUNT3R access-control triage report",
+			"Signals are not findings",
+			"Exchanges scanned: 25",
+			"Signals: 9 (6 loud)",
+			"chained_disclosure_served",
+		},
+		htmlPath: {
+			"<!DOCTYPE html>",
+			"Signals are not findings",
+			`<a class="skip-link" href="#main">`,
+			`<main id="main" tabindex="-1">`,
+			"@media print{",
+			"chained_disclosure_served",
+		},
+		sarifPath: {
+			`"version": "2.1.0"`,
+			"chained_disclosure_served",
+		},
+	}
+	for path, wants := range reports {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		for _, want := range wants {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("%s missing %q:\n%s", path, want, data)
+			}
+		}
+		if strings.Contains(string(data), `"level": "error"`) {
+			t.Fatalf("%s maps a signal to SARIF error:\n%s", path, data)
+		}
+	}
+
+	// calibrate: synthetic truth scores perfect, with
+	// the one documented unlabelled signal.
+	code, out, errOut = runCLI("calibrate", truth, signalsFile)
+	if code != 0 {
+		t.Fatalf("calibrate exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"overall: TP 7, FP 0, FN 0, TN 5, precision 1.000, recall 1.000, F1 1.000",
+		"unlabelled signals: 2",
+		"signals are not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("calibrate output missing %q:\n%s", want, out)
+		}
+	}
+
+	// bench: deterministic counts, timing lines present
+	// (values are machine-local and never asserted).
+	code, out, errOut = runCLI("bench", "--iterations", "3", export)
+	if code != 0 {
+		t.Fatalf("bench exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"Signals roll-up benchmark",
+		"iterations: 3",
+		"exchanges per iteration: 25",
+		"signals per iteration: 9 (6 loud)",
+		"per exchange: ",
+		"Signals are not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("bench output missing %q:\n%s", want, out)
+		}
+	}
+
+	// header-policy over its fixture (the synthetic
+	// export carries no header capture; the fixture
+	// exercises the judged path).
+	code, out, errOut = runCLI("header-policy",
+		"../../../examples/headerpolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("header-policy exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"Header-policy inventory",
+		"header-policy signals: 5",
+		"private_response_public_cache",
+		"hsts_missing",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("header-policy output missing %q:\n%s", want, out)
+		}
+	}
+	// …and over the synthetic export: unjudgeable,
+	// never claimed clean or violating.
+	code, out, _ = runCLI("header-policy", export)
+	if code != 0 || !strings.Contains(out, "unjudgeable (no header capture): 25") ||
+		!strings.Contains(out, "header-policy signals: 0") {
+		t.Fatalf("header-policy synthetic exit=%d out=%s", code, out)
+	}
+
+	// proof-contract over the bundled example pack.
+	code, out, errOut = runCLI("proof-contract",
+		"../../../examples/proof-contract-example.json")
+	if code != 0 {
+		t.Fatalf("proof-contract exit=%d stderr=%s out=%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"Proof contract validation (offline, no replay)",
+		"schema_version: 1",
+		"valid: pack meets the evidence-pack contract",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("proof-contract output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestSignalsJSONMatchesTextCount pins the 2026-12-11
+// fix: `signals --json` deduped on the printed fields
+// alone, silently dropping 7 of the 11 secondpath
+// signals from the crAPI JSON (same module, verdict,
+// subject and loudness — different objects in Detail)
+// while the text roll-up listed all 34. Text, JSON and
+// the bench count must now agree.
+func TestSignalsJSONMatchesTextCount(t *testing.T) {
+	exports := []string{
+		"../../../labs/recordings/crapi-alice.har.json",
+		"../../../labs/recordings/crapi-bob.har.json",
+	}
+	args := append([]string{"signals"}, exports...)
+	code, out, errOut := runCLI(args...)
+	if code != 0 {
+		t.Fatalf("signals exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "34 signal(s), 7 loud") {
+		t.Fatalf("text roll-up changed:\\n%s", out)
+	}
+	code, jsonOut, errOut := runCLI(append([]string{"signals", "--json"}, exports...)...)
+	if code != 0 {
+		t.Fatalf("signals --json exit=%d stderr=%s", code, errOut)
+	}
+	var decoded struct {
+		Signals []struct {
+			Module  string `json:"module"`
+			Verdict string `json:"verdict"`
+			Loud    bool   `json:"loud"`
+		} `json:"signals"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("decode signals JSON: %v\\n%s", err, jsonOut)
+	}
+	if len(decoded.Signals) != 34 {
+		t.Fatalf("JSON holds %d signals, text lists 34", len(decoded.Signals))
+	}
+	secondpath, loud := 0, 0
+	for _, s := range decoded.Signals {
+		if s.Module == "secondpath" {
+			secondpath++
+		}
+		if s.Loud {
+			loud++
+		}
+	}
+	if secondpath != 11 || loud != 7 {
+		t.Fatalf("secondpath=%d loud=%d, want 11 and 7", secondpath, loud)
+	}
+}

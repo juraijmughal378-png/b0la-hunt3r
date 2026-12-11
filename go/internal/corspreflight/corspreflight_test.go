@@ -249,7 +249,7 @@ func TestDetailStatesHeaderLimit(t *testing.T) {
 	e := only(t, Analyze([]models.Exchange{
 		ex("alice", "OPTIONS", "http://lab/api/items", 204, "", ""),
 	}))
-	if !strings.Contains(e.Detail(), "no headers are recorded") {
+	if !strings.Contains(e.Detail(), "headers are not judged by this module") {
 		t.Fatalf("detail = %q", e.Detail())
 	}
 }

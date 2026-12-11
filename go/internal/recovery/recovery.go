@@ -1,12 +1,9 @@
 // Package recovery is the account-recovery inventory over
-// recorded traffic: the pivot module after cache/CORS header
-// verdicts proved unobservable in recordings.
+// recorded traffic.
 //
-// models.Exchange records only identity, method, URL, status
-// and the request/response bodies — no headers are recorded.
-// Cache-Control, CORS, Referrer-Policy, Set-Cookie flags and
-// every other header verdict are therefore unobservable from
-// a recording, and this package does not pretend otherwise:
+// Header policy (Cache-Control, CORS) is judged by
+// internal/headerpolicy from opt-in header records; this
+// package does not judge headers:
 // it inventories what the recording does carry about the
 // account-recovery surface (forgot/reset/recover/unlock
 // flows), which is where account takeover usually starts.
@@ -249,6 +246,13 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 		case seenRecovery && !safeSegments[lowered] && isTokenShaped(seg):
 			params["path_token"] = true
 			segments = append(segments, "{token}")
+		case models.IsTokenPathSegment(seg):
+			// Wave 9 shared rule: a token-shaped segment
+			// outside a recovery flow still never renders
+			// verbatim; recovery keeps its "{token}"
+			// placeholder rather than "{redacted}".
+			params["path_token"] = true
+			segments = append(segments, "{token}")
 		default:
 			segments = append(segments, seg)
 		}
@@ -362,7 +366,7 @@ func (e Entry) Detail() string {
 	case VerdictResetTokenInResponse:
 		return fmt.Sprintf("%s returned reset-token field(s) %s in a 2xx response body (served to %s) — the token should travel out-of-band to the account owner, not in an API response; field names only are recorded here", e.subject(), strings.Join(e.ResponseTokenFields, ", "), strings.Join(e.ServedTo, ", "))
 	case VerdictResetTokenInURL:
-		return fmt.Sprintf("%s carries token parameter(s) %s in the URL — URLs land in logs, browser history and Referer headers (headers are not recorded, so Referrer-Policy is unobservable); prefer a POST body and short-lived single-use tokens", e.subject(), strings.Join(e.TokenParams, ", "))
+		return fmt.Sprintf("%s carries token parameter(s) %s in the URL — URLs land in logs, browser history and Referer headers (Referrer-Policy is not judged by this module); prefer a POST body and short-lived single-use tokens", e.subject(), strings.Join(e.TokenParams, ", "))
 	case VerdictEnumerationSplit:
 		return fmt.Sprintf("%s was served 2xx to %s but answered 404 to other identities (statuses %s) — an account-existence oracle shape; recovery responses should be uniform whether or not the account exists", e.subject(), strings.Join(e.ServedTo, ", "), statusList(e.Statuses))
 	case VerdictServedCrossIdentity:

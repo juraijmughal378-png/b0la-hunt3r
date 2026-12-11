@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -2027,23 +2029,58 @@ func TestSSRFCommand(t *testing.T) {
 	}
 }
 
+// TestUsageListsEveryCommand pins parity between the
+// dispatch table in main.go, the printed usage, the
+// package header comment and docs/cli-catalogue.md: all
+// four must name exactly the same subcommands. The true
+// count is 58 — the historical ordinal chain calls
+// signed-url the "52nd CLI" because signals (added
+// 2026-12-08) was never given an ordinal, and bench /
+// header-policy / api-key-leak / deserial followed it;
+// this test is what keeps the headline count honest.
 func TestUsageListsEveryCommand(t *testing.T) {
 	code, out, _ := runCLI()
 	if code != 0 {
 		t.Fatalf("exit=%d", code)
 	}
-	for _, cmd := range []string{
-		"validate-config", "login", "record", "analyze", "coverage",
-		"exposure", "jwt-claims", "depgraph", "import-har", "ids",
-		"spec-security", "auth-asym", "xloc", "existoracle", "grants",
-		"secondpath", "bulk", "actionlevel", "shadow", "versiondrift",
-		"adminpath", "fieldvis", "tenantid", "redirect", "enumeration",
-		"errorleak", "methodmix", "chainleak", "workflow", "rebind",
-		"graphql", "websocket", "recovery", "upload", "login-throttle",
-		"ssrf", "debugpath", "xxe", "cors-preflight", "sensitive-file", "cache-deception", "oauth", "safety-policy", "signals", "proof-contract", "calibrate",
-	} {
-		if !strings.Contains(out, "b0la-hunt3r "+cmd+" ") && !strings.Contains(out, "b0la-hunt3r "+cmd+"\n") {
-			t.Errorf("usage missing command %s", cmd)
+	mainSrc, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalogue, err := os.ReadFile("../../../docs/cli-catalogue.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect := func(re *regexp.Regexp, text string) []string {
+		seen := map[string]bool{}
+		var cmds []string
+		for _, m := range re.FindAllStringSubmatch(text, -1) {
+			if !seen[m[1]] {
+				seen[m[1]] = true
+				cmds = append(cmds, m[1])
+			}
+		}
+		sort.Strings(cmds)
+		return cmds
+	}
+	dispatch := collect(
+		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
+		string(mainSrc))
+	if len(dispatch) != 58 {
+		t.Errorf("dispatch table has %d named subcommands, want 58: %v",
+			len(dispatch), dispatch)
+	}
+	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
+	surfaces := map[string][]string{
+		"usage":     collect(usageRe, out),
+		"catalogue": collect(usageRe, string(catalogue)),
+		"header": collect(
+			regexp.MustCompile(`(?m)^//\t([a-z][a-z0-9-]*)[ \t]`),
+			strings.SplitN(string(mainSrc), "package main", 2)[0]),
+	}
+	for name, cmds := range surfaces {
+		if strings.Join(cmds, ",") != strings.Join(dispatch, ",") {
+			t.Errorf("%s commands %v != dispatch %v", name, cmds, dispatch)
 		}
 	}
 }
@@ -2096,5 +2133,220 @@ func TestOAuthCommand(t *testing.T) {
 	}
 	if strings.Contains(out, "evil.example.test") {
 		t.Fatalf("redirect_uri leaked:\n%s", out)
+	}
+}
+
+func TestJWTAlgCommand(t *testing.T) {
+	code, out, _ := runCLI("jwt-alg", "../../../examples/jwtalg-sample-export.json")
+	if code != 0 || !strings.Contains(out, "alg_none_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "eyJhbGciOiJub25l") {
+		t.Fatalf("token leaked:\n%s", out)
+	}
+}
+
+func TestHostInjectCommand(t *testing.T) {
+	code, out, _ := runCLI("host-inject", "../../../examples/hostinject-sample-export.json")
+	if code != 0 || !strings.Contains(out, "host_param_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "evil.example.test") {
+		t.Fatalf("host value leaked:\n%s", out)
+	}
+}
+
+func TestProtoPollutionCommand(t *testing.T) {
+	code, out, _ := runCLI("proto-pollution", "../../../examples/protopollution-sample-export.json")
+	if code != 0 || !strings.Contains(out, "proto_key_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+}
+
+func TestAPICostCommand(t *testing.T) {
+	code, out, _ := runCLI("api-cost", "../../../examples/apicost-sample-export.json")
+	if code != 0 || !strings.Contains(out, "large_page_served") ||
+		!strings.Contains(out, "unpaginated_list_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("api-cost"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebhookCommand(t *testing.T) {
+	code, out, _ := runCLI("webhook", "../../../examples/webhook-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webhook_metadata_callback_referenced") ||
+		!strings.Contains(out, "webhook_unsigned_looking_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "169.254") {
+		t.Fatalf("destination leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("webhook"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSignedURLCommand(t *testing.T) {
+	code, out, _ := runCLI("signed-url", "../../../examples/signedurl-sample-export.json")
+	if code != 0 || !strings.Contains(out, "signed_url_long_lived") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "example-signature-value") || strings.Contains(out, "report.pdf") {
+		t.Fatalf("signature/path leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("signed-url"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestHeaderPolicyCommand(t *testing.T) {
+	code, out, _ := runCLI("header-policy", "../../../examples/headerpolicy-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	for _, want := range []string{
+		"private_response_public_cache",
+		"cors_wildcard_with_credentials",
+		"hsts_missing",
+		"session_cookie_missing_secure",
+		"session_cookie_missing_httponly",
+		"hardening judged: 3",
+		"cookie judged: 1",
+		"unjudgeable (no header capture): 1",
+		"header-policy signals: 5",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q:\n%s", want, out)
+		}
+	}
+	// Old recording without header capture: unjudgeable,
+	// never claimed clean or violating.
+	code, out, _ = runCLI("header-policy", "../../../examples/sample-export.json")
+	if code != 0 || !strings.Contains(out, "unjudgeable (no header capture): 9") ||
+		!strings.Contains(out, "header-policy signals: 0") {
+		t.Fatalf("old recording exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("header-policy"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestAPIKeyLeakCommand(t *testing.T) {
+	code, out, _ := runCLI("api-key-leak", "../../../examples/apikeyleak-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	for _, want := range []string{
+		"API-key leakage inventory",
+		"key shapes: 6",
+		"cross_identity_key_served",
+		"public_endpoint_key_exposure",
+		"key_in_error_response",
+		"key_in_url_served",
+		"own_key_echo",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q:\n%s", want, out)
+		}
+	}
+	for _, leaked := range []string{"AKIAZZZZ", "AIzaZZZZ", "sk_live_ZZZZ", "api_key="} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("key value/query leaked (%q):\n%s", leaked, out)
+		}
+	}
+	if code, _, _ := runCLI("api-key-leak"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDeserialCommand(t *testing.T) {
+	code, out, _ := runCLI("deserial", "../../../examples/deserial-sample-export.json")
+	if code != 0 || !strings.Contains(out, "deserialization_marker_served") ||
+		!strings.Contains(out, "marker_refused") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "rO0AB") || strings.Contains(out, "stdClass") {
+		t.Fatalf("marker body leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("deserial"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+	// The split is clean: xxe no longer reports
+	// deserialization markers, deserial no longer
+	// reports XML external entities.
+	code, out, _ = runCLI("xxe", "../../../examples/deserial-sample-export.json")
+	if code != 0 || !strings.Contains(out, "marker endpoints: 0") {
+		t.Fatalf("xxe on deserial fixture exit=%d out=%s", code, out)
+	}
+	code, out, _ = runCLI("deserial", "../../../examples/xxe-sample-export.json")
+	if code != 0 || !strings.Contains(out, "marker endpoints: 0") {
+		t.Fatalf("deserial on xxe fixture exit=%d out=%s", code, out)
+	}
+}
+
+func TestZombieAPICommand(t *testing.T) {
+	code, out, _ := runCLI("zombie-api", "../../../examples/zombieapi-sample-export.json")
+	if code != 0 || !strings.Contains(out, "zombie_deprecated_served") ||
+		!strings.Contains(out, "zombie_nonprod_host_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("zombie-api"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBusinessFlowCommand(t *testing.T) {
+	code, out, _ := runCLI("business-flow", "../../../examples/bizflow-sample-export.json")
+	if code != 0 || !strings.Contains(out, "bizflow_client_priced") ||
+		!strings.Contains(out, "bizflow_negative_quantity") ||
+		!strings.Contains(out, "bizflow_step_skip") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	// Values never reach the output: no amount, no
+	// coupon code, no negative literal.
+	for _, leak := range []string{"4999", "WELCOME10", "-1"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("value leaked %q:\\n%s", leak, out)
+		}
+	}
+	if code, _, _ := runCLI("business-flow"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBenchCommand(t *testing.T) {
+	code, out, _ := runCLI("bench", "--iterations", "3", "../../../examples/adminpath-sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	for _, want := range []string{
+		"Signals roll-up benchmark",
+		"iterations: 3",
+		"exchanges per iteration: 4",
+		"signals per iteration: 3 (2 loud)",
+		"total: ",
+		"per iteration: ",
+		"per exchange: ",
+		"Signals are not findings",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("bench output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestBenchCommandUsageErrors(t *testing.T) {
+	for _, argv := range [][]string{
+		{"bench"},
+		{"bench", "--iterations", "0", "../../../examples/adminpath-sample-export.json"},
+		{"bench", "--iterations", "abc", "../../../examples/adminpath-sample-export.json"},
+		{"bench", "--bogus", "../../../examples/adminpath-sample-export.json"},
+		{"bench", "../../../examples/does-not-exist.json"},
+	} {
+		if code, _, _ := runCLI(argv...); code != 2 {
+			t.Errorf("runCLI(%v) exit=%d, want 2", argv, code)
+		}
 	}
 }

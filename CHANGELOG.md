@@ -1,5 +1,596 @@
 # Changelog
 
+## 2026-12-11 (daily build, local-only) — Zombie APIs + sensitive business flows
+
+- **New inventory modules** from the day's research
+  (OWASP API Top 10 2023 still current; BOLA still the
+  most common critical API flaw; real 2026 cases:
+  Langflow CVE-2026-55255 BOLA, Hoppscotch
+  CVE-2026-50160 mass assignment CVSS 10.0): `zombie-api`
+  (57th CLI, `internal/zombieapi` — API9: deprecation
+  evidence, old version still served, non-production
+  host) and `business-flow` (58th CLI,
+  `internal/bizflow` — API6: client-priced checkouts,
+  negative quantities, repeated one-time flows,
+  skipped workflow steps). Both joined `signals` +
+  remediation, carry fixtures, 60s value-leak fuzz runs
+  (zombieapi 67,283 execs; bizflow PASS) and benchmarks
+  (~5.5 ms / ~7.5 ms per 1000 exchanges), and coverage
+  tests (96.7% / 97.2%).
+- **Multi-AI panel review** (Gemini answered; OpenRouter
+  key expired 401; Claude/OpenAI/DeepSeek still
+  credit-blocked): two findings applied the same day —
+  client-priced signals only on mutating methods (a GET
+  estimate endpoint legitimately calculates with a price
+  key), and repeated-use entries now note by body hash
+  whether repeats were identical (retry-shaped) or
+  varied. Full synthesis saved with the day's research
+  notes in the goal workspace.
+- **Bug found and fixed in verification**: `signals
+  --json` deduped on the printed fields alone and
+  silently dropped 7 of 11 secondpath signals from the
+  crAPI JSON (same subject, different objects in
+  Detail). The dedupe key now includes Detail (output
+  schema unchanged); regression test
+  `TestSignalsJSONMatchesTextCount` pins text == JSON
+  (34 signals / 7 loud on crAPI).
+- **Lab verification** (read-only, saved recordings):
+  `zombie-api` 0 families on both labs; `business-flow`
+  5 signals on crAPI (2 loud client-priced coupon
+  endpoints — one honestly ambiguous coupon-*creation*
+  case) and 0 on Juice Shop. Synthetic calibration
+  snapshot gained one quiet bizflow signal; score
+  unchanged (TP 7, FP 0, FN 0, TN 5, 2 unlabelled).
+- **Panel follow-up the same day**: `bizflow_distributed_use`
+  (5+ distinct identities, none reaching the repeat
+  threshold — the distributed-automation shape the Gemini
+  review named) and coverage hardening on the lowest
+  packages (apicost 86.2% → 97.2% with every Detail
+  verdict now tested, tenantid 86.3% → 94.1%).
+- **Closing fuzz**: 120s each on both new modules, both
+  PASS, no corpus retained.
+- **Coverage hardening continued**: models 86.0% →
+  95.0% (shared token-shape helpers: glued/invalid
+  JWTs, percent-decoding splits and errors, name=value
+  edges, hex/UUID boundaries, RedactURL shapes);
+  grants 87.4% → 95.5% (every Detail verdict, ID
+  shapes, delivery shapes); bulk 87.3% → 94.7%
+  (schema resolution, bulk shapes, auth rank);
+  session 87.7% → 90.8% (labels, duplicate/unknown
+  labels, LoginAll failure stop, EnsureFresh errors);
+  jwtclaims 87.8% → 96.7% (malformed JWTs, jsonType,
+  comparison edges); secondpath 87.8% → 91.0%
+  (floating refs, hints, collections); coverage
+  88.1% → 99.0% (YAML loading, spec errors);
+  graphql 88.4% → 93.6% (every Detail verdict, rank,
+  judge branches). Every package now ≥ 88%.
+- **Zombie low-traffic note**: a family seen exactly
+  once in a recording of 50+ exchanges now carries a
+  `LowTraffic` flag and a Detail note that it could be
+  a canary or a rarely-hit route — the panel's
+  canary-routing point, applied without hiding the
+  signal (verdict and loudness unchanged).
+- **Scale check**: synthetic 10,000-exchange export —
+  `zombie-api` 0.13s, `business-flow` 0.10s, full
+  `signals` roll-up 1.03s (~0.1 ms per exchange).
+- Go suite: **1178 tests passing** (was 1078), 58 CLI
+  commands. `go vet ./...` clean, `gofmt -l cmd
+  internal` clean, race clean on touched packages.
+  Total coverage 93.7% over 68 packages, lowest
+  webhook 88.3%. Python untouched. Local only — not
+  yet pushed.
+
+## 2026-12-10 (evening, local-only wave 11, true closing) — Fuzz jwtclaims/sarif/bulk, crawl coverage
+
+- **New fuzz targets** for three previously unfuzzed pure
+  packages (crawl needs a network mock and the header
+  sanitiser was already 120s-fuzzed in wave 6), each run
+  120s: `jwtclaims`
+  (`FuzzInventoryNeverLeaksClaimValues`, 517,784 execs —
+  arbitrary token text never panics, planted claim values
+  never reach inventory/comparison, claim types from the
+  JSON set, lists sorted), `sarif`
+  (`FuzzBuildLogNeverLeaksTokenSegment`, 89,396 execs —
+  planted token path segment + query never reach the
+  marshalled log, deterministic valid JSON, levels in
+  error/warning/note, empty results `[]`), `bulk`
+  (`FuzzAnalyzeNeverLeaksBodyValues`, 908,817 execs —
+  arbitrary spec/bodies, deterministic, closed
+  shape/item/auth/visibility sets, canary never in
+  Detail, spec input unmutated). All PASS, no corpus
+  retained, no production code changed.
+- **Crawl coverage**: genuine logic-path tests
+  (`crawl_paths_test.go`) — header-capture plumbing
+  on/off (allowlisted values only, planted response
+  secret absent, nil headers when off), second 401 after
+  refresh recorded as-is with exactly one refresh per
+  URL, refresh-failure aborts (sequential and parallel),
+  parallel 401 refresh/retry keeping seed order,
+  unknown-label/empty-seeds/workers>seeds, RecordAll
+  partial map on error. Crawl 85.0% → 97.0% (full-suite
+  profile; 84.2% → 97.0% package-alone), total coverage
+  92.2% → 92.4% over 66 packages, lowest now models
+  86.0%. Snapshot updated in
+  `docs/release-checklist.md`.
+- Go suite: **1078 tests passing** (was 1056), 56 CLI
+  commands (unchanged). `go vet ./...` clean,
+  `gofmt -l cmd internal` clean, race clean on
+  crawl/jwtclaims/sarif/bulk. Python untouched. Local
+  only — not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 10) — Closing fuzz, coverage, docs audit
+
+- **New fuzz targets** for the least-fuzzed parsers:
+  `bench` argument parsing
+  (`FuzzParseArgsNeverEchoesValues`: in-range iterations,
+  non-empty exports, deterministic parse, planted secret
+  in a flag/`--iterations` value never echoed) and
+  `calibrate` truth/signals parsing + scoring
+  (`FuzzParseAnalyzeNeverEchoesLabels`: confusion-matrix
+  bounds, scores in [0,1], sorted modules, planted secret
+  in a case id/subject/expected value never echoed).
+  The existing proof-contract validator target gained
+  sorted-problems and determinism invariants. Each run
+  120s each: bench 871,097 execs, calibrate 774,954,
+  proofcontract 1,509,589 — all PASS, no corpus retained.
+- **Error-echo hardening** found by designing those
+  invariants: `bench` unknown-flag and non-integer
+  `--iterations` errors, and `calibrate` invalid-expected,
+  reused-id, conflicting-truth/signals and missing-`loud`
+  errors, no longer echo operator flag/label text
+  (module name at most).
+- **Coverage final**: `go test -coverprofile ./...`
+  92.2% of statements, 66 packages; lowest own-package
+  coverage crawl 85.0%, jwtclaims 85.4%, sarif 85.5%,
+  bulk 86.0%, models 86.0%. Models was the one package
+  under 80% (76.0% — header presence/value lookup had no
+  in-package tests); genuine lookup tests raised it to
+  86.0%. Snapshot recorded in `docs/release-checklist.md`.
+- **Docs audit**: README dev-log waves 1–10 accurate
+  (wave 1 labelled, wave 9 no longer "final"), CHANGELOG
+  wave entries 1–10, CLI catalogue byte-identical usage
+  lines to the binary (dispatch = usage = catalogue =
+  56 named subcommands), relative links in repo Markdown
+  verified (0 broken; vendored lab runtimes excluded).
+- Go suite: **1056 tests passing** (was 1046), 56 CLI
+  commands (unchanged). Python untouched. Local only —
+  not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 9) — Endpoint-template redaction
+
+- **Shared token-segment folding rule**
+  (`go/internal/models/template.go`): token-shaped URL
+  path segments — JWT-shaped (whole or glued), hex ≥32
+  with a letter, base64url ≥24 mixing upper/lower/digit
+  (≥32 also digit+one letter class with enough distinct
+  characters, or upper+lower at high entropy), the same
+  after one percent-decoding pass or as a `name=value`
+  value, and email-shaped segments — render as
+  `{redacted}` in every endpoint template codebase-wide.
+  Slugs (`password-reset-confirmation`), camelCase route
+  words, filenames and ID shapes (numeric, UUID, 24-hex
+  ObjectId) keep their existing rendering; recovery
+  keeps `{token}` and jwtalg keeps `{jwt}`.
+- **Verbatim-URL surfaces found by the planted-token
+  regression test**: xloc conflict URL and SARIF
+  artifact URI/logical location now render via
+  `models.RedactURL` (query/fragment/userinfo dropped);
+  `analyze` flagged-verdict print likewise; existoracle,
+  chainleak and workflow no longer return the raw URL on
+  a parse error.
+- **Tests**: models rule table (tokens vs route
+  structure), planted token across templates/SARIF and
+  through `signals.Collect` over every sample fixture.
+  Calibration snapshots and signals report goldens
+  unchanged (verified passing, not regenerated).
+- **Fuzz**: models `FuzzFoldPathSegment` 120s
+  (2,902,990 execs) and signals
+  `FuzzCollectNeverLeaksPlantedToken` 120s (154,400
+  execs), both PASS, no corpus retained.
+- Go suite: **1046 tests passing** (was 1027), 56 CLI
+  commands (unchanged). Python untouched. Local only —
+  not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 8) — Timing design (not built), self-review fixes, manifest audit
+
+- **Timing side-channel: design only, no module.** The
+  exchange model, recorder export and HAR import carry no
+  timing fields (HAR `time`/`timings`/`startedDateTime`
+  are dropped on import), so a timing inventory today
+  could only fabricate. `docs/timing-side-channel.md`
+  records the design — operator-declared auth/enumeration
+  cohorts, minimum samples per cohort, median ratio plus
+  absolute-difference and IQR-overlap rules, opt-in
+  duration-only capture — with
+  `docs/timing-synthetic-schema.json` as the synthetic
+  schema proposal. No CLI command added.
+- **Self-review fixes** (bench, apicost, webhook,
+  signedurl, headerpolicy, apikeyleak, deserial), each
+  with a regression test in the package's
+  `review_regression_test.go`: headerpolicy no longer
+  echoes the raw URL (userinfo/query secret) on a parse
+  error; apikeyleak redacts key-shaped path segments in
+  endpoint templates; signedurl judges expiry parameters
+  in sorted order with the longest proven lifetime
+  winning (was map-order nondeterministic),
+  epoch-before-issue is unjudgeable instead of a negative
+  "short" lifetime, and dedupe hashes the candidate URL
+  instead of retaining the signature; webhook records the
+  smallest signature field name deterministically;
+  apicost clamps huge float page sizes instead of wrapping
+  negative (NaN rejected); deserial raw-pickle scan is
+  linear instead of quadratic on header-shaped noise.
+- **Manifest audit**: the pending-push manifest was
+  checked by script — every listed file exists, numbering
+  sequential, no duplicates, no gitignored, recording or
+  secret-looking paths.
+- Go suite: **1027 tests passing** (was 1020), 56 CLI
+  commands (unchanged), `go vet`/gofmt clean, full
+  `go test -race ./...` clean (66 packages). Python
+  untouched. Local only — not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 7) — API-key leakage, deserialization split, report accessibility, E2E + stress
+
+- **API-key leakage inventory** (`internal/apikeyleak`,
+  new `api-key-leak` subcommand — 55th named
+  subcommand; its own module because value-shape +
+  ownership is neither safetypolicy's parameter-name
+  replay audit nor errorleak's error categories):
+  provider prefix shapes (AWS/GitHub/GitLab/Slack/
+  Stripe-live/Google/OpenAI-style/PEM) and labelled
+  secret fields in request URLs, request/response
+  bodies and error responses. Ownership is resolved by
+  SHA-256 value hash across the recording:
+  `cross_identity_key_served` and
+  `public_endpoint_key_exposure` (anonymous identity,
+  `public` path segment, or same value served to ≥2
+  identities with no sender), `key_in_error_response`
+  and `key_in_url_served` are loud;
+  `key_in_response_body` is non-loud (legitimate
+  issuance looks identical); `own_key_echo` and
+  request-side shapes are quiet and omitted from the
+  roll-up. Values are hashed at scan time and never
+  stored or printed — pattern kind and location only.
+  Stripe test keys, placeholders and labelled JWTs are
+  not inventoried. Joined `signals` + remediation;
+  fixture `examples/apikeyleak-sample-export.json`
+  (fake shape-only keys, 6 shapes). Exact literal-hint
+  prefilter for the provider regexes.
+- **Deserialization split**: `internal/xxe` conflated
+  XML external-reference resolution with native object
+  reconstruction, so the Java/PHP/.NET
+  BinaryFormatter/YAML `!!python/object`/pickle
+  markers moved unchanged to `internal/deserial` (new
+  `deserial` subcommand, 56th) with their own verdict
+  family (`deserialization_marker_served`), signals
+  module name and remediation; `xxe` keeps only the
+  XML shapes. Tests split with the code; each module
+  pins that the other's markers are ignored. Fixture
+  `examples/deserial-sample-export.json`.
+- **HTML report accessibility/print**: semantic
+  landmarks (header/main/footer, `aria-labelledby`
+  sections and signal articles, captioned tables with
+  `scope="col"`), skip link to `#main`, contrast-safe
+  palette (loud `#9c1c0e` on white, loudness also in
+  `[loud]` text), visible focus outline, print CSS
+  (`@page` margins, white/black, break-inside avoid,
+  skip link hidden). Golden HTML regenerated, diff
+  reviewed — structure/palette only, content
+  unchanged; escaping tests extended.
+- **End-to-end CLI integration test**
+  (`cmd/b0la-hunt3r/e2e_test.go`): synthetic
+  calibration export through the dispatch table —
+  signals text/JSON (byte-identical to the committed
+  snapshot)/Markdown/HTML/SARIF, calibrate
+  (TP 7 FP 0 FN 0 TN 5, 1 unlabelled), bench,
+  header-policy (fixture judged, synthetic
+  unjudgeable), proof-contract — exit codes and key
+  substrings asserted.
+- **Large-input stress**: 10,000 synthetic exchanges
+  through `signals.Collect` in ≈1.4–1.7 s
+  (≈0.14–0.17 ms/exchange, machine-local), asserted
+  under a generous 30 s anti-quadratic bound,
+  deterministic; `BenchmarkCollect10k` added and
+  documented in `docs/benchmarks.md`.
+- **Verification**: fuzz apikeyleak 120s (1,061,210
+  execs PASS) and deserial 60s (171,877 execs PASS),
+  value-leak invariants, no corpus retained. Lab
+  recordings (read-only): `api-key-leak`, `deserial`
+  and `xxe` all 0 shapes on crAPI (50 exchanges) and
+  Juice Shop (10) — honest negative, fixture-verified.
+  Synthetic calibration snapshot byte-identical.
+- Go suite: **1020 tests passing** (was 995), 56 CLI
+  commands, `go vet`/gofmt clean, race clean on
+  touched packages. Python untouched. Local only —
+  not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 6) — Hardening posture, cookie flags, credential-presence forwarding
+
+- **Header-policy hardening verdicts** (`internal/headerpolicy`
+  extended, not a new module — same target-posture question
+  over the same records): `hsts_missing`/`hsts_weak`
+  (https, max-age < 31536000), `content_type_options_missing`/
+  `_invalid`, `frame_protection_missing`/`_weak`,
+  `referrer_policy_missing`/`_weak` (effective unsafe-url),
+  `permissions_policy_missing`. Absence is judged only when
+  response-header capture was on (non-nil records); nil
+  capture is counted unjudgeable, never claimed. A recorded
+  Content-Security-Policy suppresses the frame verdict —
+  the CSP value is never stored, so frame-ancestors cannot
+  be verified — and counts as frame CSP-only in coverage.
+  `permissions-policy`/`feature-policy` join the value
+  allowlist.
+- **Set-Cookie attribute capture**: per cookie, Secure /
+  HttpOnly / SameSite category / Path presence plus a
+  `session_like` boolean computed from the cookie name at
+  capture time; name and value are discarded and never
+  stored. Sanitisation at capture/export/load/HAR-import
+  keeps flags only on set-cookie records and coerces any
+  SameSite text outside {lax, strict, none} to `invalid`,
+  so planted cookie secrets cannot survive. New verdicts:
+  `session_cookie_missing_secure`, `_missing_httponly`,
+  `_missing_samesite`, `_samesite_invalid`,
+  `_samesite_none_without_secure` (specific form replaces
+  the generic missing-Secure verdict). Only session-like
+  cookies are judged; the name heuristic's limits are
+  stated in the package doc.
+- **Credential-presence forwarding** (`internal/safetypolicy`):
+  `credential_header_cross_host` — Authorization/Cookie
+  presence for one identity on a different host than first
+  seen. Presence cannot prove the same value travelled;
+  without header capture it is unjudgeable and counted
+  (`safetypolicy.CoverageOf`, printed by `safety-policy`).
+- All new verdicts joined `signals` (loud: session-cookie
+  Secure/HttpOnly/None-without-Secure and credential-header
+  cross-host; hardening/SameSite-shape non-loud) and
+  remediation. Fixture `examples/headerpolicy-sample-export.json`
+  extended: 5 signals (cache, CORS, cookie Secure/HttpOnly,
+  HSTS), 1 unjudgeable. Tutorial header-policy section
+  recaptured from the binary. Golden report files updated
+  for the safetypolicy remediation wording only (diff
+  reviewed: one line per file).
+- **Verification**: fuzz 120s each — headerpolicy
+  1,399,444 execs PASS, header sanitiser 706,069 execs
+  PASS, no corpus retained; deterministic random-header
+  property test (planted secrets never survive on
+  non-allowlisted headers or in cookie fields).
+- Go suite: **995 tests passing** (was 967), 54 CLI
+  commands (unchanged), `go vet`/gofmt clean. Python
+  untouched. Local only — not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 5) — Opt-in header capture, header-policy, tutorial, security model
+
+- **Recorder header-schema**: opt-in capture
+  (`Recorder.SetHeaderCapture`, `record --headers`,
+  `import-har --headers` / `LoadHarWithHeaders`) storing
+  header names + presence flags, values only for a
+  conservative allowlist of policy headers (content-type,
+  cache-control, access-control-allow-*, origin, accept,
+  vary, pragma, expires, hardening directives).
+  Authorization/Cookie/Set-Cookie/API-key and any
+  unclassified header are presence-only (allowlist, not
+  denylist); CSP/Location/ETag deliberately excluded.
+  Backward-compatible JSON (`request_headers` /
+  `response_headers`, omitempty): old recordings parse
+  unchanged, default recordings are byte-for-byte the old
+  format, and sanitisation re-runs at capture, export,
+  load and HAR import so a foreign export cannot smuggle
+  a secret value in or out. Planted-secret tests pin it.
+- **Header-policy inventory** (`internal/headerpolicy`,
+  new `header-policy` subcommand — **54 named
+  subcommands**; its own module because target header
+  posture is a different question from safetypolicy's
+  replay safety): `private_response_public_cache`,
+  `private_response_shared_cacheable` (s-maxage),
+  `cors_wildcard_with_credentials`,
+  `cors_null_origin_with_credentials`,
+  `cors_credentialed_external_origin` (non-loud). Judged
+  only from recorded values; absent/uncaptured headers
+  are counted unjudgeable, never claimed. Joined
+  `signals` + remediation; fixture
+  `examples/headerpolicy-sample-export.json`.
+- **Full verification**: `go test -race ./...` clean
+  (37.1s, 64 packages), `go test -shuffle=on -count=2
+  ./...` clean (10.9s) — no flakes found, none fixed.
+- **Docs**: new `docs/tutorial.md` (offline end-to-end
+  walkthrough on the sample export — signals, HTML
+  report, header-policy, calibrate, bench,
+  proof-contract — with outputs captured from the real
+  binary) and `docs/security.md` (tool threat model:
+  recording handling, redaction, scope guard, and the
+  dependency note — one direct dependency,
+  `gopkg.in/yaml.v3 v3.0.1`, `go mod verify` clean).
+- Go suite: **967 tests passing** (was 953),
+  `go vet`/gofmt clean. Python untouched. Local only —
+  not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 4) — Command-count audit, synthetic calibration, profile, example verification, release checklist
+
+- **Command-count audit**: dispatch table, printed usage
+  and `docs/cli-catalogue.md` each name **53 subcommands**;
+  the package header comment and README command list were
+  missing 12 (upload, login-throttle, ssrf, debugpath,
+  xxe, cors-preflight, sensitive-file, cache-deception,
+  oauth, jwt-alg, host-inject, proto-pollution — plus
+  websocket/recovery in the README list). The command
+  outside the historical ordinal chain is **`signals`**:
+  added 2026-12-08 as the unified roll-up, never given an
+  ordinal, and every later total (signed-url = "52nd")
+  counted only the other commands. Counts fixed to 53
+  (README badge 49 → 53, "34-command CLI" → 53, wave-2
+  total), ordinal mentions annotated, and
+  `TestUsageListsEveryCommand` now asserts exact
+  dispatch/usage/catalogue/header parity at 53.
+- **Synthetic calibration set**
+  (`labs/calibration/synthetic/`): 25 hand-authored
+  exchanges (invented identities/host/paths, shapes not
+  copied from tuning fixtures — BOLA served/refused,
+  public catalogue, own-data, recovery enumeration
+  split, enumeration walk/spread, signed-url long/short,
+  webhook metadata/external), 12 cases labelled from
+  construction intent **before** running `signals`, then
+  scored: TP 7, FP 0, FN 0, TN 5, precision/recall/F1
+  1.000, 1 unlabelled (ssrf `url_param_served` on the
+  external callback, deliberately unlabelled). No genuine
+  FP/FN, so no module code changed for it. Synthetic
+  consistency only — not field performance; see its
+  README for the honest limits.
+- **Performance**: CPU profile of the signals roll-up on
+  the crAPI recordings (`BenchmarkCollectCrAPI`, new,
+  skips without the gitignored recordings): top module
+  hotspot jwtalg (~15% cumulative; `jsonx.Parse` ~36%
+  across all modules). The jwtalg candidate regex now
+  skips sources that cannot match (under 12 bytes or
+  fewer than two dots — an exact prefilter, same tokens
+  found). Bench command, crAPI 50 exchanges, 100
+  iterations, interleaved before/after: 0.418/0.401 →
+  0.371/0.375 ms/exchange (machine-local). See
+  `docs/benchmarks.md`.
+- **Example verification**: new
+  `TestExamplesParseAndDocumentedCommandsRun` — every
+  `examples/*.json` parses and every `b0la-hunt3r ...`
+  command documented in `examples/README.md` runs
+  successfully on the bundled fixtures (expected-failure
+  allowlist exists and is empty).
+- **Release checklist**: new `docs/release-checklist.md`
+  — proof core missing (Week 3 stopped), Autorize
+  benchmark missing, licensing decision pending (MIT/
+  public today), install/demo/commercial gaps, no
+  claims.
+- Go suite: **953 tests passing** (was 952),
+  `go vet`/race (cmd, jwtalg, signals)/gofmt clean.
+  Python untouched. Local only — not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 3) — Calibration refresh, cmd coverage, docs, long fuzz, bench verification
+
+- **Calibration**: re-ran `signals --json` over the lab
+  recordings with the current roll-up. Juice Shop
+  snapshot byte-identical (left untouched); crAPI
+  snapshot regenerated — the ssrf module adds 2 loud
+  `internal_host_referenced` signals, deliberately left
+  unlabelled (labelling seen output would inflate
+  recall by construction) and excluded from the matrix.
+  Labelled scores unchanged: crAPI TP 5, FP 2, FN 0,
+  TN 2, precision 0.714 / recall 1.000 / F1 0.833
+  (15 unlabelled); Juice Shop 1.000/1.000/1.000.
+  api-cost/webhook/signed-url/graphql: 0 shapes on both
+  labs — honest negative.
+- **cmd coverage 81.6% → 95.8%**: new
+  `dispatch_errors_test.go` pins the shared error
+  contract (exit 2 + usage/ERROR text) for every
+  inventory command (no args / missing export / empty
+  export), spec commands, signals report/calibration
+  flag errors, proof-contract (missing/unparseable =
+  2, contract-breaking = 1), calibrate, bench,
+  safety-policy, analyze, validate-config, jwt-claims,
+  import-har and login/record flag + loadManager errors
+  (including no password leakage). Remaining gap is
+  mostly `main()` itself.
+- **Docs**: new `docs/architecture.md` (Mermaid data
+  flow recordings → modules → signals → reports;
+  command groups totalling the 53 named subcommands in
+  the dispatch table — historical ordinals call
+  signed-url the 52nd because `signals` (added
+  2026-12-08) was never given an ordinal and later
+  totals counted only the other commands; `signals`
+  is the one command outside that chain),
+  `docs/index.md` linking all docs, and
+  `docs/benchmarks.md`. README relative-link audit:
+  all targets exist; README now links the docs index
+  and architecture page.
+- **Long fuzz (120s each, sequential)**: apicost
+  861,914 execs PASS; webhook 1,209,585 PASS;
+  signedurl 1,831,380 PASS; safetypolicy 1,186,359
+  PASS. GraphQL had no fuzz target — new
+  `graphql_fuzz_test.go` (value-leak invariant over
+  variable/response values) ran 396,915 execs PASS.
+  No crashes, no corpus files retained.
+- **Bench verification**: largest input (crAPI
+  recordings, 50 exchanges, 100 iterations) — with
+  spec 25.695/24.254 ms per iteration
+  (0.514/0.485 ms/exchange, two runs), without spec
+  21.891 ms (0.438); Juice Shop 1.529 ms (0.153);
+  sample export 0.779 ms (0.087). Machine-local
+  caveat and reproduction commands in
+  `docs/benchmarks.md`.
+- Go suite: **952 tests passing** (was 935),
+  `go vet`/race (cmd, graphql)/gofmt clean. Python
+  untouched. Local only — not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 2) — API4, webhook-trust, presigned-URL inventories (Go)
+
+- **`api-cost` subcommand** (new `internal/apicost`, 50th
+  CLI): OWASP API4 resource-consumption inventory over
+  recordings with fixed deterministic thresholds — large
+  pagination (`limit`/`page_size`/`per_page`/… ≥ 1000 or
+  the -1 sentinel), unpaginated lists (≥ 100 elements, no
+  pagination parameter), expensive GraphQL (brace depth
+  ≥ 10 or aliases ≥ 20, only where query text is
+  observable), large responses (≥ 1 MB) and repeated
+  byte-identical expensive requests (≥ 5 × ≥ 100 KB).
+  Value-free details (names and numbers only); joined
+  `signals` (large-page/unpaginated/GraphQL loud) +
+  remediation; fixture, 60s fuzz, benchmark.
+- **`webhook` subcommand** (new `internal/webhook`, 51st
+  CLI): webhook-trust inventory from observable data
+  only — callback-field destination category
+  (metadata/internal/external, value never kept),
+  unsigned-looking receiver payloads (signature headers
+  are not recorded, so absence is never claimed),
+  signature-field-present (quiet), and cross-identity
+  webhook writes (privilege not recorded). Joined
+  `signals` + remediation; fixture, 60s fuzz, benchmark.
+- **`signed-url` subcommand** (new `internal/signedurl`,
+  52nd CLI): presigned-URL lifetime inventory. Its own
+  module rather than folded into apicost/safetypolicy —
+  lifetime of a server-minted capability is neither a
+  resource-cost shape nor a client-sent secret. Lifetime
+  proven only from the recording (duration expiry, or
+  paired issue/expiry timestamps; epoch expiry alone is
+  unjudgeable, never wall-clock guessed); > 7 days loud,
+  > 24h quiet, signature-without-expiry its own verdict.
+  Scheme://host only — no path or signature kept.
+  Fixture, 60s fuzz, benchmark.
+- Labs (read-only recordings): 0 shapes for all three
+  modules on crAPI (50 exchanges) and Juice Shop (10) —
+  honest negative; verdicts fixture-verified. Recordings
+  were not modified or committed.
+- Coverage hardening (lowest packages): bulk 84.2% →
+  86.0%, recovery 84.9% → 91.9%, redirect 85.2% → 92.2%
+  (Detail/verdict and path-token-shape tests).
+- Go suite: **935 tests passing** (was 903), 53 CLI
+  commands (52 in the historical ordinal chain plus
+  the never-numbered `signals`), `go vet`/race
+  (touched)/gofmt clean. Python
+  untouched. Local only — not yet pushed.
+
+## 2026-12-10 (evening, local-only wave 1) — Bench harness + report golden tests (Go)
+
+- **`bench` subcommand** (new `internal/bench`, 49th CLI):
+  offline timing of the unified signals roll-up over
+  Recorder exports — `--iterations N` (default 10, cap
+  10000), optional `--spec` mirroring `signals`; reports
+  total, per-iteration and per-exchange milliseconds.
+  Counts (iterations, exchanges, signals, loud) are
+  deterministic; timing is local to the machine and run,
+  and a signal count drifting between iterations is an
+  error, not an averaged number. File loading is not timed.
+- **Report golden tests**: golden files pin the signals
+  `--json` output (`schema_version: 1` was already emitted
+  and unit-tested; now also shape-pinned), Markdown, HTML
+  and SARIF reports over
+  `examples/adminpath-sample-export.json` (4 exchanges,
+  3 signals, 2 loud). Goldens live in
+  `go/cmd/b0la-hunt3r/testdata/golden/`; regenerate with
+  `-update-golden` only after reviewing the diff by hand.
+- CLI catalogue completed (sensitive-file, cache-deception,
+  oauth, jwt-alg, host-inject, proto-pollution were missing)
+  and `bench` added; usage guide gained a bench section.
+- Go suite: **903 tests passing** (was 889; 7 bench package
+  + 2 bench CLI + 5 golden/schema), `go vet` and race
+  (touched packages) clean. Python untouched. Local only —
+  not yet pushed.
+
 ## 2026-12-10 (extra session 2) — HTML report, WebSocket + recovery inventories, coverage (Go)
 
 - **`signals --html <report.html>`**: self-contained client
@@ -35,7 +626,10 @@
 - **OAuth / cache-deception / sensitive-file inventories**
   (43rd-45th CLI) joined the roll-up; 0 endpoints on lab
   recordings. Calibrate/scope coverage raised.
-- Go suite: **841 tests passing** (was 593), `go vet` and
+- **JWT-alg / host-inject / proto-pollution inventories**
+  (46th-48th CLI) joined the roll-up; 0 endpoints on lab
+  recordings.
+- Go suite: **889 tests passing** (was 593), `go vet` and
   race (touched packages) clean. Python untouched.
 
 ## 2026-12-10 (extra session) — Fuzz targets (Go)

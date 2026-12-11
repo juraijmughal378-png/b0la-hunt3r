@@ -1,0 +1,202 @@
+[
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/ledger-entries",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"entry_id\":\"a1b2c3d4e5f60718\",\"label\":\"mara ledger\"}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/ledger-entries/a1b2c3d4e5f60718",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"label\":\"mara ledger\",\"note\":\"private harbor note\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/sealed-notes",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"note_id\":\"b2c3d4e5f6071829\",\"label\":\"mara sealed note\"}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/sealed-notes/b2c3d4e5f6071829",
+    "status": 403,
+    "request_body": "",
+    "response_body": "{\"error\":\"forbidden\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/catalogue/ferries",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"name\":\"North Ferry\",\"departure\":\"08:30\",\"price\":12}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/catalogue/ferries",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"name\":\"North Ferry\",\"departure\":\"08:30\",\"price\":12}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/me/preferences",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"theme\":\"dark\",\"language\":\"en\"}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/me/preferences",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"theme\":\"light\",\"language\":\"ur\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "url": "http://127.0.0.1:4100/harbor/api/account-recovery/request",
+    "status": 200,
+    "request_body": "{\"email\":\"mara@example.test\",\"idempotency_key\":\"syn-rec-1\"}",
+    "response_body": "{\"message\":\"sent\"}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "url": "http://127.0.0.1:4100/harbor/api/account-recovery/request",
+    "status": 404,
+    "request_body": "{\"email\":\"jonas@example.test\",\"idempotency_key\":\"syn-rec-2\"}",
+    "response_body": "{\"error\":\"not found\"}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7101",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7102",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7103",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7104",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7105",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7106",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7200",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7350",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7600",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/7900",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/parcels/8300",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/exports/quarterly-link",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"download\":\"https://vault-files.example.test/q/report?X-Amz-Expires=1209600&X-Amz-Signature=synthetic-sig-long\"}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "url": "http://127.0.0.1:4100/harbor/api/exports/receipt-link",
+    "status": 200,
+    "request_body": "",
+    "response_body": "{\"download\":\"https://receipt-files.example.test/r/receipt?X-Amz-Expires=600&X-Amz-Signature=synthetic-sig-short\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "url": "http://127.0.0.1:4100/harbor/api/integrations/webhooks",
+    "status": 201,
+    "request_body": "{\"callback_url\":\"http://169.254.169.254/latest/meta-data/\",\"idempotency_key\":\"syn-wh-1\"}",
+    "response_body": "{\"registered\":true}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "url": "http://127.0.0.1:4100/harbor/api/partner-hooks/register",
+    "status": 201,
+    "request_body": "{\"callback_url\":\"https://hooks.partner.example.test/inbound\",\"idempotency_key\":\"syn-wh-2\"}",
+    "response_body": "{\"registered\":true}"
+  }
+]

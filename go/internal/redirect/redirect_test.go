@@ -142,3 +142,44 @@ func BenchmarkAnalyze(b *testing.B) {
 		Analyze(exchanges)
 	}
 }
+
+// TestDetailCoversEveryVerdict: each verdict's Detail
+// must state whether a 3xx followed and name the host.
+func TestDetailCoversEveryVerdict(t *testing.T) {
+	observed := only(t, Analyze([]models.Exchange{
+		ex("alice", "GET", "http://lab/login?next=https://evil.example.test/x", 302, ""),
+	}))
+	if d := observed.Detail(); !strings.Contains(d, "a 3xx followed") ||
+		!strings.Contains(d, "evil.example.test") {
+		t.Fatalf("observed detail: %s", d)
+	}
+	sent := only(t, Analyze([]models.Exchange{
+		ex("alice", "GET", "http://lab/login?next=https://evil.example.test/x", 200, ""),
+	}))
+	if d := sent.Detail(); !strings.Contains(d, "no 3xx followed") {
+		t.Fatalf("sent detail: %s", d)
+	}
+	safe := only(t, Analyze([]models.Exchange{
+		ex("alice", "GET", "http://lab/login?next=/dashboard", 302, ""),
+	}))
+	if d := safe.Detail(); !strings.Contains(d, "safe shape") {
+		t.Fatalf("safe detail: %s", d)
+	}
+}
+
+// TestOtherAndEmptyShapesAreNotExternal: a bare word or
+// empty redirect value is neither relative nor external.
+func TestOtherAndEmptyShapesAreNotExternal(t *testing.T) {
+	entries := Analyze([]models.Exchange{
+		ex("alice", "GET", "http://lab/login?next=dashboard", 302, ""),
+		ex("alice", "GET", "http://lab/logout?next=", 302, ""),
+	})
+	for _, e := range entries {
+		if e.Verdict == VerdictExternalObserved || e.Verdict == VerdictExternalSent {
+			t.Fatalf("non-external shape flagged external: %+v", e)
+		}
+		if len(e.ExternalHosts) != 0 {
+			t.Fatalf("external hosts for other shape: %+v", e)
+		}
+	}
+}
