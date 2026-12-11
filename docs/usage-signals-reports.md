@@ -259,6 +259,98 @@ steps proven against another identity's trace. Values
 are never recorded — field names, shapes and counts
 only.
 
+## Unbounded pagination and excessive data exposure
+
+2026-12-11 extra session added `pageable` (59th named
+subcommand) and `pii-leak` (60th): API4 unrestricted
+resource consumption through unbounded pagination, and
+API3 excessive data exposure — the two classes the
+research that evening named as the remaining gaps
+(unbounded `limit=100000` pages; whole backend objects
+serialised into responses).
+
+```sh
+./b0la-hunt3r pageable ../examples/pageable-sample-export.json
+# Unbounded-pagination inventory
+#   pagination signals: 3 (pageable_large_page_served,
+#     pageable_deep_offset, pageable_list_served_unpaged)
+./b0la-hunt3r pii-leak ../examples/piileak-sample-export.json
+# Excessive-data-exposure inventory
+#   exposure signals: 5 (piileak_secret_field,
+#     piileak_pii_field, piileak_pii_value_shape)
+```
+
+`pageable` flags a served 2xx page of 1000+ records, a
+served offset of 10000+ or page 100+, an unpaged list
+of 10+ items, and an unpaged response body of 100 KB+.
+Only served successes count — a refused large page is
+evidence the cap works. `pii-leak` walks served JSON
+response bodies for secret-named fields (password hash,
+API key, private key, CVV, card number, SSN — loud),
+personal-data fields (email, phone, address, date of
+birth, role, admin flag — quiet inventory), and
+PII-shaped values under generic field names (email and
+phone quiet; Luhn-valid card numbers, SSNs and IBANs
+loud). Values are never recorded — field names, shape
+names and counts only; a card number is Luhn-checked in
+memory and dropped. Neither module duplicates `apicost`
+(which prices request cost, not page shape) or
+`apikeyleak` (which judges key-shaped values by
+cross-identity exposure, not response-field inventory).
+
+## Expensive search
+
+2026-12-11 extra session added `search-filter` (61st
+named subcommand): the API4 search side of unbounded
+resource consumption — deep filter nesting and wide
+filter sets are the expensive queries a missing
+pagination cap lets through.
+
+```sh
+./b0la-hunt3r search-filter ../examples/searchfilter-sample-export.json
+# Expensive-search inventory
+#   search signals: 5 (searchfilter_deep_filter,
+#     searchfilter_endpoint, searchfilter_sort_served,
+#     searchfilter_wildcard)
+```
+
+`search-filter` inventories search-shaped endpoints,
+then flags filter nesting 3+ levels deep or 5+ filter
+keys (loud), a lone wildcard or empty search term
+(loud), and a served sort parameter (quiet inventory —
+sorting is normal, but a sort on an unbounded list is
+the expensive combination). It does not duplicate
+`pageable` (which judges page shape, not query
+shape) or `apicost` (which prices request cost, not
+filter depth).
+
+## Expensive search and filter queries
+
+The same extra session added `search-filter` (61st
+named subcommand), the search side of API4: a search
+endpoint is where an unbounded query hides behind a
+legitimate feature. It inventories search-shaped
+endpoints (path tokens `search`/`query`/`filter`/
+`lookup`/`find`, or `q`/`search`/`filter`/`sort`
+parameters), flags a filter nested 3+ levels deep or
+5+ distinct filter keys in one request (loud — the
+server accepted a query of that complexity, adjacent
+to NoSQL operator injection), a sort parameter served
+(quiet inventory — sorting may hit an unindexed
+column), and a lone wildcard or empty search term
+(loud — a full-table scan by another name). Only
+served successes count. Parameter names are recorded;
+values never are. On both lab recordings it observes
+0 shapes — honest negative, fixture-verified.
+
+```sh
+./b0la-hunt3r search-filter ../examples/searchfilter-sample-export.json
+# Expensive-search inventory
+#   search signals: 5 (searchfilter_endpoint,
+#     searchfilter_deep_filter, searchfilter_sort_served,
+#     searchfilter_wildcard)
+```
+
 A zombie family seen exactly once in a recording of
 50 or more exchanges carries a low-traffic note: it
 could be a canary route or a rarely-hit endpoint rather

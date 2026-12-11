@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output on 2026-12-10. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+Generated from the binary usage output on 2026-12-11. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -62,6 +62,9 @@ Usage:
   b0la-hunt3r deserial <export.json> [...]
   b0la-hunt3r zombie-api <export.json> [...]
   b0la-hunt3r business-flow <export.json> [...]
+  b0la-hunt3r pageable <export.json> [...]
+  b0la-hunt3r pii-leak <export.json> [...]
+  b0la-hunt3r search-filter <export.json> [...]
   b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json

@@ -2,8 +2,9 @@
 
 Everything here runs offline against the synthetic fixtures in
 `examples/` — no target, no network, no credentials. Outputs
-below were captured from the real binary on 2026-12-10; counts
-and verdicts are deterministic, bench timing is machine-local.
+below were captured from the real binary on 2026-12-10, except
+section 7 (captured 2026-12-11); counts and verdicts are
+deterministic, bench timing is machine-local.
 
 Build once (Go 1.23+):
 
@@ -24,15 +25,24 @@ The sample scenario: alice owns things 42 and 44, bob owns thing
 ```text
 Unified signal roll-up
   exchanges scanned: 9
-  1 signal(s), 1 loud
+  3 signal(s), 2 loud
   ! [fieldvis] GET /api/things/{id} sensitive_fields_exposed
       GET /api/things/{id} served sensitive-named field(s) secret — field names only are recorded here; whether they describe the caller or someone else needs the oracle
       fix if confirmed: return per-role response shapes (DTOs/serialisers) instead of the full record, and strip sensitive fields before the response leaves the data layer
+  ! [piileak] GET /api/things/{id} piileak_secret_field
+      served responses carry a secret field "secret"; 5 hit(s), identities alice, bob, statuses 200
+      fix if confirmed: strip secrets from responses at the serialiser (DTOs, never the full record), rotate any credential that was served, and add a response-shape test that fails if a secret field reappears
+    [piileak] GET /api/things/{id} piileak_pii_value_shape
+      served responses carry email-shaped values; 4 hit(s), identities alice, bob, statuses 200
+      fix if confirmed: return per-role response shapes and strip personal data the caller does not need; a value that looks like a card or SSN must never appear under a generic field name
   note: signals are not findings — the oracle confirms them (see DESIGN.md)
 ```
 
-One loud signal, with the fix to apply **if** the oracle
-confirms it. Signals are triage questions, never findings.
+Two loud signals and one quiet one, each with the fix to
+apply **if** the oracle confirms it. Signals are triage
+questions, never findings. (Before the 2026-12-11
+`pii-leak` module this sample showed 1 signal, 1 loud —
+the roll-up grows as new inventory modules are added.)
 
 ## 2. HTML report
 
@@ -41,7 +51,7 @@ confirms it. Signals are triage questions, never findings.
 ```
 
 Same console output as step 1, plus a self-contained report at
-`/tmp/report.html` (3,235 bytes for this sample; title
+`/tmp/report.html` (5,738 bytes for this sample; title
 "B0LA-HUNT3R access-control triage report"). `--md` and
 `--sarif` write the Markdown and SARIF forms the same way;
 `--json` prints the machine-readable roll-up instead.
@@ -135,15 +145,15 @@ confusion matrix — never silently counted either way.
 Signals roll-up benchmark (offline, recorded traffic only)
   iterations: 20
   exchanges per iteration: 9
-  signals per iteration: 1 (1 loud)
-  total: 18.034 ms
-  per iteration: 0.902 ms
-  per exchange: 0.100 ms
+  signals per iteration: 3 (2 loud)
+  total: 29.210 ms
+  per iteration: 1.460 ms
+  per exchange: 0.162 ms
   note: timing is local to this machine and run; counts are deterministic. Signals are not findings.
 ```
 
-Your timings will differ; the counts (9 exchanges, 1 signal,
-1 loud) must not.
+Your timings will differ; the counts (9 exchanges, 3 signals,
+2 loud) must not.
 
 ## 6. Proof contract
 
@@ -166,6 +176,73 @@ The example pack is a fixture, not a real finding: it shows the
 shape a confirmed finding's evidence must take (hashed
 exchanges, canary marker hash, redaction attestation,
 remediation) before anyone may call it proven.
+
+## 7. The new inventory modules (2026-12-11)
+
+The three newest modules each have a sample export in
+`examples/` — run them the same way, offline:
+
+```sh
+/tmp/b0la-hunt3r pageable examples/pageable-sample-export.json
+/tmp/b0la-hunt3r pii-leak examples/piileak-sample-export.json
+/tmp/b0la-hunt3r search-filter examples/searchfilter-sample-export.json
+```
+
+```text
+Unbounded-pagination inventory
+  exchanges scanned: 4
+  pagination signals: 3
+  GET /api/v1/orders [pageable_deep_offset] (identities: alice, hits: 1)
+    deepest offset requested was 20000, served 2xx; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/orders [pageable_large_page_served] (identities: alice, hits: 1)
+    largest limit requested was 5000 records, served 2xx; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/orders [pageable_list_served_unpaged] (identities: alice, hits: 1)
+    served a list of up to 11 items with no pagination parameter; 1 hit(s), identities alice, statuses 200
+  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)
+```
+
+```text
+Excessive-data-exposure inventory
+  exchanges scanned: 3
+  exposure signals: 5
+  GET /api/v1/orders/{id} [piileak_pii_value_shape] (identities: alice, hits: 1)
+    served responses carry card-shaped values; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/orders/{id} [piileak_pii_value_shape] (identities: alice, hits: 1)
+    served responses carry email-shaped values; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/users/{id} [piileak_pii_field] (identities: alice, hits: 1)
+    served responses carry a personal-data field "email"; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/users/{id} [piileak_pii_field] (identities: alice, hits: 1)
+    served responses carry a personal-data field "role"; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/users/{id} [piileak_secret_field] (identities: alice, hits: 1)
+    served responses carry a secret field "passwordHash"; 1 hit(s), identities alice, statuses 200
+  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)
+```
+
+Values are never printed — only field names and shapes.
+A card-shaped value is Luhn-checked in memory and dropped;
+a masked value (`•••• 1234`) matches no shape and does not
+flag (see `internal/piileak`).
+
+```text
+Expensive-search inventory
+  exchanges scanned: 4
+  search signals: 5
+  GET /api/v1/products [searchfilter_deep_filter] (identities: alice, hits: 1)
+    filter nested 3 levels deep, served 2xx; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/products [searchfilter_endpoint] (identities: alice, hits: 1)
+    search-shaped endpoint served; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/products/search [searchfilter_endpoint] (identities: alice, hits: 2)
+    search-shaped endpoint served; 2 hit(s), identities alice, statuses 200
+  GET /api/v1/products/search [searchfilter_sort_served] (identities: alice, hits: 1)
+    sort parameter "sort" served; 1 hit(s), identities alice, statuses 200
+  GET /api/v1/products/search [searchfilter_wildcard] (identities: alice, hits: 1)
+    wildcard or empty search term served; 1 hit(s), identities alice, statuses 200
+  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)
+```
+
+All three feed the `signals` roll-up the same way — the
+crAPI recording grew from 34 to 54 signals when they were
+added, with the loud count unchanged at 7.
 
 ## Where next
 
