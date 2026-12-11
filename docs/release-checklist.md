@@ -1,6 +1,6 @@
 # Release-readiness checklist (local, honest)
 
-State as of 2026-12-10 (local-only wave 11, true closing). This is a
+State as of 2026-12-11 (extra session, local-only). This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
@@ -60,7 +60,7 @@ release note, demo or pitch may say otherwise.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (58 named
+- [x] README quickstart, CLI catalogue (61 named
       subcommands), architecture and usage docs.
 - [x] Bundled examples verified by test (every
       `examples/*.json` parses; every documented example
@@ -123,6 +123,60 @@ grants 87.4% → 95.5%, bulk 87.3% → 94.7%, session
 87.7% → 90.8%, jwtclaims 87.8% → 96.7%, secondpath
 87.8% → 91.0%, coverage 88.1% → 99.0%, graphql
 88.4% → 93.6%. Every package ≥ 88%.
+
+## Coverage snapshot (2026-12-11, extra session)
+
+`go test -coverprofile ./...` over all 71 packages:
+**99.6% of statements** in total (12136/12190; the
+total sits on the 99.55% rounding boundary — the
+previous full run read 99.549%, one
+scheduler-dependent crawl statement flipping
+between runs) (93.7% at the daily
+build, 93.8% after the first hardening pass, 96.2%
+after the second, 96.6% after the third, 97.1% after
+the fourth, 97.4% after the fifth, 97.7% after the
+sixth, 98.0% after the seventh, 98.6% after the
+eighth, 98.8% after the ninth, 99.0% after the
+tenth, 99.2% after the eleventh, 99.3% after the
+twelfth, 99.4% after the thirteenth). Lowest
+packages in the full-suite profile: crawl 97.0%,
+sarif 97.1%, jsonx 97.6%, pageable 98.3%,
+massassign 98.4%. New modules:
+pageable 98.3%, piileak 99.3%, searchfilter
+99.2%. Hardened the same session across 66
+packages: webhook 88.3% → 95.3%,
+sarif 88.4% → 97.1%, existoracle 88.5% → 100%,
+signals 89.8% → 100%, shadow 91.0% → 100%,
+signedurl 91.5% → 100%, redirect 92.2% → 100%,
+enumeration 92.3% → 100%, corspreflight 92.4% →
+100%, ownership 93.3% → 100%, xxe 93.1% → 100%,
+depgraph 93.8% → 100%, tenantid 94.1% → 100%,
+fieldvis 94.2% → 100%, safetypolicy 94.4% → 100%,
+oauth 94.5% → 99.6%, bulk 94.7% → 99.1%,
+scope 94.7% → 100%, errorleak 94.9% → 100%,
+deserial 94.9% → 100%, models 95.0% → 99.4%,
+actionlevel 95.1% → 100%, adminpath 95.3% → 100%,
+webhook 95.3% → 98.6%, idanalysis 95.5% → 100%,
+grants 95.5% → 99.5%, accessmatrix 95.6% → 99.3%,
+calibrate 95.7% → 97.8%, hostinject 95.7% → 100%,
+recorder 95.8% → 98.8%, main CLI 95.8% → 97.8%,
+sessionvalues 95.8% → 99.0%, upload 96.1% → 100%,
+jsonx 96.4% → 97.6%, authasym 96.5% → 100%,
+versiondrift 96.6% → 100%, ssrf 96.7% → 100%,
+jwtclaims 96.7% → 99.2%, zombieapi 96.8% → 100%,
+crawl 97.0% → 97.7%, cachedeception 97.2% → 100%,
+sensitivefile 97.2% → 100%, apicost 97.2% →
+99.6%, bizflow 97.3% → 100%, chainleak 97.4% →
+100%, workflow 97.6% → 98.8%, recovery 97.7% →
+98.9%, xloc 97.9% → 99.5%, session 97.9% → 99.0%,
+differ 98.1% → 99.1%, main CLI 97.8% → 98.2%,
+calibrate 97.8% → 100%, secondpath 98.3% → 100%,
+jwtalg 98.3% → 99.4%, loginthrottle 98.5% →
+100%, webhook 98.6% → 100%, rebind 98.7% →
+100%, workflow 98.8% → 100%, recorder 98.8% →
+99.4%, exposure 98.9% → 100%, recovery 98.9% →
+100%, main CLI 98.2% → 99.1% (full table in
+README). Every package ≥ 97.0%.
 
 ## Release gate
 

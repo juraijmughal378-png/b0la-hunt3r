@@ -19,7 +19,7 @@ future oracle confirms a finding.
 
 ## Command groups
 
-The binary's dispatch table has **58 named
+The binary's dispatch table has **61 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version`. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
