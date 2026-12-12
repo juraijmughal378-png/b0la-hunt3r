@@ -105,12 +105,24 @@ func TestAnalyzeConflictingTruthRejected(t *testing.T) {
 	}
 }
 
-func TestAnalyzeConflictingSignalsRejected(t *testing.T) {
+// Multi-verdict subjects are legitimate (2026-12-12):
+// one module can emit several verdicts on one subject.
+func TestAnalyzeMultiVerdictSignalsAccepted(t *testing.T) {
 	signals := append(sampleSignals(), Signal{
 		Module: "adminpath", Subject: "/admin/users", Verdict: "other", Loud: boolPtr(false),
 	})
-	if _, err := Analyze(nil, signals); err == nil {
-		t.Fatal("expected conflict error")
+	report, err := Analyze(nil, signals)
+	if err != nil {
+		t.Fatalf("multi-verdict subject must score, not error: %v", err)
+	}
+	found := 0
+	for _, u := range report.Unlabelled {
+		if u.Module == "adminpath" && u.Subject == "/admin/users" {
+			found++
+		}
+	}
+	if found != 2 {
+		t.Fatalf("both verdicts unlabelled: %+v", report.Unlabelled)
 	}
 }
 

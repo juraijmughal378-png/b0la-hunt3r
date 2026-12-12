@@ -57,7 +57,6 @@ func FuzzParseAnalyzeNeverEchoesLabels(f *testing.F) {
 				}
 			}
 		}
-		loud := true
 		leakCases := []struct {
 			cases   []Case
 			signals []Signal
@@ -75,11 +74,9 @@ func FuzzParseAnalyzeNeverEchoesLabels(f *testing.F) {
 				{ID: "c1", Module: "m", Subject: secret + label, Expected: ExpectedSignal},
 				{ID: "c2", Module: "m", Subject: secret + label, Expected: ExpectedQuiet},
 			}},
-			// Conflicting signals on a secret subject.
-			{signals: []Signal{
-				{Module: "m", Verdict: "v1", Subject: secret + label, Loud: &loud},
-				{Module: "m", Verdict: "v2", Subject: secret + label, Loud: &loud},
-			}},
+			// Multi-verdict signals on one subject are
+			// legitimate since 2026-12-12 (no error), so
+			// that shape is no longer a leak case.
 			// Missing loud on a secret subject.
 			{signals: []Signal{
 				{Module: "m", Verdict: "v", Subject: secret + label},

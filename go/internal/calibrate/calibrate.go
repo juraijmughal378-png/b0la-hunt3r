@@ -268,21 +268,40 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		truthByKey[k] = c
 	}
 
-	observedByKey := map[key]Signal{}
+	// One subject can legitimately carry several verdicts
+	// from one module (raceguard duplicate-success plus
+	// no-idempotency-guard on one endpoint; headerpolicy's
+	// hardening set on one page). Observed signals are
+	// therefore a set per module+subject, deduplicated on
+	// verdict+loudness — not a hard conflict (changed
+	// 2026-12-12, when the new modules' calibration set
+	// hit the old error on a genuine multi-verdict
+	// subject).
+	observedByKey := map[key][]Signal{}
 	for _, raw := range signals {
 		s, err := normaliseSignal(raw)
 		if err != nil {
 			return Report{}, err
 		}
 		k := key{s.Module, s.Subject}
-		if previous, ok := observedByKey[k]; ok {
+		duplicate := false
+		for _, previous := range observedByKey[k] {
 			if previous.Verdict == s.Verdict && *previous.Loud == *s.Loud {
-				report.DuplicateSignals++
-				continue
+				duplicate = true
+				break
 			}
-			return Report{}, fmt.Errorf("conflicting observed signals in module %s", s.Module)
 		}
-		observedByKey[k] = s
+		if duplicate {
+			report.DuplicateSignals++
+			continue
+		}
+		observedByKey[k] = append(observedByKey[k], s)
+	}
+	// Deterministic verdict order inside each subject.
+	for k := range observedByKey {
+		sort.Slice(observedByKey[k], func(i, j int) bool {
+			return observedByKey[k][i].Verdict < observedByKey[k][j].Verdict
+		})
 	}
 
 	metricsByModule := map[string]*Metrics{}
@@ -294,17 +313,32 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 	}
 
 	for k, c := range truthByKey {
-		observed, found := observedByKey[k]
+		observedSet, found := observedByKey[k]
+		observed := Signal{}
+		if found {
+			observed = observedSet[0]
+		}
 		moduleMetrics := metricsFor(c.Module)
 		switch {
 		case c.Expected == ExpectedSignal && found:
 			report.Overall.TruePositives++
 			moduleMetrics.TruePositives++
-			if c.ExpectedVerdict != "" && c.ExpectedVerdict != observed.Verdict {
-				report.VerdictMismatches = append(report.VerdictMismatches, Entry{
-					CaseID: c.ID, Module: c.Module, Subject: c.Subject, Verdict: observed.Verdict,
-					Detail: "expected verdict " + c.ExpectedVerdict,
-				})
+			if c.ExpectedVerdict != "" {
+				matched := false
+				verdicts := make([]string, 0, len(observedSet))
+				for _, o := range observedSet {
+					verdicts = append(verdicts, o.Verdict)
+					if o.Verdict == c.ExpectedVerdict {
+						matched = true
+					}
+				}
+				if !matched {
+					report.VerdictMismatches = append(report.VerdictMismatches, Entry{
+						CaseID: c.ID, Module: c.Module, Subject: c.Subject,
+						Verdict: strings.Join(verdicts, ","),
+						Detail:  "expected verdict " + c.ExpectedVerdict,
+					})
+				}
 			}
 		case c.Expected == ExpectedSignal && !found:
 			report.Overall.FalseNegatives++
@@ -324,13 +358,15 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		}
 	}
 
-	for k, s := range observedByKey {
+	for k, set := range observedByKey {
 		if _, labelled := truthByKey[k]; !labelled {
-			metricsFor(s.Module)
-			report.Unlabelled = append(report.Unlabelled, Entry{
-				Module: s.Module, Subject: s.Subject, Verdict: s.Verdict,
-				Detail: "no ground-truth case; excluded from confusion matrix",
-			})
+			for _, s := range set {
+				metricsFor(s.Module)
+				report.Unlabelled = append(report.Unlabelled, Entry{
+					Module: s.Module, Subject: s.Subject, Verdict: s.Verdict,
+					Detail: "no ground-truth case; excluded from confusion matrix",
+				})
+			}
 		}
 	}
 

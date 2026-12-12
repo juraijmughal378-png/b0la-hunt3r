@@ -1,0 +1,210 @@
+{
+  "cases": [
+    {
+      "id": "race-duplicate-claim",
+      "module": "raceguard",
+      "subject": "POST /quay/api/credits/claim",
+      "expected": "signal",
+      "expected_verdict": "raceguard_duplicate_success",
+      "note": "Identical claim served twice."
+    },
+    {
+      "id": "amplify-otp-alias",
+      "module": "amplify",
+      "subject": "POST /quay/graphql",
+      "expected": "signal",
+      "expected_verdict": "amplify_sensitive_alias",
+      "note": "OTP aliased 4x."
+    },
+    {
+      "id": "pathnorm-variant",
+      "module": "pathnorm",
+      "subject": "GET /quay/api/harbour-master/berths",
+      "expected": "signal",
+      "expected_verdict": "pathnorm_variant_served_canonical_refused",
+      "note": "Canonical 403, double-slash 200 same identity."
+    },
+    {
+      "id": "csrf-no-defence",
+      "module": "csrfguard",
+      "subject": "POST /quay/api/account/email",
+      "expected": "signal",
+      "expected_verdict": "csrf_no_defence_observed",
+      "note": "Cookie-auth, no defence headers."
+    },
+    {
+      "id": "cache-unkeyed",
+      "module": "cachepoison",
+      "subject": "GET /quay/home",
+      "expected": "signal",
+      "expected_verdict": "cachepoison_unkeyed_cacheable",
+      "note": "X-Forwarded-Host + public cache."
+    },
+    {
+      "id": "hpp-account",
+      "module": "hpp",
+      "subject": "GET /quay/api/invoices account_id",
+      "expected": "signal",
+      "expected_verdict": "hpp_security_param_duplicated",
+      "note": "account_id duplicated differing."
+    },
+    {
+      "id": "hpp-same-value",
+      "module": "hpp",
+      "subject": "GET /quay/api/tides port",
+      "expected": "quiet",
+      "note": "Same-value duplicate never flags."
+    },
+    {
+      "id": "pathnorm-canonical-only",
+      "module": "pathnorm",
+      "subject": "GET /quay/api/ferries",
+      "expected": "quiet",
+      "note": "Canonical spelling only."
+    },
+    {
+      "id": "csrf-defended",
+      "module": "csrfguard",
+      "subject": "POST /quay/api/account/password",
+      "expected": "quiet",
+      "note": "Origin + token header; defence-observed excluded from roll-up."
+    },
+    {
+      "id": "sessionfix-no-rotation",
+      "module": "sessionfix",
+      "subject": "POST /quay/login",
+      "expected": "signal",
+      "expected_verdict": "sessionfix_no_rotation",
+      "note": "Pre-auth session cookie, login sets none."
+    },
+    {
+      "id": "sessionfix-rotation",
+      "module": "sessionfix",
+      "subject": "POST /quay/api/login",
+      "expected": "quiet",
+      "expected_verdict": "sessionfix_rotation_observed",
+      "note": "Login sets fresh session cookie; excluded from roll-up."
+    },
+    {
+      "id": "injectmark-operator",
+      "module": "injectmark",
+      "subject": "POST /quay/api/auth",
+      "expected": "signal",
+      "expected_verdict": "injectmark_operator_accepted",
+      "note": "$ne operator accepted at login."
+    },
+    {
+      "id": "injectmark-probe-refused",
+      "module": "injectmark",
+      "subject": "GET /quay/search",
+      "expected": "quiet",
+      "expected_verdict": "injectmark_probe_refused",
+      "note": "UNION probe refused 400; excluded from roll-up."
+    },
+    {
+      "id": "methodoverride-tunnel",
+      "module": "methodoverride",
+      "subject": "GET /quay/api/berths/{id}",
+      "expected": "signal",
+      "expected_verdict": "methodoverride_mutating_tunnel",
+      "note": "DELETE tunnelled through GET _method."
+    },
+    {
+      "id": "paramtype-operator",
+      "module": "paramtype",
+      "subject": "GET /quay/api/manifests id",
+      "expected": "signal",
+      "expected_verdict": "paramtype_operator_object",
+      "note": "id[$ne]=1 served."
+    },
+    {
+      "id": "paramtype-refused",
+      "module": "paramtype",
+      "subject": "GET /quay/api/berths id",
+      "expected": "quiet",
+      "expected_verdict": "paramtype_refused",
+      "note": "Operator shape refused 400; excluded from roll-up."
+    },
+    {
+      "id": "sri-script-no-integrity",
+      "module": "sri",
+      "subject": "GET /quay/dashboard",
+      "expected": "signal",
+      "expected_verdict": "sri_script_no_integrity",
+      "note": "Cross-origin script, no integrity hash."
+    },
+    {
+      "id": "sri-integrity-observed",
+      "module": "sri",
+      "subject": "GET /quay/settings",
+      "expected": "quiet",
+      "expected_verdict": "sri_integrity_observed",
+      "note": "Integrity-pinned script; excluded from roll-up."
+    },
+    {
+      "id": "loginform-via-get",
+      "module": "loginform",
+      "subject": "GET /quay/login",
+      "expected": "signal",
+      "expected_verdict": "loginform_password_via_get",
+      "note": "Password form with no method (GET default)."
+    },
+    {
+      "id": "loginform-clean",
+      "module": "loginform",
+      "subject": "GET /quay/account/login",
+      "expected": "quiet",
+      "expected_verdict": "loginform_password_form",
+      "note": "Clean https POST password form; excluded from roll-up."
+    },
+    {
+      "id": "frameguard-unsandboxed",
+      "module": "frameguard",
+      "subject": "GET /quay/dashboard",
+      "expected": "signal",
+      "expected_verdict": "frameguard_cross_origin_unsandboxed",
+      "note": "Cross-origin iframe, no sandbox."
+    },
+    {
+      "id": "frameguard-sandboxed",
+      "module": "frameguard",
+      "subject": "GET /quay/help",
+      "expected": "quiet",
+      "expected_verdict": "frameguard_sandboxed",
+      "note": "Restrictive sandbox; excluded from roll-up."
+    },
+    {
+      "id": "referrerleak-cross-origin",
+      "module": "referrerleak",
+      "subject": "GET /quay/reset",
+      "expected": "signal",
+      "expected_verdict": "referrerleak_sensitive_url_cross_origin",
+      "note": "Reset token in URL + cross-origin script."
+    },
+    {
+      "id": "referrerleak-sensitive-alone",
+      "module": "referrerleak",
+      "subject": "GET /quay/account",
+      "expected": "quiet",
+      "expected_verdict": "referrerleak_sensitive_url",
+      "note": "Session ID in URL, same-origin assets only."
+    },
+    {
+      "id": "cookieprefix-host-violation",
+      "module": "cookieprefix",
+      "subject": "POST /quay/session",
+      "expected": "signal",
+      "expected_verdict": "cookieprefix_host_violation",
+      "note": "__Host- cookie without Secure or Path=/."
+    },
+    {
+      "id": "cookieprefix-host-ok",
+      "module": "cookieprefix",
+      "subject": "POST /quay/session/refresh",
+      "expected": "quiet",
+      "expected_verdict": "cookieprefix_host_ok",
+      "note": "__Host- contract kept; excluded from roll-up."
+    }
+  ],
+  "schema_version": 1
+}

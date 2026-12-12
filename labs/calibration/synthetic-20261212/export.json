@@ -1,0 +1,394 @@
+[
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "request_body": "{\"credit\":\"berth-7\"}",
+    "response_body": "{\"ok\":true}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/credits/claim",
+    "request_headers": []
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "request_body": "{\"credit\":\"berth-7\"}",
+    "response_body": "{\"ok\":true}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/credits/claim",
+    "request_headers": []
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "request_body": "{\"to\":\"mara\",\"amount\":5}",
+    "response_body": "{\"ok\":true}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/wallet/transfer",
+    "request_headers": [
+      {
+        "name": "idempotency-key",
+        "present": true
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "request_body": "{\"query\": \"mutation { a: verifyOtp(code:\\\"1\\\"){ok} b: verifyOtp(code:\\\"2\\\"){ok} c: verifyOtp(code:\\\"3\\\"){ok} d: verifyOtp(code:\\\"4\\\"){ok} }\"}",
+    "response_body": "{\"data\":{}}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/graphql"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "request_body": "[{\"query\": \"{ me { id } }\"}, {\"query\": \"{ me { id } }\"}, {\"query\": \"{ me { id } }\"}]",
+    "response_body": "[]",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/graphql"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "{\"error\":\"forbidden\"}",
+    "status": 403,
+    "url": "http://127.0.0.1:4200/quay/api/harbour-master/berths"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "{\"berths\":[]}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api//harbour-master/berths"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "{\"ferries\":[]}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/ferries"
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "request_body": "{\"email\":\"m@example.test\"}",
+    "response_body": "{\"ok\":true}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/account/email",
+    "request_headers": [
+      {
+        "name": "cookie",
+        "present": true
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "request_body": "{}",
+    "response_body": "{\"ok\":true}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/account/password",
+    "request_headers": [
+      {
+        "name": "cookie",
+        "present": true
+      },
+      {
+        "name": "origin",
+        "present": true
+      },
+      {
+        "name": "x-csrf-token",
+        "present": true
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "<html>home</html>",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/home",
+    "request_headers": [
+      {
+        "name": "x-forwarded-host",
+        "present": true
+      }
+    ],
+    "response_headers": [
+      {
+        "name": "cache-control",
+        "present": true,
+        "value": "public, max-age=120"
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "<html>about</html>",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/about",
+    "request_headers": [
+      {
+        "name": "x-forwarded-host",
+        "present": true
+      }
+    ],
+    "response_headers": [
+      {
+        "name": "cache-control",
+        "present": true,
+        "value": "private, no-store"
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "{\"invoices\":[]}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/invoices?account_id=11&account_id=22"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "request_body": "",
+    "response_body": "{\"tides\":[]}",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/tides?port=9&port=9"
+  },
+  {
+    "identity_label": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/login",
+    "request_body": "",
+    "response_body": "<html>login</html>",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "set-cookie",
+        "present": true,
+        "cookies": [
+          {
+            "session_like": true,
+            "secure": true,
+            "httponly": true,
+            "samesite": "lax",
+            "path_present": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "status": 302,
+    "url": "http://127.0.0.1:4200/quay/login",
+    "request_body": "user=mara",
+    "response_body": "",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "application/json"
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/login",
+    "request_body": "{}",
+    "response_body": "{\"ok\":true}",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "set-cookie",
+        "present": true,
+        "cookies": [
+          {
+            "session_like": true,
+            "secure": true,
+            "httponly": true,
+            "samesite": "lax",
+            "path_present": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/auth",
+    "request_body": "{\"user\":\"harbourmaster\",\"password\":{\"$ne\":null}}",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 400,
+    "url": "http://127.0.0.1:4200/quay/search?q=1%20UNION%20SELECT%20x",
+    "request_body": "",
+    "response_body": "{\"error\":\"invalid\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/berths/9?_method=DELETE",
+    "request_body": "",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 403,
+    "url": "http://127.0.0.1:4200/quay/api/berths/10?_method=DELETE",
+    "request_body": "",
+    "response_body": "{\"error\":\"forbidden\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4200/quay/api/manifests?id[$ne]=1",
+    "request_body": "",
+    "response_body": "{\"manifests\":[]}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 400,
+    "url": "http://127.0.0.1:4200/quay/api/berths?id[$gt]=0",
+    "request_body": "",
+    "response_body": "{\"error\":\"invalid\"}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/dashboard",
+    "request_body": "",
+    "response_body": "<html><script src=\"https://cdn.example.net/quay.js\"></script></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/settings",
+    "request_body": "",
+    "response_body": "<html><script src=\"https://cdn.example.net/quay.js\" integrity=\"sha384-fixture\"></script></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/login",
+    "request_body": "",
+    "response_body": "<html><form action=\"/quay/login\"><input type=\"password\" autocomplete=\"off\"></form></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/account/login",
+    "request_body": "",
+    "response_body": "<html><form method=\"post\" action=\"/quay/account/login\"><input type=\"password\" autocomplete=\"current-password\"></form></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/dashboard",
+    "request_body": "",
+    "response_body": "<html><iframe src=\"https://widget.example.net/tides\"></iframe></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/help",
+    "request_body": "",
+    "response_body": "<html><iframe src=\"https://docs.example.net/guide\" sandbox=\"allow-scripts\"></iframe></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/reset?reset_token=fixture",
+    "request_body": "",
+    "response_body": "<html><script src=\"https://cdn.example.net/quay.js\"></script></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/account?sid=fixture",
+    "request_body": "",
+    "response_body": "<html><script src=\"/quay/app.js\"></script></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "status": 302,
+    "url": "https://127.0.0.1:4200/quay/session",
+    "request_body": "",
+    "response_body": "",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "set-cookie",
+        "present": true,
+        "cookies": [
+          {
+            "session_like": true,
+            "httponly": true,
+            "samesite": "lax",
+            "path_present": true,
+            "prefix": "host"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "status": 200,
+    "url": "https://127.0.0.1:4200/quay/session/refresh",
+    "request_body": "",
+    "response_body": "{\"ok\":true}",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "set-cookie",
+        "present": true,
+        "cookies": [
+          {
+            "session_like": true,
+            "secure": true,
+            "httponly": true,
+            "samesite": "strict",
+            "path_present": true,
+            "prefix": "host",
+            "path_root": true
+          }
+        ]
+      }
+    ]
+  }
+]

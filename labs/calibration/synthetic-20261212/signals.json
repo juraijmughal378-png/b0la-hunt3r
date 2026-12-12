@@ -1,0 +1,407 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "amplify",
+      "verdict": "amplify_sensitive_alias",
+      "subject": "POST /quay/graphql",
+      "loud": true
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_client_priced",
+      "subject": "POST transfer /quay/api/wallet/transfer",
+      "loud": true
+    },
+    {
+      "module": "cachepoison",
+      "verdict": "cachepoison_unkeyed_cacheable",
+      "subject": "GET /quay/home",
+      "loud": true
+    },
+    {
+      "module": "cookieprefix",
+      "verdict": "cookieprefix_host_violation",
+      "subject": "POST /quay/session",
+      "loud": true
+    },
+    {
+      "module": "csrfguard",
+      "verdict": "csrf_no_defence_observed",
+      "subject": "POST /quay/api/account/email",
+      "loud": true
+    },
+    {
+      "module": "frameguard",
+      "verdict": "frameguard_cross_origin_unsandboxed",
+      "subject": "GET /quay/dashboard",
+      "loud": true
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "session_cookie_missing_secure",
+      "subject": "POST /quay/session",
+      "loud": true
+    },
+    {
+      "module": "hpp",
+      "verdict": "hpp_security_param_duplicated",
+      "subject": "GET /quay/api/invoices account_id",
+      "loud": true
+    },
+    {
+      "module": "injectmark",
+      "verdict": "injectmark_operator_accepted",
+      "subject": "POST /quay/api/auth",
+      "loud": true
+    },
+    {
+      "module": "loginform",
+      "verdict": "loginform_password_via_get",
+      "subject": "GET /quay/login",
+      "loud": true
+    },
+    {
+      "module": "methodoverride",
+      "verdict": "methodoverride_mutating_tunnel",
+      "subject": "GET /quay/api/berths/{id}",
+      "loud": true
+    },
+    {
+      "module": "paramtype",
+      "verdict": "paramtype_operator_object",
+      "subject": "GET /quay/api/manifests id",
+      "loud": true
+    },
+    {
+      "module": "pathnorm",
+      "verdict": "pathnorm_variant_served_canonical_refused",
+      "subject": "GET /quay/api/harbour-master/berths",
+      "loud": true
+    },
+    {
+      "module": "raceguard",
+      "verdict": "raceguard_duplicate_success",
+      "subject": "POST /quay/api/credits/claim",
+      "loud": true
+    },
+    {
+      "module": "raceguard",
+      "verdict": "raceguard_no_idempotency_guard",
+      "subject": "POST /quay/api/credits/claim",
+      "loud": true
+    },
+    {
+      "module": "recovery",
+      "verdict": "reset_token_in_url",
+      "subject": "GET 127.0.0.1:4200/quay/reset",
+      "loud": true
+    },
+    {
+      "module": "referrerleak",
+      "verdict": "referrerleak_sensitive_url_cross_origin",
+      "subject": "GET /quay/reset",
+      "loud": true
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "secret_in_url",
+      "subject": "GET /quay/reset ?reset_token",
+      "loud": true
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "destructive_write_recorded",
+      "subject": "POST /quay/api/wallet/transfer",
+      "loud": true
+    },
+    {
+      "module": "sessionfix",
+      "verdict": "sessionfix_id_in_url",
+      "subject": "GET /quay/account",
+      "loud": true
+    },
+    {
+      "module": "sessionfix",
+      "verdict": "sessionfix_no_rotation",
+      "subject": "POST /quay/login",
+      "loud": true
+    },
+    {
+      "module": "sri",
+      "verdict": "sri_script_no_integrity",
+      "subject": "GET /quay/dashboard",
+      "loud": true
+    },
+    {
+      "module": "sri",
+      "verdict": "sri_script_no_integrity",
+      "subject": "GET /quay/reset",
+      "loud": true
+    },
+    {
+      "module": "tenantid",
+      "verdict": "tenant_id_varies_per_identity",
+      "subject": "/quay/api/invoices account_id",
+      "loud": true
+    },
+    {
+      "module": "xloc",
+      "verdict": "duplicate-param",
+      "subject": "GET http://127.0.0.1:4200/quay/api/invoices",
+      "loud": true
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET password-reset /quay/reset",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "POST transfer /quay/api/wallet/transfer",
+      "loud": false
+    },
+    {
+      "module": "cachepoison",
+      "verdict": "cachepoison_unkeyed_present",
+      "subject": "GET /quay/about",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quay/about",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quay/about",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quay/about",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quay/about",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quay/home",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quay/home",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quay/home",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quay/home",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "POST /quay/api/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "POST /quay/api/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "POST /quay/api/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "POST /quay/api/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "POST /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "POST /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "POST /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "POST /quay/login",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "POST /quay/session",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "POST /quay/session",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "POST /quay/session",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "POST /quay/session",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "POST /quay/session",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "raceguard",
+      "verdict": "raceguard_unguarded_surface",
+      "subject": "POST /quay/api/wallet/transfer",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/api/account/email",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/api/account/password",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/api/auth",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/api/credits/claim",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/api/login",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/graphql",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "workflow",
+      "verdict": "transition_served",
+      "subject": "/quay/api/wallet/transfer",
+      "loud": false
+    }
+  ]
+}
