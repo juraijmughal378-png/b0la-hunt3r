@@ -1,0 +1,751 @@
+// Package pathnorm is the path-normalisation /
+// middleware-bypass surface inventory over recorded
+// traffic.
+//
+// The bug class is a disagreement about what a path
+// is. Authentication and authorisation middleware
+// typically matches the path as spelled — a prefix
+// rule, a route table, an allowlist — while the
+// framework behind it routes a normalised form of
+// that same path. When the two disagree, a spelling
+// the middleware does not recognise as protected can
+// reach the handler the middleware was guarding:
+// //admin, /./admin, /api/../admin, /admin%2f..,
+// backslashes where slashes were expected,
+// ;jsessionid matrix parameters glued to a segment,
+// a trailing slash the rule did not allow for,
+// encoded dots (%2e%2e), or double encoding
+// (%252f) that one layer decodes once and the next
+// decodes again. None of these spellings is an attack
+// by itself — proxies, clients and frameworks produce
+// them innocently — but a recording in which a
+// non-canonical spelling was served is a recording
+// in which something downstream accepted a path the
+// edge may never have judged.
+//
+// This module inventories that surface from the
+// recordings alone, per (method, canonical
+// template). The canonical form is computed here,
+// from the raw path exactly as recorded (net/url
+// would normalise some spellings away before they
+// could be seen): percent-decoded repeatedly (up to
+// three passes, so double encoding unwraps),
+// backslashes read as slashes, repeated slashes
+// collapsed, "." and ".." segments resolved,
+// ;matrix parameters stripped per segment, and a
+// trailing slash trimmed except at the root. Case
+// is never folded: paths are case-sensitive, so
+// /Admin and /admin keep distinct templates, and a
+// differently-cased twin is recorded as its own
+// shape instead. Shapes detected on the raw
+// spelling: double_slash, dot_segment,
+// dotdot_segment, encoded_slash (%2f),
+// encoded_backslash (%5c), raw_backslash,
+// encoded_dot (%2e), double_encoded (%25 followed
+// by hex), matrix_param, and two twin-dependent
+// shapes that only exist against a recorded
+// counterpart — trailing_slash (the canonical twin
+// without the slash was also recorded) and
+// case_variant (a differently-cased twin was also
+// recorded; the non-lowercase spelling carries the
+// shape, the lowercase spelling being the canonical
+// reference).
+//
+// Verdicts:
+//   - pathnorm_variant_served_canonical_refused:
+//     a variant spelling was served 2xx while the
+//     canonical spelling of the same method and
+//     template was refused 401/403 for the same
+//     identity somewhere in the recordings. Loud:
+//     this is the strongest recorded telltale of a
+//     middleware bypass — the guard demonstrably
+//     said no to one spelling and the handler
+//     demonstrably said yes to another, for one
+//     and the same account.
+//   - pathnorm_variant_served: a variant spelling
+//     was served 2xx with no same-identity
+//     canonical refusal recorded. Loud when a
+//     served shape is dotdot_segment,
+//     encoded_slash or double_encoded — spellings
+//     whose only plausible purpose is to be read
+//     differently by two layers — and quiet for
+//     the spellings innocent clients also produce
+//     (double_slash, dot_segment, matrix_param,
+//     trailing_slash, raw_backslash, encoded_dot,
+//     encoded_backslash, case_variant).
+//   - pathnorm_variant_refused: a variant spelling
+//     was seen only refused (4xx), and no variant
+//     of the template was served. Quiet: the edge
+//     may be normalising or denying correctly, and
+//     the entry exists so that behaviour is on the
+//     record rather than invisible.
+//
+// Entries carry the canonical template (ID-shaped
+// segments folded to {id}, token-shaped segments
+// folded by models.FoldPathSegment) and shape names
+// only — never the raw variant path, whose segments
+// can carry session ids and tokens (a ;jsessionid
+// value is exactly the kind of thing that must not
+// land in a report). A verdict is a signal, never a
+// finding: the framework may normalise before the
+// auth check as well as after it, the variant may
+// have been served a public page, and a canonical
+// refusal may predate a policy change. Only a live
+// probe against an owned test account, confirmed
+// by the oracle, turns a spelling disagreement
+// into a finding.
+//
+// Guardrails: pure and offline, recorded exchanges
+// only, no network I/O, inputs never mutated, and
+// no path is ever rewritten or replayed here.
+package pathnorm
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+// Verdicts emitted by Analyze.
+const (
+	VerdictVariantServedCanonicalRefused = "pathnorm_variant_served_canonical_refused"
+	VerdictVariantServed                 = "pathnorm_variant_served"
+	VerdictVariantRefused                = "pathnorm_variant_refused"
+)
+
+// Shapes detected on a raw recorded path spelling.
+const (
+	ShapeDoubleSlash       = "double_slash"
+	ShapeDotSegment        = "dot_segment"
+	ShapeDotDotSegment     = "dotdot_segment"
+	ShapeEncodedSlash      = "encoded_slash"
+	ShapeEncodedBackslash  = "encoded_backslash"
+	ShapeRawBackslash      = "raw_backslash"
+	ShapeEncodedDot        = "encoded_dot"
+	ShapeDoubleEncoded     = "double_encoded"
+	ShapeMatrixParam       = "matrix_param"
+	ShapeTrailingSlash     = "trailing_slash"
+	ShapeCaseVariant       = "case_variant"
+	ShapeEncodedUnreserved = "encoded_unreserved"
+)
+
+// loudShapes are the served shapes that make a
+// variant-served entry loud: spellings whose only
+// plausible purpose is to be read differently by
+// two layers. The remaining shapes are also produced
+// by innocent clients and proxies, so they stay
+// quiet inventory until canonical-refused evidence
+// promotes the entry.
+var loudShapes = map[string]bool{
+	ShapeDotDotSegment: true,
+	ShapeEncodedSlash:  true,
+	ShapeDoubleEncoded: true,
+}
+
+// Entry is one path-normalisation signal for one
+// (method, canonical template) pair.
+type Entry struct {
+	Template string
+	Method   string // uppercased request method
+	Verdict  string
+	Loud     bool
+	// Shapes are the non-canonical spellings seen on
+	// the contributing recordings, sorted.
+	Shapes     []string
+	Identities []string
+	// Hits counts the contributing variant recordings
+	// (served 2xx for the served verdicts, refused
+	// 4xx for the refused verdict).
+	Hits     int
+	Statuses []int
+	// VariantHits counts every variant recording of
+	// the template, whatever its status.
+	VariantHits int
+	// CanonicalRefused counts canonical-spelling
+	// recordings of the template refused 401/403
+	// that bear on the contributing variants (for a
+	// case-only variant, the differently-cased
+	// twin's refusals; see Analyze).
+	CanonicalRefused int
+}
+
+// Detail explains the entry in one sentence,
+// value-free: shape names and counts only, never a
+// recorded path.
+func (e Entry) Detail() string {
+	shapes := strings.Join(e.Shapes, ", ")
+	seen := fmt.Sprintf("identities %s, statuses %s",
+		strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	switch e.Verdict {
+	case VerdictVariantServedCanonicalRefused:
+		return fmt.Sprintf("non-canonical path spelling (%s) served 2xx while the canonical spelling was refused 401/403 for the same identity; %d served variant hit(s) of %d variant hit(s), canonical refused %d time(s), %s",
+			shapes, e.Hits, e.VariantHits, e.CanonicalRefused, seen)
+	case VerdictVariantServed:
+		if e.CanonicalRefused > 0 {
+			return fmt.Sprintf("non-canonical path spelling (%s) served 2xx with no same-identity canonical refusal recorded (canonical refused %d time(s) for other identities); %d served variant hit(s) of %d variant hit(s), %s",
+				shapes, e.CanonicalRefused, e.Hits, e.VariantHits, seen)
+		}
+		return fmt.Sprintf("non-canonical path spelling (%s) served 2xx with no canonical refusal recorded; %d served variant hit(s) of %d variant hit(s), %s",
+			shapes, e.Hits, e.VariantHits, seen)
+	case VerdictVariantRefused:
+		return fmt.Sprintf("non-canonical path spelling (%s) seen only refused 4xx; %d refused variant hit(s) of %d variant hit(s), canonical refused %d time(s), %s",
+			shapes, e.Hits, e.VariantHits, e.CanonicalRefused, seen)
+	}
+	return seen
+}
+
+func joinStatuses(statuses []int) string {
+	parts := make([]string, len(statuses))
+	for i, s := range statuses {
+		parts[i] = strconv.Itoa(s)
+	}
+	return strings.Join(parts, ",")
+}
+
+// record is one exchange reduced to what the
+// inventory needs: its method, canonical template,
+// the shapes on its raw spelling, and whether the
+// raw spelling already was the canonical one.
+type record struct {
+	method   string
+	template string
+	identity string
+	status   int
+	shapes   map[string]bool
+	// canonicalSpelling: the raw path already equalled
+	// its canonical form (a leading slash supplied for
+	// a relative recording does not count against it).
+	canonicalSpelling bool
+	// trailingCandidate: the raw path ended in a slash
+	// the canonical form trims; the shape is only
+	// granted once a canonical twin is recorded.
+	trailingCandidate bool
+}
+
+func (r *record) isVariant() bool { return len(r.shapes) > 0 }
+
+// Analyze inventories non-canonical path spellings
+// in exchanges. One entry is emitted per (method,
+// canonical template) that shows a variant spelling
+// served or refused; a template whose variants were
+// only redirected (3xx) or errored (5xx) emits
+// nothing, as does a template recorded only in its
+// canonical spelling.
+func Analyze(exchanges []models.Exchange) []Entry {
+	records := make([]*record, 0, len(exchanges))
+	for _, e := range exchanges {
+		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		if method == "" {
+			continue
+		}
+		raw, ok := rawPath(e.URL)
+		if !ok {
+			continue
+		}
+		canonical := canonicalPath(raw)
+		rec := &record{
+			method:   method,
+			template: templateOf(canonical),
+			identity: e.IdentityLabel,
+			status:   e.Status,
+			shapes:   intrinsicShapes(raw),
+		}
+		rec.canonicalSpelling = raw == canonical ||
+			(!strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, `\`) &&
+				"/"+raw == canonical)
+		rec.trailingCandidate = len(raw) > 1 &&
+			strings.HasSuffix(raw, "/") && canonical != "/"
+		records = append(records, rec)
+	}
+
+	applyTwinShapes(records)
+
+	// Group by (method, template). Canonical-refused
+	// evidence is gathered across groups because a
+	// case variant's canonical twin lives under a
+	// differently-cased template.
+	type groupKey struct{ method, template string }
+	groups := map[groupKey][]*record{}
+	var order []groupKey
+	for _, rec := range records {
+		k := groupKey{rec.method, rec.template}
+		if _, seen := groups[k]; !seen {
+			order = append(order, k)
+		}
+		groups[k] = append(groups[k], rec)
+	}
+	// Canonical-spelling refusals (401/403), indexed
+	// for the two ways they can bear on a variant:
+	// same template, or differently-cased twin
+	// template (same lowercased template).
+	refusedByTemplate := map[groupKey][]*record{}
+	refusedByLower := map[groupKey][]*record{}
+	for _, rec := range records {
+		if !rec.canonicalSpelling || (rec.status != 401 && rec.status != 403) {
+			continue
+		}
+		k := groupKey{rec.method, rec.template}
+		refusedByTemplate[k] = append(refusedByTemplate[k], rec)
+		lk := groupKey{rec.method, strings.ToLower(rec.template)}
+		refusedByLower[lk] = append(refusedByLower[lk], rec)
+	}
+
+	out := make([]Entry, 0, len(order))
+	for _, k := range order {
+		var variants, served, refused []*record
+		for _, rec := range groups[k] {
+			if !rec.isVariant() {
+				continue
+			}
+			variants = append(variants, rec)
+			switch {
+			case rec.status >= 200 && rec.status <= 299:
+				served = append(served, rec)
+			case rec.status >= 400 && rec.status <= 499:
+				refused = append(refused, rec)
+			}
+		}
+		if len(served) == 0 && len(refused) == 0 {
+			continue
+		}
+
+		contributing := served
+		verdict := VerdictVariantServed
+		if len(served) == 0 {
+			contributing = refused
+			verdict = VerdictVariantRefused
+		}
+
+		// Which canonical refusals bear on the
+		// contributing variants, and whether any of
+		// them shares an identity with a served
+		// variant — the bypass telltale. A variant
+		// whose only shape is case_variant is judged
+		// against the differently-cased twin's
+		// refusals, not its own spelling's: the same
+		// spelling refused once and served once is a
+		// policy change, not a disagreement. A variant
+		// with any other shape is judged against its
+		// own template's canonical refusals as well.
+		pool := map[*record]bool{}
+		sameIdentity := false
+		for _, v := range contributing {
+			var bearing []*record
+			if hasNonCaseShape(v) {
+				bearing = append(bearing, refusedByTemplate[k]...)
+			}
+			if v.shapes[ShapeCaseVariant] {
+				lk := groupKey{k.method, strings.ToLower(k.template)}
+				for _, r := range refusedByLower[lk] {
+					if r.template != k.template {
+						bearing = append(bearing, r)
+					}
+				}
+			}
+			for _, r := range bearing {
+				pool[r] = true
+				if len(served) > 0 && v.identity != "" && r.identity == v.identity {
+					sameIdentity = true
+				}
+			}
+		}
+		if len(served) > 0 && sameIdentity {
+			verdict = VerdictVariantServedCanonicalRefused
+		}
+
+		entry := Entry{
+			Template:         k.template,
+			Method:           k.method,
+			Verdict:          verdict,
+			Hits:             len(contributing),
+			VariantHits:      len(variants),
+			CanonicalRefused: len(pool),
+		}
+		shapeSet := map[string]bool{}
+		for _, v := range contributing {
+			for shape := range v.shapes {
+				shapeSet[shape] = true
+			}
+			if !contains(entry.Identities, v.identity) {
+				entry.Identities = append(entry.Identities, v.identity)
+			}
+			if !containsInt(entry.Statuses, v.status) {
+				entry.Statuses = append(entry.Statuses, v.status)
+			}
+		}
+		for shape := range shapeSet {
+			entry.Shapes = append(entry.Shapes, shape)
+		}
+		sort.Strings(entry.Shapes)
+		sort.Strings(entry.Identities)
+		sort.Ints(entry.Statuses)
+		entry.Loud = verdict == VerdictVariantServedCanonicalRefused ||
+			(verdict == VerdictVariantServed && anyLoud(entry.Shapes) &&
+				!isStaticAsset(entry.Template))
+		out = append(out, entry)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Loud != out[j].Loud {
+			return out[i].Loud
+		}
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		// Unreachable by design: one entry is emitted
+		// per (method, template), so the verdict
+		// tiebreak never decides. Kept as a defensive
+		// total order, not faked with a test.
+		return out[i].Verdict < out[j].Verdict
+	})
+	return out
+}
+
+// applyTwinShapes grants the two shapes that exist
+// only against a recorded counterpart:
+// trailing_slash, when the canonical twin without
+// the slash was recorded for the same method and
+// template, and case_variant, when a
+// differently-cased twin template was recorded for
+// the same method. The lowercase spelling is the
+// canonical reference for case: it never carries
+// the shape, so /admin stays canonical while /Admin
+// is the variant; when no recorded spelling is the
+// lowercase one (/Admin beside /ADMIN), every
+// spelling is a variant of the others.
+func applyTwinShapes(records []*record) {
+	type groupKey struct{ method, template string }
+	canonicalSeen := map[groupKey]bool{}
+	templatesByLower := map[groupKey]map[string]bool{}
+	for _, rec := range records {
+		if rec.canonicalSpelling {
+			canonicalSeen[groupKey{rec.method, rec.template}] = true
+		}
+		lk := groupKey{rec.method, strings.ToLower(rec.template)}
+		if templatesByLower[lk] == nil {
+			templatesByLower[lk] = map[string]bool{}
+		}
+		templatesByLower[lk][rec.template] = true
+	}
+	for _, rec := range records {
+		if rec.trailingCandidate &&
+			canonicalSeen[groupKey{rec.method, rec.template}] {
+			rec.shapes[ShapeTrailingSlash] = true
+		}
+		lk := groupKey{rec.method, strings.ToLower(rec.template)}
+		if len(templatesByLower[lk]) > 1 &&
+			rec.template != strings.ToLower(rec.template) {
+			rec.shapes[ShapeCaseVariant] = true
+		}
+	}
+}
+
+func hasNonCaseShape(rec *record) bool {
+	for shape := range rec.shapes {
+		if shape != ShapeCaseVariant {
+			return true
+		}
+	}
+	return false
+}
+
+func anyLoud(shapes []string) bool {
+	for _, shape := range shapes {
+		if loudShapes[shape] {
+			return true
+		}
+	}
+	return false
+}
+
+// rawPath extracts the path from a recorded URL
+// exactly as spelled, without any normalisation:
+// scheme and host are stripped, query and fragment
+// cut. net/url is deliberately not used — it
+// resolves or re-encodes some spellings (dot
+// segments, escapes) that this inventory exists to
+// see. A host-only URL yields "/"; a relative
+// recording yields its path as written; an empty
+// URL yields ok=false.
+func rawPath(rawURL string) (string, bool) {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return "", false
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.Index(s, "://"); i >= 0 {
+		rest := s[i+3:]
+		// A backslash can be the first path separator
+		// (https://host\admin): it starts the raw path
+		// exactly as spelled.
+		if j := strings.IndexAny(rest, `/\`); j >= 0 {
+			return rest[j:], true
+		}
+		return "/", true
+	}
+	if strings.HasPrefix(s, "//") {
+		// Protocol-relative: the first segment is a host.
+		rest := s[2:]
+		if j := strings.IndexAny(rest, `/\`); j >= 0 {
+			return rest[j:], true
+		}
+		return "/", true
+	}
+	if s == "" {
+		// The recording was only a query or fragment.
+		return "", false
+	}
+	return s, true
+}
+
+// canonicalPath computes the canonical form of a raw
+// path: percent-decode repeatedly (up to three
+// passes, unwrapping double encoding), read
+// backslashes as slashes, strip ;matrix parameters
+// per segment, collapse repeated slashes, resolve
+// "." and ".." segments (never above the root), and
+// trim any trailing slash except at the root. Case
+// is preserved. A relative path is canonicalised as
+// if rooted at "/".
+func canonicalPath(raw string) string {
+	decoded := raw
+	for pass := 0; pass < 3; pass++ {
+		next := percentDecode(decoded)
+		if next == decoded {
+			break
+		}
+		decoded = next
+	}
+	decoded = strings.ReplaceAll(decoded, `\`, "/")
+	var stack []string
+	for _, seg := range strings.Split(decoded, "/") {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		switch seg {
+		case "", ".":
+			// Collapsed slash or current-directory
+			// segment: no movement.
+		case "..":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		default:
+			stack = append(stack, seg)
+		}
+	}
+	return "/" + strings.Join(stack, "/")
+}
+
+// percentDecode decodes one pass of %XX escapes.
+// An incomplete or non-hex escape is left exactly
+// as written.
+func percentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexValue(s[i+1]); ok1 {
+				if lo, ok2 := hexValue(s[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexValue(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// intrinsicShapes detects the shapes a raw spelling
+// carries on its own, before twin-dependent shapes
+// are considered. Encoded spellings are matched
+// case-insensitively (%2f and %2F are one shape);
+// dot segments are matched literally, so %2e%2e is
+// encoded_dot, not dotdot_segment — the encoding is
+// the shape, and it stays quiet until canonical
+// evidence says otherwise.
+func intrinsicShapes(raw string) map[string]bool {
+	shapes := map[string]bool{}
+	lower := strings.ToLower(raw)
+	if strings.Contains(raw, "//") {
+		shapes[ShapeDoubleSlash] = true
+	}
+	if strings.Contains(raw, `\`) {
+		shapes[ShapeRawBackslash] = true
+	}
+	if strings.Contains(lower, "%2f") {
+		shapes[ShapeEncodedSlash] = true
+	}
+	if strings.Contains(lower, "%5c") {
+		shapes[ShapeEncodedBackslash] = true
+	}
+	if strings.Contains(lower, "%2e") {
+		shapes[ShapeEncodedDot] = true
+	}
+	if hasDoubleEncoding(lower) {
+		shapes[ShapeDoubleEncoded] = true
+	}
+	if strings.Contains(raw, ";") {
+		shapes[ShapeMatrixParam] = true
+	}
+	if hasEncodedUnreserved(lower) {
+		shapes[ShapeEncodedUnreserved] = true
+	}
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		switch seg {
+		case ".":
+			shapes[ShapeDotSegment] = true
+		case "..":
+			shapes[ShapeDotDotSegment] = true
+		}
+	}
+	return shapes
+}
+
+// hasEncodedUnreserved reports whether the (lowercased)
+// raw path percent-encodes an unreserved character
+// (A-Z a-z 0-9 - _ . ~) other than the dot, which has
+// its own shape: %61dmin for /admin. No legitimate
+// client encodes unreserved characters; the spelling
+// exists to be read differently by two layers. Quiet
+// on its own — some frameworks emit it innocently.
+func hasEncodedUnreserved(lower string) bool {
+	for i := 0; i+2 < len(lower); i++ {
+		if lower[i] != '%' {
+			continue
+		}
+		hi, ok1 := hexValue(lower[i+1])
+		lo, ok2 := hexValue(lower[i+2])
+		if !ok1 || !ok2 {
+			continue
+		}
+		c := hi<<4 | lo
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			c == '-' || c == '_' || c == '~' {
+			return true
+		}
+	}
+	return false
+}
+
+// staticAssetExts are file extensions whose variant
+// spellings are usually CDN/asset-routing artefacts
+// (panel review 2026-12-12): a double slash in
+// /images//logo.png is not an auth disagreement.
+// Variant-served entries on static assets stay quiet
+// unless canonical-refused evidence promotes them.
+var staticAssetExts = []string{
+	".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+	".css", ".js", ".mjs", ".map", ".woff", ".woff2",
+	".ttf", ".eot", ".webp", ".avif", ".mp4", ".webm",
+	".mp3", ".wav", ".pdf", ".txt", ".xml",
+}
+
+func isStaticAsset(template string) bool {
+	lower := strings.ToLower(template)
+	for _, ext := range staticAssetExts {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDoubleEncoding reports whether the (lowercased)
+// raw path contains %25 — an encoded percent sign —
+// followed by two hex digits: the outer layer of a
+// double-encoded character, as in %252f.
+func hasDoubleEncoding(lower string) bool {
+	for i := 0; i+4 < len(lower); i++ {
+		if lower[i] == '%' && lower[i+1] == '2' && lower[i+2] == '5' {
+			if _, ok1 := hexValue(lower[i+3]); ok1 {
+				if _, ok2 := hexValue(lower[i+4]); ok2 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// templateOf collapses ID-shaped segments of a
+// canonical path to {id} and folds token-shaped
+// segments, so one entry covers every object of a
+// route and no recorded secret rides in a template.
+func templateOf(canonical string) string {
+	segments := []string{}
+	for _, seg := range strings.Split(canonical, "/") {
+		if seg == "" {
+			continue
+		}
+		if isIDShaped(seg) {
+			segments = append(segments, "{id}")
+		} else {
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+// isIDShaped reports whether a segment looks like an
+// object identifier: a UUID, a 24-hex ObjectId, or a
+// plain number. Token-shaped segments are not IDs.
+func isIDShaped(seg string) bool {
+	return uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg)
+}
+
+var (
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+)
+
+func contains(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsInt(list []int, want int) bool {
+	for _, n := range list {
+		if n == want {
+			return true
+		}
+	}
+	return false
+}
