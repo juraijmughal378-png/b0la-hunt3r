@@ -1,0 +1,47 @@
+[
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/orders/42?_method=DELETE",
+    "request_body": "",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/orders/43",
+    "request_body": "",
+    "response_body": "{\"ok\":true}",
+    "request_headers": [
+      {
+        "name": "x-http-method-override",
+        "present": true
+      }
+    ],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "application/json"
+      }
+    ]
+  },
+  {
+    "identity_label": "bob",
+    "method": "POST",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/orders/44",
+    "request_body": "_method=patch&note=x",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 403,
+    "url": "http://127.0.0.1:4000/orders/45?_method=DELETE",
+    "request_body": "",
+    "response_body": "{\"error\":\"forbidden\"}"
+  }
+]
