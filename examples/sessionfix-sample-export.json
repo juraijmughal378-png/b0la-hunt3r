@@ -1,0 +1,90 @@
+[
+  {
+    "identity_label": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/login",
+    "request_body": "",
+    "response_body": "<html>login</html>",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "set-cookie",
+        "present": true,
+        "cookies": [
+          {
+            "session_like": true,
+            "secure": true,
+            "httponly": true,
+            "samesite": "lax",
+            "path_present": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "identity_label": "alice",
+    "method": "POST",
+    "status": 302,
+    "url": "http://127.0.0.1:4000/login",
+    "request_body": "user=alice",
+    "response_body": "",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "application/json"
+      }
+    ]
+  },
+  {
+    "identity_label": "bob",
+    "method": "POST",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/api/login",
+    "request_body": "{}",
+    "response_body": "{\"ok\":true}",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "set-cookie",
+        "present": true,
+        "cookies": [
+          {
+            "session_like": true,
+            "secure": true,
+            "httponly": true,
+            "samesite": "lax",
+            "path_present": true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/account;jsessionid=FAKESESSIONID",
+    "request_body": "",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "POST",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/logout",
+    "request_body": "",
+    "response_body": "{\"ok\":true}",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "application/json"
+      }
+    ]
+  }
+]
