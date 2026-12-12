@@ -164,7 +164,7 @@ func TestCollectHeaderHardeningAndCredentialPresence(t *testing.T) {
 }
 
 func TestCollectIncludesAPIKeyLeakAndDeserial(t *testing.T) {
-	aws := "AKIAZZZZZZZZZZZZZZZZ"
+	aws := "AKIA" + strings.Repeat("Z", 16)
 	exchanges := []models.Exchange{
 		{IdentityLabel: "alice", Method: "POST", Status: 200,
 			URL:         "https://api.example.test/keys",

@@ -43,40 +43,58 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/amplify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apicost"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apikeyleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bizflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachepoison"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cookieprefix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csrfguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/frameguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grpcguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/headerpolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hpp"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/injectmark"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginform"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodoverride"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paramtype"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pathnorm"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/raceguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ratelimit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/referrerleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionfix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soapguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sri"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
@@ -421,6 +439,114 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			// and SameSite shape: real, but ranked below.
 			add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
 		}
+	}
+	for _, e := range raceguard.Analyze(exchanges) {
+		if e.Verdict == raceguard.VerdictRefusedOnly {
+			continue // guard evidence, not triage
+		}
+		add("raceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range amplify.Analyze(exchanges) {
+		add("amplify", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range pathnorm.Analyze(exchanges) {
+		if e.Verdict == pathnorm.VerdictVariantRefused {
+			continue // edge normalising correctly
+		}
+		add("pathnorm", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range csrfguard.Analyze(exchanges) {
+		if !e.Loud {
+			// Defence observed is good news and
+			// unjudgeable (headers not captured) would
+			// flood triage on headerless recordings;
+			// both stay in the module's own command.
+			continue
+		}
+		add("csrfguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range cachepoison.Analyze(exchanges) {
+		add("cachepoison", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range hpp.Analyze(exchanges) {
+		if e.Verdict == hpp.VerdictRefusedOnly {
+			continue // validation working
+		}
+		add("hpp", e.Verdict, e.Method+" "+e.Template+" "+e.Param, e.Detail(), e.Loud)
+	}
+	for _, e := range grpcguard.Analyze(exchanges) {
+		add("grpcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range soapguard.Analyze(exchanges) {
+		add("soapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range ratelimit.Analyze(exchanges) {
+		if e.Verdict == ratelimit.VerdictUnjudgeable {
+			continue // headerless recordings would flood triage
+		}
+		add("ratelimit", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range sessionfix.Analyze(exchanges) {
+		if !e.Loud {
+			continue // rotation/token/clearing good news and
+			// unjudgeable stay in the module's own command
+		}
+		add("sessionfix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range injectmark.Analyze(exchanges) {
+		if e.Verdict == injectmark.VerdictProbeRefused {
+			continue // validation working
+		}
+		add("injectmark", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range methodoverride.Analyze(exchanges) {
+		if !e.Loud {
+			continue // POST tunnelling / safe / refused shapes
+			// stay in the module's own command
+		}
+		add("methodoverride", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range paramtype.Analyze(exchanges) {
+		if !e.Loud {
+			continue // single-family structure and refused
+			// shapes stay in the module's own command
+		}
+		add("paramtype", e.Verdict, e.Method+" "+e.Template+" "+e.Param, e.Detail(), e.Loud)
+	}
+	for _, e := range sri.Analyze(exchanges) {
+		if !e.Loud {
+			continue // style/passive/integrity-observed shapes
+			// stay in the module's own command
+		}
+		add("sri", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range loginform.Analyze(exchanges) {
+		if !e.Loud {
+			continue // autocomplete / clean-form inventory
+			// stays in the module's own command
+		}
+		add("loginform", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range frameguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // sandboxed / same-origin inventory
+			// stays in the module's own command
+		}
+		add("frameguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range referrerleak.Analyze(exchanges) {
+		if !e.Loud {
+			continue // sensitive-URL / unsafe-policy inventory
+			// stays in the module's own command
+		}
+		add("referrerleak", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range cookieprefix.Analyze(exchanges) {
+		if !e.Loud {
+			continue // kept-contract / unjudgeable inventory
+			// stays in the module's own command
+		}
+		add("cookieprefix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
 		add("xloc", c.Kind, c.Method+" "+c.URL, c.Detail(), true)
