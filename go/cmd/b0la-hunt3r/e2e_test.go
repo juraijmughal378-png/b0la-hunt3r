@@ -201,7 +201,13 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 // signals from the crAPI JSON (same module, verdict,
 // subject and loudness — different objects in Detail)
 // while the text roll-up listed all 34. Text, JSON and
-// the bench count must now agree.
+// the bench count must now agree. The count grew to 54
+// on 2026-12-11 (extra session): pageable and piileak
+// joined the roll-up and added 20 quiet signals on
+// crAPI (1 pageable, 19 piileak); loud stays 7. The
+// count grew to 56 on 2026-12-12: raceguard joined the
+// roll-up and added 2 quiet coupon-surface signals on
+// crAPI; loud stays 7.
 func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	exports := []string{
 		"../../../labs/recordings/crapi-alice.har.json",
@@ -212,7 +218,7 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("signals exit=%d stderr=%s", code, errOut)
 	}
-	if !strings.Contains(out, "34 signal(s), 7 loud") {
+	if !strings.Contains(out, "56 signal(s), 7 loud") {
 		t.Fatalf("text roll-up changed:\\n%s", out)
 	}
 	code, jsonOut, errOut := runCLI(append([]string{"signals", "--json"}, exports...)...)
@@ -229,8 +235,8 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
 		t.Fatalf("decode signals JSON: %v\\n%s", err, jsonOut)
 	}
-	if len(decoded.Signals) != 34 {
-		t.Fatalf("JSON holds %d signals, text lists 34", len(decoded.Signals))
+	if len(decoded.Signals) != 56 {
+		t.Fatalf("JSON holds %d signals, text lists 56", len(decoded.Signals))
 	}
 	secondpath, loud := 0, 0
 	for _, s := range decoded.Signals {
@@ -243,5 +249,72 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	}
 	if secondpath != 11 || loud != 7 {
 		t.Fatalf("secondpath=%d loud=%d, want 11 and 7", secondpath, loud)
+	}
+}
+
+// End-to-end for the 2026-12-12 calibration set: the
+// eighteen new inventories (nine morning + nine extra
+// session) through signals (text/JSON/MD/HTML/SARIF) and
+// calibrate, pinned to the committed snapshot.
+func TestEndToEnd20261212Workflow(t *testing.T) {
+	export := "../../../labs/calibration/synthetic-20261212/export.json"
+	truth := "../../../labs/calibration/synthetic-20261212/truth.json"
+	signalsFile := "../../../labs/calibration/synthetic-20261212/signals.json"
+
+	code, out, errOut := runCLI("signals", export)
+	if code != 0 {
+		t.Fatalf("signals exit=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{
+		"raceguard_duplicate_success", "amplify_sensitive_alias",
+		"pathnorm_variant_served_canonical_refused",
+		"csrf_no_defence_observed", "cachepoison_unkeyed_cacheable",
+		"hpp_security_param_duplicated", "sessionfix_no_rotation",
+		"injectmark_operator_accepted", "methodoverride_mutating_tunnel",
+		"paramtype_operator_object", "sri_script_no_integrity",
+		"loginform_password_via_get",
+		"frameguard_cross_origin_unsandboxed",
+		"referrerleak_sensitive_url_cross_origin",
+		"cookieprefix_host_violation",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("signals output missing %q:\n%s", want, out)
+		}
+	}
+	code, out, errOut = runCLI("signals", "--json", export)
+	if code != 0 {
+		t.Fatalf("signals --json exit=%d stderr=%s", code, errOut)
+	}
+	snapshot, err := os.ReadFile(signalsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != string(snapshot) {
+		t.Fatalf("signals --json drifted from 20261212 snapshot:\n%s", out)
+	}
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "report.md")
+	htmlPath := filepath.Join(dir, "report.html")
+	sarifPath := filepath.Join(dir, "report.sarif")
+	code, _, errOut = runCLI("signals",
+		"--md", mdPath, "--html", htmlPath, "--sarif", sarifPath, export)
+	if code != 0 {
+		t.Fatalf("signals reports exit=%d stderr=%s", code, errOut)
+	}
+	for _, path := range []string{mdPath, htmlPath, sarifPath} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "raceguard") {
+			t.Fatalf("%s missing raceguard:\n%s", path, raw)
+		}
+	}
+	code, out, errOut = runCLI("calibrate", truth, signalsFile)
+	if code != 0 {
+		t.Fatalf("calibrate exit=%d stderr=%s", code, errOut)
+	}
+	if !strings.Contains(out, "TP 15, FP 0, FN 0, TN 11") {
+		t.Fatalf("calibrate output:\n%s", out)
 	}
 }

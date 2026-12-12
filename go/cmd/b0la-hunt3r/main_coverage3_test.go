@@ -325,3 +325,49 @@ func TestRecordDumpError(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %q", code, errOut)
 	}
 }
+
+// Coverage hardening (2026-12-12 extra): shadow with no
+// shadow routes prints the none line and zombie rows.
+func TestShadowNoneAndZombie(t *testing.T) {
+	code, out, _ := runCLI("shadow", "--spec",
+		"../../../examples/shadow-sample-spec.json",
+		"../../../examples/sample-export.json")
+	if code != 0 {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if !strings.Contains(out, "zombie") && !strings.Contains(out, "none:") {
+		t.Fatalf("shadow output missing zombie/none:\n%s", out)
+	}
+}
+
+// Bench error branches (2026-12-12 extra hardening):
+// bad iterations, missing export, empty export, bad spec.
+func TestBenchErrorBranches(t *testing.T) {
+	if code, _, _ := runCLI("bench", "--iterations", "0",
+		"../../../examples/sample-export.json"); code != 2 {
+		t.Fatalf("iterations 0 exit=%d", code)
+	}
+	if code, _, _ := runCLI("bench", "--iterations", "abc",
+		"../../../examples/sample-export.json"); code != 2 {
+		t.Fatalf("iterations abc exit=%d", code)
+	}
+	if code, _, _ := runCLI("bench", "../../../examples/no-such-export.json"); code != 2 {
+		t.Fatalf("missing export exit=%d", code)
+	}
+	empty := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(empty, []byte("[]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI("bench", empty); code != 2 {
+		t.Fatalf("empty export exit=%d", code)
+	}
+	if code, _, _ := runCLI("bench", "--spec", "../../../examples/no-such-spec.json",
+		"../../../examples/sample-export.json"); code != 2 {
+		t.Fatalf("bad spec exit=%d", code)
+	}
+	code, out, _ := runCLI("bench", "--iterations", "2",
+		"../../../examples/cookieprefix-sample-export.json")
+	if code != 0 || !strings.Contains(out, "per exchange") {
+		t.Fatalf("bench cookieprefix exit=%d out=%s", code, out)
+	}
+}

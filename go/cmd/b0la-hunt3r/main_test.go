@@ -2033,7 +2033,7 @@ func TestSSRFCommand(t *testing.T) {
 // dispatch table in main.go, the printed usage, the
 // package header comment and docs/cli-catalogue.md: all
 // four must name exactly the same subcommands. The true
-// count is 61 — the historical ordinal chain calls
+// count is 79 — the historical ordinal chain calls
 // signed-url the "52nd CLI" because signals (added
 // 2026-12-08) was never given an ordinal, and bench /
 // header-policy / api-key-leak / deserial followed it;
@@ -2066,8 +2066,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 61 {
-		t.Errorf("dispatch table has %d named subcommands, want 61: %v",
+	if len(dispatch) != 79 {
+		t.Errorf("dispatch table has %d named subcommands, want 79: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2392,5 +2392,241 @@ func TestBenchCommandUsageErrors(t *testing.T) {
 		if code, _, _ := runCLI(argv...); code != 2 {
 			t.Errorf("runCLI(%v) exit=%d, want 2", argv, code)
 		}
+	}
+}
+
+func TestRaceGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("race-guard", "../../../examples/raceguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "raceguard_duplicate_success") ||
+		!strings.Contains(out, "raceguard_no_idempotency_guard") ||
+		!strings.Contains(out, "raceguard_refused_only") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	for _, leak := range []string{"WELCOME10", "\"amount\""} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("value leaked %q:\n%s", leak, out)
+		}
+	}
+	if code, _, _ := runCLI("race-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestAmplifyCommand(t *testing.T) {
+	code, out, _ := runCLI("amplify", "../../../examples/amplify-sample-export.json")
+	if code != 0 || !strings.Contains(out, "amplify_large_batch") ||
+		!strings.Contains(out, "amplify_sensitive_alias") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "000001") {
+		t.Fatalf("OTP value leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("amplify"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPathNormCommand(t *testing.T) {
+	code, out, _ := runCLI("path-norm", "../../../examples/pathnorm-sample-export.json")
+	if code != 0 || !strings.Contains(out, "pathnorm_variant_served_canonical_refused") ||
+		!strings.Contains(out, "pathnorm_variant_served") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("path-norm"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCSRFGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("csrf-guard", "../../../examples/csrfguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "csrf_no_defence_observed") ||
+		!strings.Contains(out, "csrf_weak_cookie") ||
+		!strings.Contains(out, "csrf_defence_observed") ||
+		!strings.Contains(out, "csrf_unjudgeable") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("csrf-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCachePoisonCommand(t *testing.T) {
+	code, out, _ := runCLI("cache-poison", "../../../examples/cachepoison-sample-export.json")
+	if code != 0 || !strings.Contains(out, "cachepoison_unkeyed_cacheable") ||
+		!strings.Contains(out, "cachepoison_foreign_host_reflected") ||
+		!strings.Contains(out, "cachepoison_cacheable_private_shape") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "evil.example.test") {
+		t.Fatalf("foreign host leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("cache-poison"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestHPPCommand(t *testing.T) {
+	code, out, _ := runCLI("hpp", "../../../examples/hpp-sample-export.json")
+	if code != 0 || !strings.Contains(out, "hpp_security_param_duplicated") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("hpp"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestGRPCGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("grpc-guard", "../../../examples/grpcguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "grpc_reflection_served") ||
+		!strings.Contains(out, "grpc_sensitive_method_served") ||
+		!strings.Contains(out, "grpc_plaintext") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("grpc-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSOAPGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("soap-guard", "../../../examples/soapguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "soap_wsdl_served") ||
+		!strings.Contains(out, "soap_no_wssecurity") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("soap-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestRateLimitCommand(t *testing.T) {
+	code, out, _ := runCLI("rate-limit", "../../../examples/ratelimit-sample-export.json")
+	if code != 0 || !strings.Contains(out, "ratelimit_no_evidence_many_hits") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("rate-limit"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSessionFixCommand(t *testing.T) {
+	code, out, _ := runCLI("session-fix", "../../../examples/sessionfix-sample-export.json")
+	if code != 0 || !strings.Contains(out, "sessionfix_no_rotation") ||
+		!strings.Contains(out, "sessionfix_id_in_url") ||
+		!strings.Contains(out, "sessionfix_rotation_observed") ||
+		!strings.Contains(out, "sessionfix_logout_no_clear") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "FAKESESSIONID") {
+		t.Fatalf("session value leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("session-fix"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestInjectMarkCommand(t *testing.T) {
+	code, out, _ := runCLI("inject-mark", "../../../examples/injectmark-sample-export.json")
+	if code != 0 || !strings.Contains(out, "injectmark_probe_error") ||
+		!strings.Contains(out, "injectmark_soft_error") ||
+		!strings.Contains(out, "injectmark_operator_accepted") ||
+		!strings.Contains(out, "injectmark_probe_refused") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "check the manual") {
+		t.Fatalf("signature text leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("inject-mark"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMethodOverrideCommand(t *testing.T) {
+	code, out, _ := runCLI("method-override", "../../../examples/methodoverride-sample-export.json")
+	if code != 0 || !strings.Contains(out, "methodoverride_mutating_tunnel") ||
+		!strings.Contains(out, "methodoverride_header_on_safe") ||
+		!strings.Contains(out, "methodoverride_refused") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("method-override"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestParamTypeCommand(t *testing.T) {
+	code, out, _ := runCLI("param-type", "../../../examples/paramtype-sample-export.json")
+	if code != 0 || !strings.Contains(out, "paramtype_operator_object") ||
+		!strings.Contains(out, "paramtype_multi_type") ||
+		!strings.Contains(out, "paramtype_refused") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("param-type"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSRICommand(t *testing.T) {
+	code, out, _ := runCLI("sri", "../../../examples/sri-sample-export.json")
+	if code != 0 || !strings.Contains(out, "sri_script_no_integrity") ||
+		!strings.Contains(out, "sri_mixed_active") ||
+		!strings.Contains(out, "sri_integrity_observed") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "FAKEHASHFORFIXTURE") {
+		t.Fatalf("integrity hash leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("sri"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestLoginFormCommand(t *testing.T) {
+	code, out, _ := runCLI("login-form", "../../../examples/loginform-sample-export.json")
+	if code != 0 || !strings.Contains(out, "loginform_action_downgrade") ||
+		!strings.Contains(out, "loginform_password_via_get") ||
+		!strings.Contains(out, "loginform_password_form") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("login-form"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestFrameGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("frame-guard", "../../../examples/frameguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "frameguard_cross_origin_unsandboxed") ||
+		!strings.Contains(out, "frameguard_sandbox_escape_combo") ||
+		!strings.Contains(out, "frameguard_sandboxed") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("frame-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestReferrerLeakCommand(t *testing.T) {
+	code, out, _ := runCLI("referrer-leak", "../../../examples/referrerleak-sample-export.json")
+	if code != 0 || !strings.Contains(out, "referrerleak_sensitive_url_cross_origin") ||
+		!strings.Contains(out, "referrerleak_policy_unsafe") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if strings.Contains(out, "FAKETOKENVALUE") || strings.Contains(out, "FAKESESSIONVALUE") {
+		t.Fatalf("token value leaked:\n%s", out)
+	}
+	if code, _, _ := runCLI("referrer-leak"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCookiePrefixCommand(t *testing.T) {
+	code, out, _ := runCLI("cookie-prefix", "../../../examples/cookieprefix-sample-export.json")
+	if code != 0 || !strings.Contains(out, "cookieprefix_host_violation") ||
+		!strings.Contains(out, "cookieprefix_secure_violation") ||
+		!strings.Contains(out, "cookieprefix_host_ok") ||
+		!strings.Contains(out, "cookieprefix_case_mismatch") ||
+		!strings.Contains(out, "cookieprefix_unjudgeable") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("cookie-prefix"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
 	}
 }

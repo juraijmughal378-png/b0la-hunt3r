@@ -211,6 +211,102 @@
 //	                           endpoints, deep filter nesting,
 //	                           sort parameters, wildcard terms
 //	                           (signals only)
+//	race-guard <export.json> [...] race-condition /
+//	                           limit-overrun inventory
+//	                           (62nd): duplicate one-time
+//	                           successes, missing
+//	                           idempotency guards
+//	                           (signals only)
+//	amplify <export.json> [...]  request-amplification
+//	                           inventory (63rd): GraphQL
+//	                           batching, aliasing and
+//	                           REST array packs served
+//	                           (signals only)
+//	path-norm <export.json> [...] path-normalisation
+//	                           inventory (64th):
+//	                           non-canonical path
+//	                           spellings served, esp.
+//	                           where canonical refused
+//	                           (signals only)
+//	csrf-guard <export.json> [...] CSRF-defence inventory
+//	                           (65th): cookie-auth state
+//	                           changes with no Origin/
+//	                           token/SameSite defence
+//	                           (signals only)
+//	cache-poison <export.json> [...] web-cache-poisoning
+//	                           inventory (66th): unkeyed
+//	                           headers on shared-
+//	                           cacheable responses
+//	                           (signals only)
+//	hpp <export.json> [...]      parameter-pollution
+//	                           inventory (67th):
+//	                           duplicated query/form/
+//	                           JSON parameters served
+//	                           (signals only)
+//	grpc-guard <export.json> [...] gRPC surface inventory
+//	                           (68th): reflection,
+//	                           sensitive methods,
+//	                           plaintext h2c (signals
+//	                           only)
+//	soap-guard <export.json> [...] SOAP service inventory
+//	                           (69th): WSDL disclosure,
+//	                           missing WS-Security,
+//	                           action mismatch
+//	                           (signals only)
+//	rate-limit <export.json> [...] rate-limit posture
+//	                           inventory (70th):
+//	                           sensitive endpoints,
+//	                           throttle evidence and
+//	                           headers (signals only)
+//	session-fix <export.json> [...] session-fixation /
+//	                           rotation inventory
+//	                           (71st): pre-auth session
+//	                           surviving login, session
+//	                           IDs in URLs, logout
+//	                           clearing (signals only)
+//	inject-mark <export.json> [...] injection-processing
+//	                           markers (72nd): error
+//	                           signatures in 2xx /
+//	                           probe-correlated,
+//	                           NoSQL operators served
+//	                           (signals only)
+//	method-override <export.json> [...] method-override
+//	                           tunnelling inventory
+//	                           (73rd): _method and
+//	                           override headers
+//	                           (signals only)
+//	param-type <export.json> [...] parameter type-juggling
+//	                           inventory (74th):
+//	                           operator objects,
+//	                           multi-type parameters
+//	                           (signals only)
+//	sri <export.json> [...]    subresource-integrity /
+//	                           mixed-content inventory
+//	                           (75th): cross-origin
+//	                           scripts without SRI,
+//	                           http subresources on
+//	                           https pages (signals only)
+//	login-form <export.json> [...] credential-form
+//	                           inventory (76th):
+//	                           password over http /
+//	                           via GET, action
+//	                           downgrade (signals only)
+//	frame-guard <export.json> [...] iframe framing
+//	                           inventory (77th):
+//	                           cross-origin frames
+//	                           without sandbox,
+//	                           escape combo, http
+//	                           framing (signals only)
+//	referrer-leak <export.json> [...] referrer-leakage
+//	                           inventory (78th):
+//	                           sensitive URL params
+//	                           + cross-origin
+//	                           subresources (signals only)
+//	cookie-prefix <export.json> [...] cookie name-prefix
+//	                           inventory (79th):
+//	                           __Host-/__Secure-
+//	                           contract violations
+//	                           (signals only)
 //	bench [--iterations N] [--spec <spec.json>] <export.json> [...]
 //	                           offline timing of the signals
 //	                           roll-up over recordings
@@ -239,6 +335,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/accessmatrix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/amplify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apicost"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apikeyleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
@@ -246,11 +343,14 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bizflow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachepoison"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cookieprefix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csrfguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
@@ -259,27 +359,38 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/frameguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grpcguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/headerpolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hpp"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/injectmark"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginform"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodoverride"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paramtype"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pathnorm"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/raceguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ratelimit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/referrerleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/report"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
@@ -288,10 +399,13 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionfix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soapguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sri"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
@@ -444,6 +558,42 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdPIILeak(argv[1:], stdout, stderr)
 		case "search-filter":
 			return cmdSearchFilter(argv[1:], stdout, stderr)
+		case "race-guard":
+			return cmdRaceGuard(argv[1:], stdout, stderr)
+		case "amplify":
+			return cmdAmplify(argv[1:], stdout, stderr)
+		case "path-norm":
+			return cmdPathNorm(argv[1:], stdout, stderr)
+		case "csrf-guard":
+			return cmdCSRFGuard(argv[1:], stdout, stderr)
+		case "cache-poison":
+			return cmdCachePoison(argv[1:], stdout, stderr)
+		case "hpp":
+			return cmdHPP(argv[1:], stdout, stderr)
+		case "grpc-guard":
+			return cmdGRPCGuard(argv[1:], stdout, stderr)
+		case "soap-guard":
+			return cmdSOAPGuard(argv[1:], stdout, stderr)
+		case "rate-limit":
+			return cmdRateLimit(argv[1:], stdout, stderr)
+		case "session-fix":
+			return cmdSessionFix(argv[1:], stdout, stderr)
+		case "inject-mark":
+			return cmdInjectMark(argv[1:], stdout, stderr)
+		case "method-override":
+			return cmdMethodOverride(argv[1:], stdout, stderr)
+		case "param-type":
+			return cmdParamType(argv[1:], stdout, stderr)
+		case "sri":
+			return cmdSRI(argv[1:], stdout, stderr)
+		case "login-form":
+			return cmdLoginForm(argv[1:], stdout, stderr)
+		case "frame-guard":
+			return cmdFrameGuard(argv[1:], stdout, stderr)
+		case "referrer-leak":
+			return cmdReferrerLeak(argv[1:], stdout, stderr)
+		case "cookie-prefix":
+			return cmdCookiePrefix(argv[1:], stdout, stderr)
 		case "bench":
 			return cmdBench(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -538,6 +688,24 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r pageable <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r pii-leak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r search-filter <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r race-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r amplify <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r path-norm <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r csrf-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r cache-poison <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r hpp <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r grpc-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r soap-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r rate-limit <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r session-fix <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r inject-mark <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r method-override <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r param-type <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r sri <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r login-form <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r frame-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r referrer-leak <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r cookie-prefix <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -2874,6 +3042,308 @@ func cmdSearchFilter(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// cmdRaceGuard inventories race-condition / limit-overrun
+// surface in recorded traffic (see internal/raceguard):
+// one-time and balance endpoints, duplicate identical
+// successes, missing idempotency guards. Signals only.
+func cmdRaceGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r race-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := raceguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Race-condition surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  race signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdAmplify inventories request amplification in
+// recorded traffic (see internal/amplify): GraphQL array
+// batching, field aliasing and REST array packs packing
+// many operations into one HTTP request. Signals only.
+func cmdAmplify(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r amplify <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := amplify.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Request-amplification inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  amplification signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPathNorm inventories path-normalisation spellings in
+// recorded traffic (see internal/pathnorm): non-canonical
+// path variants served, especially where the canonical
+// spelling was refused for the same identity. Signals only.
+func cmdPathNorm(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r path-norm <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := pathnorm.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Path-normalisation inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  path signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCSRFGuard inventories CSRF defences in
+// recorded traffic (see internal/csrfguard): cookie-auth
+// state-changing requests served with no Origin/Referer,
+// token header or SameSite defence visible.
+// Signals only.
+func cmdCSRFGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r csrf-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := csrfguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "CSRF-defence inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  csrf signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCachePoison inventories web-cache-poisoning
+// surface in recorded traffic (see internal/cachepoison):
+// unkeyed headers on shared-cacheable responses, foreign-
+// host reflection, cacheable private shapes.
+// Signals only.
+func cmdCachePoison(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r cache-poison <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := cachepoison.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web-cache-poisoning surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  cache-poisoning signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdHPP inventories HTTP parameter pollution in recorded
+// traffic (see internal/hpp): duplicated query, form and
+// JSON parameters and query/body collisions served 2xx.
+// Values are never printed. Signals only.
+func cmdHPP(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r hpp <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := hpp.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Parameter-pollution inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  pollution signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdGRPCGuard inventories gRPC surface in recorded
+// traffic (see internal/grpcguard): server reflection,
+// sensitive methods, plaintext transport, error detail.
+// Signals only.
+func cmdGRPCGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r grpc-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := grpcguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "gRPC surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  grpc signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSOAPGuard inventories SOAP service surface in
+// recorded traffic (see internal/soapguard): WSDL
+// disclosure, sensitive operations without WS-Security,
+// SOAPAction mismatch, fault detail categories.
+// Signals only.
+func cmdSOAPGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r soap-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := soapguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "SOAP service surface inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  soap signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdRateLimit inventories rate-limit posture in
+// recorded traffic (see internal/ratelimit): sensitive
+// and expensive endpoints, 429/Retry-After/RateLimit
+// evidence. Recordings carry no timestamps, so hit
+// counts are not rates.
+// Signals only.
+func cmdRateLimit(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r rate-limit <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := ratelimit.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Rate-limit posture inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  rate-limit signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
 // cmdSafetyPolicy runs the offline replay-safety audit over
 // recorded exports (see internal/safetypolicy): secrets in
 // URLs, the same credential sent to multiple hosts,
@@ -3720,4 +4190,307 @@ func sortedKeys(m map[string]string) []string {
 		return []string{"(none)"}
 	}
 	return keys
+}
+
+// cmdSessionFix inventories session-fixation shapes in
+// recorded traffic (see internal/sessionfix): pre-auth
+// session cookies surviving login without rotation,
+// session IDs in URLs, logout clearing behaviour.
+// Signals only.
+func cmdSessionFix(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r session-fix <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := sessionfix.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Session-fixation inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  sessionfix signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdInjectMark inventories injection-processing markers
+// in recorded traffic (see internal/injectmark): error
+// signatures in 2xx or probe-correlated responses, NoSQL
+// operator objects accepted. Signals only.
+func cmdInjectMark(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r inject-mark <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := injectmark.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Injection-marker inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  injectmark signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdMethodOverride inventories HTTP method-override
+// tunnelling in recorded traffic (see
+// internal/methodoverride): _method parameters and
+// override headers carrying mutating verbs through
+// GET/POST. Signals only.
+func cmdMethodOverride(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r method-override <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := methodoverride.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Method-override inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  methodoverride signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdParamType inventories parameter type-juggling shapes
+// in recorded traffic (see internal/paramtype): operator
+// objects smuggled through bracket syntax and parameters
+// served in multiple type families. Signals only.
+func cmdParamType(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r param-type <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := paramtype.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Parameter type-juggling inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  paramtype signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Param, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSRI inventories subresource-integrity and
+// mixed-content shapes in recorded HTML (see
+// internal/sri): cross-origin scripts/styles without
+// integrity hashes and http subresources on https pages.
+// Signals only.
+func cmdSRI(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r sri <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := sri.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Subresource-integrity inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  sri signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdLoginForm inventories credential-form shapes in
+// recorded HTML (see internal/loginform): password forms
+// over http, via GET, or downgrading from https.
+// Signals only.
+func cmdLoginForm(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r login-form <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := loginform.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Credential-form inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  loginform signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdFrameGuard inventories iframe framing shapes in
+// recorded HTML (see internal/frameguard): cross-origin
+// frames without a sandbox, the allow-scripts +
+// allow-same-origin escape combo, http framing.
+// Signals only.
+func cmdFrameGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r frame-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := frameguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Iframe framing inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  frameguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdReferrerLeak inventories referrer-leakage shapes in
+// recorded HTML (see internal/referrerleak): sensitive
+// URL parameters on pages loading cross-origin
+// subresources. Signals only.
+func cmdReferrerLeak(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r referrer-leak <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := referrerleak.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Referrer-leakage inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  referrerleak signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCookiePrefix inventories RFC 6265bis cookie
+// name-prefix contract violations in recorded Set-Cookie
+// attribute flags (see internal/cookieprefix): __Host-
+// cookies without Secure / Path=/ or with Domain, and
+// __Secure- cookies without Secure. Signals only; cookie
+// names and values are never recorded.
+func cmdCookiePrefix(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r cookie-prefix <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := cookieprefix.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Cookie name-prefix inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  cookieprefix signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
 }

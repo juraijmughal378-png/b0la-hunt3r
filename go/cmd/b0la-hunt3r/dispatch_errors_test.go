@@ -34,7 +34,11 @@ var inventoryCommands = []string{
 	"proto-pollution", "api-cost", "webhook", "signed-url",
 	"header-policy", "api-key-leak", "deserial",
 	"zombie-api", "business-flow", "pageable", "pii-leak",
-	"search-filter",
+	"search-filter", "race-guard", "amplify", "path-norm", "csrf-guard",
+	"cache-poison", "hpp", "grpc-guard", "soap-guard",
+	"rate-limit", "session-fix", "inject-mark",
+	"method-override", "param-type", "sri", "login-form",
+	"frame-guard", "referrer-leak", "cookie-prefix",
 }
 
 func TestInventoryCommandsRequireExports(t *testing.T) {
