@@ -60,7 +60,7 @@ release note, demo or pitch may say otherwise.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (61 named
+- [x] README quickstart, CLI catalogue (79 named
       subcommands), architecture and usage docs.
 - [x] Bundled examples verified by test (every
       `examples/*.json` parses; every documented example

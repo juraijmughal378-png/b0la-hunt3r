@@ -36,9 +36,12 @@ revisited before they land.
   x-content-type-options/x-frame-options/permissions-policy
   directives). Set-Cookie additionally yields attribute
   flags only — Secure/HttpOnly/SameSite category/Path
-  presence plus a `session_like` boolean computed from the
-  cookie name at capture; the cookie name and value are
-  discarded and never stored.
+  presence, Domain presence, Path-is-root, and a
+  name-prefix category (`host`/`secure`, or the `-case`
+  variants for wrong-case spellings) plus a `session_like`
+  boolean, all computed from the cookie name/attributes at
+  capture; the cookie name and value are discarded and
+  never stored.
   Everything else — Authorization, Cookie, Set-Cookie,
   X-Api-Key, any token header, and any header nobody has
   classified — is presence-only. The allowlist, not a

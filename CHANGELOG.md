@@ -1,5 +1,51 @@
 # Changelog
 
+## 2026-12-12 (daily build + extra session, local-only) — Eighteen inventories: race, amplification, path, CSRF, cache, HPP, gRPC, SOAP, rate limit, session fixation, injection markers, method override, parameter types, SRI, login forms, iframe framing, referrer leakage, cookie prefixes
+
+- **Nine morning inventories** (62nd–70th named
+  subcommands): `race-guard`, `amplify`, `path-norm`,
+  `csrf-guard`, `cache-poison`, `hpp`, `grpc-guard`,
+  `soap-guard`, `rate-limit` — offline over recordings,
+  all feeding the `signals` roll-up with remediation.
+- **Nine extra-session inventories** (71st–79th):
+  `session-fix` (pre-auth cookie surviving login,
+  session IDs in URLs, logout clearing nothing),
+  `inject-mark` (probe-correlated and soft error
+  signatures, NoSQL operators accepted),
+  `method-override` (`_method`/override-header
+  tunnelling), `param-type` (operator objects,
+  multi-type parameters), `sri` (cross-origin scripts
+  without integrity, mixed content), `login-form`
+  (password over http / via GET, action downgrade),
+  `frame-guard` (unsandboxed cross-origin iframes,
+  sandbox escape combo, http framing), `referrer-leak`
+  (sensitive URL parameters + cross-origin
+  subresources), `cookie-prefix` (__Host-/__Secure-
+  contract violations, wrong-case prefixes, prefix over
+  plaintext http; recorder stores prefix category +
+  Domain/Path-root flags, name/value still discarded).
+- **Panel guards applied** (Gemini review; OpenRouter
+  key expired, Claude/OpenAI/DeepSeek credit-blocked):
+  logout-no-clear loud only on cookie-session hosts;
+  legacy override headers (`X-Original-HTTP-Method`,
+  `X-Forwarded-Method`) recognised; additive
+  scalar+array excluded from loud multi-type;
+  JSON-in-query counted as its own type family;
+  wrong-case cookie prefixes and insecure-transport
+  prefixes loud (round 4).
+- **Lab verification**: crAPI roll-up 54 → 56 (2 quiet
+  raceguard coupon-surface), loud 7 unchanged; Juice
+  Shop unchanged (6, loud 1); seventeen modules observe
+  nothing on the recordings — honest negatives.
+- **Calibration**: synthetic set extended to the new
+  modules — TP 15 / FP 0 / FN 0 / TN 11, P/R/F1 1.000,
+  51 unlabelled.
+- **Fuzz**: 120s each on all eighteen new modules, all
+  PASS. Race clean on the new packages.
+- Go suite: **2123 tests passing** (was 1618), 79 CLI
+  commands, coverage 99.5% over 89 packages.
+- Local only — not yet pushed.
+
 ## 2026-12-11 (extra session, local-only) — Unbounded pagination + excessive data exposure + expensive search
 
 - **New inventory modules** from the extra session's research

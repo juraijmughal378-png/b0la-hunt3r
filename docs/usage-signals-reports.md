@@ -397,3 +397,147 @@ landmarks (header/main/footer, labelled sections,
 captioned tables), a skip link, a contrast-safe
 palette (loudness is text, never colour alone) and
 print CSS (white/black, no break inside a signal).
+
+## Race, amplification, path, CSRF, cache, pollution, gRPC, SOAP, rate limit
+
+2026-12-12 added nine inventories (62nd–70th named
+subcommands), all feeding the `signals` roll-up with
+per-signal remediation:
+
+```sh
+./b0la-hunt3r race-guard ../examples/raceguard-sample-export.json
+./b0la-hunt3r amplify ../examples/amplify-sample-export.json
+./b0la-hunt3r path-norm ../examples/pathnorm-sample-export.json
+./b0la-hunt3r csrf-guard ../examples/csrfguard-sample-export.json
+./b0la-hunt3r cache-poison ../examples/cachepoison-sample-export.json
+./b0la-hunt3r hpp ../examples/hpp-sample-export.json
+./b0la-hunt3r grpc-guard ../examples/grpcguard-sample-export.json
+./b0la-hunt3r soap-guard ../examples/soapguard-sample-export.json
+./b0la-hunt3r rate-limit ../examples/ratelimit-sample-export.json
+```
+
+- `race-guard` — one-time/balance endpoints (redeem,
+  coupon, transfer, withdraw…): identical request body
+  succeeding twice (loud), captured headers with no
+  idempotency/conditional guard (loud), surface
+  inventory (quiet), refused-only guard evidence.
+- `amplify` — operations packed into one HTTP request:
+  GraphQL batches (loud at 10+ with a mutation or
+  sensitive field; large pure-query batches quiet),
+  10+ aliases (loud), a sensitive field aliased 3+
+  times (loud), REST array packs (loud).
+- `path-norm` — non-canonical path spellings served,
+  loudest when the canonical spelling was refused
+  401/403 for the same identity (middleware/framework
+  disagreement); static-asset variants stay quiet.
+- `csrf-guard` — cookie-auth state changes with no
+  Origin/Referer, token/custom header or SameSite
+  defence visible (loud); weak session cookies (loud);
+  headerless recordings are unjudgeable and stay out of
+  the roll-up.
+- `cache-poison` — unkeyed headers (X-Forwarded-Host
+  and friends) on shared-cacheable responses (loud,
+  Vary-covered downgrades), foreign-host reflection in
+  cacheable bodies (loud), cacheable private shapes.
+- `hpp` — duplicated query/form/JSON parameters and
+  query/body collisions served; security parameters
+  with differing values are loud, same-value duplicates
+  never flag, values never printed.
+- `grpc-guard` — server reflection served (loud),
+  sensitive methods (loud), plaintext http (loud),
+  method inventory and grpc-message presence (quiet).
+- `soap-guard` — WSDL served (loud), sensitive
+  operations without WS-Security (loud), SOAPAction /
+  content-type action mismatch (loud), fault-detail
+  categories and operation inventory (quiet).
+- `rate-limit` — sensitive/expensive endpoints with
+  20+ served hits and zero throttle evidence (loud;
+  recordings have no timestamps, so hits are not a
+  rate), 429 guidance and RateLimit headers (quiet).
+
+On the saved lab recordings: crAPI gains 2 quiet
+raceguard coupon-surface signals (roll-up 56, loud 7);
+Juice Shop unchanged (6, loud 1). The rest observe
+nothing there — honest negatives, fixture-verified.
+
+## Session fixation, injection markers, method override
+
+The 2026-12-12 extra session added three more
+inventories (71st–73rd named subcommands), same roll-up
+and remediation discipline:
+
+```sh
+./b0la-hunt3r session-fix ../examples/sessionfix-sample-export.json
+./b0la-hunt3r inject-mark ../examples/injectmark-sample-export.json
+./b0la-hunt3r method-override ../examples/methodoverride-sample-export.json
+```
+
+- `session-fix` — pre-auth session cookie surviving
+  login with no rotation (loud), session IDs in URLs
+  (loud), logout clearing nothing (loud on cookie-session
+  hosts, quiet on token hosts); rotation observed and
+  token-login shapes inventoried quiet. Cookie values are
+  never recorded, so the judgement is structural.
+- `inject-mark` — injection-shaped input answered with a
+  DB/NoSQL/LDAP/XPath/template error signature (loud),
+  error signatures inside 2xx soft errors (loud), NoSQL
+  operator objects (`$ne`, `$gt`, `$where`…) accepted in
+  served bodies (loud); probes refused 4xx stay quiet.
+  Uncorrelated >=400 error detail remains `errorleak`'s
+  territory.
+- `method-override` — mutating verbs tunnelled through
+  `_method` on GET/POST (loud), override headers
+  (including legacy `X-Original-HTTP-Method` /
+  `X-Forwarded-Method`) on safe verbs (loud); POST
+  tunnelling, safe tunnels and refused tunnels quiet.
+
+On the saved lab recordings all three observe nothing —
+no login/logout exchanges, probes, operator objects or
+override carriers were recorded there (honest negatives,
+fixture- and calibration-verified; the synthetic set now
+scores TP 15 / FP 0 / FN 0 / TN 11).
+
+## Parameter types and subresource integrity
+
+Later in the same extra session: `param-type` (74th)
+and `sri` (75th).
+
+```sh
+./b0la-hunt3r param-type ../examples/paramtype-sample-export.json
+./b0la-hunt3r sri ../examples/sri-sample-export.json
+```
+
+- `param-type` — operator objects smuggled through
+  bracket syntax (`id[$ne]=1`, loud when served), one
+  parameter served in multiple type families (scalar /
+  array / object, JSON string / number / bool / array /
+  object — loud), single-family structure inventoried
+  quiet, refused shapes quiet. Values never printed.
+- `sri` — cross-origin scripts without integrity hashes
+  (loud), http active subresources on https pages
+  (loud), cross-origin stylesheets and passive mixed
+  content quiet, integrity-pinned loads inventoried
+  quiet. Hosts recorded, URLs not.
+
+Both observe nothing on the saved lab recordings (API
+traffic: no bracket parameters, no HTML pages).
+
+`login-form` (76th) followed in the same session:
+password forms over http, via GET, or downgrading from
+an https page (loud); autocomplete-on and clean forms
+quiet. Also 0 on both lab recordings. `frame-guard`
+(77th) followed: cross-origin iframes without sandbox,
+the allow-scripts + allow-same-origin escape combo and
+http framing (loud); sandboxed/same-origin quiet. Also
+0 on both labs. `referrer-leak` (78th) followed:
+sensitive URL parameters on pages loading cross-origin
+subresources (loud); sensitive URL alone and unsafe
+referrer policy quiet. Also 0 on both labs.
+`cookie-prefix` (79th) closed the session:
+__Host-/__Secure- contract violations, wrong-case
+prefixes and prefixes emitted over plaintext http
+(loud); kept contracts and flag-less legacy Set-Cookie
+quiet. The recorder stores prefix category +
+Domain-present + Path-root flags only — cookie name
+and value are still discarded at capture. Also 0 on
+both lab recordings.

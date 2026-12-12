@@ -101,3 +101,15 @@ Per-module benchmarks for the wave-7 modules
 `apikeyleak` ≈11.0 ms/op (after an exact literal-hint
 prefilter; ≈24.8 ms/op before it), `deserial`
 ≈10.4 ms/op.
+
+2026-12-12 update (eighteen inventories added, 79 CLI
+commands): the same stress fixture now runs
+**≈2.11 s total, ≈0.211 ms/exchange**, 10,051 signals —
+the per-exchange cost grew with the module count, still
+linear, no quadratic blowup. A second synthetic
+10,000-exchange export (header-carrying exchanges,
+login/operator/tunnel shapes) benches at ≈0.478
+ms/exchange through `b0la-hunt3r bench --iterations 3`
+(15 signals) on this VM; fixture shapes differ, so the
+two figures are not directly comparable. Machine-local,
+as always.

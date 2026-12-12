@@ -244,6 +244,122 @@ All three feed the `signals` roll-up the same way — the
 crAPI recording grew from 34 to 54 signals when they were
 added, with the loud count unchanged at 7.
 
+## 8. Nine more inventories (2026-12-12)
+
+Race conditions, request amplification, path
+normalisation, CSRF defences, cache poisoning,
+parameter pollution, gRPC and SOAP surface, and
+rate-limit posture — same offline pattern, sample export
+each:
+
+```sh
+/tmp/b0la-hunt3r race-guard examples/raceguard-sample-export.json
+/tmp/b0la-hunt3r amplify examples/amplify-sample-export.json
+/tmp/b0la-hunt3r path-norm examples/pathnorm-sample-export.json
+/tmp/b0la-hunt3r csrf-guard examples/csrfguard-sample-export.json
+/tmp/b0la-hunt3r cache-poison examples/cachepoison-sample-export.json
+/tmp/b0la-hunt3r hpp examples/hpp-sample-export.json
+/tmp/b0la-hunt3r grpc-guard examples/grpcguard-sample-export.json
+/tmp/b0la-hunt3r soap-guard examples/soapguard-sample-export.json
+/tmp/b0la-hunt3r rate-limit examples/ratelimit-sample-export.json
+```
+
+What to look for: a one-time operation succeeding twice
+(`raceguard_duplicate_success`), many operations packed
+into one HTTP request (`amplify_large_batch`,
+`amplify_sensitive_alias`), a non-canonical path spelling
+served where the canonical was refused
+(`pathnorm_variant_served_canonical_refused`), a
+cookie-auth state change with no CSRF defence
+(`csrf_no_defence_observed`), an unkeyed header on a
+shared-cacheable response
+(`cachepoison_unkeyed_cacheable`), and a security
+parameter arriving twice with different values
+(`hpp_security_param_duplicated`). On the saved lab
+recordings these add two quiet coupon-surface signals on
+crAPI (56 total, loud still 7) and nothing on Juice Shop —
+see `labs/verification/`.
+
+## 9. Session, injection and override shapes (2026-12-12 extra)
+
+Three more inventories from the extra session, same
+offline pattern, sample export each:
+
+```sh
+/tmp/b0la-hunt3r session-fix examples/sessionfix-sample-export.json
+/tmp/b0la-hunt3r inject-mark examples/injectmark-sample-export.json
+/tmp/b0la-hunt3r method-override examples/methodoverride-sample-export.json
+```
+
+What to look for: a pre-auth session cookie surviving
+login with no rotation (`sessionfix_no_rotation`), a
+NoSQL operator accepted at login
+(`injectmark_operator_accepted`), and a DELETE tunnelled
+through a GET `_method` parameter
+(`methodoverride_mutating_tunnel`). On the saved lab
+recordings all three observe nothing — no login/logout
+exchanges, probes or override carriers were recorded
+there.
+
+## 10. Parameter types and SRI (2026-12-12 extra, later)
+
+```sh
+/tmp/b0la-hunt3r param-type examples/paramtype-sample-export.json
+/tmp/b0la-hunt3r sri examples/sri-sample-export.json
+```
+
+What to look for: an operator object served
+(`paramtype_operator_object`), one parameter in two type
+families (`paramtype_multi_type`), and a cross-origin
+script with no integrity hash
+(`sri_script_no_integrity`).
+
+## 11. Login forms (2026-12-12 extra, later)
+
+```sh
+/tmp/b0la-hunt3r login-form examples/loginform-sample-export.json
+```
+
+What to look for: an https page whose form action
+downgrades to http (`loginform_action_downgrade`) and a
+password form submitted via GET
+(`loginform_password_via_get`).
+
+## 12. Iframe framing (2026-12-12 extra, later)
+
+```sh
+/tmp/b0la-hunt3r frame-guard examples/frameguard-sample-export.json
+```
+
+What to look for: a cross-origin iframe without a
+sandbox (`frameguard_cross_origin_unsandboxed`) and the
+allow-scripts + allow-same-origin escape combo
+(`frameguard_sandbox_escape_combo`).
+
+## 13. Referrer leakage (2026-12-12 extra, later)
+
+```sh
+/tmp/b0la-hunt3r referrer-leak examples/referrerleak-sample-export.json
+```
+
+What to look for: a reset-token URL loading
+cross-origin subresources
+(`referrerleak_sensitive_url_cross_origin`).
+
+## 14. Cookie name prefixes (2026-12-12 extra, later)
+
+```sh
+/tmp/b0la-hunt3r cookie-prefix examples/cookieprefix-sample-export.json
+```
+
+What to look for: a __Host- cookie missing Secure and
+Path=/ (`cookieprefix_host_violation`), a __Secure-
+cookie missing Secure, and a wrong-case __HOST- prefix
+(`cookieprefix_case_mismatch`) — browsers match
+prefixes case-sensitively, so the last one earns no
+protection at all. Cookie names and values are never
+recorded; only the prefix category and attribute flags.
+
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.

@@ -2668,3 +2668,54 @@ Juice: 46 conflicts on the public product list) — those are
 unfiltered ownership signals on shared/public data, NOT verified
 findings. Deterministic confirmation (canary + oracle + second
 clean run) is Week 3/4 work and was not claimed here.
+
+### Eighteen inventories (2026-12-12)
+
+The daily build plus extra session added eighteen
+offline inventories (62nd–79th named subcommands), each
+following the same contract: recorded traffic only,
+signals never findings, loud verdicts into the unified
+roll-up with remediation, quiet shapes in the module's
+own command, values/secrets never recorded.
+
+Morning: `raceguard` (duplicate one-time success,
+unguarded race surface), `amplify` (GraphQL
+batching/aliasing, REST array packs), `pathnorm`
+(non-canonical spellings served, canonical refused),
+`csrfguard` (cookie-auth writes with no defence
+visible), `cachepoison` (unkeyed headers on
+shared-cacheable responses), `hpp` (duplicated
+parameters), `grpcguard` (reflection, sensitive
+methods, plaintext), `soapguard` (WSDL, missing
+WS-Security), `ratelimit` (many served hits, zero
+throttle evidence).
+
+Extra session: `sessionfix` (pre-auth cookie surviving
+login — structural judgement only, cookie values are
+never recorded; logout-no-clear loud only where a
+session cookie was observed, panel guard), `injectmark`
+(probe-correlated and soft error signatures, NoSQL
+operators; uncorrelated >=400 detail stays with
+errorleak), `methodoverride` (`_method` and override
+headers, including legacy spellings), `paramtype`
+(operator objects, multi-type parameters with the
+additive scalar+array contract excluded from loud,
+JSON-in-query as its own family), `sri` (cross-origin
+scripts without integrity, mixed content), `loginform`
+(password forms over http / via GET, action downgrade),
+`frameguard` (unsandboxed cross-origin iframes, sandbox
+escape combo, http framing), `referrerleak` (sensitive
+URL parameters + cross-origin subresources),
+`cookieprefix` (__Host-/__Secure- contract violations,
+wrong-case prefixes, prefix over plaintext http; the
+recorder stores prefix category + Domain-present +
+Path-root flags computed at capture, cookie name and
+value still discarded).
+
+Verification: lab recordings — crAPI roll-up 54 → 56
+(2 quiet raceguard coupon-surface), loud 7; Juice Shop
+unchanged (6, loud 1); seventeen modules honest
+negatives there. Synthetic calibration extended:
+TP 15 / FP 0 / FN 0 / TN 11. Fuzz 120s × 18 PASS, race
+clean. Go suite 2123 tests, 79 CLI, 99.5% coverage over
+89 packages. Local only — not pushed.

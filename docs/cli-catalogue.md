@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output on 2026-12-11. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+Generated from the binary usage output on 2026-12-12. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -65,6 +65,24 @@ Usage:
   b0la-hunt3r pageable <export.json> [...]
   b0la-hunt3r pii-leak <export.json> [...]
   b0la-hunt3r search-filter <export.json> [...]
+  b0la-hunt3r race-guard <export.json> [...]
+  b0la-hunt3r amplify <export.json> [...]
+  b0la-hunt3r path-norm <export.json> [...]
+  b0la-hunt3r csrf-guard <export.json> [...]
+  b0la-hunt3r cache-poison <export.json> [...]
+  b0la-hunt3r hpp <export.json> [...]
+  b0la-hunt3r grpc-guard <export.json> [...]
+  b0la-hunt3r soap-guard <export.json> [...]
+  b0la-hunt3r rate-limit <export.json> [...]
+  b0la-hunt3r session-fix <export.json> [...]
+  b0la-hunt3r inject-mark <export.json> [...]
+  b0la-hunt3r method-override <export.json> [...]
+  b0la-hunt3r param-type <export.json> [...]
+  b0la-hunt3r sri <export.json> [...]
+  b0la-hunt3r login-form <export.json> [...]
+  b0la-hunt3r frame-guard <export.json> [...]
+  b0la-hunt3r referrer-leak <export.json> [...]
+  b0la-hunt3r cookie-prefix <export.json> [...]
   b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json

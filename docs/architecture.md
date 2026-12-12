@@ -19,16 +19,20 @@ future oracle confirms a finding.
 
 ## Command groups
 
-The binary's dispatch table has **61 named
+The binary's dispatch table has **79 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version`. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
 commands. `signals` is the one command outside that
-chain; the true total is 56 (`header-policy`
-joined in wave 5, `api-key-leak` and `deserial` in
-wave 7, 2026-12-10). The grouping below counts
+chain; the true total is 79 (eighteen inventories joined
+2026-12-12: `race-guard`, `amplify`, `path-norm`,
+`csrf-guard`, `cache-poison`, `hpp`, `grpc-guard`,
+`soap-guard`, `rate-limit`, plus extra-session
+`session-fix`, `inject-mark`, `method-override`,
+`param-type`, `sri`, `login-form`, `frame-guard`,
+`referrer-leak`, `cookie-prefix`). The grouping below counts
 the actual dispatch table, verified against the usage
 output and `cli-catalogue.md` by
 `TestUsageListsEveryCommand`.)
@@ -38,13 +42,13 @@ output and `cli-catalogue.md` by
 | Session & recording (live, scope-guarded) | 4 | `validate-config`, `login`, `record`, `import-har` |
 | Core analysis | 5 | `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph` |
 | Spec inventories (`--spec`) | 4 | `spec-security`, `auth-asym`, `bulk`, `shadow` |
-| Recording inventories | 38 | `ids`, `xloc`, `existoracle`, `grants`, `secondpath`, `actionlevel`, `versiondrift`, `adminpath`, `fieldvis`, `tenantid`, `redirect`, `enumeration`, `errorleak`, `methodmix`, `chainleak`, `workflow`, `rebind`, `graphql`, `websocket`, `recovery`, `upload`, `login-throttle`, `ssrf`, `debugpath`, `xxe`, `cors-preflight`, `sensitive-file`, `cache-deception`, `oauth`, `jwt-alg`, `host-inject`, `proto-pollution`, `api-cost`, `webhook`, `signed-url`, `header-policy`, `api-key-leak`, `deserial` |
+| Recording inventories | 61 | `ids`, `xloc`, `existoracle`, `grants`, `secondpath`, `actionlevel`, `versiondrift`, `adminpath`, `fieldvis`, `tenantid`, `redirect`, `enumeration`, `errorleak`, `methodmix`, `chainleak`, `workflow`, `rebind`, `graphql`, `websocket`, `recovery`, `upload`, `login-throttle`, `ssrf`, `debugpath`, `xxe`, `cors-preflight`, `sensitive-file`, `cache-deception`, `oauth`, `jwt-alg`, `host-inject`, `proto-pollution`, `api-cost`, `webhook`, `signed-url`, `header-policy`, `api-key-leak`, `deserial`, `zombie-api`, `business-flow`, `pageable`, `pii-leak`, `search-filter`, `race-guard`, `amplify`, `path-norm`, `csrf-guard`, `cache-poison`, `hpp`, `grpc-guard`, `soap-guard`, `rate-limit`, `session-fix`, `inject-mark`, `method-override`, `param-type`, `sri`, `login-form`, `frame-guard`, `referrer-leak`, `cookie-prefix` |
 | Safety | 1 | `safety-policy` |
 | Signals & reports | 1 | `signals` (text / `--json` / `--sarif` / `--md` / `--html`) |
 | Calibration | 1 | `calibrate` |
 | Proof contract | 1 | `proof-contract` |
 | Bench | 1 | `bench` |
-| **Total** | **56** | |
+| **Total** | **79** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).
