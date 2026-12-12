@@ -1,0 +1,34 @@
+[
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 500,
+    "url": "http://127.0.0.1:4000/search?q=%27%20OR%201%3D1--%20",
+    "request_body": "",
+    "response_body": "{\"error\":\"You have an error in your SQL syntax; check the manual\"}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/report",
+    "request_body": "",
+    "response_body": "{\"ok\":false,\"detail\":\"syntax error at or near \\\"FROM\\\"\"}"
+  },
+  {
+    "identity_label": "bob",
+    "method": "POST",
+    "status": 200,
+    "url": "http://127.0.0.1:4000/api/login",
+    "request_body": "{\"user\":\"admin\",\"password\":{\"$ne\":null}}",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "alice",
+    "method": "GET",
+    "status": 400,
+    "url": "http://127.0.0.1:4000/search?q=1%20UNION%20SELECT%20password",
+    "request_body": "",
+    "response_body": "{\"error\":\"invalid input\"}"
+  }
+]
