@@ -426,3 +426,157 @@ func TestLoadHarSetCookieFlags(t *testing.T) {
 		t.Fatalf("HAR cookie secret exported:\n%s", raw)
 	}
 }
+
+// Cookie prefix capture (2026-12-12): __Host-/__Secure-
+// categories, Domain presence and Path=/ are recorded as
+// flags; the name and value are still discarded, and the
+// sanitizer coerces a planted prefix to "".
+func TestCookiePrefixCapture(t *testing.T) {
+	flags := parseSetCookie("__Host-session=abc; Secure; Path=/; HttpOnly")
+	if flags.Prefix != "host" || !flags.PathRoot || flags.DomainPresent || !flags.SessionLike {
+		t.Fatalf("host flags = %+v", flags)
+	}
+	flags = parseSetCookie("__Secure-token=abc; Domain=example.test; Path=/app")
+	if flags.Prefix != "secure" || !flags.DomainPresent || flags.PathRoot || !flags.PathPresent {
+		t.Fatalf("secure flags = %+v", flags)
+	}
+	flags = parseSetCookie("plain=abc; Secure")
+	if flags.Prefix != "" {
+		t.Fatalf("plain flags = %+v", flags)
+	}
+	if got := sanitizeCookieFlags(models.CookieFlags{Prefix: "planted-secret"}); got.Prefix != "" {
+		t.Fatalf("sanitized prefix = %q", got.Prefix)
+	}
+	if got := sanitizeCookieFlags(models.CookieFlags{Prefix: "HOST"}); got.Prefix != "host" {
+		t.Fatalf("sanitized HOST = %q", got.Prefix)
+	}
+}
+
+// Wrong-case prefixes are recorded as "-case" categories
+// (panel round 4): browsers match __Host-/__Secure-
+// case-sensitively, so __HOST- must not read as "host".
+func TestCookiePrefixWrongCaseCapture(t *testing.T) {
+	if got := parseSetCookie("__HOST-session=abc; Secure; Path=/"); got.Prefix != "host-case" {
+		t.Fatalf("__HOST- prefix = %q", got.Prefix)
+	}
+	if got := parseSetCookie("__SECURE-token=abc; Secure"); got.Prefix != "secure-case" {
+		t.Fatalf("__SECURE- prefix = %q", got.Prefix)
+	}
+	if got := sanitizeCookieFlags(models.CookieFlags{Prefix: "host-case"}); got.Prefix != "host-case" {
+		t.Fatalf("sanitized host-case = %q", got.Prefix)
+	}
+}
+
+// Prefix flags round-trip through export/load, and a
+// planted prefix string in a foreign export is coerced
+// to "" rather than stored (2026-12-12).
+func TestCookiePrefixRoundTripAndPlanted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "export.json")
+	exchanges := []models.Exchange{{
+		IdentityLabel: "alice", Method: "POST", Status: 302,
+		URL: "https://app.example.test/login",
+		ResponseHeaders: []models.HeaderRecord{
+			{Name: "set-cookie", Present: true, Cookies: []models.CookieFlags{
+				{SessionLike: true, Secure: true, PathPresent: true,
+					Prefix: "host", PathRoot: true},
+				{Prefix: "secure-case", DomainPresent: true},
+			}},
+		},
+	}}
+	if err := DumpExchanges(exchanges, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	for _, want := range []string{`"prefix": "host"`, `"path_root": true`,
+		`"prefix": "secure-case"`, `"domain_present": true`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("export missing %s:\n%s", want, raw)
+		}
+	}
+	loaded, err := LoadExchanges(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := loaded[0].ResponseHeaders[0].Cookies
+	if len(cookies) != 2 || cookies[0].Prefix != "host" || !cookies[0].PathRoot ||
+		cookies[1].Prefix != "secure-case" || !cookies[1].DomainPresent {
+		t.Fatalf("round-trip cookies = %+v", cookies)
+	}
+	foreign := filepath.Join(t.TempDir(), "foreign.json")
+	body := `[{"identity_label":"alice","method":"GET","url":"https://api.example.test/","status":200,` +
+		`"request_body":"","response_body":"{}",` +
+		`"response_headers":[{"name":"set-cookie","present":true,` +
+		`"cookies":[{"prefix":"` + secretToken + `","secure":true}]}]}]`
+	if err := os.WriteFile(foreign, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadExchanges(foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded[0].ResponseHeaders[0].Cookies[0].Prefix; got != "" {
+		t.Fatalf("planted prefix stored: %q", got)
+	}
+}
+
+// HAR import captures the prefix category from a raw
+// __Host- Set-Cookie without storing name or value.
+func TestLoadHarHostPrefixFlags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capture.har")
+	har := `{"log":{"entries":[{"request":{"method":"POST","url":"https://api.example.test/login",` +
+		`"headers":[]},` +
+		`"response":{"status":302,"headers":[{"name":"Set-Cookie",` +
+		`"value":"__Host-session=` + secretCookie + `; Secure; HttpOnly; Path=/; SameSite=Strict"}],` +
+		`"content":{"text":""}}}]}}`
+	if err := os.WriteFile(path, []byte(har), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadHarWithHeaders(path, "alice", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cookies []models.CookieFlags
+	for _, h := range loaded[0].ResponseHeaders {
+		if h.Name == "set-cookie" {
+			cookies = h.Cookies
+		}
+	}
+	if len(cookies) != 1 || cookies[0].Prefix != "host" || !cookies[0].PathRoot ||
+		cookies[0].DomainPresent || !cookies[0].Secure {
+		t.Fatalf("HAR host-prefix flags = %+v", cookies)
+	}
+	out := filepath.Join(t.TempDir(), "export.json")
+	if err := DumpExchanges(loaded, out); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(out)
+	if strings.Contains(string(raw), secretCookie) ||
+		strings.Contains(string(raw), "__Host-session") {
+		t.Fatalf("HAR cookie name/value exported:\n%s", raw)
+	}
+}
+
+// DumpExchanges write errors surface (2026-12-12 extra
+// hardening): exporting onto a directory must fail loudly,
+// never report success with nothing written.
+func TestDumpExchangesWriteError(t *testing.T) {
+	if err := DumpExchanges(nil, t.TempDir()); err == nil {
+		t.Fatal("DumpExchanges to a directory succeeded")
+	}
+}
+
+// Session-like segment shapes (2026-12-12 extra
+// hardening): dotted/hyphenated segment names and
+// prefix-stripped names.
+func TestSessionLikeSegmentShapes(t *testing.T) {
+	for name, want := range map[string]bool{
+		"app.sid": true, "app-sess": true, "x_phpsessid": true,
+		"__Secure-auth": true, "__Host-token": true,
+		"connect": true, "consent_id": false, "theme_pref": false,
+		"": false, "sidney": false,
+	} {
+		if got := sessionLikeCookieName(name); got != want {
+			t.Fatalf("sessionLikeCookieName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

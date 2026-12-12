@@ -88,3 +88,27 @@ func TestTemplateOfUnparseable(t *testing.T) {
 		t.Fatalf("unparseable = %q, want /", got)
 	}
 }
+
+// Walk caps: depth and node limits stop pathological
+// bodies (2026-12-12 extra hardening).
+func TestWalkCaps(t *testing.T) {
+	nodes := maxWalkNodes + 1
+	called := false
+	walk("value", 0, &nodes, func(field, value string) { called = true })
+	if called {
+		t.Fatal("walk ignored node cap")
+	}
+	nodes = 0
+	walk("value", maxWalkDepth+1, &nodes, func(field, value string) { called = true })
+	if called {
+		t.Fatal("walk ignored depth cap")
+	}
+	nodes = 0
+	var fields []string
+	walk([]any{"a", []any{"b"}}, 0, &nodes, func(field, value string) {
+		fields = append(fields, value)
+	})
+	if len(fields) != 2 {
+		t.Fatalf("walk fields = %v", fields)
+	}
+}

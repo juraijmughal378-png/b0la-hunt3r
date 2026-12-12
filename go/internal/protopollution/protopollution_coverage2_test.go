@@ -87,3 +87,19 @@ func TestUnescapeInvalidPassthrough(t *testing.T) {
 		t.Fatalf("valid escape = %q, want a.b", got)
 	}
 }
+
+// endpointTemplate edges: malformed URL, hostless path,
+// userinfo/query stripping (2026-12-12 extra).
+func TestEndpointTemplateEdges(t *testing.T) {
+	cases := map[string]string{
+		"://bad url":    "/",
+		"/api/users/42": "/api/users/{id}",
+		"https://user:pass@API.Example.Test/api/x?y=1#z":                       "https://api.example.test/api/x",
+		"https://api.example.test/users/550e8400-e29b-41d4-a716-446655440000/": "https://api.example.test/users/{id}",
+	}
+	for raw, want := range cases {
+		if got := endpointTemplate(raw); got != want {
+			t.Fatalf("endpointTemplate(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

@@ -134,3 +134,28 @@ func TestSortMethodTiebreak(t *testing.T) {
 		t.Fatalf("order = %s, %s", ops[0].Operation.Method, ops[1].Operation.Method)
 	}
 }
+
+// Coverage hardening (2026-12-12 extra): requestBody
+// schema resolution edges — non-JSON media fallback and
+// media without schema.
+func TestRequestBodySchemaEdges(t *testing.T) {
+	spec := map[string]any{}
+	op := map[string]any{"requestBody": map[string]any{
+		"content": map[string]any{
+			"text/plain": map[string]any{
+				"schema": map[string]any{"type": "array"},
+			},
+		},
+	}}
+	if got := requestBodySchema(op, spec); got == nil || got["type"] != "array" {
+		t.Fatalf("non-JSON media schema = %v", got)
+	}
+	op = map[string]any{"requestBody": map[string]any{
+		"content": map[string]any{
+			"application/json": map[string]any{},
+		},
+	}}
+	if got := requestBodySchema(op, spec); got != nil {
+		t.Fatalf("schema-less media = %v", got)
+	}
+}

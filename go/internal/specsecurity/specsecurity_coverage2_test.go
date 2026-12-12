@@ -77,3 +77,22 @@ func TestDanglingSkipsBadShapes(t *testing.T) {
 		t.Fatalf("dangling = %v", got)
 	}
 }
+
+// Coverage hardening (2026-12-12 extra): non-map path
+// items are skipped, not panicked on.
+func TestDanglingSkipsNonMapPathItem(t *testing.T) {
+	spec := map[string]any{
+		"paths": map[string]any{
+			"/broken": "not-a-map",
+			"/ok": map[string]any{
+				"get": map[string]any{
+					"security": []any{map[string]any{"missingScheme": []any{}}},
+				},
+			},
+		},
+	}
+	got := DanglingSchemeReferences(spec)
+	if len(got) != 1 || got[0] != "missingScheme" {
+		t.Fatalf("dangling = %v", got)
+	}
+}

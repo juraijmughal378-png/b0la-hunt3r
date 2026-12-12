@@ -122,8 +122,17 @@ func ValueAllowlisted(name string) bool {
 // Records with an empty or over-long name are dropped.
 // It never mutates its input.
 func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
+	if in == nil {
+		return nil // not captured
+	}
 	if len(in) == 0 {
-		return nil
+		// Captured, but no headers recorded: preserve the
+		// non-nil empty slice. Nil means "not captured"
+		// (unjudgeable) across the header inventories;
+		// collapsing captured-empty to nil would silently
+		// downgrade judgeable recordings (found 2026-12-12
+		// verifying raceguard's guard verdict).
+		return []models.HeaderRecord{}
 	}
 	merged := map[string]*models.HeaderRecord{}
 	for _, h := range in {
@@ -186,6 +195,14 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 // (a planted secret, say) is replaced by the category,
 // never stored.
 func sanitizeCookieFlags(c models.CookieFlags) models.CookieFlags {
+	switch strings.ToLower(strings.TrimSpace(c.Prefix)) {
+	case "":
+		c.Prefix = ""
+	case "host", "secure", "host-case", "secure-case":
+		c.Prefix = strings.ToLower(strings.TrimSpace(c.Prefix))
+	default:
+		c.Prefix = ""
+	}
 	switch strings.ToLower(strings.TrimSpace(c.SameSite)) {
 	case "":
 		c.SameSite = ""
@@ -207,6 +224,18 @@ func parseSetCookie(raw string) models.CookieFlags {
 	if len(parts) > 0 {
 		name, _, _ := strings.Cut(strings.TrimSpace(parts[0]), "=")
 		flags.SessionLike = sessionLikeCookieName(name)
+		trimmed := strings.TrimSpace(name)
+		lower := strings.ToLower(trimmed)
+		switch {
+		case strings.HasPrefix(trimmed, "__Host-"):
+			flags.Prefix = "host"
+		case strings.HasPrefix(trimmed, "__Secure-"):
+			flags.Prefix = "secure"
+		case strings.HasPrefix(lower, "__host-"):
+			flags.Prefix = "host-case"
+		case strings.HasPrefix(lower, "__secure-"):
+			flags.Prefix = "secure-case"
+		}
 	}
 	for _, attr := range parts[1:] {
 		attr = strings.TrimSpace(attr)
@@ -229,6 +258,11 @@ func parseSetCookie(raw string) models.CookieFlags {
 		case "path":
 			if hasVal && strings.TrimSpace(val) != "" {
 				flags.PathPresent = true
+				flags.PathRoot = strings.TrimSpace(val) == "/"
+			}
+		case "domain":
+			if hasVal && strings.TrimSpace(val) != "" {
+				flags.DomainPresent = true
 			}
 		}
 	}

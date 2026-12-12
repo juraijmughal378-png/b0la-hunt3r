@@ -173,3 +173,20 @@ func TestPlausibleEpochEdges(t *testing.T) {
 		t.Fatalf("2023 millisecond epoch must be plausible")
 	}
 }
+
+// Diff shapes: JSON vs non-JSON, scalar roots, nested
+// array/object changes (2026-12-12 extra hardening).
+func TestDiffRootShapes(t *testing.T) {
+	if r := Diff(`{"a":1}`, "not json"); r.Equal || len(r.Differences) != 1 {
+		t.Fatalf("json vs text = %+v", r)
+	}
+	if r := Diff(`42`, `43`); r.Equal || len(r.Differences) == 0 {
+		t.Fatalf("scalar roots = %+v", r)
+	}
+	if r := Diff(`{"a":[1,{"b":2}]}`, `{"a":[1,{"b":3}]}`); r.Equal {
+		t.Fatalf("nested change missed: %+v", r)
+	}
+	if r := Diff(`{"a":1,"b":2}`, `{"b":2,"a":1}`); !r.Equal {
+		t.Fatalf("key order diff = %+v", r)
+	}
+}

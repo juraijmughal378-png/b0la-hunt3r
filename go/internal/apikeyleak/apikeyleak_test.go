@@ -10,11 +10,16 @@ import (
 
 // Fake, shape-only credentials. None of these is a real
 // key; they exist so the prefix shapes can be pinned.
-const (
-	fakeAWS    = "AKIAZZZZZZZZZZZZZZZZ"
-	fakeGitHub = "ghp_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
-	fakeStripe = "sk_live_ZZZZZZZZZZZZZZZZZZZZ"
-	fakeLabel  = "Zq9W8e7R6t5Y4u3I2o1P0aSdF"
+const fakeLabel = "Zq9W8e7R6t5Y4u3I2o1P0aSdF"
+
+// Shape-only fakes are built at runtime, never written
+// as full literals: secret scanners flag key-shaped
+// strings even when they are obvious fakes (the Google
+// fixture taught this on 2026-12-11).
+var (
+	fakeAWS    = "AKIA" + strings.Repeat("Z", 16)
+	fakeGitHub = "ghp_" + strings.Repeat("Z", 36)
+	fakeStripe = "sk_live_" + strings.Repeat("Z", 20)
 )
 
 // fakeGoogle is built at runtime, not written out as a

@@ -120,3 +120,23 @@ func TestHostCategoryEmpty(t *testing.T) {
 		t.Fatalf("blank host = %q", got)
 	}
 }
+
+// pathSuggestsOAuth edges: asset tails, dotted endpoint
+// names, hyphenated segments (2026-12-12 extra).
+func TestPathSuggestsOAuthEdges(t *testing.T) {
+	cases := map[string]bool{
+		"/oauth2/token.json":                true,
+		"/auth/authorize.php":               true,
+		"/login/oauth-callback":             true,
+		"/assets/oauth-logo.png":            false,
+		"/static/authorize.css":             false,
+		"/api/users":                        false,
+		"":                                  false,
+		"/.well-known/openid-configuration": true,
+	}
+	for path, want := range cases {
+		if got := pathSuggestsOAuth(path); got != want {
+			t.Fatalf("pathSuggestsOAuth(%q) = %v, want %v", path, got, want)
+		}
+	}
+}

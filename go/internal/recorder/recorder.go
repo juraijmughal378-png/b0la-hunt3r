@@ -166,13 +166,16 @@ func (r *Recorder) Close() {
 // exchangeRecord is the on-disk shape of one Exchange: exactly the
 // exported fields, snake_case, in the Python field order.
 // cookieRecord is the on-disk cookie-flags shape: booleans
-// and a SameSite category only — no name, no value, ever.
+// and SameSite/prefix categories only — no name, no value, ever.
 type cookieRecord struct {
-	SessionLike bool   `json:"session_like,omitempty"`
-	Secure      bool   `json:"secure,omitempty"`
-	HTTPOnly    bool   `json:"httponly,omitempty"`
-	SameSite    string `json:"samesite,omitempty"`
-	PathPresent bool   `json:"path_present,omitempty"`
+	SessionLike   bool   `json:"session_like,omitempty"`
+	Secure        bool   `json:"secure,omitempty"`
+	HTTPOnly      bool   `json:"httponly,omitempty"`
+	SameSite      string `json:"samesite,omitempty"`
+	PathPresent   bool   `json:"path_present,omitempty"`
+	Prefix        string `json:"prefix,omitempty"`
+	DomainPresent bool   `json:"domain_present,omitempty"`
+	PathRoot      bool   `json:"path_root,omitempty"`
 }
 
 type headerRecord struct {
@@ -208,7 +211,8 @@ func toHeaderRecords(in []models.HeaderRecord) []headerRecord {
 			rec.Cookies = append(rec.Cookies, cookieRecord{
 				SessionLike: c.SessionLike, Secure: c.Secure,
 				HTTPOnly: c.HTTPOnly, SameSite: c.SameSite,
-				PathPresent: c.PathPresent,
+				PathPresent: c.PathPresent, Prefix: c.Prefix,
+				DomainPresent: c.DomainPresent, PathRoot: c.PathRoot,
 			})
 		}
 		out = append(out, rec)
@@ -375,7 +379,7 @@ func parseHeaderRecords(item map[string]any, field string) ([]models.HeaderRecor
 // A present but malformed list rejects the record.
 // Sanitisation (SanitizeHeaders, called by the caller)
 // then drops flags on non-set-cookie records and coerces
-// SameSite to a category.
+// SameSite/prefix to categories.
 func parseCookieRecords(m map[string]any) ([]models.CookieFlags, bool) {
 	raw, present := m["cookies"]
 	if !present || raw == nil {
@@ -393,10 +397,12 @@ func parseCookieRecords(m map[string]any) ([]models.CookieFlags, bool) {
 		}
 		var flags models.CookieFlags
 		for field, dst := range map[string]*bool{
-			"session_like": &flags.SessionLike,
-			"secure":       &flags.Secure,
-			"httponly":     &flags.HTTPOnly,
-			"path_present": &flags.PathPresent,
+			"session_like":   &flags.SessionLike,
+			"secure":         &flags.Secure,
+			"httponly":       &flags.HTTPOnly,
+			"path_present":   &flags.PathPresent,
+			"domain_present": &flags.DomainPresent,
+			"path_root":      &flags.PathRoot,
 		} {
 			if v, present := cm[field]; present {
 				b, ok := v.(bool)
@@ -412,6 +418,13 @@ func parseCookieRecords(m map[string]any) ([]models.CookieFlags, bool) {
 				return nil, false
 			}
 			flags.SameSite = sv
+		}
+		if v, present := cm["prefix"]; present {
+			sv, ok := v.(string)
+			if !ok {
+				return nil, false
+			}
+			flags.Prefix = sv
 		}
 		out = append(out, flags)
 	}

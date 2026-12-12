@@ -207,3 +207,19 @@ func TestSubstituteBodyEmptyAndRefreshJSONScalar(t *testing.T) {
 		t.Fatalf("number refresh = (%v, %v)", value, changed)
 	}
 }
+
+// refreshJSON array shapes: unchanged array returns the
+// same value, depth cap stops recursion (2026-12-12
+// extra hardening).
+func TestRefreshJSONArrayShapes(t *testing.T) {
+	store := NewSessionValueStore()
+	arr := []any{"a", json.Number("1")}
+	value, changed := store.refreshJSON(arr, 0)
+	if changed {
+		t.Fatalf("unchanged array reported changed: %v", value)
+	}
+	deep := []any{[]any{[]any{"x"}}}
+	if _, changed := store.refreshJSON(deep, maxLookupDepth); changed {
+		t.Fatal("depth-capped refresh reported changed")
+	}
+}

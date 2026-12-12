@@ -131,3 +131,15 @@ func TestWriteLogRoundTrip(t *testing.T) {
 		t.Fatalf("results = %d, want 4 (2 verdicts + 2 exposures)", len(results))
 	}
 }
+
+// Write errors surface instead of being swallowed
+// (2026-12-12 extra hardening).
+func TestWriteLogErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteLog(dir, nil, nil); err == nil {
+		t.Fatal("WriteLog to a directory succeeded")
+	}
+	if err := WriteSignalLog(dir, nil); err == nil {
+		t.Fatal("WriteSignalLog to a directory succeeded")
+	}
+}

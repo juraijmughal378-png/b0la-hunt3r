@@ -342,3 +342,17 @@ func TestDetailValueFreeForEveryVerdict(t *testing.T) {
 		}
 	}
 }
+
+// Coverage hardening (2026-12-12 extra): onlyRefused
+// empty and mixed-status shapes.
+func TestOnlyRefusedEdges(t *testing.T) {
+	if onlyRefused(nil) {
+		t.Fatal("empty statuses counted as refused")
+	}
+	if !onlyRefused([]int{401, 403, 401}) {
+		t.Fatal("all-refused not recognised")
+	}
+	if onlyRefused([]int{403, 200}) {
+		t.Fatal("mixed statuses counted as refused")
+	}
+}

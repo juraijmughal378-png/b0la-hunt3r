@@ -123,3 +123,17 @@ func TestParseValueTruncatedAndDelimiter(t *testing.T) {
 		t.Fatalf("stray brace must error")
 	}
 }
+
+// Parse error shapes (2026-12-12 extra hardening).
+func TestParseErrorShapes(t *testing.T) {
+	for _, body := range []string{"", "{", `{"a":}`, "[1,", `{"a":1`, "tru", "[}"} {
+		if _, err := Parse([]byte(body)); err == nil {
+			t.Fatalf("Parse(%q) succeeded", body)
+		}
+	}
+	for _, body := range []string{"null", "true", "42", `"x"`, "[]", "{}"} {
+		if _, err := Parse([]byte(body)); err != nil {
+			t.Fatalf("Parse(%q) err = %v", body, err)
+		}
+	}
+}

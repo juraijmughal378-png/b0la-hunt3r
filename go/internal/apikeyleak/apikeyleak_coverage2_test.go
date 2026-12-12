@@ -128,3 +128,30 @@ func TestAnalyzeSortTiebreaks(t *testing.T) {
 		t.Fatalf("third = %s", entries[2].Endpoint)
 	}
 }
+
+// Coverage hardening (2026-12-12 extra): sort tiebreaks
+// across method and endpoint. Fake key shapes are built
+// at runtime so no key-shaped literal sits in the repo
+// (secret-scanning lesson, 2026-12-11).
+func TestSortTiebreaks20261212(t *testing.T) {
+	fake := "AKIA" + strings.Repeat("Z", 16)
+	entries := Analyze([]models.Exchange{
+		{IdentityLabel: "alice", Method: "POST", Status: 200,
+			URL: "https://api.example.test/b?key=" + fake},
+		{IdentityLabel: "alice", Method: "GET", Status: 200,
+			URL: "https://api.example.test/b?key=" + fake},
+		{IdentityLabel: "alice", Method: "GET", Status: 200,
+			URL: "https://api.example.test/a?key=" + fake},
+		{IdentityLabel: "alice", Method: "GET", Status: 200,
+			URL:          "https://api.example.test/a",
+			ResponseBody: `{"key":"` + fake + `"}`},
+	})
+	if len(entries) < 3 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	for i := 1; i < len(entries); i++ {
+		if rank(entries[i-1].Verdict) > rank(entries[i].Verdict) {
+			t.Fatalf("rank order broken: %+v", entries)
+		}
+	}
+}

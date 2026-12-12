@@ -77,6 +77,19 @@ type CookieFlags struct {
 	HTTPOnly    bool
 	SameSite    string // "", "lax", "strict", "none", "invalid"
 	PathPresent bool
+	// Prefix is the RFC 6265bis name-prefix category
+	// computed at capture time (2026-12-12): "", "host"
+	// (__Host-), "secure" (__Secure-), or the "-case"
+	// variants when the name carries the prefix letters
+	// in the wrong case (browsers match prefixes
+	// case-sensitively, so __HOST- earns no protection).
+	// The name itself
+	// is still discarded. DomainPresent and PathRoot are
+	// the other two __Host- rule inputs: the prefix
+	// forbids a Domain attribute and requires Path=/.
+	Prefix        string // "", "host", "secure", "host-case", "secure-case"
+	DomainPresent bool
+	PathRoot      bool
 }
 
 // HeaderRecord is one opt-in captured HTTP header (wave 5,
