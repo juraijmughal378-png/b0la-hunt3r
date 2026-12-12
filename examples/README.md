@@ -150,6 +150,91 @@ alice's thing 42 content).
   search with a sort parameter, a 3-level deep filter,
   a wildcard search term, and a deep filter refused
   (evidence the validation works there).
+- `raceguard-sample-export.json` — the `race-guard`
+  subcommand (2026-12-12): an identical coupon redemption
+  served twice, an unguarded wallet transfer with headers
+  captured, and a reward claim refused 409 (guard
+  evidence). Bodies are hashed, never printed.
+- `amplify-sample-export.json` — the `amplify`
+  subcommand (2026-12-12): a 12-operation GraphQL
+  mutation batch and an OTP field aliased five times in
+  one request, plus a small quiet query batch.
+- `pathnorm-sample-export.json` — the `path-norm`
+  subcommand (2026-12-12): admin path variants
+  (`//`, `../`) served where the canonical spelling was
+  refused 403 for the same identity, and a trailing-slash
+  twin served.
+- `csrfguard-sample-export.json` — the `csrf-guard`
+  subcommand (2026-12-12): a cookie-auth email change
+  with no CSRF defence and a SameSite=None session
+  cookie, a defended order creation, and a headerless
+  delete (unjudgeable).
+- `cachepoison-sample-export.json` — the `cache-poison`
+  subcommand (2026-12-12): an unkeyed X-Forwarded-Host
+  on a shared-cacheable page reflecting a foreign host,
+  a cacheable account-settings page, and an unkeyed
+  header on a private/no-store page.
+- `hpp-sample-export.json` — the `hpp` subcommand
+  (2026-12-12): a duplicated `id` query parameter and a
+  duplicated JSON `amount` key served, and a same-value
+  duplicate that does not flag. Values never printed.
+- `grpcguard-sample-export.json` — the `grpc-guard`
+  subcommand (2026-12-12): server reflection served, a
+  sensitive DeleteUser method over plaintext http, and a
+  normal order method.
+- `soapguard-sample-export.json` — the `soap-guard`
+  subcommand (2026-12-12): WSDL served, a sensitive
+  DeleteOrder without WS-Security, and a secured
+  GetOrder.
+- `ratelimit-sample-export.json` — the `rate-limit`
+  subcommand (2026-12-12): 25 OTP verifications served
+  with no throttle evidence, and an export endpoint
+  answering 429 with Retry-After.
+- `sessionfix-sample-export.json` — the `session-fix`
+  subcommand (2026-12-12 extra): a pre-auth session cookie
+  surviving login with no rotation, a rotating API login,
+  a session ID in the URL, and a logout that clears
+  nothing. Cookie values are never recorded.
+- `injectmark-sample-export.json` — the `inject-mark`
+  subcommand (2026-12-12 extra): a quote probe answered
+  with a SQL error, a soft error inside a 200, a NoSQL
+  `$ne` operator accepted at login, and a UNION probe
+  refused. Signature text is never printed.
+- `methodoverride-sample-export.json` — the
+  `method-override` subcommand (2026-12-12 extra): a
+  DELETE tunnelled through GET `_method`, an override
+  header on GET, a PATCH tunnelled through POST, and a
+  tunnel refused 403.
+- `paramtype-sample-export.json` — the `param-type`
+  subcommand (2026-12-12 extra): an operator object
+  `id[$ne]=1` served, `id` scalar and array both served,
+  a JSON amount as number and string, and an operator
+  shape refused. Values are never printed.
+- `sri-sample-export.json` — the `sri` subcommand
+  (2026-12-12 extra): a cross-origin script and
+  stylesheet without integrity hashes, an integrity-
+  pinned script, a mixed-content image, and an http
+  script on an https page.
+- `loginform-sample-export.json` — the `login-form`
+  subcommand (2026-12-12 extra): a clean https password
+  form, an https page whose form action downgrades to
+  http, and a password form submitted via GET.
+- `frameguard-sample-export.json` — the `frame-guard`
+  subcommand (2026-12-12 extra): a cross-origin iframe
+  without sandbox, the allow-scripts + allow-same-origin
+  escape combo, and a restrictively sandboxed frame.
+- `referrerleak-sample-export.json` — the
+  `referrer-leak` subcommand (2026-12-12 extra): a
+  reset-token URL loading cross-origin subresources, a
+  session-ID URL with same-origin assets only, and an
+  unsafe-url referrer policy. Values are never printed.
+- `cookieprefix-sample-export.json` — the
+  `cookie-prefix` subcommand (2026-12-12 extra): a
+  __Host- cookie missing Secure and Path=/, a __Secure-
+  cookie missing Secure beside a __Host- cookie keeping
+  its contract, a wrong-case __HOST- prefix, and a legacy
+  Set-Cookie without attribute flags (unjudgeable).
+  Names/values are never recorded.
 - Any export above also feeds `bench` (offline signals
   roll-up timing), e.g.
   `b0la-hunt3r bench --iterations 20 examples/sample-export.json`.
