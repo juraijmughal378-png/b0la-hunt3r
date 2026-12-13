@@ -1,0 +1,331 @@
+// Package jslib inventories versioned JavaScript
+// libraries in recorded HTML script srcs and flags the
+// ones below known-fixed or end-of-life thresholds.
+//
+// Why it matters: an outdated front-end library is a
+// known, public vulnerability shipped to every visitor —
+// old jQuery, Lodash and Handlebars versions carry
+// published XSS/prototype-pollution CVEs, and AngularJS
+// and Vue 2 receive no security fixes at all. The version
+// is usually printed in the script URL itself, so the
+// recorded traffic already contains the evidence; no
+// probing is needed.
+//
+// Threshold table (deterministic, documented here):
+//   - jquery < 3.5.0: loud (CVE-2020-11022/11023 XSS).
+//   - angularjs (angular 1.x): loud, end-of-life
+//     Dec 2021, no fixes.
+//   - bootstrap 3.x/4.x < 4.3.1: loud (XSS fixes);
+//     5.x is fine.
+//   - lodash < 4.17.21: loud (prototype pollution).
+//   - handlebars < 4.7.7: loud (prototype pollution /
+//     RCE-class fixes).
+//   - vue 1.x/2.x: loud, Vue 2 end-of-life Dec 2023.
+//   - moment (any version): quiet deprecated — the
+//     project itself says do not use it in new code.
+//   - react (any versioned): quiet inventory; no
+//     threshold asserted here.
+//
+// Verdicts:
+//   - jslib_outdated_vulnerable (loud): below a
+//     known-fixed threshold above.
+//   - jslib_eol (loud): end-of-life major line
+//     (AngularJS 1.x, Vue 1.x/2.x).
+//   - jslib_deprecated (quiet): moment, any version.
+//   - jslib_versioned (quiet): versioned library at or
+//     above its threshold, inventoried.
+//
+// Library@version strings are recorded; full URLs are
+// not. Signals, not findings: a vulnerable version may
+// be unused, patched locally, or unreachable — a human
+// confirms before calling it a finding.
+package jslib
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+const (
+	VerdictOutdatedVulnerable = "jslib_outdated_vulnerable"
+	VerdictEOL                = "jslib_eol"
+	VerdictDeprecated         = "jslib_deprecated"
+	VerdictVersioned          = "jslib_versioned"
+)
+
+// maxBodyScan bounds the HTML scanned per response.
+const maxBodyScan = 256 * 1024
+
+var scriptSrcRe = regexp.MustCompile(`(?is)<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']`)
+
+// libraryRule extracts one library's version from a
+// lower-cased script src. The separator-then-digit shape
+// keeps jquery-ui / angular-material from matching as
+// jquery / angular.
+type libraryRule struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var libraryRules = []libraryRule{
+	{"jquery", regexp.MustCompile(`jquery[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"angularjs", regexp.MustCompile(`angular(?:js)?[-./@]v?(1\.\d+\.\d+)`)},
+	{"bootstrap", regexp.MustCompile(`bootstrap[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"lodash", regexp.MustCompile(`lodash[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"handlebars", regexp.MustCompile(`handlebars[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"moment", regexp.MustCompile(`moment[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"vue", regexp.MustCompile(`vue[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"react", regexp.MustCompile(`react[-./@]v?(\d+\.\d+\.\d+)`)},
+}
+
+// Entry is one aggregated jslib signal.
+type Entry struct {
+	Template   string
+	Method     string
+	Verdict    string
+	Loud       bool
+	Identities []string
+	Hits       int
+	Statuses   []int
+	Libraries  []string
+}
+
+// Detail renders the human sentence for the entry.
+func (e Entry) Detail() string {
+	ids := strings.Join(e.Identities, ", ")
+	libs := strings.Join(e.Libraries, ", ")
+	switch e.Verdict {
+	case VerdictOutdatedVulnerable:
+		return fmt.Sprintf("%s %s loads outdated JS librar(ies) %s below known-fixed thresholds — published client-side CVEs apply; %d hit(s), identities %s, statuses %v — signal only: confirm the library is actually used and unpatched; fix if confirmed: upgrade past the threshold in the package table and re-test",
+			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
+	case VerdictEOL:
+		return fmt.Sprintf("%s %s loads end-of-life JS librar(ies) %s — no security fixes are published for this line; %d hit(s), identities %s, statuses %v — signal only: confirm usage; fix if confirmed: migrate to a supported framework version",
+			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
+	case VerdictDeprecated:
+		return fmt.Sprintf("%s %s loads deprecated JS librar(ies) %s; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s loads versioned JS librar(ies) %s at or above known thresholds; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
+	}
+}
+
+// classify applies the threshold table to one
+// library@version pair.
+func classify(name, version string) (verdict string, loud bool) {
+	switch name {
+	case "jquery":
+		if compareVersion(version, "3.5.0") < 0 {
+			return VerdictOutdatedVulnerable, true
+		}
+	case "angularjs":
+		return VerdictEOL, true // rule only matches 1.x
+	case "bootstrap":
+		major := majorOf(version)
+		if major <= 4 && compareVersion(version, "4.3.1") < 0 {
+			return VerdictOutdatedVulnerable, true
+		}
+	case "lodash":
+		if compareVersion(version, "4.17.21") < 0 {
+			return VerdictOutdatedVulnerable, true
+		}
+	case "handlebars":
+		if compareVersion(version, "4.7.7") < 0 {
+			return VerdictOutdatedVulnerable, true
+		}
+	case "moment":
+		return VerdictDeprecated, false
+	case "vue":
+		if majorOf(version) <= 2 {
+			return VerdictEOL, true
+		}
+	}
+	return VerdictVersioned, false
+}
+
+// Analyze inventories versioned JS libraries in served
+// HTML, loud first, then method, template and verdict.
+func Analyze(exchanges []models.Exchange) []Entry {
+	type agg struct {
+		entry      Entry
+		identities map[string]bool
+		statuses   map[int]bool
+		libraries  map[string]bool
+	}
+	groups := map[string]*agg{}
+	add := func(ex models.Exchange, template, verdict string, loud bool, library string) {
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		key := strings.Join([]string{method, template, verdict}, "\x00")
+		g, ok := groups[key]
+		if !ok {
+			g = &agg{
+				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				identities: map[string]bool{},
+				statuses:   map[int]bool{},
+				libraries:  map[string]bool{},
+			}
+			groups[key] = g
+		}
+		g.entry.Hits++
+		g.identities[ex.IdentityLabel] = true
+		g.statuses[ex.Status] = true
+		g.libraries[library] = true
+	}
+
+	for _, ex := range exchanges {
+		if ex.Status < 200 || ex.Status >= 300 {
+			continue
+		}
+		body := ex.ResponseBody
+		if len(body) > maxBodyScan {
+			body = body[:maxBodyScan]
+		}
+		if !strings.Contains(strings.ToLower(body), "<script") {
+			continue
+		}
+		template := templateOf(ex.URL)
+		for _, m := range scriptSrcRe.FindAllStringSubmatch(body, -1) {
+			src := strings.ToLower(strings.TrimSpace(m[1]))
+			for _, rule := range libraryRules {
+				vm := rule.re.FindStringSubmatch(src)
+				if vm == nil {
+					continue
+				}
+				verdict, loud := classify(rule.name, vm[1])
+				add(ex, template, verdict, loud, rule.name+"@"+vm[1])
+				break // one library per script src
+			}
+		}
+	}
+
+	out := []Entry{}
+	for _, g := range groups {
+		g.entry.Identities = sortedKeys(g.identities)
+		g.entry.Statuses = sortedStatuses(g.statuses)
+		g.entry.Libraries = sortedKeys(g.libraries)
+		out = append(out, g.entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Loud != out[j].Loud {
+			return out[i].Loud
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		return out[i].Verdict < out[j].Verdict
+	})
+	return out
+}
+
+// compareVersion compares dotted numeric versions:
+// -1, 0 or +1. Non-numeric parts count as 0.
+func compareVersion(a, b string) int {
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va != vb {
+			if va < vb {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func majorOf(version string) int {
+	head, _, _ := strings.Cut(version, ".")
+	n, _ := strconv.Atoi(head)
+	return n
+}
+
+// templateOf collapses ID-like path segments so the same
+// page groups together; matrix parameters are dropped.
+func templateOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" {
+		return "/"
+	}
+	parts := []string{}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "" {
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "" {
+			continue
+		}
+		if isIDShaped(seg) {
+			parts = append(parts, "{id}")
+		} else {
+			parts = append(parts, models.FoldPathSegment(seg))
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func isIDShaped(seg string) bool {
+	if isAllDigits(seg) {
+		return true
+	}
+	if len(seg) == 36 && seg[8] == '-' && seg[13] == '-' &&
+		seg[18] == '-' && seg[23] == '-' {
+		return true
+	}
+	if len(seg) == 24 {
+		for _, r := range seg {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStatuses(m map[int]bool) []int {
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}
