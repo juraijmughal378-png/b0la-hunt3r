@@ -1,0 +1,336 @@
+[
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "status": 200,
+    "url": "https://pier.example.test/api/transfer",
+    "request_body": "{}",
+    "response_body": "{\"ok\":true}",
+    "request_headers": [
+      {
+        "name": "content-length",
+        "present": true
+      },
+      {
+        "name": "transfer-encoding",
+        "present": true
+      }
+    ],
+    "response_headers": []
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "status": 400,
+    "url": "https://pier.example.test/api/strict",
+    "request_body": "{}",
+    "response_body": "{\"error\":\"bad framing\"}",
+    "request_headers": [
+      {
+        "name": "content-length",
+        "present": true
+      },
+      {
+        "name": "transfer-encoding",
+        "present": true
+      }
+    ],
+    "response_headers": []
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/legacy-page",
+    "request_body": "",
+    "response_body": "<html><body>legacy</body></html>",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "text/html"
+      },
+      {
+        "name": "content-security-policy",
+        "present": true,
+        "csp": {
+          "script_src_set": true,
+          "script_unsafe_inline": true
+        }
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/modern-page",
+    "request_body": "",
+    "response_body": "<html><body>modern</body></html>",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "text/html"
+      },
+      {
+        "name": "content-security-policy",
+        "present": true,
+        "csp": {
+          "script_src_set": true,
+          "script_nonce_or_hash": true,
+          "script_strict_dynamic": true,
+          "object_src_none": true,
+          "base_uri_set": true,
+          "frame_ancestors_set": true
+        }
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/embed-page",
+    "request_body": "",
+    "response_body": "<html><body>embed</body></html>",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "text/html"
+      },
+      {
+        "name": "cross-origin-opener-policy",
+        "present": true,
+        "value": "unsafe-none"
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/isolated-page",
+    "request_body": "",
+    "response_body": "<html><body>isolated</body></html>",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "text/html"
+      },
+      {
+        "name": "cross-origin-opener-policy",
+        "present": true,
+        "value": "same-origin"
+      },
+      {
+        "name": "cross-origin-resource-policy",
+        "present": true,
+        "value": "same-origin"
+      },
+      {
+        "name": "permissions-policy",
+        "present": true,
+        "value": "camera=(), microphone=()"
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/signup",
+    "request_body": "",
+    "response_body": "<html><form method=\"post\" action=\"/signup\"><input type=\"password\" name=\"pw\" minlength=\"14\" autocomplete=\"new-password\"></form></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/register",
+    "request_body": "",
+    "response_body": "<html><form method=\"post\" action=\"/register\"><input type=\"password\" name=\"pw\" minlength=\"14\" autocomplete=\"new-password\"><div class=\"g-recaptcha\"></div></form></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/api/feed?callback=renderFeed",
+    "request_body": "",
+    "response_body": "renderFeed({\"items\":[]})",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "application/javascript"
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/api/widgets?callback=renderWidgets",
+    "request_body": "",
+    "response_body": "{\"items\":[]}",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "application/json"
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/search-page",
+    "request_body": "",
+    "response_body": "<html><script>el.innerHTML = location.hash.slice(1);</script></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/static-page",
+    "request_body": "",
+    "response_body": "<html><script>el.innerHTML = \"<b>static</b>\";</script></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/widget",
+    "request_body": "",
+    "response_body": "<html><script>window.addEventListener('message', e => handle(e.data));</script></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/widget-safe",
+    "request_body": "",
+    "response_body": "<html><script>window.addEventListener('message', e => { if (e.origin !== 'https://pier.example.test') return; handle(e.data); });</script></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/old-page",
+    "request_body": "",
+    "response_body": "<html><script src=\"/js/jquery-3.4.1.min.js\"></script></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/new-page",
+    "request_body": "",
+    "response_body": "<html><script src=\"/js/jquery-3.7.1.min.js\"></script></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/files/",
+    "request_body": "",
+    "response_body": "<html><head><title>Index of /files</title></head><body><h1>Index of /files</h1><a href=\"a.txt\">a.txt</a></body></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/about",
+    "request_body": "",
+    "response_body": "<html><head><title>About</title></head><body>About us</body></html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "POST",
+    "status": 200,
+    "url": "https://pier.example.test/saml/acs",
+    "request_body": "SAMLResponse=PHNhbWxwOlJlc3BvbnNlPjxzYW1sOkFzc2VydGlvbj48c2FtbDpTdWJqZWN0PjxzYW1sOk5hbWVJRD5tYXJhQGV4YW1wbGUudGVzdDwvc2FtbDpOYW1lSUQ+PC9zYW1sOlN1YmplY3Q+PC9zYW1sOkFzc2VydGlvbj48L3NhbWxwOlJlc3BvbnNlPg==",
+    "response_body": "<html>welcome</html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "status": 200,
+    "url": "https://pier.example.test/saml/acs-signed",
+    "request_body": "SAMLResponse=PHNhbWxwOlJlc3BvbnNlPjxzYW1sOkFzc2VydGlvbj48ZHM6U2lnbmF0dXJlPjxkczpTaWduZWRJbmZvLz48L2RzOlNpZ25hdHVyZT48L3NhbWw6QXNzZXJ0aW9uPjwvc2FtbHA6UmVzcG9uc2U+",
+    "response_body": "<html>welcome</html>"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/auth/otp/verify?otp=123456",
+    "request_body": "",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "POST",
+    "status": 200,
+    "url": "https://pier.example.test/auth/otp/check",
+    "request_body": "otp=654321",
+    "response_body": "{\"ok\":true}"
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/reports/users.csv",
+    "request_body": "",
+    "response_body": "name,note\nalice,=2+5+cmd|' /C calc'!A0\n",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "text/csv"
+      }
+    ]
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/reports/clean.csv",
+    "request_body": "",
+    "response_body": "name,score\nalice,42\nbob,-5\n",
+    "request_headers": [],
+    "response_headers": [
+      {
+        "name": "content-type",
+        "present": true,
+        "value": "text/csv"
+      }
+    ]
+  },
+  {
+    "identity_label": "mara",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/change-password",
+    "request_body": "",
+    "response_body": "<html><form method=\"post\" action=\"/change-password\"><input type=\"password\" name=\"new_pw\"></form></html>"
+  },
+  {
+    "identity_label": "jonas",
+    "method": "GET",
+    "status": 200,
+    "url": "https://pier.example.test/set-password",
+    "request_body": "",
+    "response_body": "<html><form method=\"post\" action=\"/set-password\"><input type=\"password\" name=\"new_pw\" minlength=\"14\" autocomplete=\"new-password\"></form></html>"
+  }
+]

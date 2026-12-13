@@ -1,0 +1,491 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /auth/otp/verify",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /change-password",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /set-password",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /signup",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "POST /auth/otp/check",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /embed-page",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /isolated-page",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_script_unsafe_inline",
+      "subject": "GET /legacy-page",
+      "loud": true
+    },
+    {
+      "module": "csvguard",
+      "verdict": "csvguard_formula_cells",
+      "subject": "GET /reports/users.csv",
+      "loud": true
+    },
+    {
+      "module": "dirlisting",
+      "verdict": "dirlisting_served",
+      "subject": "GET /files",
+      "loud": true
+    },
+    {
+      "module": "domsink",
+      "verdict": "domsink_source_and_sink",
+      "subject": "GET /search-page",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_unsafe_none",
+      "subject": "GET /embed-page",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /legacy-page",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /modern-page",
+      "loud": true
+    },
+    {
+      "module": "jslib",
+      "verdict": "jslib_outdated_vulnerable",
+      "subject": "GET /old-page",
+      "loud": true
+    },
+    {
+      "module": "jsonpguard",
+      "verdict": "jsonpguard_callback_javascript",
+      "subject": "GET /api/feed",
+      "loud": true
+    },
+    {
+      "module": "otpguard",
+      "verdict": "otpguard_code_in_url",
+      "subject": "GET /auth/otp/verify",
+      "loud": true
+    },
+    {
+      "module": "passwordpolicy",
+      "verdict": "passwordpolicy_no_minlength",
+      "subject": "GET /change-password",
+      "loud": true
+    },
+    {
+      "module": "postmessageguard",
+      "verdict": "postmessageguard_listener_no_origin_check",
+      "subject": "GET /widget",
+      "loud": true
+    },
+    {
+      "module": "raceguard",
+      "verdict": "raceguard_no_idempotency_guard",
+      "subject": "POST /api/transfer",
+      "loud": true
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "secret_in_url",
+      "subject": "GET /auth/otp/verify ?otp",
+      "loud": true
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "destructive_write_recorded",
+      "subject": "POST /api/transfer",
+      "loud": true
+    },
+    {
+      "module": "samlguard",
+      "verdict": "samlguard_unsigned_assertion_shape",
+      "subject": "POST /saml/acs",
+      "loud": true
+    },
+    {
+      "module": "smuggleguard",
+      "verdict": "smuggleguard_cl_te_both_served",
+      "subject": "POST /api/transfer",
+      "loud": true
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET registration /register",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET registration /signup",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET verification /auth/otp/verify",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "POST transfer /api/transfer",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "POST verification /auth/otp/check",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /api/feed",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /api/feed",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /api/feed",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /api/feed",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /api/feed",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /api/widgets",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /api/widgets",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /api/widgets",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /api/widgets",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /api/widgets",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /embed-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /embed-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /embed-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /embed-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /embed-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /isolated-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /isolated-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /isolated-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /isolated-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /legacy-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /legacy-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /legacy-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /legacy-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /modern-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /modern-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /modern-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /modern-page",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /reports/clean.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /reports/clean.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /reports/clean.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /reports/clean.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /reports/clean.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /reports/users.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /reports/users.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /reports/users.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /reports/users.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /reports/users.csv",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "POST /api/strict",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "POST /api/strict",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "POST /api/strict",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "POST /api/strict",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "POST /api/strict",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "POST /api/transfer",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "POST /api/transfer",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "POST /api/transfer",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "POST /api/transfer",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "POST /api/transfer",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /auth/otp/check",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /saml/acs",
+      "loud": false
+    },
+    {
+      "module": "safetypolicy",
+      "verdict": "unsafe_write_no_idempotency",
+      "subject": "POST /saml/acs-signed",
+      "loud": false
+    },
+    {
+      "module": "searchfilter",
+      "verdict": "searchfilter_endpoint",
+      "subject": "GET /search-page",
+      "loud": false
+    },
+    {
+      "module": "workflow",
+      "verdict": "transition_served",
+      "subject": "/api/transfer",
+      "loud": false
+    }
+  ]
+}

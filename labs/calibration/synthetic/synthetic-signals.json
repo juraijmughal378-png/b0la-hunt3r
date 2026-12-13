@@ -2,6 +2,18 @@
   "schema_version": 1,
   "signals": [
     {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "POST /harbor/api/account-recovery/request",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "POST /harbor/api/partner-hooks/register",
+      "loud": true
+    },
+    {
       "module": "chainleak",
       "verdict": "chained_disclosure_served",
       "subject": "/harbor/api/ledger-entries/{id}",

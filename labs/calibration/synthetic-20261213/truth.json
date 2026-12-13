@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "smuggle-cl-te",
+      "module": "smuggleguard",
+      "subject": "POST /api/transfer",
+      "expected": "signal",
+      "expected_verdict": "smuggleguard_cl_te_both_served"
+    },
+    {
+      "id": "smuggle-refused",
+      "module": "smuggleguard",
+      "subject": "POST /api/strict",
+      "expected": "quiet"
+    },
+    {
+      "id": "csp-unsafe-inline",
+      "module": "cspguard",
+      "subject": "GET /legacy-page",
+      "expected": "signal",
+      "expected_verdict": "cspguard_script_unsafe_inline"
+    },
+    {
+      "id": "csp-strong",
+      "module": "cspguard",
+      "subject": "GET /modern-page",
+      "expected": "quiet"
+    },
+    {
+      "id": "isolation-coop-none",
+      "module": "isolationguard",
+      "subject": "GET /embed-page",
+      "expected": "signal",
+      "expected_verdict": "isolationguard_coop_unsafe_none"
+    },
+    {
+      "id": "isolation-isolated",
+      "module": "isolationguard",
+      "subject": "GET /isolated-page",
+      "expected": "quiet"
+    },
+    {
+      "id": "captcha-signup",
+      "module": "captchaguard",
+      "subject": "GET /signup",
+      "expected": "signal",
+      "expected_verdict": "captchaguard_sensitive_no_captcha"
+    },
+    {
+      "id": "captcha-register",
+      "module": "captchaguard",
+      "subject": "GET /register",
+      "expected": "quiet"
+    },
+    {
+      "id": "jsonp-feed",
+      "module": "jsonpguard",
+      "subject": "GET /api/feed",
+      "expected": "signal",
+      "expected_verdict": "jsonpguard_callback_javascript"
+    },
+    {
+      "id": "jsonp-widgets",
+      "module": "jsonpguard",
+      "subject": "GET /api/widgets",
+      "expected": "quiet"
+    },
+    {
+      "id": "domsink-search",
+      "module": "domsink",
+      "subject": "GET /search-page",
+      "expected": "signal",
+      "expected_verdict": "domsink_source_and_sink"
+    },
+    {
+      "id": "domsink-static",
+      "module": "domsink",
+      "subject": "GET /static-page",
+      "expected": "quiet"
+    },
+    {
+      "id": "postmessage-widget",
+      "module": "postmessageguard",
+      "subject": "GET /widget",
+      "expected": "signal",
+      "expected_verdict": "postmessageguard_listener_no_origin_check"
+    },
+    {
+      "id": "postmessage-safe",
+      "module": "postmessageguard",
+      "subject": "GET /widget-safe",
+      "expected": "quiet"
+    },
+    {
+      "id": "jslib-old",
+      "module": "jslib",
+      "subject": "GET /old-page",
+      "expected": "signal",
+      "expected_verdict": "jslib_outdated_vulnerable"
+    },
+    {
+      "id": "jslib-new",
+      "module": "jslib",
+      "subject": "GET /new-page",
+      "expected": "quiet"
+    },
+    {
+      "id": "dirlisting-files",
+      "module": "dirlisting",
+      "subject": "GET /files",
+      "expected": "signal",
+      "expected_verdict": "dirlisting_served"
+    },
+    {
+      "id": "dirlisting-about",
+      "module": "dirlisting",
+      "subject": "GET /about",
+      "expected": "quiet"
+    },
+    {
+      "id": "saml-unsigned",
+      "module": "samlguard",
+      "subject": "POST /saml/acs",
+      "expected": "signal",
+      "expected_verdict": "samlguard_unsigned_assertion_shape"
+    },
+    {
+      "id": "saml-signed",
+      "module": "samlguard",
+      "subject": "POST /saml/acs-signed",
+      "expected": "quiet"
+    },
+    {
+      "id": "otp-url",
+      "module": "otpguard",
+      "subject": "GET /auth/otp/verify",
+      "expected": "signal",
+      "expected_verdict": "otpguard_code_in_url"
+    },
+    {
+      "id": "otp-body",
+      "module": "otpguard",
+      "subject": "POST /auth/otp/check",
+      "expected": "quiet"
+    },
+    {
+      "id": "csv-formula",
+      "module": "csvguard",
+      "subject": "GET /reports/users.csv",
+      "expected": "signal",
+      "expected_verdict": "csvguard_formula_cells"
+    },
+    {
+      "id": "csv-clean",
+      "module": "csvguard",
+      "subject": "GET /reports/clean.csv",
+      "expected": "quiet"
+    },
+    {
+      "id": "pwpolicy-change",
+      "module": "passwordpolicy",
+      "subject": "GET /change-password",
+      "expected": "signal",
+      "expected_verdict": "passwordpolicy_no_minlength"
+    },
+    {
+      "id": "pwpolicy-set",
+      "module": "passwordpolicy",
+      "subject": "GET /set-password",
+      "expected": "quiet"
+    }
+  ]
+}

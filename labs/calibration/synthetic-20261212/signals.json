@@ -20,9 +20,45 @@
       "loud": true
     },
     {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /quay/account/login",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /quay/login",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "POST /quay/api/login",
+      "loud": true
+    },
+    {
       "module": "cookieprefix",
       "verdict": "cookieprefix_host_violation",
       "subject": "POST /quay/session",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quay/about",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quay/home",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quay/login",
       "loud": true
     },
     {
