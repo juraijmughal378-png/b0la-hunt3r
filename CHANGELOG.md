@@ -1,5 +1,69 @@
 # Changelog
 
+## 2026-12-13 (daily build, local-only) — Thirteen inventories: request smuggling, CSP quality, cross-origin isolation, anti-automation, JSONP, DOM sinks, postMessage, outdated JS libraries, directory listing, SAML, OTP, CSV formula injection, password policy
+
+- **Thirteen new inventories** (80th–92nd named
+  subcommands): `smuggle-guard` (CL+TE both served,
+  obfuscated Transfer-Encoding names, response framing),
+  `csp-guard` (missing/report-only CSP, unsafe-inline
+  without nonce, unsafe-eval, wildcard/data: script
+  sources), `isolation-guard` (COOP/COEP/CORP shapes,
+  Permissions-Policy wildcard grants), `captcha-guard`
+  (sensitive flows with no anti-automation marker,
+  replayed captcha tokens), `jsonp-guard` (callback
+  answered as JavaScript/reflected/on sensitive paths),
+  `dom-sink` (source+sink co-occurrence, eval family,
+  javascript: URIs), `postmessage-guard` (listeners
+  without origin checks, wildcard targetOrigin),
+  `js-lib` (versioned script URLs below known-fixed/EOL
+  thresholds, npm-CDN `@` versions included),
+  `dir-listing` (autoindex served, listing markers
+  behind a 403), `saml-guard` (unsigned assertion shape,
+  external RelayState, plaintext SAML), `otp-guard`
+  (codes in URLs, short codes accepted, attempt volume
+  without throttling), `csv-guard` (formula-leading
+  cells in served CSV exports), `password-policy`
+  (signup/change forms with no/weak minlength). All
+  offline over recordings, loud verdicts into the
+  `signals` roll-up with remediation.
+- **Recorder CSP shape**: Content-Security-Policy now
+  yields a boolean directive-category shape computed at
+  capture (like Set-Cookie flags); policy text, nonces
+  and host lists are discarded and never stored,
+  exported or re-imported. Duplicate policies merge by
+  intersection, as browsers apply them.
+- **Panel guards applied** (Gemini review; OpenRouter
+  key expired, Claude/OpenAI/DeepSeek credit-blocked):
+  javascript: URI verdict, postMessage JSON.parse sink,
+  dirlisting blocked-but-enabled, JSONP text/html
+  callback. Coverage review fixed four real bugs:
+  jsonpguard/samlguard case-variant parameter
+  nondeterminism, cspguard shape-less-header order
+  dependence, samlguard same-host RelayState with port,
+  passwordpolicy weak+strong dual verdict; plus jslib
+  npm-CDN versions and csvguard `= 2+5` formula cells.
+- **Lab verification**: all thirteen observe nothing on
+  the saved recordings (headerless API traffic) — honest
+  negatives; roll-up unchanged (crAPI 56 signals, 7
+  loud; Juice Shop 6, loud 1).
+- **Calibration**: new synthetic-20261213 set — TP 13 /
+  FP 0 / FN 0 / TN 13, P/R/F1 1.000. Older sets
+  re-scored, labelled scores unchanged (unlabelled
+  2 → 4 and 51 → 57 from the new modules).
+- **Fuzz**: 120s each on all thirteen new modules, all
+  PASS. Race clean.
+- Fuzz hardening: ratelimit/upload assertion fixes
+  (corpus retained); new fuzz targets for
+  corspreflight, jwtalg, xxe, oauth, redirect —
+  redirect fuzz caught a real leak: protocol-relative
+  values like `//?m=...` recorded query text as an
+  external "host" in Detail; host extraction now
+  validates hostname shape.
+- Go suite: **2511 tests passing** (was 2123), 92 CLI
+  commands, coverage 99.5% over 102 packages. Python
+  reference: 158 passing.
+- Local only — not yet pushed.
+
 ## 2026-12-12 (daily build + extra session, local-only) — Eighteen inventories: race, amplification, path, CSRF, cache, HPP, gRPC, SOAP, rate limit, session fixation, injection markers, method override, parameter types, SRI, login forms, iframe framing, referrer leakage, cookie prefixes
 
 - **Nine morning inventories** (62nd–70th named

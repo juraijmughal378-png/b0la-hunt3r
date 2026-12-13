@@ -2719,3 +2719,65 @@ negatives there. Synthetic calibration extended:
 TP 15 / FP 0 / FN 0 / TN 11. Fuzz 120s × 18 PASS, race
 clean. Go suite 2123 tests, 79 CLI, 99.5% coverage over
 89 packages. Local only — not pushed.
+
+### Thirteen inventories (2026-12-13)
+
+The daily build added thirteen offline inventories
+(80th–92nd named subcommands), same contract as the
+2026-12-12 eighteen: recorded traffic only, signals
+never findings, loud verdicts into the roll-up with
+remediation, quiet shapes in the module's own command,
+secret values never recorded or printed.
+
+`smuggleguard` (CL+TE both served, obfuscated
+Transfer-Encoding names, response framing; the recorder
+does not capture Go-transport Content-Length, so this
+judges HAR/imported/explicit headers — absence is not
+proof), `cspguard` (missing/report-only CSP,
+unsafe-inline without a superseding nonce/hash,
+unsafe-eval, wildcard and data:/blob: script sources;
+meta-delivered policies judged from the body),
+`isolationguard` (COOP/COEP/CORP and Permissions-Policy
+values — already allowlisted, previously unjudged),
+`captchaguard` (sensitive flows with no anti-automation
+marker, replayed captcha token values compared
+internally and never printed), `jsonpguard` (callback
+answered as JavaScript, reflected, as text/html, or on
+a sensitive path), `domsink` (DOM source+sink
+co-occurrence, eval family, javascript: URIs),
+`postmessageguard` (listeners without origin-check
+patterns, JSON.parse of unchecked data, wildcard
+targetOrigin), `jslib` (versioned script URLs below
+known-fixed/EOL thresholds, npm-CDN `@` forms included),
+`dirlisting` (autoindex served; listing markers behind
+a 403), `samlguard` (unsigned assertion shape by
+element presence only, external RelayState, plaintext
+SAML; assertion content never stored), `otpguard`
+(codes in URLs, short codes accepted, attempt volume;
+codes never printed), `csvguard` (formula-leading cells;
+cell contents never printed), `passwordpolicy`
+(signup/change/reset form minlength posture).
+
+Recorder change: Content-Security-Policy yields a
+boolean directive-category shape at capture
+(`models.CSPShape`), following the Set-Cookie flags
+precedent — policy text, nonces and host lists are
+discarded. Duplicate policies merge by intersection.
+A shape-less CSP header (pre-2026-12-13 recording)
+beside a shaped one does not change the verdict with
+header order.
+
+Verification: lab recordings — all thirteen honest
+negatives (headerless API traffic), roll-up unchanged
+(crAPI 56 signals, 7 loud; Juice Shop 6, loud 1).
+Synthetic calibration synthetic-20261213: TP 13 / FP 0 /
+FN 0 / TN 13; older sets re-scored, labelled scores
+unchanged, unlabelled 2 → 4 and 51 → 57. Panel review
+(Gemini) added four verdicts; coverage review (all
+thirteen packages to 98.8–100%) fixed case-variant
+parameter nondeterminism (jsonpguard, samlguard),
+same-host RelayState with explicit port, and the
+passwordpolicy weak+strong dual verdict. Fuzz 120s × 13
+PASS, race clean. Go suite 2511 tests, 92 CLI,
+99.5% coverage over 102 packages. Local only — not
+pushed.
