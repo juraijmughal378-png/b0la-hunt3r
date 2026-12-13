@@ -153,11 +153,11 @@ func classifyValue(value, ownHost string) (shape, host string) {
 	}
 	if strings.HasPrefix(trimmed, "//") {
 		rest := strings.TrimPrefix(trimmed, "//")
-		return ShapeProtocolRelative, strings.SplitN(rest, "/", 2)[0]
+		return ShapeProtocolRelative, hostCandidate(rest)
 	}
 	if strings.HasPrefix(trimmed, "/\\") || strings.HasPrefix(trimmed, "\\/") || strings.HasPrefix(trimmed, "\\\\") {
 		rest := strings.TrimLeft(trimmed, "/\\")
-		return ShapeBackslash, strings.SplitN(rest, "/", 2)[0]
+		return ShapeBackslash, hostCandidate(rest)
 	}
 	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" && parsed.Host != "" {
 		if strings.EqualFold(parsed.Host, ownHost) {
@@ -169,6 +169,38 @@ func classifyValue(value, ownHost string) (shape, host string) {
 		return ShapeRelative, ""
 	}
 	return ShapeOther, ""
+}
+
+// hostCandidate extracts a hostname from the start of a
+// protocol-relative/backslash value. The candidate is cut
+// at the first path/query/fragment delimiter and must be
+// hostname-shaped; anything else yields "" so query text
+// can never be recorded as a "host" (fuzz finding
+// 2026-12-13: "//?m=..." leaked the query into Detail).
+func hostCandidate(rest string) string {
+	candidate := rest
+	if i := strings.IndexAny(candidate, "/?#\\"); i >= 0 {
+		candidate = candidate[:i]
+	}
+	if candidate == "" {
+		return ""
+	}
+	host := candidate
+	if i := strings.LastIndex(candidate, ":"); i >= 0 {
+		host = candidate[:i]
+		for _, r := range candidate[i+1:] {
+			if r < '0' || r > '9' {
+				return ""
+			}
+		}
+	}
+	for _, r := range host {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '.') {
+			return ""
+		}
+	}
+	return candidate
 }
 
 func isExternalShape(shape string) bool {
@@ -229,11 +261,15 @@ type Entry struct {
 
 // Detail explains the entry in one sentence.
 func (e Entry) Detail() string {
+	hosts := strings.Join(e.ExternalHosts, ", ")
+	if hosts == "" {
+		hosts = "an unnamed external host"
+	}
 	switch e.Verdict {
 	case VerdictExternalObserved:
-		return fmt.Sprintf("%s takes %s from the client (%s); external-shaped value(s) to %s were sent and a 3xx followed — the Recorder export has no Location header, so a live probe must confirm the redirect target", e.Template, e.Param, e.Location, strings.Join(e.ExternalHosts, ", "))
+		return fmt.Sprintf("%s takes %s from the client (%s); external-shaped value(s) to %s were sent and a 3xx followed — the Recorder export has no Location header, so a live probe must confirm the redirect target", e.Template, e.Param, e.Location, hosts)
 	case VerdictExternalSent:
-		return fmt.Sprintf("%s takes %s from the client (%s); external-shaped value(s) to %s were sent but no 3xx followed in the recordings", e.Template, e.Param, e.Location, strings.Join(e.ExternalHosts, ", "))
+		return fmt.Sprintf("%s takes %s from the client (%s); external-shaped value(s) to %s were sent but no 3xx followed in the recordings", e.Template, e.Param, e.Location, hosts)
 	default:
 		return fmt.Sprintf("%s takes %s from the client (%s); only relative or same-host values observed — the safe shape", e.Template, e.Param, e.Location)
 	}

@@ -39,6 +39,7 @@ var inventoryCommands = []string{
 	"rate-limit", "session-fix", "inject-mark",
 	"method-override", "param-type", "sri", "login-form",
 	"frame-guard", "referrer-leak", "cookie-prefix",
+	"smuggle-guard", "csp-guard", "isolation-guard", "captcha-guard", "jsonp-guard", "dom-sink", "postmessage-guard", "js-lib", "dir-listing", "saml-guard", "otp-guard", "csv-guard", "password-policy",
 }
 
 func TestInventoryCommandsRequireExports(t *testing.T) {

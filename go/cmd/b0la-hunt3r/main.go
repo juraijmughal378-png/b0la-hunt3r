@@ -307,6 +307,45 @@
 //	                           __Host-/__Secure-
 //	                           contract violations
 //	                           (signals only)
+//	smuggle-guard <export.json> [...] http request-smuggling framing inventory
+//	                           (80th): CL+TE both served, obfuscated Transfer-Encoding names, response framing
+//	                           (signals only)
+//	csp-guard <export.json> [...] content-security-policy quality inventory
+//	                           (81th): missing/report-only CSP, unsafe-inline/eval, wildcard/data: script sources (shape-only recording)
+//	                           (signals only)
+//	isolation-guard <export.json> [...] cross-origin isolation inventory
+//	                           (82th): COOP/COEP/CORP shapes, Permissions-Policy wildcard grants
+//	                           (signals only)
+//	captcha-guard <export.json> [...] anti-automation inventory
+//	                           (83th): sensitive flows with no captcha marker, replayed captcha tokens
+//	                           (signals only)
+//	jsonp-guard <export.json> [...] jsonp inventory
+//	                           (84th): callback parameters answered as JavaScript / reflected / on sensitive paths
+//	                           (signals only)
+//	dom-sink <export.json> [...] dom xss sink inventory
+//	                           (85th): source+sink co-occurrence, eval family, javascript: URIs
+//	                           (signals only)
+//	postmessage-guard <export.json> [...] postmessage inventory
+//	                           (86th): listeners without origin checks, wildcard targetOrigin
+//	                           (signals only)
+//	js-lib <export.json> [...] outdated js library inventory
+//	                           (87th): versioned script URLs below known-fixed/EOL thresholds
+//	                           (signals only)
+//	dir-listing <export.json> [...] directory-listing inventory
+//	                           (88th): autoindex bodies served, listing markers behind a 403
+//	                           (signals only)
+//	saml-guard <export.json> [...] saml shape inventory
+//	                           (89th): unsigned assertion shape, external RelayState, plaintext SAML
+//	                           (signals only)
+//	otp-guard <export.json> [...] one-time-code shape inventory
+//	                           (90th): codes in URLs, short codes accepted, attempt volume without throttling
+//	                           (signals only)
+//	csv-guard <export.json> [...] csv formula-injection inventory
+//	                           (91th): served CSV exports with formula-leading cells
+//	                           (signals only)
+//	password-policy <export.json> [...] password-policy form inventory
+//	                           (92th): signup/change forms with no/weak minlength guidance
+//	                           (signals only)
 //	bench [--iterations N] [--spec <spec.json>] <export.json> [...]
 //	                           offline timing of the signals
 //	                           roll-up over recordings
@@ -345,15 +384,20 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachepoison"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/captchaguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cookieprefix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cspguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csrfguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csvguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/dirlisting"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/domsink"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
@@ -369,6 +413,9 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/injectmark"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/isolationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jslib"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginform"
@@ -377,11 +424,14 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodoverride"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/otpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paramtype"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/passwordpolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pathnorm"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/postmessageguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/raceguard"
@@ -393,6 +443,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/referrerleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/report"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/samlguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
@@ -403,6 +454,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/smuggleguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soapguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sri"
@@ -594,6 +646,32 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdReferrerLeak(argv[1:], stdout, stderr)
 		case "cookie-prefix":
 			return cmdCookiePrefix(argv[1:], stdout, stderr)
+		case "smuggle-guard":
+			return cmdSmuggleGuard(argv[1:], stdout, stderr)
+		case "csp-guard":
+			return cmdCSPGuard(argv[1:], stdout, stderr)
+		case "isolation-guard":
+			return cmdIsolationGuard(argv[1:], stdout, stderr)
+		case "captcha-guard":
+			return cmdCaptchaGuard(argv[1:], stdout, stderr)
+		case "jsonp-guard":
+			return cmdJSONPGuard(argv[1:], stdout, stderr)
+		case "dom-sink":
+			return cmdDOMSink(argv[1:], stdout, stderr)
+		case "postmessage-guard":
+			return cmdPostMessageGuard(argv[1:], stdout, stderr)
+		case "js-lib":
+			return cmdJSLib(argv[1:], stdout, stderr)
+		case "dir-listing":
+			return cmdDirListing(argv[1:], stdout, stderr)
+		case "saml-guard":
+			return cmdSAMLGuard(argv[1:], stdout, stderr)
+		case "otp-guard":
+			return cmdOTPGuard(argv[1:], stdout, stderr)
+		case "csv-guard":
+			return cmdCSVGuard(argv[1:], stdout, stderr)
+		case "password-policy":
+			return cmdPasswordPolicy(argv[1:], stdout, stderr)
 		case "bench":
 			return cmdBench(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -706,6 +784,19 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r frame-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r referrer-leak <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r cookie-prefix <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r smuggle-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r csp-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r isolation-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r captcha-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r jsonp-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r dom-sink <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r postmessage-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r js-lib <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r dir-listing <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r saml-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r otp-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r csv-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r password-policy <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -4483,6 +4574,409 @@ func cmdCookiePrefix(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Cookie name-prefix inventory")
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
 	fmt.Fprintf(stdout, "  cookieprefix signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSmuggleGuard inventories CL+TE both served, obfuscated Transfer-Encoding names, response framing
+// (see internal/smuggleguard). Signals only.
+func cmdSmuggleGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r smuggle-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := smuggleguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "HTTP request-smuggling framing inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  smuggleguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCSPGuard inventories missing/report-only CSP, unsafe-inline/eval, wildcard/data: script sources (shape-only recording)
+// (see internal/cspguard). Signals only.
+func cmdCSPGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r csp-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := cspguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Content-Security-Policy quality inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  cspguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdIsolationGuard inventories COOP/COEP/CORP shapes, Permissions-Policy wildcard grants
+// (see internal/isolationguard). Signals only.
+func cmdIsolationGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r isolation-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := isolationguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Cross-origin isolation inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  isolationguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCaptchaGuard inventories sensitive flows with no captcha marker, replayed captcha tokens
+// (see internal/captchaguard). Signals only.
+func cmdCaptchaGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r captcha-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := captchaguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Anti-automation inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  captchaguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdJSONPGuard inventories callback parameters answered as JavaScript / reflected / on sensitive paths
+// (see internal/jsonpguard). Signals only.
+func cmdJSONPGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r jsonp-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := jsonpguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "JSONP inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  jsonpguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdDOMSink inventories source+sink co-occurrence, eval family, javascript: URIs
+// (see internal/domsink). Signals only.
+func cmdDOMSink(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r dom-sink <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := domsink.Analyze(exchanges)
+	fmt.Fprintln(stdout, "DOM XSS sink inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  domsink signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPostMessageGuard inventories listeners without origin checks, wildcard targetOrigin
+// (see internal/postmessageguard). Signals only.
+func cmdPostMessageGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r postmessage-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := postmessageguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "postMessage inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  postmessageguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdJSLib inventories versioned script URLs below known-fixed/EOL thresholds
+// (see internal/jslib). Signals only.
+func cmdJSLib(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r js-lib <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := jslib.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Outdated JS library inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  jslib signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdDirListing inventories autoindex bodies served, listing markers behind a 403
+// (see internal/dirlisting). Signals only.
+func cmdDirListing(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r dir-listing <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := dirlisting.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Directory-listing inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  dirlisting signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSAMLGuard inventories unsigned assertion shape, external RelayState, plaintext SAML
+// (see internal/samlguard). Signals only.
+func cmdSAMLGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r saml-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := samlguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "SAML shape inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  samlguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdOTPGuard inventories codes in URLs, short codes accepted, attempt volume without throttling
+// (see internal/otpguard). Signals only.
+func cmdOTPGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r otp-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := otpguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "One-time-code shape inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  otpguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCSVGuard inventories served CSV exports with formula-leading cells
+// (see internal/csvguard). Signals only.
+func cmdCSVGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r csv-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := csvguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "CSV formula-injection inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  csvguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPasswordPolicy inventories signup/change forms with no/weak minlength guidance
+// (see internal/passwordpolicy). Signals only.
+func cmdPasswordPolicy(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r password-policy <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := passwordpolicy.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Password-policy form inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  passwordpolicy signals: %d\n", len(found))
 	for _, e := range found {
 		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
 			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)

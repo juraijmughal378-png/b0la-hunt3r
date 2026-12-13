@@ -2033,7 +2033,7 @@ func TestSSRFCommand(t *testing.T) {
 // dispatch table in main.go, the printed usage, the
 // package header comment and docs/cli-catalogue.md: all
 // four must name exactly the same subcommands. The true
-// count is 79 — the historical ordinal chain calls
+// count is 92 — the historical ordinal chain calls
 // signed-url the "52nd CLI" because signals (added
 // 2026-12-08) was never given an ordinal, and bench /
 // header-policy / api-key-leak / deserial followed it;
@@ -2066,8 +2066,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 79 {
-		t.Errorf("dispatch table has %d named subcommands, want 79: %v",
+	if len(dispatch) != 92 {
+		t.Errorf("dispatch table has %d named subcommands, want 92: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2627,6 +2627,150 @@ func TestCookiePrefixCommand(t *testing.T) {
 		t.Fatalf("exit=%d out=%s", code, out)
 	}
 	if code, _, _ := runCLI("cookie-prefix"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSmuggleGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("smuggle-guard", "../../../examples/smuggleguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "smuggleguard_cl_te_both_served") ||
+		!strings.Contains(out, "smuggleguard_te_obfuscated_name") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("smuggle-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCSPGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("csp-guard", "../../../examples/cspguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "cspguard_script_unsafe_inline") ||
+		!strings.Contains(out, "cspguard_missing_on_html") ||
+		!strings.Contains(out, "cspguard_strong_shape") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("csp-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestIsolationGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("isolation-guard", "../../../examples/isolationguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "isolationguard_coop_missing") ||
+		!strings.Contains(out, "isolationguard_permissions_wildcard") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("isolation-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCaptchaGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("captcha-guard", "../../../examples/captchaguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "captchaguard_sensitive_no_captcha") ||
+		!strings.Contains(out, "captchaguard_captcha_token_replayed_shape") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("captcha-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestJSONPGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("jsonp-guard", "../../../examples/jsonpguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "jsonpguard_callback_javascript") ||
+		!strings.Contains(out, "jsonpguard_callback_json") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("jsonp-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDOMSinkCommand(t *testing.T) {
+	code, out, _ := runCLI("dom-sink", "../../../examples/domsink-sample-export.json")
+	if code != 0 || !strings.Contains(out, "domsink_source_and_sink") ||
+		!strings.Contains(out, "domsink_eval_family") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("dom-sink"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPostMessageGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("postmessage-guard", "../../../examples/postmessageguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "postmessageguard_listener_no_origin_check") ||
+		!strings.Contains(out, "postmessageguard_wildcard_target") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("postmessage-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestJSLibCommand(t *testing.T) {
+	code, out, _ := runCLI("js-lib", "../../../examples/jslib-sample-export.json")
+	if code != 0 || !strings.Contains(out, "jslib_outdated_vulnerable") ||
+		!strings.Contains(out, "jslib_eol") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("js-lib"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDirListingCommand(t *testing.T) {
+	code, out, _ := runCLI("dir-listing", "../../../examples/dirlisting-sample-export.json")
+	if code != 0 || !strings.Contains(out, "dirlisting_served") ||
+		!strings.Contains(out, "dirlisting_parent_link") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("dir-listing"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSAMLGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("saml-guard", "../../../examples/samlguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "samlguard_unsigned_assertion_shape") ||
+		!strings.Contains(out, "samlguard_relaystate_external") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("saml-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestOTPGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("otp-guard", "../../../examples/otpguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "otpguard_code_in_url") ||
+		!strings.Contains(out, "otpguard_short_code_accepted") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("otp-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCSVGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("csv-guard", "../../../examples/csvguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "csvguard_formula_cells") ||
+		!strings.Contains(out, "csvguard_export_no_formula") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("csv-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPasswordPolicyCommand(t *testing.T) {
+	code, out, _ := runCLI("password-policy", "../../../examples/passwordpolicy-sample-export.json")
+	if code != 0 || !strings.Contains(out, "passwordpolicy_no_minlength") ||
+		!strings.Contains(out, "passwordpolicy_weak_minlength") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("password-policy"); code != 2 {
 		t.Fatalf("usage exit=%d", code)
 	}
 }

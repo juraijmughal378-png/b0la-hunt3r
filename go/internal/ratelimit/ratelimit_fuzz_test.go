@@ -42,7 +42,15 @@ func FuzzAnalyze(f *testing.F) {
 			if strings.Contains(e.Detail(), "FUZZ-SECRET-VALUE") {
 				t.Fatalf("header value leaked: %s", e.Detail())
 			}
-			if e.Template == url && url != "" {
+			// A bare path URL templates to itself —
+			// that is correct, not a leak (fuzz
+			// finding 2026-12-13, corpus f480afa3).
+			// The leak shape is a template carrying
+			// scheme/host/query/fragment from the
+			// raw URL.
+			if e.Template == url && url != "" &&
+				(strings.Contains(url, "://") ||
+					strings.ContainsAny(url, "?#")) {
 				t.Fatalf("template echoed raw URL: %q", url)
 			}
 		}

@@ -23,7 +23,8 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	truth := "../../../labs/calibration/synthetic/synthetic-truth.json"
 	signalsFile := "../../../labs/calibration/synthetic/synthetic-signals.json"
 
-	// signals (text): 25 exchanges, 9 signals, 6 loud.
+	// signals (text): 25 exchanges, 11 signals, 8 loud
+	// (captchaguard added 2 loud on 2026-12-13).
 	code, out, errOut := runCLI("signals", export)
 	if code != 0 {
 		t.Fatalf("signals exit=%d stderr=%s out=%s", code, errOut, out)
@@ -31,7 +32,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	for _, want := range []string{
 		"Unified signal roll-up",
 		"exchanges scanned: 25",
-		"9 signal(s), 6 loud",
+		"11 signal(s), 8 loud",
 		"chained_disclosure_served",
 		"signed_url_long_lived",
 		"signals are not findings",
@@ -41,7 +42,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 		}
 	}
 
-	// signals --json: schema_version 1, 9 entries,
+	// signals --json: schema_version 1, 11 entries,
 	// loud first, byte-identical to the committed
 	// synthetic snapshot the calibrate step scores.
 	code, out, errOut = runCLI("signals", "--json", export)
@@ -59,7 +60,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
 		t.Fatalf("decode signals JSON: %v\n%s", err, out)
 	}
-	if decoded.SchemaVersion != 1 || len(decoded.Signals) != 9 ||
+	if decoded.SchemaVersion != 1 || len(decoded.Signals) != 11 ||
 		!decoded.Signals[0].Loud {
 		t.Fatalf("signals JSON = %+v", decoded)
 	}
@@ -86,7 +87,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 			"# B0LA-HUNT3R access-control triage report",
 			"Signals are not findings",
 			"Exchanges scanned: 25",
-			"Signals: 9 (6 loud)",
+			"Signals: 11 (8 loud)",
 			"chained_disclosure_served",
 		},
 		htmlPath: {
@@ -125,7 +126,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	}
 	for _, want := range []string{
 		"overall: TP 7, FP 0, FN 0, TN 5, precision 1.000, recall 1.000, F1 1.000",
-		"unlabelled signals: 2",
+		"unlabelled signals: 4",
 		"signals are not findings",
 	} {
 		if !strings.Contains(out, want) {
@@ -143,7 +144,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 		"Signals roll-up benchmark",
 		"iterations: 3",
 		"exchanges per iteration: 25",
-		"signals per iteration: 9 (6 loud)",
+		"signals per iteration: 11 (8 loud)",
 		"per exchange: ",
 		"Signals are not findings",
 	} {
