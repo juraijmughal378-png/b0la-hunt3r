@@ -110,6 +110,12 @@ type HeaderRecord struct {
 	Present bool
 	Value   string // allowlisted headers only; empty otherwise
 	Cookies []CookieFlags
+	// CSP is non-nil only on a content-security-policy
+	// (or -report-only) record: the directive-category
+	// shape computed at capture (2026-12-13). The policy
+	// value — which carries script nonces — is discarded
+	// exactly like a cookie value; see CSPShape.
+	CSP *CSPShape
 }
 
 // Exchange is one recorded request/response, tagged with its identity.

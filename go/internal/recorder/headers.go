@@ -108,6 +108,13 @@ var valueAllowlist = map[string]bool{
 	"x-frame-options":              true,
 }
 
+// isCSPHeader reports whether name is a CSP policy
+// header whose shape (never value) may be recorded.
+func isCSPHeader(name string) bool {
+	return name == "content-security-policy" ||
+		name == "content-security-policy-report-only"
+}
+
 // ValueAllowlisted reports whether name's value may be
 // stored in a recording.
 func ValueAllowlisted(name string) bool {
@@ -153,6 +160,18 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 				if len(rec.Cookies) < maxCookieRecords {
 					rec.Cookies = append(rec.Cookies, sanitizeCookieFlags(c))
 				}
+			}
+		}
+		if isCSPHeader(name) && h.CSP != nil {
+			// Boolean categories only — nothing textual
+			// to coerce. Duplicate policies merge by
+			// intersection, as browsers apply them.
+			if rec.CSP == nil {
+				shape := *h.CSP
+				rec.CSP = &shape
+			} else {
+				merged := models.MergeCSPShapes(*rec.CSP, *h.CSP)
+				rec.CSP = &merged
 			}
 		}
 		if h.Value != "" && valueAllowlist[name] {
@@ -331,6 +350,10 @@ func captureHTTPHeaders(h http.Header) []models.HeaderRecord {
 			if strings.EqualFold(name, "set-cookie") {
 				rec.Cookies = []models.CookieFlags{parseSetCookie(v)}
 			}
+			if isCSPHeader(strings.ToLower(name)) {
+				shape := models.ParseCSPShape(v)
+				rec.CSP = &shape
+			}
 			raw = append(raw, rec)
 		}
 	}
@@ -359,6 +382,10 @@ func harHeaders(v any) []models.HeaderRecord {
 		rec := models.HeaderRecord{Name: name, Present: true, Value: value}
 		if strings.EqualFold(name, "set-cookie") {
 			rec.Cookies = []models.CookieFlags{parseSetCookie(value)}
+		}
+		if isCSPHeader(strings.ToLower(name)) {
+			shape := models.ParseCSPShape(value)
+			rec.CSP = &shape
 		}
 		raw = append(raw, rec)
 	}

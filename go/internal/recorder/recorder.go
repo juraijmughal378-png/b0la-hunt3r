@@ -178,11 +178,33 @@ type cookieRecord struct {
 	PathRoot      bool   `json:"path_root,omitempty"`
 }
 
+// cspRecord is the on-disk CSP-shape form: boolean
+// directive categories only — no nonce, no host list,
+// no policy text, ever (2026-12-13).
+type cspRecord struct {
+	ScriptSrcSet        bool `json:"script_src_set,omitempty"`
+	DefaultSrcSet       bool `json:"default_src_set,omitempty"`
+	ScriptUnsafeInline  bool `json:"script_unsafe_inline,omitempty"`
+	ScriptUnsafeEval    bool `json:"script_unsafe_eval,omitempty"`
+	ScriptWildcard      bool `json:"script_wildcard,omitempty"`
+	ScriptDataBlob      bool `json:"script_data_blob,omitempty"`
+	ScriptNonceOrHash   bool `json:"script_nonce_or_hash,omitempty"`
+	ScriptStrictDynamic bool `json:"script_strict_dynamic,omitempty"`
+	StyleUnsafeInline   bool `json:"style_unsafe_inline,omitempty"`
+	ObjectSrcNone       bool `json:"object_src_none,omitempty"`
+	BaseURISet          bool `json:"base_uri_set,omitempty"`
+	FrameAncestorsSet   bool `json:"frame_ancestors_set,omitempty"`
+	FormActionSet       bool `json:"form_action_set,omitempty"`
+	UpgradeInsecure     bool `json:"upgrade_insecure,omitempty"`
+	TrustedTypes        bool `json:"trusted_types,omitempty"`
+}
+
 type headerRecord struct {
 	Name    string         `json:"name"`
 	Present bool           `json:"present"`
 	Value   string         `json:"value,omitempty"`
 	Cookies []cookieRecord `json:"cookies,omitempty"`
+	CSP     *cspRecord     `json:"csp,omitempty"`
 }
 
 type exchangeRecord struct {
@@ -214,6 +236,18 @@ func toHeaderRecords(in []models.HeaderRecord) []headerRecord {
 				PathPresent: c.PathPresent, Prefix: c.Prefix,
 				DomainPresent: c.DomainPresent, PathRoot: c.PathRoot,
 			})
+		}
+		if h.CSP != nil {
+			rec.CSP = &cspRecord{
+				ScriptSrcSet: h.CSP.ScriptSrcSet, DefaultSrcSet: h.CSP.DefaultSrcSet,
+				ScriptUnsafeInline: h.CSP.ScriptUnsafeInline, ScriptUnsafeEval: h.CSP.ScriptUnsafeEval,
+				ScriptWildcard: h.CSP.ScriptWildcard, ScriptDataBlob: h.CSP.ScriptDataBlob,
+				ScriptNonceOrHash: h.CSP.ScriptNonceOrHash, ScriptStrictDynamic: h.CSP.ScriptStrictDynamic,
+				StyleUnsafeInline: h.CSP.StyleUnsafeInline, ObjectSrcNone: h.CSP.ObjectSrcNone,
+				BaseURISet: h.CSP.BaseURISet, FrameAncestorsSet: h.CSP.FrameAncestorsSet,
+				FormActionSet: h.CSP.FormActionSet, UpgradeInsecure: h.CSP.UpgradeInsecure,
+				TrustedTypes: h.CSP.TrustedTypes,
+			}
 		}
 		out = append(out, rec)
 	}
@@ -365,8 +399,12 @@ func parseHeaderRecords(item map[string]any, field string) ([]models.HeaderRecor
 		if !ok {
 			return nil, false
 		}
+		csp, ok := parseCSPRecord(m)
+		if !ok {
+			return nil, false
+		}
 		out = append(out, models.HeaderRecord{
-			Name: name, Present: presentFlag, Value: value, Cookies: cookies,
+			Name: name, Present: presentFlag, Value: value, Cookies: cookies, CSP: csp,
 		})
 	}
 	return SanitizeHeaders(out), true
@@ -429,6 +467,50 @@ func parseCookieRecords(m map[string]any) ([]models.CookieFlags, bool) {
 		out = append(out, flags)
 	}
 	return out, true
+}
+
+// parseCSPRecord reads the optional CSP-shape object of
+// one header record. Only the known boolean category
+// fields are read — a foreign "value"/"nonce" field
+// inside the shape is ignored here and can never
+// re-export. Sanitisation (SanitizeHeaders, called by
+// the caller) drops the shape on non-CSP records.
+func parseCSPRecord(m map[string]any) (*models.CSPShape, bool) {
+	raw, present := m["csp"]
+	if !present || raw == nil {
+		return nil, true
+	}
+	cm, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	var shape models.CSPShape
+	for field, dst := range map[string]*bool{
+		"script_src_set":        &shape.ScriptSrcSet,
+		"default_src_set":       &shape.DefaultSrcSet,
+		"script_unsafe_inline":  &shape.ScriptUnsafeInline,
+		"script_unsafe_eval":    &shape.ScriptUnsafeEval,
+		"script_wildcard":       &shape.ScriptWildcard,
+		"script_data_blob":      &shape.ScriptDataBlob,
+		"script_nonce_or_hash":  &shape.ScriptNonceOrHash,
+		"script_strict_dynamic": &shape.ScriptStrictDynamic,
+		"style_unsafe_inline":   &shape.StyleUnsafeInline,
+		"object_src_none":       &shape.ObjectSrcNone,
+		"base_uri_set":          &shape.BaseURISet,
+		"frame_ancestors_set":   &shape.FrameAncestorsSet,
+		"form_action_set":       &shape.FormActionSet,
+		"upgrade_insecure":      &shape.UpgradeInsecure,
+		"trusted_types":         &shape.TrustedTypes,
+	} {
+		if v, present := cm[field]; present {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, false
+			}
+			*dst = b
+		}
+	}
+	return &shape, true
 }
 
 // numberToInt converts a JSON number (decoded with UseNumber) to an
