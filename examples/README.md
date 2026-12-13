@@ -235,6 +235,55 @@ alice's thing 42 content).
   its contract, a wrong-case __HOST- prefix, and a legacy
   Set-Cookie without attribute flags (unjudgeable).
   Names/values are never recorded.
+- `smuggleguard-sample-export.json` — the `smuggle-guard`
+  subcommand (2026-12-13): CL+TE served, obfuscated
+  Transfer-Encoding name, response CL+TE, and a refused
+  CL+TE (quiet).
+- `cspguard-sample-export.json` — the `csp-guard`
+  subcommand (2026-12-13): unsafe-inline/eval CSP shape,
+  a strong nonce/strict-dynamic shape, and HTML with no
+  CSP. Policy text/nonces are never recorded — shapes only.
+- `isolationguard-sample-export.json` — the
+  `isolation-guard` subcommand (2026-12-13): COOP
+  unsafe-none/missing, COEP without COOP, CORP
+  cross-origin on an authenticated response, Permissions-
+  Policy wildcard, and an isolated page.
+- `captchaguard-sample-export.json` — the `captcha-guard`
+  subcommand (2026-12-13): sensitive flow without a
+  captcha marker, a replayed captcha token shape (value
+  never printed), and flows with captcha present.
+- `jsonpguard-sample-export.json` — the `jsonp-guard`
+  subcommand (2026-12-13): callback answered as
+  JavaScript, reflected callback, sensitive-path callback,
+  and a plain-JSON callback (quiet).
+- `domsink-sample-export.json` — the `dom-sink`
+  subcommand (2026-12-13): DOM source+sink, eval family,
+  and sink-only inventory.
+- `postmessageguard-sample-export.json` — the
+  `postmessage-guard` subcommand (2026-12-13): listener
+  without origin check, wildcard targetOrigin, explicit
+  target, and a checked listener.
+- `jslib-sample-export.json` — the `js-lib` subcommand
+  (2026-12-13): EOL and outdated-vulnerable library
+  versions, a deprecated library, and a current version.
+- `dirlisting-sample-export.json` — the `dir-listing`
+  subcommand (2026-12-13): served autoindex shapes and a
+  normal page.
+- `samlguard-sample-export.json` — the `saml-guard`
+  subcommand (2026-12-13): unsigned assertion shape,
+  external RelayState, metadata, and a signed shape.
+  Assertion content is never printed.
+- `otpguard-sample-export.json` — the `otp-guard`
+  subcommand (2026-12-13): code in URL, short code
+  accepted, 6-digit code accepted, throttled template.
+  Codes are never printed.
+- `csvguard-sample-export.json` — the `csv-guard`
+  subcommand (2026-12-13): formula-leading cells and a
+  clean export. Cell contents are never printed.
+- `passwordpolicy-sample-export.json` — the
+  `password-policy` subcommand (2026-12-13): no/weak
+  minlength forms, a strong shape, and a missing
+  new-password autocomplete.
 - Any export above also feeds `bench` (offline signals
   roll-up timing), e.g.
   `b0la-hunt3r bench --iterations 20 examples/sample-export.json`.
