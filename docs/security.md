@@ -50,7 +50,17 @@ revisited before they land.
 - Deliberately excluded although they look like policy:
   Content-Security-Policy (script nonces), Location
   (reset/presigned tokens), ETag (possible private-content
-  hash), WWW-Authenticate, Server/X-Powered-By.
+  hash), WWW-Authenticate, Server/X-Powered-By. CSP is the
+  one partial exception since 2026-12-13: like Set-Cookie,
+  it yields a category record computed at capture — a
+  boolean directive shape (unsafe-inline/eval, wildcard,
+  data:/blob:, nonce/hash presence, object-src/base-uri/
+  frame-ancestors posture) — while the policy text, nonce
+  values and host lists are discarded and never stored.
+  The shape is booleans only, so a foreign export cannot
+  smuggle text through it; planted nonce text inside a
+  shape object is ignored on load and cannot re-export
+  (pinned by `internal/recorder/csp_shape_test.go`).
 - Sanitisation re-runs at every boundary — capture, export,
   load, HAR import — so a hand-edited or foreign export that
   smuggles a secret value for a non-allowlisted header loses

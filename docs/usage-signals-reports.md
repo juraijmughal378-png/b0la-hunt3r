@@ -541,3 +541,25 @@ quiet. The recorder stores prefix category +
 Domain-present + Path-root flags only — cookie name
 and value are still discarded at capture. Also 0 on
 both lab recordings.
+
+Thirteen more followed on 2026-12-13 (80th–92nd):
+`smuggle-guard` (CL+TE framing served, obfuscated TE
+names), `csp-guard` (CSP quality from the recorder's
+boolean directive shape — policy text/nonces never
+recorded), `isolation-guard` (COOP/COEP/CORP,
+Permissions-Policy wildcards), `captcha-guard`
+(sensitive flows without anti-automation markers,
+replayed captcha tokens), `jsonp-guard` (callback as
+JavaScript/reflected/HTML/sensitive-path), `dom-sink`
+(source+sink, eval family, javascript: URIs),
+`postmessage-guard` (unchecked listeners, wildcard
+targetOrigin), `js-lib` (outdated/EOL library versions),
+`dir-listing` (autoindex, listing behind a 403),
+`saml-guard` (unsigned assertion shape, external
+RelayState), `otp-guard` (codes in URLs, short codes,
+unthrottled volume), `csv-guard` (formula-leading export
+cells) and `password-policy` (new-password form
+minlength posture). All loud-only into the roll-up; all
+observe nothing on the saved lab recordings (headerless
+API traffic) — honest negatives, calibration-verified
+(synthetic-20261213: TP 13 / FP 0 / FN 0 / TN 13).

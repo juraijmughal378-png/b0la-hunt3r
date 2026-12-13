@@ -113,3 +113,19 @@ ms/exchange through `b0la-hunt3r bench --iterations 3`
 (15 signals) on this VM; fixture shapes differ, so the
 two figures are not directly comparable. Machine-local,
 as always.
+
+2026-12-13 update (thirteen inventories added, 92 CLI
+commands): `b0la-hunt3r bench --iterations 20` over the
+saved crAPI recordings (50 exchanges, 56 signals, 7
+loud) runs **≈64.2 ms/iteration, ≈1.283 ms/exchange**;
+over `examples/sample-export.json` (9 exchanges, 3
+signals, 2 loud) **≈2.22 ms/iteration, ≈0.246
+ms/exchange**. Fixtures differ from the synthetic stress
+export above, so figures are not directly comparable;
+counts deterministic, timing machine-local.
+
+Scale check (2026-12-13, same machine): a synthetic
+10,000-exchange export runs the full 74-inventory
+roll-up at 1,325 ms per iteration, 0.133 ms per
+exchange, 4 signals (0 loud) — linear, no blow-up
+at 10k scale.

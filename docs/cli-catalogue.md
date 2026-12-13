@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output on 2026-12-12. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+Generated from the binary usage output on 2026-12-13. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -83,6 +83,19 @@ Usage:
   b0la-hunt3r frame-guard <export.json> [...]
   b0la-hunt3r referrer-leak <export.json> [...]
   b0la-hunt3r cookie-prefix <export.json> [...]
+  b0la-hunt3r smuggle-guard <export.json> [...]
+  b0la-hunt3r csp-guard <export.json> [...]
+  b0la-hunt3r isolation-guard <export.json> [...]
+  b0la-hunt3r captcha-guard <export.json> [...]
+  b0la-hunt3r jsonp-guard <export.json> [...]
+  b0la-hunt3r dom-sink <export.json> [...]
+  b0la-hunt3r postmessage-guard <export.json> [...]
+  b0la-hunt3r js-lib <export.json> [...]
+  b0la-hunt3r dir-listing <export.json> [...]
+  b0la-hunt3r saml-guard <export.json> [...]
+  b0la-hunt3r otp-guard <export.json> [...]
+  b0la-hunt3r csv-guard <export.json> [...]
+  b0la-hunt3r password-policy <export.json> [...]
   b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
