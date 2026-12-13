@@ -50,12 +50,17 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachepoison"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/captchaguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cookieprefix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cspguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csrfguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csvguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/dirlisting"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/domsink"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
@@ -68,6 +73,9 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hpp"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/injectmark"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/isolationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jslib"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginform"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
@@ -75,10 +83,13 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodoverride"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/otpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paramtype"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/passwordpolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pathnorm"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/postmessageguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/raceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ratelimit"
@@ -87,12 +98,14 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/referrerleak"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/samlguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionfix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/smuggleguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soapguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sri"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
@@ -547,6 +560,97 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			// stays in the module's own command
 		}
 		add("cookieprefix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range smuggleguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("smuggleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range cspguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("cspguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range isolationguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("isolationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range captchaguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("captchaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range jsonpguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("jsonpguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range domsink.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("domsink", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range postmessageguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("postmessageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range jslib.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("jslib", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range dirlisting.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("dirlisting", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range samlguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("samlguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range otpguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("otpguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range csvguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("csvguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range passwordpolicy.Analyze(exchanges) {
+		if !e.Loud {
+			continue // quiet inventory stays in the
+			// module's own command
+		}
+		add("passwordpolicy", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
 		add("xloc", c.Kind, c.Method+" "+c.URL, c.Detail(), true)

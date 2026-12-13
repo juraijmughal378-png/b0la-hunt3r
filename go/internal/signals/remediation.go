@@ -207,6 +207,32 @@ func Remediation(module, verdict string) string {
 		return "accept each identifier from exactly one location and reject conflicting duplicates, so a second copy cannot override the checked one"
 	case "zombieapi":
 		return "retire old API versions deliberately with a sunset date, route all traffic through the gateway inventory, and require a spec entry for every route in CI"
+	case "smuggleguard":
+		return "reject ambiguous HTTP framing at the edge (both Content-Length and Transfer-Encoding, obfuscated TE names), normalise before the backend, and keep front/back parsing identical (RFC 9112)"
+	case "cspguard":
+		return "serve a nonce-based Content-Security-Policy (script-src 'nonce-…' 'strict-dynamic', object-src 'none', base-uri 'self', frame-ancestors set) and remove unsafe-inline/unsafe-eval/wildcard script sources"
+	case "isolationguard":
+		return "set Cross-Origin-Opener-Policy: same-origin (or same-origin-allow-popups), Cross-Origin-Resource-Policy per resource, and a Permissions-Policy denying camera/microphone/geolocation/payment by default; adopt COEP only deliberately"
+	case "captchaguard":
+		return "put anti-automation (CAPTCHA/Turnstile plus rate limits) on sign-up, recovery, checkout and OTP flows, and reject replayed captcha tokens server-side"
+	case "jsonpguard":
+		return "drop JSONP: serve plain JSON behind CORS allowlists with nosniff, and ignore callback parameters on authenticated endpoints"
+	case "domsink":
+		return "prefer textContent over HTML sinks, sanitise with DOMPurify where HTML is required, remove eval/new Function/string timers and javascript: URIs, and enforce a CSP without unsafe-eval"
+	case "postmessageguard":
+		return "validate event.origin against an exact allowlist before acting on or parsing event.data, and always pass the exact recipient origin as targetOrigin (never '*')"
+	case "jslib":
+		return "upgrade or replace end-of-life/vulnerable front-end libraries, pin versions with SRI, and track them in dependency scanning like server dependencies"
+	case "dirlisting":
+		return "disable autoindex (Options -Indexes / autoindex off), remove backup/config files from the web root, and rotate any secret that was listed or served"
+	case "samlguard":
+		return "require signed SAML assertions (validate signature, audience, recipient and expiry), allowlist RelayState to relative paths, and serve SAML endpoints over https only"
+	case "otpguard":
+		return "use 6+ digit single-use codes with short expiry, rate-limit and lock out OTP verification per account, and never carry codes in URLs"
+	case "csvguard":
+		return "neutralise spreadsheet formula injection in exports: prefix formula-leading cells (=, +, -, @, tab, CR) with a single quote or tab and quote fields per RFC 4180"
+	case "passwordpolicy":
+		return "require a minimum password length of 12+ (with breached-password screening) on signup/change/reset, and mark fields autocomplete=new-password so password managers can generate strong passwords"
 	default:
 		return "enforce object-level authorisation in the data layer: scope every lookup by the caller's identity from the validated session, never from request parameters"
 	}
