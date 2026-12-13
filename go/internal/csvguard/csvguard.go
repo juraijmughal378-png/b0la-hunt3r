@@ -1,0 +1,380 @@
+// Package csvguard inventories CSV export shapes in
+// recorded responses and the formula-injection surface
+// inside them.
+//
+// Why it matters: spreadsheet applications execute cell
+// content that starts with =, +, - or @ as a formula.
+// When an export contains attacker-controlled values (a
+// display name, a comment, a ticket title) starting with
+// one of those characters, whoever opens the CSV in
+// Excel/Sheets runs the formula — data exfiltration via
+// HYPERLINK/IMPORTXML and worse. Tab/carriage-return
+// prefixes are the classic sanitiser bypass: they are
+// trimmed by the spreadsheet, exposing the formula.
+//
+// Verdicts:
+//   - csvguard_formula_cells (loud): one or more
+//     formula-leading cells served in a CSV response.
+//     Hits counts formula cells; only leading-character
+//     classes are recorded.
+//   - csvguard_export_no_formula (quiet): CSV export
+//     served with no formula-leading cells — inventoried
+//     coverage.
+//
+// A CSV response is recognised by a text/csv content
+// type, a .csv path, or body shape (multiple
+// comma-separated lines under a header-ish first line).
+// Plain negative numbers (-5, -5.5) are numbers, not
+// formulas, and are not flagged. Cell contents are never
+// stored or printed. Signals, not findings: a formula
+// cell may be a deliberate first-party report formula.
+package csvguard
+
+import (
+	"encoding/csv"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+const (
+	VerdictFormulaCells    = "csvguard_formula_cells"
+	VerdictExportNoFormula = "csvguard_export_no_formula"
+)
+
+// maxBodyScan bounds the CSV scanned per response.
+const maxBodyScan = 256 * 1024
+
+var numberRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
+// Entry is one aggregated csvguard signal. Leading holds
+// leading-character classes only — never cell contents.
+type Entry struct {
+	Template   string
+	Method     string
+	Verdict    string
+	Loud       bool
+	Identities []string
+	Hits       int
+	Statuses   []int
+	Leading    []string
+}
+
+// Detail renders the human sentence for the entry. It
+// never contains cell contents.
+func (e Entry) Detail() string {
+	ids := strings.Join(e.Identities, ", ")
+	if e.Verdict == VerdictFormulaCells {
+		return fmt.Sprintf("%s %s served a CSV export with %d formula-leading cell(s) (leading classes: %s) — spreadsheet formula-injection shape if any cell is attacker-controlled; identities %s, statuses %v — signal only: first-party report formulas may be deliberate; fix if not: prefix cells starting with = + - @ tab or CR with an apostrophe (or strip the leading character) on export",
+			e.Method, e.Template, e.Hits, strings.Join(e.Leading, ", "), ids, e.Statuses)
+	}
+	return fmt.Sprintf("%s %s served a CSV export with no formula-leading cells; %d hit(s), identities %s, statuses %v",
+		e.Method, e.Template, e.Hits, ids, e.Statuses)
+}
+
+// Analyze inventories CSV export shapes in recorded
+// responses, loud first, then method, template and
+// verdict.
+func Analyze(exchanges []models.Exchange) []Entry {
+	type agg struct {
+		entry      Entry
+		identities map[string]bool
+		statuses   map[int]bool
+		leading    map[string]bool
+	}
+	groups := map[string]*agg{}
+	add := func(ex models.Exchange, template, verdict string, loud bool, leading string) {
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		key := strings.Join([]string{method, template, verdict}, "\x00")
+		g, ok := groups[key]
+		if !ok {
+			g = &agg{
+				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				identities: map[string]bool{},
+				statuses:   map[int]bool{},
+				leading:    map[string]bool{},
+			}
+			groups[key] = g
+		}
+		g.entry.Hits++
+		g.identities[ex.IdentityLabel] = true
+		g.statuses[ex.Status] = true
+		if leading != "" {
+			g.leading[leading] = true
+		}
+	}
+
+	for _, ex := range exchanges {
+		if ex.Status < 200 || ex.Status >= 300 {
+			continue
+		}
+		page, err := url.Parse(ex.URL)
+		if err != nil || page.Host == "" {
+			continue
+		}
+		body := ex.ResponseBody
+		if len(body) > maxBodyScan {
+			body = body[:maxBodyScan]
+		}
+		if !isCSV(ex, page, body) {
+			continue
+		}
+		template := templateOf(ex.URL)
+		formula := 0
+		for _, row := range csvRows(body) {
+			for _, cell := range row {
+				if class, ok := formulaClass(cell); ok {
+					formula++
+					add(ex, template, VerdictFormulaCells, true, class)
+				}
+			}
+		}
+		if formula == 0 {
+			add(ex, template, VerdictExportNoFormula, false, "")
+		}
+	}
+
+	out := []Entry{}
+	for _, g := range groups {
+		g.entry.Identities = sortedKeys(g.identities)
+		g.entry.Statuses = sortedStatuses(g.statuses)
+		g.entry.Leading = sortedKeys(g.leading)
+		out = append(out, g.entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Loud != out[j].Loud {
+			return out[i].Loud
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		return out[i].Verdict < out[j].Verdict
+	})
+	return out
+}
+
+// isCSV recognises a CSV response by content type, .csv
+// path, or body shape.
+func isCSV(ex models.Exchange, page *url.URL, body string) bool {
+	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
+		ct = strings.ToLower(ct)
+		if strings.Contains(ct, "text/csv") ||
+			strings.Contains(ct, "application/csv") ||
+			strings.Contains(ct, "application/vnd.ms-excel") {
+			return true
+		}
+	}
+	if strings.HasSuffix(strings.ToLower(page.Path), ".csv") {
+		return true
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || strings.HasPrefix(trimmed, "<") ||
+		strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	lines := []string{}
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, strings.TrimRight(line, "\r"))
+		}
+	}
+	if len(lines) < 2 || !strings.Contains(lines[0], ",") {
+		return false
+	}
+	// Header-ish first line: mostly letters, digits,
+	// underscores, spaces and commas.
+	header := lines[0]
+	letters := 0
+	for _, r := range header {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			letters++
+		case r >= '0' && r <= '9' || r == '_' || r == ' ' ||
+			r == ',' || r == '"' || r == '-' || r == '.':
+		default:
+			return false
+		}
+	}
+	if letters == 0 {
+		return false
+	}
+	commaLines := 0
+	for _, line := range lines {
+		if strings.Contains(line, ",") {
+			commaLines++
+		}
+	}
+	return commaLines*2 > len(lines)
+}
+
+// csvRows parses CSV rows, tolerating ragged and lazily
+// quoted input; falls back to naive line/comma splitting.
+func csvRows(body string) [][]string {
+	reader := csv.NewReader(strings.NewReader(body))
+	reader.FieldsPerRecord = -1
+	reader.LazyQuotes = true
+	reader.TrimLeadingSpace = false
+	if rows, err := reader.ReadAll(); err == nil && len(rows) > 0 {
+		return rows
+	}
+	rows := [][]string{}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		rows = append(rows, strings.Split(line, ","))
+	}
+	return rows
+}
+
+// formulaClass reports whether a cell is formula-leading
+// and its leading-character class. Plain signed numbers
+// are not formulas.
+func formulaClass(cell string) (string, bool) {
+	s := cell
+	// Optional surrounding quote left by naive splitting.
+	s = strings.TrimPrefix(s, "\"")
+	if s == "" {
+		return "", false
+	}
+	if s[0] == '\t' || s[0] == '\r' {
+		class := "tab"
+		if s[0] == '\r' {
+			class = "carriage-return"
+		}
+		rest := strings.TrimLeft(s, "\t\r ")
+		if rest != "" {
+			if _, ok := formulaClass(rest); ok {
+				return class, true
+			}
+		}
+		return "", false
+	}
+	rest := strings.TrimLeft(s, " ")
+	if rest == "" {
+		return "", false
+	}
+	switch rest[0] {
+	case '=':
+		// Spreadsheets accept "= 2+5" (space after the
+		// equals) as a formula too (coverage review
+		// 2026-12-13).
+		body := strings.TrimLeft(rest[1:], " \t")
+		if body != "" && (isAlphaNum(body[0]) || body[0] == '(') &&
+			(strings.ContainsAny(body, "+-*/^&(),") || isLetter(body[0])) {
+			return "equals", true
+		}
+	case '+', '-':
+		body := rest[1:]
+		class := "plus"
+		if rest[0] == '-' {
+			class = "minus"
+		}
+		if body == "" || numberRe.MatchString(body) {
+			return "", false
+		}
+		if (isAlphaNum(body[0]) || body[0] == '(') &&
+			strings.ContainsAny(body, "+-*/^(),") {
+			return class, true
+		}
+	case '@':
+		body := rest[1:]
+		if body != "" && isLetter(body[0]) &&
+			strings.ContainsAny(body, "(+-*/") {
+			return "at", true
+		}
+	}
+	return "", false
+}
+
+func isLetter(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+func isAlphaNum(b byte) bool {
+	return isLetter(b) || b >= '0' && b <= '9'
+}
+
+// templateOf collapses ID-like path segments so the same
+// page groups together; matrix parameters are dropped.
+func templateOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" {
+		return "/"
+	}
+	parts := []string{}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "" {
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "" {
+			continue
+		}
+		if isIDShaped(seg) {
+			parts = append(parts, "{id}")
+		} else {
+			parts = append(parts, models.FoldPathSegment(seg))
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func isIDShaped(seg string) bool {
+	if isAllDigits(seg) {
+		return true
+	}
+	if len(seg) == 36 && seg[8] == '-' && seg[13] == '-' &&
+		seg[18] == '-' && seg[23] == '-' {
+		return true
+	}
+	if len(seg) == 24 {
+		for _, r := range seg {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStatuses(m map[int]bool) []int {
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}
