@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-14 (Week 3, user lifted the stop) — Canary + replay + oracle + evidence pack
+
+- **Canary system** (`internal/canary`): 128-bit unguessable markers, registry with single-owner invariant, hash-only reporting, marker discovery in bodies.
+- **Replay engine** (`internal/replay`): cross-identity auth swap, scope allowlist before traffic (localhost default), non-destructive methods only by default (`--allow-writes` opt-in), redirects captured not followed, rate limiting, redacted trace (auth masked, markers hashed).
+- **Deterministic oracle** (`internal/oracle`): CONFIRMED only on owner canary marker or owner-only private value in the other identity's response; negative-control reflection check and unauthenticated public-access check downgrade to INCONCLUSIVE (Gemini design review 2026-12-14); status/body similarity never confirms (no timing/status-only proof); second clean run required before reportable.
+- **Evidence pack** (`internal/evidence`): proof-contract JSON (validated before return), Markdown report with identity manifest + comparison matrix (A->A, B->A x2, B->B, controls) + exact JSON field path of the marker match, curl replay script with token placeholder. Raw markers/tokens never in artefacts.
+- **CLI**: `replay` subcommand (171st) — owner export replayed as another identity twice, controls on candidate confirmations, evidence pack to `--out-dir`, exit 1 when reportable findings exist.
+- **Verification**: end-to-end httptest lab (vulnerable endpoint CONFIRMED twice + pack; defended NOT_CONFIRMED; public/reflected downgrades tested); saved crAPI/Juice recordings carry no canary markers (expected — planting on live labs is the remaining Week 3/6 step). Suite **4040 tests**, 171 CLI, 98.9% over 184 packages, race clean on new packages, canary fuzz 20s PASS.
+- Local only — pending push manifest prepared; user approved pushing today as extra contributions.
+
 ## 2026-12-14 (daily build, local-only) — Thirteen HTML-surface inventories
 
 - **Thirteen new inventories** (93rd–105th named subcommands): mixed-content, form-transport, target-blank, iframe-sandbox, meta-refresh, base-tag, service-worker, web-manifest, autocomplete-guard, download-guard, content-type-guard, charset-guard, ping-guard. All offline over recordings, loud verdicts into the `signals` roll-up with remediation. Overlap with sri/loginform/frameguard noted and differentiated by shapes.

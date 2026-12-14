@@ -22,9 +22,10 @@ control looks weak; only the Oracle (pure code) may declare a finding.
 4. **Ownership map** (`ownership.py`) — extracts object identifiers from URLs,
    bodies and responses; records object → owning identity. Seeded and
    cross-checked with canaries.
-5. **Canary system** (`canary.py`) — creates objects containing unique random
-   markers as one identity (profile fields, notes, orders where the app allows).
-6. **Replay engine** (`replay.py`) — replays identity A's requests using
+5. **Canary system** (`go/internal/canary`, BUILT 2026-12-14) — 128-bit
+   markers, single-owner registry, hash-only reporting. Planting into a
+   live app object is app-specific and remains the lab step.
+6. **Replay engine** (`go/internal/replay`, BUILT 2026-12-14) — replays identity A's requests using
    identity B's session; mutates identifiers in path, query, JSON body and
    headers. Rate-limited, fully logged. Verb-first (research note,
    2026-12-05): state-changing replays come first — PUT/PATCH/DELETE of
@@ -34,13 +35,14 @@ control looks weak; only the Oracle (pure code) may declare a finding.
    on another user's objects — at 41.7% of confirmed cases, and
    verb-frequency data (vibe-eval, Nov 2025–Apr 2026) ranks PUT highest,
    then PATCH, GET, DELETE; read-only replay would miss the dominant
-   family. (Week 3, stopped until the user lifts it.)
+   family. (Week 3 built 2026-12-14 after the user lifted the stop; non-destructive
+   methods are the default, state-changing replay is explicit opt-in.)
 7. **Differ** (`differ.py`) — normalises dynamic content (timestamps, CSRF
    tokens, nonces, ads) before comparing responses, to kill false positives.
-8. **Oracle** (`oracle.py`) — a finding exists IFF a cross-identity response
+8. **Oracle** (`go/internal/oracle`, BUILT 2026-12-14) — a finding exists IFF a cross-identity response
    contains another identity's canary marker or mapped private fields, AND the
    result reproduces on a second clean run. No LLM in this path.
-9. **Evidence pack** (`evidence.py`) — per finding: original request, replayed
+9. **Evidence pack** (`go/internal/evidence`, BUILT 2026-12-14) — per finding: original request, replayed
    request, both responses, the oracle verdict, and a standalone replay script.
 
 ## Data model (v1)
