@@ -46,75 +46,153 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/amplify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apicost"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apikeyleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/audioguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/autocompleteguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/basetag"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/batteryguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/beaconguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bizflow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bluetoothguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/broadcastguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachepoison"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachestorageguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/captchaguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/charsetguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/clipboardguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/contactsguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/contenttypeguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cookieprefix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/credentialguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cspguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cspreportguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csrfguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csvguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deviceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/dirlisting"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/displaymediaguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/documentdomain"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/domsink"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/downloadguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/eventhandler"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/eventsourceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fetchguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/filepickerguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fontguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/formtransport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/frameguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/gamepadguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/geolocationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grpcguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/headerpolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hidguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/historyguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hpp"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idleguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/iframesandbox"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/importmapguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/indexeddbguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/injectmark"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/isolationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jslib"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/keyboardguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/locationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/locksguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginform"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mediaguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mediarecorderguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/metarefresh"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodoverride"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/midiguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mixedcontent"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/motionguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/nfcguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/notificationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/opfsguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/otpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paramtype"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/passwordpolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pathnorm"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paymentguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pingguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pipguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pointerlockguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/postmessageguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/presentationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protocolhandlerguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pushguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/raceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ratelimit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/referrerleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/relguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/samlguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/screenguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensorguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/serialguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/serviceworker"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionfix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shareguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/smuggleguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soapguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/speculationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/speechguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sri"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/storageguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/styleguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/svgguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/syncguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/targetblank"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/trusttypesguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/usbguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/vibrateguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/wakelockguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webauthnguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webcodecsguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webgpuguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webhook"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webmanifest"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webnnguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webrtcguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webtransportguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/windowopenguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workerguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xhrguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/zombieapi"
@@ -651,6 +729,474 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 			// module's own command
 		}
 		add("passwordpolicy", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range cspreportguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("cspreportguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range trusttypesguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("trusttypesguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range documentdomain.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("documentdomain", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range windowopenguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("windowopenguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range locationguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("locationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range fetchguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("fetchguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range xhrguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("xhrguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range beaconguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("beaconguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range eventsourceguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("eventsourceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range historyguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("historyguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range notificationguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("notificationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range paymentguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("paymentguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range credentialguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("credentialguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range usbguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("usbguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range serialguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("serialguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range filepickerguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("filepickerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range wakelockguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("wakelockguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range shareguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("shareguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range batteryguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("batteryguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range idleguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("idleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range contactsguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("contactsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range presentationguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("presentationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range pipguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("pipguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range screenguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("screenguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range pointerlockguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("pointerlockguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range protocolhandlerguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("protocolhandlerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range midiguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("midiguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range hidguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("hidguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range nfcguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("nfcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range sensorguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("sensorguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range speechguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("speechguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range gamepadguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("gamepadguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range audioguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("audioguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range vibrateguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("vibrateguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range keyboardguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("keyboardguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range locksguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("locksguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range broadcastguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("broadcastguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range pushguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("pushguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range syncguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("syncguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webtransportguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webtransportguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webcodecsguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webcodecsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webgpuguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webgpuguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webnnguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webnnguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range bluetoothguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("bluetoothguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range geolocationguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("geolocationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range motionguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("motionguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range indexeddbguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("indexeddbguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range cachestorageguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("cachestorageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range opfsguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("opfsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range mediarecorderguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("mediarecorderguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range displaymediaguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("displaymediaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webauthnguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webauthnguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range workerguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("workerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range svgguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("svgguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range eventhandler.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("eventhandler", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range styleguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("styleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range importmapguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("importmapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range speculationguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("speculationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range relguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("relguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range fontguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("fontguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range mediaguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("mediaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range storageguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("storageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range deviceguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("deviceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range clipboardguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("clipboardguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webrtcguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webrtcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range mixedcontent.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("mixedcontent", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range formtransport.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("formtransport", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range targetblank.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("targetblank", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range iframesandbox.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("iframesandbox", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range metarefresh.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("metarefresh", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range basetag.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("basetag", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range serviceworker.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("serviceworker", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range webmanifest.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("webmanifest", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range autocompleteguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("autocompleteguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range downloadguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("downloadguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range contenttypeguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("contenttypeguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range charsetguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("charsetguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+	}
+	for _, e := range pingguard.Analyze(exchanges) {
+		if !e.Loud {
+			continue
+		}
+		add("pingguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
 	}
 	for _, c := range xloc.FindConflicts(exchanges) {
 		add("xloc", c.Kind, c.Method+" "+c.URL, c.Detail(), true)

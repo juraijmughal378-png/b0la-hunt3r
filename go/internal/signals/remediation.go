@@ -233,6 +233,162 @@ func Remediation(module, verdict string) string {
 		return "neutralise spreadsheet formula injection in exports: prefix formula-leading cells (=, +, -, @, tab, CR) with a single quote or tab and quote fields per RFC 4180"
 	case "passwordpolicy":
 		return "require a minimum password length of 12+ (with breached-password screening) on signup/change/reset, and mark fields autocomplete=new-password so password managers can generate strong passwords"
+	case "cspreportguard":
+		return "send CSP reports to same-origin https endpoints only"
+	case "trusttypesguard":
+		return "enforce require-trusted-types-for script with named policies, never trusted-types *"
+	case "documentdomain":
+		return "never assign document.domain; use postMessage with origin checks or COOP isolation"
+	case "windowopenguard":
+		return "open cross-origin windows with noopener noreferrer; never javascript: window.open"
+	case "locationguard":
+		return "navigate only to allowlisted https paths; never javascript:/data: location assignments"
+	case "fetchguard":
+		return "send credentialed fetch only same-origin over https; allowlist cross-origin APIs explicitly"
+	case "xhrguard":
+		return "send withCredentials XHR only same-origin over https"
+	case "beaconguard":
+		return "send beacons same-origin over https; disclose cross-origin analytics beacons"
+	case "eventsourceguard":
+		return "open credentialed event streams only same-origin over https"
+	case "historyguard":
+		return "pushState only same-origin paths and keep secrets out of history state"
+	case "notificationguard":
+		return "request notification permission only in secure https contexts after user action"
+	case "paymentguard":
+		return "run PaymentRequest only in secure https contexts with vetted payment handlers"
+	case "credentialguard":
+		return "use credential management only in secure https contexts; never log credential values"
+	case "usbguard":
+		return "use WebUSB only in secure https contexts for vetted devices; never request devices without user action"
+	case "serialguard":
+		return "use Web Serial only in secure https contexts for vetted ports; never open ports without user action"
+	case "filepickerguard":
+		return "use file-system pickers only in secure https contexts; request write handles only after explicit user action"
+	case "wakelockguard":
+		return "request wake locks only in secure https contexts while the feature is visibly in use; release on hide"
+	case "shareguard":
+		return "share only same-origin https URLs without tokens, from a user gesture in a secure context"
+	case "batteryguard":
+		return "remove Battery Status API use; it is a fingerprinting surface with no user-facing need"
+	case "idleguard":
+		return "use idle detection only in secure https contexts with a disclosed presence feature; never for covert timing"
+	case "contactsguard":
+		return "request contacts only in secure https contexts, minimum properties, and never upload the whole selection"
+	case "presentationguard":
+		return "cast only to vetted same-origin https receiver URLs from a user gesture"
+	case "pipguard":
+		return "enter picture-in-picture only from a user gesture on real media elements"
+	case "screenguard":
+		return "enter fullscreen only from a user gesture and never render fake browser or login chrome inside it"
+	case "pointerlockguard":
+		return "request pointer lock only from a user gesture in genuine game/canvas contexts"
+	case "protocolhandlerguard":
+		return "register only web+ schemes with same-origin https handler URLs the product owns"
+	case "midiguard":
+		return "request MIDI only in secure https contexts; never request sysex without a disclosed need"
+	case "hidguard":
+		return "use WebHID only in secure https contexts for vetted devices after user action"
+	case "nfcguard":
+		return "use Web NFC only in secure https contexts after user action; validate tag payloads as untrusted input"
+	case "sensorguard":
+		return "read sensors only in secure https contexts for a disclosed feature; stop on hide"
+	case "speechguard":
+		return "use speech recognition only in secure https contexts after user action; disclose audio handling"
+	case "gamepadguard":
+		return "poll gamepads only while a game surface is active; do not fingerprint controllers"
+	case "audioguard":
+		return "create audio contexts only after user gesture for real media; never for fingerprinting"
+	case "vibrateguard":
+		return "vibrate only in response to user action in genuine app contexts"
+	case "keyboardguard":
+		return "lock the keyboard only in genuine fullscreen game/app contexts and always release on exit"
+	case "locksguard":
+		return "hold web locks briefly and never to block other tabs of the origin"
+	case "broadcastguard":
+		return "never broadcast secrets or session tokens over BroadcastChannel; validate message shapes"
+	case "pushguard":
+		return "subscribe to push only in secure https contexts after explicit user opt-in"
+	case "syncguard":
+		return "register background sync only for disclosed offline features; never queue credential data"
+	case "webtransportguard":
+		return "open WebTransport only to same-origin https endpoints the product owns"
+	case "webcodecsguard":
+		return "use WebCodecs only for disclosed media features; never for fingerprinting"
+	case "webgpuguard":
+		return "request GPU adapters only in secure https contexts for disclosed graphics/compute features"
+	case "webnnguard":
+		return "run on-device ML only in secure https contexts with disclosed data use"
+	case "bluetoothguard":
+		return "use Web Bluetooth only in secure https contexts for vetted devices after user action"
+	case "geolocationguard":
+		return "request location only in secure https contexts at minimum precision; never watch continuously without disclosed need"
+	case "motionguard":
+		return "read motion/orientation only for disclosed features; stop listeners when hidden"
+	case "indexeddbguard":
+		return "store minimum data in IndexedDB with a retention policy; never store credentials or tokens"
+	case "cachestorageguard":
+		return "version cache-storage entries and purge on deploy; never cache authenticated responses"
+	case "opfsguard":
+		return "use OPFS only in secure https contexts with disclosed retention; never store credentials"
+	case "mediarecorderguard":
+		return "record media only after explicit user action with a visible indicator; disclose upload"
+	case "displaymediaguard":
+		return "capture the screen only in secure https contexts after explicit user action; prefer window/tab capture"
+	case "webauthnguard":
+		return "run WebAuthn ceremonies only in secure https contexts for the product's own relying-party id"
+	case "workerguard":
+		return "load workers only from same-origin https scripts; never http or cross-origin worker code"
+	case "svgguard":
+		return "sanitise served SVG (strip script, event handlers and javascript: hrefs) and serve user SVG with nosniff and a sandboxing CSP"
+	case "eventhandler":
+		return "remove inline on* handlers, bind events from nonce'd scripts, and drop unsafe-inline from CSP"
+	case "styleguard":
+		return "serve CSS same-origin over https, never @import http, and remove expression()/javascript: CSS"
+	case "importmapguard":
+		return "pin import-map targets to same-origin https modules with integrity where supported; never http/data:/blob: targets"
+	case "speculationguard":
+		return "prerender/prefetch only same-origin https URLs; never cross-origin prerender or http targets"
+	case "relguard":
+		return "preload code only over https, keep resource hints deliberate, and point canonical/hreflang at https same-origin URLs"
+	case "fontguard":
+		return "serve fonts same-origin over https (or with CORS + preconnect crossorigin) and set font-display"
+	case "mediaguard":
+		return "serve media and caption tracks over https; autoplay only muted"
+	case "storageguard":
+		return "never store tokens/passwords/secrets in localStorage; use HttpOnly Secure SameSite cookies"
+	case "deviceguard":
+		return "call bluetooth/usb/serial/hid/geolocation/camera APIs only in secure https contexts with a permissions policy"
+	case "clipboardguard":
+		return "never write cookies or location data to the clipboard; gate clipboard reads behind explicit user action"
+	case "webrtcguard":
+		return "use short-lived TURN credentials from an authenticated endpoint and wss/https signalling only"
+	case "mixedcontent":
+		return "serve every subresource over https (upgrade or remove http script/iframe/form/object sources first) and add upgrade-insecure-requests to CSP"
+	case "formtransport":
+		return "post sensitive forms over https to same-origin endpoints, never via GET, and allowlist any cross-origin form action"
+	case "targetblank":
+		return "add rel=noopener noreferrer to every target=_blank link so opened pages cannot script the opener"
+	case "iframesandbox":
+		return "sandbox cross-origin iframes with the least tokens needed, never allow-scripts together with allow-same-origin"
+	case "metarefresh":
+		return "replace meta refresh with server redirects to allowlisted relative paths; never refresh to cross-origin or http targets"
+	case "basetag":
+		return "remove the base element or pin it to a same-origin https path so relative URLs cannot be rewritten cross-origin"
+	case "serviceworker":
+		return "register service workers only from same-origin https scripts with the narrowest scope the app needs"
+	case "webmanifest":
+		return "serve the manifest, start_url and scope same-origin over https so the installed app cannot launch cross-origin"
+	case "autocompleteguard":
+		return "give sensitive fields their proper autocomplete tokens (cc-*, one-time-code), never carry them in GET forms, and use autocomplete=off where no token exists"
+	case "downloadguard":
+		return "serve downloads same-origin over https with Content-Disposition attachment and a safe filename; never javascript:/data: download links"
+	case "contenttypeguard":
+		return "declare the true Content-Type with charset=utf-8 on every response and send X-Content-Type-Options: nosniff"
+	case "charsetguard":
+		return "declare charset=utf-8 in the Content-Type header (or early meta) and never serve utf-7/x-user-defined"
+	case "pingguard":
+		return "remove ping beacons or keep them same-origin over https; never ping http or bad-scheme targets from https pages"
 	default:
 		return "enforce object-level authorisation in the data layer: scope every lookup by the caller's identity from the validated session, never from request parameters"
 	}
