@@ -144,6 +144,8 @@
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
+//	replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]
+//	                           cross-identity replay + oracle verdicts (Week 3)
 //	proof-contract <pack.json>     validate an evidence
 //	                           pack against the offline
 //	                           proof contract (no replay)
@@ -740,6 +742,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdSafetyPolicy(argv[1:], stdout, stderr)
 		case "signals":
 			return cmdSignals(argv[1:], stdout, stderr)
+		case "replay":
+			return cmdReplay(argv[1:], stdout, stderr)
 		case "proof-contract":
 			return cmdProofContract(argv[1:], stdout, stderr)
 		case "calibrate":
@@ -1013,8 +1017,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "detector, the JWT claim inventory, the spec dependency")
 		fmt.Fprintln(stdout, "graph, login flows with session management and the")
 		fmt.Fprintln(stdout, "per-identity crawl driver are built and wired into the")
-		fmt.Fprintln(stdout, "subcommands below. The cross-identity replay engine lands")
-		fmt.Fprintln(stdout, "in Week 3; the Oracle in Week 4 (see DESIGN.md).")
+		fmt.Fprintln(stdout, "subcommands below. Week 3 cross-identity replay +")
+		fmt.Fprintln(stdout, "deterministic oracle are live (replay subcommand).")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Usage:")
 		fmt.Fprintln(stdout, "  b0la-hunt3r <target-url>                  scope-check a target")
@@ -1065,6 +1069,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r proto-pollution <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r api-cost <export.json> [...]")
