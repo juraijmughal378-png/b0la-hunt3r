@@ -52,6 +52,7 @@ Usage:
   b0la-hunt3r proto-pollution <export.json> [...]
   b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]
   b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]
+  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]
   b0la-hunt3r proof-contract <pack.json>
   b0la-hunt3r calibrate <truth.json> <signals.json>
   b0la-hunt3r api-cost <export.json> [...]
