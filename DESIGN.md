@@ -2781,3 +2781,37 @@ passwordpolicy weak+strong dual verdict. Fuzz 120s × 13
 PASS, race clean. Go suite 2511 tests, 92 CLI,
 99.5% coverage over 102 packages. Local only — not
 pushed.
+
+## 2026-12-14 — HTML-surface inventories (39 modules, CLI 93–131)
+
+Three waves of offline inventories over the recorded HTML
+document and browser-API shapes: mixed content, form
+transport, tabnabbing, iframe sandbox, meta refresh, base
+tag, service worker, web manifest, autocomplete, download,
+content-type, charset, anchor ping; worker, SVG, inline
+handlers, CSS, import maps, speculation rules, link rel,
+fonts, media, web storage, device APIs, clipboard, WebRTC;
+CSP report endpoints, Trusted Types, document.domain,
+window.open, location, credentialed fetch/XHR/beacon/
+EventSource, history, notification, payment, credential
+management. All loud-only into the signals roll-up with
+remediation; shapes are categories only (no hosts, URLs,
+values). Calibration: three synthetic sets, each
+TP 13 / FP 0 / FN 0 / TN 13; the first caught a real
+contenttypeguard fragment-sniffing gap, fixed. Labs:
+all 39 honest negatives, roll-up unchanged (crAPI 56/7,
+Juice 6/1). Panel review (Gemini) warns of noise-to-signal
+inflation and strategic drift from the replay/oracle core
+(Week 3, owner-stopped) — recorded, not dismissed.
+Continuation waves 4–6 added 39 powerful-browser-API
+inventories (132nd–170th CLI): device APIs (USB, serial,
+HID, Bluetooth, MIDI, NFC), capture/share/location,
+storage (IndexedDB, Cache Storage, OPFS), transport
+(WebTransport, push, background sync) and platform
+(WebGPU, WebNN, WebCodecs, WebAuthn create). Loud =
+insecure-context use, plus protocol-handler built-in
+scheme, presentation http receiver and MIDI sysex.
+Calibration wave4/5/6 each TP 13 / FP 0 / FN 0 / TN 13;
+labs unchanged. Go suite 4014 tests, 170 CLI, 99.1%
+over 180 packages, race clean, fuzz PASS (45s × 39 new
+packages; 90s signals/calibrate). Local only.
