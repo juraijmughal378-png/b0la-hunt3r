@@ -284,6 +284,84 @@ alice's thing 42 content).
   `password-policy` subcommand (2026-12-13): no/weak
   minlength forms, a strong shape, and a missing
   new-password autocomplete.
+- `mixedcontent-sample-export.json` — the `mixed-content` subcommand (2026-12-14).
+- `formtransport-sample-export.json` — the `form-transport` subcommand (2026-12-14).
+- `targetblank-sample-export.json` — the `target-blank` subcommand (2026-12-14).
+- `iframesandbox-sample-export.json` — the `iframe-sandbox` subcommand (2026-12-14).
+- `metarefresh-sample-export.json` — the `meta-refresh` subcommand (2026-12-14).
+- `basetag-sample-export.json` — the `base-tag` subcommand (2026-12-14).
+- `serviceworker-sample-export.json` — the `service-worker` subcommand (2026-12-14).
+- `webmanifest-sample-export.json` — the `web-manifest` subcommand (2026-12-14).
+- `autocompleteguard-sample-export.json` — the `autocomplete-guard` subcommand (2026-12-14).
+- `downloadguard-sample-export.json` — the `download-guard` subcommand (2026-12-14).
+- `contenttypeguard-sample-export.json` — the `content-type-guard` subcommand (2026-12-14).
+- `charsetguard-sample-export.json` — the `charset-guard` subcommand (2026-12-14).
+- `pingguard-sample-export.json` — the `ping-guard` subcommand (2026-12-14).
+- `workerguard-sample-export.json` — the `worker-guard` subcommand (2026-12-14 wave 2).
+- `svgguard-sample-export.json` — the `svg-guard` subcommand (2026-12-14 wave 2).
+- `eventhandler-sample-export.json` — the `event-handler` subcommand (2026-12-14 wave 2).
+- `styleguard-sample-export.json` — the `style-guard` subcommand (2026-12-14 wave 2).
+- `importmapguard-sample-export.json` — the `import-map` subcommand (2026-12-14 wave 2).
+- `speculationguard-sample-export.json` — the `speculation-rules` subcommand (2026-12-14 wave 2).
+- `relguard-sample-export.json` — the `rel-guard` subcommand (2026-12-14 wave 2).
+- `fontguard-sample-export.json` — the `font-guard` subcommand (2026-12-14 wave 2).
+- `mediaguard-sample-export.json` — the `media-guard` subcommand (2026-12-14 wave 2).
+- `storageguard-sample-export.json` — the `storage-guard` subcommand (2026-12-14 wave 2).
+- `deviceguard-sample-export.json` — the `device-guard` subcommand (2026-12-14 wave 2).
+- `clipboardguard-sample-export.json` — the `clipboard-guard` subcommand (2026-12-14 wave 2).
+- `webrtcguard-sample-export.json` — the `webrtc-guard` subcommand (2026-12-14 wave 2).
+- `cspreportguard-sample-export.json` — the `csp-report` subcommand (2026-12-14 wave 3).
+- `trusttypesguard-sample-export.json` — the `trusted-types` subcommand (2026-12-14 wave 3).
+- `documentdomain-sample-export.json` — the `document-domain` subcommand (2026-12-14 wave 3).
+- `windowopenguard-sample-export.json` — the `window-open` subcommand (2026-12-14 wave 3).
+- `locationguard-sample-export.json` — the `location-guard` subcommand (2026-12-14 wave 3).
+- `fetchguard-sample-export.json` — the `fetch-guard` subcommand (2026-12-14 wave 3).
+- `xhrguard-sample-export.json` — the `xhr-guard` subcommand (2026-12-14 wave 3).
+- `beaconguard-sample-export.json` — the `beacon-guard` subcommand (2026-12-14 wave 3).
+- `eventsourceguard-sample-export.json` — the `eventsource-guard` subcommand (2026-12-14 wave 3).
+- `historyguard-sample-export.json` — the `history-guard` subcommand (2026-12-14 wave 3).
+- `notificationguard-sample-export.json` — the `notification-guard` subcommand (2026-12-14 wave 3).
+- `paymentguard-sample-export.json` — the `payment-guard` subcommand (2026-12-14 wave 3).
+- `credentialguard-sample-export.json` — the `credential-guard` subcommand (2026-12-14 wave 3).
+- `usbguard-sample-export.json` — the `usb-guard` subcommand (2026-12-14 wave 4).
+- `serialguard-sample-export.json` — the `serial-guard` subcommand (2026-12-14 wave 4).
+- `filepickerguard-sample-export.json` — the `file-picker-guard` subcommand (2026-12-14 wave 4).
+- `wakelockguard-sample-export.json` — the `wake-lock-guard` subcommand (2026-12-14 wave 4).
+- `shareguard-sample-export.json` — the `share-guard` subcommand (2026-12-14 wave 4).
+- `batteryguard-sample-export.json` — the `battery-guard` subcommand (2026-12-14 wave 4).
+- `idleguard-sample-export.json` — the `idle-guard` subcommand (2026-12-14 wave 4).
+- `contactsguard-sample-export.json` — the `contacts-guard` subcommand (2026-12-14 wave 4).
+- `presentationguard-sample-export.json` — the `presentation-guard` subcommand (2026-12-14 wave 4).
+- `pipguard-sample-export.json` — the `pip-guard` subcommand (2026-12-14 wave 4).
+- `screenguard-sample-export.json` — the `fullscreen-guard` subcommand (2026-12-14 wave 4).
+- `pointerlockguard-sample-export.json` — the `pointer-lock-guard` subcommand (2026-12-14 wave 4).
+- `protocolhandlerguard-sample-export.json` — the `protocol-handler-guard` subcommand (2026-12-14 wave 4).
+- `midiguard-sample-export.json` — the `midi-guard` subcommand (2026-12-14 wave 5).
+- `hidguard-sample-export.json` — the `hid-guard` subcommand (2026-12-14 wave 5).
+- `nfcguard-sample-export.json` — the `nfc-guard` subcommand (2026-12-14 wave 5).
+- `sensorguard-sample-export.json` — the `sensor-guard` subcommand (2026-12-14 wave 5).
+- `speechguard-sample-export.json` — the `speech-guard` subcommand (2026-12-14 wave 5).
+- `gamepadguard-sample-export.json` — the `gamepad-guard` subcommand (2026-12-14 wave 5).
+- `audioguard-sample-export.json` — the `audio-guard` subcommand (2026-12-14 wave 5).
+- `vibrateguard-sample-export.json` — the `vibrate-guard` subcommand (2026-12-14 wave 5).
+- `keyboardguard-sample-export.json` — the `keyboard-guard` subcommand (2026-12-14 wave 5).
+- `locksguard-sample-export.json` — the `web-locks-guard` subcommand (2026-12-14 wave 5).
+- `broadcastguard-sample-export.json` — the `broadcast-guard` subcommand (2026-12-14 wave 5).
+- `pushguard-sample-export.json` — the `push-guard` subcommand (2026-12-14 wave 5).
+- `syncguard-sample-export.json` — the `background-sync-guard` subcommand (2026-12-14 wave 5).
+- `webtransportguard-sample-export.json` — the `webtransport-guard` subcommand (2026-12-14 wave 6).
+- `webcodecsguard-sample-export.json` — the `webcodecs-guard` subcommand (2026-12-14 wave 6).
+- `webgpuguard-sample-export.json` — the `webgpu-guard` subcommand (2026-12-14 wave 6).
+- `webnnguard-sample-export.json` — the `webnn-guard` subcommand (2026-12-14 wave 6).
+- `bluetoothguard-sample-export.json` — the `bluetooth-guard` subcommand (2026-12-14 wave 6).
+- `geolocationguard-sample-export.json` — the `geolocation-guard` subcommand (2026-12-14 wave 6).
+- `motionguard-sample-export.json` — the `motion-guard` subcommand (2026-12-14 wave 6).
+- `indexeddbguard-sample-export.json` — the `indexeddb-guard` subcommand (2026-12-14 wave 6).
+- `cachestorageguard-sample-export.json` — the `cache-storage-guard` subcommand (2026-12-14 wave 6).
+- `opfsguard-sample-export.json` — the `opfs-guard` subcommand (2026-12-14 wave 6).
+- `mediarecorderguard-sample-export.json` — the `media-recorder-guard` subcommand (2026-12-14 wave 6).
+- `displaymediaguard-sample-export.json` — the `display-media-guard` subcommand (2026-12-14 wave 6).
+- `webauthnguard-sample-export.json` — the `webauthn-guard` subcommand (2026-12-14 wave 6).
 - Any export above also feeds `bench` (offline signals
   roll-up timing), e.g.
   `b0la-hunt3r bench --iterations 20 examples/sample-export.json`.
