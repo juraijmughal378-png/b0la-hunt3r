@@ -1,0 +1,476 @@
+// Package autocompleteguard inventories autocomplete
+// shapes on sensitive non-password inputs in recorded
+// HTML: payment-card, national-id, bank and one-time-code
+// fields. Password inputs are left to loginform and
+// passwordpolicy.
+//
+// Why it matters: a sensitive field inside a GET form
+// puts the card number, national id or code into the URL
+// — browser history, server and proxy logs, and any
+// Referer the next page sends. A sensitive field with
+// autocomplete="on", a generic token (name, email, tel)
+// or no token at all invites the browser to autofill it
+// from the wrong profile bucket and gives password /
+// card managers nothing safe to key on; the proper
+// token (cc-number, cc-csc, one-time-code, …) or an
+// explicit "off" for fields with no standard token
+// (national id, bank) is the good shape. A one-time-code
+// token on a card/id field, or "off" on a code field,
+// defeats SMS-code autofill and misfiles the value.
+//
+// Verdicts:
+//   - autocompleteguard_sensitive_via_get (loud):
+//     sensitive field in a GET form (a missing method is
+//     GET by HTML default).
+//   - autocompleteguard_sensitive_generic_autocomplete
+//     (quiet): autocomplete on / missing / generic or
+//     other non-proper token on a sensitive field.
+//   - autocompleteguard_one_time_code_misuse (quiet):
+//     one-time-code token on a non-code field, or a code
+//     field with autocomplete off / current-password.
+//   - autocompleteguard_sensitive_proper_autocomplete
+//     (quiet): proper token, or explicit off where no
+//     standard token exists — the good shape. Suppressed
+//     when the same field is already loud via GET: one
+//     field, one judgement for the good shape.
+//
+// Only field categories and token classes are recorded —
+// never field names, ids, values or raw autocomplete
+// text. Signals, not findings: script may rewrite the
+// form before submission, which a recording cannot show.
+package autocompleteguard
+
+import (
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+)
+
+const (
+	VerdictSensitiveViaGet     = "autocompleteguard_sensitive_via_get"
+	VerdictGenericAutocomplete = "autocompleteguard_sensitive_generic_autocomplete"
+	VerdictOneTimeCodeMisuse   = "autocompleteguard_one_time_code_misuse"
+	VerdictProperAutocomplete  = "autocompleteguard_sensitive_proper_autocomplete"
+)
+
+// maxBodyScan bounds the HTML scanned per response.
+const maxBodyScan = 256 * 1024
+
+var (
+	formRe  = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form\s*>`)
+	inputRe = regexp.MustCompile(`(?is)<input\b[^>]*>`)
+)
+
+// Entry is one aggregated autocompleteguard signal.
+// Shapes carries "category:token-class" only — never
+// field names or values.
+type Entry struct {
+	Template   string
+	Method     string
+	Verdict    string
+	Loud       bool
+	Identities []string
+	Hits       int
+	Statuses   []int
+	Shapes     []string
+}
+
+// Detail renders the human sentence for the entry.
+func (e Entry) Detail() string {
+	ids := strings.Join(e.Identities, ", ")
+	shapes := strings.Join(e.Shapes, ", ")
+	switch e.Verdict {
+	case VerdictSensitiveViaGet:
+		return fmt.Sprintf("%s %s carries a sensitive field (%s) in a GET form — its value lands in the URL, history and logs; %d hit(s), identities %s, statuses %v — signal only: script may intercept submission; fix if confirmed: submit sensitive fields by POST only",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictGenericAutocomplete:
+		return fmt.Sprintf("%s %s carries a sensitive field (%s) with generic/missing autocomplete — browsers and managers have no safe bucket for it; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: use the proper token (cc-number, cc-csc, one-time-code) or autocomplete=\"off\" where no token exists",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictOneTimeCodeMisuse:
+		return fmt.Sprintf("%s %s misuses one-time-code autocomplete (%s) — code autofill is defeated or a non-code value is misfiled as a code; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s carries a sensitive field (%s) with proper autocomplete; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
+}
+
+// Analyze inventories sensitive-field autocomplete shapes
+// in served HTML responses, loud first, then method,
+// template and verdict.
+func Analyze(exchanges []models.Exchange) []Entry {
+	type agg struct {
+		entry      Entry
+		identities map[string]bool
+		statuses   map[int]bool
+		shapes     map[string]bool
+	}
+	groups := map[string]*agg{}
+	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		key := strings.Join([]string{method, template, verdict}, "\x00")
+		g, ok := groups[key]
+		if !ok {
+			g = &agg{
+				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				identities: map[string]bool{},
+				statuses:   map[int]bool{},
+				shapes:     map[string]bool{},
+			}
+			groups[key] = g
+		}
+		g.entry.Hits++
+		g.identities[ex.IdentityLabel] = true
+		g.statuses[ex.Status] = true
+		if shape != "" {
+			g.shapes[shape] = true
+		}
+	}
+
+	for _, ex := range exchanges {
+		if ex.Status < 200 || ex.Status >= 300 {
+			continue
+		}
+		body := ex.ResponseBody
+		if len(body) > maxBodyScan {
+			body = body[:maxBodyScan]
+		}
+		if !strings.Contains(strings.ToLower(body), "<input") {
+			continue
+		}
+		page, err := url.Parse(ex.URL)
+		if err != nil || page.Host == "" {
+			continue
+		}
+		template := templateOf(ex.URL)
+
+		// Inputs inside a form inherit its method and,
+		// absent their own, its autocomplete. Inputs
+		// outside any form are judged on autocomplete
+		// alone (no submission shape is recorded).
+		type span struct {
+			start, end           int
+			method, autocomplete string
+		}
+		var spans []span
+		for _, loc := range formRe.FindAllStringSubmatchIndex(body, -1) {
+			attrs := body[loc[2]:loc[3]]
+			method, _ := attrValue(attrs, "method")
+			ac, _ := attrValue(attrs, "autocomplete")
+			spans = append(spans, span{loc[0], loc[1],
+				strings.ToLower(strings.TrimSpace(method)),
+				strings.ToLower(strings.TrimSpace(ac))})
+		}
+		for _, loc := range inputRe.FindAllStringIndex(body, -1) {
+			input := body[loc[0]:loc[1]]
+			formMethod, formAC, inForm := "", "", false
+			for _, s := range spans {
+				if loc[0] >= s.start && loc[1] <= s.end {
+					formMethod, formAC, inForm = s.method, s.autocomplete, true
+					break
+				}
+			}
+			if inForm && formMethod == "dialog" {
+				continue // dialog forms are not submitted
+			}
+			judge(ex, template, input, formMethod, formAC, inForm, add)
+		}
+	}
+
+	out := []Entry{}
+	for _, g := range groups {
+		g.entry.Identities = sortedKeys(g.identities)
+		g.entry.Statuses = sortedStatuses(g.statuses)
+		g.entry.Shapes = sortedKeys(g.shapes)
+		out = append(out, g.entry)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Loud != out[j].Loud {
+			return out[i].Loud
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		return out[i].Verdict < out[j].Verdict
+	})
+	return out
+}
+
+type addFunc func(ex models.Exchange, template, verdict string, loud bool, shape string)
+
+func judge(ex models.Exchange, template, input, formMethod, formAC string,
+	inForm bool, add addFunc) {
+	acRaw, hasAC := attrValue(input, "autocomplete")
+	if !hasAC && formAC != "" {
+		acRaw, hasAC = formAC, true
+	}
+	token := fieldToken(acRaw)
+	inputType, _ := attrValue(input, "type")
+	inputType = strings.ToLower(strings.TrimSpace(inputType))
+
+	category := categoryOf(input, token)
+	if category == "" {
+		return
+	}
+	// Password inputs belong to loginform/passwordpolicy,
+	// except a one-time-code token parked on one.
+	if inputType == "password" && token != "one-time-code" {
+		return
+	}
+
+	viaGET := inForm && (formMethod == "" || formMethod == "get")
+	tokenClass := tokenClassOf(category, token, hasAC)
+	shape := category + ":" + tokenClass
+	if viaGET {
+		shape += ":get-form"
+	} else if !inForm {
+		shape += ":no-form"
+	}
+
+	if viaGET {
+		add(ex, template, VerdictSensitiveViaGet, true, shape)
+	}
+	switch {
+	case inputType == "password" && token == "one-time-code":
+		add(ex, template, VerdictOneTimeCodeMisuse, false, shape)
+	case token == "one-time-code" && category != "one-time-code":
+		add(ex, template, VerdictOneTimeCodeMisuse, false, shape)
+	case category == "one-time-code" &&
+		(token == "off" || token == "current-password" || token == "new-password"):
+		add(ex, template, VerdictOneTimeCodeMisuse, false, shape)
+	case tokenClass == "proper" || tokenClass == "off":
+		if !viaGET {
+			add(ex, template, VerdictProperAutocomplete, false, shape)
+		}
+	default:
+		add(ex, template, VerdictGenericAutocomplete, false, shape)
+	}
+}
+
+// fieldToken returns the field-name token of an
+// autocomplete value: section-*/shipping/billing and
+// similar prefix tokens precede it, so the last token
+// that is not a known prefix wins. "" when absent.
+func fieldToken(ac string) string {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(ac)))
+	for i := len(fields) - 1; i >= 0; i-- {
+		t := fields[i]
+		if strings.HasPrefix(t, "section-") {
+			continue
+		}
+		switch t {
+		case "shipping", "billing", "home", "work", "mobile", "fax", "pager":
+			continue
+		}
+		return t
+	}
+	return ""
+}
+
+var properTokens = map[string]map[string]bool{
+	"payment-card": {"cc-number": true, "cc-csc": true, "cc-exp": true,
+		"cc-exp-month": true, "cc-exp-year": true, "cc-type": true},
+	"one-time-code": {"one-time-code": true},
+	// national-id and bank have no standard token; an
+	// explicit "off" is their proper shape.
+	"national-id": {},
+	"bank":        {},
+}
+
+var genericTokens = map[string]bool{
+	"name": true, "given-name": true, "family-name": true,
+	"email": true, "username": true, "tel": true, "tel-national": true,
+	"street-address": true, "address-line1": true, "postal-code": true,
+	"country": true, "bday": true, "sex": true, "organization": true,
+	"current-password": true, "new-password": true, "cc-name": true,
+	"transaction-amount": true, "transaction-currency": true,
+}
+
+func tokenClassOf(category, token string, hasAC bool) string {
+	switch {
+	case !hasAC || token == "":
+		return "missing"
+	case token == "on":
+		return "on"
+	case token == "off":
+		return "off"
+	case properTokens[category][token]:
+		return "proper"
+	case genericTokens[token]:
+		return "generic"
+	default:
+		// A known sensitive token for a different
+		// category, or an unrecognised token: either way
+		// not the proper bucket. The raw text is never
+		// recorded.
+		return "other"
+	}
+}
+
+// categoryOf classifies an input as payment-card,
+// national-id, bank or one-time-code from its
+// autocomplete token first, then name/id hints, or ""
+// when it is not a sensitive field this module owns.
+func categoryOf(input, token string) string {
+	switch token {
+	case "cc-number", "cc-csc", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-type":
+		return "payment-card"
+	case "one-time-code":
+		// The token declares a code field unless the
+		// name/id says it is really something else —
+		// that mismatch is the misuse shape.
+		if hinted := nameHintCategory(input); hinted != "" &&
+			hinted != "one-time-code" {
+			return hinted
+		}
+		return "one-time-code"
+	}
+	return nameHintCategory(input)
+}
+
+func nameHintCategory(input string) string {
+	name, _ := attrValue(input, "name")
+	id, _ := attrValue(input, "id")
+	hint := normalizeHint(name + " " + id)
+	for _, probe := range []struct {
+		category string
+		markers  []string
+	}{
+		{"national-id", []string{"ssn", "socialsecurity", "nationalid",
+			"taxid", "passportnumber", "passportno", "cnic", "aadhaar"}},
+		{"payment-card", []string{"cardnumber", "ccnumber", "creditcard",
+			"debitcard", "cardno", "cvv", "cvc", "cardcsc", "securitycode"}},
+		{"bank", []string{"iban", "bankaccount", "accountnumber",
+			"routingnumber", "sortcode"}},
+		{"one-time-code", []string{"otp", "onetimecode", "verificationcode",
+			"authcode", "smscode", "totp", "mf acode", "mfacode"}},
+	} {
+		for _, marker := range probe.markers {
+			if strings.Contains(hint, normalizeHint(marker)) {
+				return probe.category
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeHint(s string) string {
+	return strings.NewReplacer("-", "", "_", "", " ", "", ".", "").
+		Replace(strings.ToLower(s))
+}
+
+var (
+	attrRes   = map[string]*regexp.Regexp{}
+	attrResMu sync.Mutex
+)
+
+// attrValue extracts an attribute value from a tag's
+// attribute text (or a whole tag). The attribute name
+// must start at a word boundary that is not a hyphen, so
+// data-autocomplete never matches autocomplete.
+func attrValue(tag, name string) (string, bool) {
+	attrResMu.Lock()
+	re, ok := attrRes[name]
+	attrResMu.Unlock()
+	if !ok {
+		re = regexp.MustCompile(`(?is)(?:^|[\s/])` + regexp.QuoteMeta(name) +
+			`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+		attrResMu.Lock()
+		attrRes[name] = re
+		attrResMu.Unlock()
+	}
+	m := re.FindStringSubmatch(tag)
+	if m == nil {
+		return "", false
+	}
+	for _, v := range m[1:] {
+		if v != "" {
+			return v, true
+		}
+	}
+	return "", true
+}
+
+// templateOf collapses ID-like path segments so the same
+// page groups together; matrix parameters are dropped.
+func templateOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" {
+		return "/"
+	}
+	parts := []string{}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "" {
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "" {
+			continue
+		}
+		if isIDShaped(seg) {
+			parts = append(parts, "{id}")
+		} else {
+			parts = append(parts, models.FoldPathSegment(seg))
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func isIDShaped(seg string) bool {
+	if isAllDigits(seg) {
+		return true
+	}
+	if len(seg) == 36 && seg[8] == '-' && seg[13] == '-' &&
+		seg[18] == '-' && seg[23] == '-' {
+		return true
+	}
+	if len(seg) == 24 {
+		for _, r := range seg {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedStatuses(m map[int]bool) []int {
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Ints(out)
+	return out
+}
