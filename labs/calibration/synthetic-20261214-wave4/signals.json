@@ -1,0 +1,1031 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "batteryguard",
+      "verdict": "batteryguard_insecure_context",
+      "subject": "GET /sig-battery",
+      "loud": true
+    },
+    {
+      "module": "contactsguard",
+      "verdict": "contactsguard_insecure_context",
+      "subject": "GET /sig-contacts",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-battery",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-contacts",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-filepicker",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-idle",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-pip",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-pointerlock",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-presentation",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-screen",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-serial",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-share",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-usb",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-wakelock",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-battery",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-contacts",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-filepicker",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-idle",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-pip",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-pointerlock",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-presentation",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-protocolhandler",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-screen",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-serial",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-share",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-usb",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-wakelock",
+      "loud": true
+    },
+    {
+      "module": "deviceguard",
+      "verdict": "deviceguard_insecure_context_api",
+      "subject": "GET /sig-serial",
+      "loud": true
+    },
+    {
+      "module": "deviceguard",
+      "verdict": "deviceguard_insecure_context_api",
+      "subject": "GET /sig-usb",
+      "loud": true
+    },
+    {
+      "module": "filepickerguard",
+      "verdict": "filepickerguard_insecure_context",
+      "subject": "GET /sig-filepicker",
+      "loud": true
+    },
+    {
+      "module": "idleguard",
+      "verdict": "idleguard_insecure_context",
+      "subject": "GET /sig-idle",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-battery",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-contacts",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-filepicker",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-idle",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-pip",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-pointerlock",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-presentation",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-screen",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-serial",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-share",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-usb",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-wakelock",
+      "loud": true
+    },
+    {
+      "module": "pipguard",
+      "verdict": "pipguard_insecure_context",
+      "subject": "GET /sig-pip",
+      "loud": true
+    },
+    {
+      "module": "pointerlockguard",
+      "verdict": "pointerlockguard_insecure_context",
+      "subject": "GET /sig-pointerlock",
+      "loud": true
+    },
+    {
+      "module": "presentationguard",
+      "verdict": "presentationguard_insecure_context",
+      "subject": "GET /sig-presentation",
+      "loud": true
+    },
+    {
+      "module": "protocolhandlerguard",
+      "verdict": "protocolhandlerguard_insecure_context",
+      "subject": "GET /sig-protocolhandler",
+      "loud": true
+    },
+    {
+      "module": "screenguard",
+      "verdict": "screenguard_insecure_context",
+      "subject": "GET /sig-screen",
+      "loud": true
+    },
+    {
+      "module": "serialguard",
+      "verdict": "serialguard_insecure_context",
+      "subject": "GET /sig-serial",
+      "loud": true
+    },
+    {
+      "module": "shareguard",
+      "verdict": "shareguard_insecure_context",
+      "subject": "GET /sig-share",
+      "loud": true
+    },
+    {
+      "module": "usbguard",
+      "verdict": "usbguard_insecure_context",
+      "subject": "GET /sig-usb",
+      "loud": true
+    },
+    {
+      "module": "wakelockguard",
+      "verdict": "wakelockguard_insecure_context",
+      "subject": "GET /sig-wakelock",
+      "loud": true
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-battery",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-contacts",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-filepicker",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-idle",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-pip",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-pointerlock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-presentation",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-protocolhandler",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-screen",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-serial",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-share",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-usb",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-wakelock",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-wakelock",
+      "loud": false
+    }
+  ]
+}

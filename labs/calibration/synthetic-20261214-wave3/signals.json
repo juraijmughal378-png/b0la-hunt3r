@@ -1,0 +1,1127 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "beaconguard",
+      "verdict": "beaconguard_http_downgrade",
+      "subject": "GET /sig-beacon",
+      "loud": true
+    },
+    {
+      "module": "credentialguard",
+      "verdict": "credentialguard_insecure_context",
+      "subject": "GET /sig-cred",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-beacon",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-cred",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-dd",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-es",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-fetch",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-hist",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-loc",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-notif",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-pay",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-wo",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-xhr",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-beacon",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-cred",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-dd",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-es",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-fetch",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-hist",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-loc",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-notif",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-pay",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-wo",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-xhr",
+      "loud": true
+    },
+    {
+      "module": "cspreportguard",
+      "verdict": "cspreport_http_endpoint",
+      "subject": "GET /sig-cspreport",
+      "loud": true
+    },
+    {
+      "module": "documentdomain",
+      "verdict": "documentdomain_assignment",
+      "subject": "GET /sig-dd",
+      "loud": true
+    },
+    {
+      "module": "eventsourceguard",
+      "verdict": "eventsourceguard_credentialed_cross_origin",
+      "subject": "GET /sig-es",
+      "loud": true
+    },
+    {
+      "module": "fetchguard",
+      "verdict": "fetchguard_credentialed_cross_origin",
+      "subject": "GET /sig-fetch",
+      "loud": true
+    },
+    {
+      "module": "historyguard",
+      "verdict": "historyguard_cross_origin_url",
+      "subject": "GET /sig-hist",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-beacon",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-cred",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-cspreport",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-dd",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-es",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-fetch",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-hist",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-loc",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-notif",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-pay",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-tt",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-wo",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-xhr",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-beacon",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-cspreport",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-dd",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-es",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-fetch",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-hist",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-loc",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-tt",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-wo",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /sig-xhr",
+      "loud": true
+    },
+    {
+      "module": "locationguard",
+      "verdict": "locationguard_script_scheme",
+      "subject": "GET /sig-loc",
+      "loud": true
+    },
+    {
+      "module": "notificationguard",
+      "verdict": "notificationguard_insecure_context",
+      "subject": "GET /sig-notif",
+      "loud": true
+    },
+    {
+      "module": "paymentguard",
+      "verdict": "paymentguard_insecure_context",
+      "subject": "GET /sig-pay",
+      "loud": true
+    },
+    {
+      "module": "trusttypesguard",
+      "verdict": "trusttypes_wildcard_policy",
+      "subject": "GET /sig-tt",
+      "loud": true
+    },
+    {
+      "module": "windowopenguard",
+      "verdict": "windowopen_cross_origin_no_noopener",
+      "subject": "GET /sig-wo",
+      "loud": true
+    },
+    {
+      "module": "xhrguard",
+      "verdict": "xhrguard_credentialed_cross_origin",
+      "subject": "GET /sig-xhr",
+      "loud": true
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET payment /quiet-pay",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET payment /sig-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-beacon",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-cred",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-cspreport",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-dd",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-es",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-fetch",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-hist",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-loc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-notif",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-pay",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-tt",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-wo",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /sig-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-xhr",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-xhr",
+      "loud": false
+    }
+  ]
+}

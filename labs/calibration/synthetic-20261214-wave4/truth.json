@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "usbguard-signal",
+      "module": "usbguard",
+      "subject": "GET /sig-usb",
+      "expected": "signal",
+      "expected_verdict": "usbguard_insecure_context"
+    },
+    {
+      "id": "usbguard-quiet",
+      "module": "usbguard",
+      "subject": "GET /quiet-usb",
+      "expected": "quiet"
+    },
+    {
+      "id": "serialguard-signal",
+      "module": "serialguard",
+      "subject": "GET /sig-serial",
+      "expected": "signal",
+      "expected_verdict": "serialguard_insecure_context"
+    },
+    {
+      "id": "serialguard-quiet",
+      "module": "serialguard",
+      "subject": "GET /quiet-serial",
+      "expected": "quiet"
+    },
+    {
+      "id": "filepickerguard-signal",
+      "module": "filepickerguard",
+      "subject": "GET /sig-filepicker",
+      "expected": "signal",
+      "expected_verdict": "filepickerguard_insecure_context"
+    },
+    {
+      "id": "filepickerguard-quiet",
+      "module": "filepickerguard",
+      "subject": "GET /quiet-filepicker",
+      "expected": "quiet"
+    },
+    {
+      "id": "wakelockguard-signal",
+      "module": "wakelockguard",
+      "subject": "GET /sig-wakelock",
+      "expected": "signal",
+      "expected_verdict": "wakelockguard_insecure_context"
+    },
+    {
+      "id": "wakelockguard-quiet",
+      "module": "wakelockguard",
+      "subject": "GET /quiet-wakelock",
+      "expected": "quiet"
+    },
+    {
+      "id": "shareguard-signal",
+      "module": "shareguard",
+      "subject": "GET /sig-share",
+      "expected": "signal",
+      "expected_verdict": "shareguard_insecure_context"
+    },
+    {
+      "id": "shareguard-quiet",
+      "module": "shareguard",
+      "subject": "GET /quiet-share",
+      "expected": "quiet"
+    },
+    {
+      "id": "batteryguard-signal",
+      "module": "batteryguard",
+      "subject": "GET /sig-battery",
+      "expected": "signal",
+      "expected_verdict": "batteryguard_insecure_context"
+    },
+    {
+      "id": "batteryguard-quiet",
+      "module": "batteryguard",
+      "subject": "GET /quiet-battery",
+      "expected": "quiet"
+    },
+    {
+      "id": "idleguard-signal",
+      "module": "idleguard",
+      "subject": "GET /sig-idle",
+      "expected": "signal",
+      "expected_verdict": "idleguard_insecure_context"
+    },
+    {
+      "id": "idleguard-quiet",
+      "module": "idleguard",
+      "subject": "GET /quiet-idle",
+      "expected": "quiet"
+    },
+    {
+      "id": "contactsguard-signal",
+      "module": "contactsguard",
+      "subject": "GET /sig-contacts",
+      "expected": "signal",
+      "expected_verdict": "contactsguard_insecure_context"
+    },
+    {
+      "id": "contactsguard-quiet",
+      "module": "contactsguard",
+      "subject": "GET /quiet-contacts",
+      "expected": "quiet"
+    },
+    {
+      "id": "presentationguard-signal",
+      "module": "presentationguard",
+      "subject": "GET /sig-presentation",
+      "expected": "signal",
+      "expected_verdict": "presentationguard_insecure_context"
+    },
+    {
+      "id": "presentationguard-quiet",
+      "module": "presentationguard",
+      "subject": "GET /quiet-presentation",
+      "expected": "quiet"
+    },
+    {
+      "id": "pipguard-signal",
+      "module": "pipguard",
+      "subject": "GET /sig-pip",
+      "expected": "signal",
+      "expected_verdict": "pipguard_insecure_context"
+    },
+    {
+      "id": "pipguard-quiet",
+      "module": "pipguard",
+      "subject": "GET /quiet-pip",
+      "expected": "quiet"
+    },
+    {
+      "id": "screenguard-signal",
+      "module": "screenguard",
+      "subject": "GET /sig-screen",
+      "expected": "signal",
+      "expected_verdict": "screenguard_insecure_context"
+    },
+    {
+      "id": "screenguard-quiet",
+      "module": "screenguard",
+      "subject": "GET /quiet-screen",
+      "expected": "quiet"
+    },
+    {
+      "id": "pointerlockguard-signal",
+      "module": "pointerlockguard",
+      "subject": "GET /sig-pointerlock",
+      "expected": "signal",
+      "expected_verdict": "pointerlockguard_insecure_context"
+    },
+    {
+      "id": "pointerlockguard-quiet",
+      "module": "pointerlockguard",
+      "subject": "GET /quiet-pointerlock",
+      "expected": "quiet"
+    },
+    {
+      "id": "protocolhandlerguard-signal",
+      "module": "protocolhandlerguard",
+      "subject": "GET /sig-protocolhandler",
+      "expected": "signal",
+      "expected_verdict": "protocolhandlerguard_insecure_context"
+    },
+    {
+      "id": "protocolhandlerguard-quiet",
+      "module": "protocolhandlerguard",
+      "subject": "GET /quiet-protocolhandler",
+      "expected": "quiet"
+    }
+  ]
+}

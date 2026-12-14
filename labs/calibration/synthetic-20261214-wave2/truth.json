@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "workerguard-signal",
+      "module": "workerguard",
+      "subject": "GET /sig-worker",
+      "expected": "signal",
+      "expected_verdict": "workerguard_http_script"
+    },
+    {
+      "id": "workerguard-quiet",
+      "module": "workerguard",
+      "subject": "GET /quiet-worker",
+      "expected": "quiet"
+    },
+    {
+      "id": "svgguard-signal",
+      "module": "svgguard",
+      "subject": "GET /sig-svg",
+      "expected": "signal",
+      "expected_verdict": "svgguard_script_in_svg"
+    },
+    {
+      "id": "svgguard-quiet",
+      "module": "svgguard",
+      "subject": "GET /quiet-svg",
+      "expected": "quiet"
+    },
+    {
+      "id": "eventhandler-signal",
+      "module": "eventhandler",
+      "subject": "GET /sig-handler",
+      "expected": "signal",
+      "expected_verdict": "eventhandler_dangerous_handler"
+    },
+    {
+      "id": "eventhandler-quiet",
+      "module": "eventhandler",
+      "subject": "GET /quiet-handler",
+      "expected": "quiet"
+    },
+    {
+      "id": "styleguard-signal",
+      "module": "styleguard",
+      "subject": "GET /sig-style",
+      "expected": "signal",
+      "expected_verdict": "styleguard_http_import"
+    },
+    {
+      "id": "styleguard-quiet",
+      "module": "styleguard",
+      "subject": "GET /quiet-style",
+      "expected": "quiet"
+    },
+    {
+      "id": "importmapguard-signal",
+      "module": "importmapguard",
+      "subject": "GET /sig-importmap",
+      "expected": "signal",
+      "expected_verdict": "importmapguard_http_target"
+    },
+    {
+      "id": "importmapguard-quiet",
+      "module": "importmapguard",
+      "subject": "GET /quiet-importmap",
+      "expected": "quiet"
+    },
+    {
+      "id": "speculationguard-signal",
+      "module": "speculationguard",
+      "subject": "GET /sig-spec",
+      "expected": "signal",
+      "expected_verdict": "speculationguard_cross_origin_prerender"
+    },
+    {
+      "id": "speculationguard-quiet",
+      "module": "speculationguard",
+      "subject": "GET /quiet-spec",
+      "expected": "quiet"
+    },
+    {
+      "id": "relguard-signal",
+      "module": "relguard",
+      "subject": "GET /sig-rel",
+      "expected": "signal",
+      "expected_verdict": "relguard_http_code_preload"
+    },
+    {
+      "id": "relguard-quiet",
+      "module": "relguard",
+      "subject": "GET /quiet-rel",
+      "expected": "quiet"
+    },
+    {
+      "id": "fontguard-signal",
+      "module": "fontguard",
+      "subject": "GET /sig-font",
+      "expected": "signal",
+      "expected_verdict": "fontguard_http_font"
+    },
+    {
+      "id": "fontguard-quiet",
+      "module": "fontguard",
+      "subject": "GET /quiet-font",
+      "expected": "quiet"
+    },
+    {
+      "id": "mediaguard-signal",
+      "module": "mediaguard",
+      "subject": "GET /sig-media",
+      "expected": "signal",
+      "expected_verdict": "mediaguard_http_media_source"
+    },
+    {
+      "id": "mediaguard-quiet",
+      "module": "mediaguard",
+      "subject": "GET /quiet-media",
+      "expected": "quiet"
+    },
+    {
+      "id": "storageguard-signal",
+      "module": "storageguard",
+      "subject": "GET /sig-storage",
+      "expected": "signal",
+      "expected_verdict": "storageguard_local_sensitive_key"
+    },
+    {
+      "id": "storageguard-quiet",
+      "module": "storageguard",
+      "subject": "GET /quiet-storage",
+      "expected": "quiet"
+    },
+    {
+      "id": "deviceguard-signal",
+      "module": "deviceguard",
+      "subject": "GET /sig-device",
+      "expected": "signal",
+      "expected_verdict": "deviceguard_insecure_context_api"
+    },
+    {
+      "id": "deviceguard-quiet",
+      "module": "deviceguard",
+      "subject": "GET /quiet-device",
+      "expected": "quiet"
+    },
+    {
+      "id": "clipboardguard-signal",
+      "module": "clipboardguard",
+      "subject": "GET /sig-clip",
+      "expected": "signal",
+      "expected_verdict": "clipboardguard_write_sensitive_source"
+    },
+    {
+      "id": "clipboardguard-quiet",
+      "module": "clipboardguard",
+      "subject": "GET /quiet-clip",
+      "expected": "quiet"
+    },
+    {
+      "id": "webrtcguard-signal",
+      "module": "webrtcguard",
+      "subject": "GET /sig-rtc",
+      "expected": "signal",
+      "expected_verdict": "webrtcguard_turn_credentials"
+    },
+    {
+      "id": "webrtcguard-quiet",
+      "module": "webrtcguard",
+      "subject": "GET /quiet-rtc",
+      "expected": "quiet"
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "cspreportguard-signal",
+      "module": "cspreportguard",
+      "subject": "GET /sig-cspreport",
+      "expected": "signal",
+      "expected_verdict": "cspreport_http_endpoint"
+    },
+    {
+      "id": "cspreportguard-quiet",
+      "module": "cspreportguard",
+      "subject": "GET /quiet-cspreport",
+      "expected": "quiet"
+    },
+    {
+      "id": "trusttypesguard-signal",
+      "module": "trusttypesguard",
+      "subject": "GET /sig-tt",
+      "expected": "signal",
+      "expected_verdict": "trusttypes_wildcard_policy"
+    },
+    {
+      "id": "trusttypesguard-quiet",
+      "module": "trusttypesguard",
+      "subject": "GET /quiet-tt",
+      "expected": "quiet"
+    },
+    {
+      "id": "documentdomain-signal",
+      "module": "documentdomain",
+      "subject": "GET /sig-dd",
+      "expected": "signal",
+      "expected_verdict": "documentdomain_assignment"
+    },
+    {
+      "id": "documentdomain-quiet",
+      "module": "documentdomain",
+      "subject": "GET /quiet-dd",
+      "expected": "quiet"
+    },
+    {
+      "id": "windowopenguard-signal",
+      "module": "windowopenguard",
+      "subject": "GET /sig-wo",
+      "expected": "signal",
+      "expected_verdict": "windowopen_cross_origin_no_noopener"
+    },
+    {
+      "id": "windowopenguard-quiet",
+      "module": "windowopenguard",
+      "subject": "GET /quiet-wo",
+      "expected": "quiet"
+    },
+    {
+      "id": "locationguard-signal",
+      "module": "locationguard",
+      "subject": "GET /sig-loc",
+      "expected": "signal",
+      "expected_verdict": "locationguard_script_scheme"
+    },
+    {
+      "id": "locationguard-quiet",
+      "module": "locationguard",
+      "subject": "GET /quiet-loc",
+      "expected": "quiet"
+    },
+    {
+      "id": "fetchguard-signal",
+      "module": "fetchguard",
+      "subject": "GET /sig-fetch",
+      "expected": "signal",
+      "expected_verdict": "fetchguard_credentialed_cross_origin"
+    },
+    {
+      "id": "fetchguard-quiet",
+      "module": "fetchguard",
+      "subject": "GET /quiet-fetch",
+      "expected": "quiet"
+    },
+    {
+      "id": "xhrguard-signal",
+      "module": "xhrguard",
+      "subject": "GET /sig-xhr",
+      "expected": "signal",
+      "expected_verdict": "xhrguard_credentialed_cross_origin"
+    },
+    {
+      "id": "xhrguard-quiet",
+      "module": "xhrguard",
+      "subject": "GET /quiet-xhr",
+      "expected": "quiet"
+    },
+    {
+      "id": "beaconguard-signal",
+      "module": "beaconguard",
+      "subject": "GET /sig-beacon",
+      "expected": "signal",
+      "expected_verdict": "beaconguard_http_downgrade"
+    },
+    {
+      "id": "beaconguard-quiet",
+      "module": "beaconguard",
+      "subject": "GET /quiet-beacon",
+      "expected": "quiet"
+    },
+    {
+      "id": "eventsourceguard-signal",
+      "module": "eventsourceguard",
+      "subject": "GET /sig-es",
+      "expected": "signal",
+      "expected_verdict": "eventsourceguard_credentialed_cross_origin"
+    },
+    {
+      "id": "eventsourceguard-quiet",
+      "module": "eventsourceguard",
+      "subject": "GET /quiet-es",
+      "expected": "quiet"
+    },
+    {
+      "id": "historyguard-signal",
+      "module": "historyguard",
+      "subject": "GET /sig-hist",
+      "expected": "signal",
+      "expected_verdict": "historyguard_cross_origin_url"
+    },
+    {
+      "id": "historyguard-quiet",
+      "module": "historyguard",
+      "subject": "GET /quiet-hist",
+      "expected": "quiet"
+    },
+    {
+      "id": "notificationguard-signal",
+      "module": "notificationguard",
+      "subject": "GET /sig-notif",
+      "expected": "signal",
+      "expected_verdict": "notificationguard_insecure_context"
+    },
+    {
+      "id": "notificationguard-quiet",
+      "module": "notificationguard",
+      "subject": "GET /quiet-notif",
+      "expected": "quiet"
+    },
+    {
+      "id": "paymentguard-signal",
+      "module": "paymentguard",
+      "subject": "GET /sig-pay",
+      "expected": "signal",
+      "expected_verdict": "paymentguard_insecure_context"
+    },
+    {
+      "id": "paymentguard-quiet",
+      "module": "paymentguard",
+      "subject": "GET /quiet-pay",
+      "expected": "quiet"
+    },
+    {
+      "id": "credentialguard-signal",
+      "module": "credentialguard",
+      "subject": "GET /sig-cred",
+      "expected": "signal",
+      "expected_verdict": "credentialguard_insecure_context"
+    },
+    {
+      "id": "credentialguard-quiet",
+      "module": "credentialguard",
+      "subject": "GET /quiet-cred",
+      "expected": "quiet"
+    }
+  ]
+}

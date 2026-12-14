@@ -1,0 +1,1025 @@
+{
+  "schema_version": 1,
+  "signals": [
+    {
+      "module": "audioguard",
+      "verdict": "audioguard_insecure_context",
+      "subject": "GET /sig-audio",
+      "loud": true
+    },
+    {
+      "module": "broadcastguard",
+      "verdict": "broadcastguard_insecure_context",
+      "subject": "GET /sig-broadcast",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-audio",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-broadcast",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-gamepad",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-hid",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-keyboard",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-locks",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-midi",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-nfc",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-push",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-sensor",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-speech",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-sync",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /quiet-vibrate",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-audio",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-broadcast",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-gamepad",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-hid",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-keyboard",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-locks",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-midi",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-nfc",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-push",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-sensor",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-speech",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-sync",
+      "loud": true
+    },
+    {
+      "module": "cspguard",
+      "verdict": "cspguard_missing_on_html",
+      "subject": "GET /sig-vibrate",
+      "loud": true
+    },
+    {
+      "module": "deviceguard",
+      "verdict": "deviceguard_insecure_context_api",
+      "subject": "GET /sig-hid",
+      "loud": true
+    },
+    {
+      "module": "gamepadguard",
+      "verdict": "gamepadguard_insecure_context",
+      "subject": "GET /sig-gamepad",
+      "loud": true
+    },
+    {
+      "module": "hidguard",
+      "verdict": "hidguard_insecure_context",
+      "subject": "GET /sig-hid",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-audio",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-broadcast",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-gamepad",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-hid",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-keyboard",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-locks",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-midi",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-nfc",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-push",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-sensor",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-speech",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-sync",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quiet-vibrate",
+      "loud": true
+    },
+    {
+      "module": "keyboardguard",
+      "verdict": "keyboardguard_insecure_context",
+      "subject": "GET /sig-keyboard",
+      "loud": true
+    },
+    {
+      "module": "locksguard",
+      "verdict": "locksguard_insecure_context",
+      "subject": "GET /sig-locks",
+      "loud": true
+    },
+    {
+      "module": "midiguard",
+      "verdict": "midiguard_insecure_context",
+      "subject": "GET /sig-midi",
+      "loud": true
+    },
+    {
+      "module": "nfcguard",
+      "verdict": "nfcguard_insecure_context",
+      "subject": "GET /sig-nfc",
+      "loud": true
+    },
+    {
+      "module": "pushguard",
+      "verdict": "pushguard_insecure_context",
+      "subject": "GET /sig-push",
+      "loud": true
+    },
+    {
+      "module": "sensorguard",
+      "verdict": "sensorguard_insecure_context",
+      "subject": "GET /sig-sensor",
+      "loud": true
+    },
+    {
+      "module": "speechguard",
+      "verdict": "speechguard_insecure_context",
+      "subject": "GET /sig-speech",
+      "loud": true
+    },
+    {
+      "module": "syncguard",
+      "verdict": "syncguard_insecure_context",
+      "subject": "GET /sig-sync",
+      "loud": true
+    },
+    {
+      "module": "vibrateguard",
+      "verdict": "vibrateguard_insecure_context",
+      "subject": "GET /sig-vibrate",
+      "loud": true
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /quiet-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /quiet-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "hsts_missing",
+      "subject": "GET /quiet-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /quiet-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /quiet-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-audio",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-broadcast",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-gamepad",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-hid",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-keyboard",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-locks",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-midi",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-nfc",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-push",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-sensor",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-speech",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-sync",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "content_type_options_missing",
+      "subject": "GET /sig-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "frame_protection_missing",
+      "subject": "GET /sig-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "permissions_policy_missing",
+      "subject": "GET /sig-vibrate",
+      "loud": false
+    },
+    {
+      "module": "headerpolicy",
+      "verdict": "referrer_policy_missing",
+      "subject": "GET /sig-vibrate",
+      "loud": false
+    }
+  ]
+}

@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "mixedcontent-signal",
+      "module": "mixedcontent",
+      "subject": "GET /sig-mixed",
+      "expected": "signal",
+      "expected_verdict": "mixedcontent_active_http"
+    },
+    {
+      "id": "mixedcontent-quiet",
+      "module": "mixedcontent",
+      "subject": "GET /quiet-mixed",
+      "expected": "quiet"
+    },
+    {
+      "id": "formtransport-signal",
+      "module": "formtransport",
+      "subject": "GET /sig-form",
+      "expected": "signal",
+      "expected_verdict": "formtransport_sensitive_over_http"
+    },
+    {
+      "id": "formtransport-quiet",
+      "module": "formtransport",
+      "subject": "GET /quiet-form",
+      "expected": "quiet"
+    },
+    {
+      "id": "targetblank-signal",
+      "module": "targetblank",
+      "subject": "GET /sig-blank",
+      "expected": "signal",
+      "expected_verdict": "targetblank_cross_origin_no_rel"
+    },
+    {
+      "id": "targetblank-quiet",
+      "module": "targetblank",
+      "subject": "GET /quiet-blank",
+      "expected": "quiet"
+    },
+    {
+      "id": "iframesandbox-signal",
+      "module": "iframesandbox",
+      "subject": "GET /sig-frame",
+      "expected": "signal",
+      "expected_verdict": "iframesandbox_cross_origin_unsandboxed"
+    },
+    {
+      "id": "iframesandbox-quiet",
+      "module": "iframesandbox",
+      "subject": "GET /quiet-frame",
+      "expected": "quiet"
+    },
+    {
+      "id": "metarefresh-signal",
+      "module": "metarefresh",
+      "subject": "GET /sig-refresh",
+      "expected": "signal",
+      "expected_verdict": "metarefresh_cross_origin_target"
+    },
+    {
+      "id": "metarefresh-quiet",
+      "module": "metarefresh",
+      "subject": "GET /quiet-refresh",
+      "expected": "quiet"
+    },
+    {
+      "id": "basetag-signal",
+      "module": "basetag",
+      "subject": "GET /sig-base",
+      "expected": "signal",
+      "expected_verdict": "basetag_cross_origin_base"
+    },
+    {
+      "id": "basetag-quiet",
+      "module": "basetag",
+      "subject": "GET /quiet-base",
+      "expected": "quiet"
+    },
+    {
+      "id": "serviceworker-signal",
+      "module": "serviceworker",
+      "subject": "GET /sig-sw",
+      "expected": "signal",
+      "expected_verdict": "serviceworker_http_script"
+    },
+    {
+      "id": "serviceworker-quiet",
+      "module": "serviceworker",
+      "subject": "GET /quiet-sw",
+      "expected": "quiet"
+    },
+    {
+      "id": "webmanifest-signal",
+      "module": "webmanifest",
+      "subject": "GET /sig-manifest.webmanifest",
+      "expected": "signal",
+      "expected_verdict": "webmanifest_cross_origin_start_url"
+    },
+    {
+      "id": "webmanifest-quiet",
+      "module": "webmanifest",
+      "subject": "GET /quiet-manifest.webmanifest",
+      "expected": "quiet"
+    },
+    {
+      "id": "autocompleteguard-signal",
+      "module": "autocompleteguard",
+      "subject": "GET /sig-auto",
+      "expected": "signal",
+      "expected_verdict": "autocompleteguard_sensitive_via_get"
+    },
+    {
+      "id": "autocompleteguard-quiet",
+      "module": "autocompleteguard",
+      "subject": "GET /quiet-auto",
+      "expected": "quiet"
+    },
+    {
+      "id": "downloadguard-signal",
+      "module": "downloadguard",
+      "subject": "GET /sig-dl.zip",
+      "expected": "signal",
+      "expected_verdict": "downloadguard_attachment_like_no_disposition"
+    },
+    {
+      "id": "downloadguard-quiet",
+      "module": "downloadguard",
+      "subject": "GET /quiet-dl.zip",
+      "expected": "quiet"
+    },
+    {
+      "id": "contenttypeguard-signal",
+      "module": "contenttypeguard",
+      "subject": "GET /sig-ct",
+      "expected": "signal",
+      "expected_verdict": "contenttypeguard_html_body_non_html_type"
+    },
+    {
+      "id": "contenttypeguard-quiet",
+      "module": "contenttypeguard",
+      "subject": "GET /quiet-ct",
+      "expected": "quiet"
+    },
+    {
+      "id": "charsetguard-signal",
+      "module": "charsetguard",
+      "subject": "GET /sig-charset",
+      "expected": "signal",
+      "expected_verdict": "charsetguard_dangerous_charset"
+    },
+    {
+      "id": "charsetguard-quiet",
+      "module": "charsetguard",
+      "subject": "GET /quiet-charset",
+      "expected": "quiet"
+    },
+    {
+      "id": "pingguard-signal",
+      "module": "pingguard",
+      "subject": "GET /sig-ping",
+      "expected": "signal",
+      "expected_verdict": "pingguard_ping_downgrade"
+    },
+    {
+      "id": "pingguard-quiet",
+      "module": "pingguard",
+      "subject": "GET /quiet-ping",
+      "expected": "quiet"
+    }
+  ]
+}

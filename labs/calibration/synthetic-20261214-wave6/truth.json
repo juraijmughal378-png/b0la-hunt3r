@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "webtransportguard-signal",
+      "module": "webtransportguard",
+      "subject": "GET /sig-webtransport",
+      "expected": "signal",
+      "expected_verdict": "webtransportguard_insecure_context"
+    },
+    {
+      "id": "webtransportguard-quiet",
+      "module": "webtransportguard",
+      "subject": "GET /quiet-webtransport",
+      "expected": "quiet"
+    },
+    {
+      "id": "webcodecsguard-signal",
+      "module": "webcodecsguard",
+      "subject": "GET /sig-webcodecs",
+      "expected": "signal",
+      "expected_verdict": "webcodecsguard_insecure_context"
+    },
+    {
+      "id": "webcodecsguard-quiet",
+      "module": "webcodecsguard",
+      "subject": "GET /quiet-webcodecs",
+      "expected": "quiet"
+    },
+    {
+      "id": "webgpuguard-signal",
+      "module": "webgpuguard",
+      "subject": "GET /sig-webgpu",
+      "expected": "signal",
+      "expected_verdict": "webgpuguard_insecure_context"
+    },
+    {
+      "id": "webgpuguard-quiet",
+      "module": "webgpuguard",
+      "subject": "GET /quiet-webgpu",
+      "expected": "quiet"
+    },
+    {
+      "id": "webnnguard-signal",
+      "module": "webnnguard",
+      "subject": "GET /sig-webnn",
+      "expected": "signal",
+      "expected_verdict": "webnnguard_insecure_context"
+    },
+    {
+      "id": "webnnguard-quiet",
+      "module": "webnnguard",
+      "subject": "GET /quiet-webnn",
+      "expected": "quiet"
+    },
+    {
+      "id": "bluetoothguard-signal",
+      "module": "bluetoothguard",
+      "subject": "GET /sig-bluetooth",
+      "expected": "signal",
+      "expected_verdict": "bluetoothguard_insecure_context"
+    },
+    {
+      "id": "bluetoothguard-quiet",
+      "module": "bluetoothguard",
+      "subject": "GET /quiet-bluetooth",
+      "expected": "quiet"
+    },
+    {
+      "id": "geolocationguard-signal",
+      "module": "geolocationguard",
+      "subject": "GET /sig-geolocation",
+      "expected": "signal",
+      "expected_verdict": "geolocationguard_insecure_context"
+    },
+    {
+      "id": "geolocationguard-quiet",
+      "module": "geolocationguard",
+      "subject": "GET /quiet-geolocation",
+      "expected": "quiet"
+    },
+    {
+      "id": "motionguard-signal",
+      "module": "motionguard",
+      "subject": "GET /sig-motion",
+      "expected": "signal",
+      "expected_verdict": "motionguard_insecure_context"
+    },
+    {
+      "id": "motionguard-quiet",
+      "module": "motionguard",
+      "subject": "GET /quiet-motion",
+      "expected": "quiet"
+    },
+    {
+      "id": "indexeddbguard-signal",
+      "module": "indexeddbguard",
+      "subject": "GET /sig-indexeddb",
+      "expected": "signal",
+      "expected_verdict": "indexeddbguard_insecure_context"
+    },
+    {
+      "id": "indexeddbguard-quiet",
+      "module": "indexeddbguard",
+      "subject": "GET /quiet-indexeddb",
+      "expected": "quiet"
+    },
+    {
+      "id": "cachestorageguard-signal",
+      "module": "cachestorageguard",
+      "subject": "GET /sig-cachestorage",
+      "expected": "signal",
+      "expected_verdict": "cachestorageguard_insecure_context"
+    },
+    {
+      "id": "cachestorageguard-quiet",
+      "module": "cachestorageguard",
+      "subject": "GET /quiet-cachestorage",
+      "expected": "quiet"
+    },
+    {
+      "id": "opfsguard-signal",
+      "module": "opfsguard",
+      "subject": "GET /sig-opfs",
+      "expected": "signal",
+      "expected_verdict": "opfsguard_insecure_context"
+    },
+    {
+      "id": "opfsguard-quiet",
+      "module": "opfsguard",
+      "subject": "GET /quiet-opfs",
+      "expected": "quiet"
+    },
+    {
+      "id": "mediarecorderguard-signal",
+      "module": "mediarecorderguard",
+      "subject": "GET /sig-mediarecorder",
+      "expected": "signal",
+      "expected_verdict": "mediarecorderguard_insecure_context"
+    },
+    {
+      "id": "mediarecorderguard-quiet",
+      "module": "mediarecorderguard",
+      "subject": "GET /quiet-mediarecorder",
+      "expected": "quiet"
+    },
+    {
+      "id": "displaymediaguard-signal",
+      "module": "displaymediaguard",
+      "subject": "GET /sig-displaymedia",
+      "expected": "signal",
+      "expected_verdict": "displaymediaguard_insecure_context"
+    },
+    {
+      "id": "displaymediaguard-quiet",
+      "module": "displaymediaguard",
+      "subject": "GET /quiet-displaymedia",
+      "expected": "quiet"
+    },
+    {
+      "id": "webauthnguard-signal",
+      "module": "webauthnguard",
+      "subject": "GET /sig-webauthn",
+      "expected": "signal",
+      "expected_verdict": "webauthnguard_insecure_context"
+    },
+    {
+      "id": "webauthnguard-quiet",
+      "module": "webauthnguard",
+      "subject": "GET /quiet-webauthn",
+      "expected": "quiet"
+    }
+  ]
+}

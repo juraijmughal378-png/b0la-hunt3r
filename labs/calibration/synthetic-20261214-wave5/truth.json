@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "midiguard-signal",
+      "module": "midiguard",
+      "subject": "GET /sig-midi",
+      "expected": "signal",
+      "expected_verdict": "midiguard_insecure_context"
+    },
+    {
+      "id": "midiguard-quiet",
+      "module": "midiguard",
+      "subject": "GET /quiet-midi",
+      "expected": "quiet"
+    },
+    {
+      "id": "hidguard-signal",
+      "module": "hidguard",
+      "subject": "GET /sig-hid",
+      "expected": "signal",
+      "expected_verdict": "hidguard_insecure_context"
+    },
+    {
+      "id": "hidguard-quiet",
+      "module": "hidguard",
+      "subject": "GET /quiet-hid",
+      "expected": "quiet"
+    },
+    {
+      "id": "nfcguard-signal",
+      "module": "nfcguard",
+      "subject": "GET /sig-nfc",
+      "expected": "signal",
+      "expected_verdict": "nfcguard_insecure_context"
+    },
+    {
+      "id": "nfcguard-quiet",
+      "module": "nfcguard",
+      "subject": "GET /quiet-nfc",
+      "expected": "quiet"
+    },
+    {
+      "id": "sensorguard-signal",
+      "module": "sensorguard",
+      "subject": "GET /sig-sensor",
+      "expected": "signal",
+      "expected_verdict": "sensorguard_insecure_context"
+    },
+    {
+      "id": "sensorguard-quiet",
+      "module": "sensorguard",
+      "subject": "GET /quiet-sensor",
+      "expected": "quiet"
+    },
+    {
+      "id": "speechguard-signal",
+      "module": "speechguard",
+      "subject": "GET /sig-speech",
+      "expected": "signal",
+      "expected_verdict": "speechguard_insecure_context"
+    },
+    {
+      "id": "speechguard-quiet",
+      "module": "speechguard",
+      "subject": "GET /quiet-speech",
+      "expected": "quiet"
+    },
+    {
+      "id": "gamepadguard-signal",
+      "module": "gamepadguard",
+      "subject": "GET /sig-gamepad",
+      "expected": "signal",
+      "expected_verdict": "gamepadguard_insecure_context"
+    },
+    {
+      "id": "gamepadguard-quiet",
+      "module": "gamepadguard",
+      "subject": "GET /quiet-gamepad",
+      "expected": "quiet"
+    },
+    {
+      "id": "audioguard-signal",
+      "module": "audioguard",
+      "subject": "GET /sig-audio",
+      "expected": "signal",
+      "expected_verdict": "audioguard_insecure_context"
+    },
+    {
+      "id": "audioguard-quiet",
+      "module": "audioguard",
+      "subject": "GET /quiet-audio",
+      "expected": "quiet"
+    },
+    {
+      "id": "vibrateguard-signal",
+      "module": "vibrateguard",
+      "subject": "GET /sig-vibrate",
+      "expected": "signal",
+      "expected_verdict": "vibrateguard_insecure_context"
+    },
+    {
+      "id": "vibrateguard-quiet",
+      "module": "vibrateguard",
+      "subject": "GET /quiet-vibrate",
+      "expected": "quiet"
+    },
+    {
+      "id": "keyboardguard-signal",
+      "module": "keyboardguard",
+      "subject": "GET /sig-keyboard",
+      "expected": "signal",
+      "expected_verdict": "keyboardguard_insecure_context"
+    },
+    {
+      "id": "keyboardguard-quiet",
+      "module": "keyboardguard",
+      "subject": "GET /quiet-keyboard",
+      "expected": "quiet"
+    },
+    {
+      "id": "locksguard-signal",
+      "module": "locksguard",
+      "subject": "GET /sig-locks",
+      "expected": "signal",
+      "expected_verdict": "locksguard_insecure_context"
+    },
+    {
+      "id": "locksguard-quiet",
+      "module": "locksguard",
+      "subject": "GET /quiet-locks",
+      "expected": "quiet"
+    },
+    {
+      "id": "broadcastguard-signal",
+      "module": "broadcastguard",
+      "subject": "GET /sig-broadcast",
+      "expected": "signal",
+      "expected_verdict": "broadcastguard_insecure_context"
+    },
+    {
+      "id": "broadcastguard-quiet",
+      "module": "broadcastguard",
+      "subject": "GET /quiet-broadcast",
+      "expected": "quiet"
+    },
+    {
+      "id": "pushguard-signal",
+      "module": "pushguard",
+      "subject": "GET /sig-push",
+      "expected": "signal",
+      "expected_verdict": "pushguard_insecure_context"
+    },
+    {
+      "id": "pushguard-quiet",
+      "module": "pushguard",
+      "subject": "GET /quiet-push",
+      "expected": "quiet"
+    },
+    {
+      "id": "syncguard-signal",
+      "module": "syncguard",
+      "subject": "GET /sig-sync",
+      "expected": "signal",
+      "expected_verdict": "syncguard_insecure_context"
+    },
+    {
+      "id": "syncguard-quiet",
+      "module": "syncguard",
+      "subject": "GET /quiet-sync",
+      "expected": "quiet"
+    }
+  ]
+}
