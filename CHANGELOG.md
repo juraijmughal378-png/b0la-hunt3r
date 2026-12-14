@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-14 (daily build, local-only) — Thirteen HTML-surface inventories
+
+- **Thirteen new inventories** (93rd–105th named subcommands): mixed-content, form-transport, target-blank, iframe-sandbox, meta-refresh, base-tag, service-worker, web-manifest, autocomplete-guard, download-guard, content-type-guard, charset-guard, ping-guard. All offline over recordings, loud verdicts into the `signals` roll-up with remediation. Overlap with sri/loginform/frameguard noted and differentiated by shapes.
+- **Calibration**: synthetic-20261214 TP 13 / FP 0 / FN 0 / TN 13, P/R/F1 1.000; caught+fixed contenttypeguard fragment sniffing. Older sets re-scored unchanged (snapshots regenerated).
+- **Lab verification**: all thirteen 0/0 on saved recordings; roll-up unchanged crAPI 56/7, Juice 6/1.
+- Go suite: **2788 tests passing** (was 2511), 105 CLI commands, coverage 99.3% over 115 packages, race clean.
+- **Wave 2 (extra)**: thirteen more inventories (106th–118th): worker-guard, svg-guard, event-handler, style-guard, import-map, speculation-rules, rel-guard, font-guard, media-guard, storage-guard, device-guard, clipboard-guard, webrtc-guard; calibration wave2 TP 13/FP 0/FN 0/TN 13. Final suite **3156 tests**, 118 CLI, 99.2% over 128 packages.
+- **Wave 3 (extra)**: thirteen more inventories (119th–131st): csp-report, trusted-types, document-domain, window-open, location/fetch/xhr/beacon/eventsource/history/notification/payment/credential guards; calibration wave3 TP 13/FP 0/FN 0/TN 13. Final suite **3419 tests**, 131 CLI, 99.2% over 141 packages.
+- **Waves 4–6 (continuation)**: thirty-nine more powerful-browser-API inventories (132nd–170th): usb/serial/file-picker/wake-lock/share/battery/idle/contacts/presentation/pip/fullscreen/pointer-lock/protocol-handler; midi (sysex loud)/hid/nfc/sensor/speech/gamepad/audio/vibrate/keyboard/web-locks/broadcast/push/background-sync; webtransport/webcodecs/webgpu/webnn/bluetooth/geolocation/motion/indexeddb/cache-storage/opfs/media-recorder/display-media/webauthn. Protocol-handler built-in-scheme and presentation http-receiver shapes are loud. Calibration wave4/5/6 each TP 13/FP 0/FN 0/TN 13; labs unchanged crAPI 56/7, Juice 6/1; 45s fuzz PASS × 39 new packages plus 90s signals/calibrate fuzz. Final suite **4014 tests**, 170 CLI, 99.1% over 180 packages, race clean.
+- Local only — not yet pushed.
+
 ## 2026-12-13 (daily build, local-only) — Thirteen inventories: request smuggling, CSP quality, cross-origin isolation, anti-automation, JSONP, DOM sinks, postMessage, outdated JS libraries, directory listing, SAML, OTP, CSV formula injection, password policy
 
 - **Thirteen new inventories** (80th–92nd named
