@@ -1,0 +1,1 @@
+[{"identity_label": "alice", "method": "GET", "request_body": "", "response_body": "<script>new AudioContext()</script>", "status": 200, "url": "http://app.example.test/x"}, {"identity_label": "bob", "method": "GET", "request_body": "", "response_body": "<script>new OfflineAudioContext(1,44100,44100)</script>", "status": 200, "url": "https://app.example.test/x"}]
