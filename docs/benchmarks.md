@@ -129,3 +129,15 @@ Scale check (2026-12-13, same machine): a synthetic
 roll-up at 1,325 ms per iteration, 0.133 ms per
 exchange, 4 signals (0 loud) — linear, no blow-up
 at 10k scale.
+
+2026-12-14 update (39 inventories added, 131 CLI):
+bench over saved crAPI recordings ≈1.416 ms/exchange
+(56 signals, 7 loud); synthetic 10,000-exchange export
+(repeated crAPI recordings) ≈1.046 ms/exchange through
+the full roll-up — linear, no blow-up. Machine-local.
+
+2026-12-14 continuation update (39 more inventories,
+170 CLI): bench over saved crAPI recordings
+≈1.37 ms/exchange (56 signals, 7 loud); synthetic
+10,000-exchange export ≈1.156 ms/exchange through the
+full roll-up — linear, no blow-up. Machine-local.

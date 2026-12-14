@@ -19,7 +19,7 @@ future oracle confirms a finding.
 
 ## Command groups
 
-The binary's dispatch table has **92 named
+The binary's dispatch table has **131 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version`. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
@@ -42,13 +42,13 @@ output and `cli-catalogue.md` by
 | Session & recording (live, scope-guarded) | 4 | `validate-config`, `login`, `record`, `import-har` |
 | Core analysis | 5 | `analyze`, `coverage`, `exposure`, `jwt-claims`, `depgraph` |
 | Spec inventories (`--spec`) | 4 | `spec-security`, `auth-asym`, `bulk`, `shadow` |
-| Recording inventories | 74 | `ids`, `xloc`, `existoracle`, `grants`, `secondpath`, `actionlevel`, `versiondrift`, `adminpath`, `fieldvis`, `tenantid`, `redirect`, `enumeration`, `errorleak`, `methodmix`, `chainleak`, `workflow`, `rebind`, `graphql`, `websocket`, `recovery`, `upload`, `login-throttle`, `ssrf`, `debugpath`, `xxe`, `cors-preflight`, `sensitive-file`, `cache-deception`, `oauth`, `jwt-alg`, `host-inject`, `proto-pollution`, `api-cost`, `webhook`, `signed-url`, `header-policy`, `api-key-leak`, `deserial`, `zombie-api`, `business-flow`, `pageable`, `pii-leak`, `search-filter`, `race-guard`, `amplify`, `path-norm`, `csrf-guard`, `cache-poison`, `hpp`, `grpc-guard`, `soap-guard`, `rate-limit`, `session-fix`, `inject-mark`, `method-override`, `param-type`, `sri`, `login-form`, `frame-guard`, `referrer-leak`, `cookie-prefix`, `smuggle-guard`, `csp-guard`, `isolation-guard`, `captcha-guard`, `jsonp-guard`, `dom-sink`, `postmessage-guard`, `js-lib`, `dir-listing`, `saml-guard`, `otp-guard`, `csv-guard`, `password-policy` |
+| Recording inventories | 152 | `ids`, `xloc`, `existoracle`, `grants`, `secondpath`, `actionlevel`, `versiondrift`, `adminpath`, `fieldvis`, `tenantid`, `redirect`, `enumeration`, `errorleak`, `methodmix`, `chainleak`, `workflow`, `rebind`, `graphql`, `websocket`, `recovery`, `upload`, `login-throttle`, `ssrf`, `debugpath`, `xxe`, `cors-preflight`, `sensitive-file`, `cache-deception`, `oauth`, `jwt-alg`, `host-inject`, `proto-pollution`, `api-cost`, `webhook`, `signed-url`, `header-policy`, `api-key-leak`, `deserial`, `zombie-api`, `business-flow`, `pageable`, `pii-leak`, `search-filter`, `race-guard`, `amplify`, `path-norm`, `csrf-guard`, `cache-poison`, `hpp`, `grpc-guard`, `soap-guard`, `rate-limit`, `session-fix`, `inject-mark`, `method-override`, `param-type`, `sri`, `login-form`, `frame-guard`, `referrer-leak`, `cookie-prefix`, `smuggle-guard`, `csp-guard`, `isolation-guard`, `captcha-guard`, `jsonp-guard`, `dom-sink`, `postmessage-guard`, `js-lib`, `dir-listing`, `saml-guard`, `otp-guard`, `csv-guard`, `password-policy`, `mixed-content`, `form-transport`, `target-blank`, `iframe-sandbox`, `meta-refresh`, `base-tag`, `service-worker`, `web-manifest`, `autocomplete-guard`, `download-guard`, `content-type-guard`, `charset-guard`, `ping-guard`, `worker-guard`, `svg-guard`, `event-handler`, `style-guard`, `import-map`, `speculation-rules`, `rel-guard`, `font-guard`, `media-guard`, `storage-guard`, `device-guard`, `clipboard-guard`, `webrtc-guard`, `csp-report`, `trusted-types`, `document-domain`, `window-open`, `location-guard`, `fetch-guard`, `xhr-guard`, `beacon-guard`, `eventsource-guard`, `history-guard`, `notification-guard`, `payment-guard`, `credential-guard`, `usb-guard`, `serial-guard`, `file-picker-guard`, `wake-lock-guard`, `share-guard`, `battery-guard`, `idle-guard`, `contacts-guard`, `presentation-guard`, `pip-guard`, `fullscreen-guard`, `pointer-lock-guard`, `protocol-handler-guard`, `midi-guard`, `hid-guard`, `nfc-guard`, `sensor-guard`, `speech-guard`, `gamepad-guard`, `audio-guard`, `vibrate-guard`, `keyboard-guard`, `web-locks-guard`, `broadcast-guard`, `push-guard`, `background-sync-guard`, `webtransport-guard`, `webcodecs-guard`, `webgpu-guard`, `webnn-guard`, `bluetooth-guard`, `geolocation-guard`, `motion-guard`, `indexeddb-guard`, `cache-storage-guard`, `opfs-guard`, `media-recorder-guard`, `display-media-guard`, `webauthn-guard` |
 | Safety | 1 | `safety-policy` |
 | Signals & reports | 1 | `signals` (text / `--json` / `--sarif` / `--md` / `--html`) |
 | Calibration | 1 | `calibrate` |
 | Proof contract | 1 | `proof-contract` |
 | Bench | 1 | `bench` |
-| **Total** | **92** | |
+| **Total** | **131** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).
@@ -65,7 +65,7 @@ flowchart LR
     REC --> EXP[(Recorder exports<br/>per-identity JSON,<br/>no auth material)]
     SPEC[(OpenAPI spec)] --> SPECI[Spec inventories<br/>spec-security, auth-asym,<br/>bulk, shadow]
     EXP --> CORE[Core analysis<br/>analyze: ownership map<br/>+ access matrix]
-    EXP --> INV[Recording inventories<br/>38 offline modules]
+    EXP --> INV[Recording inventories<br/>113 offline modules]
     EXP --> SAFE[Safety-policy audit<br/>replay hazards]
     INV --> SIG[Signals roll-up<br/>signals.Collect]
     SPECI --> SIG

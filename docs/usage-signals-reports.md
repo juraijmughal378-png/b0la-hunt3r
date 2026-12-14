@@ -563,3 +563,36 @@ minlength posture). All loud-only into the roll-up; all
 observe nothing on the saved lab recordings (headerless
 API traffic) — honest negatives, calibration-verified
 (synthetic-20261213: TP 13 / FP 0 / FN 0 / TN 13).
+
+Thirty-nine more followed on 2026-12-14 (93rd–131st) in
+three waves over the recorded HTML document and
+browser-API shapes (mixed content through credential
+management; see CHANGELOG). All loud-only into the
+roll-up; all observe nothing on the saved lab recordings
+— honest negatives, calibration-verified (three
+synthetic sets, each TP 13 / FP 0 / FN 0 / TN 13).
+
+Twenty-six more followed in the 2026-12-14 continuation
+(132nd–157th) over powerful browser APIs: WebUSB, Web
+Serial, file-system pickers, wake lock, Web Share,
+battery, idle detection, contact picker, presentation,
+picture-in-picture, fullscreen, pointer lock, protocol
+handlers, Web MIDI, WebHID, Web NFC, generic sensors,
+Web Speech, gamepad, Web Audio, vibration, keyboard
+lock, Web Locks, BroadcastChannel, PushManager and
+background sync. Loud shape is the insecure-context
+(http) use; quiet shapes inventory the API category.
+All loud-only into the roll-up; all observe nothing on
+the saved lab recordings — honest negatives,
+calibration-verified (synthetic-20261214-wave4 and
+-wave5, each TP 13 / FP 0 / FN 0 / TN 13).
+
+Thirteen more followed in the same continuation
+(158th–170th): WebTransport, WebCodecs, WebGPU, WebNN,
+Web Bluetooth, geolocation, device motion/orientation,
+IndexedDB, Cache Storage, OPFS, MediaRecorder, screen
+capture (getDisplayMedia) and WebAuthn create. All
+loud-only into the roll-up; all observe nothing on the
+saved lab recordings — honest negatives,
+calibration-verified (synthetic-20261214-wave6,
+TP 13 / FP 0 / FN 0 / TN 13).
