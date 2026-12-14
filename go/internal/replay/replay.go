@@ -1,0 +1,315 @@
+// Package replay is the Week 3 cross-identity replay
+// engine: it takes a request recorded as identity A and
+// replays it as identity B, so the oracle can judge
+// whether B received A's private data.
+//
+// Safety defaults (non-negotiable, see DESIGN.md):
+//   - scope allowlist checked before any traffic
+//     (default: localhost labs only);
+//   - non-destructive methods only (GET/HEAD/OPTIONS)
+//     unless the operator explicitly opts into
+//     state-changing replay;
+//   - redirects are captured, never followed — a redirect
+//     out of scope can never be chased;
+//   - rate limiting between replays;
+//   - auth swap is total: recorded exchanges carry no
+//     usable auth (the recorder never exports it), and
+//     replay applies the replaying identity's headers and
+//     cookies fresh, stripping any auth-shaped header a
+//     recording might somehow carry;
+//   - capture is redacted: the returned Exchange stores
+//     no auth values, and the Trace masks auth material
+//     and canary markers (hash only).
+package replay
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
+)
+
+// DefaultMinInterval is the default minimum spacing
+// between replays from one engine.
+const DefaultMinInterval = 250 * time.Millisecond
+
+// MaxResponseBytes caps a captured response body so a
+// hostile or broken lab endpoint cannot exhaust memory.
+const MaxResponseBytes = 4 << 20
+
+// ErrMethodNotAllowed is returned when a replay's method
+// is state-changing and the engine was not opted in.
+var ErrMethodNotAllowed = errors.New("method not allowed for replay")
+
+// ErrSameIdentity is returned when owner and replaying
+// identity are the same: that proves nothing.
+var ErrSameIdentity = errors.New("replaying identity must differ from the recorded identity")
+
+// Options configures an Engine. The zero value is the
+// safe default: localhost scope, non-destructive methods
+// only, rate-limited, redirects not followed.
+type Options struct {
+	Scope *scope.Scope
+	// AllowStateChanging opts into POST/PUT/PATCH/DELETE
+	// replays. Off by default; enabling it is an explicit
+	// operator decision (DESIGN.md verb-first note).
+	AllowStateChanging bool
+	// MinInterval is the minimum spacing between replays.
+	// Zero means DefaultMinInterval; negative disables.
+	MinInterval time.Duration
+	// Client overrides the HTTP client (tests). Redirect
+	// policy is always overridden to not-follow.
+	Client *http.Client
+	// Now/Sleep are injectable for deterministic tests.
+	Now   func() time.Time
+	Sleep func(time.Duration)
+}
+
+// Engine replays recorded requests across identities.
+// Safe for concurrent use; rate limiting is global to
+// the engine.
+type Engine struct {
+	scope       *scope.Scope
+	allowWrites bool
+	minInterval time.Duration
+	client      *http.Client
+	now         func() time.Time
+	sleep       func(time.Duration)
+
+	mu       sync.Mutex
+	lastSent time.Time
+}
+
+// NewEngine builds an Engine from opts.
+func NewEngine(opts Options) *Engine {
+	e := &Engine{
+		scope:       opts.Scope,
+		allowWrites: opts.AllowStateChanging,
+		minInterval: opts.MinInterval,
+		now:         opts.Now,
+		sleep:       opts.Sleep,
+	}
+	if e.scope == nil {
+		e.scope = scope.DefaultScope()
+	}
+	if e.minInterval == 0 {
+		e.minInterval = DefaultMinInterval
+	}
+	if e.now == nil {
+		e.now = time.Now
+	}
+	if e.sleep == nil {
+		e.sleep = time.Sleep
+	}
+	client := opts.Client
+	if client == nil {
+		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
+	}
+	clone := *client
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	e.client = &clone
+	return e
+}
+
+// NonDestructive reports whether method is safe to replay
+// by default.
+func NonDestructive(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return false
+}
+
+// Result is one replay: the captured exchange (labelled
+// with the replaying identity), who owned the original
+// request, and a redacted trace safe for logs/evidence.
+type Result struct {
+	OwnerLabel    string
+	AccessedAs    string
+	Exchange      models.Exchange
+	Trace         Trace
+	TransportErr  string // non-empty when no response was received
+	DurationNanos int64
+}
+
+// Trace is the redacted, log-safe record of a replay:
+// auth values are masked, canary markers appear only as
+// hashes.
+type Trace struct {
+	Method          string
+	URL             string
+	Status          int
+	RequestHeaders  map[string]string // values masked for auth-shaped names
+	ResponseHeaders map[string]string
+	RequestBody     string // canary markers masked to hashes
+	ResponseBody    string
+}
+
+// Replay replays recorded (identity A's request) as
+// identity B and captures the outcome. It refuses —
+// before any traffic — when B is A, the URL is out of
+// scope, or the method is state-changing without opt-in.
+func (e *Engine) Replay(ctx context.Context, recorded models.Exchange, as models.Identity) (Result, error) {
+	if as.Label == "" {
+		return Result{}, errors.New("replaying identity label is required")
+	}
+	if recorded.IdentityLabel != "" && recorded.IdentityLabel == as.Label {
+		return Result{}, fmt.Errorf("%w: %q", ErrSameIdentity, as.Label)
+	}
+	method := strings.ToUpper(strings.TrimSpace(recorded.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	if !NonDestructive(method) && !e.allowWrites {
+		return Result{}, fmt.Errorf("%w: %s (opt in with AllowStateChanging)", ErrMethodNotAllowed, method)
+	}
+	if _, err := e.scope.Check(recorded.URL); err != nil {
+		return Result{}, err
+	}
+
+	e.throttle()
+
+	var body io.Reader
+	if recorded.RequestBody != "" {
+		body = strings.NewReader(recorded.RequestBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, recorded.URL, body)
+	if err != nil {
+		return Result{}, err
+	}
+	// Auth swap: only B's material goes on the wire. Any
+	// recorded header records are presence-only (values
+	// were never exported), so nothing of A's can leak
+	// into the replay; allowlisted non-auth values such
+	// as Content-Type are carried over.
+	for _, h := range recorded.RequestHeaders {
+		if h.Present && h.Value != "" && !authShaped(h.Name) {
+			req.Header.Set(h.Name, h.Value)
+		}
+	}
+	for name, value := range as.AuthHeaders {
+		req.Header.Set(name, value)
+	}
+	for _, name := range sortedKeys(as.Cookies) {
+		req.AddCookie(&http.Cookie{Name: name, Value: as.Cookies[name]})
+	}
+
+	start := e.now()
+	resp, err := e.client.Do(req)
+	dur := e.now().Sub(start).Nanoseconds()
+	res := Result{OwnerLabel: recorded.IdentityLabel, AccessedAs: as.Label, DurationNanos: dur}
+	if err != nil {
+		res.TransportErr = err.Error()
+		res.Exchange = models.Exchange{
+			IdentityLabel: as.Label, Method: method, URL: recorded.URL,
+			RequestBody: recorded.RequestBody,
+		}
+		res.Trace = traceOf(req, 0, nil, recorded.RequestBody, "")
+		return res, nil
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
+	if err != nil {
+		res.TransportErr = err.Error()
+	}
+	res.Exchange = models.Exchange{
+		IdentityLabel: as.Label,
+		Method:        method,
+		URL:           recorded.URL,
+		Status:        resp.StatusCode,
+		RequestBody:   recorded.RequestBody,
+		ResponseBody:  string(respBody),
+	}
+	res.Trace = traceOf(req, resp.StatusCode, resp.Header, recorded.RequestBody, string(respBody))
+	return res, nil
+}
+
+// throttle enforces the minimum interval between sends.
+func (e *Engine) throttle() {
+	if e.minInterval < 0 {
+		return
+	}
+	e.mu.Lock()
+	now := e.now()
+	wait := e.minInterval - now.Sub(e.lastSent)
+	if !e.lastSent.IsZero() && wait > 0 {
+		e.lastSent = now.Add(wait)
+		e.mu.Unlock()
+		e.sleep(wait)
+		return
+	}
+	e.lastSent = now
+	e.mu.Unlock()
+}
+
+// authShaped reports whether a header name carries auth
+// material and must never be carried over from a
+// recording or shown unmasked in a trace.
+func authShaped(name string) bool {
+	n := strings.ToLower(name)
+	switch n {
+	case "authorization", "cookie", "set-cookie", "proxy-authorization":
+		return true
+	}
+	return strings.Contains(n, "token") || strings.Contains(n, "api-key") ||
+		strings.Contains(n, "apikey") || strings.Contains(n, "secret") ||
+		strings.Contains(n, "session") || strings.Contains(n, "auth")
+}
+
+func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string) Trace {
+	return Trace{
+		Method:          req.Method,
+		URL:             req.URL.String(),
+		Status:          status,
+		RequestHeaders:  maskedHeaders(req.Header),
+		ResponseHeaders: maskedHeaders(respHeader),
+		RequestBody:     MaskCanaries(reqBody),
+		ResponseBody:    MaskCanaries(respBody),
+	}
+}
+
+func maskedHeaders(h http.Header) map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for name, values := range h {
+		if authShaped(name) {
+			out[name] = "<redacted>"
+		} else {
+			out[name] = strings.Join(values, ", ")
+		}
+	}
+	return out
+}
+
+// MaskCanaries replaces every canary marker in s with
+// its hash form, so traces and evidence never carry a
+// raw marker.
+func MaskCanaries(s string) string {
+	for _, m := range canary.FindMarkers(s) {
+		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
+	}
+	return s
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
