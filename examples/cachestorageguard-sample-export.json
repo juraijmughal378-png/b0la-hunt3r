@@ -1,0 +1,1 @@
+[{"identity_label": "alice", "method": "GET", "request_body": "", "response_body": "<script>caches.open('v1')</script>", "status": 200, "url": "http://app.example.test/x"}, {"identity_label": "bob", "method": "GET", "request_body": "", "response_body": "<script>caches.match(req)</script>", "status": 200, "url": "https://app.example.test/x"}]
