@@ -344,6 +344,84 @@
 //	                           (91th): served CSV exports with formula-leading cells
 //	                           (signals only)
 //	password-policy <export.json> [...] password-policy form inventory
+//	csp-report <export.json> [...] csp-report endpoint inventory
+//	trusted-types <export.json> [...] trusted-types inventory
+//	document-domain <export.json> [...] document-domain inventory
+//	window-open <export.json> [...] window-open inventory
+//	location-guard <export.json> [...] location inventory
+//	fetch-guard <export.json> [...] fetch inventory
+//	xhr-guard <export.json> [...] xhr inventory
+//	beacon-guard <export.json> [...] beacon inventory
+//	eventsource-guard <export.json> [...] eventsource inventory
+//	history-guard <export.json> [...] history inventory
+//	notification-guard <export.json> [...] notification inventory
+//	payment-guard <export.json> [...] payment-request inventory
+//	credential-guard <export.json> [...] credential-management inventory
+//	usb-guard <export.json> [...] webusb inventory
+//	serial-guard <export.json> [...] web serial inventory
+//	file-picker-guard <export.json> [...] file system access picker inventory
+//	wake-lock-guard <export.json> [...] screen wake lock inventory
+//	share-guard <export.json> [...] web share inventory
+//	battery-guard <export.json> [...] battery status inventory
+//	idle-guard <export.json> [...] idle detection inventory
+//	contacts-guard <export.json> [...] contact picker inventory
+//	presentation-guard <export.json> [...] presentation api inventory
+//	pip-guard <export.json> [...] picture-in-picture inventory
+//	fullscreen-guard <export.json> [...] fullscreen inventory
+//	pointer-lock-guard <export.json> [...] pointer lock inventory
+//	protocol-handler-guard <export.json> [...] protocol handler inventory
+//	midi-guard <export.json> [...] web midi inventory
+//	hid-guard <export.json> [...] webhid inventory
+//	nfc-guard <export.json> [...] web nfc inventory
+//	sensor-guard <export.json> [...] generic sensors inventory
+//	speech-guard <export.json> [...] web speech inventory
+//	gamepad-guard <export.json> [...] gamepad inventory
+//	audio-guard <export.json> [...] web audio inventory
+//	vibrate-guard <export.json> [...] vibration inventory
+//	keyboard-guard <export.json> [...] keyboard lock inventory
+//	web-locks-guard <export.json> [...] web locks inventory
+//	broadcast-guard <export.json> [...] broadcastchannel inventory
+//	push-guard <export.json> [...] push manager inventory
+//	background-sync-guard <export.json> [...] background sync inventory
+//	webtransport-guard <export.json> [...] webtransport inventory
+//	webcodecs-guard <export.json> [...] webcodecs inventory
+//	webgpu-guard <export.json> [...] webgpu inventory
+//	webnn-guard <export.json> [...] webnn inventory
+//	bluetooth-guard <export.json> [...] web bluetooth inventory
+//	geolocation-guard <export.json> [...] geolocation inventory
+//	motion-guard <export.json> [...] device motion/orientation inventory
+//	indexeddb-guard <export.json> [...] indexeddb inventory
+//	cache-storage-guard <export.json> [...] cache storage inventory
+//	opfs-guard <export.json> [...] origin private file system inventory
+//	media-recorder-guard <export.json> [...] mediarecorder inventory
+//	display-media-guard <export.json> [...] screen capture inventory
+//	webauthn-guard <export.json> [...] webauthn create inventory
+//	worker-guard <export.json> [...] worker script inventory
+//	svg-guard <export.json> [...] svg inventory
+//	event-handler <export.json> [...] inline event-handler inventory
+//	style-guard <export.json> [...] css inventory
+//	import-map <export.json> [...] import-map inventory
+//	speculation-rules <export.json> [...] speculation-rules inventory
+//	rel-guard <export.json> [...] link-rel inventory
+//	font-guard <export.json> [...] font inventory
+//	media-guard <export.json> [...] media inventory
+//	storage-guard <export.json> [...] web-storage inventory
+//	device-guard <export.json> [...] powerful-api inventory
+//	clipboard-guard <export.json> [...] clipboard inventory
+//	webrtc-guard <export.json> [...] webrtc inventory
+//	mixed-content <export.json> [...] mixed-content subresource inventory
+//	form-transport <export.json> [...] form transport inventory
+//	target-blank <export.json> [...] target-blank link inventory
+//	iframe-sandbox <export.json> [...] iframe sandbox inventory
+//	meta-refresh <export.json> [...] meta-refresh inventory
+//	base-tag <export.json> [...] base-tag inventory
+//	service-worker <export.json> [...] service-worker inventory
+//	web-manifest <export.json> [...] web-manifest inventory
+//	autocomplete-guard <export.json> [...] autocomplete inventory
+//	download-guard <export.json> [...] download inventory
+//	content-type-guard <export.json> [...] content-type inventory
+//	charset-guard <export.json> [...] charset inventory
+//	ping-guard <export.json> [...] anchor-ping inventory
 //	                           (92th): signup/change forms with no/weak minlength guidance
 //	                           (signals only)
 //	bench [--iterations N] [--spec <spec.json>] <export.json> [...]
@@ -377,63 +455,114 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/amplify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apicost"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/apikeyleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/audioguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/authasym"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/autocompleteguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/basetag"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/batteryguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/beaconguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bench"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bizflow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bluetoothguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/broadcastguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bulk"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachedeception"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachepoison"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cachestorageguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/calibrate"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/captchaguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/chainleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/charsetguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/clipboardguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/contactsguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/contenttypeguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cookieprefix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/corspreflight"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/crawl"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/credentialguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cspguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/cspreportguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csrfguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/csvguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/debugpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/depgraph"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deserial"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/deviceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/dirlisting"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/displaymediaguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/documentdomain"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/domsink"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/downloadguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/enumeration"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/errorleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/eventhandler"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/eventsourceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/existoracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fetchguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fieldvis"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/filepickerguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fontguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/formtransport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/frameguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/gamepadguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/geolocationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grants"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/graphql"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/grpcguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/headerpolicy"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hidguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/historyguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hostinject"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/hpp"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idanalysis"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/idleguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/iframesandbox"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/importmapguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/indexeddbguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/injectmark"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/isolationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jslib"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtalg"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jwtclaims"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/keyboardguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/locationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/locksguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginform"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/loginthrottle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mediaguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mediarecorderguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/metarefresh"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodmix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/methodoverride"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/midiguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mixedcontent"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/motionguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/nfcguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/notificationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oauth"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/opfsguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/otpguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pageable"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paramtype"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/passwordpolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pathnorm"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/paymentguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/piileak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pingguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pipguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pointerlockguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/postmessageguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/presentationguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protocolhandlerguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/protopollution"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/pushguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/raceguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ratelimit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/rebind"
@@ -441,30 +570,57 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recovery"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/redirect"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/referrerleak"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/relguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/report"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safetypolicy"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/samlguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sarif"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/screenguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/searchfilter"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/secondpath"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensitivefile"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sensorguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/serialguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/serviceworker"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionfix"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shadow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/shareguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signedurl"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/smuggleguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soapguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/specsecurity"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/speculationguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/speechguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sri"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ssrf"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/storageguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/styleguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/svgguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/syncguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/targetblank"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/tenantid"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/trusttypesguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/upload"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/usbguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/versiondrift"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/vibrateguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/wakelockguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webauthnguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webcodecsguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webgpuguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webhook"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webmanifest"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webnnguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webrtcguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/websocket"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/webtransportguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/windowopenguard"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workerguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/workflow"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xhrguard"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xloc"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/xxe"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/zombieapi"
@@ -672,6 +828,162 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdCSVGuard(argv[1:], stdout, stderr)
 		case "password-policy":
 			return cmdPasswordPolicy(argv[1:], stdout, stderr)
+		case "csp-report":
+			return cmdCSPReportGuard(argv[1:], stdout, stderr)
+		case "trusted-types":
+			return cmdTrustTypesGuard(argv[1:], stdout, stderr)
+		case "document-domain":
+			return cmdDocumentDomain(argv[1:], stdout, stderr)
+		case "window-open":
+			return cmdWindowOpenGuard(argv[1:], stdout, stderr)
+		case "location-guard":
+			return cmdLocationGuard(argv[1:], stdout, stderr)
+		case "fetch-guard":
+			return cmdFetchGuard(argv[1:], stdout, stderr)
+		case "xhr-guard":
+			return cmdXHRGuard(argv[1:], stdout, stderr)
+		case "beacon-guard":
+			return cmdBeaconGuard(argv[1:], stdout, stderr)
+		case "eventsource-guard":
+			return cmdEventSourceGuard(argv[1:], stdout, stderr)
+		case "history-guard":
+			return cmdHistoryGuard(argv[1:], stdout, stderr)
+		case "notification-guard":
+			return cmdNotificationGuard(argv[1:], stdout, stderr)
+		case "payment-guard":
+			return cmdPaymentGuard(argv[1:], stdout, stderr)
+		case "credential-guard":
+			return cmdCredentialGuard(argv[1:], stdout, stderr)
+		case "usb-guard":
+			return cmdUsbGuard(argv[1:], stdout, stderr)
+		case "serial-guard":
+			return cmdSerialGuard(argv[1:], stdout, stderr)
+		case "file-picker-guard":
+			return cmdFilePickerGuard(argv[1:], stdout, stderr)
+		case "wake-lock-guard":
+			return cmdWakeLockGuard(argv[1:], stdout, stderr)
+		case "share-guard":
+			return cmdShareGuard(argv[1:], stdout, stderr)
+		case "battery-guard":
+			return cmdBatteryGuard(argv[1:], stdout, stderr)
+		case "idle-guard":
+			return cmdIdleGuard(argv[1:], stdout, stderr)
+		case "contacts-guard":
+			return cmdContactsGuard(argv[1:], stdout, stderr)
+		case "presentation-guard":
+			return cmdPresentationGuard(argv[1:], stdout, stderr)
+		case "pip-guard":
+			return cmdPipGuard(argv[1:], stdout, stderr)
+		case "fullscreen-guard":
+			return cmdFullscreenGuard(argv[1:], stdout, stderr)
+		case "pointer-lock-guard":
+			return cmdPointerLockGuard(argv[1:], stdout, stderr)
+		case "protocol-handler-guard":
+			return cmdProtocolHandlerGuard(argv[1:], stdout, stderr)
+		case "midi-guard":
+			return cmdMidiGuard(argv[1:], stdout, stderr)
+		case "hid-guard":
+			return cmdHidGuard(argv[1:], stdout, stderr)
+		case "nfc-guard":
+			return cmdNfcGuard(argv[1:], stdout, stderr)
+		case "sensor-guard":
+			return cmdSensorGuard(argv[1:], stdout, stderr)
+		case "speech-guard":
+			return cmdSpeechGuard(argv[1:], stdout, stderr)
+		case "gamepad-guard":
+			return cmdGamepadGuard(argv[1:], stdout, stderr)
+		case "audio-guard":
+			return cmdAudioGuard(argv[1:], stdout, stderr)
+		case "vibrate-guard":
+			return cmdVibrateGuard(argv[1:], stdout, stderr)
+		case "keyboard-guard":
+			return cmdKeyboardGuard(argv[1:], stdout, stderr)
+		case "web-locks-guard":
+			return cmdWebLocksGuard(argv[1:], stdout, stderr)
+		case "broadcast-guard":
+			return cmdBroadcastGuard(argv[1:], stdout, stderr)
+		case "push-guard":
+			return cmdPushGuard(argv[1:], stdout, stderr)
+		case "background-sync-guard":
+			return cmdBackgroundSyncGuard(argv[1:], stdout, stderr)
+		case "webtransport-guard":
+			return cmdWebtransportGuard(argv[1:], stdout, stderr)
+		case "webcodecs-guard":
+			return cmdWebcodecsGuard(argv[1:], stdout, stderr)
+		case "webgpu-guard":
+			return cmdWebgpuGuard(argv[1:], stdout, stderr)
+		case "webnn-guard":
+			return cmdWebnnGuard(argv[1:], stdout, stderr)
+		case "bluetooth-guard":
+			return cmdBluetoothGuard(argv[1:], stdout, stderr)
+		case "geolocation-guard":
+			return cmdGeolocationGuard(argv[1:], stdout, stderr)
+		case "motion-guard":
+			return cmdMotionGuard(argv[1:], stdout, stderr)
+		case "indexeddb-guard":
+			return cmdIndexeddbGuard(argv[1:], stdout, stderr)
+		case "cache-storage-guard":
+			return cmdCacheStorageGuard(argv[1:], stdout, stderr)
+		case "opfs-guard":
+			return cmdOpfsGuard(argv[1:], stdout, stderr)
+		case "media-recorder-guard":
+			return cmdMediaRecorderGuard(argv[1:], stdout, stderr)
+		case "display-media-guard":
+			return cmdDisplayMediaGuard(argv[1:], stdout, stderr)
+		case "webauthn-guard":
+			return cmdWebauthnGuard(argv[1:], stdout, stderr)
+		case "worker-guard":
+			return cmdWorkerGuard(argv[1:], stdout, stderr)
+		case "svg-guard":
+			return cmdSVGGuard(argv[1:], stdout, stderr)
+		case "event-handler":
+			return cmdEventHandler(argv[1:], stdout, stderr)
+		case "style-guard":
+			return cmdStyleGuard(argv[1:], stdout, stderr)
+		case "import-map":
+			return cmdImportMapGuard(argv[1:], stdout, stderr)
+		case "speculation-rules":
+			return cmdSpeculationGuard(argv[1:], stdout, stderr)
+		case "rel-guard":
+			return cmdRelGuard(argv[1:], stdout, stderr)
+		case "font-guard":
+			return cmdFontGuard(argv[1:], stdout, stderr)
+		case "media-guard":
+			return cmdMediaGuard(argv[1:], stdout, stderr)
+		case "storage-guard":
+			return cmdStorageGuard(argv[1:], stdout, stderr)
+		case "device-guard":
+			return cmdDeviceGuard(argv[1:], stdout, stderr)
+		case "clipboard-guard":
+			return cmdClipboardGuard(argv[1:], stdout, stderr)
+		case "webrtc-guard":
+			return cmdWebRTCGuard(argv[1:], stdout, stderr)
+		case "mixed-content":
+			return cmdMixedContent(argv[1:], stdout, stderr)
+		case "form-transport":
+			return cmdFormTransport(argv[1:], stdout, stderr)
+		case "target-blank":
+			return cmdTargetBlank(argv[1:], stdout, stderr)
+		case "iframe-sandbox":
+			return cmdIframeSandbox(argv[1:], stdout, stderr)
+		case "meta-refresh":
+			return cmdMetaRefresh(argv[1:], stdout, stderr)
+		case "base-tag":
+			return cmdBaseTag(argv[1:], stdout, stderr)
+		case "service-worker":
+			return cmdServiceWorker(argv[1:], stdout, stderr)
+		case "web-manifest":
+			return cmdWebManifest(argv[1:], stdout, stderr)
+		case "autocomplete-guard":
+			return cmdAutocompleteGuard(argv[1:], stdout, stderr)
+		case "download-guard":
+			return cmdDownloadGuard(argv[1:], stdout, stderr)
+		case "content-type-guard":
+			return cmdContentTypeGuard(argv[1:], stdout, stderr)
+		case "charset-guard":
+			return cmdCharsetGuard(argv[1:], stdout, stderr)
+		case "ping-guard":
+			return cmdPingGuard(argv[1:], stdout, stderr)
 		case "bench":
 			return cmdBench(argv[1:], stdout, stderr)
 		case "--version", "-version":
@@ -797,6 +1109,84 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r otp-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r csv-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r password-policy <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r csp-report <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r trusted-types <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r document-domain <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r window-open <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r location-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r fetch-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r xhr-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r beacon-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r eventsource-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r history-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r notification-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r payment-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r credential-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r usb-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r serial-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r file-picker-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r wake-lock-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r share-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r battery-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r idle-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r contacts-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r presentation-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r pip-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r fullscreen-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r pointer-lock-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r protocol-handler-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r midi-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r hid-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r nfc-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r sensor-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r speech-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r gamepad-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r audio-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r vibrate-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r keyboard-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r web-locks-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r broadcast-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r push-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r background-sync-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webtransport-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webcodecs-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webgpu-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webnn-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r bluetooth-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r geolocation-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r motion-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r indexeddb-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r cache-storage-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r opfs-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r media-recorder-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r display-media-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webauthn-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r worker-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r svg-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r event-handler <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r style-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r import-map <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r speculation-rules <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r rel-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r font-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r media-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r storage-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r device-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r clipboard-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r webrtc-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r mixed-content <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r form-transport <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r target-blank <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r iframe-sandbox <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r meta-refresh <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r base-tag <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r service-worker <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r web-manifest <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r autocomplete-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r download-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r content-type-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r charset-guard <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r ping-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
@@ -4977,6 +5367,2307 @@ func cmdPasswordPolicy(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Password-policy form inventory")
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
 	fmt.Fprintf(stdout, "  passwordpolicy signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdMixedContent inventories recorded shapes (see internal/mixedcontent). Signals only.
+func cmdMixedContent(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r mixed-content <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := mixedcontent.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Mixed-content subresource inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  mixedcontent signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdFormTransport inventories recorded shapes (see internal/formtransport). Signals only.
+func cmdFormTransport(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r form-transport <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := formtransport.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Form transport inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  formtransport signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdTargetBlank inventories recorded shapes (see internal/targetblank). Signals only.
+func cmdTargetBlank(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r target-blank <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := targetblank.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Target-blank link inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  targetblank signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdIframeSandbox inventories recorded shapes (see internal/iframesandbox). Signals only.
+func cmdIframeSandbox(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r iframe-sandbox <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := iframesandbox.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Iframe sandbox inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  iframesandbox signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdMetaRefresh inventories recorded shapes (see internal/metarefresh). Signals only.
+func cmdMetaRefresh(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r meta-refresh <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := metarefresh.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Meta-refresh inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  metarefresh signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdBaseTag inventories recorded shapes (see internal/basetag). Signals only.
+func cmdBaseTag(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r base-tag <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := basetag.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Base-tag inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  basetag signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdServiceWorker inventories recorded shapes (see internal/serviceworker). Signals only.
+func cmdServiceWorker(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r service-worker <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := serviceworker.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Service-worker inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  serviceworker signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdWebManifest inventories recorded shapes (see internal/webmanifest). Signals only.
+func cmdWebManifest(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r web-manifest <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webmanifest.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web-manifest inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webmanifest signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdAutocompleteGuard inventories recorded shapes (see internal/autocompleteguard). Signals only.
+func cmdAutocompleteGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r autocomplete-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := autocompleteguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Autocomplete inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  autocompleteguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdDownloadGuard inventories recorded shapes (see internal/downloadguard). Signals only.
+func cmdDownloadGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r download-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := downloadguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Download inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  downloadguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdContentTypeGuard inventories recorded shapes (see internal/contenttypeguard). Signals only.
+func cmdContentTypeGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r content-type-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := contenttypeguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Content-type inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  contenttypeguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCharsetGuard inventories recorded shapes (see internal/charsetguard). Signals only.
+func cmdCharsetGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r charset-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := charsetguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Charset inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  charsetguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPingGuard inventories recorded shapes (see internal/pingguard). Signals only.
+func cmdPingGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r ping-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := pingguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Anchor-ping inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  pingguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdWorkerGuard inventories recorded shapes (see internal/workerguard). Signals only.
+func cmdWorkerGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r worker-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := workerguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Worker script inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  workerguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSVGGuard inventories recorded shapes (see internal/svgguard). Signals only.
+func cmdSVGGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r svg-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := svgguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "SVG inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  svgguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdEventHandler inventories recorded shapes (see internal/eventhandler). Signals only.
+func cmdEventHandler(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r event-handler <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := eventhandler.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Inline event-handler inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  eventhandler signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdStyleGuard inventories recorded shapes (see internal/styleguard). Signals only.
+func cmdStyleGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r style-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := styleguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "CSS inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  styleguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdImportMapGuard inventories recorded shapes (see internal/importmapguard). Signals only.
+func cmdImportMapGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r import-map <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := importmapguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Import-map inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  importmapguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdSpeculationGuard inventories recorded shapes (see internal/speculationguard). Signals only.
+func cmdSpeculationGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r speculation-rules <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := speculationguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Speculation-rules inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  speculationguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdRelGuard inventories recorded shapes (see internal/relguard). Signals only.
+func cmdRelGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r rel-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := relguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Link-rel inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  relguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdFontGuard inventories recorded shapes (see internal/fontguard). Signals only.
+func cmdFontGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r font-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := fontguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Font inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  fontguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdMediaGuard inventories recorded shapes (see internal/mediaguard). Signals only.
+func cmdMediaGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r media-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := mediaguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Media inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  mediaguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdStorageGuard inventories recorded shapes (see internal/storageguard). Signals only.
+func cmdStorageGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r storage-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := storageguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web-storage inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  storageguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdDeviceGuard inventories recorded shapes (see internal/deviceguard). Signals only.
+func cmdDeviceGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r device-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := deviceguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Powerful-API inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  deviceguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdClipboardGuard inventories recorded shapes (see internal/clipboardguard). Signals only.
+func cmdClipboardGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r clipboard-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := clipboardguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Clipboard inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  clipboardguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdWebRTCGuard inventories recorded shapes (see internal/webrtcguard). Signals only.
+func cmdWebRTCGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webrtc-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webrtcguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebRTC inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webrtcguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCSPReportGuard inventories recorded shapes (see internal/cspreportguard). Signals only.
+func cmdCSPReportGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r csp-report <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := cspreportguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "CSP-report endpoint inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  cspreportguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdTrustTypesGuard inventories recorded shapes (see internal/trusttypesguard). Signals only.
+func cmdTrustTypesGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r trusted-types <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := trusttypesguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Trusted-Types inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  trusttypesguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdDocumentDomain inventories recorded shapes (see internal/documentdomain). Signals only.
+func cmdDocumentDomain(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r document-domain <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := documentdomain.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Document-domain inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  documentdomain signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdWindowOpenGuard inventories recorded shapes (see internal/windowopenguard). Signals only.
+func cmdWindowOpenGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r window-open <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := windowopenguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Window-open inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  windowopenguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdLocationGuard inventories recorded shapes (see internal/locationguard). Signals only.
+func cmdLocationGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r location-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := locationguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Location inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  locationguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdFetchGuard inventories recorded shapes (see internal/fetchguard). Signals only.
+func cmdFetchGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r fetch-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := fetchguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Fetch inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  fetchguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdXHRGuard inventories recorded shapes (see internal/xhrguard). Signals only.
+func cmdXHRGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r xhr-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := xhrguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "XHR inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  xhrguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdBeaconGuard inventories recorded shapes (see internal/beaconguard). Signals only.
+func cmdBeaconGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r beacon-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := beaconguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Beacon inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  beaconguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdEventSourceGuard inventories recorded shapes (see internal/eventsourceguard). Signals only.
+func cmdEventSourceGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r eventsource-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := eventsourceguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "EventSource inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  eventsourceguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdHistoryGuard inventories recorded shapes (see internal/historyguard). Signals only.
+func cmdHistoryGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r history-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := historyguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "History inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  historyguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdNotificationGuard inventories recorded shapes (see internal/notificationguard). Signals only.
+func cmdNotificationGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r notification-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := notificationguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Notification inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  notificationguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdPaymentGuard inventories recorded shapes (see internal/paymentguard). Signals only.
+func cmdPaymentGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r payment-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := paymentguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Payment-request inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  paymentguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+// cmdCredentialGuard inventories recorded shapes (see internal/credentialguard). Signals only.
+func cmdCredentialGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r credential-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := credentialguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Credential-management inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  credentialguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdUsbGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r usb-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := usbguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebUSB inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  usbguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdSerialGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r serial-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := serialguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web Serial inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  serialguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdFilePickerGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r file-picker-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := filepickerguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "File System Access picker inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  filepickerguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWakeLockGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r wake-lock-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := wakelockguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Screen Wake Lock inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  wakelockguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdShareGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r share-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := shareguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web Share inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  shareguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdBatteryGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r battery-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := batteryguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Battery Status inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  batteryguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdIdleGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r idle-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := idleguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Idle Detection inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  idleguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdContactsGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r contacts-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := contactsguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Contact Picker inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  contactsguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdPresentationGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r presentation-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := presentationguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Presentation API inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  presentationguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdPipGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r pip-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := pipguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Picture-in-Picture inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  pipguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdFullscreenGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r fullscreen-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := screenguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Fullscreen inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  screenguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdPointerLockGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r pointer-lock-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := pointerlockguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Pointer Lock inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  pointerlockguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdProtocolHandlerGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r protocol-handler-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := protocolhandlerguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Protocol Handler inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  protocolhandlerguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdMidiGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r midi-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := midiguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web MIDI inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  midiguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdHidGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r hid-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := hidguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebHID inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  hidguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdNfcGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r nfc-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := nfcguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web NFC inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  nfcguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdSensorGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r sensor-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := sensorguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Generic Sensors inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  sensorguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdSpeechGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r speech-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := speechguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web Speech inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  speechguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdGamepadGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r gamepad-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := gamepadguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Gamepad inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  gamepadguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdAudioGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r audio-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := audioguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web Audio inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  audioguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdVibrateGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r vibrate-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := vibrateguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Vibration inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  vibrateguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdKeyboardGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r keyboard-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := keyboardguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Keyboard Lock inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  keyboardguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWebLocksGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r web-locks-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := locksguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web Locks inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  locksguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdBroadcastGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r broadcast-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := broadcastguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "BroadcastChannel inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  broadcastguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdPushGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r push-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := pushguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Push Manager inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  pushguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdBackgroundSyncGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r background-sync-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := syncguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Background Sync inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  syncguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWebtransportGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webtransport-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webtransportguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebTransport inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webtransportguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWebcodecsGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webcodecs-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webcodecsguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebCodecs inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webcodecsguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWebgpuGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webgpu-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webgpuguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebGPU inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webgpuguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWebnnGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webnn-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webnnguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebNN inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webnnguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdBluetoothGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r bluetooth-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := bluetoothguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Web Bluetooth inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  bluetoothguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdGeolocationGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r geolocation-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := geolocationguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Geolocation inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  geolocationguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdMotionGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r motion-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := motionguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Device Motion/Orientation inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  motionguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdIndexeddbGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r indexeddb-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := indexeddbguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "IndexedDB inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  indexeddbguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdCacheStorageGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r cache-storage-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := cachestorageguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Cache Storage inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  cachestorageguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdOpfsGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r opfs-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := opfsguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Origin Private File System inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  opfsguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdMediaRecorderGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r media-recorder-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := mediarecorderguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "MediaRecorder inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  mediarecorderguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdDisplayMediaGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r display-media-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := displaymediaguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "Screen Capture inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  displaymediaguard signals: %d\n", len(found))
+	for _, e := range found {
+		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
+			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)
+		fmt.Fprintf(stdout, "    %s\n", e.Detail())
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(stdout, "  none: nothing observed in the recordings")
+	}
+	fmt.Fprintln(stdout, "  note: flags are signals, not findings — the oracle confirms them (see DESIGN.md)")
+	return 0
+}
+
+func cmdWebauthnGuard(argv []string, stdout, stderr io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, "usage: b0la-hunt3r webauthn-guard <export.json> [...]")
+		return 2
+	}
+	exchanges := loadExports(argv, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	if len(exchanges) == 0 {
+		fmt.Fprintln(stderr, "ERROR: the exports contain no exchanges.")
+		return 2
+	}
+	found := webauthnguard.Analyze(exchanges)
+	fmt.Fprintln(stdout, "WebAuthn Create inventory")
+	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
+	fmt.Fprintf(stdout, "  webauthnguard signals: %d\n", len(found))
 	for _, e := range found {
 		fmt.Fprintf(stdout, "  %s %s [%s] (identities: %s, hits: %d)\n",
 			e.Method, e.Template, e.Verdict, strings.Join(e.Identities, ", "), e.Hits)

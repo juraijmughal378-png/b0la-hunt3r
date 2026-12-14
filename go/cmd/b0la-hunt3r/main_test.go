@@ -2066,8 +2066,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 92 {
-		t.Errorf("dispatch table has %d named subcommands, want 92: %v",
+	if len(dispatch) != 170 {
+		t.Errorf("dispatch table has %d named subcommands, want 170: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2771,6 +2771,786 @@ func TestPasswordPolicyCommand(t *testing.T) {
 		t.Fatalf("exit=%d out=%s", code, out)
 	}
 	if code, _, _ := runCLI("password-policy"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMixedContentCommand(t *testing.T) {
+	code, out, _ := runCLI("mixed-content", "../../../examples/mixedcontent-sample-export.json")
+	if code != 0 || !strings.Contains(out, "mixedcontent_active_http") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("mixed-content"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestFormTransportCommand(t *testing.T) {
+	code, out, _ := runCLI("form-transport", "../../../examples/formtransport-sample-export.json")
+	if code != 0 || !strings.Contains(out, "formtransport_sensitive_over_http") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("form-transport"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestTargetBlankCommand(t *testing.T) {
+	code, out, _ := runCLI("target-blank", "../../../examples/targetblank-sample-export.json")
+	if code != 0 || !strings.Contains(out, "targetblank_cross_origin_no_rel") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("target-blank"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestIframeSandboxCommand(t *testing.T) {
+	code, out, _ := runCLI("iframe-sandbox", "../../../examples/iframesandbox-sample-export.json")
+	if code != 0 || !strings.Contains(out, "iframesandbox_cross_origin_unsandboxed") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("iframe-sandbox"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMetaRefreshCommand(t *testing.T) {
+	code, out, _ := runCLI("meta-refresh", "../../../examples/metarefresh-sample-export.json")
+	if code != 0 || !strings.Contains(out, "metarefresh_cross_origin_target") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("meta-refresh"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBaseTagCommand(t *testing.T) {
+	code, out, _ := runCLI("base-tag", "../../../examples/basetag-sample-export.json")
+	if code != 0 || !strings.Contains(out, "basetag_cross_origin_base") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("base-tag"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestServiceWorkerCommand(t *testing.T) {
+	code, out, _ := runCLI("service-worker", "../../../examples/serviceworker-sample-export.json")
+	if code != 0 || !strings.Contains(out, "serviceworker_http_script") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("service-worker"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebManifestCommand(t *testing.T) {
+	code, out, _ := runCLI("web-manifest", "../../../examples/webmanifest-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webmanifest_cross_origin_start_url") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("web-manifest"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestAutocompleteGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("autocomplete-guard", "../../../examples/autocompleteguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "autocompleteguard_sensitive_via_get") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("autocomplete-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDownloadGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("download-guard", "../../../examples/downloadguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "downloadguard_attachment_like_no_disposition") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("download-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestContentTypeGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("content-type-guard", "../../../examples/contenttypeguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "contenttypeguard_html_body_non_html_type") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("content-type-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCharsetGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("charset-guard", "../../../examples/charsetguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "charsetguard_dangerous_charset") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("charset-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPingGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("ping-guard", "../../../examples/pingguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "pingguard_ping_downgrade") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("ping-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWorkerGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("worker-guard", "../../../examples/workerguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "workerguard_http_script") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("worker-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSVGGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("svg-guard", "../../../examples/svgguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "svgguard_event_handler") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("svg-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestEventHandlerCommand(t *testing.T) {
+	code, out, _ := runCLI("event-handler", "../../../examples/eventhandler-sample-export.json")
+	if code != 0 || !strings.Contains(out, "eventhandler_dangerous_handler") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("event-handler"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestStyleGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("style-guard", "../../../examples/styleguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "styleguard_http_import") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("style-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestImportMapGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("import-map", "../../../examples/importmapguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "importmapguard_http_target") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("import-map"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSpeculationGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("speculation-rules", "../../../examples/speculationguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "speculationguard_cross_origin_prerender") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("speculation-rules"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestRelGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("rel-guard", "../../../examples/relguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "relguard_http_code_preload") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("rel-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestFontGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("font-guard", "../../../examples/fontguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "fontguard_http_font") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("font-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMediaGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("media-guard", "../../../examples/mediaguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "mediaguard_http_media_source") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("media-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestStorageGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("storage-guard", "../../../examples/storageguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "storageguard_local_sensitive_key") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("storage-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDeviceGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("device-guard", "../../../examples/deviceguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "deviceguard_insecure_context_api") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("device-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestClipboardGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("clipboard-guard", "../../../examples/clipboardguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "clipboardguard_write_sensitive_source") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("clipboard-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebRTCGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("webrtc-guard", "../../../examples/webrtcguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webrtcguard_turn_credentials") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("webrtc-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCSPReportGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("csp-report", "../../../examples/cspreportguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "cspreport_http_endpoint") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("csp-report"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestTrustTypesGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("trusted-types", "../../../examples/trusttypesguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "trusttypes_wildcard_policy") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("trusted-types"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDocumentDomainCommand(t *testing.T) {
+	code, out, _ := runCLI("document-domain", "../../../examples/documentdomain-sample-export.json")
+	if code != 0 || !strings.Contains(out, "documentdomain_assignment") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("document-domain"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWindowOpenGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("window-open", "../../../examples/windowopenguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "windowopen_cross_origin_no_noopener") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("window-open"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestLocationGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("location-guard", "../../../examples/locationguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "locationguard_script_scheme") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("location-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestFetchGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("fetch-guard", "../../../examples/fetchguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "fetchguard_credentialed_cross_origin") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("fetch-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestXHRGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("xhr-guard", "../../../examples/xhrguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "xhrguard_credentialed_cross_origin") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("xhr-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBeaconGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("beacon-guard", "../../../examples/beaconguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "beaconguard_http_downgrade") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("beacon-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestEventSourceGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("eventsource-guard", "../../../examples/eventsourceguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "eventsourceguard_credentialed_cross_origin") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("eventsource-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestHistoryGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("history-guard", "../../../examples/historyguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "historyguard_cross_origin_url") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("history-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestNotificationGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("notification-guard", "../../../examples/notificationguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "notificationguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("notification-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPaymentGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("payment-guard", "../../../examples/paymentguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "paymentguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("payment-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCredentialGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("credential-guard", "../../../examples/credentialguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "credentialguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("credential-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestUsbGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("usb-guard", "../../../examples/usbguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "usbguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("usb-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSerialGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("serial-guard", "../../../examples/serialguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "serialguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("serial-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestFilePickerGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("file-picker-guard", "../../../examples/filepickerguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "filepickerguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("file-picker-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWakeLockGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("wake-lock-guard", "../../../examples/wakelockguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "wakelockguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("wake-lock-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestShareGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("share-guard", "../../../examples/shareguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "shareguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("share-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBatteryGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("battery-guard", "../../../examples/batteryguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "batteryguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("battery-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestIdleGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("idle-guard", "../../../examples/idleguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "idleguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("idle-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestContactsGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("contacts-guard", "../../../examples/contactsguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "contactsguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("contacts-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPresentationGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("presentation-guard", "../../../examples/presentationguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "presentationguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("presentation-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPipGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("pip-guard", "../../../examples/pipguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "pipguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("pip-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestFullscreenGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("fullscreen-guard", "../../../examples/screenguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "screenguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("fullscreen-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPointerLockGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("pointer-lock-guard", "../../../examples/pointerlockguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "pointerlockguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("pointer-lock-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestProtocolHandlerGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("protocol-handler-guard", "../../../examples/protocolhandlerguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "protocolhandlerguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("protocol-handler-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMidiGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("midi-guard", "../../../examples/midiguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "midiguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("midi-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestHidGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("hid-guard", "../../../examples/hidguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "hidguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("hid-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestNfcGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("nfc-guard", "../../../examples/nfcguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "nfcguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("nfc-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSensorGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("sensor-guard", "../../../examples/sensorguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "sensorguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("sensor-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestSpeechGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("speech-guard", "../../../examples/speechguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "speechguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("speech-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestGamepadGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("gamepad-guard", "../../../examples/gamepadguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "gamepadguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("gamepad-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestAudioGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("audio-guard", "../../../examples/audioguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "audioguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("audio-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestVibrateGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("vibrate-guard", "../../../examples/vibrateguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "vibrateguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("vibrate-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestKeyboardGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("keyboard-guard", "../../../examples/keyboardguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "keyboardguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("keyboard-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebLocksGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("web-locks-guard", "../../../examples/locksguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "locksguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("web-locks-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBroadcastGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("broadcast-guard", "../../../examples/broadcastguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "broadcastguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("broadcast-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestPushGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("push-guard", "../../../examples/pushguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "pushguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("push-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBackgroundSyncGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("background-sync-guard", "../../../examples/syncguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "syncguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("background-sync-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebtransportGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("webtransport-guard", "../../../examples/webtransportguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webtransportguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("webtransport-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebcodecsGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("webcodecs-guard", "../../../examples/webcodecsguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webcodecsguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("webcodecs-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebgpuGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("webgpu-guard", "../../../examples/webgpuguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webgpuguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("webgpu-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebnnGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("webnn-guard", "../../../examples/webnnguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webnnguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("webnn-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestBluetoothGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("bluetooth-guard", "../../../examples/bluetoothguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "bluetoothguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("bluetooth-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestGeolocationGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("geolocation-guard", "../../../examples/geolocationguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "geolocationguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("geolocation-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMotionGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("motion-guard", "../../../examples/motionguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "motionguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("motion-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestIndexeddbGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("indexeddb-guard", "../../../examples/indexeddbguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "indexeddbguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("indexeddb-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestCacheStorageGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("cache-storage-guard", "../../../examples/cachestorageguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "cachestorageguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("cache-storage-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestOpfsGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("opfs-guard", "../../../examples/opfsguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "opfsguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("opfs-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestMediaRecorderGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("media-recorder-guard", "../../../examples/mediarecorderguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "mediarecorderguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("media-recorder-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestDisplayMediaGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("display-media-guard", "../../../examples/displaymediaguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "displaymediaguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("display-media-guard"); code != 2 {
+		t.Fatalf("usage exit=%d", code)
+	}
+}
+
+func TestWebauthnGuardCommand(t *testing.T) {
+	code, out, _ := runCLI("webauthn-guard", "../../../examples/webauthnguard-sample-export.json")
+	if code != 0 || !strings.Contains(out, "webauthnguard_insecure_context") {
+		t.Fatalf("exit=%d out=%s", code, out)
+	}
+	if code, _, _ := runCLI("webauthn-guard"); code != 2 {
 		t.Fatalf("usage exit=%d", code)
 	}
 }
