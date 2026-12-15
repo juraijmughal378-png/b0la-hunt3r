@@ -27,17 +27,32 @@ type Object struct {
 
 // Parse decodes a JSON document preserving object key order;
 // numbers stay json.Number.
+// MaxDepth caps JSON nesting: a hostile target response
+// of [[[[... must not drive unbounded recursion.
+const MaxDepth = 1000
+
 func Parse(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	v, err := parseValue(dec)
+	v, err := parseValue(dec, 0)
 	if err != nil {
 		return nil, err
+	}
+	// Trailing data after the first value is an error
+	// (Python json.loads "Extra data" parity).
+	if dec.More() {
+		return nil, fmt.Errorf("extra data after JSON value")
+	}
+	if tok, err := dec.Token(); err == nil {
+		return nil, fmt.Errorf("extra data after JSON value: %v", tok)
 	}
 	return v, nil
 }
 
-func parseValue(dec *json.Decoder) (any, error) {
+func parseValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > MaxDepth {
+		return nil, fmt.Errorf("JSON nesting deeper than %d", MaxDepth)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
@@ -62,11 +77,13 @@ func parseValue(dec *json.Decoder) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("non-string object key %v", keyTok)
 			}
-			value, err := parseValue(dec)
+			value, err := parseValue(dec, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			obj.Keys = append(obj.Keys, key)
+			if _, seen := obj.Values[key]; !seen {
+				obj.Keys = append(obj.Keys, key)
+			}
 			obj.Values[key] = value
 		}
 		if _, err := dec.Token(); err != nil {
@@ -76,7 +93,7 @@ func parseValue(dec *json.Decoder) (any, error) {
 	case '[':
 		arr := []any{}
 		for dec.More() {
-			value, err := parseValue(dec)
+			value, err := parseValue(dec, depth+1)
 			if err != nil {
 				return nil, err
 			}

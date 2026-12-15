@@ -205,4 +205,5 @@ footer{padding-bottom:0}
 h2,h3{break-after:avoid;page-break-after:avoid}
 a{color:#000000;text-decoration:none}
 }
+@media (prefers-color-scheme: dark){body{background:#111418;color:#e6e9ee}main{background:#1a1e24;color:#e6e9ee}a{color:#8ab4ff}code{background:#262c34}}
 `

@@ -13,6 +13,7 @@ package scope
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -44,7 +45,7 @@ type Scope struct {
 func DefaultScope() *Scope {
 	s := &Scope{AllowedHosts: make(map[string]bool, len(DefaultAllowedHosts))}
 	for _, h := range DefaultAllowedHosts {
-		s.AllowedHosts[h] = true
+		s.AllowedHosts[strings.ToLower(strings.TrimSpace(h))] = true
 	}
 	return s
 }
@@ -53,7 +54,7 @@ func DefaultScope() *Scope {
 func NewScope(hosts ...string) *Scope {
 	s := &Scope{AllowedHosts: make(map[string]bool, len(hosts))}
 	for _, h := range hosts {
-		s.AllowedHosts[h] = true
+		s.AllowedHosts[strings.ToLower(strings.TrimSpace(h))] = true
 	}
 	return s
 }
@@ -68,6 +69,26 @@ func (s *Scope) Check(target string) (string, error) {
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return "", &OutOfScopeError{Host: ""}
+	}
+	// Only http/https targets are testable: an approved
+	// ftp/file/gopher/javascript URL handed downstream
+	// is a scope escape (hardening tests 2026-12-15).
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+	default:
+		return "", &OutOfScopeError{Host: strings.ToLower(parsed.Hostname())}
+	}
+	// Embedded credentials must never flow into
+	// requests, logs or evidence, and userinfo makes a
+	// URL read as the opposite of where it connects.
+	if parsed.User != nil {
+		return "", &OutOfScopeError{Host: strings.ToLower(parsed.Hostname())}
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", &OutOfScopeError{Host: strings.ToLower(parsed.Hostname())}
+		}
 	}
 	host := strings.ToLower(parsed.Hostname())
 	if !s.AllowedHosts[host] {

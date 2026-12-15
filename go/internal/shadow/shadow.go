@@ -73,7 +73,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
 )
 
 // Shadow-route verdicts, in reporting (severity) order.
@@ -87,9 +87,31 @@ const (
 const VerdictZombie = "zombie_operation"
 
 func isIDShaped(segment string) bool {
-	return numericRe.MatchString(segment) ||
+	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) {
+		return true
+	}
+	// Opaque/separator-bearing IDs (a1b2c3d4e5,
+	// wallet-abcdef-123): 8+ chars, letters+digits,
+	// separators allowed — printing one verbatim would
+	// leak the identifier value.
+	if len(segment) < 8 {
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	for _, r := range segment {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		case r == '-' || r == '_' || r == '.':
+		default:
+			return false
+		}
+	}
+	return hasLetter && hasDigit
 }
 
 func isRefusal(status int) bool {
@@ -113,7 +135,9 @@ func pathTemplate(rawURL string) (string, bool) {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if models.IsTokenPathSegment(seg) {
+			segments = append(segments, "{redacted}")
+		} else if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 			hasID = true
 		} else {
@@ -203,6 +227,9 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 				identities: map[string]bool{},
 			}
 			routes[key] = agg
+		}
+		if hasID {
+			agg.route.HasObjectID = true
 		}
 		agg.route.Hits++
 		agg.identities[ex.IdentityLabel] = true

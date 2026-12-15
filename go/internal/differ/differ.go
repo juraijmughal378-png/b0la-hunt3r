@@ -47,6 +47,7 @@ package differ
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -213,7 +214,7 @@ func normalize(value any, idKey bool) any {
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = normalize(item, false)
+			out[i] = normalize(item, idKey)
 		}
 		return out
 	case string:
@@ -239,11 +240,26 @@ func NormalizeBody(body string) string {
 // normalizeText masks the recognisable shapes inside a non-JSON
 // body. JWT first (its segments are hex/base64-shaped), then
 // UUIDs, timestamps, long hex.
+var canaryTextRe = regexp.MustCompile(`b0la-canary-[0-9a-fA-F]{32}`)
+
 func normalizeText(body string) string {
-	out := textJWTRe.ReplaceAllString(body, MaskJWT)
+	// Protect canary markers first: their hex tail would
+	// otherwise be masked as generic hex, erasing the
+	// exact difference the oracle cares about. The
+	// marker itself is kept verbatim (it is signal, and
+	// differ output is internal comparison, not a report).
+	markers := canaryTextRe.FindAllString(body, -1)
+	protected := body
+	for i, m := range markers {
+		protected = strings.Replace(protected, m, fmt.Sprintf("\x00canary%d\x00", i), 1)
+	}
+	out := textJWTRe.ReplaceAllString(protected, MaskJWT)
 	out = textUUIDRe.ReplaceAllString(out, MaskUUID)
 	out = textISOTimeRe.ReplaceAllString(out, MaskTime)
 	out = textHexRe.ReplaceAllString(out, MaskHex)
+	for i, m := range markers {
+		out = strings.Replace(out, fmt.Sprintf("\x00canary%d\x00", i), m, 1)
+	}
 	return out
 }
 

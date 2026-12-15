@@ -109,7 +109,11 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 		return models.Identity{}, configError("%s must be a mapping with a 'label'.", where)
 	}
 	label, _ := m["label"].(string)
-	if strings.TrimSpace(label) == "" {
+	// Normalise surrounding whitespace so "alice" and
+	// " alice " cannot become two distinct identities
+	// that look identical in reports.
+	label = strings.TrimSpace(label)
+	if label == "" {
 		return models.Identity{}, configError("%s has a missing or empty 'label'.", where)
 	}
 	if seenLabels[label] {

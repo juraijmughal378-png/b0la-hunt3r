@@ -1,9 +1,12 @@
 package sarif
 
 import (
+	"net/url"
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // SignalInput is one unified-roll-up signal, normalised by
@@ -67,9 +70,9 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 			Message: Text{message},
 			Locations: []Location{{
 				PhysicalLocation: PhysicalLocation{
-					ArtifactLocation: ArtifactLocation{URI: in.Subject}},
+					ArtifactLocation: ArtifactLocation{URI: redactSubject(in.Subject)}},
 				LogicalLocations: []LogicalLocation{{
-					Name: in.Subject, Kind: "function"}},
+					Name: redactSubject(in.Subject), Kind: "function"}},
 			}},
 			Fingerprints: map[string]string{
 				"b0la/v1": fingerprint(ruleID, in.Module, in.Verdict, in.Subject),
@@ -77,7 +80,7 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 			Properties: map[string]any{
 				"module":  in.Module,
 				"verdict": in.Verdict,
-				"subject": in.Subject,
+				"subject": redactSubject(in.Subject),
 				"loud":    in.Loud,
 			},
 		})
@@ -121,4 +124,23 @@ func WriteSignalLog(path string, inputs []SignalInput) error {
 		return err
 	}
 	return os.WriteFile(path, append(data, '\n'), 0644)
+}
+
+// redactSubject renders a signal subject safe for SARIF:
+// URL subjects go through models.RedactURL (userinfo,
+// query and fragment dropped, token segments folded);
+// "METHOD /path" subjects keep the method and redact
+// the path. Subjects come from recorded traffic and
+// must never carry a credential into a report.
+func redactSubject(subject string) string {
+	if strings.Contains(subject, "://") {
+		return models.RedactURL(subject)
+	}
+	if method, rest, ok := strings.Cut(subject, " "); ok && strings.HasPrefix(rest, "/") {
+		if parsed, err := url.Parse(rest); err == nil {
+			return method + " " + models.RedactPath(parsed.Path)
+		}
+		return method + " /"
+	}
+	return models.RedactPath(subject)
 }

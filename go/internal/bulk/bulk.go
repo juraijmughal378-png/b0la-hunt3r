@@ -180,8 +180,13 @@ func requestBodySchema(op map[string]any, spec map[string]any) map[string]any {
 	}
 	media, _ := content["application/json"].(map[string]any)
 	if media == nil {
-		for _, v := range content {
-			media, _ = v.(map[string]any)
+		types := make([]string, 0, len(content))
+		for ct := range content {
+			types = append(types, ct)
+		}
+		sort.Strings(types)
+		for _, ct := range types {
+			media, _ = content[ct].(map[string]any)
 			if media != nil {
 				break
 			}
@@ -234,12 +239,21 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 		return "", "", false
 	}
 	props, _ := schema["properties"].(map[string]any)
-	for name, raw := range props {
+	names := make([]string, 0, len(props))
+	for name := range props {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		raw := props[name]
 		lowered := strings.ToLower(name)
 		if lowered != "ids" && !strings.HasSuffix(lowered, "_ids") {
 			continue
 		}
 		prop, _ := raw.(map[string]any)
+		if prop != nil {
+			prop = resolveSchema(prop, spec, 5)
+		}
 		if prop == nil || prop["type"] != "array" {
 			continue
 		}
@@ -370,6 +384,16 @@ func batchSize(body string) int {
 		return 0
 	}
 	best := 0
+	if arr, ok := parsed.([]any); ok {
+		// Bare-array body: IDs directly, or objects
+		// carrying id.
+		if n := idArrayLen(arr, "ids"); n > best {
+			best = n
+		}
+		if n := idArrayLen(arr, ""); n > best {
+			best = n
+		}
+	}
 	var walk func(value any)
 	walk = func(value any) {
 		switch v := value.(type) {

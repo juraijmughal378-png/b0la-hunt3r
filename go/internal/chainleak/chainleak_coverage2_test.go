@@ -40,11 +40,13 @@ func TestTemplateOfUnparseableAndOpaque(t *testing.T) {
 	if got := templateOf("://bad url"); got != "/" {
 		t.Fatalf("unparseable URL = %q, want /", got)
 	}
-	// A segment with a separator is not an opaque ID:
-	// it must not collapse to {id}.
+	// A separator-bearing ID segment (letters+digits)
+	// collapses to {id}: printing it verbatim would leak
+	// the identifier value (hardening finding 2026-12-15;
+	// this assertion previously encoded the leak).
 	got := templateOf("https://api.example.test/v1/posts/abc123-def456")
-	if strings.Contains(got, "{id}") {
-		t.Fatalf("separator segment must not collapse: %q", got)
+	if !strings.Contains(got, "{id}") {
+		t.Fatalf("separator ID segment must collapse: %q", got)
 	}
 	// An opaque ID segment (8+ chars, letters+digits,
 	// no separators) does collapse.

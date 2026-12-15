@@ -61,7 +61,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -79,7 +79,7 @@ func strongValue(v string) bool {
 		return true
 	}
 	if numericRe.MatchString(v) {
-		return len(v) >= 4
+		return len(strings.TrimPrefix(v, "-")) >= 4
 	}
 	return len(v) >= 8
 }
@@ -89,8 +89,20 @@ func normalise(name string) string {
 }
 
 func isIDLike(field string) bool {
-	n := normalise(field)
-	return n == "id" || n == "uuid" || strings.HasSuffix(n, "id")
+	// "valid", "hybrid", "android", "grid", "paid" end in
+	// "id" but are not identifier fields. Require a real
+	// boundary: exact id/uuid, a separator before id
+	// (order_id, order-id), or a camelCase hump (orderId).
+	lower := strings.ToLower(field)
+	if lower == "id" || lower == "uuid" {
+		return true
+	}
+	if strings.HasSuffix(lower, "_id") || strings.HasSuffix(lower, "-id") ||
+		strings.HasSuffix(lower, "_uuid") || strings.HasSuffix(lower, "-uuid") {
+		return true
+	}
+	return strings.HasSuffix(field, "Id") || strings.HasSuffix(field, "ID") ||
+		strings.HasSuffix(field, "Uuid") || strings.HasSuffix(field, "UUID")
 }
 
 // idFields walks a parsed JSON value and returns field -> values
@@ -157,6 +169,10 @@ func opaqueIDSegment(seg string) bool {
 			hasDigit = true
 		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
 			hasLetter = true
+		case r == '-' || r == '_' || r == '.':
+			// Separator-bearing IDs (wallet-abcdef-123)
+			// are still identifier values; a route word
+			// with separators but no digit stays a word.
 		default:
 			return false
 		}
@@ -315,7 +331,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].UsingIdentity != out[j].UsingIdentity {
 			return out[i].UsingIdentity < out[j].UsingIdentity
 		}
-		return out[i].Field < out[j].Field
+		if out[i].Field != out[j].Field {
+			return out[i].Field < out[j].Field
+		}
+		return out[i].SourceIdentity < out[j].SourceIdentity
 	})
 	return out
 }

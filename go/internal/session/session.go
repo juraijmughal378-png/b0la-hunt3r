@@ -74,6 +74,14 @@ type Credentials struct {
 	Password string
 }
 
+// String renders credentials without the password.
+func (c Credentials) String() string {
+	return "Credentials{Email:" + c.Email + ", Password:<redacted>}"
+}
+
+// GoString keeps %#v formatting redacted too.
+func (c Credentials) GoString() string { return c.String() }
+
 // LoginError is returned when a login fails. It carries the label, the
 // HTTP status when one was received (0 when the failure happened
 // before any response), and a fixed reason. It never contains a token,

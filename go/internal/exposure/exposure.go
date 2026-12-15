@@ -107,16 +107,16 @@ func IsSensitiveName(name string) bool {
 			return true
 		}
 	}
-	hasAPI, hasKey := false, false
-	for _, tok := range tokens {
-		if tok == "api" {
-			hasAPI = true
-		}
-		if tok == "key" {
-			hasKey = true
+	// Adjacent-token pairs whose concatenated form is in
+	// the sensitive set: api_key, private_key,
+	// credit_card, card_number (and camelCase spellings,
+	// which tokenise the same way).
+	for i := 0; i+1 < len(tokens); i++ {
+		if SensitiveNameTokens[tokens[i]+tokens[i+1]] {
+			return true
 		}
 	}
-	return hasAPI && hasKey
+	return false
 }
 
 // ResponseSchema returns the declared JSON response schema for

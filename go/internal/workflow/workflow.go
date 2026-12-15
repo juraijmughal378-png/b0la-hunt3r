@@ -60,6 +60,10 @@ const (
 	VerdictCrossServed = "transition_cross_identity_served"
 	VerdictServed      = "transition_served"
 	VerdictRefusedOnly = "transition_refused_only"
+	// VerdictInconclusive: nothing served and not every
+	// transition refused (e.g. 500s) — never label an
+	// erroring endpoint as safely refusing.
+	VerdictInconclusive = "transition_inconclusive"
 )
 
 // Transitions is the known state-transition vocabulary matched
@@ -237,12 +241,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entry.Verdict = VerdictCrossServed
 		case entry.Served > 0:
 			entry.Verdict = VerdictServed
-		default:
+		case entry.Refused > 0 && entry.Refused == entry.Hits:
 			entry.Verdict = VerdictRefusedOnly
+		default:
+			entry.Verdict = VerdictInconclusive
 		}
 		out = append(out, entry)
 	}
-	severity := map[string]int{VerdictCrossServed: 0, VerdictServed: 1, VerdictRefusedOnly: 2}
+	severity := map[string]int{VerdictCrossServed: 0, VerdictServed: 1, VerdictInconclusive: 2, VerdictRefusedOnly: 3}
 	sort.Slice(out, func(i, j int) bool {
 		if severity[out[i].Verdict] != severity[out[j].Verdict] {
 			return severity[out[i].Verdict] < severity[out[j].Verdict]

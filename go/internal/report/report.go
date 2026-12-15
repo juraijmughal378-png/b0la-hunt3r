@@ -71,7 +71,7 @@ func Markdown(found []signals.Signal, meta Meta) string {
 	sort.Strings(modules)
 	b.WriteString("| Module | Signals |\n|---|---:|\n")
 	for _, m := range modules {
-		fmt.Fprintf(&b, "| %s | %d |\n", m, byModule[m])
+		fmt.Fprintf(&b, "| %s | %d |\n", mdEscape(m), byModule[m])
 	}
 	b.WriteString("\n## Signals (loudest first)\n\n")
 
@@ -80,9 +80,9 @@ func Markdown(found []signals.Signal, meta Meta) string {
 		if s.Loud {
 			marker = " **[loud]**"
 		}
-		fmt.Fprintf(&b, "### `%s` — %s%s\n\n", s.Subject, s.Verdict, marker)
-		fmt.Fprintf(&b, "- Module: `%s`\n", s.Module)
-		fmt.Fprintf(&b, "- Observed: %s\n", s.Detail)
+		fmt.Fprintf(&b, "### `%s` — %s%s\n\n", mdEscape(s.Subject), mdEscape(s.Verdict), marker)
+		fmt.Fprintf(&b, "- Module: `%s`\n", mdEscape(s.Module))
+		fmt.Fprintf(&b, "- Observed: %s\n", mdEscape(s.Detail))
 		fmt.Fprintf(&b, "- Fix if confirmed: %s\n\n", signals.Remediation(s.Module, s.Verdict))
 	}
 
@@ -92,4 +92,18 @@ func Markdown(found []signals.Signal, meta Meta) string {
 	b.WriteString("- Secret values are never printed; credentials are compared by hash.\n")
 	b.WriteString("- Destructive and non-idempotent writes are excluded from any replay set.\n")
 	return b.String()
+}
+
+// mdEscape neutralises Markdown/HTML injection from
+// recorded-traffic-derived text: subjects and details
+// come from target responses, so a hostile target must
+// not forge headings, loud markers, links or raw HTML
+// in a client report.
+func mdEscape(s string) string {
+	r := strings.NewReplacer(
+		"\r\n", " ", "\n", " ", "\r", " ",
+		"`", "'", "<", "&lt;", ">", "&gt;",
+		"[", "\\[", "]", "\\]", "|", "\\|",
+	)
+	return r.Replace(s)
 }

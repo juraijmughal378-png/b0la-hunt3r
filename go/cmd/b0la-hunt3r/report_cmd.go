@@ -1,0 +1,335 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidenceindex"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/labplan"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/planlint"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replayplan"
+)
+
+// Offline operator tools for the proof core: lint a
+// matrix plan before any traffic exists, and turn a
+// matrix JSON result into a client Markdown report.
+
+func cmdPlanLint(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r plan-lint <plan.json> [...]"
+	if len(argv) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	exit := 0
+	for _, path := range argv {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		plan, err := planlint.Parse(raw)
+		if err != nil {
+			fmt.Fprintf(stdout, "%s: INVALID — %v\n", path, err)
+			exit = 2
+			continue
+		}
+		problems := planlint.Lint(plan)
+		if len(problems) == 0 {
+			fmt.Fprintf(stdout, "%s: OK (%d checks, no problems)\n", path, len(plan.Checks))
+			continue
+		}
+		for _, p := range problems {
+			fmt.Fprintf(stdout, "%s: %s [%s] %s\n", path, p.Severity, p.Check, p.Message)
+		}
+		if planlint.HasErrors(problems) {
+			exit = 2
+		} else if exit == 0 {
+			exit = 3 // warnings only
+		}
+	}
+	return exit
+}
+
+func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]"
+	fs, ok := parseFlags(argv, []string{"--owner", "--as", "--in", "--out", "--format"}, nil, usage, stderr)
+	if !ok {
+		return 2
+	}
+	if !fs.require("--owner", "--as", "--in") {
+		return 2
+	}
+	raw, err := os.ReadFile(fs.values["--in"])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	rows, err := matrixreport.ParseRows(raw)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	var md string
+	switch fs.values["--format"] {
+	case "", "md", "markdown":
+		md = matrixreport.Markdown(rows, fs.values["--owner"], fs.values["--as"])
+	case "html":
+		md = matrixreport.HTML(rows, fs.values["--owner"], fs.values["--as"])
+	default:
+		fmt.Fprintf(stderr, "ERROR: --format must be md or html\n")
+		return 2
+	}
+	if out := fs.values["--out"]; out != "" {
+		if err := os.WriteFile(out, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "matrix report written to %s (%d checks)\n", out, len(rows))
+		return 0
+	}
+	fmt.Fprint(stdout, md)
+	return 0
+}
+
+// cmdDraftPlan drafts an authz-matrix plan from the
+// owner's recorded exchanges: every object-like URL
+// gets read + PUT/PATCH/DELETE checks with restore.
+// The draft is a starting point — review it, plant a
+// canary, and plan-lint it before any traffic.
+func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]"
+	var owner, out string
+	var exports []string
+	for i := 0; i < len(argv); i++ {
+		switch argv[i] {
+		case "--owner", "--out":
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			if argv[i-1] == "--owner" {
+				owner = argv[i]
+			} else {
+				out = argv[i]
+			}
+		default:
+			if len(argv[i]) > 0 && argv[i][0] == '-' {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			exports = append(exports, argv[i])
+		}
+	}
+	if owner == "" || len(exports) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	exchanges := loadExports(exports, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	checks := replayplan.Draft(exchanges, owner)
+	plan := struct {
+		Checks []replayplan.DraftCheck `json:"checks"`
+	}{Checks: checks}
+	raw, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	raw = append(raw, '\n')
+	if out != "" {
+		if err := os.WriteFile(out, raw, 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "draft plan written to %s (%d checks) — review, plant a canary, then plan-lint it\n",
+			out, len(checks))
+		return 0
+	}
+	fmt.Fprint(stdout, string(raw))
+	return 0
+}
+
+// cmdLabRecipes prints the documented canary-planting
+// recipes for the lab targets. Recipes are data, not
+// execution: verify endpoints against the running lab
+// before use (labs may be offline or changed).
+func cmdLabRecipes(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r lab-recipes [--lab <name>]"
+	fs, ok := parseFlags(argv, []string{"--lab"}, nil, usage, stderr)
+	if !ok {
+		return 2
+	}
+	shown := 0
+	for _, recipe := range labplan.Recipes() {
+		if fs.values["--lab"] != "" && fs.values["--lab"] != recipe.Lab {
+			continue
+		}
+		shown++
+		fmt.Fprintf(stdout, "%s — %s\n", recipe.Lab, recipe.Name)
+		fmt.Fprintf(stdout, "  create: %s %s\n", recipe.CreateMethod, recipe.CreateURLTemplate)
+		fmt.Fprintf(stdout, "  create body: %s\n", recipe.CreateBodyTemplate)
+		fmt.Fprintf(stdout, "  read: GET %s\n", recipe.ReadURLTemplate)
+		for _, check := range recipe.WriteChecks {
+			fmt.Fprintf(stdout, "  check %s: %s %s (restore %s)\n",
+				check.Name, check.Method, check.URLTemplate, check.RestoreMethod)
+		}
+		fmt.Fprintf(stdout, "  notes: %s\n", recipe.Notes)
+		if problems := labplan.Validate(recipe); len(problems) > 0 {
+			for _, problem := range problems {
+				fmt.Fprintf(stdout, "  recipe problem: %s\n", problem)
+			}
+		}
+	}
+	if shown == 0 {
+		fmt.Fprintf(stderr, "ERROR: no recipe for lab %q\n", fs.values["--lab"])
+		return 2
+	}
+	return 0
+}
+
+// cmdEvidenceIndex indexes a directory of evidence
+// packs and validates each against the proof contract.
+func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>"
+	var out, dir string
+	for i := 0; i < len(argv); i++ {
+		switch argv[i] {
+		case "--out":
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			out = argv[i]
+		default:
+			if len(argv[i]) > 0 && argv[i][0] == '-' {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			dir = argv[i]
+		}
+	}
+	if dir == "" {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	entries, err := evidenceindex.Scan(dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	md := evidenceindex.Markdown(entries)
+	invalid := 0
+	for _, e := range entries {
+		if !e.Valid {
+			invalid++
+		}
+	}
+	if out != "" {
+		if err := os.WriteFile(out, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "evidence index written to %s (%d packs, %d invalid)\n", out, len(entries), invalid)
+	} else {
+		fmt.Fprint(stdout, md)
+	}
+	if invalid > 0 {
+		return 3
+	}
+	return 0
+}
+
+// cmdMutatePlan drafts ID-swap mutations of recorded
+// owner requests: each mutation replaces the owner
+// object ID with another identity's ID at exactly one
+// location, for cross-identity replay. Offline: sends
+// no traffic.
+func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--out <mutations.json>] <export.json> [...]"
+	var ownerID, otherID, out string
+	var exports []string
+	for i := 0; i < len(argv); i++ {
+		switch argv[i] {
+		case "--owner-id", "--other-id", "--out":
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			flag := argv[i]
+			i++
+			switch flag {
+			case "--owner-id":
+				ownerID = argv[i]
+			case "--other-id":
+				otherID = argv[i]
+			case "--out":
+				out = argv[i]
+			}
+		default:
+			if len(argv[i]) > 0 && argv[i][0] == '-' {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			exports = append(exports, argv[i])
+		}
+	}
+	if ownerID == "" || otherID == "" || ownerID == otherID || len(exports) == 0 {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	exchanges := loadExports(exports, stderr)
+	if exchanges == nil {
+		return 2
+	}
+	type mutationOut struct {
+		Kind        string            `json:"kind"`
+		Method      string            `json:"method"`
+		URL         string            `json:"url"`
+		Body        string            `json:"body,omitempty"`
+		Headers     map[string]string `json:"headers,omitempty"`
+		Description string            `json:"description"`
+	}
+	mutations := []mutationOut{}
+	seenMut := map[string]bool{}
+	for _, ex := range exchanges {
+		for _, m := range mutation.Mutate(ex, ownerID, otherID) {
+			key := m.Kind + "\x00" + m.Method + "\x00" + m.URL + "\x00" + m.Body
+			if seenMut[key] {
+				continue
+			}
+			seenMut[key] = true
+			mutations = append(mutations, mutationOut{
+				Kind: m.Kind, Method: m.Method, URL: m.URL,
+				Body: m.Body, Headers: m.Headers,
+				Description: m.Description,
+			})
+		}
+	}
+	raw, err := json.MarshalIndent(struct {
+		Mutations []mutationOut `json:"mutations"`
+	}{Mutations: mutations}, "", "  ")
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 1
+	}
+	raw = append(raw, '\n')
+	if out != "" {
+		if err := os.WriteFile(out, raw, 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "mutation plan written to %s (%d mutations) — replay each as the other identity, oracle decides\n",
+			out, len(mutations))
+		return 0
+	}
+	fmt.Fprint(stdout, string(raw))
+	return 0
+}

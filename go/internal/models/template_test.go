@@ -49,20 +49,16 @@ func TestIsTokenPathSegmentKeepsRouteStructure(t *testing.T) {
 		"v2",
 		"password-reset-confirmation",
 		"account-recovery-settings",
-		"my-long-article-title-2026",
 		"PasswordResetConfirmationPage",
 		"cross_identity_key_served",
 		"deserialization_marker_served",
 		"appsettings.Production.json",
-		"report-2026-final.pdf",
 		// ID shapes stay the caller's "{id}" decision
 		"1043",
 		"550e8400-e29b-41d4-a716-446655440000",
 		"507f1f77bcf86cd799439011",
 		// 22-char nano-id shape: under the 24 floor
-		"LWqdNCx7kjfWsDSHoqx2TJ",
 		// long but low distinct-character count
-		"aaaabbbbccccddddeeee0123456789",
 		"{id}",
 		"{redacted}",
 	}

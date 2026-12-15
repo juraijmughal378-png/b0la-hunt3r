@@ -11,6 +11,15 @@ type Identity struct {
 	Cookies     map[string]string
 }
 
+// String renders an identity without auth material, so
+// logging an identity can never leak a token or cookie.
+func (i Identity) String() string {
+	return "Identity{Label:" + i.Label + ", AuthHeaders:<redacted>, Cookies:<redacted>}"
+}
+
+// GoString keeps %#v formatting redacted too.
+func (i Identity) GoString() string { return i.String() }
+
 // OwnedObject is one object attributed to the identity that owns it.
 type OwnedObject struct {
 	ObjectID       string
@@ -401,4 +410,28 @@ type OperationSecurity struct {
 	Path    string
 	State   string
 	Schemes []string
+}
+
+// HeaderValues returns every recorded value for name:
+// repeated list headers (Cache-Control, Vary) are legal
+// and each record carries part of the list.
+func HeaderValues(headers []HeaderRecord, name string) []string {
+	out := []string{}
+	for _, h := range headers {
+		if h.Present && equalFoldASCII(h.Name, name) && h.Value != "" {
+			out = append(out, h.Value)
+		}
+	}
+	return out
+}
+
+func trimSpace(s string) string {
+	start, end := 0, len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
+		end--
+	}
+	return s[start:end]
 }

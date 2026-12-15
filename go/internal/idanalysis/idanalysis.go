@@ -133,7 +133,7 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 		}
 	}
 	kind := dominant
-	if float64(dominantCount)/float64(len(ids)) < 0.6 {
+	if len(ids) == 0 || float64(dominantCount)/float64(len(ids)) < 0.6 {
 		kind = "mixed"
 	}
 	sortedIDs := append([]string{}, ids...)

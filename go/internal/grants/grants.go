@@ -384,7 +384,7 @@ func responseDelivers(ex models.Exchange, objectID string) bool {
 		return true
 	}
 	// id/*_id JSON value: "id": 3, "document_id": "abc", …
-	pattern := `"(?:[^"]*_)?id"\s*:\s*"?` + regexp.QuoteMeta(objectID) + `"?`
+	pattern := `(?i)"(?:[^"]*_)?id"\s*:\s*"?` + regexp.QuoteMeta(objectID) + `(?:"|[\s,}\]])`
 	matched, err := regexp.MatchString(pattern, body)
 	return err == nil && matched
 }
@@ -540,6 +540,12 @@ func Analyze(exchanges []models.Exchange) []Grant {
 // matches by kind and object. ids are ex's pre-extracted request
 // object IDs.
 func revokes(ex models.Exchange, g *Grant, ids []string) bool {
+	// A refused revocation (403/500) revoked nothing:
+	// only a 2xx revocation counts, mirroring creation
+	// and delivery.
+	if ex.Status < 200 || ex.Status >= 300 {
+		return false
+	}
 	method := strings.ToUpper(ex.Method)
 	if method == "DELETE" {
 		if pathTemplate(ex.URL) == g.Family {

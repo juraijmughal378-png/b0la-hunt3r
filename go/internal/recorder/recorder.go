@@ -80,7 +80,25 @@ func NewRecorder(identity models.Identity, s *scope.Scope) *Recorder {
 // NewRecorderWithClient is NewRecorder with an explicit HTTP client
 // (tests inject a client backed by a local test server).
 func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *http.Client) *Recorder {
-	return &Recorder{identity: identity, scope: s, client: client}
+	// Clone the client and scope-check every redirect
+	// hop: Go's default follows redirects unchecked, so
+	// an in-scope URL could bounce traffic (with this
+	// identity's auth) to an out-of-scope host and
+	// record the outside response under the seed URL.
+	// Out-of-scope hops are not followed; the 3xx is
+	// recorded as-is. (Bug found by crawl hardening
+	// tests 2026-12-15.)
+	clone := *client
+	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		if _, err := s.Check(req.URL.String()); err != nil {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	return &Recorder{identity: identity, scope: s, client: &clone}
 }
 
 // IdentityLabel is the label of the identity this recorder is bound to.

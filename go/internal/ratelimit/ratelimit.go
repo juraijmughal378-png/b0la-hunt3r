@@ -300,6 +300,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		emit := func(verdict string, loud bool) {
 			e := base
+			e.Identities = append([]string{}, base.Identities...)
+			e.Statuses = append([]int{}, base.Statuses...)
 			e.Verdict = verdict
 			e.Loud = loud
 			out = append(out, e)
@@ -488,13 +490,8 @@ var (
 // endpoint (/OTP/Verify, /otp/verify) group together.
 // Query, fragment, userinfo and host are dropped.
 func templateOf(parsed *url.URL) string {
-	raw := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if seg != "" {
-			raw = append(raw, seg)
-		}
-	}
 	decoded := decodedSegments(parsed)
+	raw := decoded
 	segments := make([]string, 0, len(raw))
 	for i, seg := range raw {
 		switch {
@@ -502,7 +499,7 @@ func templateOf(parsed *url.URL) string {
 			objectIDRe.MatchString(seg):
 			segments = append(segments, "{id}")
 		case segmentSensitive(decoded[i]):
-			segments = append(segments, strings.ToLower(seg))
+			segments = append(segments, sensitiveTemplateSegment(decoded[i]))
 		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
@@ -535,4 +532,31 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// sensitiveTemplateSegment renders a sensitive-token
+// segment without leaking a secret riding in it:
+// "login" stays "login", "reset-<secret>" folds to
+// "reset-{redacted}", a bare secret-bearing segment
+// folds whole.
+func sensitiveTemplateSegment(seg string) string {
+	lower := strings.ToLower(seg)
+	for _, tok := range pathTokens(seg) {
+		if !sensitiveTokens[tok] {
+			continue
+		}
+		if lower == tok {
+			return tok
+		}
+		for _, sep := range []string{"-", "_", "."} {
+			if strings.HasPrefix(lower, tok+sep) {
+				return tok + sep + "{redacted}"
+			}
+			if strings.HasSuffix(lower, sep+tok) {
+				return "{redacted}" + sep + tok
+			}
+		}
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
 }

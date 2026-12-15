@@ -52,7 +52,7 @@ func TestRevokesEdges(t *testing.T) {
 	grant := &Grant{Kind: "follow", ObjectID: "42", Family: "/api/docs/{id}/follow"}
 	// DELETE on the grant route with no object named
 	// revokes it.
-	del := models.Exchange{Method: "DELETE", URL: "https://api.example.test/api/docs/follow"}
+	del := models.Exchange{Method: "DELETE", Status: 200, URL: "https://api.example.test/api/docs/follow"}
 	// The route must match the family: use the grant's
 	// own template.
 	del.URL = "https://api.example.test/api/docs/42/follow"
@@ -70,13 +70,13 @@ func TestRevokesEdges(t *testing.T) {
 		t.Fatalf("DELETE for the same object must revoke")
 	}
 	// Explicit un- action with the wrong kind.
-	unfollow := models.Exchange{Method: "POST", URL: "https://api.example.test/api/docs/42/unshare", RequestBody: ""}
+	unfollow := models.Exchange{Method: "POST", Status: 200, URL: "https://api.example.test/api/docs/42/unshare", RequestBody: ""}
 	if revokes(unfollow, grant, []string{"42"}) {
 		t.Fatalf("unshare must not revoke a follow grant")
 	}
 	// Explicit un- action with the right kind but no
 	// matching object.
-	unf := models.Exchange{Method: "POST", URL: "https://api.example.test/api/docs/42/unfollow", RequestBody: ""}
+	unf := models.Exchange{Method: "POST", Status: 200, URL: "https://api.example.test/api/docs/42/unfollow", RequestBody: ""}
 	if revokes(unf, grant, []string{"99"}) {
 		t.Fatalf("unfollow for another object must not revoke")
 	}

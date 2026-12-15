@@ -55,6 +55,13 @@ func FoldPathSegment(segment string) string {
 	if IsTokenPathSegment(segment) {
 		return "{redacted}"
 	}
+	// Opaque/separator-bearing identifier values fold
+	// here centrally (2026-12-15 hardening sweep found
+	// them printed verbatim by module templates whose
+	// own ID rule covered only numeric/UUID/ObjectId).
+	if IsOpaqueIDSegment(segment) && !uuidLikeSegment(segment) && !objectIDLikeSegment(segment) {
+		return "{id}"
+	}
 	return segment
 }
 
@@ -392,4 +399,81 @@ func shannonPerByte(s string) float64 {
 		entropy -= p * math.Log2(p)
 	}
 	return entropy
+}
+
+// IsOpaqueIDSegment reports whether a path segment looks
+// like an opaque identifier value rather than route
+// structure: 8+ characters mixing letters and digits,
+// separators (- _ .) allowed, or a negative number.
+// Printing such a segment verbatim in a template leaks
+// the identifier value, so inventories collapse it to
+// {id}. Route words (letters only, or short) stay.
+func IsOpaqueIDSegment(segment string) bool {
+	if len(segment) < 8 {
+		// Negative numeric IDs of 4+ digits.
+		if strings.HasPrefix(segment, "-") && len(segment) >= 5 {
+			for _, r := range segment[1:] {
+				if r < '0' || r > '9' {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	digits := 0
+	hasSep := false
+	for _, r := range segment {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+			digits++
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		case r == '-' || r == '_' || r == '.':
+			hasSep = true
+		default:
+			return false
+		}
+	}
+	// One digit in a long route word (version2,
+	// grpc.reflection.v1.ServerReflection) is structure,
+	// not an identifier value. Dotted qualified names
+	// need digit weight to count as identifiers.
+	if strings.Contains(segment, ".") {
+		return hasLetter && digits >= 3
+	}
+	return hasLetter && hasDigit && (digits >= 2 || hasSep)
+}
+
+func uuidLikeSegment(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, r := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !isHex(string(r)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func objectIDLikeSegment(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for _, r := range s {
+		if !isHex(string(r)) {
+			return false
+		}
+	}
+	return true
 }
