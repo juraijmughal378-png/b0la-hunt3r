@@ -139,12 +139,12 @@ type patternDef struct {
 var providerPatterns = []patternDef{
 	{PatternAWSAccessKeyID, []string{"AKIA", "ASIA"}, regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{PatternGitHubToken, []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b`)},
-	{PatternGitLabToken, []string{"glpat-"}, regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
-	{PatternSlackToken, []string{"xox"}, regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)},
-	{PatternStripeLiveSecret, []string{"k_live_"}, regexp.MustCompile(`\b[rs]k_live_[A-Za-z0-9]{16,}\b`)},
+	{PatternGitLabToken, []string{"glpat-", "glrt-"}, regexp.MustCompile(`\b(?:glpat|glrt)-[A-Za-z0-9_-]{20,}\b`)},
+	{PatternSlackToken, []string{"xox", "xapp-"}, regexp.MustCompile(`\b(?:xox[baprs]|xapp|xoxe)-[A-Za-z0-9-]{10,}\b`)},
+	{PatternStripeLiveSecret, []string{"k_live_", "whsec_"}, regexp.MustCompile(`\b(?:[rs]k_live|whsec)_[A-Za-z0-9]{16,}\b`)},
 	{PatternGoogleAPIKey, []string{"AIza"}, regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	{PatternOpenAISecret, []string{"sk-"}, regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`)},
-	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----`)},
+	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[A-Za-z0-9+/=\s]{16,})?`)},
 }
 
 // labelledRe matches a secret-named field carrying a long
@@ -152,7 +152,7 @@ var providerPatterns = []patternDef{
 // value is captured only to hash and placeholder-check
 // it; it is never retained.
 var labelledRe = regexp.MustCompile(
-	`(?i)(?:api[_-]?key|apikey|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._\-+/=]{15,})`)
+	`(?i)(?:api[_-]?keys?|apikey|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|refresh[_-]?token|webhook[_-]?secret|signing[_-]?key|shared[_-]?secret)["']?\s*[:=]\s*(?:\[\s*)?["']?([A-Za-z0-9][A-Za-z0-9._\-+/=]{15,})`)
 
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -171,6 +171,10 @@ var anonymousIdentities = map[string]bool{
 	"": true, "anonymous": true, "anon": true,
 	"public": true, "guest": true,
 	"unauthenticated": true, "none": true,
+	"guest-user": true, "anon-user": true,
+	"unauthenticated-user": true, "visitor": true,
+	"logged-out": true, "signed-out": true,
+	"null": true, "nobody": true,
 }
 
 // Entry is one (method, endpoint template, verdict,
@@ -214,8 +218,10 @@ func (e Entry) Detail() string {
 	case VerdictOwnKeyEcho:
 		return fmt.Sprintf("%s echoing a value the same identity sent, compared by hash (%s) — inventoried quiet",
 			where, seen)
-	default:
+	case VerdictRequestBody, VerdictURLUnserved, VerdictResponseUnserved:
 		return fmt.Sprintf("%s (%s) — inventoried quiet", where, seen)
+	default:
+		return fmt.Sprintf("%s (%s) — unknown verdict, could not be judged", where, seen)
 	}
 }
 
@@ -260,12 +266,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, occ := range scan(ex.URL, LocationRequestURL) {
 			occ.exchange = i
 			occs = append(occs, occ)
-			addIdentity(senders, occ.hash, ex.IdentityLabel)
+			addIdentity(senders, occ.hash, normaliseIdentity(ex.IdentityLabel))
 		}
 		for _, occ := range scan(ex.RequestBody, LocationRequestBody) {
 			occ.exchange = i
 			occs = append(occs, occ)
-			addIdentity(senders, occ.hash, ex.IdentityLabel)
+			addIdentity(senders, occ.hash, normaliseIdentity(ex.IdentityLabel))
 		}
 		location := LocationResponseBody
 		if ex.Status >= 400 {
@@ -275,7 +281,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			occ.exchange = i
 			occs = append(occs, occ)
 			if ex.Status >= 200 && ex.Status < 300 {
-				addIdentity(servedTo, occ.hash, ex.IdentityLabel)
+				addIdentity(servedTo, occ.hash, normaliseIdentity(ex.IdentityLabel))
 			}
 		}
 	}
@@ -290,7 +296,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, occ := range occs {
 		ex := exchanges[occ.exchange]
 		verdict := classify(ex, occ, senders[occ.hash], servedTo[occ.hash])
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := ""
+		if fields := strings.Fields(ex.Method); len(fields) > 0 {
+			method = strings.ToUpper(fields[0])
+		}
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
 		endpoint := endpointTemplate(ex.URL)
 		key := strings.Join([]string{method, endpoint, verdict, occ.pattern, occ.location}, "\x00")
 		agg, ok := groups[key]
@@ -308,7 +323,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.seenIn[occ.exchange] = true
 			agg.entry.Hits++
 		}
-		agg.identities[ex.IdentityLabel] = true
+		if label := normaliseIdentity(ex.IdentityLabel); label != "" && len(scan(label, LocationRequestBody)) == 0 {
+			agg.identities[label] = true
+		}
 		agg.statuses[ex.Status] = true
 	}
 	out := []Entry{}
@@ -374,23 +391,42 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 	case LocationRequestBody:
 		return VerdictRequestBody
 	case LocationErrorResponse:
+		recipient := normaliseIdentity(ex.IdentityLabel)
+		realSender := false
+		for sender := range sentBy {
+			if !anonymousIdentities[strings.ToLower(sender)] && sender != recipient {
+				realSender = true
+			}
+		}
+		if realSender {
+			return VerdictCrossIdentityServed
+		}
 		return VerdictErrorResponse
 	}
 	// Response body.
 	if !served2xx {
 		return VerdictResponseUnserved
 	}
-	recipient := ex.IdentityLabel
-	if len(sentBy) > 0 && !sentBy[recipient] {
+	recipient := normaliseIdentity(ex.IdentityLabel)
+	if sentBy[recipient] && recipient != "" {
+		return VerdictOwnKeyEcho
+	}
+	realSender := false
+	anonSender := false
+	for sender := range sentBy {
+		if anonymousIdentities[strings.ToLower(sender)] {
+			anonSender = true
+		} else if sender != recipient {
+			realSender = true
+		}
+	}
+	if realSender {
 		return VerdictCrossIdentityServed
 	}
-	if anonymousIdentities[strings.ToLower(strings.TrimSpace(recipient))] ||
+	if anonSender || anonymousIdentities[strings.ToLower(recipient)] ||
 		hasPublicSegment(ex.URL) ||
 		(len(sentBy) == 0 && len(served) >= 2) {
 		return VerdictPublicExposure
-	}
-	if sentBy[recipient] {
-		return VerdictOwnKeyEcho
 	}
 	return VerdictResponseBody
 }
@@ -413,6 +449,7 @@ func scan(text, location string) []occurrence {
 	if text == "" {
 		return nil
 	}
+	text = decodeVariants(text)
 	seen := map[string]bool{}
 	var out []occurrence
 	add := func(pattern, value string) {
@@ -471,6 +508,13 @@ func isPlaceholder(value string) bool {
 	}
 	lowered := strings.ToLower(value)
 	for _, fragment := range placeholderFragments {
+		if fragment == "xxxx" || fragment == "00000000" || fragment == "12345678" || fragment == "abcdefgh" {
+			if strings.HasPrefix(lowered, fragment) || strings.HasSuffix(lowered, fragment) ||
+				strings.Count(lowered, fragment) >= 2 {
+				return true
+			}
+			continue
+		}
 		if strings.Contains(lowered, fragment) {
 			return true
 		}
@@ -489,8 +533,8 @@ func hasPublicSegment(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if strings.EqualFold(seg, "public") {
+	for _, seg := range canonicalSegments(parsed) {
+		if seg == "public" {
 			return true
 		}
 	}
@@ -509,22 +553,33 @@ func endpointTemplate(rawURL string) string {
 		return "/"
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if seg == "" {
-			continue
-		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
-			segments = append(segments, "{id}")
-		} else if segmentCarriesKey(seg) {
+	for _, seg := range canonicalSegments(parsed) {
+		if segmentCarriesKey(seg) || gluedKey(seg) {
 			segments = append(segments, "{redacted}")
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg) {
+			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + endpoint
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme == "" {
+			scheme = "https"
+		}
+		host := strings.ToLower(parsed.Host)
+		if len(scan(host, LocationRequestURL)) > 0 || gluedKey(host) || strings.HasPrefix(host, "akia") || strings.HasPrefix(host, "asia") {
+			host = "{redacted}"
+		} else {
+			if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+				if port := host[i+1:]; port == "80" || port == "443" {
+					host = host[:i]
+				}
+			}
+			host = strings.TrimSuffix(host, ".")
+		}
+		endpoint = scheme + "://" + host + endpoint
 	}
 	return endpoint
 }
@@ -558,4 +613,88 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func normaliseIdentity(label string) string {
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func decodeVariants(text string) string {
+	out := text
+	for _, pair := range [][2]string{
+		{`\u005f`, "_"}, {`\u005F`, "_"},
+		{"&quot;", `"`}, {"&#34;", `"`}, {"&apos;", "'"},
+		{"%5f", "_"}, {"%5F", "_"},
+	} {
+		out = strings.ReplaceAll(out, pair[0], pair[1])
+	}
+	return out
+}
+
+func canonicalSegments(parsed *url.URL) []string {
+	out := []string{}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if seg == "" {
+			continue
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		for _, part := range strings.Split(seg, "/") {
+			if i := strings.Index(part, ";"); i >= 0 {
+				part = part[:i]
+			}
+			part = strings.ToLower(strings.TrimSpace(part))
+			if part == "" || part == "." {
+				continue
+			}
+			if part == ".." {
+				if len(out) > 0 {
+					out = out[:len(out)-1]
+				}
+				continue
+			}
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	hex := len(seg) == 24
+	for _, r := range seg {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			hex = false
+		}
+	}
+	return hex || (hasLetter && len(seg) >= 5)
+}
+
+func gluedKey(seg string) bool {
+	lower := strings.ToLower(seg)
+	for _, prefix := range []string{"akia", "asia", "ghp_", "github_pat_", "glpat-", "xox", "sk_live_", "rk_live_", "aiza", "sk-"} {
+		if i := strings.Index(lower, prefix); i > 0 && len(seg)-i >= 16 {
+			return true
+		}
+	}
+	return false
 }

@@ -33,7 +33,7 @@ func TestDetailPublicExposureAndDefault(t *testing.T) {
 		Verdict: "not_a_verdict", Pattern: PatternGitHubToken,
 		Location: LocationRequestBody, Identities: []string{"alice"},
 		Hits: 1, Statuses: []int{200}}
-	if got := unknown.Detail(); !strings.Contains(got, "inventoried quiet") {
+	if got := unknown.Detail(); !strings.Contains(got, "unknown") {
 		t.Fatalf("default detail = %q", got)
 	}
 	if rank("not_a_verdict") != 8 {

@@ -153,8 +153,11 @@ func (e Entry) Detail() string {
 	case VerdictRefused:
 		return fmt.Sprintf("%s: sensitive file (%s)%s refused every recorded attempt (%s) — consistent with the file being denied or gated",
 			subject, e.Kind, lower, joinStatuses(e.Statuses))
-	default:
+	case VerdictInconclusive:
 		return fmt.Sprintf("%s: sensitive file (%s)%s showed no 2xx serve and not only 401/403 refusals in the recordings (statuses %s) — cannot be judged from the recording alone",
+			subject, e.Kind, lower, joinStatuses(e.Statuses))
+	default:
+		return fmt.Sprintf("%s: sensitive file (%s)%s unknown shape (statuses %s) could not be judged from the recording",
 			subject, e.Kind, lower, joinStatuses(e.Statuses))
 	}
 }
@@ -184,7 +187,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := ""
+		if fields := strings.Fields(ex.Method); len(fields) > 0 {
+			method = strings.ToUpper(fields[0])
+		}
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
+		if method == "" {
+			continue
+		}
 		endpoint := endpointTemplate(parsed, segments)
 		key := method + "\x00" + endpoint + "\x00" + kind
 		agg, ok := groups[key]
@@ -197,7 +212,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		if label := strings.Fields(ex.IdentityLabel); len(label) > 0 {
+			agg.identities[label[0]] = true
+		}
 		agg.statuses[ex.Status] = true
 		if ex.Status >= 200 && ex.Status < 300 {
 			agg.served = true
@@ -302,7 +319,27 @@ func decodedSegments(parsed *url.URL) []string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
+		seg = strings.ReplaceAll(seg, "\\", "/")
 		for _, part := range strings.Split(seg, "/") {
+			if i := strings.Index(part, ";"); i >= 0 {
+				part = part[:i]
+			}
+			if i := strings.Index(part, "::$"); i >= 0 {
+				part = part[:i]
+			}
+			if i := strings.Index(part, "\x00"); i >= 0 {
+				part = part[:i]
+			}
+			part = strings.TrimSpace(part)
+			if part == "." {
+				continue
+			}
+			if part == ".." {
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+				continue
+			}
 			if part != "" {
 				segments = append(segments, part)
 			}
@@ -333,7 +370,14 @@ func fileKind(segments []string) (string, bool) {
 	// A backup/archive suffix on a named file keeps the
 	// named kind; strip one suffix and classify the core,
 	// remembering the suffix for the generic backup kind.
-	core, suffixed := stripSuffix(base)
+	core, suffixed := base, false
+	for {
+		next, ok := stripSuffix(core)
+		if !ok {
+			break
+		}
+		core, suffixed = next, true
+	}
 	if kind, ok := namedKind(parent, core); ok {
 		return kind, true
 	}
@@ -347,7 +391,14 @@ func fileKind(segments []string) (string, bool) {
 // or public half meant to be shared, including under a
 // backup/archive suffix (.env.example.bak).
 func isShareable(base string) bool {
-	core, _ := stripSuffix(base)
+	core := base
+	for {
+		next, ok := stripSuffix(core)
+		if !ok {
+			break
+		}
+		core = next
+	}
 	if core == "id_rsa.pub" || core == "wp-config-sample.php" {
 		return true
 	}
@@ -376,12 +427,18 @@ func stripSuffix(base string) (string, bool) {
 }
 
 func hasBackupSuffix(base string) bool {
-	for _, suffix := range backupSuffixes {
-		if strings.HasSuffix(base, suffix) && len(base) > len(suffix) {
-			return true
+	for {
+		next, ok := stripSuffix(base)
+		if !ok {
+			return false
 		}
+		for _, suffix := range backupSuffixes {
+			if strings.HasSuffix(base, suffix) {
+				return true
+			}
+		}
+		base = next
 	}
-	return false
 }
 
 // namedKind classifies a lowercased file name (backup or
@@ -393,18 +450,20 @@ func namedKind(parent, base string) (string, bool) {
 		return KindGit, true
 	case parent == ".aws" && base == "credentials":
 		return KindAWSCredentials, true
-	case base == ".env" || strings.HasPrefix(base, ".env."):
+	case base == ".env" || strings.HasPrefix(base, ".env.") || base == ".envrc":
 		return KindDotEnv, true
 	case base == "backup.sql" || base == "dump.sql":
 		return KindSQLDump, true
 	case base == "wp-config.php" || base == "config.php":
 		return KindPHPConfig, true
-	case base == "credentials" || base == "credentials.json":
+	case base == "credentials" || base == "credentials.json" || base == ".htpasswd":
 		return KindCredentials, true
-	case base == "private.key" || base == "id_rsa":
+	case base == "private.key" || base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa":
 		return KindPrivateKey, true
 	case base == "docker-compose.yml" || base == "docker-compose.yaml" ||
-		base == "compose.yml" || base == "compose.yaml":
+		base == "compose.yml" || base == "compose.yaml" ||
+		base == "docker-compose.override.yml" || base == "docker-compose.override.yaml" ||
+		base == "compose.override.yml" || base == "compose.override.yaml":
 		return KindDockerCompose, true
 	case lockfiles[base]:
 		return KindLockfile, true
@@ -413,7 +472,8 @@ func namedKind(parent, base string) (string, bool) {
 	case base == "web.config":
 		return KindWebConfig, true
 	case base == "appsettings.json" ||
-		(strings.HasPrefix(base, "appsettings.") && strings.HasSuffix(base, ".json")):
+		(strings.HasPrefix(base, "appsettings.") && strings.HasSuffix(base, ".json") &&
+			len(base) > len("appsettings..json")):
 		return KindAppSettings, true
 	}
 	return "", false
@@ -430,16 +490,24 @@ func namedKind(parent, base string) (string, bool) {
 func endpointTemplate(parsed *url.URL, segments []string) string {
 	parts := make([]string, 0, len(segments))
 	for _, seg := range segments {
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
-			parts = append(parts, "{id}")
-		} else if models.IsTokenPathSegment(seg) {
+		lower := strings.ToLower(seg)
+		switch {
+		case models.IsTokenPathSegment(seg) || tokenInName(lower):
 			parts = append(parts, "{redacted}")
-		} else {
-			parts = append(parts, url.PathEscape(seg))
+		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg):
+			parts = append(parts, "{id}")
+		default:
+			parts = append(parts, url.PathEscape(models.FoldPathSegment(seg)))
 		}
 	}
-	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + "/" + strings.Join(parts, "/")
+	host := strings.ToLower(parsed.Host)
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	return strings.ToLower(parsed.Scheme) + "://" + host + "/" + strings.Join(parts, "/")
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -458,4 +526,40 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || (strings.ContainsAny(seg, "_.") && hasLetter) {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
+}
+
+func tokenInName(lower string) bool {
+	for _, part := range strings.FieldsFunc(lower, func(r rune) bool { return r == '.' || r == '-' || r == '_' }) {
+		if len(part) >= 24 {
+			hex := true
+			for _, r := range part {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+					hex = false
+				}
+			}
+			if hex {
+				return true
+			}
+		}
+	}
+	return false
 }

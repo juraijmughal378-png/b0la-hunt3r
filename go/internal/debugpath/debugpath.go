@@ -176,7 +176,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := ""
+		if fields := strings.Fields(ex.Method); len(fields) > 0 {
+			method = strings.ToUpper(fields[0])
+		}
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
+		if method == "" {
+			continue
+		}
 		endpoint := endpointTemplate(parsed)
 		key := method + "\x00" + endpoint
 		agg, ok := groups[key]
@@ -189,7 +201,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		if fields := strings.Fields(ex.IdentityLabel); len(fields) > 0 {
+			agg.identities[fields[0]] = true
+		}
 		agg.statuses[ex.Status] = true
 		if ex.Status >= 200 && ex.Status < 300 {
 			agg.served = true
@@ -251,7 +265,13 @@ func onlyRefused(statuses []int) bool {
 // relative or malformed URLs and ordinary paths are
 // ignored.
 func parseDebugExchange(ex models.Exchange) (*url.URL, string, bool) {
-	parsed, err := url.Parse(ex.URL)
+	clean := strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(ex.URL))
+	parsed, err := url.Parse(clean)
 	if err != nil || parsed.Host == "" {
 		return nil, "", false
 	}
@@ -260,10 +280,7 @@ func parseDebugExchange(ex models.Exchange) (*url.URL, string, bool) {
 	default:
 		return nil, "", false
 	}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if seg == "" {
-			continue
-		}
+	for _, seg := range canonicalSegments(parsed) {
 		if kind, ok := segmentKind(seg); ok {
 			return parsed, kind, true
 		}
@@ -279,9 +296,6 @@ func parseDebugExchange(ex models.Exchange) (*url.URL, string, bool) {
 // the dotfiles (.env.local). Substrings never match, so
 // environmental, debugger and .gitignore stay ordinary.
 func segmentKind(segment string) (string, bool) {
-	if decoded, err := url.PathUnescape(segment); err == nil {
-		segment = decoded
-	}
 	segment = strings.ToLower(segment)
 	if debugSegments[segment] {
 		return segment, true
@@ -290,6 +304,9 @@ func segmentKind(segment string) (string, bool) {
 		if strings.HasPrefix(segment, dotfile+".") {
 			return dotfile, true
 		}
+	}
+	if segment == "swagger-ui" || strings.HasPrefix(segment, "swagger-ui.") {
+		return KindSwagger, true
 	}
 	if dot := strings.Index(segment, "."); dot > 0 {
 		if stem := segment[:dot]; debugSegments[stem] {
@@ -307,18 +324,21 @@ func segmentKind(segment string) (string, bool) {
 // of one endpoint group together.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if seg == "" {
-			continue
-		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+	for _, seg := range canonicalSegments(parsed) {
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
-	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + "/" + strings.Join(segments, "/")
+	host := strings.ToLower(parsed.Host)
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	return strings.ToLower(parsed.Scheme) + "://" + host + "/" + strings.Join(segments, "/")
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -337,4 +357,47 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func canonicalSegments(parsed *url.URL) []string {
+	out := []string{}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if seg == "" {
+			continue
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		seg = strings.ReplaceAll(seg, "\\", "/")
+		for _, part := range strings.Split(seg, "/") {
+			if i := strings.Index(part, ";"); i >= 0 {
+				part = part[:i]
+			}
+			part = strings.ToLower(strings.TrimSpace(part))
+			if part == "" || part == "." {
+				continue
+			}
+			if part == ".." {
+				if len(out) > 0 {
+					out = out[:len(out)-1]
+				}
+				continue
+			}
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func shortIDSegment(seg string) bool {
+	if strings.HasPrefix(seg, "-") && len(seg) > 1 {
+		return true
+	}
+	hex := len(seg) == 24
+	for _, r := range seg {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			hex = false
+		}
+	}
+	return hex
 }
