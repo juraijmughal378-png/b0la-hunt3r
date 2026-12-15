@@ -144,6 +144,22 @@
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
+//	plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>
+//	                           plant + read-back verify a canary object
+//	lab-recipes [--lab <name>]   lab canary-planting recipes
+//	evidence-index [--out <index.md>] <packs-dir>
+//	                           index + validate evidence packs
+//	mutate-plan --owner-id <id> --other-id <id> <export.json>
+//	                           draft ID-swap mutations (offline)
+//	draft-plan --owner <label> [--out <plan.json>] <export.json> [...]
+//	                           draft authz-matrix plan from recordings
+//	plan-lint <plan.json> [...]   offline authz-matrix plan lint
+//	matrix-report --owner <label> --as <label> --in <matrix.json>
+//	                           matrix JSON to client Markdown report
+//	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json>
+//	                           batch write/delete authorization matrix
+//	verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> --write-method <m> --write-url <url>
+//	                           write/delete BOLA state verification
 //	replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]
 //	                           cross-identity replay + oracle verdicts (Week 3)
 //	proof-contract <pack.json>     validate an evidence
@@ -744,6 +760,24 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdSignals(argv[1:], stdout, stderr)
 		case "replay":
 			return cmdReplay(argv[1:], stdout, stderr)
+		case "plant-canary":
+			return cmdPlantCanary(argv[1:], stdout, stderr)
+		case "verify-write":
+			return cmdVerifyWrite(argv[1:], stdout, stderr)
+		case "authz-matrix":
+			return cmdAuthzMatrix(argv[1:], stdout, stderr)
+		case "plan-lint":
+			return cmdPlanLint(argv[1:], stdout, stderr)
+		case "matrix-report":
+			return cmdMatrixReport(argv[1:], stdout, stderr)
+		case "draft-plan":
+			return cmdDraftPlan(argv[1:], stdout, stderr)
+		case "lab-recipes":
+			return cmdLabRecipes(argv[1:], stdout, stderr)
+		case "evidence-index":
+			return cmdEvidenceIndex(argv[1:], stdout, stderr)
+		case "mutate-plan":
+			return cmdMutatePlan(argv[1:], stdout, stderr)
 		case "proof-contract":
 			return cmdProofContract(argv[1:], stdout, stderr)
 		case "calibrate":
@@ -1070,6 +1104,15 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r lab-recipes [--lab <name>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--out <mutations.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json> [--json-out <file>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r api-cost <export.json> [...]")

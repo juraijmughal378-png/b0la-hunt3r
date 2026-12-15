@@ -23,8 +23,8 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	truth := "../../../labs/calibration/synthetic/synthetic-truth.json"
 	signalsFile := "../../../labs/calibration/synthetic/synthetic-signals.json"
 
-	// signals (text): 25 exchanges, 11 signals, 8 loud
-	// (captchaguard added 2 loud on 2026-12-13).
+	// signals (text): 25 exchanges, 15 signals, 8 loud
+	// (captchaguard added 2 loud on 2026-12-13; secondpath opaque-ID tracking added 2 quiet and redirect callback_url recognition added 2 quiet on 2026-12-15).
 	code, out, errOut := runCLI("signals", export)
 	if code != 0 {
 		t.Fatalf("signals exit=%d stderr=%s out=%s", code, errOut, out)
@@ -32,7 +32,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	for _, want := range []string{
 		"Unified signal roll-up",
 		"exchanges scanned: 25",
-		"11 signal(s), 8 loud",
+		"15 signal(s), 8 loud",
 		"chained_disclosure_served",
 		"signed_url_long_lived",
 		"signals are not findings",
@@ -42,7 +42,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 		}
 	}
 
-	// signals --json: schema_version 1, 11 entries,
+	// signals --json: schema_version 1, 15 entries,
 	// loud first, byte-identical to the committed
 	// synthetic snapshot the calibrate step scores.
 	code, out, errOut = runCLI("signals", "--json", export)
@@ -60,7 +60,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
 		t.Fatalf("decode signals JSON: %v\n%s", err, out)
 	}
-	if decoded.SchemaVersion != 1 || len(decoded.Signals) != 11 ||
+	if decoded.SchemaVersion != 1 || len(decoded.Signals) != 15 ||
 		!decoded.Signals[0].Loud {
 		t.Fatalf("signals JSON = %+v", decoded)
 	}
@@ -87,7 +87,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 			"# B0LA-HUNT3R access-control triage report",
 			"Signals are not findings",
 			"Exchanges scanned: 25",
-			"Signals: 11 (8 loud)",
+			"Signals: 15 (8 loud)",
 			"chained_disclosure_served",
 		},
 		htmlPath: {
@@ -126,7 +126,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 	}
 	for _, want := range []string{
 		"overall: TP 7, FP 0, FN 0, TN 5, precision 1.000, recall 1.000, F1 1.000",
-		"unlabelled signals: 4",
+		"unlabelled signals: 8",
 		"signals are not findings",
 	} {
 		if !strings.Contains(out, want) {
@@ -144,7 +144,7 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 		"Signals roll-up benchmark",
 		"iterations: 3",
 		"exchanges per iteration: 25",
-		"signals per iteration: 11 (8 loud)",
+		"signals per iteration: 15 (8 loud)",
 		"per exchange: ",
 		"Signals are not findings",
 	} {
@@ -208,7 +208,8 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 // crAPI (1 pageable, 19 piileak); loud stays 7. The
 // count grew to 56 on 2026-12-12: raceguard joined the
 // roll-up and added 2 quiet coupon-surface signals on
-// crAPI; loud stays 7.
+// crAPI; loud stays 7. Grew to 58 on 2026-12-15:
+// secondpath opaque-ID tracking added 2.
 func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	exports := []string{
 		"../../../labs/recordings/crapi-alice.har.json",
@@ -219,7 +220,7 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("signals exit=%d stderr=%s", code, errOut)
 	}
-	if !strings.Contains(out, "56 signal(s), 7 loud") {
+	if !strings.Contains(out, "58 signal(s), 7 loud") {
 		t.Fatalf("text roll-up changed:\\n%s", out)
 	}
 	code, jsonOut, errOut := runCLI(append([]string{"signals", "--json"}, exports...)...)
@@ -236,8 +237,8 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
 		t.Fatalf("decode signals JSON: %v\\n%s", err, jsonOut)
 	}
-	if len(decoded.Signals) != 56 {
-		t.Fatalf("JSON holds %d signals, text lists 56", len(decoded.Signals))
+	if len(decoded.Signals) != 58 {
+		t.Fatalf("JSON holds %d signals, text lists 58", len(decoded.Signals))
 	}
 	secondpath, loud := 0, 0
 	for _, s := range decoded.Signals {
@@ -248,8 +249,8 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 			loud++
 		}
 	}
-	if secondpath != 11 || loud != 7 {
-		t.Fatalf("secondpath=%d loud=%d, want 11 and 7", secondpath, loud)
+	if secondpath != 13 || loud != 7 {
+		t.Fatalf("secondpath=%d loud=%d, want 13 and 7", secondpath, loud)
 	}
 }
 

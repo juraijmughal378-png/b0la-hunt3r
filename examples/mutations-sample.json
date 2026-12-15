@@ -1,0 +1,10 @@
+{
+  "mutations": [
+    {
+      "kind": "path",
+      "method": "GET",
+      "url": "http://127.0.0.1:3000/api/things/43",
+      "description": "swap owner ID in path segment 3"
+    }
+  ]
+}
