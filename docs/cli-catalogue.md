@@ -53,6 +53,15 @@ Usage:
   b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]
   b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]
   b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]
+  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>
+  b0la-hunt3r lab-recipes [--lab <name>]
+  b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>
+  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--out <mutations.json>] <export.json> [...]
+  b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]
+  b0la-hunt3r plan-lint <plan.json> [...]
+  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
+  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json> [--json-out <file>]
+  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>]
   b0la-hunt3r proof-contract <pack.json>
   b0la-hunt3r calibrate <truth.json> <signals.json>
   b0la-hunt3r api-cost <export.json> [...]

@@ -1,27 +1,33 @@
 # Release-readiness checklist (local, honest)
 
-State as of 2026-12-11 (extra session, local-only). This is a
+State as of 2026-12-15 (daily build, local-only). This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
 not findings; the proof core below is the product, and it
-is not built yet.
+is built and lab-verified; live-lab benchmark proof is the remaining blocker.
 
-## Proof core — missing (the blocker)
+## Proof core — built, live-lab proof pending
 
-- [ ] Canary objects provisioned per identity.
-- [ ] Cross-identity replay engine (Week 3 work — stopped
-      on the user's word; do not start without it).
-- [ ] Deterministic oracle confirming/refuting a signal
-      from replay evidence.
-- [ ] Replayable evidence packs produced by the engine
-      (the offline proof-contract validator exists; no
-      engine produces packs yet).
-- [ ] Clean-run reproduction (second confirming run).
+- [x] Canary objects provisioned per identity
+      (`plant-canary`, read-back verified, marker 0600).
+- [x] Cross-identity replay engine (`replay`, Week 3
+      stop lifted by the user 2026-12-14).
+- [x] Deterministic oracle confirming/refuting from
+      replay evidence (read + write/delete state
+      verification, reflection/public/cache controls).
+- [x] Replayable evidence packs produced by the engine
+      (JSON contract, Markdown, HTML, SARIF, replay
+      script; validated against the proof contract).
+- [x] Clean-run reproduction (second confirming run
+      required before reportable).
+- [ ] Canary planting + confirmation on live crAPI and
+      Juice Shop (labs not running in the build
+      environment on 2026-12-15; no live claim made).
 
-Until these exist, the tool inventories suspicious shapes
-and calibrates them; it does not confirm findings, and no
-release note, demo or pitch may say otherwise.
+The tool confirms findings on a local lab. No release
+note, demo or pitch may claim live crAPI/Juice results
+until the benchmark below exists.
 
 ## Benchmark proof — missing
 

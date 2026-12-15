@@ -1294,7 +1294,7 @@ authenticated scoping. Research note:
   (4 asymmetries across the collection + item templates) and a
   CLI test on a synthetic spec.
 - No replay, no canary, no live write traffic: this is analysis
-  over the spec alone. Week 3 stays stopped.
+  over the spec alone. Week 3 stop lifted by the user 2026-12-14; canary/replay/oracle/evidence built and pushed the same day, write/delete state verification added in an extra session (library-level, CLI wiring pending).
 
 ### `internal/xloc` — identifier-conflict inventory (Go-first, extra, built 2026-12-07)
 
@@ -1338,7 +1338,7 @@ note: `goals/crossaccount-verification-first-bola-agent/hidden_files/research/ac
   ~3.76 ms per 400 exchanges (~9.4 µs each) — the inventory is
   effectively free next to a recording run.
 - No replay, no canary, no live traffic: analysis over
-  recordings alone. Week 3 stays stopped.
+  recordings alone. Week 3 stop lifted by the user 2026-12-14; canary/replay/oracle/evidence built and pushed the same day, write/delete state verification added in an extra session (library-level, CLI wiring pending).
 
 ### `internal/existoracle` — existence-oracle analysis over recordings (Go-first, extra, built 2026-12-07 evening)
 
@@ -2817,3 +2817,194 @@ Calibration wave4/5/6 each TP 13 / FP 0 / FN 0 / TN 13;
 labs unchanged. Go suite 4014 tests, 170 CLI, 99.1%
 over 180 packages, race clean, fuzz PASS (45s × 39 new
 packages; 90s signals/calibrate). Local only.
+
+## 2026-12-15 — Write/delete CLI wiring + authorization matrix
+
+Yesterday's state-verification library is now operator-
+facing: `plant-canary` (172nd CLI: owner creates the
+canary object, read-back verifies the marker, marker
+file 0600 written only after verification, hash-only
+output), `verify-write` (173rd: one cross-identity
+write/delete judged by owner read-back; second clean
+run required before reportable; delete without restore
+is a candidate, exit 3; evidence pack on reportable),
+and `authz-matrix` (174th: a plan file of checks run
+into one authorization matrix table + JSON, so the
+patched-read/forgotten-write partial fix is visible at
+a glance). The `replay` command also gained the
+cache-leak control in the CLI (fresh-conditions replay
+must still confirm, else `cache_leak` INCONCLUSIVE).
+Evidence packs are class-aware: titles say deleted /
+modified / transitioned state of, remediation carries
+the data-layer scoped-lookup + 404 + two-user-test fix,
+and the replay script warns before re-running a
+destructive write. Bug fixed: the replay engine never
+captured response headers into the exchange, so the
+oracle's ETag snapshot was always empty; allowlisted
+ETag/Last-Modified/Content-Type are now captured,
+Set-Cookie never. Live crAPI/Juice planting is still
+open: the labs were not running in this environment
+(no docker/podman), so no live-lab claim is made.
+
+Hardening findings 2026-12-15 (fixed same day unless
+noted): private-value oracle branch ignored negative/
+unauthenticated controls (fixed); scope guard accepted
+non-http schemes, userinfo, out-of-range ports and
+case-sensitive allowlist entries (fixed); differ masked
+canary hex tails in free text and ID-array elements
+(fixed); identities label whitespace normalised;
+Identity/Credentials gained redacted String(). Known
+open gap: access-matrix collection/list-endpoint leak
+for detail-learned objects classifies inconclusive
+(family mismatch api/things#id vs api/things/{id}) —
+conservative, never a false violation; fix needs a
+family-bridging decision. Proof-contract marker hash
+is form-checked only; a hex-preserving tamper is
+undetectable without a reference hash.
+
+Hardening wave 2, 2026-12-15 (all fixed same day):
+recorder followed out-of-scope redirects with the
+identity's auth (now scope-checked per hop); report
+Markdown subjects/details were unescaped (hostile
+target could forge headings/loud markers) and HTML
+lacked dark mode; SARIF signal subjects passed through
+unredacted; jsonx accepted trailing data, duplicated
+keys and unbounded nesting (1000 cap); exposure missed
+private_key/credit_card/card_number spellings;
+idanalysis empty family had no kind; chainleak leaked
+separator-ID values, treated valid/hybrid/android as ID
+fields, sorted non-deterministically and missed
+negative IDs; grants counted ID-prefix delivery,
+refused revocations and missed uppercase ID keys;
+shadow leaked opaque IDs and HasObjectID was
+hit-order-dependent; workflow labelled 500-only
+transitions refused-only (new transition_inconclusive
+verdict); ratelimit printed secrets in sensitive
+segments, split encoded spellings and shared slices;
+bulk missed bare-array bodies, $ref ids properties and
+was non-deterministic on map iteration; hpp/raceguard
+leaked opaque IDs (raceguard also shared slices, hpp
+method case and JSON type-differing duplicates);
+GraphQL manufactured crosses (absent root served by
+sibling data, IDs attributed to every root, valid/grid
+variable names, float64 ID collision, batch drop,
+sensitive-without-presence, fragment/multi-operation
+and persisted-GET gaps); adminpath/secondpath opaque
+IDs — fixed centrally in models.FoldPathSegment
+(opaque/separator IDs fold to {id} everywhere) plus
+secondpath camelCase keys, UUID-case families, sorted
+query refs and bare-array bulk; specsecurity labelled
+malformed/optional security as secured; piileak missed
+non-string sensitive fields and prefixed names;
+fieldvis missed x-api-key and empty-key differs was
+map-order-dependent. Synthetic calibration snapshot
+regenerated: 13 signals (secondpath now tracks opaque
+IDs), 8 loud, unlabelled 6.
+
+Hardening wave 3, 2026-12-15 (continued): `mutate-plan`
+landed as the 180th CLI (offline ID-swap mutation plans
+from recordings, deduplicated). Methodmix, csrfguard and
+redirect hardening fixes: method whitespace/control
+sanitising and empty-method skip; per-host grouping in
+all three (a verdict/posture never leaks across hosts);
+unparseable URLs skipped instead of collapsing to root;
+dot-segment normalisation; matrix-parameter stripping;
+short-ID template folding; csrfguard low-risk paths no
+longer silence dangerous subpaths (/analytics/transfer
+is loud), infrastructure x-forwarded-* headers are not a
+CSRF defence, token-header spellings (xsrf-token,
+x-csrftoken, x-xsrf), referrer/sec-fetch-site recognised,
+SameSite case-insensitive; redirect classification now
+applies WHATWG tab/newline/C0 stripping, own-host
+protocol-relative/backslash values are same-host,
+trailing-dot/default-port host spellings normalise,
+304 is not a redirect, javascript:/data:/vbscript:
+values are a script-scheme external shape, form-encoded
+bodies and JSON string arrays are inventoried, and
+nextUrl/redirectTo/callbackUrl/returnPath parameters are
+recognised. `models.HasHeader` trims header names.
+
+Hardening wave 4, 2026-12-15: signedurl (empty signature
+is not signed, huge expiry clamps to long-lived,
+&amp;/JSON-escaped body URLs inventoried, canonical
+param grouping, host-spelling normalisation, method
+sanitising), massassign (camelCase/owner/tenant/
+superuser probe fields, legit-body field is
+inconclusive, lookup restricted to wrapper keys + first
+array element so audit echoes/siblings cannot confirm,
+found values and re-read URL tokens never printed,
+cross-origin re-read refused, ValuesEqual composite-safe
+and exact for large integers, blank/duplicate probes
+skipped, run marker 64-bit), oauth (identity/method
+normalising, host-spelling and case/dot/percent endpoint
+grouping, short/ObjectId/matrix template folding,
+WHATWG redirect_uri spellings categorised, inet_aton
+loopback recognised, post_logout_redirect_uri/
+redirect_url read, falsy/echoed code_challenge does not
+suppress PKCE signal, 304 not served, semicolon query
+separator accepted).
+
+Hardening wave 5, 2026-12-15: upload (executable
+extension variants php5/phar/jspx/ashx/cfm/html/svgz…,
+null-byte/ADS/semicolon/dot-segment filename tricks,
+traversal variants ..;/, drive-relative, ~/, overlong
+UTF-8 slash, JSON filename field variants incl. arrays),
+websocket (identity normalising stops fabricated
+cross-identity, https/wss endpoint grouping, credential
+param variants + canonical names + empty values ignored,
+semicolon query, inet_aton loopback, Sec-WebSocket-Key/
+transport=websocket detection), ssrf (WHATWG/ideographic
+-dot value spellings, IPv6 metadata fd00:ec2::254,
+link-local zones, broadcast internal, external loose-IP
+URLs inventoried, hostname/avatar/image + protocol-
+relative under any name, semicolon separators, lenient
+body-field fallback, unparseable endpoints skipped).
+Synthetic calibration snapshot regenerated: 15 signals,
+8 loud, 8 unlabelled (redirect callback_url ×2 quiet);
+calibration still TP7 FP0 FN0 TN5.
+
+Hardening wave 6, 2026-12-15: hostinject (forwarded-host
+headers judged by presence, host-param variants,
+canonical param grouping, backslash userinfo),
+corspreflight (identity normalising stops fabricated
+multi-identity, origin-param variants + semicolon
+separators, trivial/substring origin values no longer
+count as reflected, escaped reflection counts, origin
+in path folded), jwtclaims (auth header/cookie spellings
+with parseable-token fallback, alg allowlist/normalised
+with no leak, HasExpiry only for positive NumericDate,
+huge numbers inventory via UseNumber, claim-name
+sanitising, authz/ID spelling variants, array/deep
+nesting, dotted dedupe, duplicate-label comparison,
+no panic on hand-built inventories, signature shape
+checked).
+
+Hardening wave 7, 2026-12-15: enumeration (identity
+normalising, per-host grouping, path-spelling grouping,
+short-ID/matrix folding, negative/.json/query ID walks),
+loginthrottle (login path variants, lockout phrase
+variants without unlocked/too-many-cooks false
+positives, Retry-After header, 400 invalid-credentials
+failures), recovery (segment spellings, token-param
+variants, empty token values ignored, semicolon/fragment
+tokens, array/form response tokens, short path values
+folded). Central opaque-ID rule refined: dotted
+qualified names (grpc.reflection.v1…) stay structure,
+23-hex segments fold, secondpath object IDs print as
+{redacted:hash} so distinct objects stay distinct
+without leaking values. crAPI roll-up now 58 signals
+(secondpath opaque tracking +2), 7 loud.
+
+Hardening wave 8, 2026-12-15: sensitivefile (matrix/
+ADS/null/backslash spellings, stacked backup suffixes,
+shareable templates under stacked suffixes stay quiet,
+id_ed25519/.envrc/.htpasswd/compose-override kinds,
+token-in-filename redacted), debugpath (canonical
+lower/dot/matrix/backslash segments, swagger-ui,
+ObjectId/negative folding, WHATWG whitespace),
+apikeyleak (identity normalising stops fabricated
+cross-identity, anonymous/own-echo precedence,
+error-response cross-identity, PEM hashed over body
+not header only, Slack xapp/xoxe, Stripe whsec,
+GitLab glrt, labelled-field variants and arrays,
+encoded spellings, glued/host key redaction).

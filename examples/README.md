@@ -365,3 +365,13 @@ alice's thing 42 content).
 - Any export above also feeds `bench` (offline signals
   roll-up timing), e.g.
   `b0la-hunt3r bench --iterations 20 examples/sample-export.json`.
+- `authz-matrix-plan.json` — example plan for
+  `authz-matrix` (2026-12-15): PUT/PATCH with restore
+  plus DELETE against one canary note. Replace the
+  object id and plant a canary first
+  (`docs/write-verification.md`).
+- `mutations-sample.json` — output of
+  `mutate-plan --owner-id 42 --other-id 43
+  examples/sample-export.json` (2026-12-15): one
+  deduplicated ID-swap mutation to replay as the other
+  identity; the oracle decides, the plan is not a finding.

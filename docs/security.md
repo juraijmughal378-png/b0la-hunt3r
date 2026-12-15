@@ -4,9 +4,12 @@ B0LA-HUNT3R handles other people's session material while
 testing whether a target protects data. This note states what
 the tool stores, what it refuses to store, and where the
 remaining risk sits. It describes the current tree
-(2026-12-10); the cross-identity replay engine (Week 3) and
-oracle (Week 4) are not built yet, and this model must be
-revisited before they land.
+(2026-12-15), including the cross-identity replay engine,
+deterministic oracle, write/delete state verification and
+evidence packs: markers and tokens are never printed (hashes
+only), marker files are 0600, writes require explicit
+opt-in plus a proven canary target, and scope allowlists are
+checked before any traffic.
 
 ## Assets and adversaries
 
@@ -96,13 +99,21 @@ revisited before they land.
   so lab traffic cannot be silently routed elsewhere.
 - Sessions are never mixed: one Recorder per identity, every
   exchange labelled with the identity that produced it.
-- There is no replay engine yet. When Week 3 builds one, the
-  `safety-policy` audit (destructive writes, non-idempotent
-  writes, secrets in URLs, scope escapes, credentials across
-  hosts) is the pre-flight gate, and a clean audit means "no
-  hazard visible in the recording", never "safe to replay
-  blindly" — header credential forwarding is observable only
-  as presence, by design.
+- The replay engine (Week 3, live) refuses before traffic:
+  out-of-scope hosts, same-identity replay, and state-changing
+  methods without the explicit `--allow-writes` opt-in.
+  Write/delete verification additionally refuses unless the
+  owner's pre-state proves the target is a canary object, and
+  a pre-state stability double-read blocks judging objects
+  mutated by background workers. The `safety-policy` audit
+  remains the offline pre-flight gate for recordings.
+- Canary markers are 128-bit secrets: stored only in the
+  marker file (mode 0600, written after read-back
+  verification), printed only as SHA-256, masked in traces,
+  evidence packs, SARIF and HTML reports. Recorded
+  idempotency/request-id/conditional headers are stripped
+  before replay so a server cannot treat the other
+  identity's replay as the owner's duplicate.
 
 ## Dependency / supply-chain note
 
@@ -128,6 +139,8 @@ revisited before they land.
    default recording stays header-free.
 3. Only allowlist hosts you own or hold written authorisation
    to test.
-4. Rotate any credential that `safety-policy` shows in a URL
+4. Treat marker files as secrets; a leaked marker lets
+   anyone forge canary proof.
+5. Rotate any credential that `safety-policy` shows in a URL
    or sent to multiple hosts — it has already been exposed
    to logs.

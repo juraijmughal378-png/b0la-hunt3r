@@ -158,8 +158,8 @@ Your timings will differ; the counts (9 exchanges, 3 signals,
 ## 6. Proof contract
 
 Validate an evidence pack against the offline proof contract
-(no replay is performed — the cross-identity replay engine is
-Week 3 work and deliberately not built yet):
+(no replay is performed by this command — use `replay` /
+`verify-write` for live cross-identity proof):
 
 ```sh
 /tmp/b0la-hunt3r proof-contract examples/proof-contract-example.json
@@ -359,6 +359,45 @@ cookie missing Secure, and a wrong-case __HOST- prefix
 prefixes case-sensitively, so the last one earns no
 protection at all. Cookie names and values are never
 recorded; only the prefix category and attribute flags.
+
+## 15. Proof core: plant, verify, matrix (2026-12-15)
+
+Signals are not findings. The proof core plants a
+canary object as the owner, then proves cross-identity
+access deterministically. Full guide:
+`docs/write-verification.md`.
+
+```sh
+b0la-hunt3r plant-canary --identities identities.yaml \
+  --owner alice --allow-writes \
+  --create-url http://127.0.0.1:8888/notes \
+  --create-body '{"body":"{{marker}}"}' \
+  --read-url 'http://127.0.0.1:8888/notes/{{id}}' \
+  --marker-file ./alice-canary.txt --out-export ./alice.json
+
+# Read-side proof from the planted export:
+b0la-hunt3r replay --identities identities.yaml \
+  --owner alice --as bob ./alice.json
+
+# Write/delete proof by owner read-back:
+b0la-hunt3r verify-write --identities identities.yaml \
+  --owner alice --as bob --allow-writes \
+  --marker-file ./alice-canary.txt \
+  --read-url http://127.0.0.1:8888/notes/42 \
+  --write-method DELETE \
+  --write-url http://127.0.0.1:8888/notes/42
+
+# Every method in one authorization matrix:
+b0la-hunt3r authz-matrix --identities identities.yaml \
+  --owner alice --as bob --allow-writes \
+  --marker-file ./alice-canary.txt \
+  --plan examples/authz-matrix-plan.json
+```
+
+What to look for: `REPORTABLE FINDING` only after a
+second clean run; a delete without restore is a
+`CANDIDATE` (exit 3) until re-planted and reproduced.
+Status codes alone never confirm.
 
 ## Where next
 

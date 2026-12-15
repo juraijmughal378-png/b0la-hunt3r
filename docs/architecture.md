@@ -7,19 +7,21 @@ access matrix, a large set of offline signal inventories
 over the recordings, a unified signals roll-up with
 reports, calibration against labelled lab cases, an
 offline safety-policy audit, a proof-contract validator
-for evidence packs, and a benchmark harness. The
-canary + cross-identity replay engine, deterministic
-oracle and replayable evidence packs are the designed
-proof core and are **not built yet** — nothing in this
-document should be read as claiming them.
+for evidence packs, a benchmark harness, and the proof
+core: canary planting, cross-identity replay,
+write/delete state verification, the deterministic
+oracle and replayable evidence packs (built
+2026-12-14/15, verified on a local lab; live
+crAPI/Juice benchmark still pending).
 
 Signals are not findings. Every inventory emits
 suspicious shapes requiring verification; only the
-future oracle confirms a finding.
+oracle confirms a finding, and only after a second
+clean run.
 
 ## Command groups
 
-The binary's dispatch table has **131 named
+The binary's dispatch table has **180 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version`. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
@@ -48,7 +50,9 @@ output and `cli-catalogue.md` by
 | Calibration | 1 | `calibrate` |
 | Proof contract | 1 | `proof-contract` |
 | Bench | 1 | `bench` |
-| **Total** | **131** | |
+| Proof core (live, scope-guarded) | 4 | `plant-canary`, `replay`, `verify-write`, `authz-matrix` |
+| Proof-core offline tools | 6 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan` |
+| **Total** | **180** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).
@@ -74,9 +78,9 @@ flowchart LR
     SIG --> CAL[Calibration<br/>calibrate vs labelled<br/>lab truth]
     SIG --> BENCH[Bench<br/>roll-up timing]
     PACK[(Evidence pack)] --> PROOF[Proof-contract<br/>validator, offline]
-    CORE -.-> ORACLE[Deterministic oracle<br/>+ cross-identity replay<br/>NOT BUILT YET]
+    CORE --> ORACLE[Deterministic oracle<br/>+ cross-identity replay<br/>+ state verification]
     SIG -.-> ORACLE
-    ORACLE -.-> PACK
+    ORACLE --> PACK
 ```
 
 Reading the diagram:

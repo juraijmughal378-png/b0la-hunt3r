@@ -596,3 +596,18 @@ loud-only into the roll-up; all observe nothing on the
 saved lab recordings — honest negatives,
 calibration-verified (synthetic-20261214-wave6,
 TP 13 / FP 0 / FN 0 / TN 13).
+
+## Proof-core workflow (2026-12-15)
+
+Signals point; the proof core confirms. Operator flow:
+`draft-plan` (recordings → matrix plan draft) →
+`plan-lint` (offline plan check) → `plant-canary`
+(owner canary, read-back verified) → `replay`
+(read-side proof) and/or `authz-matrix` /
+`verify-write` (write/delete proof by owner read-back)
+→ evidence pack (`evidence-pack.json`, `report.md`,
+`report.html`, `report.sarif`, `replay.sh`) →
+`matrix-report` for the client summary. Reportable
+only after a second clean run; candidates and
+inconclusive results are labelled as such, never
+promoted. See `docs/write-verification.md`.

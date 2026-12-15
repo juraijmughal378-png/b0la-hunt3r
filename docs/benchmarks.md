@@ -141,3 +141,11 @@ the full roll-up — linear, no blow-up. Machine-local.
 ≈1.37 ms/exchange (56 signals, 7 loud); synthetic
 10,000-exchange export ≈1.156 ms/exchange through the
 full roll-up — linear, no blow-up. Machine-local.
+
+2026-12-15 proof-core micro-benchmarks (176 CLI):
+`BenchmarkCanonicalHash` on a 4 KiB object body
+≈64 µs/op; `BenchmarkJudgeWrite` ≈0.71 µs/op — the
+oracle is never the bottleneck; network round-trips
+and the 250 ms replay rate limiter are. Matrix checks
+report per-check `duration_ms`; `--workers` parallelises
+across separate canary objects. Machine-local.

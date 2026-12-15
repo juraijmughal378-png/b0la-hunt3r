@@ -7,7 +7,7 @@ and quickstart, then:
 
 - [Architecture](architecture.md) — command groups,
   data flow from recordings to signals to reports, and
-  what is deliberately not built yet.
+  the proof core (canary, replay, oracle, evidence).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline end-to-end
@@ -52,3 +52,5 @@ and quickstart, then:
 - [Strix — study notes](strix-study.md) — the
   general-purpose AI pentesting agent.
 - [CHANGELOG.md](../CHANGELOG.md) — dated build history.
+- [Write/delete BOLA verification](write-verification.md) — plant-canary, verify-write and authz-matrix operator guide.
+- [Demo script](demo-script.md) — five-minute local-lab proof-core demo, honestly labelled.
