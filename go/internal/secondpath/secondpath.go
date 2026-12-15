@@ -58,10 +58,13 @@
 package secondpath
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -96,7 +99,31 @@ const (
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) ||
+		models.IsOpaqueIDSegment(segment)
+}
+
+// normID folds UUID case: one object, two spellings.
+func normID(id string) string {
+	if uuidRe.MatchString(id) {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
+// isIDKey / isIDsKey accept snake_case and camelCase
+// boundaries: id, document_id, documentId, ids,
+// document_ids, documentIds. "valid" is not an ID key.
+func isIDKey(key string) bool {
+	lowered := strings.ToLower(key)
+	return lowered == "id" || strings.HasSuffix(lowered, "_id") ||
+		strings.HasSuffix(key, "Id") && len(key) > 2
+}
+
+func isIDsKey(key string) bool {
+	lowered := strings.ToLower(key)
+	return lowered == "ids" || strings.HasSuffix(lowered, "_ids") ||
+		strings.HasSuffix(key, "Ids") && len(key) > 3
 }
 
 // pathSegments returns the URL path segments of an exchange.
@@ -190,6 +217,12 @@ func hintOf(key string) string {
 	if strings.HasSuffix(lowered, "_ids") {
 		return singularise(strings.TrimSuffix(lowered, "_ids"))
 	}
+	if strings.HasSuffix(key, "Ids") && len(key) > 3 {
+		return singularise(strings.ToLower(key[:len(key)-3]))
+	}
+	if strings.HasSuffix(key, "Id") && len(key) > 2 {
+		return singularise(strings.ToLower(key[:len(key)-2]))
+	}
 	return ""
 }
 
@@ -214,12 +247,13 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 		if i > 0 {
 			collection = segments[i-1]
 		}
-		key := seg + "\x00" + collection
+		id := normID(seg)
+		key := id + "\x00" + collection
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		out = append(out, objectRef{id: seg, collection: collection})
+		out = append(out, objectRef{id: id, collection: collection})
 	}
 	return out
 }
@@ -263,6 +297,7 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		if id == "" {
 			return
 		}
+		id = normID(id)
 		key := id + "\x00" + collection
 		if seen[key] {
 			return
@@ -271,12 +306,17 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		out = append(out, objectRef{id: id, collection: collection, hint: hint})
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
-		for key, values := range parsed.Query() {
-			lowered := strings.ToLower(key)
-			if lowered != "id" && !strings.HasSuffix(lowered, "_id") {
+		query := parsed.Query()
+		keys := make([]string, 0, len(query))
+		for key := range query {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if !isIDKey(key) {
 				continue
 			}
-			for _, v := range values {
+			for _, v := range query[key] {
 				add(v, hintOf(key))
 			}
 		}
@@ -305,6 +345,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 		if id == "" {
 			return
 		}
+		id = normID(id)
 		key := id + "\x00" + collection
 		if seen[key] {
 			return
@@ -316,8 +357,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 	case *jsonx.Object:
 		for _, key := range v.Keys {
 			item := v.Values[key]
-			lowered := strings.ToLower(key)
-			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+			if isIDKey(key) {
 				if s, ok := idString(item); ok {
 					add(s, hintOf(key))
 				}
@@ -326,7 +366,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 			// {"ids": [123, 124]} touches 123 and 124. Without
 			// this, a bulk call would never join the family of
 			// the objects it acts on.
-			if lowered == "ids" || strings.HasSuffix(lowered, "_ids") {
+			if isIDsKey(key) {
 				if arr, ok := item.([]any); ok {
 					for _, elem := range arr {
 						if s, ok := idString(elem); ok {
@@ -339,6 +379,9 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 		}
 	case []any:
 		for _, item := range v {
+			if s, ok := idString(item); ok {
+				add(s, "")
+			}
 			collectBodyIDs(item, collection, out, seen)
 		}
 	case string:
@@ -377,6 +420,14 @@ func batchSize(body string) int {
 		return 0
 	}
 	best := 0
+	if arr, ok := parsed.([]any); ok {
+		if n := idArrayLen(arr, "ids"); n > best {
+			best = n
+		}
+		if n := idArrayLen(arr, ""); n > best {
+			best = n
+		}
+	}
 	var walk func(value any)
 	walk = func(value any) {
 		switch v := value.(type) {
@@ -482,6 +533,7 @@ type SecondPath struct {
 
 // Detail explains the second path in one sentence.
 func (p SecondPath) Detail(objectID string) string {
+	objectID = displayObjectID(objectID)
 	switch p.Kind {
 	case KindBulk:
 		detail := fmt.Sprintf("bulk %s reaches object %s with up to %d IDs in one request", p.Template, objectID, p.MaxBatch)
@@ -525,6 +577,7 @@ type Family struct {
 
 // Detail summarises the family in one sentence.
 func (f Family) Detail() string {
+	f.ObjectID = displayObjectID(f.ObjectID)
 	switch f.Verdict {
 	case VerdictChecked:
 		return fmt.Sprintf("object %s is reachable through %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, len(f.Paths)+1, f.Primary)
@@ -779,4 +832,14 @@ func pathTemplateFromMethodTemplate(tmpl string) string {
 		return tmpl[idx+1:]
 	}
 	return tmpl
+}
+
+// displayObjectID never prints a token-shaped or long
+// opaque identifier value.
+func displayObjectID(id string) string {
+	if models.IsTokenPathSegment(id) || len(id) > 24 {
+		sum := sha256.Sum256([]byte(id))
+		return "{redacted:" + hex.EncodeToString(sum[:4]) + "}"
+	}
+	return id
 }

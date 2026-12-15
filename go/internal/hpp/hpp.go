@@ -247,13 +247,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(e.URL)
 		for _, o := range obs {
-			sk := shapeKey{e.Method, template, o.param, o.source}
+			method := strings.ToUpper(e.Method)
+			sk := shapeKey{method, template, o.param, o.source}
 			if isServed {
 				verdict, loud := verdictFor(o)
-				k := key{e.Method, template, verdict, o.param, o.source}
+				k := key{method, template, verdict, o.param, o.source}
 				en, ok := served[k]
 				if !ok {
-					en = &Entry{Template: template, Method: e.Method,
+					en = &Entry{Template: template, Method: method,
 						Verdict: verdict, Loud: loud, Param: o.param, Source: o.source}
 					served[k] = en
 				}
@@ -262,7 +263,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			} else {
 				en, ok := refused[sk]
 				if !ok {
-					en = &Entry{Template: template, Method: e.Method,
+					en = &Entry{Template: template, Method: method,
 						Verdict: VerdictRefusedOnly, Param: o.param, Source: o.source}
 					refused[sk] = en
 				}
@@ -375,7 +376,14 @@ func observations(e models.Exchange) []observation {
 		if !ok || !body.comparable[name] {
 			continue
 		}
-		all := append(append([]string{}, query.values[name]...), bodyVals...)
+		all := []string{}
+		for _, qv := range query.values[name] {
+			if bodySource == SourceJSON {
+				qv = "s:" + qv
+			}
+			all = append(all, qv)
+		}
+		all = append(all, bodyVals...)
 		if !allEqual(all) {
 			out = append(out, observation{
 				param: name, source: SourceQueryBody,
@@ -685,13 +693,13 @@ func (s *jsonScanner) parseValue(depth int) (string, bool, bool) {
 	switch c := s.s[s.i]; {
 	case c == '"':
 		v, ok := s.parseString()
-		return v, true, ok
+		return "s:" + v, true, ok
 	case c == '{' || c == '[':
 		start := s.i
 		if !s.skipComposite(depth) {
 			return "", false, false
 		}
-		return normalizeRaw(s.s[start:s.i]), false, true
+		return "c:" + normalizeRaw(s.s[start:s.i]), false, true
 	case c == 't':
 		return s.parseLiteral("true")
 	case c == 'f':
@@ -706,7 +714,7 @@ func (s *jsonScanner) parseValue(depth int) (string, bool, bool) {
 func (s *jsonScanner) parseLiteral(word string) (string, bool, bool) {
 	if strings.HasPrefix(s.s[s.i:], word) {
 		s.i += len(word)
-		return word, true, true
+		return "l:" + word, true, true
 	}
 	return "", false, false
 }
@@ -750,7 +758,7 @@ func (s *jsonScanner) parseNumber() (string, bool, bool) {
 			s.i++
 		}
 	}
-	return s.s[start:s.i], true, true
+	return "n:" + s.s[start:s.i], true, true
 }
 
 // skipComposite skips a nested object or array,
@@ -838,7 +846,9 @@ func templateOf(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if models.IsTokenPathSegment(seg) {
+			segments = append(segments, "{redacted}")
+		} else if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -851,7 +861,7 @@ func templateOf(rawURL string) string {
 // object identifier: a UUID, a 24-hex ObjectId, or a
 // plain number. Token-shaped segments are not IDs.
 func isIDShaped(seg string) bool {
-	return uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg)
+	return uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || models.IsOpaqueIDSegment(seg)
 }
 
 var (

@@ -51,17 +51,17 @@ func SecuritySchemes(spec map[string]any) map[string]string {
 			described[name] = "undeclared type"
 			continue
 		}
-		kind := pythonStr(def["type"], "unknown")
+		kind := pythonStrPresent(def, "type", "unknown")
 		switch kind {
 		case "http":
-			detail := pythonStr(def["scheme"], "")
+			detail := pythonStrPresent(def, "scheme", "")
 			if bearerFormat, ok := def["bearerFormat"]; ok && truthy(bearerFormat) {
 				detail += fmt.Sprintf(" (%v)", bearerFormat)
 			}
 			described[name] = strings.TrimRight("http/"+detail, "/")
 		case "apiKey":
 			described[name] = fmt.Sprintf("apiKey %s %s",
-				pythonStr(def["in"], "?"), pythonStr(def["name"], "?"))
+				pythonStrPresent(def, "in", "?"), pythonStrPresent(def, "name", "?"))
 		default:
 			described[name] = kind
 		}
@@ -72,6 +72,19 @@ func SecuritySchemes(spec map[string]any) map[string]string {
 // pythonStr renders a spec value the way Python's str() does for
 // the scalar shapes a spec carries; missing (or nil) means the
 // default.
+// pythonStrPresent distinguishes a missing key (default)
+// from a present null (Python str(None) == "None").
+func pythonStrPresent(def map[string]any, key, fallback string) string {
+	value, present := def[key]
+	if !present {
+		return fallback
+	}
+	if value == nil {
+		return "None"
+	}
+	return pythonStr(value, fallback)
+}
+
 func pythonStr(value any, def string) string {
 	if value == nil {
 		return def
@@ -102,7 +115,8 @@ func truthy(value any) bool {
 	case string:
 		return v != ""
 	case json.Number:
-		return v.String() != "0"
+		f, err := v.Float64()
+		return err != nil || f != 0
 	case []any:
 		return len(v) > 0
 	case map[string]any:
@@ -155,9 +169,20 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 			if requirement, present := details["security"]; present {
 				if reqList, isList := requirement.([]any); isList && len(reqList) == 0 {
 					state, schemes = "public", []string{}
-				} else {
-					state = "secured"
+				} else if isList {
 					schemes = requirementSchemes(requirement)
+					if len(schemes) == 0 {
+						// [{}] is OpenAPI optional auth;
+						// a list naming no scheme is not
+						// plain secured.
+						state = "optional"
+					} else {
+						state = "secured"
+					}
+				} else {
+					// Malformed security (null, string,
+					// map, number) declares nothing.
+					state, schemes = "undeclared", []string{}
 				}
 			} else if hasGlobal {
 				state = "global"

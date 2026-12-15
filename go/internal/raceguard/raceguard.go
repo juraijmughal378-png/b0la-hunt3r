@@ -300,7 +300,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// refused-only evidence. A group of 3xx/5xx
 			// hits says nothing about a guard.
 			if g.allRefused {
-				en := base
+				en := cloneEntry(base)
 				en.Verdict = VerdictRefusedOnly
 				out = append(out, en)
 			}
@@ -308,7 +308,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		loud := false
 		if g.maxDuplicates >= 2 {
-			en := base
+			en := cloneEntry(base)
 			en.Verdict = VerdictDuplicateSuccess
 			en.Loud = true
 			out = append(out, en)
@@ -317,14 +317,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Headers not captured on any served hit means
 		// the guard is unjudgeable, never absent.
 		if g.servedCaptured && !g.servedGuard {
-			en := base
+			en := cloneEntry(base)
 			en.Verdict = VerdictNoIdempotencyGuard
 			en.Loud = true
 			out = append(out, en)
 			loud = true
 		}
 		if !loud {
-			en := base
+			en := cloneEntry(base)
 			en.Verdict = VerdictUnguardedSurface
 			out = append(out, en)
 		}
@@ -397,7 +397,9 @@ func templateOf(path string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if models.IsTokenPathSegment(seg) {
+			segments = append(segments, "{redacted}")
+		} else if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -410,7 +412,7 @@ func templateOf(path string) string {
 // object identifier: a UUID, a 24-hex ObjectId, or a
 // plain number. Token-shaped segments are not IDs.
 func isIDShaped(seg string) bool {
-	return uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg)
+	return uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || models.IsOpaqueIDSegment(seg)
 }
 
 var (
@@ -435,4 +437,10 @@ func sortedInts(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func cloneEntry(e Entry) Entry {
+	e.Identities = append([]string{}, e.Identities...)
+	e.Statuses = append([]int{}, e.Statuses...)
+	return e
 }

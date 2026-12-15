@@ -81,7 +81,7 @@ const (
 // against the last path component.
 var sensitiveParts = []string{
 	"password", "passwd", "hash", "token", "secret",
-	"apikey", "api_key", "ssn", "role", "admin",
+	"apikey", "api_key", "api-key", "ssn", "role", "admin",
 	"internal", "private", "salary", "bank", "card",
 	"cvv", "otp", "session", "credential",
 }
@@ -233,6 +233,7 @@ func Analyze(exchanges []models.Exchange) []Template {
 		}
 		sensitive := map[string]bool{}
 		var reference string
+		haveReference := false
 		differs := false
 		for identity, set := range agg.byID {
 			fields := sortedKeys(set)
@@ -244,8 +245,9 @@ func Analyze(exchanges []models.Exchange) []Template {
 				}
 			}
 			joined := strings.Join(fields, "\x00")
-			if reference == "" {
+			if !haveReference {
 				reference = joined
+				haveReference = true
 			} else if joined != reference {
 				differs = true
 			}

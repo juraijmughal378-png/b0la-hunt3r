@@ -196,15 +196,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(e.URL)
 		nodes := 0
 		walk(v, 0, &nodes, func(field string, value string) {
-			norm := normaliseField(field)
 			switch {
-			case secretFields[norm]:
-				add(e.Method, template, VerdictSecretField, field, "", true, e)
-			case piiFields[norm]:
-				add(e.Method, template, VerdictPIIField, field, "", false, e)
+			case fieldMatches(field, secretFields):
+				add(strings.ToUpper(e.Method), template, VerdictSecretField, field, "", true, e)
+			case fieldMatches(field, piiFields):
+				add(strings.ToUpper(e.Method), template, VerdictPIIField, field, "", false, e)
 			default:
 				if shape, loud := valueShape(value); shape != "" {
-					add(e.Method, template, VerdictPIIValue, "", shape, loud, e)
+					add(strings.ToUpper(e.Method), template, VerdictPIIValue, "", shape, loud, e)
 				}
 			}
 		})
@@ -271,6 +270,10 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 		// Named container: recurse, keeping the field
 		// name for the strings inside it.
 		walkNamed(t, field, depth+1, nodes, fn)
+	default:
+		// Non-string scalar: field-name inventory still
+		// applies (isAdmin:true, salary:95000).
+		fn(field, "")
 	}
 }
 
@@ -436,6 +439,46 @@ func containsInt(list []int, want int) bool {
 	for _, n := range list {
 		if n == want {
 			return true
+		}
+	}
+	return false
+}
+
+// fieldMatches matches exact normalised names and
+// prefixed forms where a sensitive token is one split
+// part: user_password, dbPassword, userEmail.
+func fieldMatches(field string, set map[string]bool) bool {
+	if set[normaliseField(field)] {
+		return true
+	}
+	// Split on separators and camel humps.
+	parts := []string{}
+	var cur strings.Builder
+	runes := []rune(field)
+	for i, r := range runes {
+		if r == '_' || r == '-' || r == '.' {
+			if cur.Len() > 0 {
+				parts = append(parts, strings.ToLower(cur.String()))
+				cur.Reset()
+			}
+			continue
+		}
+		if r >= 'A' && r <= 'Z' && i > 0 && cur.Len() > 0 {
+			parts = append(parts, strings.ToLower(cur.String()))
+			cur.Reset()
+		}
+		cur.WriteRune(r)
+	}
+	if cur.Len() > 0 {
+		parts = append(parts, strings.ToLower(cur.String()))
+	}
+	for i := range parts {
+		joined := ""
+		for j := i; j < len(parts); j++ {
+			joined += parts[j]
+			if set[joined] {
+				return true
+			}
 		}
 	}
 	return false
