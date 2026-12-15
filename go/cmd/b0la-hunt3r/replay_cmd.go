@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -33,7 +34,7 @@ import (
 // methods only unless --allow-writes is given.
 func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r replay --identities <identities.yaml> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]"
-	var identitiesPath, ownerLabel, asLabel, outDir string
+	var identitiesPath, ownerLabel, asLabel, outDir, jsonOut string
 	var allowHosts []string
 	allowWrites := false
 	var exports []string
@@ -56,6 +57,8 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			asLabel, ok = next()
 		case "--out-dir":
 			outDir, ok = next()
+		case "--json-out":
+			jsonOut, ok = next()
 		case "--allow":
 			var v string
 			v, ok = next()
@@ -130,6 +133,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  recorded requests: %d  canaries registered: %d\n",
 		ownerLabel, asLabel, len(ownerExchanges), registry.Len())
 	confirmed, inconclusive, refused, skipped := 0, 0, 0, 0
+	var rows []matrixRow
 	for _, ex := range ownerExchanges {
 		judge := func(res replay.Result, negBody, unauthBody string) oracle.Decision {
 			return oracle.Judge(oracle.Input{
@@ -185,9 +189,26 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 				}
 				decision = oracle.ConfirmTwice(
 					judge(first, negBody, unauthBody), judge(second, negBody, unauthBody))
+				if decision.Reportable {
+					// Cache-leak control (Kimi review): a
+					// shared cache serving A's representation
+					// to B is a different bug from a missing
+					// ownership check. Fresh conditions must
+					// still confirm, else downgrade.
+					if fresh, err := engine.ReplayFresh(context.Background(), ex, *as); err == nil {
+						decision = oracle.ClassifyCache(decision, judge(fresh, negBody, unauthBody))
+					}
+				}
 			}
 		}
 		fmt.Fprintf(stdout, "  %s %s %s — %s\n", decision.Verdict, ex.Method, ex.URL, decision.Reason)
+		rows = append(rows, matrixRow{
+			Name: ex.Method + " " + ex.URL, Method: ex.Method,
+			Verdict: string(decision.Verdict), Class: string(decision.Class),
+			Reportable: decision.Reportable,
+			Candidate:  decision.Verdict == oracle.Confirmed && !decision.Reportable,
+			Detail:     decision.Reason,
+		})
 		switch {
 		case decision.Reportable:
 			confirmed++
@@ -215,6 +236,18 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "  reportable findings: %d  inconclusive: %d  not confirmed: %d  skipped: %d\n",
 		confirmed, inconclusive, refused, skipped)
+	if jsonOut != "" {
+		raw, err := json.MarshalIndent(rows, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		if err := os.WriteFile(jsonOut, append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write json-out: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "  replay JSON written to %s\n", jsonOut)
+	}
 	if confirmed > 0 {
 		return 1 // findings present: non-zero for CI gating
 	}
@@ -229,6 +262,12 @@ func writeEvidencePack(dir string, pack evidence.Pack) error {
 		"evidence-pack.json": pack.ContractJSON,
 		"report.md":          []byte(pack.Markdown),
 		"replay.sh":          []byte(pack.ReplayScript),
+	}
+	if pack.HTML != "" {
+		files["report.html"] = []byte(pack.HTML)
+	}
+	if sarifRaw, err := pack.SARIF(); err == nil {
+		files["report.sarif"] = sarifRaw
 	}
 	for name, data := range files {
 		mode := os.FileMode(0o644)

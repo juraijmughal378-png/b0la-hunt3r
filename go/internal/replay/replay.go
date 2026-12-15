@@ -161,7 +161,35 @@ type Trace struct {
 // identity B and captures the outcome. It refuses —
 // before any traffic — when B is A, the URL is out of
 // scope, or the method is state-changing without opt-in.
+// AllowsWrites reports whether the engine was opted
+// into state-changing replay. Orchestration layers must
+// check this before planning any write test.
+func (e *Engine) AllowsWrites() bool { return e.allowWrites }
+
+// ReplayFresh replays with cache-defeating conditions: a
+// unique cache-buster query parameter and no-cache
+// headers, so a shared cache cannot serve identity A's
+// representation to identity B. Comparing Replay vs
+// ReplayFresh separates cache leaks from missing
+// ownership checks (oracle.ClassifyCache).
+func (e *Engine) ReplayFresh(ctx context.Context, recorded models.Exchange, as models.Identity) (Result, error) {
+	fresh := recorded
+	sep := "?"
+	if strings.Contains(fresh.URL, "?") {
+		sep = "&"
+	}
+	fresh.URL = fresh.URL + sep + "b0la_cache_buster=" + fmt.Sprintf("%d", e.now().UnixNano())
+	return e.replay(ctx, fresh, as, map[string]string{
+		"Cache-Control": "no-cache, no-store",
+		"Pragma":        "no-cache",
+	})
+}
+
 func (e *Engine) Replay(ctx context.Context, recorded models.Exchange, as models.Identity) (Result, error) {
+	return e.replay(ctx, recorded, as, nil)
+}
+
+func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models.Identity, extraHeaders map[string]string) (Result, error) {
 	if as.Label == "" {
 		return Result{}, errors.New("replaying identity label is required")
 	}
@@ -195,12 +223,15 @@ func (e *Engine) Replay(ctx context.Context, recorded models.Exchange, as models
 	// into the replay; allowlisted non-auth values such
 	// as Content-Type are carried over.
 	for _, h := range recorded.RequestHeaders {
-		if h.Present && h.Value != "" && !authShaped(h.Name) {
+		if h.Present && h.Value != "" && !authShaped(h.Name) && !replayUnsafeHeader(h.Name) {
 			req.Header.Set(h.Name, h.Value)
 		}
 	}
 	for name, value := range as.AuthHeaders {
 		req.Header.Set(name, value)
+	}
+	for _, name := range sortedKeys(extraHeaders) {
+		req.Header.Set(name, extraHeaders[name])
 	}
 	for _, name := range sortedKeys(as.Cookies) {
 		req.AddCookie(&http.Cookie{Name: name, Value: as.Cookies[name]})
@@ -225,12 +256,13 @@ func (e *Engine) Replay(ctx context.Context, recorded models.Exchange, as models
 		res.TransportErr = err.Error()
 	}
 	res.Exchange = models.Exchange{
-		IdentityLabel: as.Label,
-		Method:        method,
-		URL:           recorded.URL,
-		Status:        resp.StatusCode,
-		RequestBody:   recorded.RequestBody,
-		ResponseBody:  string(respBody),
+		IdentityLabel:   as.Label,
+		Method:          method,
+		URL:             recorded.URL,
+		Status:          resp.StatusCode,
+		RequestBody:     recorded.RequestBody,
+		ResponseBody:    string(respBody),
+		ResponseHeaders: allowlistedResponseHeaders(resp.Header),
 	}
 	res.Trace = traceOf(req, resp.StatusCode, resp.Header, recorded.RequestBody, string(respBody))
 	return res, nil
@@ -266,6 +298,37 @@ func authShaped(name string) bool {
 	return strings.Contains(n, "token") || strings.Contains(n, "api-key") ||
 		strings.Contains(n, "apikey") || strings.Contains(n, "secret") ||
 		strings.Contains(n, "session") || strings.Contains(n, "auth")
+}
+
+// allowlistedResponseHeaders captures only the response
+// headers the oracle needs (ETag for state snapshots,
+// content type / last-modified for context). Everything
+// else — above all Set-Cookie — stays presence-only in
+// the trace and never enters the exchange.
+func allowlistedResponseHeaders(h http.Header) []models.HeaderRecord {
+	var out []models.HeaderRecord
+	for _, name := range []string{"ETag", "Last-Modified", "Content-Type"} {
+		if v := h.Get(name); v != "" {
+			out = append(out, models.HeaderRecord{Name: name, Present: true, Value: v})
+		}
+	}
+	return out
+}
+
+// replayUnsafeHeader names recorded headers that must
+// never be replayed verbatim: an idempotency key or
+// request ID from the owner's recording would make the
+// server treat B's replay as a duplicate of A's
+// request (cached response, no state change) and hide
+// a real write BOLA.
+func replayUnsafeHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "idempotency-key", "x-idempotency-key", "x-request-id",
+		"x-correlation-id", "if-match", "if-none-match",
+		"if-modified-since", "if-unmodified-since":
+		return true
+	}
+	return false
 }
 
 func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string) Trace {
