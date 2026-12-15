@@ -1,0 +1,437 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canaryfile"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidence"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/stateverify"
+)
+
+// This file wires the write/delete half of Week 3 into
+// the CLI (2026-12-15):
+//
+//   - plant-canary: the owner creates a canary object on
+//     an authorised lab target, read-back verifies the
+//     marker, and the marker is stored 0600 (only its
+//     hash is ever printed).
+//   - verify-write: state verification of a cross-
+//     identity write/delete against that canary object.
+//
+// Safety contract (same as the libraries): scope
+// allowlist (localhost default), explicit --allow-writes
+// opt-in for any state-changing traffic, canary objects
+// only as write targets, second clean run before a
+// finding is reportable, cleanup verified loudly.
+
+type flagSet struct {
+	values  map[string]string
+	bools   map[string]bool
+	allow   []string
+	usage   string
+	stderr  io.Writer
+	seenErr bool
+}
+
+// parseFlags parses --name value / --bool flags. Unknown
+// flags and positionals are usage errors.
+func parseFlags(argv []string, valueFlags, boolFlags []string, usage string, stderr io.Writer) (*flagSet, bool) {
+	fs := &flagSet{values: map[string]string{}, bools: map[string]bool{}, usage: usage, stderr: stderr}
+	valueOK := map[string]bool{}
+	for _, f := range valueFlags {
+		valueOK[f] = true
+	}
+	boolOK := map[string]bool{}
+	for _, f := range boolFlags {
+		boolOK[f] = true
+	}
+	for i := 0; i < len(argv); i++ {
+		name := argv[i]
+		switch {
+		case boolOK[name]:
+			fs.bools[name] = true
+		case valueOK[name]:
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return nil, false
+			}
+			i++
+			if name == "--allow" {
+				fs.allow = append(fs.allow, strings.Split(argv[i], ",")...)
+			} else {
+				fs.values[name] = argv[i]
+			}
+		default:
+			fmt.Fprintln(stderr, usage)
+			return nil, false
+		}
+	}
+	return fs, true
+}
+
+func (fs *flagSet) require(names ...string) bool {
+	for _, n := range names {
+		if fs.values[n] == "" {
+			fmt.Fprintln(fs.stderr, fs.usage)
+			return false
+		}
+	}
+	return true
+}
+
+func (fs *flagSet) engine(allowWrites bool) *replay.Engine {
+	sc := scope.DefaultScope()
+	for _, h := range fs.allow {
+		sc.AllowedHosts[strings.ToLower(strings.TrimSpace(h))] = true
+	}
+	return replay.NewEngine(replay.Options{Scope: sc, AllowStateChanging: allowWrites})
+}
+
+func loadIdentity(path, label string, stderr io.Writer) (*models.Identity, bool) {
+	ids, err := identities.LoadIdentities(path)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return nil, false
+	}
+	for i := range ids {
+		if ids[i].Label == label {
+			return &ids[i], true
+		}
+	}
+	fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", label, path)
+	return nil, false
+}
+
+func jsonExchange(label, method, url, body string) models.Exchange {
+	ex := models.Exchange{IdentityLabel: label, Method: method, URL: url, RequestBody: body}
+	if body != "" {
+		ex.RequestHeaders = []models.HeaderRecord{
+			{Name: "Content-Type", Present: true, Value: "application/json"},
+		}
+	}
+	return ex
+}
+
+// cmdPlantCanary creates the owner's canary object.
+// The create body (and optionally the create URL) must
+// contain {{marker}}; the read URL may contain {{id}},
+// filled from the create response's JSON "id" field.
+// The marker file is written only after the owner
+// read-back proves the marker is stored.
+func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--force]"
+	fs, ok := parseFlags(argv,
+		[]string{"--identities", "--owner", "--allow", "--create-method", "--create-url", "--create-body", "--read-url", "--marker-file", "--out-export"},
+		[]string{"--allow-writes", "--force"}, usage, stderr)
+	if !ok {
+		return 2
+	}
+	if !fs.require("--identities", "--owner", "--create-url", "--create-body", "--read-url", "--marker-file") {
+		return 2
+	}
+	if !fs.bools["--allow-writes"] {
+		fmt.Fprintln(stderr, "ERROR: planting creates an object; pass --allow-writes to opt in explicitly")
+		return 2
+	}
+	method := strings.ToUpper(fs.values["--create-method"])
+	if method == "" {
+		method = "POST"
+	}
+	if method != "POST" && method != "PUT" {
+		fmt.Fprintf(stderr, "ERROR: --create-method must be POST or PUT, got %q\n", method)
+		return 2
+	}
+	if !strings.Contains(fs.values["--create-body"], "{{marker}}") &&
+		!strings.Contains(fs.values["--create-url"], "{{marker}}") {
+		fmt.Fprintln(stderr, "ERROR: create body or URL must contain {{marker}} so the canary is planted")
+		return 2
+	}
+	if _, err := os.Stat(fs.values["--marker-file"]); err == nil && !fs.bools["--force"] {
+		fmt.Fprintf(stderr, "ERROR: marker file %s exists; refusing to overwrite (use --force)\n", fs.values["--marker-file"])
+		return 2
+	}
+	owner, ok := loadIdentity(fs.values["--identities"], fs.values["--owner"], stderr)
+	if !ok {
+		return 2
+	}
+	marker, err := canary.Mint()
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: mint canary: %v\n", err)
+		return 1
+	}
+	engine := fs.engine(true)
+	createURL := strings.ReplaceAll(fs.values["--create-url"], "{{marker}}", marker)
+	createBody := strings.ReplaceAll(fs.values["--create-body"], "{{marker}}", marker)
+	// Recorded label differs from the owner so the
+	// engine's same-identity guard does not fire; the
+	// auth presented is the owner's.
+	created, err := engine.Replay(context.Background(),
+		jsonExchange("plant-canary", method, createURL, createBody), *owner)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: create refused: %v\n", err)
+		return 2
+	}
+	if created.TransportErr != "" || created.Exchange.Status < 200 || created.Exchange.Status >= 300 {
+		fmt.Fprintf(stderr, "ERROR: canary create failed (status %d, err %q); nothing planted\n",
+			created.Exchange.Status, created.TransportErr)
+		return 1
+	}
+	readURL := fs.values["--read-url"]
+	objectID := extractObjectID(created.Exchange.ResponseBody)
+	if strings.Contains(readURL, "{{id}}") {
+		if objectID == "" {
+			fmt.Fprintln(stderr, "ERROR: create response has no JSON id field for {{id}}; object may exist — clean up manually, marker NOT saved")
+			return 3
+		}
+		readURL = strings.ReplaceAll(readURL, "{{id}}", objectID)
+	}
+	readBack, err := engine.Replay(context.Background(),
+		jsonExchange("plant-canary", "GET", readURL, ""), *owner)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: read-back refused: %v; object may exist — clean up manually, marker NOT saved\n", err)
+		return 3
+	}
+	if !strings.Contains(readBack.Exchange.ResponseBody, marker) {
+		fmt.Fprintf(stderr, "ERROR: read-back (status %d) does not contain the canary marker; planting NOT verified, marker NOT saved — clean up manually\n",
+			readBack.Exchange.Status)
+		return 3
+	}
+	if err := canaryfile.Write(fs.values["--marker-file"], marker, fs.bools["--force"]); err != nil {
+		fmt.Fprintf(stderr, "ERROR: write marker file: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "Canary planted and verified by owner read-back")
+	fmt.Fprintf(stdout, "  owner: %s  create: %s %s -> %d  read-back: GET %s -> %d\n",
+		owner.Label, method, replay.MaskCanaries(createURL), created.Exchange.Status,
+		readURL, readBack.Exchange.Status)
+	if objectID != "" {
+		fmt.Fprintf(stdout, "  object id: %s\n", objectID)
+	}
+	fmt.Fprintf(stdout, "  marker sha256: %s (raw marker in %s, mode 0600)\n",
+		canary.Hash(marker), fs.values["--marker-file"])
+	if exportPath := fs.values["--out-export"]; exportPath != "" {
+		// Owner read-back as a recorder export, ready
+		// for the replay command's read-side proof.
+		ex := readBack.Exchange
+		ex.IdentityLabel = owner.Label
+		ex.Method = "GET"
+		ex.URL = readURL
+		ex.RequestBody = ""
+		if err := recorder.DumpExchanges([]models.Exchange{ex}, exportPath); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write export: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "  owner export written to %s (feed it to: replay --owner %s --as <label>)\n",
+			exportPath, owner.Label)
+	}
+	return 0
+}
+
+func extractObjectID(body string) string {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return ""
+	}
+	for _, key := range []string{"id", "_id", "uuid"} {
+		switch t := v[key].(type) {
+		case string:
+			if t != "" {
+				return t
+			}
+		case float64:
+			return fmt.Sprintf("%v", t)
+		}
+	}
+	return ""
+}
+
+// cmdVerifyWrite runs state verification of one
+// cross-identity write/delete against the owner's
+// canary object. Exit codes: 0 not confirmed, 1
+// reportable finding (confirmed twice), 2 usage or
+// safety refusal, 3 confirmed once but not reportable
+// (no second clean run possible, or cleanup failed).
+func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>]"
+	fs, ok := parseFlags(argv,
+		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--read-url",
+			"--write-method", "--write-url", "--write-body",
+			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out"},
+		[]string{"--allow-writes"}, usage, stderr)
+	if !ok {
+		return 2
+	}
+	if !fs.require("--identities", "--owner", "--as", "--marker-file", "--read-url", "--write-method", "--write-url") {
+		return 2
+	}
+	if !fs.bools["--allow-writes"] {
+		fmt.Fprintln(stderr, "ERROR: write verification sends state-changing traffic; pass --allow-writes to opt in explicitly")
+		return 2
+	}
+	ownerLabel, asLabel := fs.values["--owner"], fs.values["--as"]
+	if ownerLabel == asLabel {
+		fmt.Fprintln(stderr, "ERROR: --owner and --as must differ")
+		return 2
+	}
+	marker, err := canaryfile.Read(fs.values["--marker-file"])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: read marker file: %v\n", err)
+		return 2
+	}
+	if okPerm, detail := canaryfile.CheckPermissions(fs.values["--marker-file"]); !okPerm {
+		fmt.Fprintf(stderr, "WARNING: marker file permissions: %s\n", detail)
+	}
+	owner, ok := loadIdentity(fs.values["--identities"], ownerLabel, stderr)
+	if !ok {
+		return 2
+	}
+	as, ok := loadIdentity(fs.values["--identities"], asLabel, stderr)
+	if !ok {
+		return 2
+	}
+	writeMethod := strings.ToUpper(fs.values["--write-method"])
+	read := jsonExchange(ownerLabel, "GET", fs.values["--read-url"], "")
+	write := jsonExchange(ownerLabel, writeMethod, fs.values["--write-url"], fs.values["--write-body"])
+	var restore *models.Exchange
+	if fs.values["--restore-url"] != "" {
+		restoreMethod := strings.ToUpper(fs.values["--restore-method"])
+		if restoreMethod == "" {
+			restoreMethod = "PUT"
+		}
+		r := jsonExchange(ownerLabel, restoreMethod, fs.values["--restore-url"],
+			strings.ReplaceAll(fs.values["--restore-body"], "{{marker}}", marker))
+		restore = &r
+	}
+	engine := fs.engine(true)
+	run := func() (stateverify.Result, error) {
+		return stateverify.Run(context.Background(), stateverify.Input{
+			Engine: engine, Owner: *owner, As: *as, Marker: marker,
+			Read: read, Write: write, Restore: restore,
+		})
+	}
+
+	start := time.Now()
+	defer func() {
+		fmt.Fprintf(stdout, "  elapsed: %d ms\n", time.Since(start).Milliseconds())
+	}()
+	fmt.Fprintln(stdout, "Write/delete BOLA state verification — owner read-back is the proof, status codes are not")
+	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  write: %s %s  marker sha256: %s\n",
+		ownerLabel, asLabel, writeMethod, fs.values["--write-url"], canary.Hash(marker))
+
+	writeJSON := func(verdict oracle.Verdict, class oracle.Class, reportable, candidate, cleanup bool, detail string) {
+		out := fs.values["--json-out"]
+		if out == "" {
+			return
+		}
+		row := matrixRow{
+			Name: writeMethod + " " + fs.values["--write-url"], Method: writeMethod,
+			Verdict: string(verdict), Class: string(class), Reportable: reportable,
+			Candidate: candidate, CleanupVerified: cleanup, Detail: detail,
+			DurationMillis: time.Since(start).Milliseconds(),
+		}
+		raw, err := json.MarshalIndent(row, "", "  ")
+		if err == nil {
+			_ = os.WriteFile(out, append(raw, '\n'), 0o644)
+		}
+	}
+	first, err := run()
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	printWriteResult(stdout, "run 1", first)
+	if first.Decision.Verdict != oracle.Confirmed {
+		writeJSON(first.Decision.Verdict, first.Decision.Class, false, false,
+			first.CleanupVerified, first.Decision.Reason)
+		if first.Decision.Verdict == oracle.Inconclusive {
+			return 3
+		}
+		return 0
+	}
+	// Confirmed once is a candidate, never a finding.
+	// A second clean run needs the canary object back:
+	// only possible when restore put it back and cleanup
+	// verified. A delete without restore must be
+	// re-planted by the operator and re-run.
+	if restore == nil || !first.CleanupVerified {
+		fmt.Fprintln(stdout, "  CANDIDATE only: confirmed once, but no second clean run is possible")
+		if restore == nil {
+			fmt.Fprintln(stdout, "  (no --restore supplied: re-plant the canary with plant-canary and re-run to reproduce)")
+		} else {
+			fmt.Fprintln(stdout, "  (cleanup was not verified; fix cleanup before any second run)")
+		}
+		writeJSON(first.Decision.Verdict, first.Decision.Class, false, true,
+			first.CleanupVerified, first.Decision.Reason+" | candidate only")
+		return 3
+	}
+	second, err := run()
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: second clean run refused: %v\n", err)
+		return 3
+	}
+	printWriteResult(stdout, "run 2", second)
+	decision := oracle.ConfirmTwice(first.Decision, second.Decision)
+	if !decision.Reportable {
+		fmt.Fprintf(stdout, "  NOT REPORTABLE: %s — %s\n", decision.Verdict, decision.Reason)
+		return 3
+	}
+	fmt.Fprintf(stdout, "  REPORTABLE FINDING: %s (%s) — %s\n", decision.Class, decision.Rule, decision.Reason)
+	if outDir := fs.values["--out-dir"]; outDir != "" {
+		pack, err := evidence.Build(evidence.Input{
+			Decision: decision, Baseline: first.PreRead.Exchange,
+			First: first.Write, Second: second.Write, WritesUsed: true,
+			Write: &evidence.WriteEvidence{
+				Method: writeMethod, PreStateHash: second.Pre.ContentHash,
+				PostStateHash: second.Post.ContentHash, PreStatus: second.Pre.Status,
+				PostStatus: second.Post.Status, CleanupVerified: second.CleanupVerified,
+				CleanupDetail: second.CleanupDetail,
+			},
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: evidence pack: %v\n", err)
+			return 1
+		}
+		if err := writeEvidencePack(outDir, pack); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "    evidence pack written to %s\n", outDir)
+	}
+	if !second.CleanupVerified {
+		fmt.Fprintln(stdout, "  WARNING: cleanup after run 2 was not verified — see run 2 detail above")
+	}
+	writeJSON(decision.Verdict, decision.Class, true, false,
+		second.CleanupVerified, decision.Reason)
+	return 1
+}
+
+func printWriteResult(stdout io.Writer, label string, res stateverify.Result) {
+	fmt.Fprintf(stdout, "  %s: %s (%s) — %s\n", label, res.Decision.Verdict, res.Decision.Class, res.Decision.Reason)
+	fmt.Fprintf(stdout, "  %s cleanup verified: %v — %s\n", label, res.CleanupVerified, res.CleanupDetail)
+}
+
+// parseControlURL builds the negative-control URL: a
+// junk path carrying the marker as a query value. If
+// the server echoes it, the marker in a replayed
+// response may be reflection, not a leak.
+func parseControlURL(rawURL, marker string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	return u.Scheme + "://" + u.Host + "/b0la-negative-control?test=" + marker, nil
+}
