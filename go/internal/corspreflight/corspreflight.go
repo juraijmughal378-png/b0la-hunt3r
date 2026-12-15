@@ -118,8 +118,11 @@ func (e Entry) Detail() string {
 	case VerdictOriginParamReflected:
 		return fmt.Sprintf("%s %s: an origin parameter value from the query/body (value not recorded) appears verbatim in the response body (%d hit(s), identities %s, statuses %s) — body echo only: headers are not judged by this module, so this does not prove reflection in Access-Control-Allow-Origin; check the live response headers",
 			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
-	default: // VerdictPreflightRefused
+	case VerdictPreflightRefused:
 		return fmt.Sprintf("%s %s: every recorded OPTIONS exchange was refused 4xx (%d hit(s), identities %s, statuses %s) — consistent with no CORS preflight handling on this route, though the unrecorded headers are what would prove it",
+			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	default:
+		return fmt.Sprintf("%s %s: preflight shape (%d hit(s), identities %s, statuses %s) could not be judged from the recording",
 			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	}
 }
@@ -163,10 +166,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		label := strings.TrimSpace(ex.IdentityLabel)
+		if label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[ex.Status] = true
-		if ex.Status >= 200 && ex.Status < 300 {
-			agg.servedTo[ex.IdentityLabel] = true
+		if ex.Status >= 200 && ex.Status < 300 && label != "" {
+			agg.servedTo[label] = true
 		}
 	}
 
@@ -176,6 +182,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
+		if method == "" {
+			continue
+		}
 		endpoint := endpointTemplate(parsed)
 		if method == "OPTIONS" {
 			add(method, endpoint, false, ex)
@@ -255,11 +270,13 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 	if ex.ResponseBody == "" {
 		return false
 	}
+	body := strings.NewReplacer(`\/`, "/", "&amp;", "&").Replace(ex.ResponseBody)
 	for _, value := range originValues(parsed, ex.RequestBody) {
-		if strings.TrimSpace(value) == "" {
+		value = strings.TrimSpace(value)
+		if !meaningfulOrigin(value) {
 			continue
 		}
-		if strings.Contains(ex.ResponseBody, value) {
+		if reflectedWithBoundary(body, value) {
 			return true
 		}
 	}
@@ -273,9 +290,11 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 // string values only) and as form-encoded otherwise.
 func originValues(parsed *url.URL, requestBody string) []string {
 	values := []string{}
-	for name, vals := range parsed.Query() {
-		if strings.EqualFold(name, "origin") {
-			values = append(values, vals...)
+	if query, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+		for name, vals := range query {
+			if isOriginParam(name) {
+				values = append(values, vals...)
+			}
 		}
 	}
 	trimmed := strings.TrimSpace(requestBody)
@@ -289,9 +308,9 @@ func originValues(parsed *url.URL, requestBody string) []string {
 			return values
 		}
 	}
-	if form, err := url.ParseQuery(trimmed); err == nil {
+	if form, err := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); err == nil {
 		for name, vals := range form {
-			if strings.EqualFold(name, "origin") {
+			if isOriginParam(name) {
 				values = append(values, vals...)
 			}
 		}
@@ -313,7 +332,7 @@ func collectJSONOriginValues(value any, key string, depth int, values *[]string)
 			collectJSONOriginValues(item, key, depth-1, values)
 		}
 	case string:
-		if strings.EqualFold(key, "origin") {
+		if isOriginParam(key) {
 			*values = append(*values, v)
 		}
 	}
@@ -328,11 +347,26 @@ func collectJSONOriginValues(value any, key string, depth int, values *[]string)
 // lowercased and a trailing slash is dropped.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
+		seg = strings.ToLower(seg)
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) ||
+			strings.ContainsAny(seg, ":.") {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -343,7 +377,85 @@ func endpointTemplate(parsed *url.URL) string {
 		return path
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + path
+		normaliseHost(parsed.Host) + path
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
+}
+
+func isOriginParam(name string) bool {
+	norm := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, strings.ToLower(strings.TrimSpace(name)))
+	switch norm {
+	case "origin", "originurl", "corsorigin", "allowedorigin":
+		return true
+	}
+	return false
+}
+
+// meaningfulOrigin: a value that could be an origin —
+// scheme://host or a dotted host. Trivial values (a, /,
+// true, en, 200) appear in every body.
+func meaningfulOrigin(value string) bool {
+	if len(value) < 4 {
+		return false
+	}
+	if strings.Contains(value, "://") {
+		return true
+	}
+	return strings.Contains(value, ".") && !strings.ContainsAny(value, " \t")
+}
+
+func reflectedWithBoundary(body, value string) bool {
+	for start := 0; ; {
+		i := strings.Index(body[start:], value)
+		if i < 0 {
+			return false
+		}
+		i += start
+		beforeOK := i == 0 || !isHostChar(body[i-1])
+		after := i + len(value)
+		afterOK := after >= len(body) || !isHostChar(body[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		start = i + 1
+	}
+}
+
+func isHostChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') || b == '-' || b == '.'
 }
 
 func sortedKeys(set map[string]bool) []string {

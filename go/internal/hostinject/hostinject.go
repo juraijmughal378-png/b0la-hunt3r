@@ -83,8 +83,9 @@ const (
 const ParamUserinfo = "userinfo"
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 )
 
 // hostParams are the normalised parameter names that hand
@@ -96,14 +97,27 @@ var hostParams = map[string]bool{
 	"host": true, "hostname": true,
 	"xforwardedhost": true, "xhost": true, "forwarded": true,
 	"baseurl": true, "siteurl": true, "domain": true,
+	"xoriginalhost": true, "forwardedhost": true, "originalhost": true,
+	"httphost": true, "servername": true,
 }
 
 func normaliseParam(name string) string {
-	lowered := strings.ToLower(name)
-	lowered = strings.ReplaceAll(lowered, "_", "")
-	lowered = strings.ReplaceAll(lowered, "-", "")
-	lowered = strings.ReplaceAll(lowered, ".", "")
-	return lowered
+	name = strings.TrimSpace(name)
+	if i := strings.IndexAny(name, " \t\r\n#"); i >= 0 {
+		name = name[:i]
+	}
+	lowered := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.ToLower(strings.TrimSpace(name)))
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, lowered)
 }
 
 func isHostParam(name string) bool {
@@ -137,8 +151,10 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s carried a client-supplied host value and was served 2xx (%s; value not recorded) — signal only: the host may be ignored or allowlisted, and headers are not judged by this module, so check live whether generated absolute URLs (password-reset, canonical, redirect) or cache keys trust it; fix if confirmed: derive absolute URLs from a configured canonical origin and allowlist any client-supplied host", where, seen)
 	case VerdictUserinfoURLServed:
 		return fmt.Sprintf("%s %s carried userinfo in the URL authority and was served 2xx (%s; username and password not recorded) — signal only: parsers disagree on userinfo@host, so check live which host the application and any downstream fetcher or link generator read; fix if confirmed: reject or strip userinfo in request URLs and build absolute URLs from a configured canonical origin", e.Method, e.Endpoint, seen)
-	default: // VerdictHostParamRefused
+	case VerdictHostParamRefused:
 		return fmt.Sprintf("%s carried a client-supplied host value and every recorded attempt was refused 4xx (%s; value not recorded) — consistent with host validation being present", where, seen)
+	default:
+		return fmt.Sprintf("%s carried a host-shaped value that could not be judged from the recording (%s; value not recorded)", where, seen)
 	}
 }
 
@@ -170,7 +186,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if userinfo {
 			kind = "userinfo"
 		}
-		key := kind + "\x00" + method + "\x00" + endpoint + "\x00" + param
+		key := kind + "\x00" + method + "\x00" + endpoint + "\x00" + normaliseParam(param)
+		if !userinfo {
+			param = canonicalParam(param)
+		}
 		agg, ok := groups[key]
 		if !ok {
 			agg = &entryAgg{
@@ -182,18 +201,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[identity] = true
+		if label := strings.TrimSpace(identity); label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[status] = true
 		if status >= 200 && status < 300 {
 			agg.served = true
 		}
 	}
 	for _, ex := range exchanges {
-		parsed, err := url.Parse(ex.URL)
+		rawURL := strings.ReplaceAll(ex.URL, "\\", "/")
+		parsed, err := url.Parse(rawURL)
 		if err != nil {
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
+		if method == "" {
+			continue
+		}
 		endpoint := endpointTemplate(parsed)
 		if parsed.User != nil && parsed.Host != "" {
 			record(method, endpoint, ParamUserinfo, ex.IdentityLabel, ex.Status, true)
@@ -201,6 +232,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, param := range queryParams(parsed) {
 			if isHostParam(param.name) && strings.TrimSpace(param.value) != "" {
 				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, false)
+			}
+		}
+		for _, header := range []string{"x-forwarded-host", "x-host", "forwarded", "x-original-host"} {
+			if models.HasHeader(ex.RequestHeaders, header) {
+				record(method, endpoint, header, ex.IdentityLabel, ex.Status, false)
 			}
 		}
 		for _, param := range bodyParams(ex.RequestBody) {
@@ -281,11 +317,25 @@ type paramValue struct {
 // without a host templates to its path alone.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+		seg = strings.ToLower(seg)
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -294,16 +344,64 @@ func endpointTemplate(parsed *url.URL) string {
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
 		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + endpoint
+			normaliseHost(parsed.Host) + endpoint
 	}
 	return endpoint
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
+}
+
+func canonicalParam(name string) string {
+	switch normaliseParam(name) {
+	case "baseurl":
+		return "base_url"
+	case "siteurl":
+		return "site_url"
+	case "xforwardedhost":
+		return "x-forwarded-host"
+	case "xoriginalhost":
+		return "x-original-host"
+	case "xhost":
+		return "x-host"
+	}
+	return normaliseParam(name)
 }
 
 // queryParams returns the query parameters in name order.
 // Values are checked for presence by the caller and never
 // recorded.
 func queryParams(parsed *url.URL) []paramValue {
-	query := parsed.Query()
+	query := url.Values{}
+	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+		query = values
+	}
 	names := make([]string, 0, len(query))
 	for name := range query {
 		names = append(names, name)
@@ -361,7 +459,7 @@ func bodyParams(body string) []paramValue {
 	if !strings.Contains(trimmed, "=") {
 		return nil
 	}
-	form, _ := url.ParseQuery(trimmed)
+	form, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&"))
 	names := make([]string, 0, len(form))
 	for name := range form {
 		names = append(names, name)

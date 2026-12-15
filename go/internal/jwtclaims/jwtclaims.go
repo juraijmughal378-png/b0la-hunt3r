@@ -23,8 +23,10 @@
 package jwtclaims
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -39,6 +41,8 @@ var AuthzClaimNames = map[string]bool{
 	"scp": true, "permissions": true, "perms": true, "groups": true,
 	"tenant": true, "tenant_id": true, "tenantId": true,
 	"is_admin": true, "admin": true, "isAdmin": true,
+	"authorities": true, "access_level": true, "org_id": true,
+	"account_type": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -48,7 +52,11 @@ var AuthzClaimNames = map[string]bool{
 var IDClaimNames = map[string]bool{
 	"sub": true, "user_id": true, "userId": true, "uid": true,
 	"id": true, "email": true, "username": true,
+	"subject": true, "account_id": true,
+	"preferred_username": true, "oid": true,
 }
+
+var sigRe = regexp.MustCompile(`^[A-Za-z0-9_-]+={0,2}$`)
 
 // b64URLDecode decodes one base64url JWT segment to a JSON object,
 // or reports false when it is not one.
@@ -58,8 +66,10 @@ func b64URLDecode(segment string) (map[string]any, bool) {
 	if err != nil {
 		return nil, false
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var value map[string]any
-	if err := json.Unmarshal(raw, &value); err != nil {
+	if err := dec.Decode(&value); err != nil {
 		return nil, false
 	}
 	if value == nil {
@@ -84,6 +94,9 @@ func DecodeJWT(token string) (map[string]any, map[string]any, bool) {
 	}
 	payload, ok := b64URLDecode(parts[1])
 	if !ok {
+		return nil, nil, false
+	}
+	if parts[2] != "" && !sigRe.MatchString(parts[2]) {
 		return nil, nil, false
 	}
 	return header, payload, true
@@ -112,14 +125,48 @@ func jsonType(value any) string {
 // TokenForIdentity returns the identity's own bearer token, from
 // its auth headers or its `token` cookie — whichever it carries —
 // or "" when it carries neither.
-func TokenForIdentity(identity models.Identity) string {
-	if header, ok := identity.AuthHeaders["Authorization"]; ok && strings.HasPrefix(header, "Bearer ") {
-		return header[len("Bearer "):]
+func tokenCandidates(identity models.Identity) []string {
+	out := []string{}
+	if t := tokenFromHeaders(identity); t != "" {
+		out = append(out, t)
 	}
-	if token, ok := identity.Cookies["token"]; ok && token != "" {
-		return token
+	for _, name := range []string{"token", "access_token", "accessToken", "jwt", "auth_token"} {
+		for cookieName, value := range identity.Cookies {
+			if !strings.EqualFold(cookieName, name) {
+				continue
+			}
+			value = strings.Trim(strings.TrimSpace(value), `"'`)
+			if fields := strings.Fields(value); len(fields) == 2 &&
+				strings.EqualFold(fields[0], "bearer") {
+				value = fields[1]
+			}
+			if value != "" {
+				out = append(out, value)
+			}
+		}
+	}
+	return out
+}
+
+func tokenFromHeaders(identity models.Identity) string {
+	for name, header := range identity.AuthHeaders {
+		if !strings.EqualFold(strings.TrimSpace(name), "authorization") {
+			continue
+		}
+		fields := strings.Fields(header)
+		if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
+			return fields[1]
+		}
 	}
 	return ""
+}
+
+func TokenForIdentity(identity models.Identity) string {
+	candidates := tokenCandidates(identity)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
 }
 
 // claimEntries returns claim (dotted-name, JSON type) pairs for a
@@ -133,10 +180,19 @@ func TokenForIdentity(identity models.Identity) string {
 func claimEntries(payload map[string]any, prefix string, depth int) []models.CoreProjectionPair {
 	entries := []models.CoreProjectionPair{}
 	for name, value := range payload {
-		dotted := prefix + name
+		dotted := prefix + sanitiseClaimName(name)
 		entries = append(entries, models.CoreProjectionPair{Path: dotted, Value: jsonType(value)})
-		if nested, ok := value.(map[string]any); ok && depth < 4 {
-			entries = append(entries, claimEntries(nested, dotted+".", depth+1)...)
+		if depth < 8 {
+			switch nested := value.(type) {
+			case map[string]any:
+				entries = append(entries, claimEntries(nested, dotted+".", depth+1)...)
+			case []any:
+				for _, item := range nested {
+					if obj, ok := item.(map[string]any); ok {
+						entries = append(entries, claimEntries(obj, dotted+".", depth+1)...)
+					}
+				}
+			}
 		}
 	}
 	return entries
@@ -153,15 +209,27 @@ func leafName(dotted string) string {
 // InventoryForIdentity returns the passive claim inventory for
 // one identity, or nil when the identity carries no parseable JWT.
 func InventoryForIdentity(identity models.Identity) *models.JwtClaimInventory {
-	token := TokenForIdentity(identity)
-	if token == "" {
-		return nil
+	var header, payload map[string]any
+	ok := false
+	for _, token := range tokenCandidates(identity) {
+		if header, payload, ok = DecodeJWT(token); ok {
+			break
+		}
 	}
-	header, payload, ok := DecodeJWT(token)
 	if !ok {
 		return nil
 	}
 	entries := claimEntries(payload, "", 0)
+	seenEntry := map[string]bool{}
+	deduped := entries[:0]
+	for _, e := range entries {
+		key := e.Path + "\x00" + e.Value.(string)
+		if !seenEntry[key] {
+			seenEntry[key] = true
+			deduped = append(deduped, e)
+		}
+	}
+	entries = deduped
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Path != entries[j].Path {
 			return entries[i].Path < entries[j].Path
@@ -171,11 +239,11 @@ func InventoryForIdentity(identity models.Identity) *models.JwtClaimInventory {
 	authz := []string{}
 	ids := []string{}
 	for _, entry := range entries {
-		leaf := leafName(entry.Path)
-		if AuthzClaimNames[leaf] {
+		leaf := normaliseClaimLeaf(leafName(entry.Path))
+		if authzNormalised[leaf] && !containsStr(authz, entry.Path) {
 			authz = append(authz, entry.Path)
 		}
-		if IDClaimNames[leaf] {
+		if idNormalised[leaf] && !containsStr(ids, entry.Path) {
 			ids = append(ids, entry.Path)
 		}
 	}
@@ -183,11 +251,18 @@ func InventoryForIdentity(identity models.Identity) *models.JwtClaimInventory {
 	sort.Strings(ids)
 	algorithm := ""
 	if alg, ok := header["alg"]; ok {
-		algorithm = pythonStr(alg)
+		algorithm = normaliseAlg(alg)
 	}
-	_, hasExpiry := payload["exp"]
+	hasExpiry := false
+	if exp, ok := payload["exp"]; ok {
+		if n, ok := exp.(json.Number); ok {
+			if f, _ := n.Float64(); f > 0 {
+				hasExpiry = true
+			}
+		}
+	}
 	return &models.JwtClaimInventory{
-		IdentityLabel: identity.Label,
+		IdentityLabel: strings.TrimSpace(identity.Label),
 		Claims:        entries,
 		AuthzClaims:   authz,
 		IDClaims:      ids,
@@ -242,15 +317,16 @@ func CompareInventories(inventories []models.JwtClaimInventory) InventoryCompari
 	if len(inventories) == 0 {
 		return empty
 	}
-	byLabel := make(map[string]map[string]string, len(inventories))
+	byLabel := make([]map[string]string, 0, len(inventories))
 	allNames := make(map[string]bool)
 	for _, inv := range inventories {
 		claims := make(map[string]string, len(inv.Claims))
 		for _, entry := range inv.Claims {
-			claims[entry.Path] = entry.Value.(string)
+			typ, _ := entry.Value.(string)
+			claims[entry.Path] = typ
 			allNames[entry.Path] = true
 		}
-		byLabel[inv.IdentityLabel] = claims
+		byLabel = append(byLabel, claims)
 	}
 	names := make([]string, 0, len(allNames))
 	for name := range allNames {
@@ -294,8 +370,9 @@ func CompareInventories(inventories []models.JwtClaimInventory) InventoryCompari
 	sort.Strings(sharedAuthz)
 	noExpiry := []string{}
 	for _, inv := range inventories {
-		if !inv.HasExpiry {
-			noExpiry = append(noExpiry, inv.IdentityLabel)
+		label := strings.TrimSpace(inv.IdentityLabel)
+		if !inv.HasExpiry && !containsStr(noExpiry, label) {
+			noExpiry = append(noExpiry, label)
 		}
 	}
 	sort.Strings(noExpiry)
@@ -304,4 +381,72 @@ func CompareInventories(inventories []models.JwtClaimInventory) InventoryCompari
 		SharedAuthzClaims: sharedAuthz,
 		NoExpiry:          noExpiry,
 	}
+}
+
+func normaliseClaimLeaf(leaf string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, strings.ToLower(leaf))
+}
+
+var authzNormalised = func() map[string]bool {
+	out := map[string]bool{}
+	for name := range AuthzClaimNames {
+		out[normaliseClaimLeaf(name)] = true
+	}
+	return out
+}()
+
+var idNormalised = func() map[string]bool {
+	out := map[string]bool{}
+	for name := range IDClaimNames {
+		out[normaliseClaimLeaf(name)] = true
+	}
+	return out
+}()
+
+func containsStr(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+var claimNameRe = regexp.MustCompile(`^[A-Za-z0-9_\-\.]{1,64}$`)
+
+// sanitiseClaimName: claim names are recorded, so a
+// secret-shaped or email-shaped name must not leak.
+func sanitiseClaimName(name string) string {
+	lower := strings.ToLower(name)
+	if !claimNameRe.MatchString(name) || strings.Contains(name, "@") ||
+		len(name) > 32 || strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "password") || strings.Contains(lower, "s3cr3t") {
+		return "{claim}"
+	}
+	return name
+}
+
+var algRe = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,32}$`)
+
+func normaliseAlg(value any) string {
+	alg, ok := value.(string)
+	if !ok {
+		return "other"
+	}
+	trimmed := strings.TrimSpace(alg)
+	if strings.EqualFold(trimmed, "none") {
+		return "none"
+	}
+	switch strings.ToUpper(trimmed) {
+	case "HS256", "HS384", "HS512", "RS256", "RS384", "RS512",
+		"ES256", "ES384", "ES512", "PS256", "PS384", "PS512",
+		"EDDSA", "ES256K":
+		return strings.ToUpper(trimmed)
+	}
+	return "other"
 }
