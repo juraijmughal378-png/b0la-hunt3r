@@ -104,3 +104,63 @@ func TestOldVersionDetailText(t *testing.T) {
 		t.Fatalf("detail wrong: %s", d)
 	}
 }
+
+// Round 2, 2026-12-11 extra session. The remaining
+// uncovered branches were versionRank's no-match
+// variant, isNonProdHost's IP and bare-domain guards,
+// hasDeprecatedTrue's 4-level depth bound, and
+// Detail's non-production-host sentence.
+func TestVersionRankEdges(t *testing.T) {
+	if got := versionRank("vX"); got != -1 {
+		t.Fatalf("vX = %d, want -1", got)
+	}
+	if versionRank("legacy") != 0 || versionRank("beta") != 1 || versionRank(VariantUnversioned) != -1 {
+		t.Fatalf("ladder mismatch")
+	}
+	if versionRank("v1.2") <= versionRank("v1.1") {
+		t.Fatalf("minor order wrong")
+	}
+}
+
+func TestIsNonProdHostEdges(t *testing.T) {
+	if isNonProdHost("127.0.0.1") {
+		t.Fatalf("IP host must not be non-prod")
+	}
+	if isNonProdHost("example.com") {
+		t.Fatalf("bare domain must not be non-prod")
+	}
+	if isNonProdHost("staging.example.com:8443") != true {
+		t.Fatalf("staging with port must be non-prod")
+	}
+	if isNonProdHost("api.example.com") {
+		t.Fatalf("prod subdomain must not be non-prod")
+	}
+}
+
+func TestHasDeprecatedTrueDepthBound(t *testing.T) {
+	// deprecated:true nested 6 levels deep is past
+	// the 4-level bound: no deprecation evidence.
+	deep := `{"a":{"b":{"c":{"d":{"e":{"f":{"deprecated":true}}}}}}}`
+	if deprecatedResponse(ex("alice", "GET", "https://api.example.test/v1/deep", 200, deep)) {
+		t.Fatalf("deep marker must be out of reach")
+	}
+	// The same marker 3 levels deep is evidence.
+	shallow := `{"a":{"b":{"deprecated":true}}}`
+	if !deprecatedResponse(ex("alice", "GET", "https://api.example.test/v1/shallow", 200, shallow)) {
+		t.Fatalf("shallow marker must be evidence")
+	}
+}
+
+func TestDetailNonProdHost(t *testing.T) {
+	entries := Analyze([]models.Exchange{
+		ex("alice", "GET", "https://api.example.test/v1/widgets/1", 200, "{}"),
+		ex("alice", "GET", "https://staging.example.test/v1/widgets/1", 200, "{}"),
+	})
+	if len(entries) != 1 {
+		t.Fatalf("entries=%+v", entries)
+	}
+	d := entries[0].Detail()
+	if !strings.Contains(d, "staging") || !strings.Contains(d, "non-production") {
+		t.Fatalf("detail wrong: %s", d)
+	}
+}

@@ -254,7 +254,14 @@ func variantRank(name string) string {
 	case VariantUnversioned:
 		return "2-unversioned"
 	default:
-		return "3-" + name
+		// Numeric versions oldest-first: v2 < v2.9 <
+		// v2.10 < v10 (zero-padded components).
+		parts := strings.Split(strings.TrimPrefix(name, "v"), ".")
+		padded := make([]string, len(parts))
+		for i, part := range parts {
+			padded[i] = fmt.Sprintf("%08s", part)
+		}
+		return "3-" + strings.Join(padded, ".")
 	}
 }
 

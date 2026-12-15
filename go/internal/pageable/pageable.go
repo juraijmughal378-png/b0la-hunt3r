@@ -177,12 +177,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		en.Hits++
 		if pageSize > en.MaxPageSize {
 			en.MaxPageSize = pageSize
+			en.Param = param
 		}
 		if offset > en.MaxOffset {
 			en.MaxOffset = offset
+			en.Param = param
 		}
 		if page > en.MaxPage {
 			en.MaxPage = page
+			if en.MaxOffset == 0 {
+				en.Param = param
+			}
 		}
 		if bodyBytes > en.MaxBodyBytes {
 			en.MaxBodyBytes = bodyBytes
@@ -224,22 +229,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		offset, offsetParam := largestIntParam(q, offsetParams)
 		page, pageNumParam := largestIntParam(q, pageParams)
 		hasPaging := pageSize >= 0 || offset >= 0 || page >= 0
+		for key := range q {
+			switch strings.ToLower(key) {
+			case "cursor", "after", "before", "next_cursor", "nextcursor", "starting_after", "ending_before":
+				hasPaging = true
+			}
+		}
 
 		if pageSize >= largePageSize {
-			add(e.Method, template, VerdictLargePage, pageParam, pageSize, 0, 0, 0, 0, e)
+			add(strings.ToUpper(e.Method), template, VerdictLargePage, pageParam, pageSize, 0, 0, 0, 0, e)
 		}
-		if offset >= deepOffset {
-			add(e.Method, template, VerdictDeepOffset, offsetParam, 0, offset, 0, 0, 0, e)
-		} else if page >= deepPageNumber {
-			add(e.Method, template, VerdictDeepOffset, pageNumParam, 0, 0, page, 0, 0, e)
+		if offset >= deepOffset || page >= deepPageNumber {
+			param := offsetParam
+			if offset < deepOffset {
+				param = pageNumParam
+			}
+			add(strings.ToUpper(e.Method), template, VerdictDeepOffset, param, 0, offset, page, 0, 0, e)
 		}
 		if !hasPaging {
 			bodyBytes := len(e.ResponseBody)
 			if bodyBytes >= largeBodyBytes {
-				add(e.Method, template, VerdictLargeBody, "", 0, 0, 0, bodyBytes, 0, e)
+				add(strings.ToUpper(e.Method), template, VerdictLargeBody, "", 0, 0, 0, bodyBytes, 0, e)
 			}
 			if n := listLength(e.ResponseBody); n >= minListItems {
-				add(e.Method, template, VerdictListUnpaged, "", 0, 0, 0, bodyBytes, n, e)
+				add(strings.ToUpper(e.Method), template, VerdictListUnpaged, "", 0, 0, 0, bodyBytes, n, e)
 			}
 		}
 	}
@@ -308,18 +321,48 @@ var (
 // error shape, not a paging shape.
 func largestIntParam(q url.Values, names map[string]bool) (int, string) {
 	best, bestName := -1, ""
-	for name := range names {
-		for _, raw := range q[name] {
-			n, err := strconv.Atoi(strings.TrimSpace(raw))
-			if err != nil || n < 0 {
+	keys := make([]string, 0, len(q))
+	for key := range q {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !names[strings.ToLower(key)] {
+			continue
+		}
+		for _, raw := range q[key] {
+			raw = strings.TrimSpace(raw)
+			n, err := strconv.Atoi(raw)
+			if err != nil {
+				// Overflow digit strings are the largest
+				// possible request, not unparseable.
+				if isAllDigits(raw) {
+					n = int(^uint(0) >> 1)
+				} else {
+					continue
+				}
+			}
+			if n < 0 {
 				continue
 			}
 			if n > best {
-				best, bestName = n, name
+				best, bestName = n, key
 			}
 		}
 	}
 	return best, bestName
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // listLength counts the items of a JSON array response,

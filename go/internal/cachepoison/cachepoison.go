@@ -321,12 +321,12 @@ func presentUnkeyed(headers []models.HeaderRecord) []string {
 // header is part of the cache key (when the cache honours
 // Vary), so it cannot poison across values.
 func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered, covered []string) {
-	vary, ok := models.HeaderValue(respHeaders, "vary")
-	if !ok {
+	varyValues := models.HeaderValues(respHeaders, "vary")
+	if len(varyValues) == 0 {
 		return unkeyed, nil
 	}
 	names := map[string]bool{}
-	for _, part := range strings.Split(vary, ",") {
+	for _, part := range strings.Split(strings.Join(varyValues, ","), ",") {
 		names[strings.ToLower(strings.TrimSpace(part))] = true
 	}
 	for _, h := range unkeyed {
@@ -368,12 +368,12 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 		strings.Contains(strings.ToUpper(v), "HIT") {
 		return true
 	}
-	cc, ok := models.HeaderValue(headers, "cache-control")
-	if !ok {
+	ccValues := models.HeaderValues(headers, "cache-control")
+	if len(ccValues) == 0 {
 		return false
 	}
 	directives := map[string]string{}
-	for _, part := range strings.Split(cc, ",") {
+	for _, part := range strings.Split(strings.Join(ccValues, ","), ",") {
 		name, value, _ := strings.Cut(strings.TrimSpace(part), "=")
 		directives[strings.ToLower(strings.TrimSpace(name))] =
 			strings.Trim(strings.TrimSpace(value), `"`)
@@ -381,14 +381,14 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 	if _, noStore := directives["no-store"]; noStore {
 		return false
 	}
-	if _, public := directives["public"]; public {
-		return true
-	}
 	if raw, has := directives["s-maxage"]; has {
 		// s-maxage governs shared caches and overrides
 		// max-age for them, in both directions.
 		n, err := strconv.Atoi(raw)
 		return err == nil && n > 0
+	}
+	if _, public := directives["public"]; public {
+		return true
 	}
 	if _, private := directives["private"]; private {
 		return false
@@ -408,7 +408,7 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)https?://(?:[^/@\s"'<>]+@)?([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]+)?`)
+	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]+)?`)
 
 // foreignHosts returns the set of hosts in absolute URLs
 // in the response body (and a Location value, if one was
@@ -417,10 +417,10 @@ var absoluteURLRe = regexp.MustCompile(
 // not foreign. The request host itself is compared
 // case-insensitively, port ignored.
 func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
-	own := strings.ToLower(req.Hostname())
+	own := strings.TrimSuffix(strings.ToLower(req.Hostname()), ".")
 	out := map[string]bool{}
 	scan := func(text string) {
-		if !strings.Contains(text, "://") {
+		if !strings.Contains(text, "//") {
 			return
 		}
 		if len(text) > maxBodyScan {

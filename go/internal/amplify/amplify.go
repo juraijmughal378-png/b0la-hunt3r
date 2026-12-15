@@ -242,25 +242,25 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		m := measureExchange(e, u)
 
 		if m.sensitiveRepeats >= sensitiveRepeats {
-			add(e.Method, template, VerdictSensitiveAlias, true, m, e)
+			add(strings.ToUpper(e.Method), template, VerdictSensitiveAlias, true, m, e)
 		}
 		if m.batch >= largeBatchSize && m.batchDangerous {
-			add(e.Method, template, VerdictLargeBatch, true, m, e)
+			add(strings.ToUpper(e.Method), template, VerdictLargeBatch, true, m, e)
 		} else if m.batch >= minBatchServed {
 			// A large pure-query batch is quiet inventory
 			// (panel review 2026-12-12): dashboard
 			// data-loaders batch reads legitimately; the
 			// count is recorded, loudness needs a
 			// mutation or sensitive field in the pack.
-			add(e.Method, template, VerdictBatchServed, false, m, e)
+			add(strings.ToUpper(e.Method), template, VerdictBatchServed, false, m, e)
 		}
 		if m.aliases >= manyAliases {
-			add(e.Method, template, VerdictManyAliases, true, m, e)
+			add(strings.ToUpper(e.Method), template, VerdictManyAliases, true, m, e)
 		} else if m.aliases >= minAliasesServed {
-			add(e.Method, template, VerdictAliasesServed, false, m, e)
+			add(strings.ToUpper(e.Method), template, VerdictAliasesServed, false, m, e)
 		}
 		if m.restPack >= restPackSize {
-			add(e.Method, template, VerdictRestArrayPack, true, m, e)
+			add(strings.ToUpper(e.Method), template, VerdictRestArrayPack, true, m, e)
 		}
 	}
 
@@ -303,7 +303,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // measure as zero, never as an error.
 func measureExchange(e models.Exchange, u *url.URL) measure {
 	var m measure
-	var queries []string
+	type gqlOp struct{ query, opName string }
+	var queries []gqlOp
 
 	if body := strings.TrimSpace(e.RequestBody); body != "" {
 		var parsed any
@@ -312,13 +313,16 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 			case []any:
 				if qs, ok := graphQLBatch(v); ok {
 					m.batch = len(v)
-					queries = qs
+					for _, q := range qs {
+						queries = append(queries, gqlOp{q.query, q.opName})
+					}
 				} else if isMutating(e.Method) {
 					m.restPack = countObjects(v)
 				}
 			case map[string]any:
 				if q, ok := v["query"].(string); ok {
-					queries = []string{q}
+					opName, _ := v["operationName"].(string)
+					queries = []gqlOp{{q, opName}}
 				}
 			}
 		}
@@ -329,20 +333,21 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 	// is not the operation the server executed.
 	if len(queries) == 0 && strings.EqualFold(e.Method, "GET") {
 		if q := u.Query().Get("query"); q != "" {
-			queries = []string{q}
+			queries = []gqlOp{{q, u.Query().Get("operationName")}}
 		}
 	}
 
 	fieldCounts := map[string]int{}
 	if m.batch > 0 {
 		for _, q := range queries {
-			if isMutationOperation(q) {
+			if isMutationOperation(expandDocument(q.query, q.opName)) ||
+				sensitiveFieldPresent(expandDocument(q.query, q.opName)) {
 				m.batchDangerous = true
 			}
 		}
 	}
 	for _, q := range queries {
-		total, counts := scanAliases(q)
+		total, counts := scanAliases(expandDocument(q.query, q.opName))
 		m.aliases += total
 		for field, n := range counts {
 			fieldCounts[field] += n
@@ -400,11 +405,13 @@ func isMutationOperation(query string) bool {
 // string — and returns the query strings. A mixed array
 // is not a batch; it falls through to the REST-pack
 // measure.
-func graphQLBatch(arr []any) ([]string, bool) {
+type gqlBatchOp struct{ query, opName string }
+
+func graphQLBatch(arr []any) ([]gqlBatchOp, bool) {
 	if len(arr) == 0 {
 		return nil, false
 	}
-	queries := make([]string, 0, len(arr))
+	queries := make([]gqlBatchOp, 0, len(arr))
 	for _, el := range arr {
 		obj, ok := el.(map[string]any)
 		if !ok {
@@ -414,7 +421,8 @@ func graphQLBatch(arr []any) ([]string, bool) {
 		if !ok {
 			return nil, false
 		}
-		queries = append(queries, q)
+		opName, _ := obj["operationName"].(string)
+		queries = append(queries, gqlBatchOp{q, opName})
 	}
 	return queries, true
 }
@@ -659,6 +667,142 @@ func containsInt(list []int, want int) bool {
 		if n == want {
 			return true
 		}
+	}
+	return false
+}
+
+// expandDocument returns the executed operation's text
+// with fragment spreads expanded (each spread counts),
+// unused fragments and non-selected operations dropped,
+// and @skip(if:true)/@include(if:false) fields removed.
+func expandDocument(query, opName string) string {
+	clean := blankStringsAndComments(query)
+	type def struct {
+		kind, name, body string // body includes braces
+	}
+	defs := []def{}
+	i := 0
+	for i < len(clean) {
+		// Find next definition header at top level.
+		rest := clean[i:]
+		trimmed := strings.TrimLeft(rest, " \t\r\n,")
+		i += len(rest) - len(trimmed)
+		if i >= len(clean) {
+			break
+		}
+		if clean[i] == '{' {
+			end := matchBrace(clean, i)
+			defs = append(defs, def{"query", "", clean[i:end]})
+			i = end
+			continue
+		}
+		j := i
+		for j < len(clean) && isIdentChar(clean[j]) {
+			j++
+		}
+		keyword := clean[i:j]
+		open := strings.Index(clean[j:], "{")
+		if open < 0 {
+			break
+		}
+		open += j
+		end := matchBrace(clean, open)
+		header := clean[j:open]
+		name := ""
+		for _, tok := range strings.FieldsFunc(header, func(r rune) bool {
+			return !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+		}) {
+			if tok != "on" {
+				name = tok
+				break
+			}
+		}
+		defs = append(defs, def{keyword, name, clean[open:end]})
+		i = end
+	}
+	fragments := map[string]string{}
+	var ops []def
+	for _, d := range defs {
+		if d.kind == "fragment" {
+			fragments[d.name] = d.body
+		} else {
+			ops = append(ops, d)
+		}
+	}
+	if len(ops) == 0 {
+		return ""
+	}
+	chosen := ops[0]
+	for _, d := range ops {
+		if opName != "" && d.name == opName {
+			chosen = d
+			break
+		}
+	}
+	text := chosen.kind + " " + chosen.body
+	for round := 0; round < 10; round++ {
+		expanded := false
+		for name, body := range fragments {
+			spread := "..." + name
+			for {
+				idx := strings.Index(text, spread)
+				if idx < 0 {
+					break
+				}
+				// Word boundary after spread name.
+				after := idx + len(spread)
+				if after < len(text) && isIdentChar(text[after]) {
+					break
+				}
+				inner := strings.TrimSpace(body[1 : len(body)-1])
+				text = text[:idx] + " " + inner + " " + text[after:]
+				expanded = true
+			}
+		}
+		if !expanded {
+			break
+		}
+	}
+	return removeSkippedFields(text)
+}
+
+func matchBrace(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		if s[i] == '{' {
+			depth++
+		} else if s[i] == '}' {
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(s)
+}
+
+var skippedFieldRe = regexp.MustCompile(
+	`[A-Za-z_][A-Za-z0-9_]*\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*(\([^()]*\))?\s*@(?:skip\s*\(\s*if\s*:\s*true\s*\)|include\s*\(\s*if\s*:\s*false\s*\))(\s*\{[^{}]*\})?`)
+
+func removeSkippedFields(text string) string {
+	return skippedFieldRe.ReplaceAllString(text, " ")
+}
+
+// sensitiveFieldPresent reports whether any field name in
+// the expanded document is sensitive, aliased or not.
+func sensitiveFieldPresent(expanded string) bool {
+	for i := 0; i < len(expanded); i++ {
+		if !isIdentStart(expanded[i]) {
+			continue
+		}
+		j := i + 1
+		for j < len(expanded) && isIdentChar(expanded[j]) {
+			j++
+		}
+		if isSensitiveField(expanded[i:j]) {
+			return true
+		}
+		i = j - 1
 	}
 	return false
 }

@@ -62,6 +62,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -111,7 +112,13 @@ func EndpointTemplate(method, rawURL string) string {
 	if path == "" {
 		path = "/"
 	}
-	segments := strings.Split(strings.Trim(path, "/"), "/")
+	rawSegments := strings.Split(strings.Trim(path, "/"), "/")
+	segments := []string{}
+	for _, seg := range rawSegments {
+		if seg != "" {
+			segments = append(segments, seg)
+		}
+	}
 	for i, seg := range segments {
 		if isIDShaped(seg) {
 			segments[i] = "{id}"
@@ -173,19 +180,34 @@ func (a TemplateAnalysis) StatusCounts() [][2]int {
 
 func truncate(s string) string {
 	if len(s) > maxBodyEvidence {
-		return s[:maxBodyEvidence] + "…"
+		cut := s[:maxBodyEvidence]
+		for len(cut) > 0 && !utf8.ValidString(cut) {
+			cut = cut[:len(cut)-1]
+		}
+		return cut + "…"
 	}
 	return s
+}
+
+var longStringValueRe = regexp.MustCompile(`:\s*"[^"]{12,}"`)
+
+// maskEvidence hides long JSON string values in error
+// body evidence: a secret riding in an error body must
+// not land in a report.
+func maskEvidence(s string) string {
+	return longStringValueRe.ReplaceAllString(s, `:"{masked}"`)
 }
 
 func distinctBodies(bodies []string) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, b := range bodies {
-		nb := truncate(differ.NormalizeBody(b))
-		if !seen[nb] {
-			seen[nb] = true
-			out = append(out, nb)
+		// Distinctness on the full normalised body;
+		// truncation is evidence display only.
+		full := differ.NormalizeBody(b)
+		if !seen[full] {
+			seen[full] = true
+			out = append(out, truncate(maskEvidence(full)))
 		}
 	}
 	return out

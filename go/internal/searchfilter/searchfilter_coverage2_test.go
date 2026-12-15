@@ -68,21 +68,21 @@ func TestSortTemplateAndMethodTiebreaks(t *testing.T) {
 	entries := Analyze([]models.Exchange{
 		ex("alice", "GET", "https://api.example.test/v1/zsearch?q=hi", 200),
 		ex("alice", "GET", "https://api.example.test/v1/asearch?q=hi", 200),
-		// Lowercase method passes the GET filter but is
-		// kept as sent: "GET" sorts before "get".
+		// Lowercase method normalises to GET and groups
+		// with it (hardening fix 2026-12-15).
 		ex("alice", "get", "https://api.example.test/v1/asearch?q=hi", 200),
 	})
-	if len(entries) != 3 {
-		t.Fatalf("entries = %d, want 3: %+v", len(entries), entries)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2: %+v", len(entries), entries)
 	}
 	if entries[0].Template != "/v1/asearch" || entries[0].Method != "GET" {
 		t.Fatalf("first = %s %s", entries[0].Method, entries[0].Template)
 	}
-	if entries[1].Template != "/v1/asearch" || entries[1].Method != "get" {
-		t.Fatalf("second = %s %s", entries[1].Method, entries[1].Template)
+	if entries[0].Hits != 2 {
+		t.Fatalf("asearch hits = %d, want 2 grouped", entries[0].Hits)
 	}
-	if entries[2].Template != "/v1/zsearch" {
-		t.Fatalf("third = %s", entries[2].Template)
+	if entries[1].Template != "/v1/zsearch" {
+		t.Fatalf("second = %s", entries[1].Template)
 	}
 }
 

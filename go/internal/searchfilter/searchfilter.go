@@ -177,6 +177,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		en.Hits++
 		if depth > en.MaxDepth {
 			en.MaxDepth = depth
+			en.Param = param
 		}
 		if filters > en.MaxFilters {
 			en.MaxFilters = filters
@@ -208,17 +209,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(e.URL)
 		q := u.Query()
-		add(e.Method, template, VerdictEndpoint, "", 0, 0, e)
-		if depth, param := deepestFilter(q); depth >= deepNesting {
-			add(e.Method, template, VerdictDeepFilter, param, depth, 0, e)
-		} else if n := distinctFilterKeys(q); n >= manyFilterKeys {
-			add(e.Method, template, VerdictDeepFilter, "filter", 0, n, e)
+		add(strings.ToUpper(e.Method), template, VerdictEndpoint, "", 0, 0, e)
+		depth, param := deepestFilter(q)
+		n := distinctFilterKeys(q)
+		if depth >= deepNesting || n >= manyFilterKeys {
+			if depth < deepNesting {
+				param = "filter"
+				depth = 0
+			}
+			if n < manyFilterKeys {
+				n = 0
+			}
+			add(strings.ToUpper(e.Method), template, VerdictDeepFilter, param, depth, n, e)
 		}
 		if param := firstParam(q, sortParams); param != "" {
-			add(e.Method, template, VerdictSort, param, 0, 0, e)
+			add(strings.ToUpper(e.Method), template, VerdictSort, param, 0, 0, e)
 		}
 		if isWildcardSearch(q) {
-			add(e.Method, template, VerdictWildcard, "", 0, 0, e)
+			add(strings.ToUpper(e.Method), template, VerdictWildcard, "", 0, 0, e)
 		}
 	}
 
@@ -280,7 +288,12 @@ func tokens(segment string) []string {
 // parameter is present.
 func deepestFilter(q url.Values) (int, string) {
 	best, bestName := 0, ""
+	names := make([]string, 0, len(q))
 	for name := range q {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		base := name
 		if i := strings.Index(name, "["); i > 0 {
 			base = name[:i]

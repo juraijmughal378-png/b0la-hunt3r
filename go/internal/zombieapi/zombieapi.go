@@ -122,8 +122,10 @@ func isSuccess(status int) bool {
 // and is excluded from old/new comparisons.
 func versionRank(variant string) int {
 	switch variant {
-	case "legacy", "beta":
+	case "legacy":
 		return 0
+	case "beta":
+		return 1
 	case VariantUnversioned:
 		return -1
 	}
@@ -136,7 +138,7 @@ func versionRank(variant string) int {
 	if m[2] != "" {
 		minor = atoi(m[2])
 	}
-	return 1000 + major*100 + minor
+	return 1000 + major*100000 + minor
 }
 
 func atoi(s string) int {
@@ -323,6 +325,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		statuses   map[int]bool
 		versions   map[string]*versionAgg
 		deprecated bool
+		successes  int
 		nonProd    map[string]bool
 		prod       map[string]bool
 		hits       int
@@ -355,10 +358,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if isSuccess(ex.Status) {
 			va.successes++
 		}
+		if isSuccess(ex.Status) {
+			a.successes++
+		}
 		if deprecatedResponse(ex) {
 			a.deprecated = true
 		}
-		if host := hostOf(ex.URL); host != "" {
+		if host := hostOf(ex.URL); host != "" && isSuccess(ex.Status) {
 			if isNonProdHost(host) {
 				a.nonProd[strings.ToLower(host)] = true
 			} else {
@@ -376,7 +382,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 		sort.Slice(versioned, func(i, j int) bool {
-			return versionRank(versioned[i]) < versionRank(versioned[j])
+			if versionRank(versioned[i]) != versionRank(versioned[j]) {
+				return versionRank(versioned[i]) < versionRank(versioned[j])
+			}
+			return versioned[i] < versioned[j]
 		})
 		var oldest, newest string
 		oldServed := false
@@ -403,7 +412,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			LowTraffic:  len(exchanges) >= lowTrafficMinExchanges && a.hits == 1,
 		}
 		switch {
-		case a.deprecated:
+		case a.deprecated && a.successes > 0:
 			e.Verdict = VerdictDeprecatedServed
 		case oldServed:
 			e.Verdict = VerdictOldVersionServed

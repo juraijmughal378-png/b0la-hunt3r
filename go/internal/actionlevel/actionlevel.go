@@ -104,7 +104,8 @@ var verbPriority = []string{"PUT", "PATCH", "DELETE", "POST"}
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) ||
+		models.IsOpaqueIDSegment(segment)
 }
 
 func isWriteVerb(method string) bool {
@@ -160,7 +161,9 @@ func familyOf(rawURL string) (template, collection, objectID string, ok bool) {
 	}
 	parts := make([]string, 0, last+1)
 	for i := 0; i <= last; i++ {
-		if isIDShaped(segments[i]) {
+		if models.IsTokenPathSegment(segments[i]) {
+			parts = append(parts, "{redacted}")
+		} else if isIDShaped(segments[i]) {
 			parts = append(parts, "{id}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(segments[i]))
@@ -168,9 +171,17 @@ func familyOf(rawURL string) (template, collection, objectID string, ok bool) {
 	}
 	collection = "/"
 	if last > 0 {
-		collection = segments[last-1]
+		// Never record a value as the collection.
+		collection = models.FoldPathSegment(segments[last-1])
+		if isIDShaped(segments[last-1]) {
+			collection = "{id}"
+		}
 	}
-	return "/" + strings.Join(parts, "/"), collection, segments[last], true
+	objectID = segments[last]
+	if uuidRe.MatchString(objectID) {
+		objectID = strings.ToLower(objectID)
+	}
+	return "/" + strings.Join(parts, "/"), collection, objectID, true
 }
 
 // VerbStat is one state-changing verb's record within a

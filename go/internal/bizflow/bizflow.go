@@ -241,7 +241,8 @@ func flowTokens(rawURL string) []string {
 	out := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		for _, tok := range tokens(seg) {
-			if _, ok := flowOf[tok]; ok && !seen[tok] {
+			_, isFlow := flowOf[tok]
+			if (isFlow || tok == "cart" || tok == "confirm") && !seen[tok] {
 				seen[tok] = true
 				out = append(out, tok)
 			}
@@ -284,7 +285,13 @@ func walkBody(value any, depth int, prices *[]string, quantities map[string]stri
 }
 
 func walkObject(obj map[string]any, depth int, prices *[]string, quantities map[string]string) {
-	for key, child := range obj {
+	keys := make([]string, 0, len(obj))
+	for key := range obj {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		child := obj[key]
 		lowered := strings.ToLower(key)
 		if priceKeys[lowered] {
 			*prices = append(*prices, lowered)
@@ -294,7 +301,7 @@ func walkObject(obj map[string]any, depth int, prices *[]string, quantities map[
 				if f, err := num.Float64(); err == nil {
 					if f < 0 {
 						quantities[lowered] = "negative"
-					} else if f == 0 {
+					} else if f == 0 && quantities[lowered] != "negative" {
 						quantities[lowered] = "zero"
 					}
 				}
@@ -442,6 +449,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		prices, quantities, _ := bodyKeys(ex.RequestBody)
 		seenFlows := map[string]bool{}
 		for _, tok := range toks {
+			if _, isFlow := flowOf[tok]; !isFlow {
+				continue // chain-only step (cart/confirm)
+			}
 			flow, class := flowOf[tok][0], flowOf[tok][1]
 			if seenFlows[flow] {
 				continue
@@ -487,14 +497,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// repeated use, then the inventory entry.
 		if len(a.prices) > 0 {
 			for _, field := range sortedKeys(a.prices) {
-				e := base
+				e := cloneEntry(base)
 				e.Verdict = VerdictClientPriced
 				e.Field = field
 				out = append(out, e)
 			}
 		}
 		for _, field := range sortedStringKeys(a.quantities) {
-			e := base
+			e := cloneEntry(base)
 			e.Verdict = VerdictNegativeQty
 			e.Field = field
 			e.Shape = a.quantities[field]
@@ -512,7 +522,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		sort.Strings(repeatIdentities)
 		if maxRepeat >= RepeatedThreshold {
-			e := base
+			e := cloneEntry(base)
 			e.Verdict = VerdictRepeatedUse
 			e.Hits = maxRepeat
 			e.Identities = repeatIdentities
@@ -526,11 +536,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Distributed shape: many identities, none
 			// repeated enough to trip the per-identity
 			// threshold on its own.
-			e := base
+			e := cloneEntry(base)
 			e.Verdict = VerdictDistributedUse
 			out = append(out, e)
 		}
-		e := base
+		e := cloneEntry(base)
 		e.Verdict = VerdictSensitiveFlow
 		out = append(out, e)
 	}
@@ -596,7 +606,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Field < out[j].Field
+		if out[i].Field != out[j].Field {
+			return out[i].Field < out[j].Field
+		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Step != out[j].Step {
+			return out[i].Step < out[j].Step
+		}
+		return strings.Join(out[i].Identities, ",") < strings.Join(out[j].Identities, ",")
 	})
 	return out
 }
@@ -643,4 +662,10 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func cloneEntry(e Entry) Entry {
+	e.Identities = append([]string{}, e.Identities...)
+	e.Statuses = append([]int{}, e.Statuses...)
+	return e
 }
