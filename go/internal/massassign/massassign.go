@@ -35,6 +35,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
+	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -55,9 +58,9 @@ const maxLookupDepth = 4
 // marker as their planted value; boolean fields get True; numeric
 // fields get a distinctive number derived from the marker.
 var (
-	stringFields = []string{"role", "status", "plan", "tier", "account_type", "user_type"}
-	boolFields   = []string{"is_admin", "isAdmin", "admin", "verified", "is_verified", "is_staff"}
-	numberFields = []string{"balance", "credit", "discount", "discount_percentage", "price"}
+	stringFields = []string{"role", "status", "plan", "tier", "account_type", "accountType", "user_type", "userType", "owner_id", "ownerId", "tenant_id", "tenantId"}
+	boolFields   = []string{"is_admin", "isAdmin", "admin", "verified", "is_verified", "isVerified", "is_staff", "isStaff", "is_superuser", "isSuperuser"}
+	numberFields = []string{"balance", "credit", "discount", "discount_percentage", "discountPercentage", "price"}
 )
 
 // NewRunMarker returns a short unique marker identifying one
@@ -65,11 +68,11 @@ var (
 // so a value found on re-read can only have come from this run's
 // injection.
 func NewRunMarker() string {
-	var b [4]byte
+	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand failing is unrecoverable; fall back to a
 		// zero marker rather than a predictable one.
-		return "b0la-00000000"
+		return "b0la-0000000000000000"
 	}
 	return "b0la-" + hex.EncodeToString(b[:])
 }
@@ -119,7 +122,7 @@ func ValuesEqual(planted, found any) bool {
 	if isNumber(planted) && isNumber(found) {
 		return numbersEqual(planted, found)
 	}
-	return planted == found
+	return reflect.DeepEqual(planted, found)
 }
 
 func isNumber(v any) bool {
@@ -132,12 +135,26 @@ func isNumber(v any) bool {
 }
 
 func numbersEqual(a, b any) bool {
-	af, aOK := toFloat(a)
-	bf, bOK := toFloat(b)
+	ar, aOK := new(big.Rat).SetString(numberString(a))
+	br, bOK := new(big.Rat).SetString(numberString(b))
 	if aOK && bOK {
-		return af == bf
+		return ar.Cmp(br) == 0
 	}
 	return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
+}
+
+func numberString(v any) string {
+	switch n := v.(type) {
+	case json.Number:
+		return n.String()
+	case int:
+		return strconv.Itoa(n)
+	case int64:
+		return strconv.FormatInt(n, 10)
+	case float64:
+		return strconv.FormatFloat(n, 'g', -1, 64)
+	}
+	return fmt.Sprintf("%v", v)
 }
 
 func toFloat(v any) (float64, bool) {
@@ -170,20 +187,24 @@ func lookup(value any, field string, depth int) (bool, any) {
 		if item, ok := v.Values[field]; ok {
 			return true, item
 		}
-		if depth < maxLookupDepth {
+		// One wrapper level only ({"data": {...}}): a
+		// deeper echo (audit.last_request.role) is a log
+		// of the request, not stored state.
+		if depth < 2 {
 			for _, key := range v.Keys {
+				if !wrapperKeys[strings.ToLower(key)] {
+					continue
+				}
 				if found, result := lookup(v.Values[key], field, depth+1); found {
 					return true, result
 				}
 			}
 		}
 	case []any:
-		if depth < maxLookupDepth {
-			for _, item := range v {
-				if found, result := lookup(item, field, depth+1); found {
-					return true, result
-				}
-			}
+		// Only the first element can be the probed
+		// object; a sibling's field proves nothing.
+		if depth <= 2 && len(v) > 0 {
+			return lookup(v[0], field, depth+1)
 		}
 	}
 	return false, nil
@@ -265,13 +286,14 @@ func NewMassAssignProber(r *recorder.Recorder) *MassAssignProber {
 // status 200. An out-of-scope URL returns an *OutOfScopeError via
 // the Recorder before any traffic.
 func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probes []models.PropertyProbe) ([]models.PropertyProbeResult, error) {
-	if update.IdentityLabel != p.recorder.IdentityLabel() {
+	if strings.TrimSpace(update.IdentityLabel) != strings.TrimSpace(p.recorder.IdentityLabel()) {
 		return nil, fmt.Errorf(
 			"Exchange belongs to '%s', but this prober is bound to '%s'. "+
 				"Mass-assignment probes only ever write to the identity's own objects.",
 			update.IdentityLabel, p.recorder.IdentityLabel())
 	}
-	if !updateMethods[strings.ToUpper(update.Method)] {
+	update.Method = strings.ToUpper(strings.TrimSpace(update.Method))
+	if !updateMethods[update.Method] {
 		return nil, fmt.Errorf(
 			"Mass-assignment probes need an update exchange (POST/PUT/PATCH), got %s.",
 			update.Method)
@@ -287,8 +309,22 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	if err != nil {
 		return nil, err
 	}
+	if !sameOrigin(update.URL, rereadURL) {
+		return nil, fmt.Errorf("Re-read URL is a different origin from the update URL; it cannot verify this object.")
+	}
 	results := make([]models.PropertyProbeResult, 0, len(probes))
+	seenProbes := map[string]bool{}
 	for _, probe := range probes {
+		probeKey := probe.Field + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
+		if strings.TrimSpace(probe.Field) == "" || seenProbes[probeKey] {
+			results = append(results, models.PropertyProbeResult{
+				Field: probe.Field, PlantedValue: probe.PlantedValue,
+				Verdict: "inconclusive",
+				Detail:  "Blank or duplicate probe skipped; no injection sent.",
+			})
+			continue
+		}
+		seenProbes[probeKey] = true
 		result, err := p.probeOne(update, baseBody, rereadURL, baseline, probe)
 		if err != nil {
 			return nil, err
@@ -308,16 +344,23 @@ func (p *MassAssignProber) reread(rereadURL string) (*jsonx.Object, error) {
 	if exchange.Status != 200 {
 		return nil, fmt.Errorf(
 			"Re-read of %s returned %d, not 200; probe verdicts would be unverifiable.",
-			rereadURL, exchange.Status)
+			models.RedactURL(rereadURL), exchange.Status)
 	}
 	parsed := parseJSONObject(exchange.ResponseBody)
 	if parsed == nil {
-		return nil, fmt.Errorf("Re-read of %s did not return a JSON object.", rereadURL)
+		return nil, fmt.Errorf("Re-read of %s did not return a JSON object.", models.RedactURL(rereadURL))
 	}
 	return parsed, nil
 }
 
 func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, probe models.PropertyProbe) (models.PropertyProbeResult, error) {
+	if _, legit := baseBody.Values[probe.Field]; legit {
+		return models.PropertyProbeResult{
+			Field: probe.Field, PlantedValue: probe.PlantedValue,
+			Verdict: "inconclusive",
+			Detail:  "Field is already in the legitimate update body; the client may write it, so storage proves nothing.",
+		}, nil
+	}
 	if foundAtBaseline, baselineValue := lookup(baseline, probe.Field, 0); foundAtBaseline && ValuesEqual(probe.PlantedValue, baselineValue) {
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
@@ -370,7 +413,8 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 	} else {
 		detail := "Planted value absent on re-read."
 		if found {
-			detail = fmt.Sprintf("Re-read shows %s, not the planted value.", pythonRepr(value))
+			detail = "Re-read shows a different value, not the planted value (value not recorded)."
+			_ = value
 		}
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
@@ -380,4 +424,19 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			Detail:       detail,
 		}, nil
 	}
+}
+
+func sameOrigin(a, b string) bool {
+	pa, err1 := url.Parse(a)
+	pb, err2 := url.Parse(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return strings.EqualFold(pa.Scheme, pb.Scheme) &&
+		strings.EqualFold(pa.Host, pb.Host)
+}
+
+var wrapperKeys = map[string]bool{
+	"data": true, "user": true, "result": true, "item": true,
+	"items": true, "object": true, "profile": true, "account": true,
 }

@@ -100,8 +100,9 @@ const (
 )
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	// scopeRe is a scope-name shape: a word, or a URI-ish
 	// name (https://…/auth/…), never free text.
 	scopeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_:\-./~]{0,127}$`)
@@ -282,7 +283,7 @@ func (p *flowParams) add(name, value string) {
 				p.scopes[token] = true
 			}
 		}
-	case "redirecturi":
+	case "redirecturi", "postlogoutredirecturi", "redirecturl":
 		if strings.TrimSpace(value) == "" {
 			return
 		}
@@ -318,14 +319,21 @@ func splitValues(value string) []string {
 // from its query string and its request/response bodies.
 func paramsOf(parsed *url.URL, ex models.Exchange) *flowParams {
 	params := newFlowParams()
-	for name, values := range parsed.Query() {
-		for _, value := range values {
-			params.add(name, value)
+	query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
+	if values, err := url.ParseQuery(query); err == nil {
+		for name, list := range values {
+			for _, value := range list {
+				params.add(name, value)
+			}
 		}
 	}
-	for _, body := range []string{ex.RequestBody, ex.ResponseBody} {
-		addBodyParams(params, body)
-	}
+	addBodyParams(params, ex.RequestBody)
+	// A code_challenge echoed in a response proves
+	// nothing about the request; judge PKCE on the
+	// request side only.
+	challenge := params.codeChallenge
+	addBodyParams(params, ex.ResponseBody)
+	params.codeChallenge = challenge
 	return params
 }
 
@@ -353,7 +361,7 @@ func addBodyParams(params *flowParams, body string) {
 			case map[string]any:
 				for key, item := range v {
 					switch normaliseParam(key) {
-					case "responsetype", "granttype", "scope", "redirecturi", "codechallenge":
+					case "responsetype", "granttype", "scope", "redirecturi", "postlogoutredirecturi", "redirecturl", "codechallenge":
 						addJSONValue(params, key, item)
 					}
 					walk(item, depth-1)
@@ -367,7 +375,7 @@ func addBodyParams(params *flowParams, body string) {
 		walk(decoded, 6)
 		return
 	}
-	if values, err := url.ParseQuery(trimmed); err == nil {
+	if values, err := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); err == nil {
 		for name, list := range values {
 			for _, value := range list {
 				params.add(name, value)
@@ -387,11 +395,7 @@ func addJSONValue(params *flowParams, name string, value any) {
 			}
 		}
 	default:
-		// A non-string, non-null code_challenge still
-		// proves presence; its value is never recorded.
-		if normaliseParam(name) == "codechallenge" && value != nil && value != false {
-			params.codeChallenge = true
-		}
+		// 0 / {} / false are not a challenge.
 	}
 }
 
@@ -412,10 +416,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*entryAgg{}
 	for _, ex := range exchanges {
 		parsed, ok := parseOAuthExchange(ex)
-		if !ok {
+		if !ok || strings.TrimSpace(ex.Method) == "" {
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
 		endpoint := endpointTemplate(parsed)
 		key := method + "\x00" + endpoint
 		agg, ok := groups[key]
@@ -429,7 +439,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		if label := strings.TrimSpace(ex.IdentityLabel); label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[ex.Status] = true
 
 		params := paramsOf(parsed, ex)
@@ -449,7 +461,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		agg.params.codeChallenge = agg.params.codeChallenge || params.codeChallenge
 
 		served2xx := ex.Status >= 200 && ex.Status < 300
-		served3xx := ex.Status >= 300 && ex.Status < 400
+		served3xx := ex.Status == 301 || ex.Status == 302 || ex.Status == 303 || ex.Status == 307 || ex.Status == 308
 		if served2xx && (params.responseTypes["token"] || params.responseTypes["id_token"]) {
 			agg.implicit = true
 		}
@@ -459,7 +471,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if (served2xx || served3xx) && params.redirectCategories[RedirectExternal] {
 			agg.external = true
 		}
-		if served2xx || served3xx {
+		if served2xx || (ex.Status >= 300 && ex.Status < 400 && ex.Status != 304) {
 			agg.served = true
 		}
 	}
@@ -576,11 +588,25 @@ func pathSuggestsOAuth(path string) bool {
 // recorded URL renders as its path template alone.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+		seg = strings.ToLower(seg)
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -590,12 +616,41 @@ func endpointTemplate(parsed *url.URL) string {
 	switch {
 	case parsed.Host != "" && parsed.Scheme != "":
 		return strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + path
+			normaliseHost(parsed.Host) + path
 	case parsed.Host != "":
-		return "//" + strings.ToLower(parsed.Host) + path
+		return "//" + normaliseHost(parsed.Host) + path
 	default:
 		return path
 	}
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
 }
 
 // redirectCategory reduces a redirect_uri value to its
@@ -606,13 +661,22 @@ func endpointTemplate(parsed *url.URL) string {
 // backslash spellings (//host, /\host, \\host) are read
 // for their host, as a browser would.
 func redirectCategory(value string) string {
-	trimmed := strings.TrimSpace(value)
+	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
+	trimmed = strings.TrimSpace(trimmed)
+	// Browser spellings: https:host, https:/\host,
+	// https:\\host, ////host all navigate to host.
+	lower := strings.ToLower(trimmed)
+	for _, scheme := range []string{"https:", "http:"} {
+		if strings.HasPrefix(lower, scheme) {
+			rest := strings.TrimLeft(trimmed[len(scheme):], "/\\")
+			return hostCategory(hostOfAuthority(rest))
+		}
+	}
 	host := ""
 	switch {
-	case strings.HasPrefix(trimmed, "//"):
-		host = hostOfAuthority(strings.TrimPrefix(trimmed, "//"))
-	case strings.HasPrefix(trimmed, "/\\"), strings.HasPrefix(trimmed, "\\/"),
-		strings.HasPrefix(trimmed, "\\\\"):
+	case strings.HasPrefix(trimmed, "//"), strings.HasPrefix(trimmed, "/\\"),
+		strings.HasPrefix(trimmed, "\\/"), strings.HasPrefix(trimmed, "\\\\"):
 		host = hostOfAuthority(strings.TrimLeft(trimmed, "/\\"))
 	default:
 		parsed, err := url.Parse(trimmed)
@@ -655,6 +719,9 @@ func hostCategory(host string) string {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return RedirectLoopback
 	}
+	if isAtonLoopback(host) {
+		return RedirectLoopback
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		switch {
 		case ip.IsLoopback():
@@ -693,4 +760,39 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// isAtonLoopback recognises inet_aton loopback spellings:
+// 127.1, 0177.0.0.1, 2130706433, 0x7f000001.
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) == 1 {
+		n, ok := parsePart(parts[0])
+		return ok && n>>24 == 127
+	}
+	if len(parts) > 4 {
+		return false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		nums[i] = n
+	}
+	return nums[0] == 127
 }

@@ -132,9 +132,11 @@ func (e Entry) Detail() string {
 	case VerdictUnjudgeable:
 		return fmt.Sprintf("%s with expiry parameter %q but no issue time in the recording, so lifetime cannot be proven offline (%s) — inventoried, not guessed",
 			where, e.Param, seen)
-	default:
+	case VerdictShortLived:
 		return fmt.Sprintf("%s with proven lifetime up to %d seconds via %q (%s) — inventoried quiet",
 			where, e.MaxLifetimeSeconds, e.Param, seen)
+	default:
+		return fmt.Sprintf("%s; lifetime could not be judged from the recording (%s)", where, seen)
 	}
 }
 
@@ -166,9 +168,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	for _, ex := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := strings.ToUpper(strings.TrimSpace(stripControl(ex.Method)))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
 		candidates := []string{ex.URL}
-		candidates = append(candidates, urlRe.FindAllString(ex.ResponseBody, -1)...)
+		body := strings.NewReplacer("&amp;", "&", `\/`, "/", `\u0026`, "&").Replace(ex.ResponseBody)
+		candidates = append(candidates, urlRe.FindAllString(body, -1)...)
 		seen := map[string]bool{}
 		for _, candidate := range candidates {
 			ob, ok := observe(candidate)
@@ -192,7 +201,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = a
 			}
 			a.entry.Hits++
-			a.identities[ex.IdentityLabel] = true
+			if label := strings.TrimSpace(ex.IdentityLabel); label != "" {
+				a.identities[label] = true
+			}
 			a.statuses[ex.Status] = true
 			if ob.proven {
 				a.proven = true
@@ -272,11 +283,11 @@ func observe(raw string) (observation, bool) {
 	signed := false
 	for name, values := range query {
 		norm := normalise(name)
-		if signatureParams[norm] {
-			signed = true
-		}
 		for _, value := range values {
-			params = append(params, qparam{norm, name, value})
+			if signatureParams[norm] && strings.TrimSpace(value) != "" {
+				signed = true
+			}
+			params = append(params, qparam{norm, canonicalParam(norm, name), value})
 		}
 	}
 	if !signed {
@@ -296,7 +307,7 @@ func observe(raw string) (observation, bool) {
 		}
 		return qparam{}, false
 	}
-	ob := observation{endpoint: strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)}
+	ob := observation{endpoint: strings.ToLower(parsed.Scheme) + "://" + normaliseHost(parsed.Host)}
 	// Duration expiry proves lifetime directly; when
 	// several are present the longest proven lifetime
 	// wins (ties keep the smallest parameter name).
@@ -304,7 +315,11 @@ func observe(raw string) (observation, bool) {
 		if !durationParams[p.norm] {
 			continue
 		}
-		if n, err := strconv.ParseInt(strings.TrimSpace(p.value), 10, 64); err == nil && n >= 0 {
+		n, err := strconv.ParseInt(strings.TrimSpace(p.value), 10, 64)
+		if err != nil && isAllDigits(strings.TrimSpace(p.value)) {
+			n, err = math.MaxInt64, nil
+		}
+		if err == nil && n >= 0 {
 			if !ob.proven || n > ob.lifetime {
 				ob.param, ob.lifetime, ob.proven = p.name, n, true
 			}
@@ -319,7 +334,11 @@ func observe(raw string) (observation, bool) {
 	if exp, ok := first("expires"); ok {
 		if date, ok := first("xamzdate"); ok {
 			if issued, err := time.Parse("20060102T150405Z", date.value); err == nil {
-				if epoch, err := strconv.ParseInt(strings.TrimSpace(exp.value), 10, 64); err == nil &&
+				epoch, err := strconv.ParseInt(strings.TrimSpace(exp.value), 10, 64)
+				if err != nil && isAllDigits(strings.TrimSpace(exp.value)) {
+					epoch, err = math.MaxInt64, nil
+				}
+				if err == nil &&
 					epoch >= issued.Unix() {
 					ob.param, ob.proven = exp.name, true
 					ob.lifetime = epoch - issued.Unix()
@@ -378,4 +397,57 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+// canonicalParam gives one display name per normalised
+// parameter so spelling variants group into one entry.
+func canonicalParam(norm, name string) string {
+	switch norm {
+	case "xamzexpires":
+		return "X-Amz-Expires"
+	case "xgoogexpires":
+		return "X-Goog-Expires"
+	case "expiresin":
+		return "expires_in"
+	case "expires":
+		return "Expires"
+	case "se":
+		return "se"
+	case "exp":
+		return "exp"
+	case "expiry":
+		return "expiry"
+	}
+	return name
 }

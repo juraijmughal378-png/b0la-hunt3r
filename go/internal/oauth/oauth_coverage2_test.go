@@ -57,8 +57,8 @@ func TestAddBodyParamsMalformedJSONAndDepth(t *testing.T) {
 func TestAddJSONValueNonStringCodeChallenge(t *testing.T) {
 	p := newFlowParams()
 	addJSONValue(p, "code_challenge", float64(123))
-	if !p.codeChallenge {
-		t.Fatalf("numeric code_challenge must mark presence")
+	if p.codeChallenge {
+		t.Fatalf("numeric code_challenge is not a challenge; must not mark presence")
 	}
 	p = newFlowParams()
 	addJSONValue(p, "code_challenge", false)
