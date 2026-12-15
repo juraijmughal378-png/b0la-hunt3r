@@ -156,6 +156,9 @@ var tokenHeaders = map[string]bool{
 	"csrf-token":       true,
 	"x-csrf":           true,
 	"x-requested-with": true,
+	"xsrf-token":       true,
+	"x-csrftoken":      true,
+	"x-xsrf":           true,
 }
 
 // Entry is one CSRF-defence signal for one (method,
@@ -254,9 +257,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if e.ResponseHeaders == nil {
 			continue
 		}
-		template := templateOf(e.URL)
+		template := hostTemplateKey(e.URL)
 		for _, h := range e.ResponseHeaders {
-			if !h.Present || !strings.EqualFold(h.Name, "set-cookie") {
+			if !h.Present || !strings.EqualFold(strings.TrimSpace(h.Name), "set-cookie") {
 				continue
 			}
 			for _, c := range h.Cookies {
@@ -268,12 +271,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					p = &cookiePosture{weakShapes: map[string]bool{}}
 					postures[template] = p
 				}
-				switch {
-				case c.SameSite == "lax" || c.SameSite == "strict":
+				switch strings.ToLower(strings.TrimSpace(c.SameSite)) {
+				case "lax", "strict":
 					p.strongSameSite = true
-				case c.SameSite == "none" && !c.Secure:
-					p.weakShapes[WeakNoneWithoutSecure] = true
-				case c.SameSite == "invalid":
+				case "none":
+					if !c.Secure {
+						p.weakShapes[WeakNoneWithoutSecure] = true
+					}
+				case "invalid":
 					p.weakShapes[WeakInvalid] = true
 				}
 				// SameSite=None with Secure and an absent
@@ -284,11 +289,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	type key struct {
-		method, template, verdict string
+		method, template, verdict, host string
 	}
 	byKey := map[key]*Entry{}
 	add := func(method, template, verdict string, loud bool, defences, weakShapes []string, e models.Exchange) {
-		k := key{method, template, verdict}
+		k := key{method, template, verdict, hostOf(e.URL)}
 		en, ok := byKey[k]
 		if !ok {
 			en = &Entry{Template: template, Method: method, Verdict: verdict, Loud: loud}
@@ -305,8 +310,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				en.WeakShapes = append(en.WeakShapes, w)
 			}
 		}
-		if !contains(en.Identities, e.IdentityLabel) {
-			en.Identities = append(en.Identities, e.IdentityLabel)
+		if label := strings.TrimSpace(e.IdentityLabel); label != "" && !contains(en.Identities, label) {
+			en.Identities = append(en.Identities, label)
 		}
 		if !containsInt(en.Statuses, e.Status) {
 			en.Statuses = append(en.Statuses, e.Status)
@@ -315,7 +320,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	// Pass 2: judge each served state-changing request.
 	for _, e := range exchanges {
-		method := strings.ToUpper(e.Method)
+		method := strings.ToUpper(strings.TrimSpace(e.Method))
 		if !isStateChanging(method) {
 			continue
 		}
@@ -329,14 +334,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			add(method, template, VerdictUnjudgeable, false, nil, nil, e)
 			continue
 		}
-		if !models.HasHeader(e.RequestHeaders, "cookie") {
+		if !hasCookieHeader(e.RequestHeaders) {
 			// Bearer-only or unauthenticated: no ambient
 			// credential for a cross-site form to ride.
 			continue
 		}
 		defences := requestDefences(e.RequestHeaders)
 		var weakShapes []string
-		if p := postures[template]; p != nil {
+		if p := postures[hostTemplateKey(e.URL)]; p != nil {
 			if p.strongSameSite {
 				defences = append(defences, DefenceSameSite)
 			}
@@ -404,15 +409,15 @@ func requestDefences(headers []models.HeaderRecord) []string {
 		if !h.Present {
 			continue
 		}
-		name := strings.ToLower(h.Name)
+		name := strings.ToLower(strings.TrimSpace(h.Name))
 		switch {
-		case name == "origin":
+		case name == "origin" || name == "sec-fetch-site":
 			seen[DefenceOrigin] = true
-		case name == "referer":
+		case name == "referer" || name == "referrer":
 			seen[DefenceReferer] = true
 		case tokenHeaders[name]:
 			seen[DefenceTokenHeader] = true
-		case strings.HasPrefix(name, "x-"):
+		case strings.HasPrefix(name, "x-") && len(name) > 2 && !isInfraHeader(name):
 			seen[DefenceCustomHeader] = true
 		}
 	}
@@ -433,10 +438,18 @@ func templateOf(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
+		if seg == "" || seg == "." {
 			continue
 		}
-		if isIDShaped(seg) {
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if models.IsTokenPathSegment(seg) {
+			segments = append(segments, "{redacted}")
+		} else if isIDShaped(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -481,15 +494,106 @@ func containsInt(list []int, want int) bool {
 // negligible (forced logout is a nuisance, not account
 // takeover; beacons carry no authority).
 func isLowRiskPath(template string) bool {
+	segments := []string{}
 	for _, seg := range strings.Split(strings.ToLower(template), "/") {
+		if seg != "" {
+			segments = append(segments, seg)
+		}
+	}
+	if len(segments) == 0 {
+		return false
+	}
+	// A dangerous action anywhere in the path defeats
+	// the low-risk reading: /analytics/transfer and
+	// /account/logout/delete-user are not beacons.
+	for _, seg := range segments {
 		for _, tok := range strings.FieldsFunc(seg, func(r rune) bool {
 			return r == '-' || r == '_' || r == '.'
 		}) {
 			switch tok {
-			case "logout", "signout", "telemetry", "analytics",
-				"beacon", "tracking", "metrics", "ping":
+			case "transfer", "delete", "withdraw", "payment", "pay",
+				"refund", "password", "admin", "settings", "email":
+				return false
+			}
+		}
+	}
+	// Low-risk token in any segment counts, provided no
+	// dangerous action token appears anywhere (above).
+	for _, seg := range segments {
+		for _, tok := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.'
+		}) {
+			switch tok {
+			case "telemetry", "analytics", "beacon", "tracking", "metrics", "ping":
 				return true
 			}
+		}
+	}
+	last := segments[len(segments)-1]
+	base := last
+	if i := strings.Index(base, "."); i >= 0 {
+		base = base[:i]
+	}
+	normalised := strings.NewReplacer("-", "", "_", "").Replace(base)
+	switch normalised {
+	case "logout", "signout", "userlogout", "usersignout":
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(last, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
+	}) {
+		switch tok {
+		case "telemetry", "analytics", "beacon", "tracking", "metrics", "ping":
+			return true
+		}
+	}
+	return false
+}
+
+func isInfraHeader(name string) bool {
+	switch name {
+	case "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+		"x-forwarded-port", "x-forwarded-server", "x-real-ip",
+		"x-original-forwarded-for", "x-original-url", "x-rewrite-url":
+		return true
+	}
+	return strings.HasPrefix(name, "x-forwarded-")
+}
+
+func hostOf(rawURL string) string {
+	if parsed, err := url.Parse(rawURL); err == nil {
+		return strings.ToLower(parsed.Hostname())
+	}
+	return ""
+}
+
+func hostTemplateKey(rawURL string) string {
+	return hostOf(rawURL) + "\x00" + templateOf(rawURL)
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
+}
+
+func hasCookieHeader(headers []models.HeaderRecord) bool {
+	for _, h := range headers {
+		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), "cookie") {
+			return true
 		}
 	}
 	return false

@@ -85,20 +85,65 @@ func isIDShaped(segment string) bool {
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/"
+		return ""
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		// Matrix parameters (;jsessionid=...) never
+		// belong in a template.
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		seg = stripControl(seg)
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if isIDShaped(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// shortIDSegment: cust_42, abc123, 42.json — short
+// identifier values the central opaque rule (8+) misses.
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
 }
 
 // MethodStat is one method's outcome record on a template.
@@ -131,8 +176,10 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s refused a standard method but served unusual method(s) %s — the verb-scoped authorisation shape; a live verb sweep must confirm both reach the same handler", e.Template, strings.Join(unusual, ", "))
 	case VerdictOpen:
 		return fmt.Sprintf("%s served unusual method(s) %s with no standard-method refusal recorded", e.Template, strings.Join(unusual, ", "))
-	default:
+	case VerdictRefused:
 		return fmt.Sprintf("%s saw unusual methods but none succeeded — the guarded shape", e.Template)
+	default:
+		return fmt.Sprintf("%s verb mix could not be judged from the recording", e.Template)
 	}
 }
 
@@ -143,11 +190,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	templates := map[string]map[string]*MethodStat{}
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
-		method := strings.ToUpper(ex.Method)
-		byMethod, ok := templates[template]
+		if template == "" {
+			continue
+		}
+		method := strings.ToUpper(strings.TrimSpace(stripControl(ex.Method)))
+		if fields := strings.Fields(method); len(fields) > 0 {
+			method = fields[0]
+		}
+		if method == "" {
+			continue
+		}
+		// Group per host: same path on two hosts is two
+		// surfaces, never one asymmetry.
+		host := ""
+		if parsed, err := url.Parse(ex.URL); err == nil {
+			host = strings.ToLower(parsed.Hostname())
+		}
+		groupKey := host + "\x00" + template
+		byMethod, ok := templates[groupKey]
 		if !ok {
 			byMethod = map[string]*MethodStat{}
-			templates[template] = byMethod
+			templates[groupKey] = byMethod
 		}
 		stat, ok := byMethod[method]
 		if !ok {
@@ -163,7 +226,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	out := []Entry{}
-	for template, byMethod := range templates {
+	for groupKey, byMethod := range templates {
+		_, template, _ := strings.Cut(groupKey, "\x00")
 		entry := Entry{Template: template}
 		unusualSeen, unusualOpen, standardRefused := false, false, false
 		for _, stat := range byMethod {

@@ -449,12 +449,14 @@ func TestTemplateFolding(t *testing.T) {
 		!strings.Contains(entries[0].Template, "{redacted}") {
 		t.Fatalf("token folding: %+v", entries)
 	}
-	// Unparseable URL and pathless URL both render "/".
+	// Unparseable URL and pathless URL both render "/",
+	// but grouping is per host, so they stay two entries
+	// (a posture/verdict never leaks across hosts).
 	entries = Analyze([]models.Exchange{
 		cookiePost("alice", "http://[::1", 200),
 		cookiePost("alice", "https://api.example.test", 200),
 	})
-	if len(entries) != 1 || entries[0].Template != "/" || entries[0].Hits != 2 {
+	if len(entries) != 2 || entries[0].Template != "/" || entries[1].Template != "/" {
 		t.Fatalf("root template: %+v", entries)
 	}
 }

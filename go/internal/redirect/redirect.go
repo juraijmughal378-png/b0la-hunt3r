@@ -89,6 +89,7 @@ const (
 	ShapeBackslash        = "backslash"
 	ShapeAbsoluteSameHost = "absolute_same_host"
 	ShapeOther            = "other"
+	ShapeScriptScheme     = "script_scheme"
 )
 
 // Locations a redirect parameter was found.
@@ -105,6 +106,8 @@ var redirectParams = map[string]bool{
 	"url": true, "goto": true, "continue": true,
 	"destination": true, "back": true, "target": true,
 	"callback": true, "forward": true, "redir": true,
+	"nexturl": true, "redirectto": true, "callbackurl": true,
+	"returnpath": true, "return": true, "successurl": true,
 }
 
 func normaliseParam(name string) string {
@@ -147,28 +150,73 @@ func templateOf(rawURL string) string {
 // request's own host, returning the external host when one
 // is present.
 func classifyValue(value, ownHost string) (shape, host string) {
-	trimmed := strings.TrimSpace(value)
+	// WHATWG URL parsing strips tab/newline anywhere and
+	// leading C0 controls/space: classify what a browser
+	// would navigate to, not the raw spelling.
+	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
+	trimmed = strings.TrimSpace(trimmed)
 	if trimmed == "" {
 		return ShapeOther, ""
 	}
+	lower := strings.ToLower(trimmed)
+	for _, scheme := range []string{"javascript:", "data:", "vbscript:"} {
+		if strings.HasPrefix(lower, scheme) {
+			return ShapeScriptScheme, ""
+		}
+	}
 	if strings.HasPrefix(trimmed, "//") {
-		rest := strings.TrimPrefix(trimmed, "//")
-		return ShapeProtocolRelative, hostCandidate(rest)
+		rest := strings.TrimLeft(trimmed, "/")
+		host = hostCandidate(rest)
+		if host != "" && sameHost(host, ownHost) {
+			return ShapeAbsoluteSameHost, host
+		}
+		return ShapeProtocolRelative, host
 	}
 	if strings.HasPrefix(trimmed, "/\\") || strings.HasPrefix(trimmed, "\\/") || strings.HasPrefix(trimmed, "\\\\") {
 		rest := strings.TrimLeft(trimmed, "/\\")
-		return ShapeBackslash, hostCandidate(rest)
+		host = hostCandidate(rest)
+		if host != "" && sameHost(host, ownHost) {
+			return ShapeAbsoluteSameHost, host
+		}
+		return ShapeBackslash, host
 	}
 	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" && parsed.Host != "" {
-		if strings.EqualFold(parsed.Host, ownHost) {
+		if sameHost(parsed.Host, ownHost) {
 			return ShapeAbsoluteSameHost, parsed.Host
 		}
-		return ShapeAbsoluteExternal, parsed.Host
+		return ShapeAbsoluteExternal, parsed.Hostname()
 	}
 	if strings.HasPrefix(trimmed, "/") {
 		return ShapeRelative, ""
 	}
 	return ShapeOther, ""
+}
+
+// sameHost compares host spellings ignoring case, a
+// trailing dot, and default ports (80/443 either side).
+func sameHost(a, b string) bool {
+	return normaliseHost(a) == normaliseHost(b) && normaliseHost(a) != ""
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if strings.HasPrefix(host, "[") {
+		if i := strings.Index(host, "]"); i >= 0 {
+			rest := host[i+1:]
+			if rest == ":80" || rest == ":443" {
+				rest = ""
+			}
+			return host[:i+1] + rest
+		}
+		return host
+	}
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
 }
 
 // hostCandidate extracts a hostname from the start of a
@@ -185,6 +233,15 @@ func hostCandidate(rest string) string {
 	if candidate == "" {
 		return ""
 	}
+	if i := strings.LastIndex(candidate, "@"); i >= 0 {
+		candidate = candidate[i+1:]
+	}
+	if strings.HasPrefix(candidate, "[") {
+		if i := strings.Index(candidate, "]"); i >= 0 {
+			return candidate[1:i]
+		}
+		return ""
+	}
 	host := candidate
 	if i := strings.LastIndex(candidate, ":"); i >= 0 {
 		host = candidate[:i]
@@ -196,15 +253,16 @@ func hostCandidate(rest string) string {
 	}
 	for _, r := range host {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
-			r >= '0' && r <= '9' || r == '-' || r == '.') {
+			r >= '0' && r <= '9' || r == '-' || r == '.' || r == '_') {
 			return ""
 		}
 	}
-	return candidate
+	return host
 }
 
 func isExternalShape(shape string) bool {
-	return shape == ShapeAbsoluteExternal || shape == ShapeProtocolRelative || shape == ShapeBackslash
+	return shape == ShapeAbsoluteExternal || shape == ShapeProtocolRelative ||
+		shape == ShapeBackslash || shape == ShapeScriptScheme
 }
 
 // bodyRedirectParams returns redirect-shaped string fields
@@ -216,6 +274,13 @@ func bodyRedirectParams(body string) map[string][]string {
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
+		if values, ferr := url.ParseQuery(body); ferr == nil {
+			for name, vals := range values {
+				if isRedirectParam(name) {
+					out[name] = append(out[name], vals...)
+				}
+			}
+		}
 		return out
 	}
 	var walk func(value any, depth int)
@@ -227,8 +292,15 @@ func bodyRedirectParams(body string) map[string][]string {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
 				if isRedirectParam(key) {
-					if s, ok := v.Values[key].(string); ok {
-						out[key] = append(out[key], s)
+					switch val := v.Values[key].(type) {
+					case string:
+						out[key] = append(out[key], val)
+					case []any:
+						for _, item := range val {
+							if s, ok := item.(string); ok {
+								out[key] = append(out[key], s)
+							}
+						}
 					}
 				}
 				walk(v.Values[key], depth-1)
@@ -299,11 +371,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		shape, host := classifyValue(value, ownHost)
 		agg.entry.Hits++
 		agg.entry.Shapes[shape]++
-		agg.identities[identity] = true
+		if label := strings.TrimSpace(identity); label != "" {
+			agg.identities[label] = true
+		}
 		if host != "" && isExternalShape(shape) {
 			agg.hosts[host] = true
 		}
-		if status >= 300 && status < 400 {
+		if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
 			agg.entry.Redirects++
 			if isExternalShape(shape) {
 				agg.entry.ExternalRedirs++
@@ -335,7 +409,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		entry := agg.entry
 		entry.Identities = sortedKeys(agg.identities)
 		entry.ExternalHosts = sortedKeys(agg.hosts)
-		external := entry.Shapes[ShapeAbsoluteExternal] + entry.Shapes[ShapeProtocolRelative] + entry.Shapes[ShapeBackslash]
+		external := entry.Shapes[ShapeAbsoluteExternal] + entry.Shapes[ShapeProtocolRelative] + entry.Shapes[ShapeBackslash] + entry.Shapes[ShapeScriptScheme]
 		switch {
 		case external > 0 && entry.ExternalRedirs > 0:
 			entry.Verdict = VerdictExternalObserved

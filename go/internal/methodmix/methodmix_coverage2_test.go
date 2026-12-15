@@ -34,8 +34,8 @@ func TestDetailEveryVerdict(t *testing.T) {
 }
 
 func TestTemplateOfUnparseable(t *testing.T) {
-	if got := templateOf("://bad url"); got != "/" {
-		t.Fatalf("unparseable = %q, want /", got)
+	if got := templateOf("://bad url"); got != "" {
+		t.Fatalf("unparseable = %q, want empty (skipped, never merged with root)", got)
 	}
 }
 
