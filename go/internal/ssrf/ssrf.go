@@ -90,15 +90,18 @@ const (
 )
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
-	labelRe   = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]*[a-zA-Z0-9])?$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+	labelRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]*[a-zA-Z0-9])?$`)
 )
 
 // destinationParams are normalised parameter names that mark
 // a client-supplied destination. Normalisation lowercases
 // and drops "_", "-" and ".", so image_url, imageUrl and
 // Image-URL all land on "imageurl".
+var lenientFieldRe = regexp.MustCompile(`"([A-Za-z0-9_\- ]+)"\s*:\s*"([^"]*)"`)
+
 var destinationParams = map[string]bool{
 	"url": true, "uri": true, "callback": true,
 	"webhook": true, "fetch": true, "proxy": true,
@@ -115,6 +118,7 @@ var destinationParams = map[string]bool{
 	"href": true, "picture": true, "photo": true,
 	"icon": true, "logo": true, "thumbnail": true,
 	"media": true, "document": true, "address": true,
+	"hostname": true, "avatar": true, "image": true,
 }
 
 // destinationSuffixes catch the long tail of destination
@@ -133,7 +137,12 @@ var strongHostParams = map[string]bool{
 }
 
 func normaliseParam(name string) string {
-	lowered := strings.ToLower(name)
+	lowered := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.ToLower(strings.TrimSpace(name)))
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	lowered = strings.ReplaceAll(lowered, ".", "")
@@ -194,8 +203,10 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s carried an external host category URL and was served 2xx (%s; value not recorded) — the feature-shaped SSRF surface, inventoried for coverage; check destination allowlisting and egress controls live", where, seen)
 	case VerdictURLParamRefused:
 		return fmt.Sprintf("%s carried an external host category URL and every recorded attempt was refused 4xx (%s; value not recorded) — consistent with destination validation being present", where, seen)
-	default:
+	case VerdictURLParamInconclusive:
 		return fmt.Sprintf("%s carried an external host category URL with no 2xx serve and not only 4xx refusals (%s; value not recorded) — cannot be judged from the recording alone", where, seen)
+	default:
+		return fmt.Sprintf("%s carried a URL-shaped value that could not be judged from the recording (%s; value not recorded)", where, seen)
 	}
 }
 
@@ -221,7 +232,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*entryAgg{}
 	record := func(method, endpoint, param, identity string, status int, category hostCategory) {
-		key := method + "\x00" + endpoint + "\x00" + param
+		key := method + "\x00" + endpoint + "\x00" + normaliseParam(param)
+		param = canonicalParam(param)
 		agg, ok := groups[key]
 		if !ok {
 			agg = &entryAgg{
@@ -232,7 +244,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[identity] = true
+		if label := strings.TrimSpace(identity); label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[status] = true
 		switch category {
 		case categoryMetadata:
@@ -247,7 +261,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	for _, ex := range exchanges {
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
+		if method == "" {
+			continue
+		}
 		endpoint, query := endpointAndQuery(ex.URL)
+		if endpoint == "" {
+			continue
+		}
 		for _, param := range query {
 			if category, ok := classifyParam(param.name, param.value); ok {
 				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, category)
@@ -334,14 +360,28 @@ type paramValue struct {
 func endpointAndQuery(rawURL string) (string, []paramValue) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/", nil
+		return "", nil
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+		seg = strings.ToLower(seg)
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -350,9 +390,12 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
 		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + endpoint
+			normaliseHost(parsed.Host) + endpoint
 	}
-	query := parsed.Query()
+	query := url.Values{}
+	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+		query = values
+	}
 	names := make([]string, 0, len(query))
 	for name := range query {
 		names = append(names, name)
@@ -380,7 +423,14 @@ func bodyParams(body string) []paramValue {
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		parsed, err := jsonx.Parse([]byte(trimmed))
 		if err != nil {
-			return nil
+			// Lenient fallback: raw control characters or
+			// invalid escapes make strict JSON parsers
+			// reject a body some fetchers still read.
+			out := []paramValue{}
+			for _, m := range lenientFieldRe.FindAllStringSubmatch(trimmed, -1) {
+				out = append(out, paramValue{m[1], m[2]})
+			}
+			return out
 		}
 		out := []paramValue{}
 		var walk func(value any, name string, depth int)
@@ -409,7 +459,7 @@ func bodyParams(body string) []paramValue {
 	if !strings.Contains(trimmed, "=") {
 		return nil
 	}
-	form, _ := url.ParseQuery(trimmed)
+	form, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&"))
 	names := make([]string, 0, len(form))
 	for name := range form {
 		names = append(names, name)
@@ -445,9 +495,11 @@ func classifyParam(name, value string) (hostCategory, bool) {
 // tried when the raw value does not parse, since fetchers
 // commonly decode before dereferencing.
 func extractHost(value string, destination, strongHost bool) (string, bool) {
-	trimmed := strings.TrimSpace(value)
-	trimmed = strings.Trim(trimmed, `"'`)
-	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "",
+		"\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(value)
+	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
+	trimmed = strings.TrimSpace(strings.Trim(trimmed, `"'`))
+	if trimmed == "" || strings.Contains(trimmed, " ") {
 		return "", false
 	}
 	if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
@@ -465,14 +517,22 @@ func extractHostOnce(value string, destination, strongHost bool) (string, bool) 
 	// Backslash spellings (http:\\host, /\host, \\host) are
 	// normalised by many fetchers; treat them as slashes.
 	normalised := strings.ReplaceAll(value, "\\", "/")
+	// https:host and ////host spellings navigate to host.
+	lower := strings.ToLower(normalised)
+	for _, scheme := range []string{"https:", "http:"} {
+		if strings.HasPrefix(lower, scheme) {
+			normalised = scheme + "//" + strings.TrimLeft(normalised[len(scheme):], "/")
+			break
+		}
+	}
+	if strings.HasPrefix(normalised, "//") {
+		normalised = "//" + strings.TrimLeft(normalised, "/")
+	}
 	if parsed, err := url.Parse(normalised); err == nil &&
 		parsed.Scheme != "" && parsed.Host != "" {
 		if host := parsed.Hostname(); validHost(host, true) {
 			return host, true
 		}
-		return "", false
-	}
-	if !destination {
 		return "", false
 	}
 	if strings.HasPrefix(normalised, "//") {
@@ -481,6 +541,9 @@ func extractHostOnce(value string, destination, strongHost bool) (string, bool) 
 				return host, true
 			}
 		}
+		return "", false
+	}
+	if !destination {
 		return "", false
 	}
 	// Bare host: authority up to the first path/query/fragment
@@ -521,6 +584,9 @@ func extractHostOnce(value string, destination, strongHost bool) (string, bool) 
 // version string like feed=1.2 stays ignored.
 func validHost(host string, allowSingleLabel bool) bool {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if i := strings.Index(host, "%"); i >= 0 {
+		host = host[:i]
+	}
 	if host == "" {
 		return false
 	}
@@ -531,7 +597,10 @@ func validHost(host string, allowSingleLabel bool) bool {
 		return true
 	}
 	if ip, ok := parseLooseIP(host); ok {
-		return classifyIP(ip) != categoryExternal
+		// Absolute-URL hosts (allowSingleLabel) always
+		// count; bare values only when internal/metadata
+		// so feed=1.2 stays ignored.
+		return allowSingleLabel || classifyIP(ip) != categoryExternal
 	}
 	if isAllNumericLabels(host) {
 		return false
@@ -570,6 +639,9 @@ func isAllNumericLabels(host string) bool {
 // here — offline, the name is all the recording proves.
 func classifyHost(host string) hostCategory {
 	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if i := strings.Index(host, "%"); i >= 0 {
+		host = host[:i]
+	}
 	if host == "metadata.google.internal" {
 		return categoryMetadata
 	}
@@ -591,12 +663,13 @@ func classifyHost(host string) hostCategory {
 
 func classifyIP(ip net.IP) hostCategory {
 	if ip.Equal(net.ParseIP("169.254.169.254")) ||
-		ip.Equal(net.ParseIP("100.100.100.200")) {
+		ip.Equal(net.ParseIP("100.100.100.200")) ||
+		ip.Equal(net.ParseIP("fd00:ec2::254")) {
 		return categoryMetadata
 	}
 	if ip.IsLoopback() || ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast() {
+		ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
 		return categoryInternal
 	}
 	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
@@ -686,4 +759,53 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
+}
+
+func canonicalParam(name string) string {
+	switch normaliseParam(name) {
+	case "avatarurl":
+		return "avatar_url"
+	case "imageurl":
+		return "image_url"
+	case "redirecturi":
+		return "redirect_uri"
+	case "redirecturl":
+		return "redirect_url"
+	case "returnto":
+		return "return_to"
+	case "returnurl":
+		return "return_url"
+	case "callbackurl":
+		return "callback_url"
+	}
+	return normaliseParam(name)
 }

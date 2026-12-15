@@ -63,7 +63,7 @@ func TestTokenInURLNameOnlyNeverValue(t *testing.T) {
 	if e.Verdict != VerdictTokenInURL {
 		t.Fatalf("verdict = %s", e.Verdict)
 	}
-	if !reflect.DeepEqual(e.TokenParams, []string{"access_token"}) {
+	if !reflect.DeepEqual(e.TokenParams, []string{"accesstoken"}) {
 		t.Fatalf("token params = %v", e.TokenParams)
 	}
 	// The value must not survive anywhere on the entry:
@@ -73,7 +73,7 @@ func TestTokenInURLNameOnlyNeverValue(t *testing.T) {
 	}
 	if detail := e.Detail(); strings.Contains(detail, secret) {
 		t.Fatalf("detail leaks token value: %s", detail)
-	} else if !strings.Contains(detail, "access_token") {
+	} else if !strings.Contains(detail, "accesstoken") {
 		t.Fatalf("detail should name the parameter: %s", detail)
 	}
 }
@@ -154,7 +154,7 @@ func TestServedSingleIdentity(t *testing.T) {
 	if e.Verdict != VerdictServed || e.Hits != 2 {
 		t.Fatalf("entry = %+v", e)
 	}
-	if e.Endpoint != "https://chat.example.test/socket.io" {
+	if e.Endpoint != "wss://chat.example.test/socket.io" {
 		t.Fatalf("endpoint = %s", e.Endpoint)
 	}
 }
@@ -210,7 +210,7 @@ func TestUpgrade101DetectedOnAnyPath(t *testing.T) {
 	e := only(t, Analyze([]models.Exchange{
 		ex("alice", "GET", "https://chat.example.test/realtime", 101),
 	}))
-	if e.Verdict != VerdictServed || e.Endpoint != "https://chat.example.test/realtime" {
+	if e.Verdict != VerdictServed || e.Endpoint != "wss://chat.example.test/realtime" {
 		t.Fatalf("entry = %+v", e)
 	}
 }

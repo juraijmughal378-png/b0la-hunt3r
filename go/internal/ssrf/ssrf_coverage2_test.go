@@ -125,13 +125,13 @@ func TestAnalyzeSortEndpointTiebreak(t *testing.T) {
 // part.
 func TestEndpointAndQueryUnparseable(t *testing.T) {
 	endpoint, params := endpointAndQuery("http://[::1")
-	if endpoint != "/" || params != nil {
+	if endpoint != "" || params != nil {
 		t.Fatalf("unparseable = (%q, %+v)", endpoint, params)
 	}
 }
 
 func TestBodyParamsEdges(t *testing.T) {
-	if got := bodyParams(`{"a": `); got != nil {
+	if got := bodyParams(`{"a": `); len(got) != 0 {
 		t.Fatalf("malformed JSON = %+v", got)
 	}
 	if got := bodyParams("nonsense"); got != nil {

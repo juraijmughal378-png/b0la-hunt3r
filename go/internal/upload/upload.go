@@ -92,10 +92,11 @@ const (
 )
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
-	versionRe = regexp.MustCompile(`(?i)^v?\d+(\.\d+)+$`)
-	driveRe   = regexp.MustCompile(`^[a-zA-Z]:([\\/]|$)`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	versionRe  = regexp.MustCompile(`(?i)^v?\d+(\.\d+)+$`)
+	driveRe    = regexp.MustCompile(`^[a-zA-Z]:([\\/]|$)`)
 
 	// multipartFilenameRe matches a filename= marker with a
 	// double-quoted, single-quoted or bare value, including
@@ -110,6 +111,11 @@ var (
 var executableExtensions = map[string]bool{
 	"php": true, "phtml": true, "asp": true, "aspx": true,
 	"jsp": true, "exe": true, "sh": true, "bat": true,
+	"php3": true, "php4": true, "php5": true, "php7": true,
+	"phar": true, "jspx": true, "ashx": true, "asmx": true,
+	"cfm": true, "cfc": true, "pl": true, "py": true, "rb": true,
+	"html": true, "htm": true, "xhtml": true, "shtml": true,
+	"svgz": true, "cgi": true, "dll": true, "so": true,
 }
 
 // uploadSegments are the path-segment tokens that suggest
@@ -132,6 +138,8 @@ var uploadSegments = map[string]bool{
 // and fileName all land on "filename".
 var jsonFilenameFields = map[string]bool{
 	"filename": true, "avatar": true, "document": true,
+	"file": true, "attachment": true, "image": true,
+	"photo": true, "upload": true, "name": true,
 }
 
 func normaliseField(name string) string {
@@ -180,8 +188,11 @@ func (e Entry) Detail() string {
 	case VerdictUploadRefused:
 		return fmt.Sprintf("%s %s: every recorded upload attempt (%s) was refused (%s) — consistent with validation being present",
 			e.Method, e.Endpoint, ext, joinStatuses(e.Statuses))
-	default:
+	case VerdictUploadInconclusive:
 		return fmt.Sprintf("%s %s: no 2xx serve and not only 4xx refusals for this upload (%s, statuses %s) — cannot be judged from the recording alone",
+			e.Method, e.Endpoint, ext, joinStatuses(e.Statuses))
+	default:
+		return fmt.Sprintf("%s %s: upload shape (%s, statuses %s) could not be judged from the recording",
 			e.Method, e.Endpoint, ext, joinStatuses(e.Statuses))
 	}
 }
@@ -234,7 +245,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = agg
 			}
 			agg.entry.Hits++
-			agg.identities[ex.IdentityLabel] = true
+			if label := strings.TrimSpace(ex.IdentityLabel); label != "" {
+				agg.identities[label] = true
+			}
 			agg.statuses[ex.Status] = true
 			if ex.Status >= 200 && ex.Status <= 299 {
 				agg.served = true
@@ -413,9 +426,18 @@ func jsonFilenames(body string) []string {
 		case map[string]any:
 			for key, child := range node {
 				if jsonFilenameFields[normaliseField(key)] {
-					if name, ok := child.(string); ok &&
-						(extensionOf(name) != "" || isTraversalFilename(name)) {
-						names = append(names, name)
+					switch v := child.(type) {
+					case string:
+						if extensionOf(v) != "" || isTraversalFilename(v) {
+							names = append(names, v)
+						}
+					case []any:
+						for _, item := range v {
+							if name, ok := item.(string); ok &&
+								(extensionOf(name) != "" || isTraversalFilename(name)) {
+								names = append(names, name)
+							}
+						}
 					}
 				}
 				walk(child)
@@ -438,11 +460,28 @@ func jsonFilenames(body string) []string {
 // a number, not an extension.
 func extensionOf(name string) string {
 	name = strings.TrimSpace(decodeRepeatedly(name))
+	if idx := strings.IndexByte(name, 0); idx >= 0 {
+		name = name[:idx]
+	}
+	if idx := strings.Index(name, "::$DATA"); idx >= 0 {
+		name = name[:idx]
+	}
+	if idx := strings.Index(name, ";"); idx >= 0 {
+		name = name[:idx]
+	}
 	if idx := strings.IndexAny(name, "?#"); idx >= 0 {
 		name = name[:idx]
 	}
 	if idx := strings.LastIndexAny(name, `/\`); idx >= 0 {
-		name = name[idx+1:]
+		base := name[idx+1:]
+		if strings.HasPrefix(base, ".") && idx > 0 {
+			name = name[:idx]
+			if j := strings.LastIndexAny(name, `/\`); j >= 0 {
+				name = name[j+1:]
+			}
+		} else {
+			name = base
+		}
 	}
 	name = strings.TrimRight(name, ". ")
 	dot := strings.LastIndex(name, ".")
@@ -475,13 +514,19 @@ func extensionOf(name string) string {
 // \\server\share or a Windows drive path.
 func isTraversalFilename(name string) bool {
 	decoded := strings.TrimSpace(decodeRepeatedly(name))
+	decoded = strings.ReplaceAll(decoded, "\xc0\xaf", "/")
+	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", `\`)
 	if strings.Contains(decoded, "../") || strings.Contains(decoded, `..\`) ||
+		strings.Contains(decoded, "..;/") || strings.Contains(decoded, `..;\`) ||
 		strings.HasSuffix(decoded, "/..") || strings.HasSuffix(decoded, `\..`) ||
 		decoded == ".." {
 		return true
 	}
 	return strings.HasPrefix(decoded, "/") ||
 		strings.HasPrefix(decoded, `\`) ||
+		strings.HasPrefix(decoded, "~/") ||
+		(len(decoded) >= 2 && decoded[1] == ':' &&
+			((decoded[0] >= 'a' && decoded[0] <= 'z') || (decoded[0] >= 'A' && decoded[0] <= 'Z'))) ||
 		driveRe.MatchString(decoded)
 }
 
@@ -563,12 +608,26 @@ func lastSegment(path string) string {
 // spellings of one endpoint group together.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
+		seg = strings.ToLower(seg)
 		switch {
-		case numericRe.MatchString(seg) || uuidRe.MatchString(seg):
+		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg):
 			segments = append(segments, "{id}")
 		case !versionRe.MatchString(seg) && extensionOf(seg) != "":
 			segments = append(segments, "{file}")
@@ -577,7 +636,36 @@ func endpointTemplate(parsed *url.URL) string {
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + "/" + strings.Join(segments, "/")
+		normaliseHost(parsed.Host) + "/" + strings.Join(segments, "/")
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5 && extensionOf(seg) == ""
 }
 
 func sortedKeys(set map[string]bool) []string {

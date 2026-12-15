@@ -84,8 +84,9 @@ const (
 )
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
 )
 
 // socketSegments are the path segments that suggest a
@@ -125,6 +126,8 @@ var sensitiveParams = map[string]bool{
 	"apikey": true, "apisecret": true, "clientsecret": true,
 	"secret": true, "password": true, "passwd": true,
 	"credential": true, "credentials": true,
+	"xapikey": true, "bearertoken": true, "ticket": true,
+	"sig": true, "signature": true,
 }
 
 func normaliseParam(name string) string {
@@ -173,8 +176,11 @@ func (e Entry) Detail() string {
 	case VerdictRefused:
 		return fmt.Sprintf("%s: every recorded attempt was refused (%s) — consistent with an authentication/authorisation check being present",
 			e.Endpoint, joinStatuses(e.Statuses))
-	default:
+	case VerdictInconclusive:
 		return fmt.Sprintf("%s: no 101/200 serve and not only 401/403 refusals in the recordings (statuses %s) — cannot be judged from the recording alone",
+			e.Endpoint, joinStatuses(e.Statuses))
+	default:
+		return fmt.Sprintf("%s: socket shape (statuses %s) could not be judged from the recording",
 			e.Endpoint, joinStatuses(e.Statuses))
 	}
 }
@@ -217,17 +223,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[endpoint] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		label := strings.TrimSpace(ex.IdentityLabel)
+		if label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[ex.Status] = true
-		if ex.Status == 101 || ex.Status == 200 {
-			agg.servedTo[ex.IdentityLabel] = true
+		if (ex.Status == 101 || ex.Status == 200) && label != "" {
+			agg.servedTo[label] = true
 		}
 		if strings.EqualFold(parsed.Scheme, "ws") && !isLoopbackHost(parsed.Hostname()) {
 			agg.plaintext = true
 		}
-		for name := range parsed.Query() {
-			if sensitiveParams[normaliseParam(name)] {
-				agg.tokenParams[name] = true
+		query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
+		if values, err := url.ParseQuery(query); err == nil {
+			for name, list := range values {
+				if !sensitiveParams[normaliseParam(name)] {
+					continue
+				}
+				for _, value := range list {
+					if strings.TrimSpace(value) != "" {
+						agg.tokenParams[normaliseParam(name)] = true
+					}
+				}
 			}
 		}
 	}
@@ -308,10 +325,14 @@ func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
 	case "ws", "wss":
 		return parsed, true
 	case "http", "https":
-		if ex.Status == 101 {
+		if ex.Status == 101 || hasHeaderTrimmed(ex.RequestHeaders, "sec-websocket-key") ||
+			hasHeaderTrimmed(ex.RequestHeaders, "sec-websocket-version") {
 			return parsed, true
 		}
-		if strings.EqualFold(ex.Method, "GET") && pathSuggestsSocket(parsed.Path) {
+		if strings.EqualFold(parsed.Query().Get("transport"), "websocket") {
+			return parsed, true
+		}
+		if strings.EqualFold(strings.TrimSpace(ex.Method), "GET") && pathSuggestsSocket(parsed.Path) {
 			return parsed, true
 		}
 	}
@@ -349,18 +370,66 @@ func pathSuggestsSocket(path string) bool {
 // of one endpoint group together.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+		seg = strings.ToLower(seg)
+		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
-	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + "/" + strings.Join(segments, "/")
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == "https" {
+		scheme = "wss"
+	} else if scheme == "http" {
+		scheme = "ws"
+	}
+	return scheme + "://" + normaliseHost(parsed.Host) + "/" + strings.Join(segments, "/")
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
 }
 
 // isLoopbackHost reports whether a hostname is loopback:
@@ -376,7 +445,7 @@ func isLoopbackHost(host string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback()
 	}
-	return false
+	return isAtonLoopback(host)
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -395,4 +464,44 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) == 1 {
+		n, ok := parsePart(parts[0])
+		return ok && n>>24 == 127
+	}
+	if len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if _, ok := parsePart(part); !ok {
+			return false
+		}
+	}
+	first, _ := parsePart(parts[0])
+	return first == 127
+}
+
+func hasHeaderTrimmed(headers []models.HeaderRecord, name string) bool {
+	for _, h := range headers {
+		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), name) {
+			return true
+		}
+	}
+	return false
 }
