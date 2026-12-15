@@ -1,0 +1,364 @@
+// Package findingstore deduplicates BOLA findings
+// across runs by a stable fingerprint.
+//
+// The same access-control hole is rediscovered on
+// every run, but rarely with byte-identical evidence:
+// the canary object is re-planted (new object id, new
+// marker), the replay hits a different instance of
+// the same route, and query parameters such as
+// pagination or cache-busters drift. Counting those
+// as new findings inflates every report and breaks
+// run-over-run diffing ("what is actually new since
+// yesterday?"), which is the question a client
+// paying for re-tests asks first.
+//
+// A finding's identity is therefore the tuple
+// (class, owner, accessed-as, method, URL template),
+// where the URL template replaces instance-specific
+// path segments — numeric ids, UUIDs, and long opaque
+// tokens — with {id} and drops the query string and
+// fragment. The marker hash is deliberately NOT part
+// of the fingerprint: a re-planted canary proves the
+// same hole with fresh evidence and must deduplicate
+// against the original, not spawn a twin. Title and
+// Reportable are likewise excluded — they are
+// presentation and policy, not identity; rewording a
+// title or flipping reportability must not resurrect
+// a known finding as "new".
+//
+// The store keeps the first finding seen under each
+// fingerprint (first evidence wins; later duplicates
+// are reported as not-new and discarded), is safe for
+// concurrent use by parallel replay workers, and
+// round-trips through JSON so a run can load the
+// previous run's store and diff against it.
+package findingstore
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// Finding is one confirmed (or candidate) BOLA /
+// access-control finding. OwnerLabel names the
+// identity the accessed object belongs to,
+// AccessedAs the identity that actually received it,
+// and MarkerSHA256 the hash of the canary marker that
+// proved the access. Reportable is the reporting
+// policy verdict, carried for consumers but excluded
+// from the fingerprint.
+type Finding struct {
+	Title        string `json:"title"`
+	Class        string `json:"class"`
+	OwnerLabel   string `json:"owner_label"`
+	AccessedAs   string `json:"accessed_as"`
+	Method       string `json:"method"`
+	URL          string `json:"url"`
+	MarkerSHA256 string `json:"marker_sha256"`
+	Reportable   bool   `json:"reportable"`
+}
+
+// Fingerprint returns the stable identity of f: the
+// SHA-256 hex digest over
+// class|owner|accessedAs|method|url-template.
+// Class and method are case-folded (they come from
+// fixed vocabularies spelled inconsistently across
+// producers); owner and accessed-as labels are only
+// trimmed, since identity labels may be
+// case-significant. MarkerSHA256, Title, and
+// Reportable never contribute.
+func Fingerprint(f Finding) string {
+	joined := strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(f.Class)),
+		strings.TrimSpace(f.OwnerLabel),
+		strings.TrimSpace(f.AccessedAs),
+		strings.ToUpper(strings.TrimSpace(f.Method)),
+		TemplateURL(f.URL),
+	}, "|")
+	sum := sha256.Sum256([]byte(joined))
+	return hex.EncodeToString(sum[:])
+}
+
+// TemplateURL reduces a URL to its route template:
+// query and fragment are stripped, the host (when
+// present) is lowercased and kept so the same path on
+// different hosts stays distinct, and each
+// instance-specific path segment becomes {id}. A
+// bare path (no scheme/host) templates the same way.
+// Unparseable input is templated as a raw path rather
+// than rejected — fingerprinting must never fail on
+// odd evidence.
+func TemplateURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	prefix, path := "", raw
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		prefix = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		path = u.EscapedPath()
+	} else {
+		// Strip query/fragment from a bare path (or an
+		// unparseable URL) by hand.
+		if i := strings.IndexAny(path, "?#"); i >= 0 {
+			path = path[:i]
+		}
+	}
+	if path == "" {
+		path = "/"
+	}
+	segs := strings.Split(path, "/")
+	for i, seg := range segs {
+		segs[i] = templateSegment(seg)
+	}
+	return prefix + strings.Join(segs, "/")
+}
+
+// templateSegment maps one path segment to {id} when
+// it looks instance-specific, preserving a file
+// extension ("/files/123.pdf" -> "/files/{id}.pdf")
+// and a word prefix on separator-joined ids
+// ("ord_12345" -> "ord_{id}") so distinct routes
+// sharing an id shape do not collapse together.
+func templateSegment(seg string) string {
+	if seg == "" {
+		return seg
+	}
+	stem, ext := seg, ""
+	if i := strings.LastIndex(seg, "."); i > 0 {
+		if suffix := seg[i+1:]; isAlpha(suffix) && len(suffix) <= 8 {
+			stem, ext = seg[:i], seg[i:]
+		}
+	}
+	if isIDLike(stem) {
+		return "{id}" + ext
+	}
+	if i := strings.LastIndexAny(stem, "-_"); i > 0 && isIDLike(stem[i+1:]) {
+		return stem[:i+1] + "{id}" + ext
+	}
+	return seg
+}
+
+// isIDLike reports whether a segment (or segment
+// tail) is an instance identifier rather than a
+// route word: all-numeric, a UUID, a long hex string,
+// or a long opaque token. Short words — including
+// version segments like "v2" and "oauth2" — are route
+// vocabulary and never match.
+func isIDLike(s string) bool {
+	if s == "" {
+		return false
+	}
+	if isAllDigits(s) || isUUID(s) {
+		return true
+	}
+	if len(s) >= 16 && isHex(s) {
+		return true
+	}
+	// Long opaque token (base64url-ish session/object
+	// tokens, ULIDs, nanoids): long enough that no
+	// human route word reaches it, drawn only from
+	// token characters, and containing a digit or
+	// mixed case so a long lowercase dictionary word
+	// in a route survives.
+	if len(s) >= 20 && isTokenChars(s) && (hasDigit(s) || hasMixedCase(s)) {
+		return true
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, r := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !isHexRune(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHex(s string) bool {
+	for _, r := range s {
+		if !isHexRune(r) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isHexRune(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+func isAlpha(s string) bool {
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isTokenChars(s string) bool {
+	for _, r := range s {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDigit(s string) bool {
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMixedCase(s string) bool {
+	var lower, upper bool
+	for _, r := range s {
+		lower = lower || (r >= 'a' && r <= 'z')
+		upper = upper || (r >= 'A' && r <= 'Z')
+	}
+	return lower && upper
+}
+
+// Store is a thread-safe set of findings keyed by
+// fingerprint. The zero value is ready to use.
+type Store struct {
+	mu       sync.RWMutex
+	byFinger map[string]Finding
+}
+
+// New returns an empty store.
+func New() *Store {
+	return &Store{byFinger: make(map[string]Finding)}
+}
+
+// Add inserts f and reports whether it was new.
+// A duplicate fingerprint keeps the first finding
+// stored (first evidence wins) and returns false.
+func (s *Store) Add(f Finding) bool {
+	fp := Fingerprint(f)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.byFinger == nil {
+		s.byFinger = make(map[string]Finding)
+	}
+	if _, seen := s.byFinger[fp]; seen {
+		return false
+	}
+	s.byFinger[fp] = f
+	return true
+}
+
+// Has reports whether a finding with f's fingerprint
+// is already stored, without inserting it.
+func (s *Store) Has(f Finding) bool {
+	fp := Fingerprint(f)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, seen := s.byFinger[fp]
+	return seen
+}
+
+// Len returns the number of distinct findings stored.
+func (s *Store) Len() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.byFinger)
+}
+
+// All returns every stored finding sorted by
+// fingerprint, so output is deterministic across runs
+// regardless of insertion or concurrency order.
+func (s *Store) All() []Finding {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	fps := make([]string, 0, len(s.byFinger))
+	for fp := range s.byFinger {
+		fps = append(fps, fp)
+	}
+	sort.Strings(fps)
+	out := make([]Finding, 0, len(fps))
+	for _, fp := range fps {
+		out = append(out, s.byFinger[fp])
+	}
+	return out
+}
+
+// wire is the JSON form: findings in fingerprint
+// order, so a saved store diffs cleanly between runs.
+type wire struct {
+	Findings []Finding `json:"findings"`
+}
+
+// MarshalJSON serialises the store deterministically
+// (findings sorted by fingerprint).
+func (s *Store) MarshalJSON() ([]byte, error) {
+	findings := s.All()
+	if findings == nil {
+		findings = []Finding{}
+	}
+	return json.Marshal(wire{Findings: findings})
+}
+
+// UnmarshalJSON replaces the store's contents with
+// the serialised findings, deduplicating by
+// fingerprint (first occurrence wins). On error the
+// store is left unchanged.
+func (s *Store) UnmarshalJSON(data []byte) error {
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return fmt.Errorf("findingstore: decode: %w", err)
+	}
+	fresh := make(map[string]Finding, len(w.Findings))
+	for _, f := range w.Findings {
+		fp := Fingerprint(f)
+		if _, seen := fresh[fp]; !seen {
+			fresh[fp] = f
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byFinger = fresh
+	return nil
+}
+
+// Save serialises the store to JSON bytes for
+// persistence between runs.
+func (s *Store) Save() ([]byte, error) {
+	return s.MarshalJSON()
+}
+
+// Load replaces the store's contents from bytes
+// produced by Save.
+func (s *Store) Load(data []byte) error {
+	return s.UnmarshalJSON(data)
+}
