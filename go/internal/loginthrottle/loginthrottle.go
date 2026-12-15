@@ -93,28 +93,38 @@ const (
 const FailureThreshold = 8
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe  = regexp.MustCompile(`^\d+$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 )
 
 // authSegments are the single path segments that mark an
 // auth endpoint on their own.
 var authSegments = map[string]bool{
 	"login": true, "signin": true, "session": true,
+	"sign-in": true, "log-in": true, "logon": true,
+	"authenticate": true,
 }
 
 // authSegmentPairs are the consecutive segment pairs that
 // mark an auth endpoint; neither half counts alone.
 var authSegmentPairs = map[[2]string]bool{
-	{"auth", "token"}:  true,
-	{"oauth", "token"}: true,
+	{"auth", "token"}:   true,
+	{"oauth", "token"}:  true,
+	{"oauth2", "token"}: true,
 }
 
 // lockoutPhrases are the response-body phrases that mark
 // a lockout/rate-limit-shaped response, matched
 // case-insensitively as substrings. The body itself is
 // never recorded.
-var lockoutPhrases = []string{"locked", "too many", "rate limit"}
+var lockoutPhrases = []string{
+	"account locked", "locked out", "too many attempts",
+	"too many requests", "rate limit", "rate-limit",
+	"throttled", "slow down", "try again in",
+	"maximum login attempts", "captcha required",
+	"too-many-attempts", "too many failed",
+}
 
 // Entry is one method+endpoint-template inventory row: who
 // hit it, how their attempts failed, whether any response
@@ -184,8 +194,11 @@ func (e Entry) Detail() string {
 	case VerdictLoginServed:
 		return fmt.Sprintf("%s: served only 2xx (%s) to %s across %d hit(s) — no failed attempt recorded, so throttling cannot be judged",
 			e.subject(), joinStatuses(e.Statuses), strings.Join(e.Identities, ", "), e.Hits)
-	default:
+	case VerdictInconclusive:
 		return fmt.Sprintf("%s: no failed attempt (401/403), no throttled response and not only 2xx in the recordings (statuses %s) — cannot be judged from the recording alone",
+			e.subject(), joinStatuses(e.Statuses))
+	default:
+		return fmt.Sprintf("%s: login shape (statuses %s) could not be judged from the recording",
 			e.subject(), joinStatuses(e.Statuses))
 	}
 }
@@ -215,6 +228,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
 		endpoint := endpointTemplate(parsed)
 		key := method + "\x00" + endpoint
 		agg, ok := groups[key]
@@ -232,13 +251,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		label := strings.TrimSpace(ex.IdentityLabel)
+		if label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[ex.Status] = true
 		if ex.Status < 200 || ex.Status >= 300 {
 			agg.onlyServed = false
 		}
-		if ex.Status == 401 || ex.Status == 403 {
-			agg.entry.Failures[ex.IdentityLabel]++
+		if isFailure(ex) && label != "" {
+			agg.entry.Failures[label]++
 		}
 		if isThrottled(ex) {
 			agg.entry.Throttled++
@@ -293,9 +315,25 @@ func rank(verdict string) int {
 // isThrottled reports whether a response is throttled: a
 // 429 status, or a response body carrying a lockout
 // phrase. The request body is never consulted.
-func isThrottled(ex models.Exchange) bool {
-	if ex.Status == 429 {
+func isFailure(ex models.Exchange) bool {
+	if ex.Status == 401 || ex.Status == 403 {
 		return true
+	}
+	if ex.Status == 400 {
+		body := strings.ToLower(ex.ResponseBody)
+		return strings.Contains(body, "invalid credentials") ||
+			strings.Contains(body, "invalid username") ||
+			strings.Contains(body, "incorrect password")
+	}
+	return false
+}
+
+func isThrottled(ex models.Exchange) bool {
+	if ex.Status == 429 || models.HasHeader(ex.ResponseHeaders, "retry-after") {
+		return true
+	}
+	if ex.Status >= 200 && ex.Status < 300 {
+		return false
 	}
 	body := strings.ToLower(ex.ResponseBody)
 	for _, phrase := range lockoutPhrases {
@@ -350,12 +388,12 @@ func decodedSegments(parsed *url.URL) []string {
 func pathIsAuth(parsed *url.URL) bool {
 	segments := decodedSegments(parsed)
 	for i, seg := range segments {
-		lowered := strings.ToLower(seg)
+		lowered := authSegmentName(seg)
 		if authSegments[lowered] {
 			return true
 		}
 		if i+1 < len(segments) &&
-			authSegmentPairs[[2]string{lowered, strings.ToLower(segments[i+1])}] {
+			authSegmentPairs[[2]string{lowered, authSegmentName(segments[i+1])}] {
 			return true
 		}
 	}
@@ -371,39 +409,81 @@ func pathIsAuth(parsed *url.URL) bool {
 // slash is dropped. A relative recording (no scheme/host)
 // templates to its path alone.
 func endpointTemplate(parsed *url.URL) string {
-	raw := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if seg != "" {
-			raw = append(raw, seg)
+	segments := []string{}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
 		}
-	}
-	decoded := decodedSegments(parsed)
-	segments := make([]string, 0, len(raw))
-	for i, seg := range raw {
-		lowered := strings.ToLower(decoded[i])
-		switch {
-		case numericRe.MatchString(seg) || uuidRe.MatchString(seg):
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "" {
+			continue
+		}
+		seg = strings.ToLower(seg)
+		if seg == "oauth2" || seg == "v1" || seg == "v2" {
+			segments = append(segments, seg)
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
-		case authSegments[lowered]:
-			segments = append(segments, lowered)
-		case i+1 < len(decoded) &&
-			authSegmentPairs[[2]string{lowered, strings.ToLower(decoded[i+1])}]:
-			segments = append(segments, lowered)
-		case i > 0 &&
-			authSegmentPairs[[2]string{strings.ToLower(decoded[i-1]), lowered}]:
-			segments = append(segments, lowered)
-		default:
+		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Host) + endpoint
+		endpoint = normaliseHost(parsed.Host) + endpoint
 		if parsed.Scheme != "" {
 			endpoint = strings.ToLower(parsed.Scheme) + "://" + endpoint
 		}
 	}
 	return endpoint
+}
+
+func authSegmentName(seg string) string {
+	seg = strings.ToLower(seg)
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = seg[:i]
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 {
+		seg = seg[:i]
+	}
+	return seg
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
 }
 
 func sortedKeys(set map[string]bool) []string {

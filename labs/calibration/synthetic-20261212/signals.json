@@ -68,6 +68,12 @@
       "loud": true
     },
     {
+      "module": "formtransport",
+      "verdict": "formtransport_sensitive_via_get",
+      "subject": "GET /quay/login",
+      "loud": true
+    },
+    {
       "module": "frameguard",
       "verdict": "frameguard_cross_origin_unsandboxed",
       "subject": "GET /quay/dashboard",
@@ -83,6 +89,12 @@
       "module": "hpp",
       "verdict": "hpp_security_param_duplicated",
       "subject": "GET /quay/api/invoices account_id",
+      "loud": true
+    },
+    {
+      "module": "iframesandbox",
+      "verdict": "iframesandbox_cross_origin_unsandboxed",
+      "subject": "GET /quay/dashboard",
       "loud": true
     },
     {
@@ -383,6 +395,18 @@
       "module": "headerpolicy",
       "verdict": "referrer_policy_missing",
       "subject": "POST /quay/session/refresh",
+      "loud": false
+    },
+    {
+      "module": "hostinject",
+      "verdict": "host_param_served",
+      "subject": "GET http://127.0.0.1:4200/quay/about",
+      "loud": false
+    },
+    {
+      "module": "hostinject",
+      "verdict": "host_param_served",
+      "subject": "GET http://127.0.0.1:4200/quay/home",
       "loud": false
     },
     {

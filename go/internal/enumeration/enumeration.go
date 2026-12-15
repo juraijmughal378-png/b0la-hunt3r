@@ -58,7 +58,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -85,32 +85,90 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg != "" {
-			segments = append(segments, seg)
+			segments = append(segments, strings.ToLower(seg))
 		}
 	}
 	lastNumeric := -1
+	var value int64
 	for i, seg := range segments {
-		if numericRe.MatchString(seg) {
-			lastNumeric = i
+		candidate := seg
+		if j := strings.LastIndex(candidate, "."); j > 0 {
+			candidate = candidate[:j]
+		}
+		if numericRe.MatchString(candidate) {
+			if v, err := strconv.ParseInt(candidate, 10, 64); err == nil {
+				lastNumeric, value = i, v
+			}
 		}
 	}
 	if lastNumeric < 0 {
-		return "", 0, false
-	}
-	value, err := strconv.ParseInt(segments[lastNumeric], 10, 64)
-	if err != nil {
+		// Query-carried ID walk (?id=1..6).
+		for _, name := range []string{"id", "user_id", "userid", "object_id"} {
+			if raw := parsed.Query().Get(name); numericRe.MatchString(raw) {
+				if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+					parts := []string{}
+					for _, seg := range segments {
+						parts = append(parts, foldSegment(seg))
+					}
+					return "/" + strings.Join(parts, "/") + "?id={id}", v, true
+				}
+			}
+		}
 		return "", 0, false
 	}
 	parts := []string{}
 	for _, seg := range segments[:lastNumeric] {
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, foldSegment(seg))
 	}
 	return "/" + strings.Join(parts, "/") + "/{id}", value, true
+}
+
+func hostPrefix(parsed *url.URL) string {
+	if parsed.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return strings.ToLower(parsed.Scheme) + "://" + host
+}
+
+func foldSegment(seg string) string {
+	if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+		objectIDRe.MatchString(seg) || shortIDSegment(seg) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
 }
 
 // Entry is one (identity, family) enumeration record.
@@ -128,10 +186,14 @@ type Entry struct {
 
 // Detail explains the entry in one sentence.
 func (e Entry) Detail() string {
-	if e.Verdict == VerdictWalk {
+	switch e.Verdict {
+	case VerdictWalk:
 		return fmt.Sprintf("%s touched %d distinct IDs in %s with a walk shape (longest consecutive run %d, %d upward +1 steps, %d successes, %d refusals) — a crawler or export looks identical, so ownership decides", e.Identity, e.DistinctIDs, e.Family, e.LongestRun, e.MonotonicSteps, e.Successes, e.Refusals)
+	case VerdictSpread:
+		return fmt.Sprintf("%s touched %d distinct IDs in %s without a sequential shape (%d successes, %d refusals) — wide access worth an ownership check", e.Identity, e.DistinctIDs, e.Family, e.Successes, e.Refusals)
+	default:
+		return fmt.Sprintf("%s touched %d distinct IDs in %s; shape could not be judged from the recording", e.Identity, e.DistinctIDs, e.Family)
 	}
-	return fmt.Sprintf("%s touched %d distinct IDs in %s without a sequential shape (%d successes, %d refusals) — wide access worth an ownership check", e.Identity, e.DistinctIDs, e.Family, e.Successes, e.Refusals)
 }
 
 // Analyze inventories enumeration patterns in the
@@ -148,11 +210,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		key := ex.IdentityLabel + "\x00" + family
+		label := strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, strings.TrimSpace(ex.IdentityLabel))
+		if fields := strings.Fields(label); len(fields) > 0 {
+			label = fields[0]
+		}
+		if label == "" {
+			continue
+		}
+		host := ""
+		if parsed, err := url.Parse(ex.URL); err == nil {
+			host = strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Hostname())
+		}
+		key := label + "\x00" + host + "\x00" + family
 		agg, exists := entries[key]
 		if !exists {
 			agg = &entryAgg{
-				entry: Entry{Identity: ex.IdentityLabel, Family: family},
+				entry: Entry{Identity: label, Family: family},
 				seen:  map[int64]bool{},
 			}
 			entries[key] = agg

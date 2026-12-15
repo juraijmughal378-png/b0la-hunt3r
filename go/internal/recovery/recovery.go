@@ -92,6 +92,8 @@ var recoverySegments = map[string]bool{
 	"unlock": true, "forgot-password": true,
 	"forgot_password": true, "password_recovery": true,
 	"recover-password": true, "reset_password": true,
+	"forgotpassword": true, "resetpassword": true,
+	"passwordreset": true, "accountrecovery": true,
 }
 
 // safeSegments are ordinary flow-step words that may follow
@@ -114,7 +116,11 @@ var safeSegments = map[string]bool{
 // response fields accept token/reset_token only.
 var tokenParamNames = map[string]string{
 	"token": "token", "resettoken": "reset_token",
-	"code": "code",
+	"code": "code", "otp": "otp", "resetcode": "reset_code",
+	"verificationcode": "verification_code",
+	"authtoken":        "auth_token", "confirmationtoken": "confirmation_token",
+	"passwordresettoken": "password_reset_token",
+	"verificationtoken":  "verification_token",
 }
 
 var (
@@ -124,7 +130,7 @@ var (
 )
 
 func normaliseName(name string) string {
-	lowered := strings.ToLower(name)
+	lowered := strings.ToLower(strings.TrimSpace(name))
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	return lowered
@@ -182,7 +188,7 @@ func isTokenShaped(segment string) bool {
 	if strings.Contains(segment, "@") {
 		return true
 	}
-	if len(segment) < 6 {
+	if len(segment) < 5 {
 		return false
 	}
 	hasDigit, hasUpper, hasLower := false, false, false
@@ -212,6 +218,18 @@ func isTokenShaped(segment string) bool {
 func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams []string) {
 	raw := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(raw) > 0 {
+				raw = raw[:len(raw)-1]
+			}
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg != "" {
 			raw = append(raw, seg)
 		}
@@ -222,7 +240,7 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 	for i, seg := range raw {
 		lowered := strings.ToLower(seg)
 		switch {
-		case recoverySegments[lowered]:
+		case recoverySegments[normaliseName(seg)]:
 			isRecovery = true
 			seenRecovery = true
 			segments = append(segments, lowered)
@@ -253,13 +271,18 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 			// placeholder rather than "{redacted}".
 			params["path_token"] = true
 			segments = append(segments, "{token}")
+		case seenRecovery && strings.Contains(seg, "."):
+			segments = append(segments, "{token}")
+			params["path_token"] = true
+		case shortIDSegment(seg):
+			segments = append(segments, "{id}")
 		default:
-			segments = append(segments, seg)
+			segments = append(segments, models.FoldPathSegment(lowered))
 		}
 	}
 	endpoint = "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Host) + endpoint
+		endpoint = normaliseHost(parsed.Host) + endpoint
 	}
 	return endpoint, isRecovery, sortedKeys(params)
 }
@@ -268,9 +291,19 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 // names present in the query string. Values are never read.
 func queryTokenParams(parsed *url.URL) []string {
 	params := map[string]bool{}
-	for name := range parsed.Query() {
-		if canonical := tokenParamNames[normaliseName(name)]; canonical != "" {
-			params[canonical] = true
+	raw := strings.ReplaceAll(parsed.RawQuery, ";", "&")
+	if parsed.Fragment != "" {
+		raw += "&" + strings.ReplaceAll(parsed.Fragment, ";", "&")
+	}
+	if values, err := url.ParseQuery(raw); err == nil {
+		for name, list := range values {
+			if canonical := tokenParamNames[normaliseName(name)]; canonical != "" {
+				for _, value := range list {
+					if strings.TrimSpace(value) != "" {
+						params[canonical] = true
+					}
+				}
+			}
 		}
 	}
 	return sortedKeys(params)
@@ -287,7 +320,18 @@ func responseTokenFields(body string) []string {
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return nil
+		if values, ferr := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); ferr == nil {
+			for name, list := range values {
+				if canonical := tokenParamNames[normaliseName(name)]; canonical != "" {
+					for _, value := range list {
+						if strings.TrimSpace(value) != "" {
+							fields[canonical] = true
+						}
+					}
+				}
+			}
+		}
+		return sortedKeys(fields)
 	}
 	var walk func(value any, depth int)
 	walk = func(value any, depth int) {
@@ -297,7 +341,7 @@ func responseTokenFields(body string) []string {
 		switch v := value.(type) {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
-				if canonical := tokenParamNames[normaliseName(key)]; canonical == "token" || canonical == "reset_token" {
+				if canonical := tokenParamNames[normaliseName(key)]; canonical != "" {
 					switch field := v.Values[key].(type) {
 					case string:
 						if strings.TrimSpace(field) != "" {
@@ -305,6 +349,12 @@ func responseTokenFields(body string) []string {
 						}
 					case json.Number:
 						fields[canonical] = true
+					case []any:
+						for _, item := range field {
+							if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+								fields[canonical] = true
+							}
+						}
 					}
 				}
 				walk(v.Values[key], depth-1)
@@ -373,7 +423,7 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s was served 2xx to %d identities (%s) — normal for a public recovery form; listed so token-to-account binding can be checked live", e.subject(), len(e.ServedTo), strings.Join(e.ServedTo, ", "))
 	case VerdictServed:
 		return fmt.Sprintf("%s was served 2xx to %s, single identity — the quiet shape", e.subject(), strings.Join(e.ServedTo, ", "))
-	default:
+	case VerdictRefused:
 		only4xx := len(e.Statuses) > 0
 		for _, status := range e.Statuses {
 			if status < 400 || status >= 500 {
@@ -384,6 +434,8 @@ func (e Entry) Detail() string {
 			return fmt.Sprintf("%s was never served 2xx; only 4xx seen (statuses %s) — the quiet shape", e.subject(), statusList(e.Statuses))
 		}
 		return fmt.Sprintf("%s was never served 2xx in the recordings (statuses %s)", e.subject(), statusList(e.Statuses))
+	default:
+		return fmt.Sprintf("%s recovery shape (statuses %s) could not be judged from the recording", e.subject(), statusList(e.Statuses))
 	}
 }
 
@@ -411,6 +463,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method = strings.Map(func(r rune) rune {
+			if (r >= 'A' && r <= 'Z') || r == '-' {
+				return r
+			}
+			return -1
+		}, method)
+		if method == "" {
+			continue
+		}
 		key := method + "\x00" + endpoint
 		agg, ok := entries[key]
 		if !ok {
@@ -426,16 +487,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entries[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		label := strings.TrimSpace(ex.IdentityLabel)
+		if label != "" {
+			agg.identities[label] = true
+		}
 		agg.statuses[ex.Status] = true
 		if ex.Status >= 200 && ex.Status < 300 {
-			agg.servedTo[ex.IdentityLabel] = true
+			if label != "" {
+				agg.servedTo[label] = true
+			}
 			for _, field := range responseTokenFields(ex.ResponseBody) {
 				agg.respFields[field] = true
 			}
 		}
 		if ex.Status == 404 {
-			agg.notFoundOnly[ex.IdentityLabel] = true
+			if label != "" {
+				agg.notFoundOnly[label] = true
+			}
 		}
 		for _, param := range pathParams {
 			agg.tokenParams[param] = true
@@ -506,4 +574,33 @@ func sortedKeys(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func normaliseHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
+		if port := host[i+1:]; port == "80" || port == "443" {
+			host = host[:i]
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+func shortIDSegment(seg string) bool {
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			hasLetter = true
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	if strings.HasPrefix(seg, "-") || strings.ContainsAny(seg, "_.") && hasLetter {
+		return true
+	}
+	return hasLetter && len(seg) >= 5
 }

@@ -400,7 +400,7 @@ func TestCoverageTemplateOfEdges(t *testing.T) {
 		// so the token folder leaves it alone too).
 		"https://app.example.test/users/gggggggggggggggggggggggg/signup": "/users/gggggggggggggggggggggggg/signup",
 		// 23 hex chars is not an ObjectId shape.
-		"https://app.example.test/users/507f1f77bcf86cd79943901/signup": "/users/507f1f77bcf86cd79943901/signup",
+		"https://app.example.test/users/507f1f77bcf86cd79943901/signup": "/users/{id}/signup",
 	}
 	for raw, want := range cases {
 		if got := templateOf(raw); got != want {

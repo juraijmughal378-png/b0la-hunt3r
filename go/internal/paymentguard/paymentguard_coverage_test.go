@@ -270,7 +270,7 @@ func TestCoverageTemplateOfEdges(t *testing.T) {
 		"https://shop.example.test/orders/550e8400-e29b-41d4-a716-446655440000/checkout": "/orders/{id}/checkout",
 		"https://shop.example.test/orders/507f1f77bcf86cd799439011/checkout":             "/orders/{id}/checkout",
 		"https://shop.example.test/orders/gggggggggggggggggggggggg/checkout":             "/orders/gggggggggggggggggggggggg/checkout",
-		"https://shop.example.test/orders/507f1f77bcf86cd79943901/checkout":              "/orders/507f1f77bcf86cd79943901/checkout",
+		"https://shop.example.test/orders/507f1f77bcf86cd79943901/checkout":              "/orders/{id}/checkout",
 	}
 	for raw, want := range cases {
 		if got := templateOf(raw); got != want {

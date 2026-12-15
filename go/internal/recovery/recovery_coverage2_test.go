@@ -39,7 +39,7 @@ func TestResponseTokenFieldsShapes(t *testing.T) {
 	if got := responseTokenFields(""); got != nil {
 		t.Fatalf("empty body = %v", got)
 	}
-	if got := responseTokenFields("{invalid json"); got != nil {
+	if got := responseTokenFields("{invalid json"); len(got) != 0 {
 		t.Fatalf("invalid JSON = %v", got)
 	}
 	// Number-valued token field counts (shape, not value).

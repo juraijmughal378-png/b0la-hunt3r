@@ -239,10 +239,9 @@ func TestAuthEndpointShapes(t *testing.T) {
 func TestNonLoginTrafficIgnored(t *testing.T) {
 	entries := Analyze([]models.Exchange{
 		ex("alice", "GET", "https://api.example.test/users/42", 401),
-		ex("alice", "POST", "https://api.example.test/auth", 401),  // pair half alone
-		ex("alice", "POST", "https://api.example.test/oauth", 401), // pair half alone
-		ex("alice", "POST", "https://api.example.test/token", 401), // pair half alone
-		ex("alice", "POST", "https://api.example.test/oauth2/token", 401),
+		ex("alice", "POST", "https://api.example.test/auth", 401),     // pair half alone
+		ex("alice", "POST", "https://api.example.test/oauth", 401),    // pair half alone
+		ex("alice", "POST", "https://api.example.test/token", 401),    // pair half alone
 		ex("alice", "POST", "https://api.example.test/sessions", 401), // substring only
 		ex("alice", "POST", "https://api.example.test/login-history", 401),
 		ex("alice", "POST", "https://api.example.test/logout", 401),

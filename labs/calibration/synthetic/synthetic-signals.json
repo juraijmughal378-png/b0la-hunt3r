@@ -62,6 +62,30 @@
       "loud": false
     },
     {
+      "module": "redirect",
+      "verdict": "redirect_external_sent",
+      "subject": "/harbor/api/integrations/webhooks callback_url",
+      "loud": false
+    },
+    {
+      "module": "redirect",
+      "verdict": "redirect_external_sent",
+      "subject": "/harbor/api/partner-hooks/register callback_url",
+      "loud": false
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /harbor/api/ledger-entries/{id}",
+      "loud": false
+    },
+    {
+      "module": "secondpath",
+      "verdict": "second_path_unchecked",
+      "subject": "GET /harbor/api/sealed-notes/{id}",
+      "loud": false
+    },
+    {
       "module": "ssrf",
       "verdict": "url_param_served",
       "subject": "POST http://127.0.0.1:4100/harbor/api/partner-hooks/register callback_url",
