@@ -42,6 +42,23 @@ const (
 	Inconclusive Verdict = "INCONCLUSIVE"
 )
 
+// Class separates finding classes that must never be
+// conflated in a report (Kimi review 2026-12-14):
+// reading the object, reading it with private fields
+// stripped, writing it, deleting it, transitioning its
+// state, or receiving it from a shared cache.
+type Class string
+
+const (
+	ClassObjectRead      Class = "object_read"
+	ClassFieldStripped   Class = "field_stripped_read"
+	ClassObjectWrite     Class = "object_write"
+	ClassObjectDelete    Class = "object_delete"
+	ClassStateTransition Class = "state_transition"
+	ClassCacheLeak       Class = "cache_leak"
+	ClassNone            Class = ""
+)
+
 // Rule names the deterministic rule that decided.
 const (
 	RuleCanaryMarker   = "canary_marker_match"
@@ -56,6 +73,8 @@ const (
 	RulePublicAccess   = "public_access"
 	RuleUnproven2xx    = "unproven_2xx"
 	RuleEmptyResponse  = "empty_response"
+	RuleObjectNoMarker = "object_without_marker"
+	RuleCacheLeak      = "cache_leak"
 )
 
 // PrivateValue is one owner-only distinctive value: a
@@ -92,6 +111,13 @@ type Input struct {
 	// request with no credentials. Marker visible there
 	// is public access / broken auth, not BOLA.
 	UnauthenticatedBody string
+	// ObjectID identifies the owner's object. A 2xx
+	// response naming the object but carrying neither
+	// marker nor private value is a field-stripped read:
+	// object-level access with field-level enforcement —
+	// a distinct class, never silently merged with a
+	// full read or a refusal.
+	ObjectID string
 }
 
 // Decision is one oracle verdict with its rule and a
@@ -106,7 +132,8 @@ type Decision struct {
 	MarkerHash    string
 	Field         string // private-value field, when that rule decided
 	FieldPath     string // JSON path where the canary marker matched, when locatable
-	Reportable    bool   // true only after second clean run (ConfirmTwice)
+	Class         Class
+	Reportable    bool // true only after second clean run (ConfirmTwice)
 	Reproductions int
 }
 
@@ -152,7 +179,7 @@ func Judge(in Input) Decision {
 				d.Reason = fmt.Sprintf("owner canary also appears in %s baseline traffic (shared object?)", in.AccessedAs)
 				return d
 			}
-			d.Verdict, d.Rule = Confirmed, RuleCanaryMarker
+			d.Verdict, d.Rule, d.Class = Confirmed, RuleCanaryMarker, ClassObjectRead
 			d.MarkerHash = canary.Hash(marker)
 			d.FieldPath = MarkerFieldPath(body, marker)
 			d.Reason = fmt.Sprintf("%s received a response containing %s's canary marker (sha256 %s)",
@@ -169,16 +196,43 @@ func Judge(in Input) Decision {
 		if len(pv.Value) < MinPrivateValueLen || !strings.Contains(body, pv.Value) {
 			continue
 		}
+		// Same controls as the canary branch: a private
+		// value echoed by the negative control is
+		// reflection, and one visible unauthenticated is
+		// public access — neither proves BOLA. (Gap found
+		// by hardening tests 2026-12-15: this branch
+		// previously checked only the baseline.)
+		if strings.Contains(res.Exchange.URL, pv.Value) ||
+			strings.Contains(res.Exchange.RequestBody, pv.Value) ||
+			strings.Contains(in.NegativeControlBody, pv.Value) {
+			d.Verdict, d.Rule = Inconclusive, RuleReflectedInput
+			d.Field = pv.Field
+			d.Reason = fmt.Sprintf("private value of field %q is reflected from request input (negative control echoed it); match proves nothing", pv.Field)
+			return d
+		}
+		if strings.Contains(in.UnauthenticatedBody, pv.Value) {
+			d.Verdict, d.Rule = Inconclusive, RulePublicAccess
+			d.Field = pv.Field
+			d.Reason = fmt.Sprintf("private value of field %q visible without any credentials: public access / broken auth, not BOLA", pv.Field)
+			return d
+		}
 		if inBaseline(pv.Value, in.BaselineBodies) {
 			d.Verdict, d.Rule = Inconclusive, RuleSharedBaseline
 			d.Field = pv.Field
 			d.Reason = fmt.Sprintf("private value of field %q also appears in %s baseline traffic", pv.Field, in.AccessedAs)
 			return d
 		}
-		d.Verdict, d.Rule = Confirmed, RulePrivateValue
+		d.Verdict, d.Rule, d.Class = Confirmed, RulePrivateValue, ClassObjectRead
 		d.Field = pv.Field
 		d.Reason = fmt.Sprintf("%s received %s's private value for field %q",
 			in.AccessedAs, in.OwnerLabel, pv.Field)
+		return d
+	}
+
+	if status >= 200 && status < 300 && len(in.ObjectID) >= 4 &&
+		jsonIDFieldEquals(body, in.ObjectID) && !inBaseline(in.ObjectID, in.BaselineBodies) {
+		d.Verdict, d.Rule, d.Class = Inconclusive, RuleObjectNoMarker, ClassFieldStripped
+		d.Reason = fmt.Sprintf("%s received %s's object %q with private fields stripped (field-level enforcement); object-level access unproven as a data leak", in.AccessedAs, in.OwnerLabel, in.ObjectID)
 		return d
 	}
 
@@ -317,4 +371,44 @@ func findPath(v any, marker, path string) string {
 		}
 	}
 	return ""
+}
+
+// jsonIDFieldEquals reports whether body is a JSON
+// object whose id-like field equals id. A bare substring
+// match proves nothing (the id is usually in the URL and
+// may be echoed); a structured id field means the server
+// serialised the object itself.
+func jsonIDFieldEquals(body, id string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	for _, k := range []string{"id", "_id", "uuid", "object_id", "objectId"} {
+		if s, ok := v[k].(string); ok && s == id {
+			return true
+		}
+		if f, ok := v[k].(float64); ok && fmt.Sprintf("%v", f) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyCache separates a shared-cache leak from a
+// missing ownership check (Kimi review 2026-12-14): if
+// the plain replay confirmed but a cache-busted,
+// fresh-session replay did not, the marker most likely
+// came from a cache keyed without auth — a real flaw,
+// but a different one with different remediation, so it
+// is classified cache_leak and never reportable as BOLA.
+// Both confirming keeps the original verdict.
+func ClassifyCache(plain, fresh Decision) Decision {
+	if plain.Verdict == Confirmed && fresh.Verdict != Confirmed {
+		out := plain
+		out.Verdict, out.Rule, out.Class = Inconclusive, RuleCacheLeak, ClassCacheLeak
+		out.Reportable = false
+		out.Reason = "marker present on plain replay but absent on cache-busted fresh-session replay: shared-cache leak, not proven missing ownership check"
+		return out
+	}
+	return plain
 }
