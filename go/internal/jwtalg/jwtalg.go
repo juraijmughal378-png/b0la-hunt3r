@@ -17,8 +17,11 @@
 // signature segment is never stored; the token, its
 // signature and the kid value never appear on an entry or
 // in Detail. Only alg, typ, kid presence and whether the
-// kid is injection-shaped (path traversal ../ or ..\, a
-// single quote, or the word union) are recorded.
+// kid is injection-shaped (path traversal in raw, encoded,
+// double-encoded or overlong spelling, an absolute path or
+// file/URL kid, a single quote, or a UNION SELECT fragment)
+// are recorded. Duplicate alg/kid keys are judged
+// worst-first: verifiers disagree on first-vs-last.
 //
 // Entries are grouped by method, endpoint template
 // (scheme://host/path, numeric and UUID segments folded to
@@ -80,7 +83,7 @@ var (
 	// header segment decodes to a JSON object with a
 	// string alg, which is what keeps version strings,
 	// hostnames and other dotted text out.
-	candidateRe = regexp.MustCompile(`[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]{2,}={0,2}\.[A-Za-z0-9_-]*={0,2}`)
+	candidateRe = regexp.MustCompile(`[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]*={0,2}`)
 	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	numericRe   = regexp.MustCompile(`^\d+$`)
 	// headerValueRe bounds what alg/typ spellings may be
@@ -88,7 +91,7 @@ var (
 	// recorded as "other" so an attacker-chosen header
 	// string cannot ride into a report.
 	headerValueRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]{0,31}$`)
-	unionRe       = regexp.MustCompile(`(?i)\bunion\b`)
+	unionRe       = regexp.MustCompile(`(?i)(?:\bunion[ \t\r\n]+(?:all[ \t\r\n]+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
 )
 
 // maxHeaderSegment caps the header segment we will decode;
@@ -309,17 +312,22 @@ func shapesInExchange(ex models.Exchange) []headerShape {
 	sources := []string{ex.URL, ex.RequestBody, ex.ResponseBody}
 	if decoded, err := url.QueryUnescape(ex.URL); err == nil && decoded != ex.URL {
 		sources = append(sources, decoded)
+		// A second pass: dots double-encoded (%252e) reach
+		// stacks that decode the query twice.
+		if twice, err := url.QueryUnescape(decoded); err == nil && twice != decoded {
+			sources = append(sources, twice)
+		}
 	}
 	seenTokens := map[string]bool{}
 	shapes := []headerShape{}
 	for _, source := range sources {
 		// Exact prefilter: a candidate needs two dots and
-		// at least 8+1+2+1 bytes, so shorter or dot-poor
+		// at least 8+1+1 bytes, so shorter or dot-poor
 		// sources cannot match candidateRe. This skips the
 		// regex scan (the roll-up's top hotspot on the
 		// crAPI recordings) for most URLs and small bodies
 		// without changing which tokens are found.
-		if len(source) < 12 || strings.Count(source, ".") < 2 {
+		if len(source) < 10 || strings.Count(source, ".") < 2 {
 			continue
 		}
 		for _, loc := range candidateRe.FindAllStringIndex(source, -1) {
@@ -351,6 +359,13 @@ func standalone(source string, start, end int) bool {
 	if end+1 < len(source) && source[end] == '.' && isSegmentByte(source[end+1]) {
 		return false
 	}
+	// Glued to padding junk ("token=extra", "token===")
+	// the candidate is a truncated read of a longer
+	// string, not a whole token. A preceding '=' is an
+	// ordinary assignment (?token=...) and stays fine.
+	if end < len(source) && (source[end] == '=' || isSegmentByte(source[end])) {
+		return false
+	}
 	return true
 }
 
@@ -364,6 +379,10 @@ func isSegmentByte(b byte) bool {
 // the header is not a JSON object carrying a string alg —
 // the gate that separates JWTs from dotted non-JWTs. The
 // payload and signature segments are never decoded.
+//
+// Duplicate keys are judged worst-first: verifiers disagree
+// on first-vs-last for a repeated alg/kid, so a dangerous
+// spelling in either position inventories as dangerous.
 func decodeHeader(token string) (headerShape, bool) {
 	segment, _, _ := strings.Cut(token, ".")
 	if len(segment) > maxHeaderSegment {
@@ -374,22 +393,61 @@ func decodeHeader(token string) (headerShape, bool) {
 	if err != nil {
 		return headerShape{}, false
 	}
-	var header map[string]any
-	if err := json.Unmarshal(raw, &header); err != nil || header == nil {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	open, err := dec.Token()
+	if err != nil || open != json.Delim('{') {
 		return headerShape{}, false
 	}
-	algValue, ok := header["alg"].(string)
-	if !ok {
+	var algs []string
+	var shape headerShape
+	typSeen := false
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return headerShape{}, false
+		}
+		key, _ := keyToken.(string)
+		switch key {
+		case "alg", "typ", "kid":
+			var value any
+			if err := dec.Decode(&value); err != nil {
+				return headerShape{}, false
+			}
+			text, isString := value.(string)
+			switch key {
+			case "alg":
+				if !isString {
+					return headerShape{}, false
+				}
+				algs = append(algs, text)
+			case "typ":
+				if isString && !typSeen {
+					typSeen = true
+					shape.typ = sanitiseHeaderValue(text)
+				}
+			case "kid":
+				shape.hasKid = true
+				if isString && kidInjectionShaped(text) {
+					shape.kidInjectionShaped = true
+				}
+			}
+		default:
+			var discard any
+			if err := dec.Decode(&discard); err != nil {
+				return headerShape{}, false
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil { // closing brace
 		return headerShape{}, false
 	}
-	shape := headerShape{algorithm: normaliseAlg(algValue)}
-	if typValue, ok := header["typ"].(string); ok {
-		shape.typ = sanitiseHeaderValue(typValue)
+	if dec.More() || len(algs) == 0 {
+		return headerShape{}, false
 	}
-	if kidValue, present := header["kid"]; present {
-		shape.hasKid = true
-		if kid, ok := kidValue.(string); ok && kidInjectionShaped(kid) {
-			shape.kidInjectionShaped = true
+	shape.algorithm = normaliseAlg(algs[0])
+	for _, alg := range algs[1:] {
+		if normaliseAlg(alg) == "none" {
+			shape.algorithm = "none"
 		}
 	}
 	return shape, true
@@ -401,7 +459,7 @@ func decodeHeader(token string) (headerShape, bool) {
 // with the plain one), and records anything else as
 // "other".
 func normaliseAlg(alg string) string {
-	trimmed := strings.TrimSpace(alg)
+	trimmed := strings.Trim(alg, " \t")
 	if strings.EqualFold(trimmed, "none") {
 		return "none"
 	}
@@ -409,7 +467,7 @@ func normaliseAlg(alg string) string {
 }
 
 func sanitiseHeaderValue(value string) string {
-	trimmed := strings.TrimSpace(value)
+	trimmed := strings.Trim(value, " \t")
 	if headerValueRe.MatchString(trimmed) {
 		return trimmed
 	}
@@ -417,15 +475,35 @@ func sanitiseHeaderValue(value string) string {
 }
 
 // kidInjectionShaped reports whether a kid value is
-// path-traversal or SQLi shaped: ../ or ..\ (including
-// percent-encoded spellings), a single quote, or the word
-// union. The value is inspected here and nowhere else; it
-// is never stored or printed.
+// path-traversal or SQLi shaped: ../ or ..\\ (including
+// percent-encoded, double-encoded and overlong spellings),
+// an absolute path or file/URL kid a lookup would resolve
+// outside an allowlist, a single quote, or a UNION SELECT
+// fragment. The value is inspected here and nowhere else;
+// it is never stored or printed.
 func kidInjectionShaped(kid string) bool {
 	lowered := strings.ToLower(kid)
-	if strings.Contains(lowered, "../") || strings.Contains(lowered, `..\`) ||
-		strings.Contains(lowered, "..%2f") || strings.Contains(lowered, "..%5c") ||
-		strings.Contains(lowered, "%2e%2e") || strings.Contains(kid, "'") {
+	trimmed := strings.Trim(lowered, " \t")
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) ||
+		strings.HasPrefix(trimmed, "file:") ||
+		strings.HasPrefix(trimmed, "http://") ||
+		strings.HasPrefix(trimmed, "https://") ||
+		(len(trimmed) >= 3 && trimmed[1] == ':' &&
+			(trimmed[2] == '/' || trimmed[2] == '\\') &&
+			trimmed[0] >= 'a' && trimmed[0] <= 'z') {
+		return true
+	}
+	for _, marker := range []string{
+		"../", `..\`, "..;/", `..;\`,
+		"..%2f", "..%5c", "%2e%2e",
+		"..%252f", "..%255c", "%252e%252e",
+		"%c0%af", "%c0%9c",
+	} {
+		if strings.Contains(lowered, marker) {
+			return true
+		}
+	}
+	if strings.Contains(kid, "'") {
 		return true
 	}
 	return unionRe.MatchString(kid)

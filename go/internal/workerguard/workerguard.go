@@ -57,12 +57,27 @@ const (
 const maxBodyScan = 256 * 1024
 
 // Worker identifiers are case-sensitive in JavaScript, so
-// this pattern deliberately is too: new worker(...) is
-// some other constructor, not a Web Worker.
-var workerRe = regexp.MustCompile(
-	`\bnew\s+(?:window\s*\.\s*)?(SharedWorker|Worker)\s*\(\s*(?:` +
-		`"([^"]*)"|'([^']*)'|` + "`([^`$]*)`" +
-		`|((?:window\s*\.\s*)?URL\s*\.\s*createObjectURL\s*\())`)
+// these patterns deliberately are too: new worker(...) is
+// some other constructor, not a Web Worker. The constructor
+// may be bare or on a global object, in dot, bracket or
+// optional-chain notation; matches preceded by a member dot
+// or $ (new foo.Worker is not matched, new $Worker neither)
+// are filtered in scan.
+const globalObject = `(?:window|self|globalThis|top|parent)`
+
+func memberOf(name string) string {
+	return `(?:\s*(?:\?\.|\.)\s*` + name +
+		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
+}
+
+var (
+	workerRe = regexp.MustCompile(
+		`\bnew\s+(?:` + globalObject + memberOf(`(SharedWorker|Worker)`) +
+			`|(SharedWorker|Worker))\s*\(`)
+	createObjectURLRe = regexp.MustCompile(
+		`^(?:` + globalObject + memberOf("URL") + `|URL)` +
+			memberOf("createObjectURL") + `\s*\(`)
+)
 
 // Entry is one aggregated workerguard signal. Shapes
 // carries "worker:http"/"sharedworker:blob" style shapes
@@ -138,66 +153,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(body, "Worker") {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-
-		for _, m := range workerRe.FindAllStringSubmatch(body, -1) {
-			kind := "worker"
-			if m[1] == "SharedWorker" {
-				kind = "sharedworker"
-			}
-			if m[5] != "" {
-				// new Worker(URL.createObjectURL(...)):
-				// a blob worker by construction.
-				add(ex, template, VerdictInlineScript, false, kind+":blob")
-				continue
-			}
-			script := strings.TrimSpace(firstGroup(m[2:5]))
-			if script == "" {
-				continue
-			}
-			lower := strings.ToLower(script)
-			switch {
-			case strings.HasPrefix(lower, "blob:"):
-				add(ex, template, VerdictInlineScript, false, kind+":blob")
-				continue
-			case strings.HasPrefix(lower, "data:"):
-				add(ex, template, VerdictInlineScript, false, kind+":data")
-				continue
-			}
-			resolved, cross, ok := classify(page, script)
-			if !ok {
-				continue // non-http(s) script: not inventoried
-			}
-			plainHTTP := strings.EqualFold(resolved.Scheme, "http") &&
-				!isLoopback(resolved.Hostname())
-			category := "same-origin"
-			if cross {
-				category = "cross-origin"
-			}
-			if plainHTTP {
-				category = "http"
-			}
-			shape := kind + ":" + category
-			loud := false
-			if plainHTTP {
-				add(ex, template, VerdictHTTPScript, true, shape)
-				loud = true
-			}
-			if cross {
-				add(ex, template, VerdictCrossOriginScript, true, shape)
-				loud = true
-			}
-			if !loud {
-				add(ex, template, VerdictSameOriginScript, false, shape)
-			}
-		}
+		scan(body, page, func(verdict string, loud bool, shape string) {
+			add(ex, template, verdict, loud, shape)
+		})
 	}
 
 	out := []Entry{}
@@ -222,6 +185,88 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// scan inventories one body. add records one hit.
+func scan(rawBody string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	body := codeView(rawBody)
+	for _, m := range workerRe.FindAllStringSubmatchIndex(body, -1) {
+		if precededByMember(body, m[0]) {
+			continue
+		}
+		kind := "worker"
+		if strings.Contains(body[m[0]:m[1]], "SharedWorker") {
+			kind = "sharedworker"
+		}
+		arg := body[m[1]:]
+		trimmed := strings.TrimLeft(arg, " \t\n\r\f\v")
+		if createObjectURLRe.MatchString(trimmed) {
+			// new Worker(URL.createObjectURL(...)):
+			// a blob worker by construction.
+			add(VerdictInlineScript, false, kind+":blob")
+			continue
+		}
+		script, end, ok := parseLiteralConcat(body, m[1])
+		if !ok || !literalArgEnds(body, end) {
+			continue // variable/dynamic argument: never guessed
+		}
+		script = strings.Trim(script, " \x00\x01\x02\x03\x04\x05\x06\x07\x08"+
+			"\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19"+
+			"\x1a\x1b\x1c\x1d\x1e\x1f")
+		script = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+			Replace(script)
+		if script == "" {
+			continue
+		}
+		lower := strings.ToLower(script)
+		switch {
+		case strings.HasPrefix(lower, "blob:"):
+			add(VerdictInlineScript, false, kind+":blob")
+			continue
+		case strings.HasPrefix(lower, "data:"):
+			add(VerdictInlineScript, false, kind+":data")
+			continue
+		}
+		resolved, cross, ok := classify(page, script)
+		if !ok {
+			continue // non-http(s) script: not inventoried
+		}
+		plainHTTP := strings.EqualFold(resolved.Scheme, "http") &&
+			!isLoopback(resolved.Hostname())
+		category := "same-origin"
+		if cross {
+			category = "cross-origin"
+		}
+		if plainHTTP {
+			category = "http"
+		}
+		shape := kind + ":" + category
+		loud := false
+		if plainHTTP {
+			add(VerdictHTTPScript, true, shape)
+			loud = true
+		}
+		if cross {
+			add(VerdictCrossOriginScript, true, shape)
+			loud = true
+		}
+		if !loud {
+			add(VerdictSameOriginScript, false, shape)
+		}
+	}
+}
+
+// literalArgEnds reports whether a parsed literal is the
+// whole argument: the next token is , or ). A literal
+// followed by .method() or another operator is a dynamic
+// expression whose value is not the literal.
+func literalArgEnds(body string, end int) bool {
+	for end < len(body) && (body[end] == ' ' || body[end] == '\t' ||
+		body[end] == '\n' || body[end] == '\r') {
+		end++
+	}
+	return end < len(body) && (body[end] == ',' || body[end] == ')')
+}
+
 func firstGroup(groups []string) string {
 	for _, g := range groups {
 		if g != "" {
@@ -232,15 +277,19 @@ func firstGroup(groups []string) string {
 }
 
 // isLoopback reports whether host is a loopback name or
-// address, where browsers treat http as a secure context.
+// address, where browsers treat http as a secure context:
+// localhost and subdomains, the whole 127/8 range in any
+// WHATWG spelling, and ::1.
 func isLoopback(host string) bool {
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		host == "127.0.0.1" || host == "::1"
+	return isLoopbackCanonical(host)
 }
 
+// classify resolves a literal script reference against the
+// page with browser URL cleanup, and judges cross-origin
+// by canonical host:port (default ports and trailing dots
+// fold, a non-default port is a different origin).
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
-	u, err := url.Parse(strings.TrimSpace(ref))
+	u, err := url.Parse(cleanURLRef(ref))
 	if err != nil {
 		return nil, false, false
 	}
@@ -251,7 +300,7 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
 	if resolved.Host == "" {
 		return nil, false, false
 	}
-	cross = !strings.EqualFold(resolved.Host, page.Host)
+	cross = canonicalHostPort(resolved) != canonicalHostPort(page)
 	return resolved, cross, true
 }
 

@@ -21,7 +21,8 @@
 // This package works from the spec alone, like specsecurity: it
 // groups the declared-auth inventory by path and flags every write
 // operation (PUT, PATCH, DELETE, POST) whose declared auth is
-// strictly weaker than the GET on the same path, on this ladder:
+// strictly weaker than the read (GET, or HEAD when no GET is
+// declared) on the same resource, on this ladder:
 //
 //	secured / global (auth declared) > undeclared (not written down)
 //	> public (explicitly no auth)
@@ -62,8 +63,9 @@ type Asymmetry struct {
 	WriteMethod string
 	WriteState  string
 	// Kind names the shape: write-public-while-read-secured,
-	// write-undeclared-while-read-secured, or
-	// write-public-while-read-undeclared.
+	// write-undeclared-while-read-secured,
+	// write-public-while-read-undeclared, or the honest
+	// write-unknown-while-read-* for an unrecognised state.
 	Kind string
 }
 
@@ -72,7 +74,19 @@ type Asymmetry struct {
 func (a Asymmetry) Detail() string {
 	return fmt.Sprintf("%s on %s declares %s, but %s declares %s — "+
 		"a caller refused the read could still perform the write",
-		a.ReadMethod, a.Path, a.ReadState, a.WriteMethod, a.WriteState)
+		cleanDetail(a.ReadMethod), cleanDetail(a.Path), cleanDetail(a.ReadState),
+		cleanDetail(a.WriteMethod), cleanDetail(a.WriteState))
+}
+
+// cleanDetail folds control characters in a spec-supplied string
+// so a hostile path cannot forge report lines.
+func cleanDetail(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '�'
+		}
+		return r
+	}, value)
 }
 
 // strength ranks a declared-auth state on the ladder
@@ -93,16 +107,21 @@ func strength(state string) int {
 
 // kindName names the shape of a read/write strength gap.
 func kindName(readState, writeState string) string {
-	if writeState == "public" {
-		if readState == "undeclared" {
-			return "write-public-while-read-undeclared"
-		}
-		return "write-public-while-read-secured"
+	readLabel := readState
+	if readState == "global" {
+		readLabel = "secured"
 	}
-	return "write-undeclared-while-read-secured"
+	switch writeState {
+	case "public", "undeclared":
+		return "write-" + writeState + "-while-read-" + readLabel
+	default:
+		// An unrecognised state is labelled unknown, never
+		// dressed up as a state it is not.
+		return "write-unknown-while-read-" + readLabel
+	}
 }
 
-// resourceRoot strips trailing `{param}` segments from a path
+// resourceRoot strips trailing parameter segments from a path
 // template, so operations on a collection and on one of its items
 // group together: GET /thirdparties/{id}/bankaccounts and PUT
 // /thirdparties/{id}/bankaccounts/{rowid} are the same resource,
@@ -110,35 +129,60 @@ func kindName(readState, writeState string) string {
 // the Dolibarr case the guarded read and the unguarded writes sit
 // on exactly those two templates. Only trailing parameters are
 // stripped, so /api/users/{id} and /api/users/{id}/posts/{post_id}
-// stay separate resources.
+// stay separate resources. A parameter may sit inside its segment
+// ({id}.json) or be percent-encoded (%7Bid%7D), and a trailing
+// slash does not make a different resource.
 func resourceRoot(path string) string {
+	path = strings.TrimSpace(path)
+	for len(path) > 1 && strings.HasSuffix(path, "/") {
+		path = path[:len(path)-1]
+	}
 	for {
 		i := strings.LastIndex(path, "/")
 		if i < 0 {
 			return path
 		}
 		seg := path[i+1:]
-		if len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}' {
-			path = path[:i]
-			continue
+		if !isParamSegment(seg) {
+			return path
 		}
-		return path
+		path = path[:i]
+		if path == "" {
+			return "/"
+		}
 	}
+}
+
+// isParamSegment reports whether a path segment carries a
+// `{param}` template, raw or percent-encoded.
+func isParamSegment(seg string) bool {
+	if open := strings.Index(seg, "{"); open >= 0 && strings.Contains(seg[open:], "}") {
+		return true
+	}
+	lower := strings.ToLower(seg)
+	open := strings.Index(lower, "%7b")
+	return open >= 0 && strings.Contains(lower[open:], "%7d")
 }
 
 // FindAsymmetries returns every write operation on a resource
 // whose declared auth is strictly weaker than that resource's
-// GET, sorted by (path, write method in verb-try order). A
-// resource is a path template with trailing `{param}` segments
+// read, sorted by (path, write method in verb-try order). A
+// resource is a path template with trailing parameter segments
 // stripped, so a guarded read on the collection covers unguarded
 // writes on its items (the Dolibarr shape). The read baseline is
-// the strongest GET on the resource; a resource with no GET, or
-// with no weaker write, contributes nothing. A write that is
-// stronger than its read (public read, secured write) is not
-// flagged: guarding the write more than the read is not a hole.
+// the strongest GET on the resource — or HEAD when no GET is
+// declared, GET winning ties; a resource with no read, or with
+// no weaker write, contributes nothing. A write that is stronger
+// than its read (public read, secured write) is not flagged:
+// guarding the write more than the read is not a hole. Method and
+// state spelling is normalised (case, padding), and an exact
+// duplicate write entry is reported once.
 func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 	byRoot := make(map[string][]models.OperationSecurity)
 	for _, op := range inventory {
+		op.Method = strings.ToUpper(strings.TrimSpace(op.Method))
+		op.State = strings.ToLower(strings.TrimSpace(op.State))
+		op.Path = strings.TrimSpace(op.Path)
 		root := resourceRoot(op.Path)
 		byRoot[root] = append(byRoot[root], op)
 	}
@@ -151,11 +195,19 @@ func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 	for _, root := range roots {
 		ops := byRoot[root]
 		var read *models.OperationSecurity
-		byMethod := make(map[string][]models.OperationSecurity)
+		// Writes indexed by (path, method): scanning every write
+		// for every path is quadratic on a huge single resource.
+		writes := make(map[string]map[string][]models.OperationSecurity)
 		for _, op := range ops {
-			byMethod[op.Method] = append(byMethod[op.Method], op)
-			if op.Method == "GET" {
-				if read == nil || strength(op.State) > strength(read.State) {
+			if writes[op.Path] == nil {
+				writes[op.Path] = make(map[string][]models.OperationSecurity)
+			}
+			writes[op.Path][op.Method] = append(writes[op.Path][op.Method], op)
+			if op.Method == "GET" || op.Method == "HEAD" {
+				better := read == nil || strength(op.State) > strength(read.State) ||
+					(strength(op.State) == strength(read.State) &&
+						read.Method == "HEAD" && op.Method == "GET")
+				if better {
 					op := op
 					read = &op
 				}
@@ -166,24 +218,23 @@ func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 		}
 		// Writes on one path, in verb-try order, then the next
 		// path in sorted order — so the output is deterministic.
-		writePaths := make([]string, 0)
-		seen := make(map[string]bool)
-		for _, op := range ops {
-			if !seen[op.Path] {
-				seen[op.Path] = true
-				writePaths = append(writePaths, op.Path)
-			}
+		writePaths := make([]string, 0, len(writes))
+		for path := range writes {
+			writePaths = append(writePaths, path)
 		}
 		sort.Strings(writePaths)
+		seen := make(map[string]bool)
 		for _, path := range writePaths {
 			for _, method := range writeMethods {
-				for _, write := range byMethod[method] {
-					if write.Path != path {
-						continue
-					}
+				for _, write := range writes[path][method] {
 					if strength(write.State) >= strength(read.State) {
 						continue
 					}
+					key := write.Path + "\x00" + write.Method + "\x00" + write.State
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
 					out = append(out, Asymmetry{
 						Path:        write.Path,
 						ReadMethod:  read.Method,

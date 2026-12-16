@@ -74,7 +74,7 @@ func TestCoverageClassifySuffix(t *testing.T) {
 		{"document.domain = `x`", VerdictAssignment, "assignment:literal", true},
 		{`document.domain = compute()`, VerdictAssignment, "assignment:expression", true},
 		{`document.domain += ".test"`, VerdictAssignment, "assignment:literal", true},
-		{`DOCUMENT.DOMAIN = "x"`, VerdictAssignment, "assignment:literal", true},
+		{`document.dom\u0061in = "x"`, VerdictAssignment, "assignment:literal", true},
 		{`document["domain"] = "x"`, VerdictAssignment, "assignment:literal", true},
 		{`document.domain == "x"`, VerdictRead, "read:comparison", false},
 		{`document.domain != "x"`, VerdictRead, "read:comparison", false},

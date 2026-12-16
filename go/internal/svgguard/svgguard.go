@@ -36,10 +36,10 @@ package svgguard
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -69,15 +69,7 @@ var knownSVGEvents = map[string]bool{
 // maxBodyScan bounds the HTML/SVG scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	svgBlockRe = regexp.MustCompile(`(?is)<svg\b.*?</svg\s*>`)
-	svgOpenRe  = regexp.MustCompile(`(?is)<svg\b`)
-	scriptRe   = regexp.MustCompile(`(?is)<script\b`)
-	handlerRe  = regexp.MustCompile(`(?is)[\s/](on[a-z]+)\s*=`)
-	hrefRe     = regexp.MustCompile(`(?is)\b(?:xlink:href|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	foreignRe  = regexp.MustCompile(`(?is)<foreignobject\b`)
-	entityRe   = regexp.MustCompile(`&#(x[0-9a-fA-F]+|[0-9]+);?`)
-)
+var svgOpenRe = regexp.MustCompile(`(?is)<svg\b`)
 
 // Entry is one aggregated svgguard signal. Shapes carries
 // "inline:script"/"served:event-handler:onload" style
@@ -167,47 +159,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if isServedSVG(ex, page) {
 			context = "served"
 		}
-
-		blocks := svgBlockRe.FindAllString(body, -1)
-		if len(blocks) == 0 && context == "served" {
-			// A served SVG document with no closing tag
-			// is still one SVG document to inventory.
-			blocks = []string{body}
-		}
-		for _, block := range blocks {
-			found := false
-			for range scriptRe.FindAllString(block, -1) {
-				add(ex, template, VerdictScriptInSVG, true, context+":script")
-				found = true
-			}
-			for _, m := range handlerRe.FindAllStringSubmatch(block, -1) {
-				// Handler name is allowlisted (audit
-				// 2026-12-14): arbitrary on<word>= tokens
-				// are recorded as "other", never verbatim.
-				name := strings.ToLower(m[1])
-				if !knownSVGEvents[name] {
-					name = "other"
-				}
-				add(ex, template, VerdictEventHandler, true,
-					context+":event-handler:"+name)
-				found = true
-			}
-			for _, m := range hrefRe.FindAllStringSubmatch(block, -1) {
-				if isJavaScriptTarget(firstGroup(m[1:4])) {
-					add(ex, template, VerdictJavaScriptHref, true,
-						context+":javascript-href")
-					found = true
-				}
-			}
-			for range foreignRe.FindAllString(block, -1) {
-				add(ex, template, VerdictForeignObject, false,
-					context+":foreign-object")
-				found = true
-			}
-			if !found {
-				add(ex, template, VerdictCleanSVG, false, context+":clean")
-			}
-		}
+		scanSVG(body, context, xmlMode(ex, page),
+			func(verdict string, loud bool, shape string) {
+				add(ex, template, verdict, loud, shape)
+			})
 	}
 
 	out := []Entry{}
@@ -232,36 +187,54 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// contentTypeEssence is the lower-cased media type before
+// any parameters, so a note parameter mentioning a type
+// does not become that type.
+func contentTypeEssence(ex models.Exchange) (string, bool) {
+	ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type")
+	if !ok {
+		return "", false
+	}
+	if i := strings.Index(ct, ";"); i >= 0 {
+		ct = ct[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(ct)), true
+}
+
 // isServedSVG reports whether the response itself is an
-// SVG document, by content type or .svg path, rather than
-// HTML carrying inline SVG.
+// SVG document, by content-type essence or .svg path,
+// rather than HTML carrying inline SVG.
 func isServedSVG(ex models.Exchange, page *url.URL) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok &&
-		strings.Contains(strings.ToLower(ct), "image/svg") {
+	if essence, ok := contentTypeEssence(ex); ok &&
+		essence == "image/svg+xml" {
 		return true
 	}
 	return strings.HasSuffix(strings.ToLower(page.Path), ".svg")
 }
 
+// xmlMode reports whether the body is parsed as XML (case-
+// sensitive names) rather than HTML: an XML content-type
+// essence, or a .svg path with no content type. A .svg path
+// served as text/html is HTML-parsed, as a browser does.
+func xmlMode(ex models.Exchange, page *url.URL) bool {
+	if essence, ok := contentTypeEssence(ex); ok {
+		switch essence {
+		case "image/svg+xml", "application/xml", "text/xml",
+			"application/xhtml+xml":
+			return true
+		}
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(page.Path), ".svg")
+}
+
 // isJavaScriptTarget normalises a link target the way a
-// browser's scheme check effectively does — numeric
-// character references decoded, whitespace/control
-// characters removed — then judges the scheme.
+// browser's scheme check effectively does — character
+// references decoded once, whitespace/control characters
+// removed — then judges the scheme. A non-breaking space
+// is not URL whitespace and keeps the target relative.
 func isJavaScriptTarget(raw string) bool {
-	decoded := entityRe.ReplaceAllStringFunc(raw, func(m string) string {
-		sub := entityRe.FindStringSubmatch(m)
-		var n int64
-		var err error
-		if strings.HasPrefix(strings.ToLower(sub[1]), "x") {
-			n, err = strconv.ParseInt(sub[1][1:], 16, 32)
-		} else {
-			n, err = strconv.ParseInt(sub[1], 10, 32)
-		}
-		if err != nil || n < 0 || n > 0x10FFFF {
-			return m
-		}
-		return string(rune(n))
-	})
+	decoded := html.UnescapeString(raw)
 	var b strings.Builder
 	for _, r := range decoded {
 		if r > ' ' && r != 0x7f {
@@ -271,13 +244,315 @@ func isJavaScriptTarget(raw string) bool {
 	return strings.HasPrefix(strings.ToLower(b.String()), "javascript:")
 }
 
-func firstGroup(groups []string) string {
-	for _, g := range groups {
-		if g != "" {
-			return g
+type svgAttr struct{ name, value string }
+
+// scanSVG walks real tags in the body, tracking SVG element
+// depth. Comments, CDATA, processing instructions, text
+// content and raw-text element content are inert; only
+// attributes on tags inside an SVG element (or the svg tag
+// itself) are judged, by exact name, first duplicate wins.
+// Nested, unclosed and self-closing SVG elements are blocks
+// as a browser builds them.
+func scanSVG(body, context string, xml bool,
+	add func(verdict string, loud bool, shape string)) {
+	depth := 0
+	blockFound := false
+	emit := func(verdict string, loud bool, shape string) {
+		add(verdict, loud, context+":"+shape)
+		blockFound = true
+	}
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
+		}
+		i += j
+		rest := body[i:]
+		switch {
+		case strings.HasPrefix(rest, "<!--"):
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				i = len(body)
+			} else {
+				i += 4 + end + 3
+			}
+			continue
+		case strings.HasPrefix(rest, "<![CDATA["):
+			end := strings.Index(rest[9:], "]]>")
+			if end < 0 {
+				i = len(body)
+			} else {
+				i += 9 + end + 3
+			}
+			continue
+		case strings.HasPrefix(rest, "<!"):
+			i += skipDeclaration(rest)
+			continue
+		case strings.HasPrefix(rest, "<?"):
+			if xml {
+				end := strings.Index(rest[2:], "?>")
+				if end < 0 {
+					i = len(body)
+				} else {
+					i += 2 + end + 2
+				}
+			} else if end := strings.IndexByte(rest, '>'); end < 0 {
+				i = len(body)
+			} else {
+				i += end + 1
+			}
+			continue
+		}
+		name, attrs, selfClosing, next, closing, ok := parseTag(rest)
+		if !ok {
+			i++
+			continue
+		}
+		i += next
+		local := localName(name, xml)
+		if closing {
+			if local == "svg" && depth > 0 {
+				depth--
+				if depth == 0 {
+					if !blockFound {
+						add(VerdictCleanSVG, false, context+":clean")
+					}
+					blockFound = false
+				}
+			}
+			continue
+		}
+		isSVG := local == "svg"
+		inside := depth > 0 || isSVG
+		if inside {
+			for _, attr := range attrs {
+				attrName := attr.name
+				if !xml {
+					attrName = strings.ToLower(attrName)
+				}
+				if isHandlerName(attrName) {
+					handler := attrName
+					if !knownSVGEvents[handler] {
+						handler = "other"
+					}
+					emit(VerdictEventHandler, true,
+						"event-handler:"+handler)
+				}
+				if (attrName == "href" || attrName == "xlink:href") &&
+					isJavaScriptTarget(attr.value) {
+					emit(VerdictJavaScriptHref, true, "javascript-href")
+				}
+			}
+			if depth > 0 && local == "script" {
+				emit(VerdictScriptInSVG, true, "script")
+			}
+			if depth > 0 && (local == "foreignObject" ||
+				!xml && local == "foreignobject") {
+				emit(VerdictForeignObject, false, "foreign-object")
+			}
+		}
+		if isSVG {
+			if selfClosing {
+				if depth == 0 && !blockFound {
+					add(VerdictCleanSVG, false, context+":clean")
+				}
+				if depth == 0 {
+					blockFound = false
+				}
+			} else {
+				if depth == 0 {
+					// blockFound already reflects the
+					// svg tag's own attributes.
+				}
+				depth++
+			}
+			continue
+		}
+		if !xml && !selfClosing && isRawTextElement(local) {
+			i += skipRawText(body[i:], local)
 		}
 	}
-	return ""
+	if depth > 0 && !blockFound {
+		add(VerdictCleanSVG, false, context+":clean")
+	}
+}
+
+// localName folds a tag name for comparison: HTML names are
+// case-insensitive; XML names are exact, with any namespace
+// prefix stripped to the local part.
+func localName(name string, xml bool) string {
+	if xml {
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			return name[i+1:]
+		}
+		return name
+	}
+	return strings.ToLower(name)
+}
+
+func isHandlerName(name string) bool {
+	if len(name) < 3 || !strings.HasPrefix(name, "on") {
+		return false
+	}
+	for _, r := range name[2:] {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isRawTextElement(name string) bool {
+	switch name {
+	case "script", "style", "textarea", "title":
+		return true
+	}
+	return false
+}
+
+// skipDeclaration skips a <! ... > declaration, honouring a
+// bracketed internal subset and quoted strings inside it.
+func skipDeclaration(rest string) int {
+	depth := 0
+	var quote byte
+	for i := 2; i < len(rest); i++ {
+		c := rest[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '[':
+			depth++
+		case ']':
+			depth--
+		case '>':
+			if depth <= 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(rest)
+}
+
+// skipRawText skips raw-text content up to and including
+// the matching close tag.
+func skipRawText(rest, name string) int {
+	lower := strings.ToLower(rest)
+	needle := "</" + name
+	for from := 0; ; {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return len(rest)
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(rest) || strings.ContainsRune(
+			" \t\n\f\r/>", rune(rest[after])) {
+			if gt := strings.IndexByte(rest[after:], '>'); gt >= 0 {
+				return after + gt + 1
+			}
+			return len(rest)
+		}
+		from = after
+	}
+}
+
+// parseTag parses one tag at the start of rest (which
+// begins with <): name, attributes in order (first
+// duplicate wins, decided by the caller-visible list),
+// self-closing flag, bytes consumed and closing flag.
+// Attribute values are returned raw; entity decoding is
+// the judgement's job, exactly once.
+func parseTag(rest string) (name string, attrs []svgAttr,
+	selfClosing bool, next int, closing bool, ok bool) {
+	i := 1
+	if i < len(rest) && rest[i] == '/' {
+		closing = true
+		i++
+	}
+	start := i
+	for i < len(rest) && !isTagSpace(rest[i]) && rest[i] != '/' &&
+		rest[i] != '>' {
+		i++
+	}
+	if start == i {
+		return "", nil, false, 0, false, false
+	}
+	name = rest[start:i]
+	seen := map[string]bool{}
+	for i < len(rest) {
+		for i < len(rest) && isTagSpace(rest[i]) {
+			i++
+		}
+		if i >= len(rest) {
+			break
+		}
+		if rest[i] == '>' {
+			return name, attrs, selfClosing, i + 1, closing, true
+		}
+		if rest[i] == '/' {
+			// Self-closing only when the slash is the
+			// last thing before >.
+			j := i + 1
+			for j < len(rest) && isTagSpace(rest[j]) {
+				j++
+			}
+			if j < len(rest) && rest[j] == '>' {
+				return name, attrs, true, j + 1, closing, true
+			}
+			i++
+			continue
+		}
+		attrStart := i
+		for i < len(rest) && !isTagSpace(rest[i]) && rest[i] != '=' &&
+			rest[i] != '/' && rest[i] != '>' {
+			i++
+		}
+		attrName := rest[attrStart:i]
+		for i < len(rest) && isTagSpace(rest[i]) {
+			i++
+		}
+		value := ""
+		if i < len(rest) && rest[i] == '=' {
+			i++
+			for i < len(rest) && isTagSpace(rest[i]) {
+				i++
+			}
+			if i < len(rest) && (rest[i] == '"' || rest[i] == '\'') {
+				quote := rest[i]
+				i++
+				valueStart := i
+				for i < len(rest) && rest[i] != quote {
+					i++
+				}
+				value = rest[valueStart:i]
+				if i < len(rest) {
+					i++
+				}
+			} else {
+				valueStart := i
+				for i < len(rest) && !isTagSpace(rest[i]) &&
+					rest[i] != '>' {
+					i++
+				}
+				value = rest[valueStart:i]
+			}
+		}
+		if attrName != "" && !seen[strings.ToLower(attrName)] {
+			seen[strings.ToLower(attrName)] = true
+			attrs = append(attrs, svgAttr{attrName, value})
+		}
+	}
+	return name, attrs, selfClosing, len(rest), closing, true
+}
+
+func isTagSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
 }
 
 // templateOf collapses ID-like path segments so the same

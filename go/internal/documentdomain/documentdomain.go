@@ -33,7 +33,10 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -48,9 +51,16 @@ const maxBodyScan = 256 * 1024
 
 // occurrenceRe finds document.domain in dot or bracket
 // form; the suffix is classified by hand because RE2
-// has no lookahead to separate "=" from "==".
+// has no lookahead to separate "=" from "==". Matching
+// is case-sensitive (JavaScript identifiers are: Document
+// is the constructor, DOCUMENT another name) and comments
+// between tokens count as the whitespace they are.
 var occurrenceRe = regexp.MustCompile(
-	`(?i)\bdocument\s*(?:\.\s*domain\b|\[\s*['"]domain['"]\s*\])`)
+	"\\bdocument(?:\\s|/\\*.*?\\*/|//[^\\n]*(?:\\n|$))*(?:\\.(?:\\s|/\\*.*?\\*/|//[^\\n]*(?:\\n|$))*domain\\b|\\[\\s*(?:'domain'|\"domain\"|`domain`)\\s*\\])")
+
+// jsEscapeRe matches \uXXXX and \u{...} escapes, valid in
+// JS identifiers (document.dom\u0061in) and strings.
+var jsEscapeRe = regexp.MustCompile(`\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))`)
 
 // Entry is one aggregated documentdomain signal. Shapes
 // carries category only — never the assigned value.
@@ -120,11 +130,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "document") {
+		body = decodeIdentifierEscapes(body)
+		if !strings.Contains(body, "document") {
 			continue
 		}
 		template := templateOf(ex.URL)
 		for _, loc := range occurrenceRe.FindAllStringIndex(body, -1) {
+			if !identifierBoundary(body, loc) {
+				continue
+			}
 			verdict, loud, shape := classifySuffix(body[loc[1]:])
 			add(ex, template, verdict, loud, shape)
 		}
@@ -155,10 +169,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // classifySuffix judges what follows one document.domain
 // occurrence: assignment (loud) versus read/comparison.
 func classifySuffix(rest string) (verdict string, loud bool, shape string) {
-	s := strings.TrimLeft(rest, " \t\r\n")
+	s := stripLeadingSpaceAndComments(rest)
 	switch {
-	case strings.HasPrefix(s, "+="):
-		return VerdictAssignment, true, "assignment:" + rhsKind(s[2:])
+	case strings.HasPrefix(s, "+="), strings.HasPrefix(s, "&&="),
+		strings.HasPrefix(s, "||="), strings.HasPrefix(s, "??="):
+		return VerdictAssignment, true, "assignment:" + rhsKind(strings.TrimLeft(s, "+&|?="))
 	case strings.HasPrefix(s, "=="), strings.HasPrefix(s, "!="),
 		strings.HasPrefix(s, "<="), strings.HasPrefix(s, ">="):
 		return VerdictRead, false, "read:comparison"
@@ -172,11 +187,81 @@ func classifySuffix(rest string) (verdict string, loud bool, shape string) {
 // rhsKind categorises an assignment right-hand side
 // without recording it.
 func rhsKind(rhs string) string {
-	s := strings.TrimLeft(rhs, " \t\r\n")
+	s := stripLeadingSpaceAndComments(rhs)
 	if s != "" && (s[0] == '\'' || s[0] == '"' || s[0] == '`') {
 		return "literal"
 	}
 	return "expression"
+}
+
+// decodeIdentifierEscapes rewrites \uXXXX / \u{...}
+// escapes that decode to an identifier letter, $ or _
+// into that character, so escaped spellings of document
+// and domain are recognised. Escapes decoding to
+// punctuation are left alone: document\u002edomain is
+// not member access and must not be manufactured.
+func decodeIdentifierEscapes(body string) string {
+	return jsEscapeRe.ReplaceAllStringFunc(body, func(m string) string {
+		sub := jsEscapeRe.FindStringSubmatch(m)
+		hex := sub[1]
+		if hex == "" {
+			hex = sub[2]
+		}
+		n, err := strconv.ParseInt(hex, 16, 32)
+		if err != nil || n > 0x10FFFF {
+			return m
+		}
+		r := rune(n)
+		if unicode.IsLetter(r) && r < 128 || r == '$' || r == '_' {
+			return string(r)
+		}
+		return m
+	})
+}
+
+// identifierBoundary rejects matches glued to a larger JS
+// identifier by a character RE2's ASCII \b does not treat
+// as a word character ($document, \u00e9document,
+// document.domain$, document.domain\u00e9).
+func identifierBoundary(body string, loc []int) bool {
+	if loc[0] > 0 {
+		r, _ := utf8.DecodeLastRuneInString(body[:loc[0]])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '$' || r == '_' {
+			return false
+		}
+	}
+	occ := body[loc[0]:loc[1]]
+	if !strings.Contains(occ, "[") && loc[1] < len(body) {
+		r, _ := utf8.DecodeRuneInString(body[loc[1]:])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '$' || r == '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// stripLeadingSpaceAndComments removes JS whitespace and
+// comments from the front of s.
+func stripLeadingSpaceAndComments(s string) string {
+	for {
+		s = strings.TrimLeft(s, " \t\r\n\f\v")
+		switch {
+		case strings.HasPrefix(s, "/*"):
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			s = s[2+end+2:]
+		case strings.HasPrefix(s, "//"):
+			end := strings.IndexByte(s, '\n')
+			if end < 0 {
+				return ""
+			}
+			s = s[end+1:]
+		default:
+			return s
+		}
+	}
 }
 
 // templateOf collapses ID-like path segments so the same

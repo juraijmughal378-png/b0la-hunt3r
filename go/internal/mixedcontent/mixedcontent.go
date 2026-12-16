@@ -31,6 +31,7 @@ package mixedcontent
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -48,7 +49,7 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var tagRe = regexp.MustCompile(`(?is)<(script|link|img|iframe|form|video|audio|source|track|object|embed|input)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
+var tagRe = regexp.MustCompile(`(?is)<(script|link|img|iframe|form|video|audio|source|track|object|embed|input|button)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
 
 // Entry is one aggregated mixedcontent signal. Shapes
 // carries "tag:scheme:origin" only — never hosts/URLs.
@@ -125,6 +126,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		body = stripHTMLComments(body)
 		if !strings.Contains(body, "<") {
 			continue
 		}
@@ -132,6 +134,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, m := range tagRe.FindAllStringSubmatch(body, -1) {
 			tag := strings.ToLower(m[1])
 			full := m[0]
+			attrs := parseAttrs(full)
+			type candidate struct {
+				shapeTag string
+				raw      string
+				active   bool
+			}
+			var candidates []candidate
+			// Primary subresource attribute per element.
 			attr := "src"
 			switch tag {
 			case "link":
@@ -140,48 +150,83 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				attr = "action"
 			case "object":
 				attr = "data"
+			case "button":
+				attr = "" // only formaction loads/submits
 			}
-			raw, ok := attrValue(full, attr)
-			if !ok {
-				continue
-			}
-			raw = strings.TrimSpace(raw)
-			if raw == "" || strings.HasPrefix(raw, "#") {
-				continue
-			}
-			if tag == "input" {
-				t, _ := attrValue(full, "type")
-				if !strings.EqualFold(strings.TrimSpace(t), "image") {
-					continue
+			inputType := strings.ToLower(strings.TrimSpace(attrs["type"]))
+			if attr != "" && !(tag == "input" && inputType != "image") {
+				if raw, ok := attrs[attr]; ok {
+					candidates = append(candidates, candidate{tag, raw, isActive(tag, full)})
 				}
 			}
-			ref, err := url.Parse(raw)
-			if err != nil {
-				continue
+			// formaction overrides the form action on submit
+			// controls: an http formaction downgrades the
+			// submission exactly like an http form action.
+			if raw, ok := attrs["formaction"]; ok {
+				switch {
+				case tag == "button" && inputType != "button" && inputType != "reset":
+					candidates = append(candidates, candidate{tag + "-formaction", raw, true})
+				case tag == "input" && (inputType == "submit" || inputType == "image"):
+					candidates = append(candidates, candidate{tag + "-formaction", raw, true})
+				}
 			}
-			scheme := strings.ToLower(ref.Scheme)
-			if scheme != "" && scheme != "http" && scheme != "https" {
-				continue // data:, blob:, javascript: etc.
+			// Passive loads beyond src: video poster and
+			// srcset/imagesrcset candidate lists.
+			if tag == "video" {
+				if raw, ok := attrs["poster"]; ok {
+					candidates = append(candidates, candidate{"video-poster", raw, false})
+				}
 			}
-			active := isActive(tag, full)
-			relation := originRelation(page, ref)
-			switch {
-			case scheme == "http" && active:
-				add(ex, template, VerdictActiveHTTP, true,
-					tag+":http:"+relation)
-			case scheme == "http":
-				add(ex, template, VerdictPassiveHTTP, false,
-					tag+":http:"+relation)
-			case scheme == "https":
-				add(ex, template, VerdictHTTPSSubresource, false,
-					tag+":https:"+relation)
-			case ref.Host != "":
-				// Protocol-relative inherits https.
-				add(ex, template, VerdictHTTPSSubresource, false,
-					tag+":protocol-relative:"+relation)
+			if tag == "img" || tag == "source" {
+				for _, raw := range srcsetURLs(attrs["srcset"]) {
+					candidates = append(candidates, candidate{tag + "-srcset", raw, false})
+				}
 			}
-			// Relative refs inherit https and are not
-			// inventoried (would flood every page).
+			if tag == "link" && relHasToken(attrs["rel"], "preload") {
+				for _, raw := range srcsetURLs(attrs["imagesrcset"]) {
+					candidates = append(candidates, candidate{"link-imagesrcset", raw, false})
+				}
+			}
+			for _, cand := range candidates {
+				raw := normalizeRef(cand.raw)
+				if raw == "" || strings.HasPrefix(raw, "#") {
+					continue
+				}
+				ref, err := url.Parse(raw)
+				if err != nil {
+					continue
+				}
+				scheme := strings.ToLower(ref.Scheme)
+				if scheme != "" && scheme != "http" && scheme != "https" {
+					continue // data:, blob:, javascript: etc.
+				}
+				relationRef := ref
+				if ref.Host != "" && scheme == "" {
+					// Protocol-relative inherits the page
+					// scheme for origin comparison.
+					effective := *ref
+					effective.Scheme = page.Scheme
+					relationRef = &effective
+				}
+				relation := originRelation(page, relationRef)
+				switch {
+				case scheme == "http" && cand.active:
+					add(ex, template, VerdictActiveHTTP, true,
+						cand.shapeTag+":http:"+relation)
+				case scheme == "http":
+					add(ex, template, VerdictPassiveHTTP, false,
+						cand.shapeTag+":http:"+relation)
+				case scheme == "https":
+					add(ex, template, VerdictHTTPSSubresource, false,
+						cand.shapeTag+":https:"+relation)
+				case ref.Host != "":
+					// Protocol-relative inherits https.
+					add(ex, template, VerdictHTTPSSubresource, false,
+						cand.shapeTag+":protocol-relative:"+relation)
+				}
+				// Relative refs inherit https and are not
+				// inventoried (would flood every page).
+			}
 		}
 	}
 
@@ -213,13 +258,37 @@ func isActive(tag, full string) bool {
 		return true
 	case "link":
 		rel, _ := attrValue(full, "rel")
-		for _, tok := range strings.Fields(strings.ToLower(rel)) {
-			if tok == "stylesheet" || tok == "preload" ||
-				tok == "modulepreload" || tok == "import" {
-				return true
-			}
+		return relHasToken(rel, "stylesheet") || relHasToken(rel, "preload") ||
+			relHasToken(rel, "modulepreload") || relHasToken(rel, "import")
+	}
+	return false
+}
+
+// srcsetURLs extracts candidate URLs from a srcset list.
+// Splitting on commas is safe for judging: a comma inside
+// an http(s) URL leaves the scheme-bearing head as the
+// first fragment, and data: fragments carry no http
+// scheme to flag.
+func srcsetURLs(srcset string) []string {
+	var out []string
+	for _, part := range strings.Split(srcset, ",") {
+		fields := strings.Fields(strings.TrimSpace(part))
+		if len(fields) > 0 {
+			out = append(out, fields[0])
 		}
-		return false
+	}
+	return out
+}
+
+func relHasToken(rel, want string) bool {
+	// HTML space characters only: NBSP does not separate
+	// rel tokens in a browser.
+	for _, tok := range strings.FieldsFunc(strings.ToLower(rel), func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	}) {
+		if tok == want {
+			return true
+		}
 	}
 	return false
 }
@@ -300,19 +369,82 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// attrValue returns a quoted or unquoted attribute value.
+// attrValue returns a tag attribute's value and presence:
+// exact name, first occurrence wins, entity-decoded.
 func attrValue(tag, name string) (string, bool) {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name + `\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, g := range m[1:] {
-		if g != "" {
-			return g, true
+	value, ok := parseAttrs(tag)[name]
+	return value, ok
+}
+
+// attrRe matches one attribute: exact name (data-href and
+// friends never pose as href), then a double-quoted,
+// single-quoted or unquoted value, or no value at all.
+// Anchoring to start/whitespace/solidus and consuming
+// quoted values whole keeps attribute lookalikes inside a
+// quoted title inert (hardening 2026-12-16).
+var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
+
+// parseAttrs returns a tag's attributes, first occurrence
+// winning as in HTML parsing, values entity-decoded as
+// browsers decode them before use.
+func parseAttrs(tag string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
+		name := strings.ToLower(m[1])
+		if _, dup := attrs[name]; dup {
+			continue
 		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		if value == "" {
+			value = m[4]
+		}
+		attrs[name] = html.UnescapeString(value)
 	}
-	return "", true
+	return attrs
+}
+
+// stripHTMLComments removes <!-- ... --> spans (an
+// unterminated comment swallows the rest, as in a browser)
+// so commented-out markup is not inventoried as served.
+func stripHTMLComments(body string) string {
+	for {
+		start := strings.Index(body, "<!--")
+		if start < 0 {
+			return body
+		}
+		end := strings.Index(body[start+4:], "-->")
+		if end < 0 {
+			return body[:start]
+		}
+		body = body[:start] + body[start+4+end+3:]
+	}
+}
+
+// normalizeRef applies the URL cleanups browsers perform
+// before parsing: tab/LF/CR removed everywhere, leading
+// and trailing C0 controls/space trimmed, and backslashes
+// read as slashes in special-scheme and protocol-relative
+// references (https:\\host, \\host).
+func normalizeRef(ref string) string {
+	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	lower := strings.ToLower(ref)
+	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		special = true
+		ref = "//" + ref[2:]
+	}
+	if special {
+		head, tail := ref, ""
+		if i := strings.IndexAny(ref, "?#"); i >= 0 {
+			head, tail = ref[:i], ref[i:]
+		}
+		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return ref
 }
 
 // originRelation classifies ref against page: same-origin,
@@ -336,7 +468,10 @@ func originRelation(page, ref *url.URL) string {
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
-		return p
+		if trimmed := strings.TrimLeft(p, "0"); trimmed != "" {
+			return trimmed
+		}
+		return "0"
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":

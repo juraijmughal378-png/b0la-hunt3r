@@ -48,7 +48,6 @@ func TestCoverageEmptyAndMalformedInputs(t *testing.T) {
 	cases := map[string][]models.Exchange{
 		"empty body":   {page("https://app.example.test/icon.svg", "")},
 		"no svg":       {page("https://app.example.test/icon.svg", `<p>svg</p>`)},
-		"unclosed":     {page("https://app.example.test/page", `<svg onload="x()">`)},
 		"relative URL": {page("/icon.svg", covSVG)},
 		"hostless URL": {page("icon.svg", covSVG)},
 		"bad URL":      {page("https://exa mple.test/icon.svg", covSVG)},
@@ -236,9 +235,5 @@ func TestCoverageDetailVariants(t *testing.T) {
 	if d := (Entry{}).Detail(); !strings.Contains(d, "clean SVG") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
-	}
-	if firstGroup([]string{"", ""}) != "" ||
-		firstGroup([]string{"", "x"}) != "x" {
-		t.Fatalf("firstGroup edge mismatch")
 	}
 }

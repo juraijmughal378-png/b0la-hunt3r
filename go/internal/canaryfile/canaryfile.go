@@ -14,8 +14,10 @@
 package canaryfile
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,9 +45,12 @@ var ErrExists = errors.New("canary marker file already exists")
 // live marker is never silently replaced. The parent
 // directory is created 0700 if needed. The write is atomic:
 // the content goes to a temp file in the same directory
-// (mode 0600), is flushed to disk, then renamed over path,
+// (mode 0600), is flushed to disk, then moved into place,
 // so a crash or concurrent reader never sees a partial
-// marker.
+// marker. Without force the move is a hard link, which
+// fails if path appeared in the meantime — a check-then-
+// rename would let concurrent writers silently overwrite
+// each other; with force it is a rename over path.
 func Write(path, marker string, force bool) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("canary marker file path is required")
@@ -98,27 +103,59 @@ func Write(path, marker string, force bool) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close canary marker file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename canary marker file into place: %w", err)
+	if force {
+		if err := os.Rename(tmpName, path); err != nil {
+			return fmt.Errorf("rename canary marker file into place: %w", err)
+		}
+	} else if err := os.Link(tmpName, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%w: %s (pass force to replace it)", ErrExists, path)
+		}
+		return fmt.Errorf("link canary marker file into place: %w", err)
 	}
 	syncDir(dir)
 	return nil
 }
 
+// maxMarkerFileBytes bounds what Read will load. A marker
+// file is a 44-byte marker plus whitespace; anything larger
+// is not one, and loading it unbounded would let a huge or
+// special file exhaust memory or block the reader.
+const maxMarkerFileBytes = 4096
+
 // Read loads the marker stored at path. Surrounding
-// whitespace (including the trailing newline Write adds) is
-// trimmed; the remaining content must be exactly one
-// well-formed marker, otherwise Read fails rather than
-// handing back something the oracle would never match.
+// whitespace (including the trailing newline Write adds and
+// a UTF-8 BOM) is trimmed; the remaining content must be
+// exactly one well-formed marker, otherwise Read fails
+// rather than handing back something the oracle would
+// never match. The path itself must be a regular file: a
+// symlink can be repointed at another file, and a FIFO or
+// device can block or stream forever.
 func Read(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("canary marker file path is required")
 	}
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return "", fmt.Errorf("read canary marker file: %w", err)
 	}
-	marker := strings.TrimSpace(string(data))
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("canary marker path %s is not a regular file (mode %s)", path, info.Mode())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("read canary marker file: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxMarkerFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read canary marker file: %w", err)
+	}
+	if len(data) > maxMarkerFileBytes {
+		return "", fmt.Errorf("canary marker file %s is larger than %d bytes; not a marker file",
+			path, maxMarkerFileBytes)
+	}
+	marker := strings.TrimSpace(string(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
 	if !canary.Valid(marker) {
 		return "", fmt.Errorf("%w in %s: hash %s",
 			canary.ErrInvalidMarker, path, canary.Hash(marker))
@@ -130,9 +167,10 @@ func Read(path string) (string, error) {
 // is locked down to mode 0600 or stricter — i.e. no group
 // or other access, no execute bits, and no setuid/setgid/
 // sticky bits — along with a human-readable explanation.
-// A missing or non-regular file reports false.
+// A missing or non-regular file (including a symlink,
+// however locked-down its target) reports false.
 func CheckPermissions(path string) (bool, string) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return false, fmt.Sprintf("cannot stat %s: %v", path, err)
 	}
