@@ -38,9 +38,10 @@ func TestCoverageStatusAndEmpty(t *testing.T) {
 		t.Fatalf("entries = %+v", entries)
 	}
 	cases := map[string]models.Exchange{
-		"empty":        page("https://app.example.test/login", ""),
-		"no form":      page("https://app.example.test/login", `<p>hi</p>`),
-		"unclosed":     page("https://app.example.test/login", `<form action="/x"><input type="password">`),
+		"empty":   page("https://app.example.test/login", ""),
+		"no form": page("https://app.example.test/login", `<p>hi</p>`),
+		// (Unclosed forms are judged since hardening
+		// 2026-12-16: the form extends to EOF in a browser.)
 		"relative url": page("/login", covBody),
 		"bad url":      page("https://exa mple.test/login", covBody),
 		"dialog":       page("https://app.example.test/login", `<form method="dialog"><input type="password"></form>`),

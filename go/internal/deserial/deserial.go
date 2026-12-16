@@ -17,12 +17,14 @@
 //
 // Markers are serialized objects in formats whose
 // decoder rebuilds arbitrary types: Java serialization
-// (base64 rO0AB…, hex aced0005…, or the raw AC ED 00 05
-// magic), a PHP serialized object (O:<len>:"…"), .NET
-// BinaryFormatter (its base64 AAEAAAD/////… header, the
-// raw/hex header bytes, or its fully qualified type
-// name), a YAML !!python/object tag (including the
-// /apply and /new forms), and a Python pickle — raw
+// (a base64 token starting rO0AB…, hex aced0005…, or the
+// raw AC ED 00 05 magic), a well-formed PHP serialized
+// object (O:<len>:"<class>":<count>:{…} with the length
+// matching the class name), .NET BinaryFormatter (a
+// base64 token starting AAEAAAD/////…, the raw/hex header
+// bytes, or its fully qualified type name at a token
+// boundary), a YAML !!python/object, /name or /module tag
+// (including the /apply and /new forms), and a Python pickle — raw
 // protocol-0 text with a strong opcode prefix, raw
 // protocol 2–5 bytes, or a contiguous base64-ish token
 // that decodes to a protocol 0–5 pickle stream ending
@@ -75,6 +77,7 @@ package deserial
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -114,22 +117,25 @@ var (
 	// at a token boundary.
 	dotNetHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])0001000000ffffffff`)
 
-	// PHP serialized object: O:<class-name length>:"…",
-	// with the quote optionally JSON-escaped, at a token
-	// boundary so the tail of a longer word cannot match.
-	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])O:\d+:\\?"`)
+	// PHP serialized object: O:<class-name length>:"<class>":
+	// <property count>:{…, with the quotes optionally
+	// JSON-escaped, at a token boundary so the tail of a
+	// longer word cannot match. The declared length is
+	// checked against the class name in hasPHPObject, so a
+	// prose mention with a lying length does not inventory.
+	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])O:(\d+):\\?"([A-Za-z_\\][A-Za-z0-9_\\]*)\\?":\d+:\{`)
 
 	// YAML unsafe construction tags: !!python/object and
 	// its /apply and /new forms, plus the expanded
 	// tag:yaml.org spelling. RE2 has no lookahead, so the
 	// following delimiter is consumed.
-	yamlTagRe = regexp.MustCompile(`(?:!!python/object(?:/(?:apply|new))?(?:$|[\s:\]\},])|!<tag:yaml\.org,2002:python/object(?:/(?:apply|new))?(?::[^>\s]+)?>)`)
+	yamlTagRe = regexp.MustCompile(`(?:!!python/(?:object(?:/(?:apply|new))?|name|module)(?:$|[\s:\]\},])|!<tag:yaml\.org,2002:python/(?:object(?:/(?:apply|new))?|name|module)(?::[^>\s]+)?>)`)
 
 	// Pickle protocol 0 in raw text: only strong opcode
 	// prefixes (dict/list memo, GLOBAL of a module whose
 	// reconstruction is the classic payload shape, INST),
 	// with real or JSON-escaped newlines.
-	pickleTextRe = regexp.MustCompile(`(?:^|[\s"':=(\[{,;])(?:\(dp\d+|\(lp\d+|c(?:__builtin__|__main__|builtins|posix|os|subprocess)(?:\n|\\n)|\(i[\w.]+(?:\n|\\n)[\w]+(?:\n|\\n))`)
+	pickleTextRe = regexp.MustCompile(`(?:^|[\s"':=(\[{,;])(?:\(dp\d+|\(lp\d+|c(?:__builtin__|__main__|builtins|posix|os|subprocess)(?:\r\n|\n|\\r\\n|\\n)|\(i[\w.]+(?:\r\n|\n|\\r\\n|\\n)[\w]+(?:\r\n|\n|\\r\\n|\\n))`)
 
 	// Contiguous base64-ish tokens (standard or URL-safe
 	// alphabet) long enough to hold a pickle stream.
@@ -292,11 +298,12 @@ func detectMarkers(body string) []string {
 	}
 	found := map[string]bool{}
 	scanBody(body, found)
-	if strings.Contains(body, "%") {
-		for _, unescape := range []func(string) (string, error){
-			url.PathUnescape, url.QueryUnescape,
-		} {
-			if decoded, err := unescape(body); err == nil && decoded != body {
+	if strings.Contains(body, "%") || strings.Contains(body, "+") {
+		// Tolerant one-pass decoding: an invalid escape elsewhere
+		// in the body must not blind the pass (url.PathUnescape
+		// fails the whole string on one %zz).
+		for _, plusAsSpace := range []bool{false, true} {
+			if decoded := tolerantUnescape(body, plusAsSpace); decoded != body {
 				scanBody(decoded, found)
 			}
 		}
@@ -317,18 +324,18 @@ func detectMarkers(body string) []string {
 }
 
 func scanBody(body string, found map[string]bool) {
-	if strings.Contains(body, "rO0AB") ||
+	if hasBase64PrefixToken(body, "rO0AB") ||
 		strings.Contains(body, javaRawMagic) ||
 		javaHexRe.MatchString(body) {
 		found[MarkerJavaSerialized] = true
 	}
-	if phpObjectRe.MatchString(body) {
+	if hasPHPObject(body) {
 		found[MarkerPHPSerializedObject] = true
 	}
-	if strings.Contains(body, "AAEAAAD/////") ||
-		strings.Contains(body, "AAEAAAD_____") ||
+	if hasBase64PrefixToken(body, "AAEAAAD/////") ||
+		hasBase64PrefixToken(body, "AAEAAAD_____") ||
 		strings.Contains(body, dotNetRawHeader) ||
-		strings.Contains(body, dotNetTypeName) ||
+		hasBoundedName(body, dotNetTypeName) ||
 		dotNetHexRe.MatchString(body) {
 		found[MarkerDotNetBinaryFormatter] = true
 	}
@@ -337,6 +344,123 @@ func scanBody(body string, found map[string]bool) {
 	}
 	if pickleTextRe.MatchString(body) || hasRawPickle(body) || hasBase64Pickle(body) {
 		found[MarkerPythonPickle] = true
+	}
+}
+
+// isBase64Char reports whether a byte is in the standard or
+// URL-safe base64 alphabet (padding included).
+func isBase64Char(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+		c >= '0' && c <= '9' || c == '+' || c == '/' ||
+		c == '-' || c == '_' || c == '='
+}
+
+// hasBase64PrefixToken reports whether a base64 token starting
+// with prefix appears at a token boundary with enough token
+// after it to be a stream, not a prose mention of the prefix or
+// a coincidence glued inside a longer token.
+func hasBase64PrefixToken(body, prefix string) bool {
+	for start := 0; start+len(prefix) <= len(body); {
+		i := strings.Index(body[start:], prefix)
+		if i < 0 {
+			return false
+		}
+		i += start
+		start = i + 1
+		// '=' before the token is a form-field separator, not
+		// token glue; any other base64 character means the
+		// prefix is mid-token.
+		if i > 0 && body[i-1] != '=' && isBase64Char(body[i-1]) {
+			continue
+		}
+		end := i + len(prefix)
+		for end < len(body) && isBase64Char(body[end]) {
+			end++
+		}
+		if end-i >= 8 && end-i >= len(prefix)+4 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBoundedName reports whether name appears not glued to an
+// identifier or dot on either side, so a longer type name that
+// merely contains it (…BinaryFormatterFactory) does not count.
+func hasBoundedName(body, name string) bool {
+	for start := 0; start+len(name) <= len(body); {
+		i := strings.Index(body[start:], name)
+		if i < 0 {
+			return false
+		}
+		i += start
+		start = i + 1
+		beforeOK := i == 0 || !isNameChar(body[i-1])
+		after := i + len(name)
+		afterOK := after == len(body) || !isNameChar(body[after])
+		if beforeOK && afterOK {
+			return true
+		}
+	}
+	return false
+}
+
+func isNameChar(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+		c >= '0' && c <= '9' || c == '_' || c == '.'
+}
+
+// hasPHPObject reports whether the body carries a well-formed
+// PHP serialized object: the declared class-name length matches
+// the class name as unserialize would read it (JSON-escaped
+// backslashes in a namespaced name count once).
+func hasPHPObject(body string) bool {
+	for _, match := range phpObjectRe.FindAllStringSubmatch(body, -1) {
+		declared, err := strconv.Atoi(match[1])
+		if err != nil {
+			continue
+		}
+		// The capture may swallow the backslash of an escaped
+		// closing quote; a class name never ends in one.
+		class := strings.ReplaceAll(strings.TrimSuffix(match[2], `\`), `\\`, `\`)
+		if len(class) == declared {
+			return true
+		}
+	}
+	return false
+}
+
+// tolerantUnescape percent-decodes one pass, leaving invalid
+// escapes literal instead of failing the whole body.
+func tolerantUnescape(body string, plusAsSpace bool) string {
+	var out strings.Builder
+	out.Grow(len(body))
+	for i := 0; i < len(body); i++ {
+		switch {
+		case body[i] == '%' && i+2 < len(body) && isHex(body[i+1]) && isHex(body[i+2]):
+			out.WriteByte(hexValue(body[i+1])<<4 | hexValue(body[i+2]))
+			i += 2
+		case body[i] == '+' && plusAsSpace:
+			out.WriteByte(' ')
+		default:
+			out.WriteByte(body[i])
+		}
+	}
+	return out.String()
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func hexValue(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	default:
+		return c - 'A' + 10
 	}
 }
 
@@ -373,19 +497,36 @@ func hasBase64Pickle(body string) bool {
 		if len(token) > maxBase64Token {
 			continue
 		}
-		trimmed := strings.TrimRight(token, "=")
-		if strings.ContainsAny(trimmed, "-_") {
-			trimmed = strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
+		// A form field glues its name to the value with '='
+		// (data=<pickle>); the value after each '=' is a
+		// candidate token too.
+		candidates := []string{token}
+		for i := 0; i < len(token); i++ {
+			if token[i] == '=' && i+1 < len(token) {
+				candidates = append(candidates, token[i+1:])
+			}
 		}
-		decoded, err := base64.RawStdEncoding.DecodeString(trimmed)
-		if err != nil {
-			continue
-		}
-		if isPickleStream(decoded) {
-			return true
+		for _, candidate := range candidates {
+			if decodesToPickle(candidate) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// decodesToPickle reports whether one base64-ish token decodes
+// whole to a pickle stream.
+func decodesToPickle(token string) bool {
+	trimmed := strings.TrimRight(token, "=")
+	if strings.ContainsAny(trimmed, "-_") {
+		trimmed = strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
+	}
+	decoded, err := base64.RawStdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return false
+	}
+	return isPickleStream(decoded)
 }
 
 // isPickleStream reports whether decoded bytes are a
@@ -448,8 +589,15 @@ func endpointTemplate(rawURL string) string {
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + endpoint
+		scheme := strings.ToLower(parsed.Scheme)
+		host := foldHost(scheme, parsed.Host)
+		if scheme == "" {
+			// Protocol-relative: no scheme was recorded, so
+			// none is forged into the template.
+			endpoint = "//" + host + endpoint
+		} else {
+			endpoint = scheme + "://" + host + endpoint
+		}
 	}
 	return endpoint
 }
@@ -470,4 +618,21 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// foldHost lowercases a host and folds the spellings that name
+// the same authority: a trailing root dot and the scheme's
+// default port (with or without leading zeros).
+func foldHost(scheme, host string) string {
+	host = strings.ToLower(host)
+	if hostname, port, err := net.SplitHostPort(host); err == nil {
+		if code, err := strconv.Atoi(port); err == nil &&
+			(scheme == "https" && code == 443 || scheme == "http" && code == 80) {
+			host = hostname
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+		}
+	}
+	return strings.TrimSuffix(host, ".")
 }

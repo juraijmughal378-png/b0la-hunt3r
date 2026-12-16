@@ -74,6 +74,7 @@ package cachedeception
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -260,7 +261,7 @@ func rank(verdict string) int {
 // with no suffix, other schemes, relative or malformed
 // URLs — is ignored.
 func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok bool) {
-	parsed, err := url.Parse(ex.URL)
+	parsed, err := url.Parse(normaliseRecordedURL(ex.URL))
 	if err != nil || parsed.Host == "" {
 		return "", "", false
 	}
@@ -283,10 +284,10 @@ func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok boo
 		return "", "", false
 	}
 	stem, suffix, ok := splitStaticSuffix(segments[len(segments)-1])
-	if !ok || stem == "" {
+	if !ok {
 		return "", "", false
 	}
-	private := privateSegmentName(stem)
+	private := stem != "" && privateSegmentName(stem)
 	for _, seg := range segments[:len(segments)-1] {
 		if privateSegmentName(seg) {
 			private = true
@@ -296,8 +297,41 @@ func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok boo
 	if !private {
 		return "", "", false
 	}
-	segments[len(segments)-1] = stem
+	if stem == "" {
+		// The /account/.css spelling (also what a browser makes
+		// of /account\.css): the suffix is its own segment.
+		segments = segments[:len(segments)-1]
+		if len(segments) == 0 {
+			return "", "", false
+		}
+		suffix = "/" + suffix
+	} else {
+		segments[len(segments)-1] = stem
+	}
 	return endpointTemplate(parsed, segments), suffix, true
+}
+
+// normaliseRecordedURL applies the cleanup a browser applies
+// to an http(s) URL before fetching it: tab/LF/CR are removed
+// everywhere, and backslashes in the scheme/authority/path head
+// are slashes. The query and fragment are left byte-exact (they
+// are stripped from the endpoint anyway).
+func normaliseRecordedURL(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	colon := strings.Index(raw, ":")
+	if colon < 0 {
+		return raw
+	}
+	switch strings.ToLower(raw[:colon]) {
+	case "http", "https":
+	default:
+		return raw
+	}
+	head, tail := raw, ""
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		head, tail = raw[:i], raw[i:]
+	}
+	return strings.ReplaceAll(head, `\`, "/") + tail
 }
 
 // splitStaticSuffix splits a final path segment into its
@@ -348,23 +382,63 @@ func privateSegmentName(segment string) bool {
 // final stem, so /orders/123.css and /orders/456.css
 // group together. The query string, fragment and any
 // userinfo are stripped, so no value can land in an
-// entry; scheme and host are lowercased. A final private
-// segment is lowercased so /Account.css and /account.css
-// group together.
+// entry; scheme and host are lowercased with the default
+// port and trailing root dot folded, private segments are
+// lowercased in any position, matrix parameters (a
+// ;jsessionid=… value) are dropped, and a decoded
+// separator or control in a segment is re-escaped so it
+// cannot forge path segments or report lines.
 func endpointTemplate(parsed *url.URL, segments []string) string {
 	rendered := make([]string, 0, len(segments))
-	for i, seg := range segments {
+	for _, seg := range segments {
+		if semi := strings.Index(seg, ";"); semi >= 0 {
+			seg = seg[:semi]
+		}
 		switch {
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg):
 			rendered = append(rendered, "{id}")
-		case i == len(segments)-1 && privateSegments[strings.ToLower(seg)]:
+		case privateSegments[strings.ToLower(seg)]:
 			rendered = append(rendered, strings.ToLower(seg))
 		default:
-			rendered = append(rendered, models.FoldPathSegment(seg))
+			rendered = append(rendered, escapeSegment(models.FoldPathSegment(seg)))
 		}
 	}
-	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + "/" + strings.Join(rendered, "/")
+	scheme := strings.ToLower(parsed.Scheme)
+	return scheme + "://" + foldHost(scheme, parsed.Host) +
+		"/" + strings.Join(rendered, "/")
+}
+
+// foldHost lowercases a host and folds the spellings that name
+// the same authority: a trailing root dot and the scheme's
+// default port (with or without leading zeros).
+func foldHost(scheme, host string) string {
+	host = strings.ToLower(host)
+	if hostname, port, err := net.SplitHostPort(host); err == nil {
+		if code, err := strconv.Atoi(port); err == nil &&
+			(scheme == "https" && code == 443 || scheme == "http" && code == 80) {
+			host = hostname
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+		}
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+// escapeSegment percent-escapes a rendered segment carrying
+// characters that would change the template's shape (a decoded
+// slash, control, space, ?/#/% or backslash). Folded
+// placeholders and ordinary segments pass through unchanged.
+func escapeSegment(seg string) string {
+	if seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	for _, r := range seg {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune(`/?#%\`, r) {
+			return url.PathEscape(seg)
+		}
+	}
+	return seg
 }
 
 // privateLookingJSON reports whether a body is valid JSON
@@ -405,24 +479,28 @@ func hasPrivateField(value any) bool {
 
 // privateFieldName splits a JSON key on separators and
 // camelCase boundaries and reports whether any part is a
-// private field part: access_token, accessToken and
-// Access-Token all split to a "token" part, while
-// tokenized stays one part and does not match.
+// private field part: access_token, accessToken, Access-Token
+// and acronym-prefixed IDToken/APIToken all split to a "token"
+// part, while tokenized stays one part and does not match.
 func privateFieldName(name string) bool {
+	runes := []rune(name)
 	var part strings.Builder
 	flush := func() bool {
 		matched := privateFieldParts[strings.ToLower(part.String())]
 		part.Reset()
 		return matched
 	}
-	var prev rune
-	for _, r := range name {
+	for i, r := range runes {
 		switch {
 		case !unicode.IsLetter(r) && !unicode.IsDigit(r):
 			if flush() {
 				return true
 			}
-		case unicode.IsUpper(r) && unicode.IsLower(prev):
+		case unicode.IsUpper(r) && i > 0 &&
+			(unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1]) ||
+				// Acronym boundary: IDToken splits before the T,
+				// the last capital of the acronym run.
+				unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])):
 			if flush() {
 				return true
 			}
@@ -430,7 +508,6 @@ func privateFieldName(name string) bool {
 		default:
 			part.WriteRune(r)
 		}
-		prev = r
 	}
 	return flush()
 }
