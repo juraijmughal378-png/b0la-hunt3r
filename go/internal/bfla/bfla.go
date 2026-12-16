@@ -1,0 +1,1072 @@
+// Package bfla is the vertical (function-level)
+// confirmation probe: it replays one recorded
+// privileged request as a low-privilege identity
+// against an admin baseline and lets deterministic
+// proof — never status, size or timing similarity —
+// decide whether broken function level authorization
+// (OWASP API5:2023) is confirmed.
+//
+// This closes the gap the adminpath inventory named:
+// adminpath can signal that a privileged route was
+// served to another identity, but only this probe can
+// confirm it, because only here are the admin
+// baseline, the low-privilege replay, the
+// unauthenticated public baseline, the reflection
+// control and the second clean run all observed under
+// one judge.
+//
+// Proof shapes (exactly one decides a run):
+//
+//   - Response proof: the admin baseline response
+//     contains a canary marker or an operator-declared
+//     private value, and the low-privilege response
+//     contains the same value, while the
+//     unauthenticated response and the reflection
+//     control do not.
+//   - State proof: a verify read-back, fetched as the
+//     admin, shows the privileged effect after the
+//     low-privilege action and did not show it before.
+//     With {{marker}} templating each leg plants a
+//     fresh canary, so the admin baseline can never
+//     contaminate attribution of the low-privilege
+//     leg. A fixed effect value instead requires a
+//     restore leg that resets state between legs,
+//     verified by read-back; without it the probe
+//     refuses before any traffic, because an effect
+//     the admin baseline already caused proves
+//     nothing about the low-privilege identity.
+//   - No proof supplied: the probe still runs, but a
+//     served low-privilege response is INCONCLUSIVE
+//     at most. Similarity is a signal, not a finding.
+//
+// Safety defaults mirror the replay engine: scope
+// allowlist (localhost default) pre-checked for every
+// leg URL before any traffic, state-changing methods
+// refused without the engine's AllowStateChanging
+// opt-in, redirects captured not followed, auth swap
+// total, traces redacted.
+package bfla
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
+)
+
+// Proof kinds.
+const (
+	ProofCanary  = "canary_marker"
+	ProofPrivate = "private_value"
+	ProofState   = "state_change"
+	ProofNone    = "none"
+)
+
+// Judge rules. The function_ prefix keeps vertical
+// verdicts unmistakable next to object-level rules in
+// reports and SARIF.
+const (
+	RulePrivilegedProof = "function_privileged_proof"
+	RuleStateEffect     = "function_state_effect_verified"
+	RuleRefused         = "function_refused"
+	RuleNoProof         = "function_no_privileged_proof"
+	RuleServedUnproven  = "function_served_unproven"
+	RulePublicAccess    = "function_public_access"
+	RuleReflected       = "function_reflected_input"
+	RuleBaselineFailed  = "admin_baseline_failed"
+	RuleTransportError  = "function_transport_error"
+	RuleServerError     = "function_server_error"
+	RuleRedirect        = "function_redirect"
+	RuleStateAmbiguous  = "function_state_ambiguous"
+	RuleAlreadyEffected = "function_state_already_effected"
+	RuleControlFailed   = "function_control_failed"
+	RuleNotReproduced   = "function_not_reproduced"
+)
+
+// ErrWritesNotAllowed is returned when a state-changing
+// action (or restore) is planned but the engine was not
+// opted into state-changing replay.
+var ErrWritesNotAllowed = errors.New("verify-action: state-changing method requires AllowStateChanging opt-in (--allow-writes)")
+
+// ErrInvalidInput is returned for operator input that
+// cannot produce deterministic proof. It is always
+// raised before any traffic.
+var ErrInvalidInput = errors.New("verify-action: invalid input")
+
+// recordedLabel labels the recorded privileged request.
+// It must differ from every replaying identity or the
+// engine's same-identity guard fires; the auth actually
+// presented is always the identity passed to Replay.
+const recordedLabel = "verify-action-recorded"
+
+// UnauthenticatedLabel is the synthetic no-credentials
+// identity used for the public baseline leg.
+const UnauthenticatedLabel = "unauthenticated"
+
+// Input is one vertical confirmation probe.
+type Input struct {
+	Engine *replay.Engine
+	Admin  models.Identity // privileged baseline identity
+	Low    models.Identity // low-privilege identity
+	// Request is the recorded privileged request:
+	// method, URL, non-auth headers and body. URL and
+	// body may contain {{marker}}, substituted with a
+	// fresh canary per leg.
+	Request models.Exchange
+	// Marker is a canary marker the privileged function
+	// serves (response proof), or, with VerifyURL, the
+	// effect value the admin read-back must show.
+	Marker string
+	// ExpectContains is an operator-declared private /
+	// effect value (distinctive, at least
+	// oracle.MinPrivateValueLen characters).
+	ExpectContains string
+	// ExpectAbsent, with VerifyURL and Restore, proves
+	// a destructive privileged function: the value is
+	// present in the admin read-back before the action
+	// and gone after it.
+	ExpectAbsent string
+	// VerifyURL is the admin read-back URL (GET). It
+	// may contain {{marker}}. Setting it selects state
+	// proof over response proof.
+	VerifyURL string
+	// Restore, when non-nil, is replayed as the admin
+	// to reset state after an effected leg (fixed
+	// effect values) or to clean up a templated canary.
+	// URL and body may contain {{marker}}.
+	Restore *models.Exchange
+}
+
+// Leg is one executed leg, for the comparison matrix
+// and redacted traces in evidence packs.
+type Leg struct {
+	Name         string
+	Identity     string
+	Result       replay.Result
+	ProofPresent string // "yes" | "no" | "-"
+	Trace        string // redacted, proof values masked
+}
+
+// Result is the full probe record.
+type Result struct {
+	Decision  oracle.Decision
+	ProofKind string
+	// ProofHash binds the proof value (SHA-256). For
+	// templated state proof it is the first
+	// low-privilege leg's fresh marker hash.
+	ProofHash  string
+	BaselineOK bool
+	Admin      replay.Result
+	LowFirst   replay.Result
+	LowSecond  replay.Result
+	Unauth     replay.Result
+	Reflection replay.Result
+	Legs       []Leg
+	// CleanupApplicable is true when state was (or
+	// could have been) changed and cleanup/reset was
+	// expected. CleanupVerified is true when every
+	// needed restore was read-back verified, or when
+	// no cleanup was applicable.
+	CleanupApplicable bool
+	CleanupVerified   bool
+	CleanupDetail     string
+	// RedactValues are the raw proof values (fixed
+	// expectation and every fresh marker minted), held
+	// in memory only so evidence artefacts can mask
+	// them. Never print these.
+	RedactValues []string
+}
+
+// legObs is the judge's view of one action leg.
+type legObs struct {
+	Status           int
+	TransportErr     string
+	ProofPresent     bool // response proof value in body
+	EffectPresent    bool // state proof: effect verified post-action
+	PreStateWrong    bool // state already effected/absent before action; action skipped
+	VerifyUnreadable bool // admin read-back could not be judged
+	Skipped          bool
+}
+
+// RunObservation is everything JudgeRun may look at.
+type RunObservation struct {
+	AdminLabel     string
+	LowLabel       string
+	Method         string
+	ProofKind      string
+	ProofHash      string
+	BaselineOK     bool
+	BaselineReason string
+	Low            legObs
+	Unauth         legObs
+	// ReflectionEcho: the junk-parameter control
+	// echoed the proof value back.
+	ReflectionEcho bool
+	// ReflectionFailed: the control leg itself could
+	// not be judged (transport/server error).
+	ReflectionFailed bool
+}
+
+func (in Input) method() string {
+	m := strings.ToUpper(strings.TrimSpace(in.Request.Method))
+	if m == "" {
+		return "GET"
+	}
+	return m
+}
+
+func (in Input) templated() bool {
+	parts := []string{in.Request.URL, in.Request.RequestBody, in.VerifyURL}
+	if in.Restore != nil {
+		parts = append(parts, in.Restore.URL, in.Restore.RequestBody)
+	}
+	for _, p := range parts {
+		if strings.Contains(p, "{{marker}}") {
+			return true
+		}
+	}
+	return false
+}
+
+// templatedProof reports whether the fresh per-leg
+// marker itself is the state-effect proof (as opposed
+// to a fixed expectation that merely rides along).
+func (in Input) templatedProof() bool {
+	return in.templated() && in.Marker == "" && in.ExpectContains == "" && in.ExpectAbsent == ""
+}
+
+func (in Input) stateMode() bool { return strings.TrimSpace(in.VerifyURL) != "" }
+
+func (in Input) proofKind() string {
+	switch {
+	case in.stateMode():
+		return ProofState
+	case in.Marker != "":
+		return ProofCanary
+	case in.ExpectContains != "":
+		return ProofPrivate
+	default:
+		return ProofNone
+	}
+}
+
+// fixedProof is the operator-declared proof/effect
+// value, or "" for templated/no-proof probes.
+func (in Input) fixedProof() string {
+	if in.Marker != "" {
+		return in.Marker
+	}
+	if in.ExpectContains != "" {
+		return in.ExpectContains
+	}
+	return in.ExpectAbsent
+}
+
+func hashOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// validate refuses, before any traffic, every input
+// shape that cannot yield deterministic proof or that
+// would break the safety contract.
+func (in Input) validate() error {
+	if in.Engine == nil {
+		return fmt.Errorf("%w: engine is required", ErrInvalidInput)
+	}
+	if in.Admin.Label == "" || in.Low.Label == "" || in.Admin.Label == in.Low.Label {
+		return fmt.Errorf("%w: admin and low-privilege identities must be distinct named identities", ErrInvalidInput)
+	}
+	for _, label := range []string{in.Admin.Label, in.Low.Label} {
+		if strings.TrimSpace(label) != label ||
+			strings.ContainsFunc(label, unicode.IsControl) {
+			return fmt.Errorf("%w: identity label %q is padded or carries control characters", ErrInvalidInput, label)
+		}
+	}
+	if sharedCredential(in.Admin, in.Low) {
+		return fmt.Errorf("%w: admin and low-privilege identities carry the same credential; replaying the admin credential as the low identity would manufacture proof", ErrInvalidInput)
+	}
+	for _, label := range []string{in.Admin.Label, in.Low.Label} {
+		if label == UnauthenticatedLabel || label == recordedLabel {
+			return fmt.Errorf("%w: identity label %q is reserved", ErrInvalidInput, label)
+		}
+	}
+	// Declared roles are enforced here so every caller
+	// (verify-action, matrix function checks) refuses a
+	// mislabelled admin/low pair before traffic.
+	// Undeclared roles stay unenforced (backward compat).
+	if err := identities.CheckFunctionRoles(in.Admin, in.Low); err != nil {
+		return fmt.Errorf("%w: %s", ErrInvalidInput, err)
+	}
+	switch in.method() {
+	case "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
+	default:
+		return fmt.Errorf("%w: method %q is not supported", ErrInvalidInput, in.method())
+	}
+	if strings.TrimSpace(in.Request.URL) == "" {
+		return fmt.Errorf("%w: request URL is required", ErrInvalidInput)
+	}
+	if !replay.NonDestructive(in.method()) && !in.Engine.AllowsWrites() {
+		return fmt.Errorf("%w: %s %s", ErrWritesNotAllowed, in.method(), in.Request.URL)
+	}
+	if in.Restore != nil {
+		rm := strings.ToUpper(strings.TrimSpace(in.Restore.Method))
+		if rm == "" {
+			rm = "PUT"
+		}
+		switch rm {
+		case "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
+		default:
+			return fmt.Errorf("%w: restore method %q is not supported", ErrInvalidInput, rm)
+		}
+		if strings.TrimSpace(in.Restore.URL) == "" {
+			return fmt.Errorf("%w: restore URL is required", ErrInvalidInput)
+		}
+		if !replay.NonDestructive(rm) && !in.Engine.AllowsWrites() {
+			return fmt.Errorf("%w: restore %s %s", ErrWritesNotAllowed, rm, in.Restore.URL)
+		}
+		if !in.stateMode() {
+			return fmt.Errorf("%w: restore requires a verify URL so cleanup can be read-back verified", ErrInvalidInput)
+		}
+		for _, h := range in.Restore.RequestHeaders {
+			if h.Present && authShaped(h.Name) {
+				return fmt.Errorf("%w: recorded restore header %q carries auth material; identities supply auth, recorded requests must not", ErrInvalidInput, h.Name)
+			}
+		}
+	}
+	for _, h := range in.Request.RequestHeaders {
+		if h.Present && authShaped(h.Name) {
+			return fmt.Errorf("%w: recorded header %q carries auth material; identities supply auth, recorded requests must not", ErrInvalidInput, h.Name)
+		}
+	}
+	if in.Marker != "" && !canary.Valid(in.Marker) {
+		return fmt.Errorf("%w: marker is not a well-formed canary marker", ErrInvalidInput)
+	}
+	if in.Marker != "" && in.ExpectContains != "" {
+		return fmt.Errorf("%w: supply a canary marker or an expected private value, not both", ErrInvalidInput)
+	}
+	if in.ExpectContains != "" && in.ExpectAbsent != "" {
+		return fmt.Errorf("%w: supply --expect-contains or --expect-absent, not both", ErrInvalidInput)
+	}
+	if in.Marker != "" && in.ExpectAbsent != "" {
+		return fmt.Errorf("%w: supply a canary marker or an expected-absent value, not both", ErrInvalidInput)
+	}
+	for name, v := range map[string]string{"expect-contains": in.ExpectContains, "expect-absent": in.ExpectAbsent} {
+		if v != "" && utf8.RuneCountInString(v) < oracle.MinPrivateValueLen {
+			return fmt.Errorf("%w: %s value is shorter than %d characters; short values collide with ordinary content and prove nothing", ErrInvalidInput, name, oracle.MinPrivateValueLen)
+		}
+	}
+	if in.ExpectAbsent != "" && !in.stateMode() {
+		return fmt.Errorf("%w: expect-absent is a state effect and requires a verify URL", ErrInvalidInput)
+	}
+	if in.stateMode() && in.fixedProof() == "" && !in.templated() {
+		return fmt.Errorf("%w: verify URL needs an effect expectation (canary marker, expect-contains, expect-absent, or {{marker}} templating); a bare state hash change is not deterministic proof", ErrInvalidInput)
+	}
+	if in.stateMode() && !in.templatedProof() && in.Restore == nil {
+		return fmt.Errorf("%w: a fixed state effect requires a restore leg: the admin baseline would cause the effect first and the low-privilege leg could never be attributed; supply restore, or template {{marker}} so each leg plants a fresh canary", ErrInvalidInput)
+	}
+	if !in.stateMode() {
+		if in.templated() && in.fixedProof() == "" {
+			return fmt.Errorf("%w: {{marker}} templating puts the marker in the request, so a response echo proves nothing; supply a verify URL for state proof", ErrInvalidInput)
+		}
+		if proof := in.fixedProof(); proof != "" && proofInRequest(in.Request, proof) {
+			return fmt.Errorf("%w: proof value appears in the recorded request; a response match would be reflection, not proof", ErrInvalidInput)
+		}
+	}
+	// Scope pre-check for every leg URL, before traffic.
+	urls := []string{in.Request.URL}
+	if in.VerifyURL != "" {
+		urls = append(urls, in.VerifyURL)
+	}
+	if in.Restore != nil {
+		urls = append(urls, in.Restore.URL)
+	}
+	for _, u := range urls {
+		if err := in.Engine.CheckScope(strings.ReplaceAll(u, "{{marker}}", "b0la-marker")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// authShaped matches credential-bearing header names by
+// whole segment, so "author"/"secretary" stay ordinary
+// while x_api_key, x-password and x-credential count.
+func authShaped(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer":
+		return true
+	}
+	segments := strings.FieldsFunc(n, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
+	})
+	for i, seg := range segments {
+		switch seg {
+		case "token", "secret", "session", "auth", "apikey",
+			"password", "passwd", "credential", "credentials",
+			"cookie", "authorization", "bearer":
+			return true
+		case "api":
+			if i+1 < len(segments) && segments[i+1] == "key" {
+				return true
+			}
+		default:
+			// Glued compounds: sessionid, accesstoken, xapikey.
+			if strings.HasPrefix(seg, "session") ||
+				strings.HasSuffix(seg, "token") ||
+				strings.Contains(seg, "apikey") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sharedCredential reports whether both identities present
+// the same credential value under an auth-shaped header
+// name or the same cookie: the "low-privilege" replay
+// would really be the admin, manufacturing proof. Shared
+// non-auth headers (a tenant selector) do not count.
+func sharedCredential(a, b models.Identity) bool {
+	for name, value := range a.AuthHeaders {
+		if value == "" || !authShaped(name) {
+			continue
+		}
+		for otherName, otherValue := range b.AuthHeaders {
+			if strings.EqualFold(name, otherName) && value == otherValue {
+				return true
+			}
+		}
+	}
+	for name, value := range a.Cookies {
+		if value != "" && b.Cookies[name] == value {
+			return true
+		}
+	}
+	return false
+}
+
+// proofInRequest reports whether the proof value rides in
+// the recorded request in a form a server could echo back:
+// verbatim in URL/body/header values, percent-encoded in
+// the URL, or JSON-escaped in the body.
+func proofInRequest(req models.Exchange, proof string) bool {
+	variants := []string{proof, url.QueryEscape(proof), url.PathEscape(proof)}
+	if raw, err := json.Marshal(proof); err == nil && len(raw) >= 2 {
+		variants = append(variants, string(raw[1:len(raw)-1]))
+	}
+	for _, v := range variants {
+		if v != "" && (strings.Contains(req.URL, v) ||
+			strings.Contains(req.RequestBody, v)) {
+			return true
+		}
+	}
+	for _, h := range req.RequestHeaders {
+		if h.Present && h.Value != "" && strings.Contains(h.Value, proof) {
+			return true
+		}
+	}
+	return false
+}
+
+// probe carries the mutable run state.
+type probe struct {
+	in        Input
+	res       Result
+	cleanupOK bool
+	cleanup   []string
+}
+
+func (p *probe) redact(s string) string {
+	s = replay.MaskCanaries(s)
+	for _, v := range p.res.RedactValues {
+		if v != "" {
+			s = strings.ReplaceAll(s, v, "proof-sha256:"+hashOf(v))
+		}
+	}
+	return s
+}
+
+func (p *probe) addLeg(name, identity string, res replay.Result, proof string) {
+	p.res.Legs = append(p.res.Legs, Leg{
+		Name: name, Identity: identity, Result: res,
+		ProofPresent: proof, Trace: p.traceOf(res),
+	})
+}
+
+func (p *probe) traceOf(res replay.Result) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s -> %d\n", res.Trace.Method, p.redact(res.Trace.URL), res.Exchange.Status)
+	if res.TransportErr != "" {
+		fmt.Fprintf(&b, "transport error: %s\n", p.redact(res.TransportErr))
+	}
+	names := make([]string, 0, len(res.Trace.RequestHeaders))
+	for n := range res.Trace.RequestHeaders {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(&b, "> %s: %s\n", n, p.redact(res.Trace.RequestHeaders[n]))
+	}
+	if res.Trace.RequestBody != "" {
+		fmt.Fprintf(&b, "> body: %s\n", truncate(p.redact(res.Trace.RequestBody), 800))
+	}
+	if res.Trace.ResponseBody != "" {
+		fmt.Fprintf(&b, "< body: %s\n", truncate(p.redact(res.Trace.ResponseBody), 800))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n-- // never split a rune at the cut
+	}
+	return s[:n] + "...[truncated]"
+}
+
+func substitute(s, marker string) string {
+	if marker == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, "{{marker}}", marker)
+}
+
+// runLeg executes one identity's action leg, with admin
+// verify read-backs around it in state mode and a
+// restore/reset when the effect was achieved.
+func (p *probe) runLeg(ctx context.Context, name string, identity models.Identity, fresh bool) (legObs, replay.Result, string, error) {
+	in := p.in
+	marker := ""
+	if in.templated() {
+		m, err := canary.Mint()
+		if err != nil {
+			return legObs{}, replay.Result{}, "", fmt.Errorf("mint canary: %w", err)
+		}
+		marker = m
+		p.res.RedactValues = append(p.res.RedactValues, marker)
+	}
+	proof := in.fixedProof()
+	if in.templatedProof() {
+		proof = marker
+	}
+	obs := legObs{}
+
+	if in.stateMode() {
+		pre, err := p.verifyRead(ctx, name+" verify (pre)", marker)
+		if err != nil {
+			return obs, replay.Result{}, marker, err
+		}
+		present, readable := verifyPresence(pre, proof)
+		if !readable {
+			obs.VerifyUnreadable = true
+			obs.Skipped = true
+			return obs, replay.Result{}, marker, nil
+		}
+		// Pre-state must be the un-effected state:
+		// contains-mode starts absent, absent-mode
+		// starts present. Anything else cannot be
+		// attributed to this leg, so the action is
+		// not sent at all.
+		if in.ExpectAbsent != "" {
+			if !present {
+				obs.PreStateWrong, obs.Skipped = true, true
+				return obs, replay.Result{}, marker, nil
+			}
+		} else if present {
+			obs.PreStateWrong, obs.Skipped = true, true
+			return obs, replay.Result{}, marker, nil
+		}
+	}
+
+	req := models.Exchange{
+		IdentityLabel:  recordedLabel,
+		Method:         in.method(),
+		URL:            substitute(in.Request.URL, marker),
+		RequestBody:    substitute(in.Request.RequestBody, marker),
+		RequestHeaders: in.Request.RequestHeaders,
+	}
+	var res replay.Result
+	var err error
+	if fresh {
+		res, err = p.in.Engine.ReplayFresh(ctx, req, identity)
+	} else {
+		res, err = p.in.Engine.Replay(ctx, req, identity)
+	}
+	if err != nil {
+		return obs, replay.Result{}, marker, err
+	}
+	obs.Status = res.Exchange.Status
+	obs.TransportErr = res.TransportErr
+	if proof != "" && res.TransportErr == "" && strings.Contains(res.Exchange.ResponseBody, proof) {
+		obs.ProofPresent = true
+	}
+	proofMark := "-"
+	if proof != "" {
+		proofMark = "no"
+		if obs.ProofPresent {
+			proofMark = "yes"
+		}
+	}
+	p.addLeg(name, identity.Label, res, proofMark)
+
+	if in.stateMode() {
+		post, err := p.verifyRead(ctx, name+" verify (post)", marker)
+		if err != nil {
+			return obs, res, marker, err
+		}
+		present, readable := verifyPresence(post, proof)
+		if !readable {
+			obs.VerifyUnreadable = true
+			// The action was sent but its effect cannot be
+			// read back: state may be left altered, so
+			// cleanup must not report verified.
+			p.cleanupOK = false
+			p.cleanup = append(p.cleanup, name+": post-action verify unreadable; effect and cleanup state unknown, manual check required")
+			return obs, res, marker, nil
+		}
+		if in.ExpectAbsent != "" {
+			obs.EffectPresent = !present
+		} else {
+			obs.EffectPresent = present
+		}
+		if obs.EffectPresent {
+			p.restore(ctx, name, marker, proof)
+		}
+	}
+	return obs, res, marker, nil
+}
+
+// verifyRead fetches the verify URL as the admin.
+func (p *probe) verifyRead(ctx context.Context, name, marker string) (replay.Result, error) {
+	req := models.Exchange{
+		IdentityLabel: recordedLabel,
+		Method:        "GET",
+		URL:           substitute(p.in.VerifyURL, marker),
+	}
+	res, err := p.in.Engine.Replay(ctx, req, p.in.Admin)
+	if err != nil {
+		return replay.Result{}, err
+	}
+	proof := p.in.fixedProof()
+	if p.in.templatedProof() {
+		proof = marker
+	}
+	present, _ := verifyPresence(res, proof)
+	mark := "no"
+	if present {
+		mark = "yes"
+	}
+	p.addLeg(name, p.in.Admin.Label, res, mark)
+	return res, nil
+}
+
+// verifyPresence reports whether the proof value is in
+// a verify read-back, and whether the read-back can be
+// judged at all. A 404 without the value is a readable
+// "absent" (object gone); transport errors, 5xx and
+// auth refusals against the admin are unreadable.
+func verifyPresence(res replay.Result, proof string) (present, readable bool) {
+	if res.TransportErr != "" {
+		return false, false
+	}
+	status := res.Exchange.Status
+	present = proof != "" && strings.Contains(res.Exchange.ResponseBody, proof)
+	switch {
+	case status >= 200 && status < 300:
+		return present, true
+	case status == 404 || status == 410:
+		// Gone is readable absence — unless the error
+		// body itself carries the value (echo), which
+		// is present-but-not-served: unreadable.
+		return present, !present
+	default:
+		return present, false
+	}
+}
+
+// restore resets/cleans up after an effected leg and
+// verifies the reset by admin read-back.
+func (p *probe) restore(ctx context.Context, legName, marker, proof string) {
+	in := p.in
+	if in.Restore == nil {
+		p.cleanupOK = false
+		p.cleanup = append(p.cleanup, legName+": effect left in place, no restore/cleanup supplied")
+		return
+	}
+	rm := strings.ToUpper(strings.TrimSpace(in.Restore.Method))
+	if rm == "" {
+		rm = "PUT"
+	}
+	req := models.Exchange{
+		IdentityLabel:  recordedLabel,
+		Method:         rm,
+		URL:            substitute(in.Restore.URL, marker),
+		RequestBody:    substitute(in.Restore.RequestBody, marker),
+		RequestHeaders: in.Restore.RequestHeaders,
+	}
+	res, err := in.Engine.Replay(ctx, req, in.Admin)
+	if err != nil {
+		p.cleanupOK = false
+		p.cleanup = append(p.cleanup, legName+": restore refused: "+err.Error())
+		return
+	}
+	p.addLeg(legName+" restore", in.Admin.Label, res, "-")
+	check, err := p.verifyRead(ctx, legName+" verify (cleanup)", marker)
+	if err != nil {
+		p.cleanupOK = false
+		p.cleanup = append(p.cleanup, legName+": cleanup verification refused: "+err.Error())
+		return
+	}
+	present, readable := verifyPresence(check, proof)
+	reset := readable && ((in.ExpectAbsent != "" && present) || (in.ExpectAbsent == "" && !present))
+	if !reset {
+		p.cleanupOK = false
+		p.cleanup = append(p.cleanup, fmt.Sprintf(
+			"%s: CLEANUP FAILED, admin read-back status %d proofPresent=%v after restore; state may be left altered, manual cleanup required",
+			legName, check.Exchange.Status, present))
+		return
+	}
+	p.cleanup = append(p.cleanup, legName+": restore verified by admin read-back")
+}
+
+// Run executes the probe: admin baseline, low-privilege
+// replay, unauthenticated baseline, reflection control,
+// second clean low-privilege run. A failed admin
+// baseline stops the probe before any low-privilege
+// traffic: without a proven privileged function there
+// is nothing to attribute.
+func Run(ctx context.Context, in Input) (Result, error) {
+	if err := in.validate(); err != nil {
+		return Result{}, err
+	}
+	p := &probe{in: in, cleanupOK: true}
+	p.res.ProofKind = in.proofKind()
+	if proof := in.fixedProof(); proof != "" {
+		p.res.ProofHash = hashOf(proof)
+		p.res.RedactValues = append(p.res.RedactValues, proof)
+	}
+	p.res.CleanupApplicable = in.stateMode()
+	p.res.CleanupVerified = true
+	p.res.CleanupDetail = "no state change to clean up"
+
+	adminObs, adminRes, _, err := p.runLeg(ctx, "Admin baseline", in.Admin, false)
+	if err != nil {
+		return p.finish(), err
+	}
+	p.res.Admin = adminRes
+	baselineOK, baselineReason := judgeBaseline(in, adminObs)
+	p.res.BaselineOK = baselineOK
+	if !baselineOK {
+		p.res.Decision = oracle.Decision{
+			Verdict: oracle.Inconclusive, Rule: RuleBaselineFailed,
+			Class: oracle.ClassFunctionLevel, OwnerLabel: in.Admin.Label,
+			AccessedAs: in.Low.Label, MarkerHash: markerHashOf(in, p.res.ProofHash),
+			Reason: baselineReason + "; no low-privilege traffic sent",
+		}
+		return p.finish(), nil
+	}
+
+	lowObs, lowRes, lowMarker, err := p.runLeg(ctx, "Low-privilege (run 1)", in.Low, false)
+	if err != nil {
+		return p.finish(), err
+	}
+	p.res.LowFirst = lowRes
+	if in.templatedProof() {
+		p.res.ProofHash = hashOf(lowMarker)
+	}
+
+	unauthObs, unauthRes, _, err := p.runLeg(ctx, "Unauthenticated", models.Identity{Label: UnauthenticatedLabel}, false)
+	if err != nil {
+		return p.finish(), err
+	}
+	p.res.Unauth = unauthRes
+
+	reflEcho, reflFailed, reflRes, err := p.reflection(ctx)
+	if err != nil {
+		return p.finish(), err
+	}
+	p.res.Reflection = reflRes
+
+	// Second clean run. For non-destructive response
+	// probes it runs under fresh (cache-busted)
+	// conditions, so a shared cache serving the admin
+	// representation cannot manufacture both runs.
+	fresh := !in.stateMode() && replay.NonDestructive(in.method())
+	low2Obs, low2Res, _, err := p.runLeg(ctx, "Low-privilege (run 2)", in.Low, fresh)
+	if err != nil {
+		return p.finish(), err
+	}
+	p.res.LowSecond = low2Res
+
+	obs := RunObservation{
+		AdminLabel: in.Admin.Label, LowLabel: in.Low.Label,
+		Method: in.method(), ProofKind: p.res.ProofKind,
+		ProofHash: p.res.ProofHash, BaselineOK: true,
+		Unauth: unauthObs, ReflectionEcho: reflEcho, ReflectionFailed: reflFailed,
+	}
+	first := obs
+	first.Low = lowObs
+	second := obs
+	second.Low = low2Obs
+	decision := oracle.ConfirmTwice(JudgeRun(first), JudgeRun(second))
+	if decision.Verdict == oracle.Inconclusive && decision.Reproductions == 1 {
+		decision.Rule = RuleNotReproduced
+	}
+	p.res.Decision = decision
+	return p.finish(), nil
+}
+
+func (p *probe) finish() Result {
+	if p.in.stateMode() {
+		p.res.CleanupVerified = p.cleanupOK
+		if len(p.cleanup) > 0 {
+			p.res.CleanupDetail = strings.Join(p.cleanup, "; ")
+		} else {
+			p.res.CleanupDetail = "no privileged effect was achieved; nothing to clean up"
+		}
+	}
+	return p.res
+}
+
+func markerHashOf(in Input, proofHash string) string {
+	if in.Marker != "" || in.templatedProof() {
+		return proofHash
+	}
+	return ""
+}
+
+// judgeBaseline decides whether the admin leg proved
+// the privileged function: it must succeed, and in
+// proof modes it must exhibit the proof/effect.
+func judgeBaseline(in Input, obs legObs) (bool, string) {
+	if obs.PreStateWrong {
+		return false, "admin baseline pre-state already shows the effect (or lacks the value to remove); state cannot be attributed"
+	}
+	if obs.VerifyUnreadable {
+		return false, "admin verify read-back was unreadable; baseline effect cannot be judged"
+	}
+	if obs.TransportErr != "" {
+		return false, "admin baseline received no response: " + obs.TransportErr
+	}
+	if obs.Status < 200 || obs.Status >= 300 {
+		return false, fmt.Sprintf("admin baseline did not succeed (status %d); the supplied admin identity or recorded request does not prove a privileged function", obs.Status)
+	}
+	if in.stateMode() {
+		if !obs.EffectPresent {
+			return false, "admin baseline succeeded but the admin verify read-back shows no privileged effect; effect expectation does not match this function"
+		}
+		return true, ""
+	}
+	if in.fixedProof() != "" && !obs.ProofPresent {
+		return false, "admin baseline succeeded but its response does not contain the proof value; expectation does not match this function"
+	}
+	return true, ""
+}
+
+// reflection sends the proof value in a junk parameter
+// to a control path as the low-privilege identity. If
+// it echoes, a response-body match may be reflection.
+func (p *probe) reflection(ctx context.Context) (echo, failed bool, res replay.Result, err error) {
+	value := p.in.fixedProof()
+	if value == "" {
+		m, merr := canary.Mint()
+		if merr != nil {
+			return false, false, replay.Result{}, fmt.Errorf("mint canary: %w", merr)
+		}
+		value = m
+		p.res.RedactValues = append(p.res.RedactValues, value)
+	}
+	u, perr := url.Parse(p.in.Request.URL)
+	if perr != nil {
+		return false, true, replay.Result{}, nil
+	}
+	control := u.Scheme + "://" + u.Host + "/b0la-negative-control?test=" + url.QueryEscape(value)
+	req := models.Exchange{IdentityLabel: recordedLabel, Method: "GET", URL: control}
+	res, err = p.in.Engine.Replay(ctx, req, p.in.Low)
+	if err != nil {
+		return false, false, replay.Result{}, err
+	}
+	echo = strings.Contains(res.Exchange.ResponseBody, value)
+	failed = res.TransportErr != "" || res.Exchange.Status >= 500
+	mark := "no"
+	if echo {
+		mark = "yes"
+	}
+	p.addLeg("Reflection control", p.in.Low.Label, res, mark)
+	return echo, failed, res, nil
+}
+
+// JudgeRun classifies one low-privilege run against
+// the admin baseline and controls. Deterministic only:
+// CONFIRMED requires the proof value or the
+// admin-verified effect under the low-privilege
+// identity, with public-access and reflection controls
+// clean. A single CONFIRMED is a candidate; Run
+// requires the second clean run via oracle.ConfirmTwice.
+func JudgeRun(obs RunObservation) oracle.Decision {
+	d := oracle.Decision{
+		Class: oracle.ClassFunctionLevel, OwnerLabel: obs.AdminLabel,
+		AccessedAs: obs.LowLabel,
+	}
+	if obs.ProofKind == ProofCanary || obs.ProofKind == ProofState {
+		d.MarkerHash = obs.ProofHash
+	}
+	if obs.ProofKind == ProofPrivate {
+		d.Field = "expected_value"
+	}
+	if !obs.BaselineOK {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleBaselineFailed
+		d.Reason = obs.BaselineReason
+		return d
+	}
+	low := obs.Low
+	if low.TransportErr != "" {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleTransportError
+		d.Reason = "low-privilege replay received no response: " + low.TransportErr
+		return d
+	}
+
+	if obs.ProofKind == ProofState {
+		return judgeStateRun(obs, d)
+	}
+
+	if obs.ProofKind == ProofCanary || obs.ProofKind == ProofPrivate {
+		if low.ProofPresent {
+			if obs.Unauth.ProofPresent {
+				d.Verdict, d.Rule = oracle.Inconclusive, RulePublicAccess
+				d.Reason = "proof value visible without any credentials: public access / broken authentication, not function-level authorization bypass"
+				return d
+			}
+			if obs.Unauth.TransportErr != "" || obs.Unauth.Status >= 500 {
+				d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
+				d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
+				return d
+			}
+			if obs.ReflectionEcho {
+				d.Verdict, d.Rule = oracle.Inconclusive, RuleReflected
+				d.Reason = "proof value echoed by the reflection control; a response match may be reflected input, not privileged data"
+				return d
+			}
+			if obs.ReflectionFailed {
+				d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
+				d.Reason = "reflection control could not be judged; reflected input cannot be ruled out"
+				return d
+			}
+			d.Verdict, d.Rule = oracle.Confirmed, RulePrivilegedProof
+			d.Reason = fmt.Sprintf("%s (low-privilege) received the privileged proof value (sha256 %s) that only the %s baseline serves; unauthenticated and reflection controls are clean (low-privilege status %d)",
+				obs.LowLabel, obs.ProofHash, obs.AdminLabel, low.Status)
+			return d
+		}
+		switch {
+		case isRefusal(low.Status, true):
+			d.Verdict, d.Rule = oracle.NotConfirmed, RuleRefused
+			d.Reason = fmt.Sprintf("privileged function refused the low-privilege identity with status %d and served no proof value", low.Status)
+		case low.Status >= 500:
+			d.Verdict, d.Rule = oracle.Inconclusive, RuleServerError
+			d.Reason = fmt.Sprintf("server error status %d; cannot judge function-level authorization", low.Status)
+		case low.Status >= 300 && low.Status < 400:
+			d.Verdict, d.Rule = oracle.Inconclusive, RuleRedirect
+			d.Reason = fmt.Sprintf("redirect status %d not followed; cannot judge", low.Status)
+		case low.Status >= 200 && low.Status < 300:
+			d.Verdict, d.Rule = oracle.NotConfirmed, RuleNoProof
+			d.Reason = "low-privilege response served no privileged proof value; privileged data was withheld"
+		default:
+			d.Verdict, d.Rule = oracle.Inconclusive, RuleServedUnproven
+			d.Reason = fmt.Sprintf("unexpected status %d with no proof value", low.Status)
+		}
+		return d
+	}
+
+	// No proof supplied: similarity never confirms.
+	switch {
+	case low.Status == 401 || low.Status == 403 || low.Status == 404:
+		d.Verdict, d.Rule = oracle.NotConfirmed, RuleRefused
+		d.Reason = fmt.Sprintf("privileged function refused the low-privilege identity with status %d", low.Status)
+	case low.Status >= 500:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleServerError
+		d.Reason = fmt.Sprintf("server error status %d; cannot judge function-level authorization", low.Status)
+	case low.Status >= 300 && low.Status < 400:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleRedirect
+		d.Reason = fmt.Sprintf("redirect status %d not followed; cannot judge", low.Status)
+	case low.Status >= 200 && low.Status < 300:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleServedUnproven
+		d.Reason = "low-privilege identity was served a success response, but no canary marker, private value or state effect was supplied to prove privileged access; status/size/timing similarity never confirms"
+	default:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleServedUnproven
+		d.Reason = fmt.Sprintf("status %d without proof cannot decide function-level authorization (validation failures can mean the function was reached)", low.Status)
+	}
+	return d
+}
+
+func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
+	low, unauth := obs.Low, obs.Unauth
+	if low.PreStateWrong {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleAlreadyEffected
+		d.Reason = "state already showed the effect before the low-privilege action (restore/reset did not hold); effect cannot be attributed, action not sent"
+		return d
+	}
+	if low.VerifyUnreadable {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleStateAmbiguous
+		d.Reason = "admin verify read-back around the low-privilege action was unreadable; effect cannot be judged"
+		return d
+	}
+	if low.EffectPresent {
+		if unauth.EffectPresent {
+			d.Verdict, d.Rule = oracle.Inconclusive, RulePublicAccess
+			d.Reason = "unauthenticated action also achieved the privileged effect: public access / broken authentication, not function-level authorization bypass"
+			return d
+		}
+		if unauth.Skipped || unauth.VerifyUnreadable || unauth.TransportErr != "" {
+			d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
+			d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
+			return d
+		}
+		d.Verdict, d.Rule = oracle.Confirmed, RuleStateEffect
+		d.Reason = fmt.Sprintf("%s (low-privilege) achieved the privileged effect: admin verify read-back shows it after the %s action (status %d) and did not before; unauthenticated control achieved no effect",
+			obs.LowLabel, obs.Method, low.Status)
+		return d
+	}
+	switch {
+	case low.Status >= 500:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleServerError
+		d.Reason = fmt.Sprintf("server error status %d and no verified effect; cannot judge function-level authorization", low.Status)
+	case low.Status >= 300 && low.Status < 400:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleRedirect
+		d.Reason = fmt.Sprintf("redirect status %d not followed and no verified effect; cannot judge", low.Status)
+	default:
+		d.Verdict, d.Rule = oracle.NotConfirmed, RuleNoProof
+		d.Reason = fmt.Sprintf("admin verify read-back shows no privileged effect after the low-privilege %s (status %d); function was refused or no-op", obs.Method, low.Status)
+	}
+	return d
+}
+
+// isRefusal mirrors the oracle's refusal set against a
+// known-good baseline: 401/403/404 always, plus the
+// non-standard enforcement 4xx when the admin baseline
+// succeeded with the identical request.
+func isRefusal(status int, baselineOK bool) bool {
+	switch status {
+	case 401, 403, 404:
+		return true
+	case 400, 405, 406, 409, 410, 422:
+		return baselineOK
+	}
+	return false
+}
