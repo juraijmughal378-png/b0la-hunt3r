@@ -55,10 +55,8 @@ func TestCoverageEmptyNoFormAndMalformedInputs(t *testing.T) {
 	cases := map[string][]models.Exchange{
 		"empty body":    {page("https://app.example.test/signup", "")},
 		"no form":       {page("https://app.example.test/signup", `<p>Sign up</p>`)},
-		"unclosed form": {page("https://app.example.test/signup", `<form action="/signup"><input type="password">`)},
 		"form no input": {page("https://app.example.test/signup", `<form action="/signup"><button>Join</button></form>`)},
 		"input outside": {page("https://app.example.test/signup", `<input type="password" name="p">`)},
-		"unclosed tag":  {page("https://app.example.test/signup", `<form action="/signup"><input type="password"</form>`)},
 		"relative URL":  {page("/signup", covSignupForm)},
 		"hostless URL":  {page("signup", covSignupForm)},
 		"bad URL":       {page("https://exa mple.test/signup", covSignupForm)},
@@ -68,6 +66,13 @@ func TestCoverageEmptyNoFormAndMalformedInputs(t *testing.T) {
 		if entries := Analyze(exchanges); len(entries) != 0 {
 			t.Fatalf("%s: entries = %+v", name, entries)
 		}
+	}
+	// Wave 14: an unclosed form still renders in a browser,
+	// so it is inventoried (was a regex limitation).
+	if entries := Analyze([]models.Exchange{
+		page("https://app.example.test/signup", `<form action="/signup"><input type="password">`),
+	}); len(entries) == 0 {
+		t.Fatal("unclosed form not inventoried")
 	}
 }
 

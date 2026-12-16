@@ -34,9 +34,11 @@ func TestCoverageRuleShapes(t *testing.T) {
 		{"document prefetch", covURL,
 			`<script type="speculationrules">{"prefetch":[{"source":"document","where":{"selector_matches":"a.next"}}]}</script>`,
 			VerdictDocumentRules, "prefetch:document", false},
-		{"document source case-insensitive", covURL,
+		// Wave 9: source/eagerness are exact enums; a
+		// case/space variant invalidates the rule.
+		{"document source case variant invalid", covURL,
 			`<script type="speculationrules">{"prerender":[{"source":" Document ","eagerness":"IMMEDIATE"}]}</script>`,
-			VerdictDocumentRules, "prerender:document:immediate", false},
+			VerdictMalformed, "prerender:invalid-rule", false},
 		{"non-string url", covURL,
 			`<script type="speculationrules">{"prefetch":[{"urls":[42]}]}</script>`,
 			VerdictMalformed, "prefetch:non-string-url", false},
@@ -55,9 +57,9 @@ func TestCoverageRuleShapes(t *testing.T) {
 		{"protocol-relative cross prerender loud", covURL,
 			`<script type="speculationrules">{"prerender":[{"urls":["//partner.example.test/x"]}]}</script>`,
 			VerdictCrossOriginPrerender, "prerender:protocol-relative:cross-origin", true},
-		{"unknown eagerness dropped", covURL,
+		{"unknown eagerness invalidates rule", covURL,
 			`<script type="speculationrules">{"prefetch":[{"urls":["/next"],"eagerness":"whenever"}]}</script>`,
-			VerdictSameOriginTarget, "prefetch:relative:same-origin", false},
+			VerdictMalformed, "prefetch:invalid-rule", false},
 		{"uppercase type", covURL,
 			`<SCRIPT TYPE=" SpeculationRules ">{"prefetch":[{"urls":["/next"]}]}</SCRIPT>`,
 			VerdictSameOriginTarget, "prefetch:relative:same-origin", false},
@@ -80,7 +82,6 @@ func TestCoverageEmptyRulesIgnored(t *testing.T) {
 		`<script type="speculationrules">{}</script>`,
 		`<script type="speculationrules">{"prerender":[],"prefetch":[]}</script>`,
 		`<script type="speculationrules">{"prerender":[{"source":"list","urls":[]}]}</script>`,
-		`<script type="speculationrules">{"prerender":[{}]}</script>`,
 	} {
 		if entries := Analyze([]models.Exchange{page(covURL, body)}); len(entries) != 0 {
 			t.Fatalf("%s: entries = %+v", body, entries)
@@ -102,7 +103,7 @@ func TestCoverageEmptyRulesIgnored(t *testing.T) {
 
 func TestCoverageEagernessOfDirect(t *testing.T) {
 	cases := map[string]string{
-		"immediate": "immediate", " EAGER ": "eager",
+		"immediate": "immediate", " EAGER ": "", "eager": "eager",
 		"moderate": "moderate", "conservative": "conservative",
 		"": "", "whenever": "", "eagerly": "",
 	}

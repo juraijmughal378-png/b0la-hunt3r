@@ -42,6 +42,7 @@ package webmanifest
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -62,8 +63,6 @@ const (
 // maxBodyScan bounds the HTML/JSON scanned per response.
 const maxBodyScan = 256 * 1024
 
-var linkRe = regexp.MustCompile(`(?is)<link\b[^>]*>`)
-
 // Entry is one aggregated webmanifest signal. Shapes
 // carries "start_url:cross-origin" style shapes only —
 // never manifest URLs, hosts or app names.
@@ -79,7 +78,21 @@ type Entry struct {
 }
 
 // Detail renders the human sentence for the entry.
+func foldControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func (e Entry) Detail() string {
+	e.Template = foldControls(e.Template)
+	e.Method = foldControls(e.Method)
+	for i := range e.Identities {
+		e.Identities[i] = foldControls(e.Identities[i])
+	}
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -151,17 +164,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 
 		if strings.Contains(strings.ToLower(body), "<link") {
-			for _, tag := range linkRe.FindAllString(body, -1) {
-				if !relHasManifest(attrValue(tag, "rel")) {
-					continue
+			scanTags(body, func(tag htmlTag) {
+				if tag.name != "link" || !relHasManifest(tag.attrs["rel"]) {
+					return
 				}
-				href := strings.TrimSpace(attrValue(tag, "href"))
+				href := strings.TrimSpace(tag.attrs["href"])
 				if href == "" {
-					continue
+					return
 				}
 				_, cross, downgrade, ok := classify(page, href)
 				if !ok {
-					continue
+					return
 				}
 				kind := "same-origin"
 				if cross {
@@ -174,35 +187,33 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if downgrade {
 					add(ex, template, VerdictHTTPLink, true, shape)
 				} else {
-					// Cross-origin https link: quiet
-					// inventory, CORS makes it lawful.
 					add(ex, template, VerdictSameOrigin, false, shape)
 				}
-			}
+			})
 		}
 
 		if isManifestJSON(ex, body) {
-			var manifest struct {
-				StartURL *string `json:"start_url"`
-				Scope    *string `json:"scope"`
-			}
-			if json.Unmarshal([]byte(body), &manifest) == nil {
+			var fields map[string]json.RawMessage
+			trimmed := strings.TrimPrefix(body, "\ufeff")
+			if json.Unmarshal([]byte(trimmed), &fields) == nil {
 				for _, field := range []struct {
 					name         string
-					value        *string
 					crossVerdict string
 					httpVerdict  string
 				}{
-					{"start_url", manifest.StartURL,
-						VerdictCrossOriginStartURL, VerdictHTTPStartURL},
-					{"scope", manifest.Scope,
-						VerdictCrossOriginScope, VerdictHTTPScope},
+					{"start_url", VerdictCrossOriginStartURL, VerdictHTTPStartURL},
+					{"scope", VerdictCrossOriginScope, VerdictHTTPScope},
 				} {
-					if field.value == nil ||
-						strings.TrimSpace(*field.value) == "" {
+					raw, present := fields[field.name]
+					if !present {
 						continue
 					}
-					_, cross, downgrade, ok := classify(page, *field.value)
+					var value string
+					if json.Unmarshal(raw, &value) != nil ||
+						strings.TrimSpace(value) == "" {
+						continue // one bad field must not blind the other
+					}
+					_, cross, downgrade, ok := classify(page, value)
 					if !ok {
 						continue
 					}
@@ -272,16 +283,23 @@ func isManifestJSON(ex models.Exchange, body string) bool {
 	if !ok {
 		return false
 	}
-	ct = strings.ToLower(ct)
-	if !strings.Contains(ct, "manifest") && !strings.Contains(ct, "json") {
+	media := strings.TrimSpace(strings.ToLower(strings.SplitN(ct, ";", 2)[0]))
+	if media != "application/manifest+json" &&
+		!strings.HasSuffix(media, "/json") &&
+		!strings.HasSuffix(media, "+json") {
 		return false
 	}
-	return strings.Contains(body, `"start_url"`) ||
-		strings.Contains(body, `"scope"`)
+	// Key presence is judged after parsing, so an escaped
+	// "start\u005furl" key still counts.
+	return strings.Contains(body, "start") || strings.Contains(body, "scope")
 }
 
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
-	u, err := url.Parse(strings.TrimSpace(ref))
+	// Browser URL cleanup: tab/LF/CR vanish; backslashes are
+	// slashes against a special-scheme base (\\evil, https:\\evil).
+	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(ref))
+	ref = strings.ReplaceAll(ref, "\\", "/")
+	u, err := url.Parse(ref)
 	if err != nil {
 		return nil, false, false, false
 	}
@@ -292,14 +310,47 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, o
 	if resolved.Host == "" {
 		return nil, false, false, false
 	}
-	cross = !strings.EqualFold(resolved.Host, page.Host)
+	cross = !sameHostPort(page, resolved)
 	downgrade = strings.EqualFold(page.Scheme, "https") &&
 		strings.EqualFold(resolved.Scheme, "http")
 	return resolved, cross, downgrade, true
 }
 
+// sameHostPort compares canonical hostnames (case, trailing
+// dot) and effective ports: a default port spelled out is
+// the same origin, a non-default port is cross-origin, and
+// http:80 vs https:443 on one host is a downgrade, not a
+// different host.
+func sameHostPort(a, b *url.URL) bool {
+	ha := strings.TrimRight(strings.ToLower(a.Hostname()), ".")
+	hb := strings.TrimRight(strings.ToLower(b.Hostname()), ".")
+	if ha != hb {
+		return false
+	}
+	pa, pb := effectivePort(a), effectivePort(b)
+	if pa == pb {
+		return true
+	}
+	return isDefaultPort(a) && isDefaultPort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isDefaultPort(u *url.URL) bool {
+	p := u.Port()
+	return p == "" || p == effectivePort(&url.URL{Scheme: u.Scheme})
+}
+
 func attrValue(tag, name string) string {
-	re := regexp.MustCompile(`(?is)\b` + regexp.QuoteMeta(name) +
+	re := regexp.MustCompile(`(?is)(?:^|\s)` + regexp.QuoteMeta(name) +
 		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
 	m := re.FindStringSubmatch(tag)
 	if m == nil {
@@ -307,7 +358,7 @@ func attrValue(tag, name string) string {
 	}
 	for _, v := range m[1:] {
 		if v != "" {
-			return v
+			return html.UnescapeString(v)
 		}
 	}
 	return ""

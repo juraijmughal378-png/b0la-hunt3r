@@ -49,7 +49,12 @@ const (
 // maxBodyScan bounds the CSV scanned per response.
 const maxBodyScan = 256 * 1024
 
-var numberRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+// numberRe is a plain spreadsheet number behind a sign:
+// decimal, thousands separators, scientific notation and a
+// percent suffix are values, not formulas (hardening
+// 2026-12-16: -5e-3 and -1,000 were flagged).
+var numberRe = regexp.MustCompile(
+	`^(?:[0-9][0-9,]*(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?%?$`)
 
 // Entry is one aggregated csvguard signal. Leading holds
 // leading-character classes only — never cell contents.
@@ -164,10 +169,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // path, or body shape.
 func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
-		ct = strings.ToLower(ct)
-		if strings.Contains(ct, "text/csv") ||
-			strings.Contains(ct, "application/csv") ||
-			strings.Contains(ct, "application/vnd.ms-excel") {
+		// The media-type essence decides: a parameter
+		// mentioning text/csv, or text/csvx, is not a
+		// CSV export (hardening 2026-12-16).
+		essence, _, _ := strings.Cut(ct, ";")
+		switch strings.ToLower(strings.TrimSpace(essence)) {
+		case "text/csv", "application/csv",
+			"application/vnd.ms-excel",
+			"text/comma-separated-values":
 			return true
 		}
 	}
@@ -218,6 +227,14 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 // quoted input; falls back to naive line/comma splitting.
 func csvRows(body string) [][]string {
 	reader := csv.NewReader(strings.NewReader(body))
+	// Semicolon-delimited exports (European Excel) parse
+	// with ';' when the header line carries no comma;
+	// otherwise a formula cell hides inside a comma cell
+	// (hardening 2026-12-16).
+	if first, _, _ := strings.Cut(body, "\n"); strings.Contains(first, ";") &&
+		!strings.Contains(first, ",") {
+		reader.Comma = ';'
+	}
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
 	reader.TrimLeadingSpace = false
@@ -240,28 +257,52 @@ func csvRows(body string) [][]string {
 // are not formulas.
 func formulaClass(cell string) (string, bool) {
 	s := cell
-	// Optional surrounding quote left by naive splitting.
+	// Optional BOM (file start) and surrounding quote left
+	// by naive splitting, in either order.
+	s = strings.TrimPrefix(s, "\ufeff")
 	s = strings.TrimPrefix(s, "\"")
-	if s == "" {
-		return "", false
-	}
-	if s[0] == '\t' || s[0] == '\r' {
-		class := "tab"
-		if s[0] == '\r' {
-			class = "carriage-return"
+	s = strings.TrimPrefix(s, "\ufeff")
+	// Mixed space/tab/CR prefixes are all trimmed by
+	// spreadsheets before the formula leader is read, in
+	// any order (hardening 2026-12-16: " \t=2+5" and
+	// "  \r=2+5" slipped through). The first tab/CR in
+	// the run names the class, as before.
+	prefixClass := ""
+	rest := s
+	for len(rest) > 0 {
+		if strings.HasPrefix(rest, "\ufeff") {
+			rest = rest[len("\ufeff"):]
+			continue
 		}
-		rest := strings.TrimLeft(s, "\t\r ")
-		if rest != "" {
-			if _, ok := formulaClass(rest); ok {
-				return class, true
+		switch rest[0] {
+		case ' ':
+		case '\t':
+			if prefixClass == "" {
+				prefixClass = "tab"
 			}
+		case '\r':
+			if prefixClass == "" {
+				prefixClass = "carriage-return"
+			}
+		default:
+			goto prefixed
 		}
-		return "", false
+		rest = rest[1:]
 	}
-	rest := strings.TrimLeft(s, " ")
+prefixed:
 	if rest == "" {
 		return "", false
 	}
+	class, ok := formulaCore(rest)
+	if ok && prefixClass != "" {
+		return prefixClass, true
+	}
+	return class, ok
+}
+
+// formulaCore classifies a cell whose first character is
+// the possible formula leader.
+func formulaCore(rest string) (string, bool) {
 	switch rest[0] {
 	case '=':
 		// Spreadsheets accept "= 2+5" (space after the
@@ -273,7 +314,7 @@ func formulaClass(cell string) (string, bool) {
 			return "equals", true
 		}
 	case '+', '-':
-		body := rest[1:]
+		body := strings.TrimSpace(rest[1:])
 		class := "plus"
 		if rest[0] == '-' {
 			class = "minus"

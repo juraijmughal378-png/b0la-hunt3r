@@ -54,11 +54,13 @@ package injectmark
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -130,7 +132,7 @@ var signatureFamilies = []struct {
 		"odbc sql server driver", "java.sql.sqlexception", "sql syntax",
 	}},
 	{"nosql", []string{
-		"mongoerror", "mongodb error", "bson", "cast to objectid failed",
+		"mongoerror", "mongodb error", "cast to objectid failed",
 		"e11000 duplicate key",
 	}},
 	{"ldap", []string{
@@ -139,7 +141,7 @@ var signatureFamilies = []struct {
 	}},
 	{"xpath", []string{
 		"invalid xpath", "xpath error", "unterminated xpath",
-		"xmlxpatheval", "saxon",
+		"xmlxpatheval", "net.sf.saxon", "saxonapiexception",
 	}},
 	{"template", []string{
 		"jinja2.exceptions", "templatesyntaxerror", "templateerror",
@@ -162,7 +164,20 @@ var probeShapes = []struct {
 	{"template-braces", regexp.MustCompile(`(\{\{|\$\{)\s*[A-Za-z0-9_]`)},
 }
 
-var operatorKeyRe = regexp.MustCompile(`"\$(where|ne|gt|gte|lt|lte|regex|exists|in|nin)"\s*:`)
+// operatorKeysSet are NoSQL query operators that count
+// when they appear as actual JSON keys.
+var operatorKeysSet = map[string]bool{
+	"$where": true, "$ne": true, "$gt": true, "$gte": true,
+	"$lt": true, "$lte": true, "$regex": true, "$exists": true,
+	"$in": true, "$nin": true, "$or": true, "$and": true,
+	"$nor": true, "$not": true, "$expr": true, "$text": true,
+	"$elemmatch": true, "$all": true, "$size": true, "$mod": true,
+	"$type": true, "$eq": true,
+}
+
+// maxBodyScan bounds the request/response text scanned
+// per exchange, like the other inventory modules.
+const maxBodyScan = 256 * 1024
 
 // Analyze inventories injection-processing markers in
 // recorded traffic, loud verdicts first, then method,
@@ -208,14 +223,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		served := ex.Status >= 200 && ex.Status < 300
 		operators := operatorKeys(ex.RequestBody)
 
+		loud := false
 		switch {
-		case len(probes) > 0 && len(families) > 0 && ex.Status >= 200:
+		case len(probes) > 0 && len(families) > 0 && ex.Status >= 200 && ex.Status < 600:
 			add(ex, VerdictProbeError, true, families, probes)
+			loud = true
 		case served && len(families) > 0:
 			add(ex, VerdictSoftError, true, families, probes)
-		case served && len(operators) > 0:
+			loud = true
+		}
+		// An accepted operator object is its own signal; a
+		// soft error in the same exchange does not hide it.
+		if served && len(operators) > 0 {
 			add(ex, VerdictOperatorAccepted, true, []string{"nosql"}, operators)
-		case len(probes) > 0 && ex.Status >= 400 && ex.Status < 500:
+			loud = true
+		}
+		if !loud && len(probes) > 0 && ex.Status >= 400 && ex.Status < 500 {
 			add(ex, VerdictProbeRefused, false, nil, probes)
 		}
 	}
@@ -244,13 +267,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // probeKinds names the injection-shaped input kinds in
-// the decoded URL and request body.
+// the decoded URL and request body. The URL fragment
+// never reaches a server and is dropped; percent-decoding
+// runs to a fixed point (bounded) so a double-encoded
+// probe a second decode exposes still counts, and a
+// form-encoded body is decoded like the query.
 func probeKinds(ex models.Exchange) []string {
-	text := ex.URL
-	if decoded, err := url.QueryUnescape(ex.URL); err == nil {
-		text = decoded
+	rawURL := ex.URL
+	if i := strings.Index(rawURL, "#"); i >= 0 {
+		rawURL = rawURL[:i]
 	}
-	text += "\n" + ex.RequestBody
+	text := decodeRepeatedly(rawURL)
+	body := ex.RequestBody
+	if len(body) > maxBodyScan {
+		body = body[:maxBodyScan]
+	}
+	trimmed := strings.TrimSpace(body)
+	if strings.Contains(body, "=") && !strings.HasPrefix(trimmed, "{") &&
+		!strings.HasPrefix(trimmed, "[") {
+		body = decodeRepeatedly(body)
+	}
+	text += "\n" + body
 	found := map[string]bool{}
 	for _, shape := range probeShapes {
 		if shape.re.MatchString(text) {
@@ -260,23 +297,81 @@ func probeKinds(ex models.Exchange) []string {
 	return sortedKeys(found)
 }
 
-// operatorKeys names the NoSQL operator keys present as
-// JSON keys in a request body, $-prefixed as recorded.
-func operatorKeys(body string) []string {
-	found := map[string]bool{}
-	for _, m := range operatorKeyRe.FindAllStringSubmatch(body, -1) {
-		found["$"+m[1]] = true
+func decodeRepeatedly(s string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.QueryUnescape(s)
+		if err != nil || decoded == s {
+			return s
+		}
+		s = decoded
 	}
+	return s
+}
+
+// operatorKeys names the NoSQL operator keys present as
+// actual JSON keys in a request body, as a JSON parser
+// reads them (unicode-escaped keys decode; the same text
+// inside a string value or prose is not a key).
+func operatorKeys(body string) []string {
+	if len(body) > maxBodyScan {
+		body = body[:maxBodyScan]
+	}
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return nil
+	}
+	parsed, err := jsonx.Parse([]byte(trimmed))
+	if err != nil {
+		return nil
+	}
+	found := map[string]bool{}
+	var walk func(value any, depth int)
+	walk = func(value any, depth int) {
+		if depth > 64 {
+			return
+		}
+		switch v := value.(type) {
+		case *jsonx.Object:
+			for _, key := range v.Keys {
+				if operatorKeysSet[strings.ToLower(key)] {
+					found[strings.ToLower(key)] = true
+				}
+				walk(v.Values[key], depth+1)
+			}
+		case []any:
+			for _, item := range v {
+				walk(item, depth+1)
+			}
+		}
+	}
+	walk(parsed, 0)
 	return sortedKeys(found)
 }
 
+var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
 // signatureFamiliesIn names the error-signature families
-// a response body carries.
+// a response body carries. The scan is bounded, HTML
+// entities and JSON unicode escapes decode first (a
+// client reading the body sees the decoded text), and
+// the short "bson" marker needs a word boundary so a
+// surname like Gibson is not a MongoDB error.
 func signatureFamiliesIn(body string) []string {
 	if body == "" {
 		return nil
 	}
-	lowered := strings.ToLower(body)
+	if len(body) > maxBodyScan {
+		body = body[:maxBodyScan]
+	}
+	decoded := jsonUnicodeEscapeRe.ReplaceAllStringFunc(body, func(m string) string {
+		var code int
+		fmt.Sscanf(m[2:], "%04x", &code)
+		if code == 0 {
+			return m
+		}
+		return string(rune(code))
+	})
+	lowered := strings.ToLower(html.UnescapeString(decoded))
 	found := map[string]bool{}
 	for _, fam := range signatureFamilies {
 		for _, marker := range fam.markers {
@@ -286,7 +381,33 @@ func signatureFamiliesIn(body string) []string {
 			}
 		}
 	}
+	if containsWord(lowered, "bson") {
+		found["nosql"] = true
+	}
 	return sortedKeys(found)
+}
+
+// containsWord reports whether word occurs bounded by
+// non-letter bytes (or the string ends).
+func containsWord(s, word string) bool {
+	for from := 0; ; {
+		i := strings.Index(s[from:], word)
+		if i < 0 {
+			return false
+		}
+		i += from
+		beforeOK := i == 0 || !isASCIILetter(s[i-1])
+		after := i + len(word)
+		afterOK := after >= len(s) || !isASCIILetter(s[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // templateOf collapses ID-shaped segments of a URL path

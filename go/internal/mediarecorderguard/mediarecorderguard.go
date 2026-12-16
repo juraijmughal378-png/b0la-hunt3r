@@ -1,5 +1,5 @@
 // Package mediarecorderguard inventories MediaRecorder shapes in recorded
-// HTML/JS bodies: new MediaRecorder.
+// HTML/JS bodies: new MediaRecorder, MediaRecorder.isTypeSupported.
 //
 // Why it matters: MediaRecorder captures microphone/camera streams to blobs
 // — the recording half of media capture, inventoried so a
@@ -10,7 +10,10 @@
 //     a page served over http:// (loopback hosts
 //     excluded — browsers treat them as secure
 //     contexts). The category shape is preserved.
-//   - mediarecorderguard_recorder (quiet): new MediaRecorder shape.
+//   - mediarecorderguard_recorder (quiet): new MediaRecorder or
+//     feature-test shape.
+//   - mediarecorderguard_is_type_supported (quiet):
+//     MediaRecorder.isTypeSupported shape.
 //
 // Category shapes are recorded; argument values, URLs
 // and every other detail never are. Signals, not
@@ -20,9 +23,11 @@ package mediarecorderguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -31,6 +36,7 @@ import (
 const (
 	VerdictInsecureContext = "mediarecorderguard_insecure_context"
 	VerdictRecorder        = "mediarecorderguard_recorder"
+	VerdictIsTypeSupported = "mediarecorderguard_is_type_supported"
 )
 
 // maxBodyScan bounds the body scanned per response.
@@ -79,19 +85,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "mediarecorder")) {
-			continue
-		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-		insecure := strings.EqualFold(page.Scheme, "http") &&
-			!isLoopbackHost(page.Hostname())
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -104,21 +104,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
 			}
 		}
-		for _, p := range patterns {
-			for range p.re.FindAllStringIndex(body, -1) {
-				if insecure {
-					add(VerdictInsecureContext, true, p.shape)
-				} else {
-					add(p.verdict, p.loud, p.shape)
-				}
-			}
-		}
+		scan(body, page, add)
 	}
 	out := []Entry{}
 	for _, g := range groups {
@@ -142,25 +134,238 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-type pattern struct {
-	re      *regexp.Regexp
-	verdict string
-	shape   string
-	loud    bool
+var (
+	recorderCtorRe = regexp.MustCompile(
+		`new\s*(?:\(\s*)*` + globalQualifier + `MediaRecorder`)
+	recorderReflectRe = regexp.MustCompile(
+		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `MediaRecorder`)
+	recorderSupportedRe = regexp.MustCompile(
+		globalQualifier + `MediaRecorder\s*\.\s*isTypeSupported\s*\(`)
+	recorderFeatureRe = regexp.MustCompile(
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+(?:window|globalThis|self)\\b")
+	recorderTypeofRe = regexp.MustCompile(
+		`typeof\s*(?:\(\s*)?` + globalQualifier + `MediaRecorder`)
+	// recorderAliasRe tracks `const MR = window.MediaRecorder`
+	// so a later `new MR()` still inventories.
+	recorderAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + globalQualifier + `MediaRecorder\b`)
+	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+)
+
+// scan inventories one body: executable snippets only,
+// lexed so quoted or commented code is inert.
+func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	insecure := strings.EqualFold(page.Scheme, "http") &&
+		!isLoopbackHost(page.Hostname())
+	emit := func(verdict, shape string) {
+		if insecure {
+			add(VerdictInsecureContext, true, shape)
+		} else {
+			add(verdict, false, shape)
+		}
+	}
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		for _, re := range []*regexp.Regexp{recorderCtorRe, recorderReflectRe} {
+			for _, m := range re.FindAllStringIndex(code, -1) {
+				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+					emit(VerdictRecorder, "new MediaRecorder")
+				}
+			}
+		}
+		for _, m := range recorderAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			aliasRe := regexp.MustCompile(`new\s*(?:\(\s*)*` + regexp.QuoteMeta(code[m[2]:m[3]]) + `\b`)
+			for _, am := range aliasRe.FindAllStringIndex(code, -1) {
+				if boundaryBefore(code, am[0]) && boundaryAfter(code, am[1]) {
+					emit(VerdictRecorder, "new MediaRecorder")
+				}
+			}
+		}
+		for _, m := range recorderSupportedRe.FindAllStringIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emit(VerdictIsTypeSupported, "MediaRecorder.isTypeSupported")
+			}
+		}
+		for _, m := range recorderFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+			name := ""
+			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
+				name += literalValue(literals, p[1])
+			}
+			if name == "MediaRecorder" {
+				emit(VerdictRecorder, "MediaRecorder")
+			}
+		}
+		for _, m := range recorderTypeofRe.FindAllStringIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+				emit(VerdictRecorder, "MediaRecorder")
+			}
+		}
+	}
 }
 
-var patterns = []pattern{
-	{regexp.MustCompile(`\bnew\s+MediaRecorder\s*\(`), VerdictRecorder, "new MediaRecorder", false},
+// globalQualifier is an optional global-object qualifier
+// (window., globalThis. or self.); bracket access is
+// normalised to dot form by lexJS before matching.
+const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+
+// boundaryBefore reports whether a match at i is not glued
+// to a preceding identifier character or dot, so lookalike
+// identifiers and member expressions (foo.Name) stay inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
+// boundaryAfter reports whether a match ending at i is not
+// glued to a following identifier character or dot, so
+// Name2 and Name.member stay inert while a bare
+// construction without parentheses still counts.
+func boundaryAfter(code string, i int) bool {
+	if i >= len(code) {
+		return true
+	}
+	c := code[i]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		c >= '0' && c <= '9' ||
+		c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z'
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel trims an identity label and drops
+// control characters, so padded spellings of one
+// identity aggregate together and a label cannot
+// inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost reports whether the host is one
+// browsers treat as a secure context even over http:
+// localhost and *.localhost (trailing dot included),
+// any loopback IP (the whole 127/8 range, ::1 in any
+// spelling), and inet_aton spellings of 127/8
+// (127.1, 0x7f000001, 2130706433) with browser
+// bounds on each part. A public name that merely
+// resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return isAtonLoopback(host)
+}
+
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		// Non-final parts are single bytes; the final
+		// part fills the remaining bytes.
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return false
+		}
+		values[i] = n
+	}
+	if len(parts) == 1 {
+		return values[0]>>24 == 127
+	}
+	return values[0] == 127
 }
 
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -172,6 +377,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

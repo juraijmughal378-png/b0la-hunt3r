@@ -47,6 +47,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -63,8 +64,6 @@ const (
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var scriptRe = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
 
 // Entry is one aggregated speculationguard signal.
 // Shapes carries "prerender:https:cross-origin:eager"
@@ -106,28 +105,14 @@ func (e Entry) Detail() string {
 	}
 }
 
-// rule is one speculation rule. URLs stay raw so a
-// non-string entry is a malformed signal rather than a
-// decode failure for the whole block; the "where"
-// selector is deliberately not decoded or recorded.
-type rule struct {
-	Source    string            `json:"source"`
-	URLs      []json.RawMessage `json:"urls"`
-	Eagerness string            `json:"eagerness"`
-}
-
-type speculationRules struct {
-	Prerender                []rule `json:"prerender"`
-	Prefetch                 []rule `json:"prefetch"`
-	PrefetchWithSubresources []rule `json:"prefetch_with_subresources"`
-}
-
 // eagernessOf returns the eagerness category, or "" for
 // a missing/unrecognised value (never the raw string).
 func eagernessOf(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	// Exact enum match: "IMMEDIATE" or " eager " invalidates
+	// the rule in a browser, it does not mean eager.
+	switch raw {
 	case "immediate", "eager", "moderate", "conservative":
-		return strings.ToLower(strings.TrimSpace(raw))
+		return raw
 	}
 	return ""
 }
@@ -172,7 +157,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "speculationrules") {
+		if !strings.Contains(strings.ToLower(body), "<script") {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -181,65 +166,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		for _, script := range scriptRe.FindAllStringSubmatch(body, -1) {
-			typ, ok := attrValue(script[1], "type")
-			if !ok || !strings.EqualFold(strings.TrimSpace(typ), "speculationrules") {
-				continue
+		scanTags(body, func(tag htmlTag) {
+			if tag.name != "script" {
+				return
 			}
-			var rules speculationRules
-			if err := json.Unmarshal([]byte(strings.TrimSpace(script[2])), &rules); err != nil {
-				add(ex, template, VerdictMalformed, false, "speculationrules:malformed-json")
-				continue
+			typ, ok := tag.attrs["type"]
+			// Script type string: ASCII whitespace stripped,
+			// ASCII case-insensitive match. NBSP is not stripped.
+			if !ok || !strings.EqualFold(
+				strings.Trim(typ, " \t\n\f\r"), "speculationrules") {
+				return
 			}
-			judge := func(kind string, r rule) {
-				eagerness := eagernessOf(r.Eagerness)
-				suffix := ""
-				if eagerness != "" {
-					suffix = ":" + eagerness
-				}
-				if strings.EqualFold(strings.TrimSpace(r.Source), "document") {
-					add(ex, template, VerdictDocumentRules, false,
-						kind+":document"+suffix)
-					return
-				}
-				for _, raw := range r.URLs {
-					var value string
-					// json.Unmarshal accepts null into a
-					// string silently; require a quoted
-					// JSON string explicitly.
-					trimmed := strings.TrimSpace(string(raw))
-					if !strings.HasPrefix(trimmed, "\"") ||
-						json.Unmarshal(raw, &value) != nil {
-						add(ex, template, VerdictMalformed, false,
-							kind+":non-string-url")
-						continue
-					}
-					t := classifyTarget(page, value)
-					shape := kind + ":" + t.Form + ":" + t.Relation + suffix
-					switch {
-					case t.Relation == "opaque" || t.Relation == "malformed":
-						add(ex, template, VerdictMalformed, false, shape)
-					case t.Scheme == "http":
-						add(ex, template, VerdictHTTPTarget, true, shape)
-					case t.Relation == "cross-origin" && kind == "prerender":
-						add(ex, template, VerdictCrossOriginPrerender, true, shape)
-					case t.Relation == "cross-origin":
-						add(ex, template, VerdictCrossOriginPrefetch, false, shape)
-					default:
-						add(ex, template, VerdictSameOriginTarget, false, shape)
-					}
-				}
-			}
-			for _, r := range rules.Prerender {
-				judge("prerender", r)
-			}
-			for _, r := range rules.Prefetch {
-				judge("prefetch", r)
-			}
-			for _, r := range rules.PrefetchWithSubresources {
-				judge("prefetch-subresources", r)
-			}
-		}
+			judgeRules(tag.content, page, func(verdict string, loud bool, shape string) {
+				add(ex, template, verdict, loud, shape)
+			})
+		})
 	}
 
 	out := []Entry{}
@@ -264,6 +205,316 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// judgeRules parses one speculation-rules JSON document
+// the way the HTML Standard does (7.6.1.2): parsing is
+// conservative and per-rule — an invalid rule is discarded
+// as malformed without discarding its siblings, and only
+// a malformed top level discards the whole set.
+func judgeRules(content string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	trimmed := strings.TrimSpace(content)
+	var top map[string]json.RawMessage
+	if !strings.HasPrefix(trimmed, "{") ||
+		json.Unmarshal([]byte(trimmed), &top) != nil {
+		add(VerdictMalformed, false, "speculationrules:malformed-json")
+		return
+	}
+	if raw, ok := top["tag"]; ok && !validRuleTag(raw) {
+		add(VerdictMalformed, false, "speculationrules:malformed-json")
+		return
+	}
+	for _, kind := range []struct{ key, name string }{
+		{"prerender", "prerender"},
+		{"prefetch", "prefetch"},
+		{"prefetch_with_subresources", "prefetch-subresources"},
+	} {
+		raw, ok := top[kind.key]
+		if !ok {
+			continue
+		}
+		var rules []json.RawMessage
+		if json.Unmarshal(raw, &rules) != nil {
+			add(VerdictMalformed, false, kind.name+":malformed-rules")
+			continue
+		}
+		for _, rawRule := range rules {
+			judgeRule(kind.name, rawRule, page, add)
+		}
+	}
+}
+
+var ruleKeys = map[string]bool{
+	"source": true, "urls": true, "where": true,
+	"relative_to": true, "eagerness": true,
+	"referrer_policy": true, "tag": true, "requires": true,
+	"expects_no_vary_search": true, "target_hint": true,
+}
+
+func judgeRule(kind string, rawRule json.RawMessage, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	invalid := func() {
+		add(VerdictMalformed, false, kind+":invalid-rule")
+	}
+	var rule map[string]json.RawMessage
+	if !strings.HasPrefix(strings.TrimSpace(string(rawRule)), "{") ||
+		json.Unmarshal(rawRule, &rule) != nil {
+		invalid()
+		return
+	}
+	for key := range rule {
+		if !ruleKeys[key] {
+			invalid()
+			return
+		}
+	}
+	// Source: exact "list"/"document", or inferred from
+	// urls xor where.
+	source := ""
+	if raw, ok := rule["source"]; ok {
+		if !jsonString(raw, &source) ||
+			(source != "list" && source != "document") {
+			invalid()
+			return
+		}
+	} else {
+		_, hasURLs := rule["urls"]
+		_, hasWhere := rule["where"]
+		switch {
+		case hasURLs && !hasWhere:
+			source = "list"
+		case hasWhere && !hasURLs:
+			source = "document"
+		default:
+			invalid()
+			return
+		}
+	}
+	suffix := ""
+	if raw, ok := rule["eagerness"]; ok {
+		var eagerness string
+		if !jsonString(raw, &eagerness) || eagernessOf(eagerness) == "" {
+			invalid()
+			return
+		}
+		suffix = ":" + eagerness
+	}
+	if !validRuleExtras(rule) {
+		invalid()
+		return
+	}
+	if source == "document" {
+		if _, has := rule["urls"]; has {
+			invalid()
+			return
+		}
+		if _, has := rule["relative_to"]; has {
+			invalid()
+			return
+		}
+		if raw, has := rule["where"]; has && !validPredicate(raw, 0) {
+			invalid()
+			return
+		}
+		add(VerdictDocumentRules, false, kind+":document"+suffix)
+		return
+	}
+	// List source.
+	if _, has := rule["where"]; has {
+		invalid()
+		return
+	}
+	if raw, has := rule["relative_to"]; has {
+		var rel string
+		if !jsonString(raw, &rel) || (rel != "ruleset" && rel != "document") {
+			invalid()
+			return
+		}
+	}
+	rawURLs, has := rule["urls"]
+	var urls []json.RawMessage
+	if !has || json.Unmarshal(rawURLs, &urls) != nil {
+		invalid()
+		return
+	}
+	values := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		var value string
+		if !jsonString(raw, &value) {
+			// One non-string URL discards the whole rule.
+			add(VerdictMalformed, false, kind+":non-string-url")
+			return
+		}
+		values = append(values, value)
+	}
+	for _, value := range values {
+		t := classifyTarget(page, value)
+		shape := kind + ":" + t.Form + ":" + t.Relation + suffix
+		switch {
+		case t.Relation == "opaque" || t.Relation == "malformed":
+			add(VerdictMalformed, false, shape)
+		case t.Scheme == "http":
+			add(VerdictHTTPTarget, true, shape)
+		case t.Relation == "cross-origin" && kind == "prerender":
+			add(VerdictCrossOriginPrerender, true, shape)
+		case t.Relation == "cross-origin":
+			add(VerdictCrossOriginPrefetch, false, shape)
+		default:
+			add(VerdictSameOriginTarget, false, shape)
+		}
+	}
+}
+
+// validRuleExtras checks the optional fields whose
+// invalid values discard the rule: referrer_policy, tag,
+// requires and expects_no_vary_search.
+func validRuleExtras(rule map[string]json.RawMessage) bool {
+	if raw, ok := rule["referrer_policy"]; ok {
+		var policy string
+		if !jsonString(raw, &policy) || !validReferrerPolicy(policy) {
+			return false
+		}
+	}
+	if raw, ok := rule["tag"]; ok && !validRuleTag(raw) {
+		return false
+	}
+	if raw, ok := rule["requires"]; ok {
+		var reqs []json.RawMessage
+		if json.Unmarshal(raw, &reqs) != nil {
+			return false
+		}
+		for _, r := range reqs {
+			var req string
+			if !jsonString(r, &req) ||
+				req != "anonymous-client-ip-when-cross-origin" {
+				return false
+			}
+		}
+	}
+	if raw, ok := rule["expects_no_vary_search"]; ok {
+		var hint string
+		if !jsonString(raw, &hint) {
+			return false
+		}
+	}
+	return true
+}
+
+func validReferrerPolicy(policy string) bool {
+	switch policy {
+	case "", "no-referrer", "no-referrer-when-downgrade",
+		"same-origin", "origin", "strict-origin",
+		"origin-when-cross-origin",
+		"strict-origin-when-cross-origin", "unsafe-url":
+		return true
+	}
+	return false
+}
+
+// validRuleTag: null, or an ASCII printable string.
+func validRuleTag(raw json.RawMessage) bool {
+	if strings.TrimSpace(string(raw)) == "null" {
+		return true
+	}
+	var tag string
+	if !jsonString(raw, &tag) {
+		return false
+	}
+	for i := 0; i < len(tag); i++ {
+		if tag[i] < 0x20 || tag[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// validPredicate shallowly validates a document-rule
+// predicate: exactly one predicate key, and/or clause
+// lists, not a nested predicate, href/selector string
+// lists. Selector syntax itself is not judged, and
+// selectors are never recorded.
+func validPredicate(raw json.RawMessage, depth int) bool {
+	if depth > 32 {
+		return false
+	}
+	var pred map[string]json.RawMessage
+	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") ||
+		json.Unmarshal(raw, &pred) != nil {
+		return false
+	}
+	found := ""
+	for key := range pred {
+		switch key {
+		case "and", "or", "not", "href_matches", "selector_matches":
+			if found != "" {
+				return false
+			}
+			found = key
+		case "relative_to":
+			// Only meaningful with href_matches; checked below.
+		default:
+			return false
+		}
+	}
+	if found == "" {
+		return false
+	}
+	if rawRel, has := pred["relative_to"]; has {
+		if found != "href_matches" {
+			return false
+		}
+		var rel string
+		if !jsonString(rawRel, &rel) || (rel != "ruleset" && rel != "document") {
+			return false
+		}
+	}
+	switch found {
+	case "and", "or":
+		if len(pred) != 1 {
+			return false
+		}
+		var clauses []json.RawMessage
+		if json.Unmarshal(pred[found], &clauses) != nil {
+			return false
+		}
+		for _, clause := range clauses {
+			if !validPredicate(clause, depth+1) {
+				return false
+			}
+		}
+		return true
+	case "not":
+		if len(pred) != 1 {
+			return false
+		}
+		return validPredicate(pred["not"], depth+1)
+	default: // href_matches, selector_matches
+		var single string
+		if jsonString(pred[found], &single) {
+			return single != ""
+		}
+		var list []json.RawMessage
+		if json.Unmarshal(pred[found], &list) != nil || len(list) == 0 {
+			return false
+		}
+		for _, item := range list {
+			var s string
+			if !jsonString(item, &s) || s == "" {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// jsonString decodes raw only if it is a quoted JSON
+// string (null and numbers are not strings here).
+func jsonString(raw json.RawMessage, out *string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "\"") {
+		return false
+	}
+	return json.Unmarshal(raw, out) == nil
+}
+
 // target is the category-only classification of one
 // referenced URL. Host is kept for internal comparison
 // only (for example matching a preconnect hint) and is
@@ -280,7 +531,7 @@ var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
-	raw = strings.TrimSpace(raw)
+	raw = cleanURLRef(raw)
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -325,7 +576,7 @@ func originRelation(page, ref *url.URL) string {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		canonicalHostname(page.Hostname()) == canonicalHostname(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -334,6 +585,9 @@ func originRelation(page, ref *url.URL) string {
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return strconv.Itoa(n)
+		}
 		return p
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -348,29 +602,36 @@ func effectivePort(u *url.URL) string {
 // attrValue returns the value of attribute name in a tag,
 // quoted or unquoted. The boolean reports presence, so an
 // empty value is distinguishable from a missing attribute.
+// Exact names, first duplicate wins, values entity-decoded:
+// a lookalike inside a quoted title value is inert.
 func attrValue(tag, name string) (string, bool) {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name +
-		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, g := range m[1:] {
-		if g != "" {
-			return g, true
-		}
-	}
-	return "", true
+	attrs := tagAttrs(tag)
+	v, ok := attrs[strings.ToLower(name)]
+	return v, ok
 }
 
 // hasAttr reports whether a boolean-style attribute is
 // present at all (for example crossorigin with no value).
 func hasAttr(tag, name string) bool {
-	if _, ok := attrValue(tag, name); ok {
-		return true
+	_, ok := attrValue(tag, name)
+	return ok
+}
+
+// tagAttrs parses a "<name attr=...>" string (or a bare
+// attribute list) into the exact attribute map.
+func tagAttrs(tag string) map[string]string {
+	i := 0
+	if strings.HasPrefix(tag, "<") {
+		i = 1
+		for i < len(tag) && (isASCIIAlnum(tag[i]) || tag[i] == '-') {
+			i++
+		}
 	}
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name + `(?:\s|/?>|$)`)
-	return re.MatchString(tag)
+	attrs, _ := parseTagAttrs(tag+">", i)
+	if attrs == nil {
+		return map[string]string{}
+	}
+	return attrs
 }
 
 // templateOf collapses ID-like path segments so the same

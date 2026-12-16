@@ -35,14 +35,17 @@
 package findingstore
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Finding is one confirmed (or candidate) BOLA /
@@ -65,8 +68,12 @@ type Finding struct {
 }
 
 // Fingerprint returns the stable identity of f: the
-// SHA-256 hex digest over
-// class|owner|accessedAs|method|url-template.
+// SHA-256 hex digest over the length-prefixed fields
+// class, owner, accessedAs, method and url-template.
+// Length prefixes keep field boundaries unambiguous: with
+// a plain separator join, class "bola|read" + owner
+// "victim" would collide with class "bola" + owner
+// "read|victim" and a distinct finding would dedupe away.
 // Class and method are case-folded (they come from
 // fixed vocabularies spelled inconsistently across
 // producers); owner and accessed-as labels are only
@@ -74,14 +81,18 @@ type Finding struct {
 // case-significant. MarkerSHA256, Title, and
 // Reportable never contribute.
 func Fingerprint(f Finding) string {
-	joined := strings.Join([]string{
+	parts := []string{
 		strings.ToLower(strings.TrimSpace(f.Class)),
 		strings.TrimSpace(f.OwnerLabel),
 		strings.TrimSpace(f.AccessedAs),
 		strings.ToUpper(strings.TrimSpace(f.Method)),
 		TemplateURL(f.URL),
-	}, "|")
-	sum := sha256.Sum256([]byte(joined))
+	}
+	var b strings.Builder
+	for _, part := range parts {
+		fmt.Fprintf(&b, "%d:%s;", len(part), part)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -94,11 +105,33 @@ func Fingerprint(f Finding) string {
 // Unparseable input is templated as a raw path rather
 // than rejected — fingerprinting must never fail on
 // odd evidence.
+//
+// Spellings of the same route canonicalise together so
+// one hole does not split into many findings: default
+// ports and a trailing-dot host are dropped, percent-
+// encoded segment characters are decoded (an encoded
+// slash stays encoded — it is not a separator), empty
+// and "." segments collapse, ".." pops the previous
+// segment, and a trailing slash is dropped.
 func TemplateURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	prefix, path := "", raw
 	if u, err := url.Parse(raw); err == nil && u.Host != "" {
-		prefix = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		scheme := strings.ToLower(u.Scheme)
+		host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]" // IPv6 literal
+		}
+		if port := u.Port(); port != "" &&
+			!(scheme == "https" && port == "443") &&
+			!(scheme == "http" && port == "80") {
+			host += ":" + port
+		}
+		if scheme != "" {
+			prefix = scheme + "://" + host
+		} else {
+			prefix = "//" + host
+		}
 		path = u.EscapedPath()
 	} else {
 		// Strip query/fragment from a bare path (or an
@@ -110,11 +143,56 @@ func TemplateURL(raw string) string {
 	if path == "" {
 		path = "/"
 	}
-	segs := strings.Split(path, "/")
-	for i, seg := range segs {
-		segs[i] = templateSegment(seg)
+	absolute := prefix != "" || strings.HasPrefix(path, "/")
+	var stack []string
+	for _, seg := range strings.Split(path, "/") {
+		seg = decodeSegment(seg)
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i] // matrix parameters are instance data
+		}
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if n := len(stack); n > 0 && stack[n-1] != ".." {
+				stack = stack[:n-1]
+			} else if !absolute {
+				stack = append(stack, seg)
+			}
+			continue
+		}
+		stack = append(stack, templateSegment(seg))
 	}
-	return prefix + strings.Join(segs, "/")
+	if absolute {
+		return prefix + "/" + strings.Join(stack, "/")
+	}
+	if len(stack) == 0 {
+		return "."
+	}
+	return strings.Join(stack, "/")
+}
+
+// decodeSegment percent-decodes one path segment for
+// templating, unless the decoding would change the
+// segment's structure (an encoded slash, backslash or
+// control character): those stay in their encoded form
+// so distinct routes cannot collapse together.
+func decodeSegment(seg string) string {
+	decoded, err := url.PathUnescape(seg)
+	if err != nil || decoded == seg {
+		return seg
+	}
+	for _, r := range decoded {
+		if r == '/' || r == '\\' || unicode.IsControl(r) {
+			// A decoded id shape is still an id even if it
+			// needed encoding to travel (braced UUIDs).
+			if isIDLike(decoded) || isBracedUUID(decoded) {
+				return decoded
+			}
+			return seg
+		}
+	}
+	return decoded
 }
 
 // templateSegment maps one path segment to {id} when
@@ -126,6 +204,9 @@ func TemplateURL(raw string) string {
 func templateSegment(seg string) string {
 	if seg == "" {
 		return seg
+	}
+	if isEmailLike(seg) || isJWTLike(seg) || isBracedUUID(seg) {
+		return "{id}"
 	}
 	stem, ext := seg, ""
 	if i := strings.LastIndex(seg, "."); i > 0 {
@@ -155,6 +236,9 @@ func isIDLike(s string) bool {
 	if isAllDigits(s) || isUUID(s) {
 		return true
 	}
+	if len(s) > 1 && (s[0] == '-' || s[0] == '+') && isAllDigits(s[1:]) {
+		return true
+	}
 	if len(s) >= 16 && isHex(s) {
 		return true
 	}
@@ -172,11 +256,64 @@ func isIDLike(s string) bool {
 
 func isAllDigits(s string) bool {
 	for _, r := range s {
-		if r < '0' || r > '9' {
+		if !unicode.IsDigit(r) {
 			return false
 		}
 	}
 	return len(s) > 0
+}
+
+func isBracedUUID(s string) bool {
+	return len(s) == 38 && s[0] == '{' && s[len(s)-1] == '}' &&
+		isUUID(s[1:len(s)-1])
+}
+
+// isEmailLike reports whether a segment is an email
+// address — an instance identifier (often PII) in the
+// path, never route vocabulary.
+func isEmailLike(s string) bool {
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || local == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	for _, r := range local {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			strings.ContainsRune("._%+-", r)) {
+			return false
+		}
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" {
+			return false
+		}
+		for _, r := range label {
+			if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-') {
+				return false
+			}
+		}
+	}
+	return isAlpha(labels[len(labels)-1]) && len(labels[len(labels)-1]) >= 2
+}
+
+// isJWTLike reports whether a segment is a JWT/JWS
+// compact serialisation: three base64url parts, the
+// header part starting with the usual eyJ ("{" in
+// base64url). A dotted filename does not match.
+func isJWTLike(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 || !strings.HasPrefix(parts[0], "eyJ") {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) < 8 || !isTokenChars(part) {
+			return false
+		}
+	}
+	return true
 }
 
 func isUUID(s string) bool {
@@ -331,18 +468,36 @@ func (s *Store) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON replaces the store's contents with
 // the serialised findings, deduplicating by
-// fingerprint (first occurrence wins). On error the
-// store is left unchanged.
+// fingerprint (first occurrence wins). The shape must
+// be exactly what MarshalJSON emits: a null document,
+// a missing/null findings list, an unknown key (the
+// classic mistyped "finding"), a null entry or trailing
+// data are errors, never a silent wipe of the store.
+// On error the store is left unchanged.
 func (s *Store) UnmarshalJSON(data []byte) error {
-	var w wire
-	if err := json.Unmarshal(data, &w); err != nil {
+	var w struct {
+		Findings *[]*Finding `json:"findings"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&w); err != nil {
 		return fmt.Errorf("findingstore: decode: %w", err)
 	}
-	fresh := make(map[string]Finding, len(w.Findings))
-	for _, f := range w.Findings {
-		fp := Fingerprint(f)
-		if _, seen := fresh[fp]; !seen {
-			fresh[fp] = f
+	if w.Findings == nil {
+		return fmt.Errorf("findingstore: decode: missing findings list")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("findingstore: decode: trailing data after store")
+	}
+	fresh := make(map[string]Finding, len(*w.Findings))
+	for _, fp := range *w.Findings {
+		if fp == nil {
+			return fmt.Errorf("findingstore: decode: null finding entry")
+		}
+		f := *fp
+		key := Fingerprint(f)
+		if _, seen := fresh[key]; !seen {
+			fresh[key] = f
 		}
 	}
 	s.mu.Lock()

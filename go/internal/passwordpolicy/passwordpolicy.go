@@ -35,6 +35,7 @@ package passwordpolicy
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -54,16 +55,7 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	formRe      = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form\s*>`)
-	actionRe    = regexp.MustCompile(`(?is)\baction\s*=\s*["']([^"']*)["']`)
-	inputRe     = regexp.MustCompile(`(?is)<input\b[^>]*>`)
-	typeRe      = regexp.MustCompile(`(?is)\btype\s*=\s*["']([^"']*)["']`)
-	autocompRe  = regexp.MustCompile(`(?is)\bautocomplete\s*=\s*["']([^"']*)["']`)
-	minlengthRe = regexp.MustCompile(`(?is)\bminlength\s*=\s*["']?([0-9]+)`)
-	patternRe   = regexp.MustCompile(`(?is)\bpattern\s*=`)
-	tagRe       = regexp.MustCompile(`(?is)<[^>]*>`)
-)
+var tagRe = regexp.MustCompile(`(?is)<[^>]*>`)
 
 // Entry is one aggregated passwordpolicy signal. Shapes
 // carries "kind:minlength=N"/"kind:pattern" style shapes
@@ -80,7 +72,21 @@ type Entry struct {
 }
 
 // Detail renders the human sentence for the entry.
+func foldControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func (e Entry) Detail() string {
+	e.Template = foldControls(e.Template)
+	e.Method = foldControls(e.Method)
+	for i := range e.Identities {
+		e.Identities[i] = foldControls(e.Identities[i])
+	}
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -148,59 +154,84 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		for _, form := range formRe.FindAllStringSubmatch(body, -1) {
-			action := ""
-			if m := actionRe.FindStringSubmatch(form[1]); m != nil {
-				action = m[1]
-			}
-			kind := formKind(page.Path, action, form[2])
-			for _, input := range inputRe.FindAllString(form[2], -1) {
-				t := typeRe.FindStringSubmatch(input)
-				if t == nil || !strings.EqualFold(t[1], "password") {
+		// Real elements only: comments, template content and
+		// script/style raw text are inert (htmlscan.go);
+		// attribute names match exactly (data-type is not
+		// type), quoted or unquoted, first duplicate wins.
+		type formState struct {
+			action string
+			text   strings.Builder
+			inputs []map[string]string
+		}
+		var open *formState
+		process := func(f *formState) {
+			kind := formKind(page.Path, f.action, f.text.String())
+			for _, attrs := range f.inputs {
+				if !strings.EqualFold(strings.TrimSpace(attrs["type"]), "password") {
 					continue
 				}
-				autocomplete := ""
-				if m := autocompRe.FindStringSubmatch(input); m != nil {
-					autocomplete = strings.ToLower(strings.TrimSpace(m[1]))
+				// autocomplete is a token list:
+				// "section-blue new-password" declares it.
+				tokens := strings.Fields(strings.ToLower(attrs["autocomplete"]))
+				hasToken := func(want string) bool {
+					for _, tok := range tokens {
+						if tok == want {
+							return true
+						}
+					}
+					return false
 				}
-				if autocomplete == "current-password" {
-					continue // existing password, not a new one
+				if hasToken("current-password") {
+					continue
 				}
 				formKindForInput := kind
-				if formKindForInput == "" && autocomplete == "new-password" {
-					// The attribute itself declares a
-					// new-password field.
+				if formKindForInput == "" && hasToken("new-password") {
 					formKindForInput = "new-password"
 				}
 				if formKindForInput == "" {
 					continue // plain login: loginform owns it
 				}
-				minlength, hasMinlength := 0, false
-				if m := minlengthRe.FindStringSubmatch(input); m != nil {
-					if n, err := strconv.Atoi(m[1]); err == nil {
-						minlength, hasMinlength = n, true
-					}
-				}
-				hasPattern := patternRe.MatchString(input)
+				minlength, hasMinlength := parseMinlength(attrs["minlength"])
+				_, hasPatternAttr := attrs["pattern"]
+				hasPattern := hasPatternAttr &&
+					strings.TrimSpace(attrs["pattern"]) != ""
 				shape := shapeOf(formKindForInput, minlength, hasMinlength, hasPattern)
-
 				switch {
 				case !hasMinlength && !hasPattern:
 					add(ex, template, VerdictNoMinlength, true, shape)
 				case hasMinlength && minlength < 8:
 					add(ex, template, VerdictWeakMinlength, true, shape)
 				}
-				if autocomplete != "new-password" {
+				if !hasToken("new-password") {
 					add(ex, template, VerdictNoNewPasswordAutocomplete, false, shape)
 				} else if (hasMinlength && minlength >= 12) ||
 					(hasPattern && !(hasMinlength && minlength < 8)) {
-					// A weak advertised minlength stays
-					// loud-only: pattern beside it does
-					// not also earn the strong shape
-					// (coverage review 2026-12-13).
 					add(ex, template, VerdictStrongShape, false, shape)
 				}
 			}
+		}
+		scanTags(body, func(tag htmlTag) {
+			switch {
+			case tag.text != "":
+				if open != nil {
+					open.text.WriteString(tag.text)
+					open.text.WriteByte(' ')
+				}
+			case tag.name == "form" && !tag.closing:
+				if open == nil { // nested form start is ignored, as in HTML
+					open = &formState{action: tag.attrs["action"]}
+				}
+			case tag.name == "form" && tag.closing:
+				if open != nil {
+					process(open)
+					open = nil
+				}
+			case tag.name == "input" && !tag.closing && open != nil:
+				open.inputs = append(open.inputs, tag.attrs)
+			}
+		})
+		if open != nil {
+			process(open) // unclosed form still renders
 		}
 	}
 
@@ -226,6 +257,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// parseMinlength reads a strict non-negative integer
+// minlength; "12abc" is invalid HTML (no minlength), and a
+// huge value is capped, not discarded as absent.
+func parseMinlength(v string) (int, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, false
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	if len(v) > 6 {
+		return 1000000, true
+	}
+	n, err := strconv.Atoi(v)
+	return n, err == nil
+}
+
 func shapeOf(kind string, minlength int, hasMinlength, hasPattern bool) string {
 	switch {
 	case hasMinlength && hasPattern:
@@ -248,6 +299,7 @@ func formKind(pagePath, action, innerHTML string) string {
 		actionPath = u.Path
 	}
 	text := tagRe.ReplaceAllString(innerHTML, " ")
+	text = strings.ReplaceAll(html.UnescapeString(text), "\u00a0", " ")
 	haystack := strings.ToLower(pagePath + " " + actionPath + " " + text)
 	normalized := strings.NewReplacer("-", " ", "_", " ", "/", " ").Replace(haystack)
 	// Bare "reset" counts only in the path/action — a
@@ -268,7 +320,10 @@ func formKind(pagePath, action, innerHTML string) string {
 		{"signup", []string{"signup", "sign up", "register", "create account", "registration", "join now"}},
 	} {
 		for _, phrase := range probe.phrases {
-			if strings.Contains(normalized, phrase) {
+			// Word boundaries: "registered" is not "register",
+			// but "registering"/"signups" still count.
+			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(phrase) + `(?:s|ing)?\b`)
+			if re.MatchString(normalized) {
 				return probe.kind
 			}
 		}

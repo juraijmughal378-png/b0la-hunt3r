@@ -51,6 +51,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -67,8 +68,6 @@ const (
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var linkRe = regexp.MustCompile(`(?is)<link\b[^>]*>`)
 
 // Entry is one aggregated relguard signal. Shapes
 // carries "preload:script:https:cross-origin" style
@@ -113,17 +112,31 @@ func (e Entry) Detail() string {
 // asCategory returns the preload "as" category, or
 // "no-as"/"other-as" — never an unrecognised raw value.
 func asCategory(tag string) string {
-	raw, ok := attrValue(tag, "as")
+	return asCategoryValue(tagAttrs(tag))
+}
+
+func asCategoryValue(attrs map[string]string) string {
+	raw, ok := attrs["as"]
 	if !ok {
 		return "no-as"
 	}
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	// Enumerated attribute: ASCII case-insensitive keyword
+	// match with no trimming, so as=" script " is not script.
+	switch strings.ToLower(raw) {
 	case "script", "style", "font", "image", "fetch",
 		"document", "worker", "audio", "video", "track",
 		"embed", "object":
-		return strings.ToLower(strings.TrimSpace(raw))
+		return strings.ToLower(raw)
 	}
 	return "other-as"
+}
+
+// relTokens splits a rel value on HTML ASCII whitespace
+// only: NBSP joins tokens instead of separating them.
+func relTokens(rel string) []string {
+	return strings.FieldsFunc(strings.ToLower(rel), func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	})
 }
 
 // Analyze inventories link rel shapes in served HTML
@@ -175,22 +188,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		for _, tag := range linkRe.FindAllString(body, -1) {
-			rel, ok := attrValue(tag, "rel")
-			if !ok {
-				continue
+		scanTags(body, func(tag htmlTag) {
+			if tag.name != "link" {
+				return
 			}
-			href, ok := attrValue(tag, "href")
+			rel, ok := tag.attrs["rel"]
+			if !ok {
+				return
+			}
+			href, ok := tag.attrs["href"]
 			if !ok || strings.TrimSpace(href) == "" ||
 				strings.HasPrefix(strings.TrimSpace(href), "#") {
-				continue
+				return
 			}
 			t := classifyTarget(page, href)
 			if t.Relation == "opaque" || t.Relation == "malformed" {
-				continue // data:/blob: hrefs load nothing here
+				return // data:/blob: hrefs load nothing here
 			}
-			crossorigin := hasAttr(tag, "crossorigin")
-			for _, token := range strings.Fields(strings.ToLower(rel)) {
+			_, crossorigin := tag.attrs["crossorigin"]
+			seen := map[string]bool{}
+			for _, token := range relTokens(rel) {
+				if seen[token] {
+					continue // one judgement per token
+				}
+				seen[token] = true
 				switch token {
 				case "preconnect", "dns-prefetch":
 					if t.Relation != "cross-origin" {
@@ -204,7 +225,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					}
 					add(ex, template, VerdictResourceHintCrossOrigin, false, shape)
 				case "preload", "modulepreload":
-					as := asCategory(tag)
+					as := asCategoryValue(tag.attrs)
 					if token == "modulepreload" {
 						as = "script"
 					}
@@ -230,14 +251,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 							"canonical:"+t.Form+":"+t.Relation)
 					}
 				case "alternate":
-					if _, hasHreflang := attrValue(tag, "hreflang"); hasHreflang &&
-						t.Scheme == "http" {
+					if hreflang, has := tag.attrs["hreflang"]; has &&
+						strings.TrimSpace(hreflang) != "" && t.Scheme == "http" {
 						add(ex, template, VerdictAlternateHreflangHTTP, false,
 							"alternate:hreflang:"+t.Form+":"+t.Relation)
 					}
 				}
 			}
-		}
+		})
 	}
 
 	out := []Entry{}
@@ -278,7 +299,7 @@ var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
-	raw = strings.TrimSpace(raw)
+	raw = cleanURLRef(raw)
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -323,7 +344,7 @@ func originRelation(page, ref *url.URL) string {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		canonicalHostname(page.Hostname()) == canonicalHostname(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -332,6 +353,9 @@ func originRelation(page, ref *url.URL) string {
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return strconv.Itoa(n)
+		}
 		return p
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -346,29 +370,36 @@ func effectivePort(u *url.URL) string {
 // attrValue returns the value of attribute name in a tag,
 // quoted or unquoted. The boolean reports presence, so an
 // empty value is distinguishable from a missing attribute.
+// Exact names, first duplicate wins, values entity-decoded:
+// a lookalike inside a quoted title value is inert.
 func attrValue(tag, name string) (string, bool) {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name +
-		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, g := range m[1:] {
-		if g != "" {
-			return g, true
-		}
-	}
-	return "", true
+	attrs := tagAttrs(tag)
+	v, ok := attrs[strings.ToLower(name)]
+	return v, ok
 }
 
 // hasAttr reports whether a boolean-style attribute is
 // present at all (for example crossorigin with no value).
 func hasAttr(tag, name string) bool {
-	if _, ok := attrValue(tag, name); ok {
-		return true
+	_, ok := attrValue(tag, name)
+	return ok
+}
+
+// tagAttrs parses a "<name attr=...>" string (or a bare
+// attribute list) into the exact attribute map.
+func tagAttrs(tag string) map[string]string {
+	i := 0
+	if strings.HasPrefix(tag, "<") {
+		i = 1
+		for i < len(tag) && (isASCIIAlnum(tag[i]) || tag[i] == '-') {
+			i++
+		}
 	}
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name + `(?:\s|/?>|$)`)
-	return re.MatchString(tag)
+	attrs, _ := parseTagAttrs(tag+">", i)
+	if attrs == nil {
+		return map[string]string{}
+	}
+	return attrs
 }
 
 // templateOf collapses ID-like path segments so the same

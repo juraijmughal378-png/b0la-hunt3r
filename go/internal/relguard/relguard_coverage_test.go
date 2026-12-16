@@ -113,7 +113,7 @@ func TestCoverageAsCategoryDirect(t *testing.T) {
 	cases := map[string]string{
 		`<link rel="preload">`: "no-as",
 		`<link as="script">`:   "script",
-		`<link as=" FONT ">`:   "font",
+		`<link as=" FONT ">`:   "other-as", // enumerated attribute: no trimming (wave 9)
 		`<link as="fetch">`:    "fetch",
 		`<link as="document">`: "document",
 		`<link as="audio">`:    "audio",
