@@ -42,9 +42,11 @@ package importmapguard
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -60,8 +62,6 @@ const (
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var scriptRe = regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script\s*>`)
 
 // Entry is one aggregated importmapguard signal. Shapes
 // carries "imports:https:cross-origin:no-integrity"
@@ -150,22 +150,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "importmap") {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 
-		for _, script := range scriptRe.FindAllStringSubmatch(body, -1) {
-			typ, ok := attrValue(script[1], "type")
-			if !ok || !strings.EqualFold(strings.TrimSpace(typ), "importmap") {
-				continue
-			}
+		for _, content := range importMapScripts(body) {
 			var im importMap
-			if err := json.Unmarshal([]byte(strings.TrimSpace(script[2])), &im); err != nil {
+			if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &im); err != nil {
 				add(ex, template, VerdictMalformed, false, "importmap:malformed-json")
 				continue
 			}
@@ -180,6 +173,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					add(ex, template, VerdictMalformed, false, section+":non-string-target")
 					return
 				}
+				if !urlLikeAddress(value) {
+					// An import-map address must be
+					// URL-like (scheme, /, ./ or ../);
+					// a bare specifier, fragment or
+					// query alone is malformed, not
+					// a same-origin target.
+					add(ex, template, VerdictMalformed, false, section+":malformed")
+					return
+				}
 				t := classifyTarget(page, value)
 				shape := section + ":" + t.Form
 				switch {
@@ -191,7 +193,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					add(ex, template, VerdictHTTPTarget, true, shape+":"+t.Relation)
 				case t.Relation == "cross-origin":
 					cover := "no-integrity"
-					if _, ok := im.Integrity[strings.TrimSpace(value)]; ok {
+					if integrityCovers(page, im.Integrity, value) {
 						cover = "integrity"
 					}
 					add(ex, template, VerdictCrossOriginTarget, false,
@@ -236,7 +238,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // target is the category-only classification of one
 // referenced URL. Host is kept for internal comparison
 // only (for example matching a preconnect hint) and is
-// never recorded in a shape or detail.
+// never recorded in a shape or detail. It is normalised:
+// lower-case hostname, trailing dot folded, and a
+// non-default port appended.
 type target struct {
 	Form     string // relative, protocol-relative, http, https, data, blob, other-scheme, malformed
 	Scheme   string // resolved scheme for http/https forms, else the literal scheme
@@ -246,10 +250,48 @@ type target struct {
 
 var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 
+// cleanURLReference applies WHATWG URL cleanup: leading
+// and trailing C0 controls/space trimmed, tab/LF/CR
+// removed everywhere.
+func cleanURLReference(raw string) string {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	return strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+}
+
+// normalizeAuthority rewrites a special-scheme or
+// protocol-relative reference so Go's parser sees the
+// authority a browser sees: backslashes are slashes, and
+// https:\\host, https:/host and https:host all name host.
+func normalizeAuthority(raw string) string {
+	raw = strings.ReplaceAll(raw, `\`, "/")
+	if i := strings.Index(raw, ":"); i > 0 {
+		rest := strings.TrimLeft(raw[i+1:], "/")
+		return raw[:i+1] + "//" + rest
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "//" + strings.TrimLeft(raw, "/")
+	}
+	return raw
+}
+
+func normalizedHost(u *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := effectivePort(u)
+	if (scheme == "https" && port == "443") ||
+		(scheme == "http" && port == "80") || port == "" {
+		return host
+	}
+	return host + ":" + port
+}
+
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
-	raw = strings.TrimSpace(raw)
+	raw = cleanURLReference(raw)
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -262,39 +304,42 @@ func classifyTarget(page *url.URL, raw string) target {
 			}
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
-		ref, err := url.Parse(raw)
+		ref, err := url.Parse(normalizeAuthority(raw))
 		if err != nil || ref.Host == "" {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
 		return target{Form: scheme, Scheme: scheme,
-			Relation: originRelation(page, ref), Host: ref.Host}
+			Relation: originRelation(page, ref), Host: normalizedHost(ref)}
 	}
-	ref, err := url.Parse(raw)
+	// No scheme: relative to a special-scheme page, where
+	// backslashes are slashes (\\host is protocol-relative).
+	ref, err := url.Parse(strings.ReplaceAll(raw, `\`, "/"))
 	if err != nil {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
 	if ref.Host != "" {
-		// Protocol-relative inherits the page scheme.
 		resolved := *ref
 		resolved.Scheme = strings.ToLower(page.Scheme)
 		return target{Form: "protocol-relative",
 			Scheme:   strings.ToLower(page.Scheme),
-			Relation: originRelation(page, &resolved), Host: ref.Host}
+			Relation: originRelation(page, &resolved), Host: normalizedHost(&resolved)}
 	}
 	return target{Form: "relative",
 		Scheme:   strings.ToLower(page.Scheme),
-		Relation: "same-origin", Host: page.Host}
+		Relation: "same-origin", Host: normalizedHost(page)}
 }
 
 // originRelation classifies ref against page. A scheme
-// change is a different origin, and default ports are
-// equivalent to no port (https://h == https://h:443).
+// change is a different origin, default ports (leading
+// zeros included) are equivalent to no port, and a
+// trailing-dot host is the same host.
 func originRelation(page, ref *url.URL) string {
 	if ref.Host == "" {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		strings.EqualFold(strings.TrimSuffix(page.Hostname(), "."),
+			strings.TrimSuffix(ref.Hostname(), ".")) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -303,6 +348,9 @@ func originRelation(page, ref *url.URL) string {
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return strconv.Itoa(n)
+		}
 		return p
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -314,32 +362,229 @@ func effectivePort(u *url.URL) string {
 	return ""
 }
 
+// parseTagAttrs tokenises a tag's attributes: exact names
+// (lower-cased, first duplicate wins), quoted values
+// consumed whole (a lookalike inside a title value is
+// inert) and entity-decoded.
+func parseTagAttrs(tag string) map[string]string {
+	s := tag
+	if strings.HasPrefix(s, "<") {
+		s = s[1:]
+		// Skip the tag name.
+		i := 0
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '/' && s[i] != '>' {
+			i++
+		}
+		s = s[i:]
+	}
+	attrs := map[string]string{}
+	for i := 0; i < len(s); {
+		for i < len(s) && (isHTMLSpace(s[i]) || s[i] == '/') {
+			i++
+		}
+		if i >= len(s) || s[i] == '>' {
+			break
+		}
+		start := i
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
+			i++
+		}
+		name := strings.ToLower(s[start:i])
+		for i < len(s) && isHTMLSpace(s[i]) {
+			i++
+		}
+		value := ""
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && isHTMLSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				vstart := i
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				value = s[vstart:i]
+				if i < len(s) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '>' {
+					i++
+				}
+				value = s[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = html.UnescapeString(value)
+			}
+		}
+	}
+	return attrs
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
 // attrValue returns the value of attribute name in a tag,
 // quoted or unquoted. The boolean reports presence, so an
 // empty value is distinguishable from a missing attribute.
 func attrValue(tag, name string) (string, bool) {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name +
-		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, g := range m[1:] {
-		if g != "" {
-			return g, true
-		}
-	}
-	return "", true
+	value, ok := parseTagAttrs(tag)[strings.ToLower(name)]
+	return value, ok
 }
 
 // hasAttr reports whether a boolean-style attribute is
 // present at all (for example crossorigin with no value).
 func hasAttr(tag, name string) bool {
-	if _, ok := attrValue(tag, name); ok {
+	_, ok := parseTagAttrs(tag)[strings.ToLower(name)]
+	return ok
+}
+
+// importMapScripts returns the contents of every real
+// <script type="importmap"> element: commented-out
+// scripts are inert, attribute values are tokenised
+// (title lookalikes inert, quoted > honoured, entities
+// decoded, first duplicate type wins, solidus before an
+// attribute parses).
+func importMapScripts(body string) []string {
+	lower := strings.ToLower(body)
+	var out []string
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		start := k
+		for k < len(body) && (body[k] >= 'a' && body[k] <= 'z' ||
+			body[k] >= 'A' && body[k] <= 'Z' ||
+			body[k] >= '0' && body[k] <= '9' || body[k] == '-') {
+			k++
+		}
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			break
+		}
+		if start < k && lower[start:k] == "script" {
+			tag := body[i : end+1]
+			contentStart := end + 1
+			close := -1
+			for from := contentStart; ; {
+				idx := strings.Index(lower[from:], "</script")
+				if idx < 0 {
+					break
+				}
+				idx += from
+				after := idx + len("</script")
+				if after >= len(body) ||
+					strings.ContainsRune(" \t\n\f\r/>", rune(body[after])) {
+					close = idx
+					break
+				}
+				from = after
+			}
+			var content string
+			if close < 0 {
+				content = body[contentStart:]
+				i = len(body)
+			} else {
+				content = body[contentStart:close]
+				gt := strings.IndexByte(body[close:], '>')
+				if gt < 0 {
+					i = len(body)
+				} else {
+					i = close + gt + 1
+				}
+			}
+			if typ, ok := attrValue(tag, "type"); ok &&
+				strings.EqualFold(strings.TrimSpace(typ), "importmap") {
+				out = append(out, content)
+			}
+			continue
+		}
+		i = end + 1
+	}
+	return out
+}
+
+// urlLikeAddress reports whether an import-map address is
+// URL-like: a scheme, or starting with /, ./ or ../
+// (backslash spellings included, as URL parsing reads
+// them).
+func urlLikeAddress(value string) bool {
+	value = cleanURLReference(value)
+	if schemeRe.MatchString(value) {
 		return true
 	}
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name + `(?:\s|/?>|$)`)
-	return re.MatchString(tag)
+	return strings.HasPrefix(value, "/") || strings.HasPrefix(value, `\`) ||
+		strings.HasPrefix(value, "./") || strings.HasPrefix(value, "../") ||
+		strings.HasPrefix(value, `.\`) || strings.HasPrefix(value, `..\`)
+}
+
+// integrityCovers reports whether an integrity entry names
+// the same resolved URL as the target: keys resolve
+// against the page, default ports and trailing dots fold.
+func integrityCovers(page *url.URL, integrity map[string]json.RawMessage, value string) bool {
+	target := resolvedURLKey(page, value)
+	if target == "" {
+		return false
+	}
+	for key := range integrity {
+		if resolvedURLKey(page, key) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func resolvedURLKey(page *url.URL, raw string) string {
+	raw = cleanURLReference(raw)
+	if m := schemeRe.FindStringSubmatch(raw); m != nil {
+		scheme := strings.ToLower(m[1])
+		if scheme != "http" && scheme != "https" {
+			return ""
+		}
+		raw = normalizeAuthority(raw)
+	} else {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+	}
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	resolved := page.ResolveReference(ref)
+	return strings.ToLower(resolved.Scheme) + "://" +
+		normalizedHost(resolved) + resolved.EscapedPath() +
+		"?" + resolved.RawQuery
 }
 
 // templateOf collapses ID-like path segments so the same

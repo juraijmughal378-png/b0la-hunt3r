@@ -22,7 +22,10 @@ import (
 // tags match the authz-matrix command's --json-out shape
 // exactly, so its output parses straight into []Row.
 type Row struct {
-	Name            string `json:"name"`
+	Name string `json:"name"`
+	// Kind is read|write|function when the matrix run
+	// recorded it (2026-12-16); absent in older JSON.
+	Kind            string `json:"kind,omitempty"`
 	Method          string `json:"method"`
 	Verdict         string `json:"verdict"`
 	Class           string `json:"class,omitempty"`

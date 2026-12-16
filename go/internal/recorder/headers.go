@@ -142,6 +142,7 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 		return []models.HeaderRecord{}
 	}
 	merged := map[string]*models.HeaderRecord{}
+	valuePoisoned := map[string]bool{} // join overflowed: presence-only forever
 	for _, h := range in {
 		name := strings.ToLower(strings.TrimSpace(h.Name))
 		if name == "" || len(name) > maxHeaderNameBytes || !validHeaderName(name) {
@@ -154,6 +155,9 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 		}
 		if h.Present {
 			rec.Present = true
+		}
+		if !h.Present {
+			continue // a not-present record carries no payload
 		}
 		if name == "set-cookie" {
 			for _, c := range h.Cookies {
@@ -174,19 +178,25 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 				rec.CSP = &merged
 			}
 		}
-		if h.Value != "" && valueAllowlist[name] {
+		if h.Value != "" && valueAllowlist[name] && !valuePoisoned[name] {
 			v := strings.TrimSpace(h.Value)
-			if len(v) <= maxHeaderValueBytes && !strings.ContainsAny(v, "\r\n\x00") {
-				if rec.Value == "" {
-					rec.Value = v
-				} else if len(rec.Value)+2+len(v) <= maxHeaderValueBytes {
-					rec.Value += ", " + v
-				} else {
-					// Joined policy would overflow: drop to
-					// presence-only rather than store a
-					// truncated policy.
-					rec.Value = ""
-				}
+			switch {
+			case len(v) > maxHeaderValueBytes || strings.ContainsAny(v, "\r\n\x00"):
+				// An unstoreable part poisons the join: a
+				// later part alone would read as the whole
+				// policy.
+				rec.Value = ""
+				valuePoisoned[name] = true
+			case rec.Value == "":
+				rec.Value = v
+			case len(rec.Value)+2+len(v) <= maxHeaderValueBytes:
+				rec.Value += ", " + v
+			default:
+				// Joined policy would overflow: drop to
+				// presence-only rather than store a
+				// truncated policy.
+				rec.Value = ""
+				valuePoisoned[name] = true
 			}
 		}
 	}
@@ -194,10 +204,21 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 	for name := range merged {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	// Policy-bearing records (allowlisted values,
+	// set-cookie flags, CSP shape) win the cap over junk
+	// names a hostile server floods in; output stays
+	// name-sorted.
+	sort.Slice(names, func(i, j int) bool {
+		pi, pj := headerPriority(names[i]), headerPriority(names[j])
+		if pi != pj {
+			return pi < pj
+		}
+		return names[i] < names[j]
+	})
 	if len(names) > maxHeaderRecords {
 		names = names[:maxHeaderRecords]
 	}
+	sort.Strings(names)
 	out := make([]models.HeaderRecord, 0, len(names))
 	for _, name := range names {
 		out = append(out, *merged[name])
@@ -206,6 +227,15 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 		return nil
 	}
 	return out
+}
+
+// headerPriority ranks records for the count cap:
+// 0 = policy-bearing, 1 = presence-only.
+func headerPriority(name string) int {
+	if valueAllowlist[name] || name == "set-cookie" || isCSPHeader(name) {
+		return 0
+	}
+	return 1
 }
 
 // sanitizeCookieFlags coerces flags to the storage
@@ -337,7 +367,9 @@ func validHeaderName(name string) bool {
 // never reach the Exchange.
 func captureHTTPHeaders(h http.Header) []models.HeaderRecord {
 	if len(h) == 0 {
-		return nil
+		// Captured, but empty: non-nil, so judgeable
+		// recordings are not downgraded to not-captured.
+		return []models.HeaderRecord{}
 	}
 	raw := make([]models.HeaderRecord, 0, len(h))
 	for name, values := range h {

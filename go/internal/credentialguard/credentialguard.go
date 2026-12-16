@@ -47,9 +47,11 @@ package credentialguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -127,12 +129,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "credentials") ||
-			strings.Contains(lower, "passwordcredential") ||
-			strings.Contains(lower, "federatedcredential")) {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -183,16 +179,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// Patterns require a real global reference (optional
+// window. qualifier, no identifier character or dot
+// before it); bracket access and optional chaining are
+// normalised by lexJS, and literals are placeholders.
+const globalPrefix = `(?:^|[^\w$.])(?:window\s*\.\s*)?`
+
 var (
-	credentialsCallRe = regexp.MustCompile(`\bnavigator\s*\.\s*credentials\s*\.\s*(get|store)\s*\(`)
-	constructRe       = regexp.MustCompile(`\bnew\s+(PasswordCredential|FederatedCredential)\s*\(`)
+	credentialsCallRe = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*credentials\s*\.\s*(get|store)\s*\(`)
+	constructRe       = regexp.MustCompile(`(?:^|[^\w$.])new\s+(?:window\s*\.\s*)?(PasswordCredential|FederatedCredential)\s*\(`)
 	literalRe         = regexp.MustCompile(`["']([^"']*)["']|` + "`([^`]*)`")
-	publicKeyRe       = regexp.MustCompile(`\bpublicKey\b`)
-	passwordKeyRe     = regexp.MustCompile(`\bpassword\b`)
-	federatedKeyRe    = regexp.MustCompile(`\bfederated\b`)
+	placeholderRe     = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
-// scan inventories one body. add records one hit. On an
+// scan inventories one body: executable snippets only,
+// lexed so quoted/commented code is inert. On an
 // insecure page every shape is loud instead of quiet —
 // one judgement per category, shape preserved. A
 // credential constructed inside a get/store call is
@@ -207,18 +208,25 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(verdict, false, shape)
 		}
 	}
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, page, emit)
+	}
+}
+
+func scanCode(code string, literals []string, page *url.URL, emit func(verdict, shape string)) {
 	type span struct{ start, end int }
 	var callSpans []span
-	for _, m := range credentialsCallRe.FindAllStringSubmatchIndex(body, -1) {
-		args, end := callArgs(body, m[1])
+	for _, m := range credentialsCallRe.FindAllStringSubmatchIndex(code, -1) {
+		args, end := callArgs(code, m[1])
 		callSpans = append(callSpans, span{m[0], end})
-		if body[m[2]:m[3]] == "get" {
-			scanGet(args, page, emit)
+		if code[m[2]:m[3]] == "get" {
+			scanGet(args, literals, page, emit)
 		} else {
-			scanStore(args, page, emit)
+			scanStore(args, literals, page, emit)
 		}
 	}
-	for _, m := range constructRe.FindAllStringSubmatchIndex(body, -1) {
+	for _, m := range constructRe.FindAllStringSubmatchIndex(code, -1) {
 		inside := false
 		for _, s := range callSpans {
 			if m[0] >= s.start && m[0] < s.end {
@@ -229,10 +237,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if inside {
 			continue
 		}
-		args, _ := callArgs(body, m[1])
-		if body[m[2]:m[3]] == "PasswordCredential" {
+		args, _ := callArgs(code, m[1])
+		if code[m[2]:m[3]] == "PasswordCredential" {
 			emit(VerdictPasswordCredential, "construct:password-credential")
-		} else if hasCrossOriginURL(args, page) {
+		} else if providerCrossOrigin(args, literals, page) {
 			emit(VerdictFederatedCrossOrigin, "construct:federated-cross-origin")
 		} else {
 			emit(VerdictFederatedCredential, "construct:federated-credential")
@@ -240,23 +248,26 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 }
 
-// scanGet classifies one credentials.get argument list.
-// Each requested credential kind is its own hit.
-func scanGet(args string, page *url.URL, emit func(verdict, shape string)) {
+// scanGet classifies one credentials.get argument list by
+// its top-level option keys. Each requested credential
+// kind is its own hit; a string value or password:false
+// requests nothing.
+func scanGet(args string, literals []string, page *url.URL, emit func(verdict, shape string)) {
+	keys := topLevelKeys(args, literals)
 	hits := 0
-	if federatedKeyRe.MatchString(args) {
+	if _, ok := keys["federated"]; ok {
 		hits++
-		if hasCrossOriginURL(args, page) {
+		if providerCrossOrigin(args, literals, page) {
 			emit(VerdictFederatedCrossOrigin, "credentials.get:federated-cross-origin")
 		} else {
 			emit(VerdictGet, "credentials.get:federated")
 		}
 	}
-	if publicKeyRe.MatchString(args) {
+	if _, ok := keys["publicKey"]; ok {
 		hits++
 		emit(VerdictGet, "credentials.get:public-key")
 	}
-	if passwordKeyRe.MatchString(args) {
+	if value, ok := keys["password"]; ok && strings.TrimSpace(value) != "false" {
 		hits++
 		emit(VerdictGet, "credentials.get:password")
 	}
@@ -265,49 +276,192 @@ func scanGet(args string, page *url.URL, emit func(verdict, shape string)) {
 	}
 }
 
-// scanStore classifies one credentials.store argument.
-func scanStore(args string, page *url.URL, emit func(verdict, shape string)) {
-	switch {
-	case strings.Contains(args, "PasswordCredential"):
-		emit(VerdictPasswordCredential, "credentials.store:password-credential")
-	case strings.Contains(args, "FederatedCredential"):
-		if hasCrossOriginURL(args, page) {
+// scanStore classifies one credentials.store argument: a
+// real PasswordCredential/FederatedCredential construction
+// only — a string or lookalike identifier naming one is a
+// generic store.
+func scanStore(args string, literals []string, page *url.URL, emit func(verdict, shape string)) {
+	for _, m := range constructRe.FindAllStringSubmatch(args, -1) {
+		if m[1] == "PasswordCredential" {
+			emit(VerdictPasswordCredential, "credentials.store:password-credential")
+			return
+		}
+		if providerCrossOrigin(args, literals, page) {
 			emit(VerdictFederatedCrossOrigin, "credentials.store:federated-cross-origin")
 		} else {
 			emit(VerdictFederatedCredential, "credentials.store:federated-credential")
 		}
-	default:
-		emit(VerdictStore, "credentials.store:generic")
+		return
 	}
+	emit(VerdictStore, "credentials.store:generic")
 }
 
-// hasCrossOriginURL reports whether any string literal
-// in the fragment is an absolute http(s) URL on another
-// origin. The URL itself is never recorded.
-func hasCrossOriginURL(fragment string, page *url.URL) bool {
-	for _, lit := range quotedLiterals(fragment) {
-		u, err := url.Parse(strings.TrimSpace(lit))
-		if err != nil || u.Host == "" ||
-			!(strings.EqualFold(u.Scheme, "http") ||
-				strings.EqualFold(u.Scheme, "https")) {
+// topLevelKeys returns the keys of the first object
+// literal in args mapped to their value text. Identifier
+// and quoted keys both count; nested keys do not.
+func topLevelKeys(args string, literals []string) map[string]string {
+	keys := map[string]string{}
+	open := strings.Index(args, "{")
+	if open < 0 {
+		return keys
+	}
+	depth := 0
+	entryStart := open + 1
+	var entries []string
+	for i := open; i < len(args); i++ {
+		switch args[i] {
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			depth--
+			if depth == 0 {
+				entries = append(entries, args[entryStart:i])
+				i = len(args)
+			}
+		case ',':
+			if depth == 1 {
+				entries = append(entries, args[entryStart:i])
+				entryStart = i + 1
+			}
+		}
+	}
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
 			continue
 		}
-		if !sameOrigin(u, page) {
-			return true
+		// Split key:value at the first top-level colon.
+		colon := -1
+		d := 0
+		for i := 0; i < len(entry); i++ {
+			switch entry[i] {
+			case '{', '[', '(':
+				d++
+			case '}', ']', ')':
+				d--
+			case ':':
+				if d == 0 {
+					colon = i
+					i = len(entry)
+				}
+			}
+		}
+		if colon < 0 {
+			// Shorthand {password}: presence counts.
+			if identRe.MatchString(entry) {
+				keys[entry] = ""
+			} else if m := placeholderRe.FindStringSubmatch(entry); m != nil &&
+				strings.TrimSpace(placeholderRe.ReplaceAllString(entry, "")) == "" {
+				keys[literalValue(literals, m[1])] = ""
+			}
+			continue
+		}
+		key := strings.TrimSpace(entry[:colon])
+		if m := placeholderRe.FindStringSubmatch(key); m != nil &&
+			strings.TrimSpace(placeholderRe.ReplaceAllString(key, "")) == "" {
+			key = literalValue(literals, m[1])
+		}
+		if key != "" {
+			keys[key] = entry[colon+1:]
+		}
+	}
+	return keys
+}
+
+var providerKeyRe = regexp.MustCompile(`(?:^|[^\w$])(?:provider|providers)\s*:\s*(\[[^\]]*\]|\x01[0-9]+\x02)`)
+
+// providerCrossOrigin reports whether a provider/providers
+// literal in the fragment resolves to another origin. Only
+// the provider field counts: a cross-origin iconURL (or any
+// other literal) is not a federated provider.
+func providerCrossOrigin(args string, literals []string, page *url.URL) bool {
+	for _, m := range providerKeyRe.FindAllStringSubmatch(args, -1) {
+		for _, ph := range placeholderRe.FindAllStringSubmatch(m[1], -1) {
+			if crossOriginProvider(literalValue(literals, ph[1]), page) {
+				return true
+			}
+		}
+	}
+	// Quoted provider keys are placeholders before the colon.
+	quotedKeyRe := regexp.MustCompile("\x01([0-9]+)\x02\\s*:\\s*(\\[[^\\]]*\\]|\x01[0-9]+\x02)")
+	for _, m := range quotedKeyRe.FindAllStringSubmatch(args, -1) {
+		name := literalValue(literals, m[1])
+		if name != "provider" && name != "providers" {
+			continue
+		}
+		for _, ph := range placeholderRe.FindAllStringSubmatch(m[2], -1) {
+			if crossOriginProvider(literalValue(literals, ph[1]), page) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// sameOrigin compares scheme, host and effective port.
+// crossOriginProvider resolves a provider literal as a
+// browser URL parser does against the page: tab/LF/CR
+// stripped, leading C0/space trimmed, backslash authority
+// read as slashes, protocol-relative inherits the scheme,
+// relative stays same-origin. Default ports (leading
+// zeros included) and a trailing-dot host are same-origin.
+func crossOriginProvider(raw string, page *url.URL) bool {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") ||
+		strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, `\\`) ||
+		strings.HasPrefix(raw, `/\`) || strings.HasPrefix(raw, `\/`) {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+		// WHATWG special-scheme parsing: https:\\host,
+		// https:/host and https:host all name host as
+		// the authority.
+		if i := strings.Index(raw, ":"); i > 0 {
+			rest := strings.TrimLeft(raw[i+1:], "/")
+			raw = raw[:i+1] + "//" + rest
+		} else if strings.HasPrefix(raw, "/") {
+			raw = "//" + strings.TrimLeft(raw, "/")
+		}
+	} else if strings.Contains(raw, ":") && !strings.HasPrefix(raw, "/") &&
+		!strings.HasPrefix(raw, ".") {
+		return false // non-http(s) scheme or opaque value
+	} else {
+		return false // relative provider: same origin
+	}
+	ref, err := url.Parse(raw)
+	if err != nil || ref.Host == "" {
+		return false
+	}
+	if ref.Scheme == "" {
+		ref.Scheme = strings.ToLower(page.Scheme)
+	}
+	return !sameOrigin(ref, page)
+}
+
+// hasCrossOriginURL reports whether a raw code fragment
+// names a cross-origin federated provider. Kept for the
+// direct coverage tests; the scan path uses lexed code.
+func hasCrossOriginURL(fragment string, page *url.URL) bool {
+	code, literals := lexJS(fragment)
+	return providerCrossOrigin(code, literals, page)
+}
+
+// sameOrigin compares scheme, host and effective port,
+// with trailing-dot hosts folded.
 func sameOrigin(u, page *url.URL) bool {
 	return strings.EqualFold(u.Scheme, page.Scheme) &&
-		strings.EqualFold(u.Hostname(), page.Hostname()) &&
+		strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."),
+			strings.TrimSuffix(page.Hostname(), ".")) &&
 		effectivePort(u) == effectivePort(page)
 }
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return strconv.Itoa(n)
+		}
 		return p
 	}
 	if strings.EqualFold(u.Scheme, "https") {
@@ -317,11 +471,18 @@ func effectivePort(u *url.URL) string {
 }
 
 // isLoopbackHost reports whether the host is one
-// browsers treat as a secure context even over http.
+// browsers treat as a secure context even over http:
+// localhost and *.localhost (trailing dot included) and
+// any loopback IP (the whole 127/8 range, ::1).
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // quotedLiterals returns the string literals in a code

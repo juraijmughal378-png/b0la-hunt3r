@@ -34,11 +34,14 @@
 package otpguard
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -58,8 +61,13 @@ const maxBodyScan = 256 * 1024
 // an unthrottled OTP template is flagged loud.
 const attemptVolumeThreshold = 10
 
+// jsonCodeRe is the fallback for malformed JSON-shaped
+// bodies; well-formed JSON is parsed properly (escapes,
+// nesting, integer-only numbers) in bodyCodeParams. The
+// capture must end at a value boundary, so a float like
+// 1234.5 is not a 4-digit code.
 var jsonCodeRe = regexp.MustCompile(
-	`(?is)"(otp|code|totp|verification[_-]?code|pin)"\s*:\s*"?([0-9A-Za-z-]{1,64})"?`)
+	`(?is)"(otp|code|totp|verification[_-]?code|pin)"\s*:\s*"?([0-9A-Za-z-]{1,})"?(?:[^0-9A-Za-z.-]|$)`)
 
 // Entry is one aggregated otpguard signal. Params carries
 // "name:lenN" shapes only — never code values.
@@ -142,6 +150,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	submissions := map[string]*submission{}
+	throttledTemplates := map[string]bool{}
 
 	for _, ex := range exchanges {
 		page, err := url.Parse(ex.URL)
@@ -150,7 +159,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		endpoint := isOTPEndpoint(page.Path)
-		queryCodes := codeParams(page.Query())
+		queryCodes := parseFormCodes(page.RawQuery)
 		bodyCodes := bodyCodeParams(ex.RequestBody)
 
 		for _, c := range queryCodes {
@@ -161,6 +170,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		submitted := append(append([]codeParam{}, queryCodes...), bodyCodes...)
 		if endpoint && ex.Status == 429 {
 			add(ex, template, VerdictThrottled, false, "")
+			// Throttling evidence counts even when the
+			// throttled request carries no recorded code.
+			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			throttledTemplates[method+"\x00"+template] = true
 		}
 		if !endpoint && len(bodyCodes) == 0 && len(queryCodes) == 0 {
 			continue
@@ -200,8 +213,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	for _, s := range submissions {
-		if s.count < attemptVolumeThreshold || s.throttled {
+	for key, s := range submissions {
+		if s.count < attemptVolumeThreshold || s.throttled ||
+			throttledTemplates[key] {
 			continue
 		}
 		key := strings.Join([]string{s.method, s.template, VerdictAttemptVolume}, "\x00")
@@ -248,7 +262,8 @@ func (c codeParam) shape() string {
 
 func isSpecificCodeParam(name string) bool {
 	switch name {
-	case "otp", "totp", "verification_code":
+	case "otp", "totp", "verification_code", "one_time_code",
+		"otp_code", "totp_code":
 		return true
 	}
 	return false
@@ -263,43 +278,74 @@ func anySpecific(codes []codeParam) bool {
 	return false
 }
 
+// normalizeCodeName folds the spellings APIs use
+// (verificationCode, verification-code, one_time_code,
+// otp_code) to one canonical parameter name.
 func normalizeCodeName(name string) (string, bool) {
-	n := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
-	switch n {
-	case "otp", "code", "totp", "verification_code", "pin":
-		return n, true
+	compact := strings.NewReplacer("-", "", "_", "", " ", "").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
+	switch compact {
+	case "otp", "code", "totp", "pin":
+		return compact, true
+	case "verificationcode":
+		return "verification_code", true
+	case "onetimecode":
+		return "one_time_code", true
+	case "otpcode":
+		return "otp_code", true
+	case "totpcode":
+		return "totp_code", true
 	}
 	return "", false
 }
 
+// shapeOf records a code's shape: character length (not
+// bytes) and whether every character is a decimal digit
+// (non-ASCII decimal digits count as digits).
 func shapeOf(name, value string) codeParam {
 	v := strings.TrimSpace(value)
-	return codeParam{name: name, length: len(v), digits: isAllDigits(v)}
+	digits := v != ""
+	for _, r := range v {
+		if !unicode.IsDigit(r) {
+			digits = false
+			break
+		}
+	}
+	return codeParam{name: name, length: utf8.RuneCountInString(v),
+		digits: digits}
 }
 
-func codeParams(values url.Values) []codeParam {
+// parseFormCodes reads code parameters from a form-encoded
+// string (query or body). Pairs split on & and ;; a
+// malformed pair is skipped, never fatal to its siblings.
+func parseFormCodes(raw string) []codeParam {
 	out := []codeParam{}
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		normalized, ok := normalizeCodeName(name)
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, ok := strings.Cut(pair, "=")
 		if !ok {
 			continue
 		}
-		for _, v := range values[name] {
-			if strings.TrimSpace(v) != "" {
-				out = append(out, shapeOf(normalized, v))
-			}
+		name, err1 := url.QueryUnescape(name)
+		value, err2 := url.QueryUnescape(value)
+		if err1 != nil || err2 != nil {
+			continue
 		}
+		normalized, ok := normalizeCodeName(name)
+		if !ok || strings.TrimSpace(value) == "" {
+			continue
+		}
+		out = append(out, shapeOf(normalized, value))
 	}
 	return out
 }
 
-// bodyCodeParams reads code parameters from a form-encoded
-// or JSON request body, keeping only shapes.
+// bodyCodeParams reads code parameters from a JSON or
+// form-encoded request body, keeping only shapes.
+// Well-formed JSON is parsed properly: unicode escapes in
+// keys and values decode, nested objects count, string
+// and integer values count, floats do not.
 func bodyCodeParams(requestBody string) []codeParam {
 	body := requestBody
 	if len(body) > maxBodyScan {
@@ -308,10 +354,14 @@ func bodyCodeParams(requestBody string) []codeParam {
 	if strings.TrimSpace(body) == "" {
 		return nil
 	}
-	if values, _ := url.ParseQuery(body); values != nil {
-		if codes := codeParams(values); len(codes) > 0 {
+	if trimmed := strings.TrimSpace(body); strings.HasPrefix(trimmed, "{") ||
+		strings.HasPrefix(trimmed, "[") {
+		if codes, ok := jsonCodeParams(trimmed); ok {
 			return codes
 		}
+	}
+	if codes := parseFormCodes(body); len(codes) > 0 {
+		return codes
 	}
 	out := []codeParam{}
 	for _, m := range jsonCodeRe.FindAllStringSubmatch(body, -1) {
@@ -320,6 +370,54 @@ func bodyCodeParams(requestBody string) []codeParam {
 		}
 	}
 	return out
+}
+
+// jsonCodeParams walks a decoded JSON value collecting
+// code-shaped members. ok is false when the body is not
+// well-formed JSON.
+func jsonCodeParams(body string) ([]codeParam, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, false
+	}
+	out := []codeParam{}
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(node))
+			for k := range node {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if normalized, ok := normalizeCodeName(k); ok {
+					switch member := node[k].(type) {
+					case string:
+						if strings.TrimSpace(member) != "" {
+							out = append(out, shapeOf(normalized, member))
+						}
+						continue
+					case json.Number:
+						if isAllDigits(member.String()) {
+							out = append(out,
+								shapeOf(normalized, member.String()))
+						}
+						continue
+					}
+				}
+				walk(node[k])
+			}
+		case []any:
+			for _, item := range node {
+				walk(item)
+			}
+		}
+	}
+	walk(value)
+	return out, true
 }
 
 // isOTPEndpoint reports whether a path segment names a

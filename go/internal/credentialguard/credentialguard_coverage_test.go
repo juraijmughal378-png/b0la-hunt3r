@@ -84,7 +84,7 @@ func TestCoverageSchemeAndLoopbackMatrix(t *testing.T) {
 		{"http://app.localhost/login", false},
 		{"http://127.0.0.1/login", false},
 		{"http://[::1]/login", false},
-		{"http://127.0.0.2/login", true},
+		{"http://127.0.0.2/login", false}, // hardening wave 7: whole 127/8 is loopback
 	}
 	for _, tc := range cases {
 		entries := Analyze([]models.Exchange{page(tc.rawURL, covBody)})

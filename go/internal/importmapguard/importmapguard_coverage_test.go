@@ -282,7 +282,7 @@ func TestCoverageClassifyTargetDirect(t *testing.T) {
 		{"https://cdn.example.test/x.js", "https", "https", "cross-origin"},
 		{"https://app.example.test:8443/x.js", "https", "https", "cross-origin"},
 		{"http://app.example.test/x.js", "http", "http", "cross-origin"},
-		{"http:///no-host", "malformed", "http", "malformed"},
+		{"http:///no-host", "http", "http", "cross-origin"}, // hardening wave 7: WHATWG authority parsing
 		{"https://exa mple.test/x.js", "malformed", "https", "malformed"},
 		{"//cdn.example.test/x.js", "protocol-relative", "https", "cross-origin"},
 		{"//app.example.test/x.js", "protocol-relative", "https", "same-origin"},

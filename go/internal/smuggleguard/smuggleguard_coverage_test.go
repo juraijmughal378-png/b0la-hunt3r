@@ -89,12 +89,14 @@ func TestCoverageObfuscatedAbsentCaseAndPadding(t *testing.T) {
 		}
 	}
 
-	// Near-miss spellings are not variants: only the exact
-	// underscore / x- forms and whitespace padding count.
+	// Near-miss spellings are not variants. (Hardening
+	// 2026-12-16: "transfer-encoding:" and
+	// "transfer encoding" moved to the variant list —
+	// double-colon and internal-space spellings are
+	// classic parser-disagreement probes.)
 	for _, name := range []string{
 		"transfer-encodingg", "transfer--encoding",
-		"x-transfer_encoding", "transfer-encoding:",
-		"transfer encoding", "te", "transfer-encoding",
+		"x-transfer_encoding", "te", "transfer-encoding",
 	} {
 		if got := obfuscatedTEVariants(hdr(name)); len(got) != 0 {
 			t.Fatalf("near-miss %q variants = %v", name, got)
@@ -125,6 +127,11 @@ func TestCoverageObfuscatedAggregation(t *testing.T) {
 	}
 
 	// A second exchange adds its variant to the same entry.
+	// The padded name is obfuscated-only: it must not also
+	// count as canonical Transfer-Encoding (models.HasHeader
+	// trims padded names since wave 17), which added a
+	// spurious quiet chunked entry beside the loud one —
+	// canonical framing is exact-name, see canonicalHeader.
 	second := exchange(201, hdr(" transfer-encoding"), hdr())
 	second.IdentityLabel = "bob"
 	entries = Analyze([]models.Exchange{

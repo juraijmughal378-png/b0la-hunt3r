@@ -29,10 +29,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
@@ -51,11 +53,20 @@ var exchangeFields = []string{
 	"response_body",
 }
 
-// Recorder records one identity's HTTP traffic as Exchange values.
+// MaxResponseBytes caps a recorded response body so a
+// hostile or broken endpoint cannot exhaust memory; an
+// oversized response is an error, never recorded whole
+// or silently truncated.
+const MaxResponseBytes = 4 << 20
+
+// Recorder records one identity's HTTP traffic as
+// Exchange values. Safe for concurrent use.
 type Recorder struct {
-	identity       models.Identity
-	scope          *scope.Scope
-	client         *http.Client
+	identity models.Identity
+	scope    *scope.Scope
+	client   *http.Client
+
+	mu             sync.Mutex
 	exchanges      []models.Exchange
 	captureHeaders bool
 }
@@ -63,10 +74,18 @@ type Recorder struct {
 // SetHeaderCapture opts this recorder into header capture
 // (names + presence, allowlisted values only; headers.go).
 // Default off: recordings carry no header records at all.
-func (r *Recorder) SetHeaderCapture(on bool) { r.captureHeaders = on }
+func (r *Recorder) SetHeaderCapture(on bool) {
+	r.mu.Lock()
+	r.captureHeaders = on
+	r.mu.Unlock()
+}
 
 // HeaderCapture reports whether header capture is on.
-func (r *Recorder) HeaderCapture() bool { return r.captureHeaders }
+func (r *Recorder) HeaderCapture() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.captureHeaders
+}
 
 // NewRecorder returns a Recorder bound to identity, scope-checked
 // by s, with a default HTTP client that never uses an environment
@@ -80,6 +99,12 @@ func NewRecorder(identity models.Identity, s *scope.Scope) *Recorder {
 // NewRecorderWithClient is NewRecorder with an explicit HTTP client
 // (tests inject a client backed by a local test server).
 func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *http.Client) *Recorder {
+	if s == nil {
+		s = scope.DefaultScope() // localhost labs only, never unrestricted
+	}
+	if client == nil {
+		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
+	}
 	// Clone the client and scope-check every redirect
 	// hop: Go's default follows redirects unchecked, so
 	// an in-scope URL could bounce traffic (with this
@@ -136,9 +161,13 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		return models.Exchange{}, err
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
 		return models.Exchange{}, err
+	}
+	if len(respBody) > MaxResponseBytes {
+		return models.Exchange{}, fmt.Errorf(
+			"response body exceeds %d bytes; refusing to record", MaxResponseBytes)
 	}
 	exchange := models.Exchange{
 		IdentityLabel: r.identity.Label,
@@ -148,22 +177,50 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		RequestBody:   body,
 		ResponseBody:  string(respBody),
 	}
-	if r.captureHeaders {
+	if r.HeaderCapture() {
 		// Snapshot after auth headers/cookies are set, so
 		// their presence is recorded; their values are
 		// dropped inside captureHTTPHeaders.
 		exchange.RequestHeaders = captureHTTPHeaders(req.Header)
 		exchange.ResponseHeaders = captureHTTPHeaders(resp.Header)
 	}
+	r.mu.Lock()
 	r.exchanges = append(r.exchanges, exchange)
+	r.mu.Unlock()
 	return exchange, nil
 }
 
 // Exchanges returns a copy of this identity's recorded exchanges,
 // in the order made.
 func (r *Recorder) Exchanges() []models.Exchange {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	out := make([]models.Exchange, len(r.exchanges))
-	copy(out, r.exchanges)
+	for i, e := range r.exchanges {
+		e.RequestHeaders = copyHeaderRecords(e.RequestHeaders)
+		e.ResponseHeaders = copyHeaderRecords(e.ResponseHeaders)
+		out[i] = e
+	}
+	return out
+}
+
+// copyHeaderRecords deep-copies header records (cookie
+// flag slices included), preserving nil vs empty.
+func copyHeaderRecords(in []models.HeaderRecord) []models.HeaderRecord {
+	if in == nil {
+		return nil
+	}
+	out := make([]models.HeaderRecord, len(in))
+	for i, h := range in {
+		if h.Cookies != nil {
+			h.Cookies = append([]models.CookieFlags(nil), h.Cookies...)
+		}
+		if h.CSP != nil {
+			shape := *h.CSP
+			h.CSP = &shape
+		}
+		out[i] = h
+	}
 	return out
 }
 
@@ -173,7 +230,7 @@ func (r *Recorder) Exchanges() []models.Exchange {
 // material is never exported; header records appear only when
 // capture was opted into, and only in sanitised form.
 func (r *Recorder) Export(path string) error {
-	return DumpExchanges(r.exchanges, path)
+	return DumpExchanges(r.Exchanges(), path)
 }
 
 // Close releases idle connections held by the underlying HTTP client.
@@ -321,6 +378,9 @@ func LoadExchanges(path string) ([]models.Exchange, error) {
 	if err := dec.Decode(&items); err != nil {
 		return nil, fmt.Errorf("%s does not contain an exchange list.", path)
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("%s does not contain an exchange list.", path)
+	}
 	if items == nil {
 		return nil, fmt.Errorf("%s does not contain an exchange list.", path)
 	}
@@ -348,15 +408,15 @@ func recordToExchange(item map[string]any) (models.Exchange, bool) {
 		return models.Exchange{}, false
 	}
 	method, ok := item["method"].(string)
-	if !ok {
+	if !ok || strings.TrimSpace(method) == "" {
 		return models.Exchange{}, false
 	}
 	url, ok := item["url"].(string)
-	if !ok {
+	if !ok || strings.TrimSpace(url) == "" {
 		return models.Exchange{}, false
 	}
 	status, ok := numberToInt(item["status"])
-	if !ok {
+	if !ok || status < 100 || status > 599 {
 		return models.Exchange{}, false
 	}
 	reqBody, ok := item["request_body"].(string)
@@ -581,6 +641,9 @@ func LoadHarWithHeaders(path, identityLabel string, captureHeaders bool) ([]mode
 	if err := dec.Decode(&data); err != nil {
 		return nil, err
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("%s is not a HAR file (trailing data).", path)
+	}
 	doc, ok := data.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list).", path)
@@ -625,25 +688,41 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 		return models.Exchange{}, false, nil
 	}
 	method, _ := request["method"].(string)
-	url, _ := request["url"].(string)
+	reqURL, _ := request["url"].(string)
 	status, ok := numberToInt(response["status"])
-	if method == "" || url == "" || !ok {
+	if method == "" || reqURL == "" || !ok {
 		return models.Exchange{}, false, nil
 	}
 	requestBody := ""
 	if postData, ok := request["postData"].(map[string]any); ok {
-		if text, ok := postData["text"].(string); ok {
+		if text, ok := postData["text"].(string); ok && text != "" {
 			requestBody = text
+		} else if params, ok := postData["params"].([]any); ok {
+			// Form captures often carry params with no
+			// text body; rebuild the urlencoded body.
+			form := url.Values{}
+			for _, item := range params {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := m["name"].(string)
+				value, _ := m["value"].(string)
+				if name != "" {
+					form.Add(name, value)
+				}
+			}
+			requestBody = form.Encode()
 		}
 	}
 	responseBody := ""
 	if content, ok := response["content"].(map[string]any); ok {
 		if text, ok := content["text"].(string); ok {
-			if encoding, _ := content["encoding"].(string); encoding == "base64" {
-				decoded, err := base64.StdEncoding.DecodeString(text)
+			if encoding, _ := content["encoding"].(string); strings.EqualFold(encoding, "base64") {
+				decoded, err := decodeHarBase64(text)
 				if err != nil {
 					return models.Exchange{}, false, fmt.Errorf(
-						"%s: undecodable base64 response body for %s %s.", path, method, url)
+						"%s: undecodable base64 response body for %s %s.", path, method, reqURL)
 				}
 				responseBody = string(decoded)
 			} else {
@@ -654,7 +733,7 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 	exchange := models.Exchange{
 		IdentityLabel: identityLabel,
 		Method:        method,
-		URL:           url,
+		URL:           reqURL,
 		Status:        status,
 		RequestBody:   requestBody,
 		ResponseBody:  responseBody,
@@ -664,6 +743,27 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 		exchange.ResponseHeaders = harHeaders(response["headers"])
 	}
 	return exchange, true, nil
+}
+
+// decodeHarBase64 decodes a HAR base64 body tolerating
+// the whitespace wrapping and alphabet/padding variants
+// real exporters emit.
+func decodeHarBase64(text string) ([]byte, error) {
+	clean := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, text)
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if decoded, err := enc.DecodeString(clean); err == nil {
+			return decoded, nil
+		}
+	}
+	return base64.StdEncoding.DecodeString(clean)
 }
 
 func sortedKeys(m map[string]string) []string {

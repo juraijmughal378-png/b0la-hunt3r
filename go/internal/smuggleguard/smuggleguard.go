@@ -38,6 +38,12 @@
 //     carries both Content-Length and
 //     Transfer-Encoding — response-splitting / cache
 //     desync shape.
+//   - smuggleguard_cl_obfuscated_name (loud): the
+//     Content-Length mirror of the TE variant shape.
+//   - smuggleguard_duplicate_framing_header (loud):
+//     duplicate canonical CL/TE records served (CL.CL /
+//     TE.TE shape). Response-side obfuscated/duplicate
+//     framing is judged the same way.
 //   - smuggleguard_chunked_request (quiet):
 //     Transfer-Encoding only, served — inventoried.
 //
@@ -62,6 +68,9 @@ const (
 	VerdictTEObfuscatedName = "smuggleguard_te_obfuscated_name"
 	VerdictResponseCLTE     = "smuggleguard_response_cl_te"
 	VerdictChunkedRequest   = "smuggleguard_chunked_request"
+	// Hardening 2026-12-16: mirror/duplicate framing shapes.
+	VerdictCLObfuscatedName = "smuggleguard_cl_obfuscated_name"
+	VerdictDuplicateFraming = "smuggleguard_duplicate_framing_header"
 )
 
 // Entry is one aggregated smuggleguard signal.
@@ -91,6 +100,12 @@ func (e Entry) Detail() string {
 	case VerdictResponseCLTE:
 		return fmt.Sprintf("%s %s responded with both Content-Length and Transfer-Encoding — ambiguous response framing (response-splitting / cache desync shape); %d hit(s), identities %s, statuses %v — signal only: confirm which header each hop honours; fix: emit exactly one framing header on responses",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
+	case VerdictCLObfuscatedName:
+		return fmt.Sprintf("%s %s was served with an obfuscated Content-Length name (%s) — some parsers honour the variant, others ignore it, and that disagreement is the desync primitive; %d hit(s), identities %s, statuses %v — signal only: confirm what each hop in the chain does with the variant; fix: reject non-canonical Content-Length spellings at the edge",
+			e.Method, e.Template, strings.Join(e.Headers, ", "), e.Hits, ids, e.Statuses)
+	case VerdictDuplicateFraming:
+		return fmt.Sprintf("%s %s carried duplicate framing headers (%s) and was served — hops that read different copies disagree on where the message ends (CL.CL/TE.TE desync shape); %d hit(s), identities %s, statuses %v — signal only: identical duplicates may be coalesced safely; fix: reject duplicate Content-Length/Transfer-Encoding at the edge",
+			e.Method, e.Template, strings.Join(e.Headers, ", "), e.Hits, ids, e.Statuses)
 	case VerdictCLTEBothRefused:
 		return fmt.Sprintf("%s %s carried both Content-Length and Transfer-Encoding and was refused — the good rejection; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
@@ -140,8 +155,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		refused := ex.Status >= 400
 
 		if ex.RequestHeaders != nil {
-			cl := models.HasHeader(ex.RequestHeaders, "content-length")
-			te := models.HasHeader(ex.RequestHeaders, "transfer-encoding")
+			cl := canonicalHeader(ex.RequestHeaders, "content-length")
+			te := canonicalHeader(ex.RequestHeaders, "transfer-encoding")
 			switch {
 			case cl && te && served:
 				add(ex, template, VerdictCLTEBothServed, true, "")
@@ -154,13 +169,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				for _, variant := range obfuscatedTEVariants(ex.RequestHeaders) {
 					add(ex, template, VerdictTEObfuscatedName, true, variant)
 				}
+				for _, variant := range obfuscatedCLVariants(ex.RequestHeaders) {
+					add(ex, template, VerdictCLObfuscatedName, true, variant)
+				}
+				for _, dup := range duplicateFraming(ex.RequestHeaders) {
+					add(ex, template, VerdictDuplicateFraming, true, dup)
+				}
 			}
 		}
 
-		if ex.ResponseHeaders != nil && ex.Status >= 200 &&
-			models.HasHeader(ex.ResponseHeaders, "content-length") &&
-			models.HasHeader(ex.ResponseHeaders, "transfer-encoding") {
-			add(ex, template, VerdictResponseCLTE, true, "")
+		if ex.ResponseHeaders != nil && ex.Status >= 200 {
+			cl := canonicalHeader(ex.ResponseHeaders, "content-length")
+			te := canonicalHeader(ex.ResponseHeaders, "transfer-encoding")
+			obfTE := obfuscatedTEVariants(ex.ResponseHeaders)
+			obfCL := obfuscatedCLVariants(ex.ResponseHeaders)
+			// Canonical partner + obfuscated other half is the
+			// same ambiguous response framing as CL+TE.
+			if (cl && te) || (cl && len(obfTE) > 0) || (te && len(obfCL) > 0) {
+				add(ex, template, VerdictResponseCLTE, true, "")
+			}
+			for _, variant := range obfTE {
+				add(ex, template, VerdictTEObfuscatedName, true, variant)
+			}
+			for _, variant := range obfCL {
+				add(ex, template, VerdictCLObfuscatedName, true, variant)
+			}
+			for _, dup := range duplicateFraming(ex.ResponseHeaders) {
+				add(ex, template, VerdictDuplicateFraming, true, dup)
+			}
 		}
 	}
 
@@ -186,25 +222,118 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// canonicalHeader reports a present header whose name is
+// exactly the canonical spelling (ASCII case aside).
+// Deliberately not models.HasHeader: that lookup trims
+// whitespace-padded names (wave-17 inventory semantics),
+// but here padding is the obfuscation being judged — a
+// padded " transfer-encoding" is the loud
+// obfuscated-name shape, not also a canonical chunked
+// request, and a padded Content-Length beside a
+// canonical Transfer-Encoding is the obfuscated-CL
+// shape, not canonical CL+TE. Counting padded names as
+// canonical double-reported one wire shape under two
+// verdicts (the TestCoverageObfuscatedAggregation
+// drift: an extra quiet chunked entry). Exact matching
+// also matches duplicateFraming, which never trimmed.
+func canonicalHeader(headers []models.HeaderRecord, name string) bool {
+	for _, h := range headers {
+		if h.Present && asciiEqualFold(h.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// asciiEqualFold is exact-length ASCII case folding:
+// unicode fold lookalikes are not the canonical name.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 // obfuscatedTEVariants returns the distinct obfuscated
 // Transfer-Encoding name variants present, as labels.
 // The canonical name and the legitimate "te" header are
 // not variants.
 func obfuscatedTEVariants(headers []models.HeaderRecord) []string {
+	return obfuscatedVariants(headers, "transfer-encoding")
+}
+
+// obfuscatedCLVariants is the Content-Length mirror.
+func obfuscatedCLVariants(headers []models.HeaderRecord) []string {
+	return obfuscatedVariants(headers, "content-length")
+}
+
+// obfuscatedVariants recognises the spellings chained
+// parsers disagree on: underscore, x- prefix, internal
+// space, trailing colon (double-colon wire shape), and
+// whitespace/control padding (hardening 2026-12-16
+// widened the original three-shape list).
+func obfuscatedVariants(headers []models.HeaderRecord, canonical string) []string {
 	seen := map[string]bool{}
+	underscore := strings.Replace(canonical, "-", "_", 1)
+	spaced := strings.Replace(canonical, "-", " ", 1)
 	for _, h := range headers {
 		if !h.Present {
 			continue
 		}
 		name := strings.ToLower(h.Name)
 		switch {
-		case name == "transfer_encoding":
-			seen["transfer_encoding"] = true
-		case name == "x-transfer-encoding":
-			seen["x-transfer-encoding"] = true
-		case name != "transfer-encoding" &&
-			strings.TrimSpace(name) == "transfer-encoding":
-			seen["transfer-encoding (whitespace-padded name)"] = true
+		case name == underscore:
+			seen[underscore] = true
+		case name == "x-"+canonical:
+			seen["x-"+canonical] = true
+		case name == spaced:
+			seen[spaced] = true
+		case name == canonical+":":
+			seen[canonical+":"] = true
+		case name != canonical && trimNamePadding(name) == canonical:
+			seen[canonical+" (whitespace-padded name)"] = true
+		}
+	}
+	return sortedKeys(seen)
+}
+
+// trimNamePadding strips ASCII whitespace, C0 controls
+// and unicode spaces from both ends of a header name.
+func trimNamePadding(name string) string {
+	return strings.TrimFunc(name, func(r rune) bool {
+		return r <= ' ' || r == '\u00a0' || r == '\u2003' || r == '\u202f'
+	})
+}
+
+// duplicateFraming returns labels for canonical framing
+// headers recorded more than once.
+func duplicateFraming(headers []models.HeaderRecord) []string {
+	counts := map[string]int{}
+	for _, h := range headers {
+		if !h.Present {
+			continue
+		}
+		name := strings.ToLower(h.Name)
+		if name == "content-length" || name == "transfer-encoding" {
+			counts[name]++
+		}
+	}
+	seen := map[string]bool{}
+	for name, n := range counts {
+		if n > 1 {
+			seen[name+" (duplicate)"] = true
 		}
 	}
 	return sortedKeys(seen)

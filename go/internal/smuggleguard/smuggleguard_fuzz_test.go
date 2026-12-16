@@ -31,6 +31,8 @@ func FuzzAnalyze(f *testing.F) {
 			VerdictTEObfuscatedName: true,
 			VerdictResponseCLTE:     true,
 			VerdictChunkedRequest:   true,
+			VerdictCLObfuscatedName: true,
+			VerdictDuplicateFraming: true,
 		}
 		for _, e := range entries {
 			if !known[e.Verdict] {

@@ -53,8 +53,11 @@ func TestRecorderGettersAndClose(t *testing.T) {
 }
 
 func TestCaptureHTTPHeadersEmptyCases(t *testing.T) {
-	if got := captureHTTPHeaders(http.Header{}); got != nil {
-		t.Fatalf("empty header = %v, want nil", got)
+	// Wave 16 pin correction: captured-but-empty is a
+	// non-nil empty slice (judgeable), distinct from
+	// nil = not captured, matching SanitizeHeaders.
+	if got := captureHTTPHeaders(http.Header{}); got == nil || len(got) != 0 {
+		t.Fatalf("empty header = %#v, want non-nil empty", got)
 	}
 	h := http.Header{"X-Custom": []string{}}
 	got := captureHTTPHeaders(h)
