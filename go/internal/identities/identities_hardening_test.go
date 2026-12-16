@@ -186,17 +186,19 @@ identities:
 
 func TestHardeningUnknownFieldsHandling(t *testing.T) {
 	// Unknown fields at the top level and inside an entry are ignored:
-	// loading succeeds and only label/auth_headers/cookies are carried.
+	// loading succeeds and only label/role/auth_headers/cookies are
+	// carried. ('role' itself is a known field since 2026-12-16 and
+	// an unknown role value is a load error — see role_test.go.)
 	ids, err := LoadIdentities(writeConfig(t, `
 version: 1
 notes: operator scratch space
 identities:
   - label: alice
-    role: owner
+    team: blue
     auth_headers:
       Authorization: "Bearer hardening-token-a"
   - label: bob
-    role: attacker
+    team: red
     cookies:
       session: "hardening-cookie-b"
 `))

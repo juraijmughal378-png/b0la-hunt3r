@@ -12,15 +12,30 @@
 //
 //	identities:
 //	  - label: alice
+//	    role: admin            # optional: admin|user|anonymous
 //	    auth_headers:
 //	      Authorization: "Bearer <token>"
 //	  - label: bob
 //	    cookies:
 //	      session: "<session-cookie>"
 //
+// The optional role tag (2026-12-16) declares what the
+// provisioned account is supposed to be. Absent means
+// "user" (EffectiveRole) and is never enforced, so old
+// files behave exactly as before; an unknown role is a
+// load error, never silently ignored. When a role IS
+// declared, function-level checks refuse before traffic
+// if the admin identity is not role admin or the
+// low-privilege identity is role admin
+// (CheckFunctionRoles) — the operator's labels alone no
+// longer have to be trusted blindly.
+//
 // Each identity must carry non-empty auth material in AuthHeaders
 // and/or Cookies; an identity with neither could only ever produce
 // anonymous traffic, which would silently corrupt the ownership map.
+// That rule is unchanged for role: anonymous — the tag
+// describes the account, the synthetic unauthenticated
+// leg in the probes is what sends no credentials.
 //
 // Mirrors b0la_hunt3r/identities.py.
 package identities
@@ -29,6 +44,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -121,6 +137,10 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 	}
 	seenLabels[label] = true
 
+	role, err := parseRole(m, where, label)
+	if err != nil {
+		return models.Identity{}, err
+	}
 	authHeaders, err := parseStrMap(m["auth_headers"], where+".auth_headers")
 	if err != nil {
 		return models.Identity{}, err
@@ -135,7 +155,57 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 			label,
 		)
 	}
-	return models.Identity{Label: label, AuthHeaders: authHeaders, Cookies: cookies}, nil
+	return models.Identity{Label: label, Role: role, AuthHeaders: authHeaders, Cookies: cookies}, nil
+}
+
+// parseRole reads the optional role tag. Absent returns
+// "" (undeclared; EffectiveRole defaults it to user).
+// A present role must be a string naming admin, user or
+// anonymous (case/space tolerant, stored normalised);
+// anything else — unknown word, empty, non-string — is
+// a load error, because a mistyped role that was
+// silently dropped would disable the very enforcement
+// the operator asked for.
+func parseRole(m map[any]any, where, label string) (string, error) {
+	raw, present := m["role"]
+	if !present {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", configError(
+			"Identity '%s' has a non-string 'role' in %s; want admin, user or anonymous.",
+			label, where)
+	}
+	role := strings.ToLower(strings.TrimSpace(s))
+	if !models.ValidRole(role) {
+		return "", configError(
+			"Identity '%s' has unknown role %q in %s; want admin, user or anonymous (or omit 'role').",
+			label, s, where)
+	}
+	return role, nil
+}
+
+// CheckFunctionRoles enforces declared roles for a
+// function-level (BFLA) probe: the admin baseline
+// identity must not be declared non-admin, and the
+// low-privilege identity must not be declared admin.
+// Undeclared roles are not enforced — files written
+// before role tags existed keep working, with the
+// operator's --admin/--as designation trusted as
+// before. Callers run this before any traffic.
+func CheckFunctionRoles(admin, low models.Identity) error {
+	if admin.Role != "" && admin.Role != models.RoleAdmin {
+		return configError(
+			"admin identity '%s' is declared role %q, not \"admin\"; refusing before traffic (fix the role tag or pick the admin identity)",
+			admin.Label, admin.Role)
+	}
+	if low.Role == models.RoleAdmin {
+		return configError(
+			"low-privilege identity '%s' is declared role \"admin\"; a function-level check against an admin proves nothing, refusing before traffic (fix the role tag or pick a non-admin identity)",
+			low.Label)
+	}
+	return nil
 }
 
 // parseStrMap coerces a YAML mapping to map[string]string; absent
@@ -163,10 +233,47 @@ func parseStrMap(value any, where string) (map[string]string, error) {
 	return result, nil
 }
 
+// Bounds for nodeToAny (fuzz wave 2026-12-16): a real
+// identities file is a handful of levels deep and a few
+// hundred nodes at most. The caps turn hostile shapes —
+// a self-referential alias (infinite recursion, stack
+// overflow), deeply nested flow collections, and anchor
+// expansion blow-ups (each alias re-expands its target)
+// — into a plain config error instead of a crash or a
+// memory blow-up.
+const (
+	maxYAMLDepth = 128
+	maxYAMLNodes = 100000
+)
+
 // nodeToAny converts a yaml.Node tree into plain Go values shaped
 // like PyYAML's safe_load output: mappings as map[any]any, sequences
 // as []any, scalars as string/int/bool/float64/nil.
 func nodeToAny(n *yaml.Node) (any, error) {
+	w := &nodeWalker{budget: maxYAMLNodes, active: map[*yaml.Node]bool{}}
+	return w.walk(n, 0)
+}
+
+type nodeWalker struct {
+	budget int
+	// active holds container nodes on the current
+	// expansion path; re-entering one means an alias
+	// cycle. Sibling reuse of an anchor is fine — the
+	// node leaves active when its expansion returns.
+	active map[*yaml.Node]bool
+}
+
+func (w *nodeWalker) walk(n *yaml.Node, depth int) (any, error) {
+	if n == nil {
+		return nil, fmt.Errorf("unsupported YAML alias with no target")
+	}
+	if depth > maxYAMLDepth {
+		return nil, fmt.Errorf("YAML nesting deeper than %d levels", maxYAMLDepth)
+	}
+	w.budget--
+	if w.budget < 0 {
+		return nil, fmt.Errorf("YAML expands beyond %d nodes (anchor expansion?)", maxYAMLNodes)
+	}
 	switch n.Kind {
 	case 0:
 		return nil, nil
@@ -174,33 +281,46 @@ func nodeToAny(n *yaml.Node) (any, error) {
 		if len(n.Content) == 0 {
 			return nil, nil
 		}
-		return nodeToAny(n.Content[0])
-	case yaml.MappingNode:
+		return w.walk(n.Content[0], depth+1)
+	case yaml.MappingNode, yaml.SequenceNode:
+		if w.active[n] {
+			return nil, fmt.Errorf("YAML alias cycle: a node contains itself")
+		}
+		w.active[n] = true
+		defer delete(w.active, n)
+		if n.Kind == yaml.SequenceNode {
+			s := make([]any, 0, len(n.Content))
+			for _, c := range n.Content {
+				v, err := w.walk(c, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				s = append(s, v)
+			}
+			return s, nil
+		}
 		m := make(map[any]any, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			k, err := nodeToAny(n.Content[i])
+			k, err := w.walk(n.Content[i], depth+1)
 			if err != nil {
 				return nil, err
 			}
-			v, err := nodeToAny(n.Content[i+1])
+			// A complex key (sequence/mapping, or a
+			// !!binary scalar decoding to []byte) is
+			// unhashable: using it as a map key panics.
+			// Reject it as malformed config instead.
+			if !hashableYAMLKey(k) {
+				return nil, fmt.Errorf("unsupported YAML mapping key of type %T", k)
+			}
+			v, err := w.walk(n.Content[i+1], depth+1)
 			if err != nil {
 				return nil, err
 			}
 			m[k] = v
 		}
 		return m, nil
-	case yaml.SequenceNode:
-		s := make([]any, 0, len(n.Content))
-		for _, c := range n.Content {
-			v, err := nodeToAny(c)
-			if err != nil {
-				return nil, err
-			}
-			s = append(s, v)
-		}
-		return s, nil
 	case yaml.AliasNode:
-		return nodeToAny(n.Alias)
+		return w.walk(n.Alias, depth+1)
 	case yaml.ScalarNode:
 		var v any
 		if err := n.Decode(&v); err != nil {
@@ -209,4 +329,15 @@ func nodeToAny(n *yaml.Node) (any, error) {
 		return v, nil
 	}
 	return nil, fmt.Errorf("unsupported YAML node kind %d", n.Kind)
+}
+
+// hashableYAMLKey reports whether a decoded YAML value
+// can be a Go map key: the scalar shapes yaml.v3
+// produces, minus []byte (!!binary).
+func hashableYAMLKey(k any) bool {
+	switch k.(type) {
+	case nil, string, bool, int, int64, uint64, float64, time.Time:
+		return true
+	}
+	return false
 }

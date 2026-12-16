@@ -45,7 +45,7 @@ var markerLike = regexp.MustCompile(`\{\{\s*marker\s*\}\}`)
 // Check mirrors one authz-matrix plan check.
 type Check struct {
 	Name          string `json:"name"`
-	Kind          string `json:"kind,omitempty"` // "write" (default when empty) or "read"
+	Kind          string `json:"kind,omitempty"` // "write" (default when empty), "read" or "function"
 	ReadURL       string `json:"read_url"`
 	WriteMethod   string `json:"write_method"`
 	WriteURL      string `json:"write_url"`
@@ -54,6 +54,26 @@ type Check struct {
 	RestoreURL    string `json:"restore_url,omitempty"`
 	RestoreBody   string `json:"restore_body,omitempty"`
 	MarkerFile    string `json:"marker_file,omitempty"`
+
+	// Function-kind fields (2026-12-16): one privileged
+	// request replayed as the low-privilege identity
+	// against the admin baseline via internal/bfla.
+	// URL/Method/Body are the recorded privileged
+	// request (Method defaults to GET; URL and Body may
+	// carry {{marker}} for per-leg state proof with
+	// VerifyURL). ExpectContains/ExpectAbsent declare
+	// the proof/effect value when no marker file proof
+	// is used. Admin/As optionally name identities from
+	// the identities file, defaulting to the matrix
+	// --owner (as admin) and --as.
+	URL            string `json:"url,omitempty"`
+	Method         string `json:"method,omitempty"`
+	Body           string `json:"body,omitempty"`
+	ExpectContains string `json:"expect_contains,omitempty"`
+	ExpectAbsent   string `json:"expect_absent,omitempty"`
+	VerifyURL      string `json:"verify_url,omitempty"`
+	Admin          string `json:"admin,omitempty"`
+	As             string `json:"as,omitempty"`
 }
 
 // Plan mirrors an authz-matrix plan file.
@@ -112,18 +132,27 @@ func HasErrors(problems []Problem) bool {
 // in plan order. A clean plan returns an empty slice.
 //
 // Errors: empty plan; empty or duplicate check names;
-// kind other than read/write (empty means write, as in
-// the runner); missing read_url; any URL that is not
+// kind other than read/write/function (empty means
+// write, as in the runner); missing read_url (read/
+// write) or url (function); any URL that is not
 // absolute http(s); a write check whose method is not
 // PUT/PATCH/DELETE/POST or that has no write_url; a
-// write_body containing {{marker}}.
+// write_body containing {{marker}}; a function check
+// the bfla probe would refuse before traffic (bad
+// method, both expect fields, expect_absent or restore
+// without verify_url, short expect value, {{marker}}
+// templating without verify_url, fixed state effect
+// without restore, proof value inside the recorded
+// request, admin == as).
 //
 // Warnings: a restore_url whose body does not contain
 // {{marker}} when the write or restore method is
 // PUT/PATCH (the restored object would lack the canary,
 // so no second clean run); a DELETE with no restore
-// (candidate only); a read check with write fields set
-// (they will be ignored).
+// (candidate only); fields set for a different kind
+// than the check's (they will be ignored); a templated
+// function state check with no restore (effect left in
+// place, cleanup unverified).
 func Lint(plan Plan) []Problem {
 	problems := []Problem{}
 	add := func(check, severity, format string, args ...any) {
@@ -157,18 +186,24 @@ func Lint(plan Plan) []Problem {
 		if kind == "" {
 			kind = "write" // runner default
 		}
-		kindValid := kind == "read" || kind == "write"
+		kindValid := kind == "read" || kind == "write" || kind == "function"
 		if !kindValid {
 			add(label, SeverityError,
-				"kind %q is not \"read\" or \"write\"", check.Kind)
+				"kind %q is not \"read\", \"write\" or \"function\"", check.Kind)
 		}
 
-		// read_url is required for both kinds: a read
-		// check replays it, a write check reads the
-		// owner's object back through it for proof.
-		if strings.TrimSpace(check.ReadURL) == "" {
-			add(label, SeverityError, "read_url is missing")
-		} else {
+		// read_url is required for read/write kinds: a
+		// read check replays it, a write check reads the
+		// owner's object back through it for proof. A
+		// function check names its privileged request in
+		// url instead (lintFunction requires it).
+		if kind != "function" {
+			if strings.TrimSpace(check.ReadURL) == "" {
+				add(label, SeverityError, "read_url is missing")
+			} else {
+				lintURL(add, label, "read_url", check.ReadURL)
+			}
+		} else if strings.TrimSpace(check.ReadURL) != "" {
 			lintURL(add, label, "read_url", check.ReadURL)
 		}
 		if strings.TrimSpace(check.WriteURL) != "" {
@@ -177,11 +212,20 @@ func Lint(plan Plan) []Problem {
 		if strings.TrimSpace(check.RestoreURL) != "" {
 			lintURL(add, label, "restore_url", check.RestoreURL)
 		}
+		if strings.TrimSpace(check.URL) != "" {
+			lintURL(add, label, "url", check.URL)
+		}
+		if strings.TrimSpace(check.VerifyURL) != "" {
+			lintURL(add, label, "verify_url", check.VerifyURL)
+		}
 
 		// The marker proves the attacker reached the
 		// owner's data; sending it in the attacker's
 		// own write body would manufacture that proof.
-		if markerLike.MatchString(check.WriteBody) {
+		// (Function checks template {{marker}} in body
+		// legitimately for state proof; lintFunction
+		// polices that shape instead.)
+		if kind != "function" && markerLike.MatchString(check.WriteBody) {
 			add(label, SeverityError,
 				"write_body contains {{marker}}: the marker must never be sent as the attacker")
 		}
@@ -189,10 +233,15 @@ func Lint(plan Plan) []Problem {
 		if !kindValid {
 			continue // kind-specific rules would only cascade
 		}
-		if kind == "read" {
+		switch kind {
+		case "read":
 			lintRead(add, label, check)
-		} else {
+			lintIgnoredFunctionFields(add, label, check)
+		case "function":
+			lintFunction(add, label, check)
+		default:
 			lintWrite(add, label, check)
+			lintIgnoredFunctionFields(add, label, check)
 		}
 	}
 	return problems
@@ -256,6 +305,149 @@ func lintWrite(add addFunc, label string, check Check) {
 			add(label, SeverityWarning,
 				"restore_url is set but restore_body does not contain {{marker}}: the restored object would not carry the canary, so no second clean run can confirm the finding")
 		}
+	}
+}
+
+// minExpectLen mirrors oracle.MinPrivateValueLen /
+// the bfla probe's expect-value floor: shorter values
+// collide with ordinary content and prove nothing.
+// Duplicated so planlint stays dependency-free.
+const minExpectLen = 8
+
+// lintIgnoredFunctionFields warns when a read/write
+// check carries function-kind fields: the runner will
+// ignore them, which usually means a misspelled kind.
+func lintIgnoredFunctionFields(add addFunc, label string, check Check) {
+	var set []string
+	for _, f := range []struct{ name, value string }{
+		{"url", check.URL},
+		{"method", check.Method},
+		{"body", check.Body},
+		{"expect_contains", check.ExpectContains},
+		{"expect_absent", check.ExpectAbsent},
+		{"verify_url", check.VerifyURL},
+		{"admin", check.Admin},
+		{"as", check.As},
+	} {
+		if strings.TrimSpace(f.value) != "" {
+			set = append(set, f.name)
+		}
+	}
+	if len(set) > 0 {
+		add(label, SeverityWarning,
+			"non-function check has function fields set (%s); they will be ignored (want kind \"function\"?)",
+			strings.Join(set, ", "))
+	}
+}
+
+// lintFunction validates a function-kind check against
+// the shapes internal/bfla refuses before traffic, so
+// the operator learns offline instead of mid-matrix.
+func lintFunction(add addFunc, label string, check Check) {
+	var ignored []string
+	for _, f := range []struct{ name, value string }{
+		{"read_url", check.ReadURL},
+		{"write_method", check.WriteMethod},
+		{"write_url", check.WriteURL},
+		{"write_body", check.WriteBody},
+	} {
+		if strings.TrimSpace(f.value) != "" {
+			ignored = append(ignored, f.name)
+		}
+	}
+	if len(ignored) > 0 {
+		add(label, SeverityWarning,
+			"function check has read/write fields set (%s); they will be ignored",
+			strings.Join(ignored, ", "))
+	}
+
+	if strings.TrimSpace(check.URL) == "" {
+		add(label, SeverityError,
+			"function check is missing url (the recorded privileged request)")
+	}
+	method := strings.ToUpper(strings.TrimSpace(check.Method))
+	switch method {
+	case "", "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE":
+	default:
+		add(label, SeverityError,
+			"method %q is not GET, HEAD, OPTIONS, POST, PUT, PATCH or DELETE", check.Method)
+	}
+	if check.Admin != "" && check.Admin == check.As {
+		add(label, SeverityError,
+			"admin and as are both %q; a function check needs distinct admin and low-privilege identities", check.Admin)
+	}
+
+	expect := check.ExpectContains
+	if expect == "" {
+		expect = check.ExpectAbsent
+	}
+	if check.ExpectContains != "" && check.ExpectAbsent != "" {
+		add(label, SeverityError,
+			"expect_contains and expect_absent are both set; supply one proof value")
+	}
+	for _, f := range []struct{ name, value string }{
+		{"expect_contains", check.ExpectContains},
+		{"expect_absent", check.ExpectAbsent},
+	} {
+		if f.value != "" && len(f.value) < minExpectLen {
+			add(label, SeverityError,
+				"%s value is shorter than %d characters; short values collide with ordinary content and prove nothing",
+				f.name, minExpectLen)
+		}
+	}
+
+	hasVerify := strings.TrimSpace(check.VerifyURL) != ""
+	hasRestore := strings.TrimSpace(check.RestoreURL) != ""
+	templated := strings.Contains(check.URL, markerPlaceholder) ||
+		strings.Contains(check.Body, markerPlaceholder) ||
+		strings.Contains(check.VerifyURL, markerPlaceholder) ||
+		strings.Contains(check.RestoreURL, markerPlaceholder) ||
+		strings.Contains(check.RestoreBody, markerPlaceholder)
+	// A spaced {{ marker }} is never substituted by the
+	// runner; in a function body it would be sent
+	// literally and quietly break templated proof.
+	for _, f := range []struct{ name, value string }{
+		{"url", check.URL}, {"body", check.Body},
+		{"verify_url", check.VerifyURL}, {"restore_body", check.RestoreBody},
+	} {
+		if markerLike.MatchString(f.value) && !strings.Contains(f.value, markerPlaceholder) {
+			add(label, SeverityError,
+				"%s contains a spaced {{ marker }} placeholder; substitution is exact, write {{marker}}", f.name)
+		}
+	}
+
+	if check.ExpectAbsent != "" && !hasVerify {
+		add(label, SeverityError,
+			"expect_absent is a state effect and requires verify_url")
+	}
+	if hasRestore && !hasVerify {
+		add(label, SeverityError,
+			"restore_url requires verify_url so cleanup can be read-back verified")
+	}
+	if templated && !hasVerify {
+		add(label, SeverityError,
+			"{{marker}} templating puts the marker in the request, so a response echo proves nothing; supply verify_url for state proof")
+	}
+	if hasVerify && expect == "" && !templated && !hasRestore {
+		// Proof would be the fixed marker-file marker:
+		// the admin baseline causes the effect first, so
+		// without a restore reset the low-privilege leg
+		// can never be attributed (bfla refuses).
+		add(label, SeverityError,
+			"verify_url with a fixed proof value requires restore_url (the admin baseline would cause the effect first); supply restore, or template {{marker}} so each leg plants a fresh canary")
+	}
+	if hasVerify && expect != "" && !templated && !hasRestore {
+		add(label, SeverityError,
+			"a fixed state effect (expect value with verify_url) requires restore_url; the admin baseline would cause the effect first")
+	}
+	if hasVerify && templated && expect == "" && !hasRestore {
+		add(label, SeverityWarning,
+			"templated function state check has no restore_url: a confirmed effect is left in place and cleanup is unverified")
+	}
+	if !hasVerify && expect != "" &&
+		(strings.Contains(check.URL, expect) || strings.Contains(check.Body, expect)) {
+		add(label, SeverityError,
+			"expect value appears in the recorded request (url/body); a response match would be reflection, not proof")
 	}
 }
 
