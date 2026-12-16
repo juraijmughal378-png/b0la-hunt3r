@@ -96,8 +96,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "storage")) {
+		// Cheap prefilter that cannot hide an executed
+		// spelling: bracket/escaped/entity forms all carry
+		// "torage", a \u escape or an entity reference.
+		if !strings.Contains(body, "torage") &&
+			!strings.Contains(body, `\u`) &&
+			!strings.Contains(body, "&#") {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -151,22 +155,33 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 var (
-	storageOpRe     = regexp.MustCompile(`\b(?:window\s*\.\s*)?(localStorage|sessionStorage)\s*\.\s*(setItem|getItem|removeItem|clear)\s*\(`)
-	dotAssignRe     = regexp.MustCompile(`\b(?:window\s*\.\s*)?(localStorage|sessionStorage)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\+?=`)
-	bracketAssignRe = regexp.MustCompile("\\b(?:window\\s*\\.\\s*)?(localStorage|sessionStorage)\\s*\\[\\s*[\"'`]" +
-		"([^\"'`]{1,128})[\"'`]\\s*\\]\\s*\\+?=")
-	keyLiteralRe = regexp.MustCompile("^\\s*[\"'`]([^\"'`]{0,128})[\"'`]")
+	storageOpRe     = regexp.MustCompile(`(localStorage|sessionStorage)\s*\.\s*(setItem|getItem|removeItem|clear)\s*\(`)
+	dotAssignRe     = regexp.MustCompile(`(localStorage|sessionStorage)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?=|\|\|=|&&=|\+=|=)`)
+	bracketAssignRe = regexp.MustCompile("(localStorage|sessionStorage)\\s*\\[\\s*\x01([0-9]+)\x02\\s*\\]\\s*(\\?\\?=|\\|\\|=|&&=|\\+=|=)")
+	placeholderRe   = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 )
 
-// scan inventories one body. add records one hit.
+// scan inventories one body. add records one hit. Only
+// executable code is scanned (lex.go): writes quoted in
+// comments/strings/regexes/prose are inert, while bracket
+// access, optional chaining, escaped identifiers, literal
+// concatenation in the key and logical assignment are the
+// same write.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	for _, m := range storageOpRe.FindAllStringSubmatchIndex(body, -1) {
-		store := body[m[2]:m[3]]
-		op := body[m[4]:m[5]]
-		key, hasKey := "", false
-		if km := keyLiteralRe.FindStringSubmatch(body[m[1]:]); km != nil {
-			key, hasKey = km[1], true
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, add)
+	}
+}
+
+func scanCode(code string, literals []string, add func(verdict string, loud bool, shape string)) {
+	for _, m := range storageOpRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[0] > 0 && isIdentByte(code[m[0]-1]) {
+			continue // mylocalStorage is a different name
 		}
+		store := code[m[2]:m[3]]
+		op := code[m[4]:m[5]]
+		key, hasKey := literalExpr(code, literals, m[1])
 		category := ""
 		if hasKey {
 			category = keyCategory(key)
@@ -184,11 +199,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		add(VerdictStorageUse, false, shape)
 	}
-	for _, m := range dotAssignRe.FindAllStringSubmatchIndex(body, -1) {
-		if m[1] < len(body) && body[m[1]] == '=' {
-			continue // == / === comparison, not a write
+	for _, m := range dotAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[0] > 0 && isIdentByte(code[m[0]-1]) {
+			continue
 		}
-		store, prop := body[m[2]:m[3]], body[m[4]:m[5]]
+		if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+			continue // == / === / => is not a write
+		}
+		store, prop := code[m[2]:m[3]], code[m[4]:m[5]]
 		if isStorageMember(prop) {
 			continue // method/length assignment, not a key write
 		}
@@ -198,17 +216,62 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(VerdictStorageUse, false, store+":property-write")
 		}
 	}
-	for _, m := range bracketAssignRe.FindAllStringSubmatchIndex(body, -1) {
-		if m[1] < len(body) && body[m[1]] == '=' {
-			continue // == / === comparison, not a write
+	for _, m := range bracketAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[0] > 0 && isIdentByte(code[m[0]-1]) {
+			continue
 		}
-		store, key := body[m[2]:m[3]], body[m[4]:m[5]]
+		if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+			continue
+		}
+		store := code[m[2]:m[3]]
+		key := literalValue(literals, code[m[4]:m[5]])
 		if category := keyCategory(key); category != "" {
 			addSensitive(store, category, add)
 		} else {
 			add(VerdictStorageUse, false, store+":bracket-write")
 		}
 	}
+}
+
+// literalExpr reads a string literal or a concatenation
+// of string literals at or after i in lexed code. A
+// literal glued to a dynamic part is dynamic, not a key.
+func literalExpr(code string, literals []string, i int) (string, bool) {
+	i = skipSpace(code, i)
+	var b strings.Builder
+	for {
+		m := placeholderRe.FindStringSubmatch(code[i:])
+		if m == nil {
+			return "", false
+		}
+		b.WriteString(literalValue(literals, m[1]))
+		i = skipSpace(code, i+len(m[0]))
+		if i < len(code) && code[i] == '+' {
+			next := skipSpace(code, i+1)
+			if placeholderRe.MatchString(code[next:]) {
+				i = next
+				continue
+			}
+			return "", false // dynamic concatenation
+		}
+		if i < len(code) && code[i] != ',' && code[i] != ')' {
+			return "", false
+		}
+		return b.String(), true
+	}
+}
+
+func skipSpace(code string, i int) int {
+	for i < len(code) && (code[i] == ' ' || code[i] == '\t' ||
+		code[i] == '\n' || code[i] == '\r' || code[i] == '\f' || code[i] == '\v') {
+		i++
+	}
+	return i
+}
+
+func isIdentByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 0x80
 }
 
 // addSensitive records a sensitive-shaped key write:
@@ -224,21 +287,124 @@ func addSensitive(store, category string, add func(verdict string, loud bool, sh
 
 // keyCategory classifies a storage key NAME into the
 // token/password/secret category it resembles, or "".
-// The name itself is never recorded.
+// The name itself is never recorded. Matching is by name
+// segment (camel/snake/kebab split) and known compounds,
+// so tokenizer/secretary/passwordless and metadata keys
+// (token_type, jwt_issuer, password_hint) are not
+// sensitive, while accessToken/client_secret/apiKey are.
 func keyCategory(key string) string {
-	k := strings.ToLower(key)
-	switch {
-	case strings.Contains(k, "password") || strings.Contains(k, "passwd"):
-		return "password"
-	case strings.Contains(k, "secret") || strings.Contains(k, "apikey") ||
-		strings.Contains(k, "api-key") || strings.Contains(k, "api_key") ||
-		strings.Contains(k, "credential") || strings.Contains(k, "privatekey") ||
-		strings.Contains(k, "private-key") || strings.Contains(k, "private_key"):
-		return "secret"
-	case strings.Contains(k, "token") || strings.Contains(k, "jwt"):
-		return "token"
+	segments := keySegments(key)
+	if len(segments) == 0 {
+		return ""
+	}
+	if metadataSegments[segments[len(segments)-1]] && len(segments) > 1 {
+		return ""
+	}
+	// Whole-key shapes with no keyword segment.
+	if len(segments) == 1 {
+		switch segments[0] {
+		case "auth", "bearer", "authorization":
+			return "token"
+		}
+	}
+	// Password wins over secret wins over token.
+	for _, category := range []struct {
+		name     string
+		keywords []string
+	}{
+		{"password", []string{"password", "passwd", "pwd"}},
+		{"secret", []string{"secret", "apikey", "privatekey",
+			"credential", "credentials"}},
+		{"token", []string{"token", "jwt"}},
+	} {
+		for _, seg := range segments {
+			for _, kw := range category.keywords {
+				if segmentMatches(seg, kw) {
+					return category.name
+				}
+			}
+		}
 	}
 	return ""
+}
+
+// metadataSegments are trailing name segments that make
+// a key metadata about a credential, not the credential.
+var metadataSegments = map[string]bool{
+	"type": true, "expiry": true, "expires": true,
+	"expiration": true, "issuer": true, "hint": true,
+	"question": true, "count": true, "length": true,
+	"enabled": true, "mode": true, "policy": true,
+	"format": true, "version": true, "url": true,
+	"endpoint": true, "required": true, "strength": true,
+	"visible": true, "visibility": true, "state": true,
+	"name": true, "label": true,
+}
+
+// segmentMatches reports whether one name segment is the
+// keyword, a compound ending in it (accesstoken,
+// clientsecret, userpassword), or the keyword plus a
+// value-ish suffix (tokenvalue, secretkey, passwordhash).
+// Tokenizer, secretary and passwordless match none.
+func segmentMatches(seg, kw string) bool {
+	seg = strings.TrimRight(seg, "0123456789")
+	if seg == kw {
+		return true
+	}
+	if strings.HasSuffix(seg, kw) && len(seg) > len(kw) {
+		return true
+	}
+	if strings.HasPrefix(seg, kw) {
+		switch seg[len(kw):] {
+		case "value", "key", "hash", "code", "data", "string", "text":
+			return true
+		}
+	}
+	return false
+}
+
+// keySegments splits a key name on non-alphanumerics and
+// camel-case transitions, lower-cased. Adjacent
+// api/private + key segments fuse into apikey/privatekey.
+func keySegments(key string) []string {
+	var segments []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			segments = append(segments, strings.ToLower(cur.String()))
+			cur.Reset()
+		}
+	}
+	runes := []rune(key)
+	for i, r := range runes {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9') {
+			flush()
+			continue
+		}
+		if r >= 'A' && r <= 'Z' && cur.Len() > 0 {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) &&
+				runes[i+1] >= 'a' && runes[i+1] <= 'z'
+			if prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9' ||
+				(prev >= 'A' && prev <= 'Z' && nextLower) {
+				flush()
+			}
+		}
+		cur.WriteRune(r)
+	}
+	flush()
+	fused := segments[:0]
+	for i := 0; i < len(segments); i++ {
+		if (segments[i] == "api" || segments[i] == "private") &&
+			i+1 < len(segments) && segments[i+1] == "key" {
+			fused = append(fused, segments[i]+"key")
+			i++
+			continue
+		}
+		fused = append(fused, segments[i])
+	}
+	return fused
 }
 
 func isStorageMember(prop string) bool {

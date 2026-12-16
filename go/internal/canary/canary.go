@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -134,7 +135,7 @@ func (c Canary) OwnedObject() models.OwnedObject {
 // Registry holds every canary planted in a run, keyed by
 // marker. It is the oracle's ground truth for "whose
 // marker is this?" and the cleanup list for teardown.
-// Safe for concurrent use.
+// Safe for concurrent use. The zero value is ready to use.
 type Registry struct {
 	mu       sync.RWMutex
 	byMarker map[string]Canary
@@ -155,14 +156,35 @@ func (r *Registry) Register(c Canary) error {
 	if !Valid(c.Marker) {
 		return fmt.Errorf("%w: %q", ErrInvalidMarker, Hash(c.Marker))
 	}
-	if strings.TrimSpace(c.OwnerLabel) == "" {
+	// Normalise the owner label so padding cannot split one
+	// owner into two, and refuse control characters, which
+	// have no place in an identity label and would inject
+	// lines into reports/logs that print it.
+	c.OwnerLabel = strings.TrimSpace(c.OwnerLabel)
+	if c.OwnerLabel == "" {
 		return errors.New("canary owner label is required")
+	}
+	for _, ch := range c.OwnerLabel {
+		if unicode.IsControl(ch) {
+			return errors.New("canary owner label contains a control character")
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if prev, ok := r.byMarker[c.Marker]; ok && prev.OwnerLabel != c.OwnerLabel {
-		return fmt.Errorf("canary %s already registered to %q, cannot reassign to %q",
-			Hash(c.Marker), prev.OwnerLabel, c.OwnerLabel)
+	if r.byMarker == nil {
+		r.byMarker = map[string]Canary{}
+	}
+	if prev, ok := r.byMarker[c.Marker]; ok {
+		if prev.OwnerLabel != c.OwnerLabel {
+			return fmt.Errorf("canary %s already registered to %q, cannot reassign to %q",
+				Hash(c.Marker), prev.OwnerLabel, c.OwnerLabel)
+		}
+		// Re-registering the bare mint record must not erase
+		// the planted object binding: the cleanup list is
+		// built from it, and losing it strands the object.
+		if c.ObjectID == "" && c.SourceEndpoint == "" {
+			c.ObjectID, c.SourceEndpoint = prev.ObjectID, prev.SourceEndpoint
+		}
 	}
 	r.byMarker[c.Marker] = c
 	return nil
@@ -177,7 +199,7 @@ func (r *Registry) MintFor(ownerLabel string) (Canary, error) {
 	if err != nil {
 		return Canary{}, err
 	}
-	c := Canary{Marker: marker, OwnerLabel: ownerLabel}
+	c := Canary{Marker: marker, OwnerLabel: strings.TrimSpace(ownerLabel)}
 	if err := r.Register(c); err != nil {
 		return Canary{}, err
 	}
@@ -204,6 +226,7 @@ func (r *Registry) Lookup(marker string) (Canary, bool) {
 // ForOwner returns every canary owned by ownerLabel,
 // sorted by marker for determinism.
 func (r *Registry) ForOwner(ownerLabel string) []Canary {
+	ownerLabel = strings.TrimSpace(ownerLabel)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []Canary

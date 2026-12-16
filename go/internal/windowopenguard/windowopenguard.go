@@ -64,8 +64,126 @@ const (
 // maxBodyScan bounds the body scanned per response.
 const maxBodyScan = 256 * 1024
 
+// JavaScript identifiers are case-sensitive: WINDOW.open
+// and window.Open are not window.open.
 var callRe = regexp.MustCompile(
-	`(?i)\b(?:window|self|globalThis)\s*\.\s*open\s*\(`)
+	`\b(?:window|self|globalThis|top|parent)\s*(?:\.\s*open|\[\s*["']open["']\s*\])\s*\(`)
+
+// precededByMember reports whether the match at start is
+// a member of some other object (foo.window.open,
+// $window.open) rather than the window object.
+func precededByMember(body string, start int) bool {
+	for start > 0 && (body[start-1] == ' ' || body[start-1] == '\t') {
+		start--
+	}
+	if start == 0 {
+		return false
+	}
+	c := body[start-1]
+	return c == '.' || c == '$' || c == '_' ||
+		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+		('0' <= c && c <= '9') || c >= 0x80
+}
+
+// decodeIdentifierEscapes decodes \uXXXX identifier
+// escapes outside string literals, so \u0077indow.open
+// scans as the call a JS engine runs. Comments and
+// strings are otherwise preserved (matches inside them
+// are documented as counted).
+func decodeIdentifierEscapes(body string) string {
+	if !strings.Contains(body, "\\u") {
+		return body
+	}
+	var b strings.Builder
+	b.Grow(len(body))
+	i := 0
+	for i < len(body) {
+		c := body[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			quote := c
+			b.WriteByte(c)
+			i++
+			for i < len(body) {
+				b.WriteByte(body[i])
+				if body[i] == '\\' && i+1 < len(body) {
+					b.WriteByte(body[i+1])
+					i += 2
+					continue
+				}
+				if body[i] == quote {
+					i++
+					break
+				}
+				if quote != '`' && body[i] == '\n' {
+					i++
+					break
+				}
+				i++
+			}
+		case c == '\\' && i+1 < len(body) && body[i+1] == 'u':
+			if r, n, ok := decodeUnicodeEscape(body[i:]); ok &&
+				(r == '$' || r == '_' || r >= 0x80 ||
+					('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+					('0' <= r && r <= '9')) {
+				b.WriteRune(r)
+				i += n
+			} else {
+				b.WriteByte(c)
+				i++
+			}
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+func decodeUnicodeEscape(s string) (rune, int, bool) {
+	if len(s) >= 6 && s[2] != '{' {
+		v := 0
+		for _, c := range s[2:6] {
+			d, ok := hexDigit(byte(c))
+			if !ok {
+				return 0, 0, false
+			}
+			v = v*16 + d
+		}
+		return rune(v), 6, true
+	}
+	if len(s) >= 5 && s[2] == '{' {
+		end := strings.IndexByte(s, '}')
+		if end < 0 || end > 10 {
+			return 0, 0, false
+		}
+		v := 0
+		for _, c := range s[3:end] {
+			d, ok := hexDigit(byte(c))
+			if !ok {
+				return 0, 0, false
+			}
+			v = v*16 + d
+		}
+		if v > 0x10FFFF {
+			return 0, 0, false
+		}
+		return rune(v), end + 1, true
+	}
+	return 0, 0, false
+}
+
+func hexDigit(c byte) (int, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0'), true
+	case 'a' <= c && c <= 'f':
+		return int(c-'a') + 10, true
+	case 'A' <= c && c <= 'F':
+		return int(c-'A') + 10, true
+	}
+	return 0, false
+}
 
 // Entry is one aggregated windowopenguard signal. Shapes
 // carries category only — never URLs or hosts.
@@ -152,11 +270,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "open") {
-			continue
-		}
+		body = decodeIdentifierEscapes(body)
 		template := templateOf(ex.URL)
 		for _, loc := range callRe.FindAllStringIndex(body, -1) {
+			if precededByMember(body, loc[0]) {
+				continue
+			}
 			args, ok := splitArgs(body[loc[1]:])
 			if !ok {
 				continue // unbalanced: not a readable call
@@ -191,7 +310,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // splitArgs splits a call argument list starting just
 // after "(", respecting quotes and nesting. ok is false
 // when no closing paren is found.
+// maxArgScan bounds one call's argument window, so a
+// body full of unbalanced calls cannot make the scan
+// quadratic.
+const maxArgScan = 8192
+
 func splitArgs(rest string) ([]string, bool) {
+	if len(rest) > maxArgScan {
+		rest = rest[:maxArgScan]
+	}
 	args := []string{}
 	depth := 0
 	var quote byte
@@ -234,25 +361,106 @@ func splitArgs(rest string) ([]string, bool) {
 }
 
 // literalArg returns the string value of a quoted
-// literal argument; ok is false for expressions and for
-// template literals carrying ${} interpolation.
+// literal argument, decoding JS escapes. ok is false for
+// expressions (including literal concatenation and
+// template literals carrying ${} interpolation). A
+// comment before the literal does not make it dynamic.
 func literalArg(arg string) (string, bool) {
-	s := strings.TrimSpace(arg)
-	if len(s) < 2 {
+	s := stripArgComments(arg)
+	if s == "" {
 		return "", false
 	}
-	q := s[0]
-	if q != '\'' && q != '"' && q != '`' {
+	value, rest, ok := parseStringLiteral(s)
+	if !ok || stripArgComments(rest) != "" {
 		return "", false
 	}
-	if s[len(s)-1] != q {
-		return "", false
+	return value, true
+}
+
+// stripArgComments removes whitespace and JS comments
+// around an argument.
+func stripArgComments(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		switch {
+		case strings.HasPrefix(s, "/*"):
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				return s
+			}
+			s = s[2+end+2:]
+		case strings.HasPrefix(s, "//"):
+			end := strings.IndexByte(s, '\n')
+			if end < 0 {
+				return ""
+			}
+			s = s[end+1:]
+		default:
+			return s
+		}
 	}
-	inner := s[1 : len(s)-1]
-	if q == '`' && strings.Contains(inner, "${") {
-		return "", false
+}
+
+// parseStringLiteral reads one JS string literal at the
+// start of s, returning its decoded value and the rest.
+func parseStringLiteral(s string) (string, string, bool) {
+	if s == "" || (s[0] != '\'' && s[0] != '"' && s[0] != '`') {
+		return "", s, false
 	}
-	return inner, true
+	quote := s[0]
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == quote {
+			return b.String(), s[i+1:], true
+		}
+		if quote == '`' && c == '$' && i+1 < len(s) && s[i+1] == '{' {
+			return "", s, false
+		}
+		if quote != '`' && c == '\n' {
+			return "", s, false
+		}
+		if c == '\\' && i+1 < len(s) {
+			n := s[i+1]
+			switch {
+			case n == 'n':
+				b.WriteByte('\n')
+				i++
+			case n == 'r':
+				b.WriteByte('\r')
+				i++
+			case n == 't':
+				b.WriteByte('\t')
+				i++
+			case n == '\n' || n == '\r':
+				i++
+			case n == 'u':
+				if r, used, ok := decodeUnicodeEscape(s[i:]); ok {
+					b.WriteRune(r)
+					i += used - 1
+				} else {
+					b.WriteByte(n)
+					i++
+				}
+			case n == 'x' && i+3 < len(s):
+				hi, ok1 := hexDigit(s[i+2])
+				lo, ok2 := hexDigit(s[i+3])
+				if ok1 && ok2 {
+					b.WriteByte(byte(hi*16 + lo))
+					i += 3
+				} else {
+					b.WriteByte(n)
+					i++
+				}
+			default:
+				b.WriteByte(n)
+				i++
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return "", s, false
 }
 
 // classifyCall judges one window.open call's arguments.
@@ -274,17 +482,20 @@ func classifyCall(page *url.URL, args []string) (string, bool, string) {
 		hasFeature(features, "noreferrer")
 	explicitOpener := hasFeature(features, "opener") && !protected
 
-	trimmed := strings.TrimSpace(rawURL)
+	trimmed := cleanURLLiteral(rawURL)
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "javascript:") {
 		return VerdictJavaScriptURL, true, "javascript-url"
 	}
 	if len(args) > 1 {
 		if target, ok := literalArg(args[1]); ok {
-			switch strings.ToLower(strings.TrimSpace(target)) {
+			// Browsing-context keywords match exactly
+			// (case-insensitively): "_self " with a
+			// trailing space is a named context.
+			switch strings.ToLower(target) {
 			case "_self", "_parent", "_top":
 				return VerdictSameWindow, false,
-					"target:" + strings.ToLower(strings.TrimSpace(target))
+					"target:" + strings.ToLower(target)
 			}
 		}
 	}
@@ -345,7 +556,7 @@ func originRelation(page *url.URL, raw string) string {
 		// Protocol-relative inherits the page scheme,
 		// and its port when none is named.
 		if strings.EqualFold(page.Hostname(), u.Hostname()) &&
-			(u.Port() == "" || u.Port() == effectivePort(page)) {
+			(u.Port() == "" || effectivePort(u) == effectivePort(page)) {
 			return "same"
 		}
 		return "cross"
@@ -356,9 +567,34 @@ func originRelation(page *url.URL, raw string) string {
 	}
 }
 
+// cleanURLLiteral applies browser URL cleanup: tab/LF/CR
+// removed anywhere, leading/trailing C0 controls and
+// space stripped (NBSP stays), and backslash authorities
+// read as slashes for special schemes.
+func cleanURLLiteral(raw string) string {
+	cleaned := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		Replace(strings.TrimFunc(raw, func(r rune) bool { return r <= ' ' }))
+	lower := strings.ToLower(cleaned)
+	if strings.HasPrefix(lower, "https:") || strings.HasPrefix(lower, "http:") {
+		return strings.ReplaceAll(cleaned, "\\", "/")
+	}
+	if len(cleaned) >= 2 && (cleaned[0] == '/' || cleaned[0] == '\\') &&
+		(cleaned[1] == '/' || cleaned[1] == '\\') {
+		return "//" + strings.ReplaceAll(cleaned[2:], "\\", "/")
+	}
+	if strings.HasPrefix(cleaned, "\\") {
+		return "/" + cleaned[1:]
+	}
+	return cleaned
+}
+
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
-		return p
+		normalized := strings.TrimLeft(p, "0")
+		if normalized == "" {
+			normalized = "0"
+		}
+		return normalized
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https", "wss":

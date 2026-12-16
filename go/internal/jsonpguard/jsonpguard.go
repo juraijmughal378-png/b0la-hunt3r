@@ -76,7 +76,12 @@ var sensitiveSegments = map[string]bool{
 
 // callbackNameRe is the identifier shape a reflected
 // JSONP callback must have to count as a call shape.
-var callbackNameRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$.]*$`)
+// Unicode identifiers are valid JS callback names
+// (café); dot segments must each be an identifier, so
+// cb1. and cb1..x are not call shapes (hardening
+// 2026-12-16).
+var callbackNameRe = regexp.MustCompile(
+	`^[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*$`)
 
 // Entry is one aggregated jsonpguard signal.
 type Entry struct {
@@ -165,10 +170,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		ct, _ := models.HeaderValue(ex.ResponseHeaders, "content-type")
-		ct = strings.ToLower(ct)
-		jsCT := strings.Contains(ct, "javascript") ||
-			strings.Contains(ct, "ecmascript")
-		jsonCT := strings.Contains(ct, "json")
+		// The media-type essence decides: a parameter
+		// mentioning javascript/html/json, text/htmlx or
+		// application/jsonp must not invent a verdict
+		// (hardening 2026-12-16).
+		essence, _, _ := strings.Cut(ct, ";")
+		essence = strings.ToLower(strings.TrimSpace(essence))
+		jsCT := essence == "text/javascript" ||
+			essence == "application/javascript" ||
+			essence == "text/ecmascript" ||
+			essence == "application/ecmascript" ||
+			essence == "application/x-javascript" ||
+			essence == "text/x-javascript"
+		jsonCT := essence == "application/json" ||
+			essence == "text/json" ||
+			strings.HasSuffix(essence, "+json")
+		htmlCT := essence == "text/html"
 
 		reflected := false
 		for _, p := range params {
@@ -179,7 +196,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		for _, p := range params {
 			switch {
-			case strings.Contains(ct, "text/html"):
+			case htmlCT:
 				// Panel 2026-12-13: callback answered
 				// as HTML executes as a page.
 				add(ex, template, VerdictCallbackHTML, true, p.name)
@@ -266,44 +283,72 @@ func callbackParamsOf(u *url.URL) []callbackParam {
 }
 
 // reflectsCallback reports whether the body starts with
-// a call to the callback value (allowing a leading
-// /**/ guard and whitespace).
+// a call to the callback value, allowing the guard shapes
+// servers actually emit: repeated /**/ comments, leading
+// semicolons, a BOM, whitespace, and a comment between the
+// name and the opening parenthesis (hardening 2026-12-16).
 func reflectsCallback(body, value string) bool {
 	if !callbackNameRe.MatchString(value) {
 		return false
 	}
-	trimmed := strings.TrimSpace(body)
-	trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "/**/"))
+	trimmed := stripCallGuards(body)
 	if !strings.HasPrefix(trimmed, value) {
 		return false
 	}
-	rest := strings.TrimSpace(trimmed[len(value):])
+	rest := stripCallGuards(trimmed[len(value):])
 	return strings.HasPrefix(rest, "(")
+}
+
+// stripCallGuards removes leading whitespace, BOMs, guard
+// comments and semicolons in any mixture.
+func stripCallGuards(s string) string {
+	for {
+		s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
+		switch {
+		case strings.HasPrefix(s, "/**/"):
+			s = s[len("/**/"):]
+		case strings.HasPrefix(s, ";"):
+			s = s[1:]
+		default:
+			return s
+		}
+	}
 }
 
 // looksJSON reports whether the body starts as a JSON
 // object or array (used when no content-type was
 // captured).
 func looksJSON(body string) bool {
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	return strings.HasPrefix(trimmed, "{") ||
 		strings.HasPrefix(trimmed, "[")
 }
 
 // pathSensitive matches whole segments, or
-// hyphen/underscore sub-segments, against the sensitive
-// set; "me" matches only as a whole segment.
+// hyphen/underscore/dot sub-segments, against the sensitive
+// set; "me" matches only as a whole segment or behind a
+// format suffix (me.json). A format suffix or matrix
+// parameter does not rename the resource: account.json and
+// account;jsessionid=... are still the account resource
+// (hardening 2026-12-16).
 func pathSensitive(path string) bool {
 	for _, seg := range strings.Split(path, "/") {
 		seg = strings.ToLower(seg)
-		if seg == "me" || sensitiveSegments[seg] {
-			return true
-		}
-		for _, sub := range strings.FieldsFunc(seg, func(r rune) bool {
-			return r == '-' || r == '_'
-		}) {
-			if sensitiveSegments[sub] {
+		seg, _, _ = strings.Cut(seg, ";")
+		parts := strings.Split(seg, ".")
+		for i, part := range parts {
+			if part == "me" && i == 0 {
 				return true
+			}
+			if sensitiveSegments[part] {
+				return true
+			}
+			for _, sub := range strings.FieldsFunc(part, func(r rune) bool {
+				return r == '-' || r == '_'
+			}) {
+				if sensitiveSegments[sub] {
+					return true
+				}
 			}
 		}
 	}

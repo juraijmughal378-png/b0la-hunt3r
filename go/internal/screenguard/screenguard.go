@@ -1,5 +1,5 @@
 // Package screenguard inventories Fullscreen shapes in recorded
-// HTML/JS bodies: requestFullscreen.
+// HTML/JS bodies: requestFullscreen and friends.
 //
 // Why it matters: Fullscreen is the classic credential-phishing stage prop —
 // a fake browser chrome inside a fullscreen page harvests
@@ -11,8 +11,12 @@
 //     a page served over http:// (loopback hosts
 //     excluded — browsers treat them as secure
 //     contexts). The category shape is preserved.
-//   - screenguard_request (quiet): requestFullscreen shape.
-//   - screenguard_exit (quiet): exitFullscreen shape.
+//   - screenguard_request (quiet): element requestFullscreen
+//     shape, vendor prefixes included.
+//   - screenguard_exit (quiet): document exitFullscreen shape,
+//     vendor prefixes included.
+//   - screenguard_change_event (quiet): fullscreenchange
+//     listener or handler shape.
 //
 // Category shapes are recorded; argument values, URLs
 // and every other detail never are. Signals, not
@@ -22,9 +26,11 @@ package screenguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -34,6 +40,7 @@ const (
 	VerdictInsecureContext = "screenguard_insecure_context"
 	VerdictRequest         = "screenguard_request"
 	VerdictExit            = "screenguard_exit"
+	VerdictChangeEvent     = "screenguard_change_event"
 )
 
 // maxBodyScan bounds the body scanned per response.
@@ -64,7 +71,7 @@ func (e Entry) Detail() string {
 		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 }
 
-// Analyze inventories Fullscreen shapes in served responses,
+// Analyze inventories Vibration shapes in served responses,
 // loud first, then method, template and verdict.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
@@ -82,19 +89,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "fullscreen")) {
-			continue
-		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-		insecure := strings.EqualFold(page.Scheme, "http") &&
-			!isLoopbackHost(page.Hostname())
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -107,21 +108,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
 			}
 		}
-		for _, p := range patterns {
-			for range p.re.FindAllStringIndex(body, -1) {
-				if insecure {
-					add(VerdictInsecureContext, true, p.shape)
-				} else {
-					add(p.verdict, p.loud, p.shape)
-				}
-			}
-		}
+		scan(body, page, add)
 	}
 	out := []Entry{}
 	for _, g := range groups {
@@ -145,26 +138,237 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-type pattern struct {
-	re      *regexp.Regexp
-	verdict string
-	shape   string
-	loud    bool
+var (
+	// screenReqRe needs an element receiver: a bare
+	// requestFullscreen() is not a global and throws.
+	screenReqRe = regexp.MustCompile(
+		`\.\s*(requestFullscreen|webkitRequestFullscreen|webkitRequestFullScreen|mozRequestFullScreen|msRequestFullscreen)\s*\(`)
+	// screenExitRe needs the document: el.exitFullscreen
+	// is not the API, and foo.document stays inert via
+	// the boundary check.
+	screenExitRe = regexp.MustCompile(globalQualifier +
+		`document\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)\s*\(`)
+	screenEventRe = regexp.MustCompile(globalQualifier +
+		`(?:document\s*\.\s*)?addEventListener\s*\(\s*` +
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
+	screenHandlerRe = regexp.MustCompile(globalQualifier +
+		`(?:document\s*\.\s*)?on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
+	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+)
+
+// scan inventories one body: executable snippets only,
+// lexed so quoted or commented code is inert.
+func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	insecure := strings.EqualFold(page.Scheme, "http") &&
+		!isLoopbackHost(page.Hostname())
+	emit := func(verdict, shape string) {
+		if insecure {
+			add(VerdictInsecureContext, true, shape)
+		} else {
+			add(verdict, false, shape)
+		}
+	}
+	emitEvent := func(name string) {
+		switch name {
+		case "fullscreenchange", "webkitfullscreenchange",
+			"mozfullscreenchange", "MSFullscreenChange":
+			emit(VerdictChangeEvent, name)
+		}
+	}
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		for _, m := range screenReqRe.FindAllStringSubmatchIndex(code, -1) {
+			emit(VerdictRequest, code[m[2]:m[3]])
+		}
+		for _, m := range screenExitRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emit(VerdictExit, code[m[2]:m[3]])
+			}
+		}
+		for _, m := range screenEventRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "+") {
+				continue
+			}
+			name := ""
+			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
+				name += literalValue(literals, p[1])
+			}
+			emitEvent(name)
+		}
+		for _, m := range screenHandlerRe.FindAllStringSubmatchIndex(code, -1) {
+			if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+				continue
+			}
+			if boundaryBefore(code, m[0]) {
+				emitEvent(code[m[2]:m[3]])
+			}
+		}
+	}
 }
 
-var patterns = []pattern{
-	{regexp.MustCompile(`\.\s*requestFullscreen\s*\(`), VerdictRequest, "requestFullscreen", false},
-	{regexp.MustCompile(`\bdocument\s*(?:\?\.|\.)\s*exitFullscreen\s*\(`), VerdictExit, "exitFullscreen", false},
+// globalQualifier is an optional global-object qualifier
+// (window., globalThis. or self.); bracket access is
+// normalised to dot form by lexJS before matching.
+const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+
+// boundaryBefore reports whether a match at i is not glued
+// to a preceding identifier character or dot, so lookalike
+// identifiers and member expressions (foo.Name) stay inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
+// boundaryAfter reports whether a match ending at i is not
+// glued to a following identifier character or dot, so
+// Name2 and Name.member stay inert while a bare
+// construction without parentheses still counts.
+func boundaryAfter(code string, i int) bool {
+	if i >= len(code) {
+		return true
+	}
+	c := code[i]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		c >= '0' && c <= '9' ||
+		c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z'
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel trims an identity label and drops
+// control characters, so padded spellings of one
+// identity aggregate together and a label cannot
+// inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost reports whether the host is one
+// browsers treat as a secure context even over http:
+// localhost and *.localhost (trailing dot included),
+// any loopback IP (the whole 127/8 range, ::1 in any
+// spelling), and inet_aton spellings of 127/8
+// (127.1, 0x7f000001, 2130706433) with browser
+// bounds on each part. A public name that merely
+// resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return isAtonLoopback(host)
+}
+
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		// Non-final parts are single bytes; the final
+		// part fills the remaining bytes.
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return false
+		}
+		values[i] = n
+	}
+	if len(parts) == 1 {
+		return values[0]>>24 == 127
+	}
+	return values[0] == 127
 }
 
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -176,6 +380,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

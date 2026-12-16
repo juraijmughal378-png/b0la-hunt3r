@@ -31,6 +31,7 @@ package dirlisting
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -49,15 +50,142 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	titleIndexRe   = regexp.MustCompile(`(?is)<title>\s*Index of /`)
-	headingIndexRe = regexp.MustCompile(`(?is)<h1[^>]*>\s*Index of /`)
 	indexOfRe      = regexp.MustCompile(`(?i)\bIndex of /`)
 	apacheFooterRe = regexp.MustCompile(`(?i)Apache Server at`)
 	lastModifiedRe = regexp.MustCompile(`(?i)Last modified`)
-	nginxParentRe  = regexp.MustCompile(`(?is)<a\s+href="\.\./">\.\./</a>`)
-	parentLinkRe   = regexp.MustCompile(`(?is)<a\s+href="\.\.?/?"[^>]*>\s*Parent Directory\s*</a>`)
-	anchorRe       = regexp.MustCompile(`(?is)<a\s+href="[^"]+"`)
+	tagStripRe     = regexp.MustCompile(`(?s)<[^>]*>`)
 )
+
+// innerText renders element content as text: nested tags
+// stripped, entities decoded, whitespace (incl. NBSP)
+// collapsed.
+func innerText(content string) string {
+	text := html.UnescapeString(tagStripRe.ReplaceAllString(content, " "))
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// listingTitle reports whether title/h1 text is a known
+// autoindex heading: Apache/nginx "Index of /…", Python
+// http.server / Tomcat "Directory listing for /…".
+func listingTitle(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.HasPrefix(lower, "index of /") ||
+		strings.HasPrefix(lower, "directory listing for /")
+}
+
+type anchor struct{ href, text string }
+
+// pageShape is the structural view of one body.
+type pageShape struct {
+	titleMarkers []string // title/h1 autoindex headings
+	anchors      []anchor
+	visible      string // text outside inert elements
+}
+
+func shapeOf(body string) pageShape {
+	var shape pageShape
+	scanTags(body, func(tag htmlTag) {
+		switch tag.name {
+		case "title":
+			if listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, "title-index-of")
+			}
+		case "h1":
+			if listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, "h1-index-of")
+			}
+		case "a":
+			if href, ok := tag.attrs["href"]; ok {
+				shape.anchors = append(shape.anchors,
+					anchor{href: strings.TrimSpace(href), text: innerText(tag.content)})
+			}
+		}
+	})
+	shape.visible = visibleText(body)
+	return shape
+}
+
+// visibleText collects text nodes outside comments,
+// template content and raw-text elements (script, style,
+// textarea, title, …), entity-decoded.
+func visibleText(body string) string {
+	lower := strings.ToLower(body)
+	var out strings.Builder
+	templateDepth := 0
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			if templateDepth == 0 {
+				out.WriteString(body[i:])
+			}
+			break
+		}
+		if templateDepth == 0 {
+			out.WriteString(body[i : i+j])
+			out.WriteByte(' ')
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
+				i += gt + 1
+			} else {
+				break
+			}
+			continue
+		}
+		name := lower[start:k]
+		_, end := parseTagAttrs(body, k)
+		if end < 0 {
+			break
+		}
+		i = end
+		if closing {
+			if name == "template" && templateDepth > 0 {
+				templateDepth--
+			}
+			continue
+		}
+		if name == "plaintext" {
+			break
+		}
+		if rawTextElements[name] {
+			close := rawTextClose(lower, name, i)
+			if close < 0 {
+				i = len(body)
+			} else {
+				gt := strings.IndexByte(body[close:], '>')
+				if gt < 0 {
+					i = len(body)
+				} else {
+					i = close + gt + 1
+				}
+			}
+			continue
+		}
+		if name == "template" {
+			templateDepth++
+		}
+	}
+	return html.UnescapeString(out.String())
+}
 
 // Entry is one aggregated dirlisting signal.
 type Entry struct {
@@ -120,15 +248,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
+		body := ex.ResponseBody
+		if len(body) > maxBodyScan {
+			body = body[:maxBodyScan]
+		}
 		if ex.Status == 403 {
 			// Panel 2026-12-13: a refusal whose body
 			// still carries listing markers proves
 			// autoindex is enabled behind the block.
-			body := ex.ResponseBody
-			if len(body) > maxBodyScan {
-				body = body[:maxBodyScan]
-			}
-			if titleIndexRe.MatchString(body) || headingIndexRe.MatchString(body) {
+			// Narrow: title/h1 headings only.
+			if len(shapeOf(body).titleMarkers) > 0 {
 				add(ex, templateOf(ex.URL), VerdictBlocked,
 					[]string{"index-of-in-403-body"})
 			}
@@ -137,26 +266,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		body := ex.ResponseBody
-		if len(body) > maxBodyScan {
-			body = body[:maxBodyScan]
-		}
 		template := templateOf(ex.URL)
+		shape := shapeOf(body)
 
-		var strong []string
-		if titleIndexRe.MatchString(body) {
-			strong = append(strong, "title-index-of")
-		}
-		if headingIndexRe.MatchString(body) {
-			strong = append(strong, "h1-index-of")
-		}
-		if indexOfRe.MatchString(body) && apacheFooterRe.MatchString(body) {
+		strong := append([]string{}, shape.titleMarkers...)
+		if indexOfRe.MatchString(shape.visible) && apacheFooterRe.MatchString(shape.visible) {
 			strong = append(strong, "apache-footer")
 		}
-		if indexOfRe.MatchString(body) && lastModifiedRe.MatchString(body) {
+		if indexOfRe.MatchString(shape.visible) && lastModifiedRe.MatchString(shape.visible) {
 			strong = append(strong, "last-modified-table")
 		}
-		if nginxParentRe.MatchString(body) && lastModifiedRe.MatchString(body) {
+		nginxParent := false
+		parentLink := false
+		for _, a := range shape.anchors {
+			if a.href == "../" && a.text == "../" {
+				nginxParent = true
+			}
+			if (a.href == "../" || a.href == ".." || a.href == "./" || a.href == ".") &&
+				strings.EqualFold(a.text, "Parent Directory") {
+				parentLink = true
+			}
+		}
+		if nginxParent && lastModifiedRe.MatchString(shape.visible) {
 			strong = append(strong, "nginx-autoindex")
 		}
 		if len(strong) > 0 {
@@ -165,13 +296,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		// Weaker shape: Parent Directory link plus at
 		// least two further links (the listed files).
-		if parentLinkRe.MatchString(body) &&
-			len(anchorRe.FindAllString(body, -1)) >= 3 {
+		if parentLink && len(shape.anchors) >= 3 {
 			add(ex, template, VerdictParentLink,
 				[]string{"parent-directory-link", "file-listing-links"})
 		}
 	}
-
 	out := []Entry{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
