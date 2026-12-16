@@ -9,7 +9,7 @@ import (
 // Sorting contract: loud first, then method, template,
 // verdict — exercised with several groups at once.
 func TestSortingContract(t *testing.T) {
-	body := `<script>r.scan()</script>`
+	body := `<script>ndef.scan()</script>`
 	mk := func(method, url string) models.Exchange {
 		return models.Exchange{IdentityLabel: "alice", Method: method, Status: 200, URL: url, ResponseBody: body}
 	}

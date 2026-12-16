@@ -236,7 +236,7 @@ func TestCoverageConcatenatedAndSpacedSources(t *testing.T) {
 	}
 }
 
-func TestCoverageCookieBeatsLocationAndFarSourceMissed(t *testing.T) {
+func TestCoverageCookieBeatsLocationAndFarSourceSeen(t *testing.T) {
 	// Both sources in one call: cookie category wins.
 	entries := Analyze([]models.Exchange{
 		page("https://app.example.test/share",
@@ -246,14 +246,15 @@ func TestCoverageCookieBeatsLocationAndFarSourceMissed(t *testing.T) {
 		entries[0].Shapes[0] != "clipboard:writeText:cookie-source" {
 		t.Fatalf("entries = %+v", entries)
 	}
-	// A source beyond the argument window is not seen:
-	// the write stays quiet (documented scan bound).
-	far := `navigator.clipboard.writeText(` +
-		strings.Repeat("x", maxArgScan+10) + `document.cookie);`
+	// Hardening wave 7: the whole balanced argument list
+	// is inspected, so a far source is seen (the old
+	// 300-byte window pin is corrected).
+	far := `navigator.clipboard.writeText("` +
+		strings.Repeat("x", 400) + `" + document.cookie);`
 	entries = Analyze([]models.Exchange{
 		page("https://app.example.test/share", far),
 	})
-	if len(entries) != 1 || entries[0].Verdict != VerdictWrite {
+	if len(entries) != 1 || entries[0].Verdict != VerdictWriteSensitiveSource {
 		t.Fatalf("entries = %+v", entries)
 	}
 }

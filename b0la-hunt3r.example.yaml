@@ -7,6 +7,11 @@
 # Register both accounts in the labs (see labs/README.md) and paste each
 # account's session material below — either auth_headers (e.g. a Bearer
 # token) or cookies, whichever the target uses.
+#
+# Optional: declare what each account is with `role: admin|user|anonymous`.
+# Absent means user and is never enforced; when declared, verify-action and
+# matrix function checks refuse before traffic if the admin identity is not
+# role admin or the low-privilege identity is. Unknown roles fail to load.
 
 identities:
   - label: alice

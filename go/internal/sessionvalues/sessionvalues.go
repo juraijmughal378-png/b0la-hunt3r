@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -51,14 +52,27 @@ var sessionExactNames = map[string]bool{
 	"formtoken":                true,
 	"sessiontoken":             true,
 	"anticsrf":                 true,
+	"antiforgerytoken":         true,
+	"viewstate":                true,
+	"eventvalidation":          true,
+	"formkey":                  true,
+	"synchronizertoken":        true,
 	"onetimepasswordtoken":     true,
 }
 
-var (
-	tagRe      = regexp.MustCompile(`(?i)<(?:input|meta)\b[^>]*>`)
-	attrRe     = regexp.MustCompile(`([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)
-)
+var nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)
+
+// maxSessionValueLen bounds a learned value: session
+// tokens are short; an oversized field is page content,
+// not a token to replay into other requests.
+const maxSessionValueLen = 16384
+
+// learnableValue reports whether an extracted value may
+// be learned: non-empty (an empty placeholder filled by
+// script must never overwrite a real token) and bounded.
+func learnableValue(value string) bool {
+	return value != "" && len(value) <= maxSessionValueLen
+}
 
 // normaliseName lowercases a field name and strips
 // non-alphanumerics.
@@ -144,7 +158,7 @@ func extractFromJSON(value any, found *foundSet, depth int) {
 		for _, key := range v.Keys {
 			item := v.Values[key]
 			if IsSessionField(key) {
-				if text, ok := scalarToStr(item); ok {
+				if text, ok := scalarToStr(item); ok && learnableValue(text) {
 					found.set(normaliseName(key), key, text)
 				}
 			}
@@ -163,36 +177,35 @@ func extractFromJSON(value any, found *foundSet, depth int) {
 
 // extractFromHTML harvests <input> and <meta> tags whose name is a
 // session field. Inputs contribute their `value`, meta tags their
-// `content` (the `csrf-token` meta convention).
+// `content` (the `csrf-token` meta convention). Only real
+// elements count (see htmlscan.go): comments, templates,
+// script strings and title/data-* lookalikes are inert,
+// duplicate attributes keep the first value, and values
+// are entity-decoded as a browser reads them.
 func extractFromHTML(body string, found *foundSet) {
-	for _, tag := range tagRe.FindAllString(body, -1) {
-		attrs := make(map[string]string)
-		for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
-			val := m[2]
-			if val == "" {
-				val = m[3]
-			}
-			attrs[strings.ToLower(m[1])] = val
+	scanTags(body, func(tag htmlTag) {
+		if tag.name != "input" && tag.name != "meta" {
+			return
 		}
-		name, ok := attrs["name"]
-		if !ok || name == "" || !IsSessionField(name) {
-			continue
+		name := tag.attrs["name"]
+		if name == "" || !IsSessionField(name) {
+			return
 		}
-		value, ok := attrs["value"]
+		value, ok := tag.attrs["value"]
 		if !ok {
-			value, ok = attrs["content"]
+			value, ok = tag.attrs["content"]
 		}
-		if ok {
+		if ok && learnableValue(value) {
 			found.set(normaliseName(name), name, value)
 		}
-	}
+	})
 }
 
 // extractFromExchange returns all session values in one exchange's
 // response body, in first-seen order.
 func extractFromExchange(exchange models.Exchange) []foundValue {
 	found := newFoundSet()
-	body := exchange.ResponseBody
+	body := strings.TrimPrefix(exchange.ResponseBody, "\ufeff")
 	if body == "" {
 		return nil
 	}
@@ -218,6 +231,7 @@ func extractFromExchange(exchange models.Exchange) []foundValue {
 // another's requests — the exact confusion this module exists to
 // remove.
 type SessionValueStore struct {
+	mu     sync.RWMutex
 	values map[string]models.SessionValue
 	order  []string
 }
@@ -236,7 +250,10 @@ func NewSessionValueStore() *SessionValueStore {
 func (s *SessionValueStore) Observe(exchange models.Exchange) []models.SessionValue {
 	learned := []models.SessionValue{}
 	source := exchange.Method + " " + exchange.URL
-	for _, item := range extractFromExchange(exchange) {
+	items := extractFromExchange(exchange)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range items {
 		key := normaliseName(item.name)
 		if current, ok := s.values[key]; ok && current.Value == item.value {
 			continue
@@ -269,6 +286,8 @@ func (s *SessionValueStore) Learn(exchanges []models.Exchange) []models.SessionV
 // normalised, so `CSRF-Token` finds a value learned as
 // `csrf_token`), or "" if the store never saw the field.
 func (s *SessionValueStore) ValueOf(name string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if sv, ok := s.values[normaliseName(name)]; ok {
 		return sv.Value
 	}
@@ -277,12 +296,16 @@ func (s *SessionValueStore) ValueOf(name string) string {
 
 // Has reports whether the store holds a value for a field name.
 func (s *SessionValueStore) Has(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	_, ok := s.values[normaliseName(name)]
 	return ok
 }
 
 // All returns every stored value, in first-seen order.
 func (s *SessionValueStore) All() []models.SessionValue {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]models.SessionValue, 0, len(s.order))
 	for _, key := range s.order {
 		out = append(out, s.values[key])
@@ -300,6 +323,8 @@ func (s *SessionValueStore) All() []models.SessionValue {
 // response body — labelling and sending are the replay engine's
 // job; this only refreshes the values.
 func (s *SessionValueStore) Substitute(exchange models.Exchange) models.Exchange {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if len(s.values) == 0 {
 		return exchange
 	}
@@ -331,6 +356,7 @@ func (s *SessionValueStore) substituteURL(rawURL string) string {
 }
 
 func (s *SessionValueStore) substituteBody(body string) string {
+	body = strings.TrimPrefix(body, "\ufeff")
 	if body == "" {
 		return body
 	}
@@ -375,9 +401,19 @@ func (s *SessionValueStore) refreshJSON(value any, depth int) (any, bool) {
 			item := v.Values[key]
 			keyNorm := normaliseName(key)
 			if sv, ok := s.values[keyNorm]; ok {
-				if _, isScalar := scalarToStr(item); isScalar {
-					refreshed.Values[key] = sv.Value
-					if sv.Value != item {
+				if current, isScalar := scalarToStr(item); isScalar {
+					// A numeric field stays numeric when
+					// the learned value is an integer.
+					if _, isNumber := item.(json.Number); isNumber {
+						if _, err := strconv.ParseInt(sv.Value, 10, 64); err == nil {
+							refreshed.Values[key] = json.Number(sv.Value)
+						} else {
+							refreshed.Values[key] = sv.Value
+						}
+					} else {
+						refreshed.Values[key] = sv.Value
+					}
+					if sv.Value != current {
 						changed = true
 					}
 					continue

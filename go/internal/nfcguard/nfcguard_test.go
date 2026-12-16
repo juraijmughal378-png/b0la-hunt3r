@@ -17,7 +17,7 @@ func TestAnalyzeVerdicts(t *testing.T) {
 		loud                     bool
 	}{
 		{"reader", "https://app.example.test/x", `<script>new NDEFReader()</script>`, "nfcguard_reader", false},
-		{"scan", "https://app.example.test/x", `<script>r.scan()</script>`, "nfcguard_scan", false},
+		{"scan", "https://app.example.test/x", `<script>ndef.scan()</script>`, "nfcguard_scan", false},
 		{"insecure", "http://app.example.test/x", `<script>new NDEFReader()</script>`, "nfcguard_insecure_context", true},
 	}
 	for _, c := range cases {

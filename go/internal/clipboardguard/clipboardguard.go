@@ -107,10 +107,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "clipboard") || strings.Contains(lower, "execcommand")) {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -161,44 +157,52 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// Member patterns require a real global reference: an
+// optional window. qualifier, and no identifier character
+// or dot before it, so $navigator, x.navigator and
+// mydocument lookalikes stay inert. Bracket access and
+// optional chaining are normalised by lexJS before this.
+const globalPrefix = `(?:^|[^\w$.])(?:window\s*\.\s*)?`
+
 var (
-	clipboardReadRe  = regexp.MustCompile(`\bnavigator\s*\.\s*clipboard\s*\.\s*(readText|read)\s*\(`)
-	clipboardWriteRe = regexp.MustCompile(`\bnavigator\s*\.\s*clipboard\s*\.\s*write\s*\(`)
-	writeTextRe      = regexp.MustCompile(`\bnavigator\s*\.\s*clipboard\s*\.\s*writeText\s*\(`)
-	execCopyRe       = regexp.MustCompile(`\bdocument\s*\.\s*execCommand\s*\(\s*["']copy["']`)
-	cookieSourceRe   = regexp.MustCompile(`\bdocument\s*\.\s*cookie\b`)
-	locationSourceRe = regexp.MustCompile(`\b(?:window|document)\s*\.\s*location\b|\blocation\s*\.\s*(?:href|origin|search|hash|pathname)\b|\blocation\s*\.\s*toString\s*\(`)
+	clipboardReadRe  = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*clipboard\s*\.\s*(readText|read)\s*\(`)
+	clipboardWriteRe = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*clipboard\s*\.\s*write\s*\(`)
+	writeTextRe      = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*clipboard\s*\.\s*writeText\s*\(`)
+	execCopyRe       = regexp.MustCompile(globalPrefix + `document\s*\.\s*execCommand\s*\(\s*` + "\x01([0-9]+)\x02")
+	cookieSourceRe   = regexp.MustCompile(globalPrefix + `document\s*\.\s*cookie(?:[^\w$]|$)`)
+	locationSourceRe = regexp.MustCompile(globalPrefix + `(?:document\s*\.\s*location(?:[^\w$]|$)|location\s*\.\s*(?:href|origin|search|hash|pathname)(?:[^\w$]|$)|location(?:[^\w$]|$))`)
 )
 
-// maxArgScan bounds the writeText argument window
-// inspected for a sensitive source.
-const maxArgScan = 300
-
-// scan inventories one body. add records one hit.
+// scan inventories one body: executable snippets only,
+// lexed so quoted/commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	for _, m := range clipboardReadRe.FindAllStringSubmatch(body, -1) {
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, add)
+	}
+}
+
+func scanCode(code string, literals []string, add func(verdict string, loud bool, shape string)) {
+	for _, m := range clipboardReadRe.FindAllStringSubmatch(code, -1) {
 		add(VerdictRead, false, "clipboard:"+m[1])
 	}
-	for range clipboardWriteRe.FindAllString(body, -1) {
+	for range clipboardWriteRe.FindAllString(code, -1) {
 		add(VerdictWrite, false, "clipboard:write")
 	}
-	for _, m := range writeTextRe.FindAllStringIndex(body, -1) {
-		// Inspect only this call's argument window: up
-		// to the statement end, capped, so a cookie
-		// read in the NEXT statement is not blamed on
-		// this write.
-		window := body[m[1]:]
-		if len(window) > maxArgScan {
-			window = window[:maxArgScan]
-		}
-		if i := strings.Index(window, ";"); i >= 0 {
-			window = window[:i]
-		}
+	for _, m := range writeTextRe.FindAllStringIndex(code, -1) {
+		// Inspect exactly this call's argument list,
+		// balanced over nesting (literals are
+		// placeholders, so a semicolon or paren inside
+		// a string cannot truncate it), so a cookie
+		// read in the next statement is not blamed on
+		// this write and a long argument cannot hide
+		// the source.
+		args := callArgText(code, m[1]-1)
 		switch {
-		case cookieSourceRe.MatchString(window):
+		case cookieSourceRe.MatchString(args):
 			add(VerdictWriteSensitiveSource, true,
 				"clipboard:writeText:cookie-source")
-		case locationSourceRe.MatchString(window):
+		case locationSourceRe.MatchString(args):
 			// Copy-link buttons write location.href by
 			// design (audit 2026-12-14): quiet inventory,
 			// cookie source stays loud.
@@ -208,9 +212,32 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(VerdictWrite, false, "clipboard:writeText")
 		}
 	}
-	for range execCopyRe.FindAllString(body, -1) {
-		add(VerdictExecCommandCopy, false, "execCommand:copy")
+	for _, m := range execCopyRe.FindAllStringSubmatch(code, -1) {
+		// execCommand command names are ASCII
+		// case-insensitive; the argument must be the
+		// literal itself, in any quote form.
+		if strings.EqualFold(literalValue(literals, m[1]), "copy") {
+			add(VerdictExecCommandCopy, false, "execCommand:copy")
+		}
 	}
+}
+
+// callArgText returns the argument text of the call whose
+// '(' is at code[open]; unterminated calls run to the end.
+func callArgText(code string, open int) string {
+	depth := 0
+	for i := open; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth == 0 {
+				return code[open+1 : i]
+			}
+		}
+	}
+	return code[open+1:]
 }
 
 // templateOf collapses ID-like path segments so the same

@@ -115,10 +115,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "location")) {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -169,14 +165,151 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// The navigation object may be bare location or a
+// window/document/self/top/parent/globalThis prefix, in
+// dot or bracket notation.
+const locationObject = `(?:(?:window|document|self|top|parent|globalThis)\s*(?:\.\s*location|\[\s*["']location["']\s*\])|location)`
+
 var (
-	locationCallRe = regexp.MustCompile(`\b(?:window\s*\.\s*|document\s*\.\s*)?location\s*\.\s*(assign|replace)\s*\(`)
-	locationHrefRe = regexp.MustCompile(`\b(?:window\s*\.\s*|document\s*\.\s*)?location\s*\.\s*href\s*=(?:[^=>]|$)`)
-	locationBareRe = regexp.MustCompile(`\b(?:window|document)\s*\.\s*location\s*=(?:[^=>]|$)`)
+	locationCallRe = regexp.MustCompile(`\b` + locationObject +
+		`\s*(?:\.\s*(assign|replace)|\[\s*["'](assign|replace)["']\s*\])\s*\(`)
+	locationHrefRe = regexp.MustCompile(`\b` + locationObject +
+		`\s*(?:\.\s*href|\[\s*["']href["']\s*\])\s*=(?:[^=>]|$)`)
+	locationBareRe = regexp.MustCompile(`\b` + locationObject +
+		`\s*=(?:[^=>]|$)`)
 )
 
+// precededByMember reports whether the match at start is
+// a member of some other object (foo.location, $location,
+// foo?.location) rather than the navigation object.
+func precededByMember(body string, start int) bool {
+	for start > 0 && (body[start-1] == ' ' || body[start-1] == '\t') {
+		start--
+	}
+	if start == 0 {
+		return false
+	}
+	c := body[start-1]
+	return c == '.' || c == '$' || c == '_' ||
+		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+		('0' <= c && c <= '9') || c >= 0x80
+}
+
+// codeView returns the body with JS comments replaced by
+// a space and identifier unicode escapes decoded, so
+// location /*c*/ . assign and locatio\u006e.href scan as
+// the code a JS engine runs. String literals are copied
+// verbatim (parseLiteral decodes their escapes).
+func codeView(body string) string {
+	var b strings.Builder
+	b.Grow(len(body))
+	i := 0
+	for i < len(body) {
+		c := body[i]
+		switch {
+		case c == '/' && i+1 < len(body) && body[i+1] == '/':
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(body) && body[i+1] == '*':
+			end := strings.Index(body[i+2:], "*/")
+			if end < 0 {
+				i = len(body)
+			} else {
+				i += 2 + end + 2
+			}
+			b.WriteByte(' ')
+		case c == '\'' || c == '"' || c == '`':
+			quote := c
+			b.WriteByte(c)
+			i++
+			for i < len(body) {
+				b.WriteByte(body[i])
+				if body[i] == '\\' && i+1 < len(body) {
+					b.WriteByte(body[i+1])
+					i += 2
+					continue
+				}
+				if body[i] == quote {
+					i++
+					break
+				}
+				if quote != '`' && body[i] == '\n' {
+					i++
+					break
+				}
+				i++
+			}
+		case c == '\\' && i+1 < len(body) && body[i+1] == 'u':
+			if r, n, ok := decodeUnicodeEscape(body[i:]); ok &&
+				(r == '$' || r == '_' || r >= 0x80 ||
+					('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+					('0' <= r && r <= '9')) {
+				b.WriteRune(r)
+				i += n
+			} else {
+				b.WriteByte(c)
+				i++
+			}
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+// decodeUnicodeEscape decodes a \uXXXX or \u{...} escape
+// at the start of s, returning the rune and bytes used.
+func decodeUnicodeEscape(s string) (rune, int, bool) {
+	if len(s) >= 6 && s[2] != '{' {
+		v := 0
+		for _, c := range s[2:6] {
+			d, ok := hexDigit(byte(c))
+			if !ok {
+				return 0, 0, false
+			}
+			v = v*16 + d
+		}
+		return rune(v), 6, true
+	}
+	if len(s) >= 5 && s[2] == '{' {
+		end := strings.IndexByte(s, '}')
+		if end < 0 || end > 10 {
+			return 0, 0, false
+		}
+		v := 0
+		for _, c := range s[3:end] {
+			d, ok := hexDigit(byte(c))
+			if !ok {
+				return 0, 0, false
+			}
+			v = v*16 + d
+		}
+		if v > 0x10FFFF {
+			return 0, 0, false
+		}
+		return rune(v), end + 1, true
+	}
+	return 0, 0, false
+}
+
+func hexDigit(c byte) (int, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0'), true
+	case 'a' <= c && c <= 'f':
+		return int(c-'a') + 10, true
+	case 'A' <= c && c <= 'F':
+		return int(c-'A') + 10, true
+	}
+	return 0, false
+}
+
 // scan inventories one body. add records one hit.
-func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	body := codeView(rawBody)
 	emit := func(kind, literal string) {
 		target := targetKind(page, literal)
 		shape := kind + ":" + target
@@ -197,10 +330,15 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// "unparseable" literals are not inventoried.
 	}
 	for _, m := range locationCallRe.FindAllStringSubmatchIndex(body, -1) {
-		if strings.HasSuffix(strings.TrimSpace(body[:m[0]]), ".") {
+		if precededByMember(body, m[0]) {
 			continue // foo.location.assign is not navigation
 		}
-		kind := body[m[2]:m[3]]
+		kind := ""
+		if m[2] >= 0 {
+			kind = body[m[2]:m[3]]
+		} else {
+			kind = body[m[4]:m[5]]
+		}
 		if literal, _, ok := parseLiteral(body, m[1]); ok {
 			emit(kind, literal)
 		}
@@ -211,7 +349,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			kind = "location"
 		}
 		for _, m := range re.FindAllStringIndex(body, -1) {
-			if strings.HasSuffix(strings.TrimSpace(body[:m[0]]), ".") {
+			if precededByMember(body, m[0]) {
 				continue // foo.location.href is not navigation
 			}
 			// The regex consumed one char past '=' (to
@@ -231,8 +369,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // (a scheme-only difference is the downgrade shape);
 // default ports are normalised away.
 func targetKind(page *url.URL, literal string) string {
+	// Browser URL cleanup: tab/LF/CR are removed anywhere,
+	// leading/trailing C0 controls and space are stripped;
+	// NBSP is not whitespace here and stays part of the URL.
 	cleaned := strings.NewReplacer("\t", "", "\r", "", "\n", "").
-		Replace(strings.TrimSpace(literal))
+		Replace(strings.TrimFunc(literal, func(r rune) bool { return r <= ' ' }))
+	cleaned = normalizeBackslashes(cleaned)
 	lower := strings.ToLower(cleaned)
 	for _, scheme := range []string{"javascript:", "vbscript:"} {
 		if strings.HasPrefix(lower, scheme) {
@@ -244,6 +386,14 @@ func targetKind(page *url.URL, literal string) string {
 	}
 	ref, err := url.Parse(cleaned)
 	if err != nil {
+		// A reference whose would-be scheme contains
+		// non-scheme characters (e.g. a leading NBSP,
+		// which URL cleanup does not strip) is a
+		// relative path to a browser, not a scheme.
+		if i := strings.Index(cleaned, ":"); i > 0 &&
+			!isSchemePrefix(cleaned[:i]) {
+			return "same-origin"
+		}
 		return "unparseable"
 	}
 	if ref.Scheme != "" && !strings.EqualFold(ref.Scheme, "http") &&
@@ -264,15 +414,57 @@ func targetKind(page *url.URL, literal string) string {
 	return "same-origin"
 }
 
-// originHost is the lower-cased host with a default port
-// stripped, so app.test and app.test:443 compare equal.
-func originHost(u *url.URL) string {
-	host := strings.ToLower(u.Host)
-	if (strings.EqualFold(u.Scheme, "https") && strings.HasSuffix(host, ":443")) ||
-		(strings.EqualFold(u.Scheme, "http") && strings.HasSuffix(host, ":80")) {
-		host = host[:strings.LastIndex(host, ":")]
+// isSchemePrefix reports whether s is a valid URL scheme.
+func isSchemePrefix(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		letter := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+		if letter || (i > 0 && (('0' <= c && c <= '9') ||
+			c == '+' || c == '-' || c == '.')) {
+			continue
+		}
+		return false
 	}
-	return host
+	return s != ""
+}
+
+// normalizeBackslashes applies the special-scheme URL
+// rule that backslashes are slashes: https:\\host and
+// \\host name a (possibly cross-origin) authority, not a
+// same-origin path.
+func normalizeBackslashes(s string) string {
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "https:") || strings.HasPrefix(lower, "http:") {
+		return strings.ReplaceAll(s, "\\", "/")
+	}
+	if len(s) >= 2 && (s[0] == '/' || s[0] == '\\') &&
+		(s[1] == '/' || s[1] == '\\') {
+		return "//" + strings.ReplaceAll(s[2:], "\\", "/")
+	}
+	if strings.HasPrefix(s, "\\") {
+		return "/" + s[1:]
+	}
+	return s
+}
+
+// originHost is the lower-cased host with a default port
+// stripped (leading zeros fold: :0443 is :443), so
+// app.test and app.test:443 compare equal.
+func originHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		return host
+	}
+	normalized := strings.TrimLeft(port, "0")
+	if normalized == "" {
+		normalized = "0"
+	}
+	if (strings.EqualFold(u.Scheme, "https") && normalized == "443") ||
+		(strings.EqualFold(u.Scheme, "http") && normalized == "80") {
+		return host
+	}
+	return host + ":" + normalized
 }
 
 // parseLiteral reads a JS string literal at or after i
@@ -300,17 +492,40 @@ func parseLiteral(s string, i int) (string, int, bool) {
 		}
 		if c == '\\' && i+1 < len(s) {
 			n := s[i+1]
-			switch n {
-			case 'n':
+			switch {
+			case n == 'n':
 				b.WriteByte('\n')
-			case 'r':
+				i += 2
+			case n == 'r':
 				b.WriteByte('\r')
-			case 't':
+				i += 2
+			case n == 't':
 				b.WriteByte('\t')
+				i += 2
+			case n == '\n' || n == '\r':
+				i += 2 // line continuation
+			case n == 'u':
+				if r, used, ok := decodeUnicodeEscape(s[i:]); ok {
+					b.WriteRune(r)
+					i += used
+				} else {
+					b.WriteByte(n)
+					i += 2
+				}
+			case n == 'x' && i+3 < len(s):
+				hi, ok1 := hexDigit(s[i+2])
+				lo, ok2 := hexDigit(s[i+3])
+				if ok1 && ok2 {
+					b.WriteByte(byte(hi*16 + lo))
+					i += 4
+				} else {
+					b.WriteByte(n)
+					i += 2
+				}
 			default:
 				b.WriteByte(n)
+				i += 2
 			}
-			i += 2
 			continue
 		}
 		if quote != '`' && c == '\n' {

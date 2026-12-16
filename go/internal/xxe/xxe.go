@@ -7,9 +7,13 @@
 // identifier, or a DOCTYPE naming an external DTD
 // subset — the shapes that make a parser fetch a file
 // or URL the sender chose (XXE) when DTD processing is
-// on. One percent-decoding pass is tried as well as the
-// body as recorded, so a form-encoded XML field is not
-// invisible merely for being encoded.
+// on. Encodings a receiving stack may unwrap first are
+// read too (UTF-16, two percent-decoding passes, JSON
+// \u escapes, HTML entities), so an encoded XML field
+// is not invisible merely for being encoded; a marker
+// quoted in a comment or CDATA section, or trailing
+// outside the internal subset, resolves nothing and is
+// not inventoried.
 //
 // Split note (2026-12-10, wave 7): this module
 // previously also carried the unsafe-deserialization
@@ -62,6 +66,7 @@ package xxe
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -97,9 +102,12 @@ var (
 	// spelling a strict one rejects, and the structure
 	// required here does not occur in benign XML. The
 	// quote may be JSON-escaped (SYSTEM \"…\").
-	doctypeRe        = regexp.MustCompile(`(?i)<!DOCTYPE\s`)
-	externalEntityRe = regexp.MustCompile(`(?i)<!ENTITY\s+(?:%\s*)?\S+\s+(?:SYSTEM|PUBLIC)\s+\\?["']`)
-	externalDTDRe    = regexp.MustCompile(`(?i)<!DOCTYPE\s+\S+\s+(?:SYSTEM|PUBLIC)\s+\\?["']`)
+	// XML whitespace is space/tab/CR/LF only — a form
+	// feed separator is not a declaration a parser reads.
+	// PUBLIC needs both literals; SYSTEM one. The quote
+	// may be JSON-escaped (SYSTEM \"…\").
+	externalEntityRe = regexp.MustCompile(`(?i)<!ENTITY[ \t\r\n]+(?:%[ \t\r\n]*)?\S+[ \t\r\n]+(?:SYSTEM[ \t\r\n]+\\?["'][^"']*\\?["']|PUBLIC[ \t\r\n]+\\?["'][^"']*\\?["'][ \t\r\n]+\\?["'][^"']*\\?["'])`)
+	externalDTDRe    = regexp.MustCompile(`(?i)^[ \t\r\n]+\S+[ \t\r\n]+(?:SYSTEM[ \t\r\n]+\\?["'][^"']*\\?["']|PUBLIC[ \t\r\n]+\\?["'][^"']*\\?["'][ \t\r\n]+\\?["'][^"']*\\?["'])`)
 )
 
 // Entry is one (method, endpoint template, marker kind)
@@ -242,23 +250,47 @@ func onlyRefused(statuses []int) bool {
 
 // detectMarkers returns the marker kinds present in one
 // request body, in a fixed order, each at most once.
-// The body as recorded and one percent-decoded pass are
-// both read; the body itself is never retained.
+// Encodings a receiving stack may unwrap before the XML
+// parser are read as well as the body as recorded: UTF-16,
+// up to two percent-decoding passes, JSON \u escapes and
+// HTML entities. The body itself is never retained.
 func detectMarkers(body string) []string {
 	if body == "" {
 		return nil
 	}
 	found := map[string]bool{}
-	scanBody(body, found)
-	if strings.Contains(body, "%") {
-		for _, unescape := range []func(string) (string, error){
-			url.PathUnescape, url.QueryUnescape,
-		} {
-			if decoded, err := unescape(body); err == nil && decoded != body {
-				scanBody(decoded, found)
+	seen := map[string]bool{}
+	var scan func(string, int)
+	scan = func(text string, depth int) {
+		if text == "" || seen[text] || depth > 3 {
+			return
+		}
+		seen[text] = true
+		scanBody(text, found)
+		if decoded, ok := decodeUTF16(text); ok {
+			scan(decoded, depth+1)
+		}
+		if strings.Contains(text, "%") {
+			for _, unescape := range []func(string) (string, error){
+				url.PathUnescape, url.QueryUnescape,
+			} {
+				if decoded, err := unescape(text); err == nil && decoded != text {
+					scan(decoded, depth+1)
+				}
+			}
+		}
+		if strings.Contains(text, `\u`) {
+			if decoded := decodeJSONUnicode(text); decoded != text {
+				scan(decoded, depth+1)
+			}
+		}
+		if strings.Contains(text, "&lt;") || strings.Contains(text, "&#") {
+			if decoded := html.UnescapeString(text); decoded != text {
+				scan(decoded, depth+1)
 			}
 		}
 	}
+	scan(body, 0)
 	out := []string{}
 	for _, marker := range []string{
 		MarkerXMLExternalEntity,
@@ -271,16 +303,236 @@ func detectMarkers(body string) []string {
 	return out
 }
 
+// scanBody finds DOCTYPE declarations outside comments,
+// CDATA sections and processing instructions. An external
+// DTD is read from the declaration head; an external
+// entity only from inside the internal subset [...] —
+// an ENTITY quoted in a comment or trailing after the
+// root element resolves nothing.
 func scanBody(body string, found map[string]bool) {
-	if loc := doctypeRe.FindStringIndex(body); loc != nil {
-		rest := body[loc[0]:]
-		if externalEntityRe.MatchString(rest) {
-			found[MarkerXMLExternalEntity] = true
+	lower := strings.ToLower(body)
+	i := 0
+	for i < len(body) {
+		lt := strings.IndexByte(body[i:], '<')
+		if lt < 0 {
+			return
 		}
-		if externalDTDRe.MatchString(rest) {
-			found[MarkerXMLExternalDTD] = true
+		i += lt
+		switch {
+		case strings.HasPrefix(body[i:], "<!--"):
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				return
+			}
+			i += 4 + end + 3
+		case strings.HasPrefix(lower[i:], "<![cdata["):
+			end := strings.Index(body[i:], "]]>")
+			if end < 0 {
+				return
+			}
+			i += end + 3
+		case strings.HasPrefix(body[i:], "<?"):
+			end := strings.Index(body[i+2:], "?>")
+			if end < 0 {
+				return
+			}
+			i += 2 + end + 2
+		case strings.HasPrefix(lower[i:], "<!doctype") &&
+			i+9 < len(body) && isXMLSpace(body[i+9]):
+			head, subset, next := parseDoctype(body, i+9)
+			if externalDTDRe.MatchString(head) {
+				found[MarkerXMLExternalDTD] = true
+			}
+			if subset != "" && externalEntityRe.MatchString(stripXMLComments(subset)) {
+				found[MarkerXMLExternalEntity] = true
+			}
+			i = next
+		default:
+			i++
 		}
 	}
+}
+
+// parseDoctype splits a DOCTYPE declaration (starting
+// just past "<!DOCTYPE") into its head (name and external
+// identifier, before any internal subset), the internal
+// subset contents, and the index just past the closing
+// '>'. Quoted literals may contain brackets; a
+// JSON-escaped quote does not close a literal the same
+// way in both readings, so \" is treated as a quote
+// boundary only when it opens one.
+func parseDoctype(body string, i int) (head, subset string, next int) {
+	start := i
+	var quote byte
+	subsetStart := -1
+	subsetClosed := false
+	for i < len(body) {
+		c := body[i]
+		if quote == 0 && strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			i++
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '[':
+			if subsetStart < 0 {
+				subsetStart = i
+				head = body[start:i]
+			}
+		case ']':
+			if subsetStart >= 0 && !subsetClosed {
+				subset = body[subsetStart+1 : i]
+				subsetClosed = true
+			}
+		case '>':
+			// A '>' inside the internal subset ends a
+			// markup declaration, not the DOCTYPE.
+			if subsetStart >= 0 && !subsetClosed {
+				break
+			}
+			if subsetStart < 0 {
+				head = body[start:i]
+			}
+			return head, subset, i + 1
+		}
+		i++
+	}
+	if subsetStart < 0 {
+		head = body[start:]
+	} else if !subsetClosed {
+		subset = body[subsetStart+1:]
+	}
+	return head, subset, len(body)
+}
+
+func stripXMLComments(s string) string {
+	for {
+		start := strings.Index(s, "<!--")
+		if start < 0 {
+			return s
+		}
+		end := strings.Index(s[start+4:], "-->")
+		if end < 0 {
+			return s[:start]
+		}
+		s = s[:start] + s[start+4+end+3:]
+	}
+}
+
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// decodeUTF16 decodes a UTF-16LE/BE body (BOM or the
+// telltale NUL pattern of ASCII markup) to UTF-8 text.
+func decodeUTF16(s string) (string, bool) {
+	bigEndian := false
+	rest := s
+	switch {
+	case strings.HasPrefix(s, "\xff\xfe"):
+		rest = s[2:]
+	case strings.HasPrefix(s, "\xfe\xff"):
+		bigEndian = true
+		rest = s[2:]
+	default:
+		if len(s) < 4 {
+			return "", false
+		}
+		// Bare UTF-16 ASCII markup: NULs on one side only.
+		le, be := 0, 0
+		for i := 0; i+1 < len(s) && i < 64; i += 2 {
+			if s[i] != 0 && s[i+1] == 0 {
+				le++
+			}
+			if s[i] == 0 && s[i+1] != 0 {
+				be++
+			}
+		}
+		if le >= 4 && be == 0 {
+		} else if be >= 4 && le == 0 {
+			bigEndian = true
+		} else {
+			return "", false
+		}
+	}
+	var b strings.Builder
+	for i := 0; i+1 < len(rest); i += 2 {
+		var r rune
+		if bigEndian {
+			r = rune(rest[i])<<8 | rune(rest[i+1])
+		} else {
+			r = rune(rest[i]) | rune(rest[i+1])<<8
+		}
+		if r >= 0xd800 && r <= 0xdbff && i+3 < len(rest) {
+			var lo rune
+			if bigEndian {
+				lo = rune(rest[i+2])<<8 | rune(rest[i+3])
+			} else {
+				lo = rune(rest[i+2]) | rune(rest[i+3])<<8
+			}
+			if lo >= 0xdc00 && lo <= 0xdfff {
+				r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
+				i += 2
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String(), true
+}
+
+// decodeJSONUnicode decodes \uXXXX escapes (with
+// surrogate pairs) so a JSON-carried XML document spelled
+// with escapes reads as the XML it carries.
+func decodeJSONUnicode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+5 < len(s) && s[i+1] == 'u' {
+			if r, ok := hex4(s[i+2 : i+6]); ok {
+				i += 5
+				if r >= 0xd800 && r <= 0xdbff && i+6 < len(s) &&
+					s[i+1] == '\\' && s[i+2] == 'u' {
+					if lo, ok := hex4(s[i+3 : i+7]); ok && lo >= 0xdc00 && lo <= 0xdfff {
+						r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
+						i += 6
+					}
+				}
+				b.WriteRune(rune(r))
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hex4(s string) (int, bool) {
+	v := 0
+	for i := 0; i < len(s); i++ {
+		v <<= 4
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			v |= int(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 // endpointTemplate renders scheme://host/path with
@@ -308,9 +560,12 @@ func endpointTemplate(rawURL string) string {
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
-	if parsed.Host != "" {
+	switch {
+	case parsed.Host != "" && parsed.Scheme != "":
 		endpoint = strings.ToLower(parsed.Scheme) + "://" +
 			strings.ToLower(parsed.Host) + endpoint
+	case parsed.Host != "":
+		endpoint = "//" + strings.ToLower(parsed.Host) + endpoint
 	}
 	return endpoint
 }
