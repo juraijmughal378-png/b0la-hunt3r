@@ -48,9 +48,10 @@ func TestHeadHeaderAndPostTarget(t *testing.T) {
 	entries := Analyze([]models.Exchange{
 		{IdentityLabel: "alice", Method: "HEAD", Status: 200,
 			URL: "https://api.example.test/orders/42", RequestHeaders: hdr},
-		// _method=POST is a verb but neither mutating nor
-		// safe tunnel: no verdict.
-		{IdentityLabel: "alice", Method: "GET", Status: 200,
+		// _method=POST through POST itself is a no-op.
+		// (Through GET it is a non-safe tunnel — see the
+		// hardening tests, which corrected the old pin.)
+		{IdentityLabel: "alice", Method: "POST", Status: 200,
 			URL: "https://api.example.test/orders?_method=POST"},
 		// Mutating tunnel on a mutating outer verb is not
 		// tunnelling past verb controls.

@@ -16,8 +16,9 @@
 //   - _method parameter (query string, form field, or
 //     JSON field): the target verb is recorded in the
 //     URL/body, so it is judged directly. A mutating
-//     target (PUT/PATCH/DELETE) tunnelled through GET or
-//     POST and served 2xx is the loud shape; a safe
+//     target (PUT/PATCH/DELETE, or POST through a safe
+//     verb) tunnelled through GET or POST and served 2xx
+//     is the loud shape; a safe
 //     target is inventoried quiet.
 //   - override headers (X-HTTP-Method-Override,
 //     X-Method-Override, X-HTTP-Method): header values
@@ -55,6 +56,7 @@
 package methodoverride
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -187,6 +189,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			switch {
 			case mutatingVerbs[t]:
 				mutating = append(mutating, t)
+			case t == "POST" && (method == "GET" || method == "HEAD"):
+				// POST is not a safe verb: tunnelling it
+				// through GET/HEAD rides past the same
+				// safe-verb controls DELETE does.
+				mutating = append(mutating, t)
 			case safeVerbs[t]:
 				safe = append(safe, t)
 			}
@@ -250,34 +257,102 @@ func overrideHeaderNames(ex models.Exchange) []string {
 }
 
 var (
-	formMethodRe = regexp.MustCompile(`(?i)(?:^|[&\s])_method=([A-Za-z]+)`)
-	jsonMethodRe = regexp.MustCompile(`(?i)"_method"\s*:\s*"([A-Za-z]+)"`)
+	multipartMethodRe = regexp.MustCompile(`(?is)content-disposition:\s*form-data;[^\r\n]*\bname="_method"[^\r\n]*\r\n\r\n([^\r\n]+)`)
+	xmlMethodRe       = regexp.MustCompile(`(?is)<_method>\s*([A-Za-z]+)\s*</_method>`)
 )
 
 // methodParamTargets reads _method target verbs from the
-// query string and request body (form or JSON spelling),
-// upper-cased. Only verb-shaped values are returned.
+// query string and request body, upper-cased. Only a real
+// field counts: a query/form pair (percent-decoded name and
+// value, & or ; separated), a top-level JSON field
+// (duplicate keys all read — stacks disagree on
+// first-vs-last), a multipart form field, or an XML
+// element. _method text inside prose, a nested JSON object,
+// a JSON string or a form value is not a field, and a value
+// with trailing junk (DELETEfoo, DELETE%00) is not a verb.
 func methodParamTargets(ex models.Exchange) []string {
 	found := map[string]bool{}
+	add := func(v string) {
+		if verb := strings.ToUpper(strings.TrimSpace(v)); isVerb(verb) {
+			found[verb] = true
+		}
+	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
-		for name, values := range parsed.Query() {
-			if strings.EqualFold(name, "_method") {
-				for _, v := range values {
-					if verb := strings.ToUpper(strings.TrimSpace(v)); isVerb(verb) {
-						found[verb] = true
-					}
+		// Manual pair split: url.ParseQuery drops pairs
+		// after a semicolon some stacks honour.
+		for _, pair := range strings.FieldsFunc(parsed.RawQuery, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, _ := strings.Cut(pair, "=")
+			if decoded, err := url.QueryUnescape(name); err == nil &&
+				strings.EqualFold(decoded, "_method") {
+				if v, err := url.QueryUnescape(value); err == nil {
+					add(v)
 				}
 			}
 		}
 	}
-	for _, re := range []*regexp.Regexp{formMethodRe, jsonMethodRe} {
-		for _, m := range re.FindAllStringSubmatch(ex.RequestBody, -1) {
-			if verb := strings.ToUpper(m[1]); isVerb(verb) {
-				found[verb] = true
+	body := ex.RequestBody
+	trimmed := strings.TrimSpace(body)
+	switch {
+	case strings.HasPrefix(trimmed, "{"):
+		for _, v := range jsonMethodTargets(trimmed) {
+			add(v)
+		}
+	case strings.Contains(strings.ToLower(body), "content-disposition:"):
+		for _, m := range multipartMethodRe.FindAllStringSubmatch(body, -1) {
+			add(m[1])
+		}
+	case strings.HasPrefix(trimmed, "<"):
+		for _, m := range xmlMethodRe.FindAllStringSubmatch(body, -1) {
+			add(m[1])
+		}
+	default:
+		for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			decodedName, err := url.QueryUnescape(strings.TrimSpace(name))
+			if err != nil || !strings.EqualFold(decodedName, "_method") {
+				continue
+			}
+			if v, err := url.QueryUnescape(value); err == nil {
+				add(v)
 			}
 		}
 	}
 	return sortedKeys(found)
+}
+
+// jsonMethodTargets returns every top-level "_method"
+// string value in a JSON object body, duplicates included.
+func jsonMethodTargets(body string) []string {
+	dec := json.NewDecoder(strings.NewReader(body))
+	open, err := dec.Token()
+	if err != nil || open != json.Delim('{') {
+		return nil
+	}
+	var out []string
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		key, _ := keyToken.(string)
+		var value any
+		if err := dec.Decode(&value); err != nil {
+			return out
+		}
+		if strings.EqualFold(key, "_method") {
+			if text, ok := value.(string); ok {
+				out = append(out, text)
+			}
+		}
+	}
+	return out
 }
 
 func isVerb(v string) bool {

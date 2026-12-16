@@ -114,12 +114,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "rtcpeerconnection") || strings.Contains(lower, "stun:") ||
-			strings.Contains(lower, "turn:") || strings.Contains(lower, "turns:") ||
-			strings.Contains(lower, "signal")) {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -170,87 +164,311 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+const globalObject = `(?:window|self|globalThis|top|parent)`
+
+func memberOf(name string) string {
+	return `(?:\s*(?:\?\.|\.)\s*` + name +
+		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
+}
+
 var (
-	peerConnectionRe = regexp.MustCompile(`\bRTCPeerConnection\s*\(`)
-	iceServerRe      = regexp.MustCompile(`(?i)\b(stun|turns|turn):([A-Za-z0-9.\-]+)(?::[0-9]+)?`)
-	credentialRe     = regexp.MustCompile(`(?i)\bcredentials?\s*:`)
-	cleartextURLRe   = regexp.MustCompile("(?i)[\"'`](http|ws)://([^\"'`\\s]{1,300})[\"'`]")
+	peerConnectionRe = regexp.MustCompile(
+		`\bnew\s+(?:` + globalObject + memberOf("RTCPeerConnection") +
+			`|\b(?:webkit)?RTCPeerConnection)\s*\(`)
+	iceServerRe = regexp.MustCompile(
+		`(?i)^(stun|turns|turn):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::([0-9]+))?`)
 )
 
-// maxCredentialWindow bounds the script window around a
-// TURN entry inspected for a credential field.
+// maxCredentialWindow bounds the script context inspected
+// before a cleartext URL for a signalling name.
 const maxCredentialWindow = 256
 
 // scan inventories one body. add records one hit.
-func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	for range peerConnectionRe.FindAllString(body, -1) {
-		add(VerdictPeerConnection, false, "rtc:peer-connection")
-	}
-	for _, m := range iceServerRe.FindAllStringSubmatchIndex(body, -1) {
-		kind := strings.ToLower(body[m[2]:m[3]])
-		host := body[m[4]:m[5]]
-		if kind == "stun" {
-			shape := "stun:cross-origin"
-			if strings.EqualFold(host, page.Hostname()) {
-				shape = "stun:same-origin"
-			}
-			add(VerdictSTUNServer, false, shape)
+// RTCPeerConnection construction is read from code; ICE and
+// cleartext-signalling shapes are read from string literal
+// values (decoded, concatenations joined), where a browser
+// would take them from.
+func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	body := codeView(rawBody)
+	for _, m := range peerConnectionRe.FindAllStringIndex(body, -1) {
+		if precededByMember(body, m[0]) {
 			continue
 		}
-		start := m[0] - maxCredentialWindow
-		if start < 0 {
-			start = 0
-		}
-		end := m[1] + maxCredentialWindow
-		if end > len(body) {
-			end = len(body)
-		}
-		if credentialRe.MatchString(body[start:end]) {
-			add(VerdictTURNCredentials, true, kind+":with-credentials")
-		} else {
-			add(VerdictTURNServer, false, kind+":no-credentials")
-		}
+		add(VerdictPeerConnection, false, "rtc:peer-connection")
 	}
-	for _, m := range cleartextURLRe.FindAllStringSubmatchIndex(body, -1) {
-		scheme := strings.ToLower(body[m[2]:m[3]])
-		rest := strings.ToLower(body[m[4]:m[5]])
-		if signalingShaped(rest) || signalingContext(body, m[0]) {
-			add(VerdictCleartextSignaling, true, "signaling:"+scheme+"-url")
+	spans := objectSpans(body)
+	for _, lit := range stringLiterals(body) {
+		value := strings.TrimSpace(lit.value)
+		if m := iceServerRe.FindStringSubmatch(value); m != nil &&
+			validICEHost(m[2], m[3]) {
+			kind := strings.ToLower(m[1])
+			host := strings.Trim(m[2], "[]")
+			if kind == "stun" {
+				shape := "stun:cross-origin"
+				if canonicalHost(host) == canonicalHost(page.Hostname()) {
+					shape = "stun:same-origin"
+				}
+				add(VerdictSTUNServer, false, shape)
+			} else if turnCredential(body, spans, lit.start) {
+				add(VerdictTURNCredentials, true, kind+":with-credentials")
+			} else {
+				add(VerdictTURNServer, false, kind+":no-credentials")
+			}
+			continue
+		}
+		lower := strings.ToLower(value)
+		for _, scheme := range []string{"http", "ws"} {
+			if !strings.HasPrefix(lower, scheme+"://") {
+				continue
+			}
+			rest := lower[len(scheme)+3:]
+			if signalingShaped(rest) || signalingContext(body, lit.start) {
+				add(VerdictCleartextSignaling, true, "signaling:"+scheme+"-url")
+			}
 		}
 	}
 }
 
+// validICEHost reports whether an ICE host capture is a
+// host shape rather than prose: a bracketed IPv6 literal, a
+// dotted name with non-empty labels, or a single label with
+// a port (turn:relay:3478).
+func validICEHost(host, port string) bool {
+	if strings.HasPrefix(host, "[") {
+		return true
+	}
+	host = strings.TrimSuffix(host, ".")
+	if !strings.Contains(host, ".") {
+		return port != "" && host != ""
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+	}
+	return true
+}
+
+type literalAt struct {
+	value string
+	start int
+}
+
+// stringLiterals returns every string literal value in the
+// body with its start offset. Literal concatenations are
+// joined; a literal glued to a dynamic part yields its
+// known prefix value.
+func stringLiterals(body string) []literalAt {
+	var out []literalAt
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c != '\'' && c != '"' && c != '`' {
+			continue
+		}
+		if value, end, ok := parseLiteralConcat(body, i); ok {
+			out = append(out, literalAt{value, i})
+			i = end - 1
+			continue
+		}
+		if value, end, ok := parseJSString(body, i); ok {
+			out = append(out, literalAt{value, i})
+			i = end - 1
+		}
+	}
+	return out
+}
+
+type objectSpan struct{ start, end int }
+
+// objectSpans returns every {...} span in the body,
+// string-aware.
+func objectSpans(body string) []objectSpan {
+	var spans []objectSpan
+	var stack []int
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '\'', '"', '`':
+			if _, end, ok := parseJSString(body, i); ok {
+				i = end - 1
+			}
+		case '{':
+			stack = append(stack, i)
+		case '}':
+			if len(stack) > 0 {
+				start := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				spans = append(spans, objectSpan{start, i})
+			}
+		}
+	}
+	return spans
+}
+
+// turnCredential reports whether the object enclosing the
+// TURN literal at pos carries an effective credential: a
+// top-level entry whose key is exactly "credential" (the
+// RTCIceServer member; plural/capitalised keys are ignored
+// by browsers), last duplicate wins, with a non-empty
+// literal value that is not a fetch credentials mode, or a
+// dynamic value.
+func turnCredential(body string, spans []objectSpan, pos int) bool {
+	best := objectSpan{-1, -1}
+	for _, span := range spans {
+		if span.start < pos && pos < span.end &&
+			(best.start < 0 || span.end-span.start < best.end-best.start) {
+			best = span
+		}
+	}
+	if best.start < 0 {
+		return false
+	}
+	inner := body[best.start+1 : best.end]
+	credential := false
+	for _, entry := range splitTopLevel(inner) {
+		key, rest, ok := entryKey(strings.TrimSpace(entry))
+		if !ok || key != "credential" {
+			continue
+		}
+		value, end, ok := parseLiteralConcat(rest, 0)
+		if !ok {
+			credential = strings.TrimSpace(rest) != ""
+			continue
+		}
+		if strings.TrimSpace(rest[end:]) != "" {
+			credential = true
+			continue
+		}
+		credential = value != "" && value != "include" &&
+			value != "omit" && value != "same-origin"
+	}
+	return credential
+}
+
+// splitTopLevel splits an object body on commas that are
+// not inside nested braces/brackets or string literals.
+func splitTopLevel(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'', '"', '`':
+			_, next, ok := parseJSString(s, i)
+			if ok {
+				i = next - 1
+			}
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
+}
+
+// entryKey reads an object entry's key (identifier or
+// quoted) and returns the value text after the colon.
+func entryKey(entry string) (string, string, bool) {
+	i := 0
+	var key string
+	if i < len(entry) && (entry[i] == '\'' || entry[i] == '"' ||
+		entry[i] == '`') {
+		value, end, ok := parseJSString(entry, i)
+		if !ok {
+			return "", "", false
+		}
+		key, i = value, end
+	} else {
+		for i < len(entry) && (entry[i] == '$' || entry[i] == '_' ||
+			('a' <= entry[i] && entry[i] <= 'z') ||
+			('A' <= entry[i] && entry[i] <= 'Z') ||
+			('0' <= entry[i] && entry[i] <= '9')) {
+			i++
+		}
+		if i == 0 {
+			return "", "", false
+		}
+		key = entry[:i]
+	}
+	for i < len(entry) && (entry[i] == ' ' || entry[i] == '\t' ||
+		entry[i] == '\n' || entry[i] == '\r') {
+		i++
+	}
+	if i >= len(entry) || entry[i] != ':' {
+		return "", "", false
+	}
+	return key, entry[i+1:], true
+}
+
+var signalingSegments = map[string]bool{
+	"signal": true, "signaling": true, "signalling": true,
+	"socket": true, "websocket": true, "rtc": true,
+	"peer": true, "peerconnection": true,
+}
+
 // signalingShaped reports whether the URL remainder
-// (host/path, classification only) looks like a
-// signalling endpoint.
+// (host/path, classification only) looks like a signalling
+// endpoint: a whole host-label or path segment is a
+// signalling word, so heartc/peerless/socketry do not flag.
 func signalingShaped(rest string) bool {
-	for _, hint := range []string{"signal", "socket", "rtc", "peer"} {
-		if strings.Contains(rest, hint) {
+	for _, segment := range strings.FieldsFunc(rest, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		if signalingSegments[segment] {
 			return true
 		}
 	}
 	return false
 }
 
-// signalingContext reports whether the script just
-// before a cleartext URL names it as signalling.
+// signalingContext reports whether the script just before a
+// cleartext URL names it as signalling, by whole identifier
+// segments (signalingEndpoint, websocketUrl), within the
+// current statement.
 func signalingContext(body string, at int) bool {
 	start := at - maxCredentialWindow
 	if start < 0 {
 		start = 0
 	}
 	context := body[start:at]
-	if i := strings.LastIndex(context, ";"); i >= 0 {
+	if i := strings.LastIndexAny(context, ";,{}"); i >= 0 {
 		context = context[i+1:]
 	}
-	context = strings.ToLower(context)
-	for _, hint := range []string{"signal", "socket", "websocket",
-		"peerconnection"} {
-		if strings.Contains(context, hint) {
-			return true
+	for _, ident := range strings.FieldsFunc(context, func(r rune) bool {
+		return !(r == '$' || r == '_' ||
+			r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9')
+	}) {
+		for _, segment := range camelSegments(ident) {
+			if signalingSegments[segment] {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// camelSegments splits an identifier into lower-cased
+// segments on _/$ and lower-to-upper transitions.
+func camelSegments(ident string) []string {
+	var out []string
+	start := 0
+	for i := 1; i < len(ident); i++ {
+		prev, c := ident[i-1], ident[i]
+		if c == '_' || c == '$' ||
+			(prev >= 'a' && prev <= 'z' && c >= 'A' && c <= 'Z') {
+			out = append(out, strings.ToLower(
+				strings.Trim(ident[start:i], "_$")))
+			start = i
+		}
+	}
+	out = append(out, strings.ToLower(strings.Trim(ident[start:], "_$")))
+	return out
 }
 
 // templateOf collapses ID-like path segments so the same

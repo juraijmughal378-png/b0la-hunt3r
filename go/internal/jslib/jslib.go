@@ -62,7 +62,20 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var scriptSrcRe = regexp.MustCompile(`(?is)<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']`)
+// executableScriptType reports whether a browser would
+// fetch/execute a script element with this type.
+func executableScriptType(typ string) bool {
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	if i := strings.Index(typ, ";"); i >= 0 {
+		typ = strings.TrimSpace(typ[:i])
+	}
+	switch typ {
+	case "", "module", "text/javascript", "application/javascript",
+		"text/ecmascript", "application/ecmascript", "text/jscript":
+		return true
+	}
+	return false
+}
 
 // libraryRule extracts one library's version from a
 // lower-cased script src. The separator-then-digit shape
@@ -74,14 +87,73 @@ type libraryRule struct {
 }
 
 var libraryRules = []libraryRule{
-	{"jquery", regexp.MustCompile(`jquery[-./@]v?(\d+\.\d+\.\d+)`)},
-	{"angularjs", regexp.MustCompile(`angular(?:js)?[-./@]v?(1\.\d+\.\d+)`)},
-	{"bootstrap", regexp.MustCompile(`bootstrap[-./@]v?(\d+\.\d+\.\d+)`)},
-	{"lodash", regexp.MustCompile(`lodash[-./@]v?(\d+\.\d+\.\d+)`)},
-	{"handlebars", regexp.MustCompile(`handlebars[-./@]v?(\d+\.\d+\.\d+)`)},
-	{"moment", regexp.MustCompile(`moment[-./@]v?(\d+\.\d+\.\d+)`)},
-	{"vue", regexp.MustCompile(`vue[-./@]v?(\d+\.\d+\.\d+)`)},
-	{"react", regexp.MustCompile(`react[-./@]v?(\d+\.\d+\.\d+)`)},
+	{"jquery", regexp.MustCompile(`(?:^|[/._-])jquery[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"angularjs", regexp.MustCompile(`(?:^|[/._-])angular(?:js)?[-./@]v?(1\.\d+\.\d+(?:\.\d+)?)`)},
+	{"bootstrap", regexp.MustCompile(`(?:^|[/._-])bootstrap[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"lodash", regexp.MustCompile(`(?:^|[/._-])lodash[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"handlebars", regexp.MustCompile(`(?:^|[/._-])handlebars[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"moment", regexp.MustCompile(`(?:^|[/._-])moment[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"vue", regexp.MustCompile(`(?:^|[/._-])vue[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"react", regexp.MustCompile(`(?:^|[/._-])react[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+}
+
+// cleanScriptSrc reduces a src attribute to the lower-cased
+// URL path a browser would request: entity decoding already
+// happened in the tag parser; here tab/newline removal,
+// backslash authorities, query/fragment stripping (a library
+// named only in the query or host is not loaded),
+// percent-decoding once, and non-http(s) schemes rejected.
+func cleanScriptSrc(raw string) (string, bool) {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	raw = strings.ReplaceAll(raw, `\`, "/")
+	if i := strings.Index(raw, "://"); i > 0 {
+		scheme := strings.ToLower(raw[:i])
+		if scheme != "http" && scheme != "https" {
+			return "", false
+		}
+		raw = raw[i+3:]
+		if j := strings.Index(raw, "/"); j >= 0 {
+			raw = raw[j:]
+		} else {
+			return "", false
+		}
+	} else if strings.HasPrefix(raw, "//") {
+		raw = raw[2:]
+		if j := strings.Index(raw, "/"); j >= 0 {
+			raw = raw[j:]
+		} else {
+			return "", false
+		}
+	} else if i := strings.Index(raw, ":"); i > 0 && !strings.Contains(raw[:i], "/") {
+		// Opaque scheme (data:, blob:, javascript:): the
+		// payload text is not a loaded library file.
+		return "", false
+	}
+	if decoded, err := url.PathUnescape(raw); err == nil {
+		raw = decoded
+	}
+	return strings.ToLower(raw), true
+}
+
+// prereleaseLabel returns the "-beta"-style label right
+// after a matched version, or "".
+func prereleaseLabel(src string, end int) string {
+	if end >= len(src) || src[end] != '-' {
+		return ""
+	}
+	j := end + 1
+	for j < len(src) && (src[j] >= 'a' && src[j] <= 'z' || src[j] >= '0' && src[j] <= '9') {
+		j++
+	}
+	label := src[end+1 : j]
+	if label == "" || label == "min" {
+		return ""
+	}
+	return label
 }
 
 // Entry is one aggregated jslib signal.
@@ -117,32 +189,40 @@ func (e Entry) Detail() string {
 }
 
 // classify applies the threshold table to one
-// library@version pair.
-func classify(name, version string) (verdict string, loud bool) {
+// library@version pair. A prerelease of the threshold
+// version itself (3.5.0-beta) predates the fix.
+func classify(name, version string) (string, bool) {
+	return classifyPre(name, version, false)
+}
+
+func classifyPre(name, version string, prerelease bool) (verdict string, loud bool) {
+	below := func(threshold string) bool {
+		c := compareVersion(version, threshold)
+		return c < 0 || c == 0 && prerelease
+	}
 	switch name {
 	case "jquery":
-		if compareVersion(version, "3.5.0") < 0 {
+		if below("3.5.0") {
 			return VerdictOutdatedVulnerable, true
 		}
 	case "angularjs":
 		return VerdictEOL, true // rule only matches 1.x
 	case "bootstrap":
-		major := majorOf(version)
-		if major <= 4 && compareVersion(version, "4.3.1") < 0 {
+		if majorLE(version, 4) && below("4.3.1") {
 			return VerdictOutdatedVulnerable, true
 		}
 	case "lodash":
-		if compareVersion(version, "4.17.21") < 0 {
+		if below("4.17.21") {
 			return VerdictOutdatedVulnerable, true
 		}
 	case "handlebars":
-		if compareVersion(version, "4.7.7") < 0 {
+		if below("4.7.7") {
 			return VerdictOutdatedVulnerable, true
 		}
 	case "moment":
 		return VerdictDeprecated, false
 	case "vue":
-		if majorOf(version) <= 2 {
+		if majorLE(version, 2) {
 			return VerdictEOL, true
 		}
 	}
@@ -190,18 +270,39 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
-		for _, m := range scriptSrcRe.FindAllStringSubmatch(body, -1) {
-			src := strings.ToLower(strings.TrimSpace(m[1]))
+		scanTags(body, func(tag htmlTag) {
+			if tag.name != "script" || !executableScriptType(tag.attrs["type"]) {
+				return
+			}
+			src, ok := cleanScriptSrc(tag.attrs["src"])
+			if !ok || src == "" {
+				return
+			}
 			for _, rule := range libraryRules {
-				vm := rule.re.FindStringSubmatch(src)
-				if vm == nil {
+				loc := rule.re.FindStringSubmatchIndex(src)
+				if loc == nil {
 					continue
 				}
-				verdict, loud := classify(rule.name, vm[1])
-				add(ex, template, verdict, loud, rule.name+"@"+vm[1])
+				version := src[loc[2]:loc[3]]
+				// The character after the version must be
+				// a delimiter, not more name/version text
+				// (jquery-1.0.0beta is not 1.0.0).
+				if loc[3] < len(src) {
+					c := src[loc[3]]
+					if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+						continue
+					}
+				}
+				label := prereleaseLabel(src, loc[3])
+				verdict, loud := classifyPre(rule.name, version, label != "")
+				library := rule.name + "@" + version
+				if label != "" {
+					library += "-" + label
+				}
+				add(ex, template, verdict, loud, library)
 				break // one library per script src
 			}
-		}
+		})
 	}
 
 	out := []Entry{}
@@ -227,16 +328,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // compareVersion compares dotted numeric versions:
-// -1, 0 or +1. Non-numeric parts count as 0.
+// -1, 0 or +1. Components compare as big integers
+// (leading zeros stripped, then length, then lexical)
+// so a huge component cannot overflow to 0.
 func compareVersion(a, b string) int {
 	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < len(pa) || i < len(pb); i++ {
-		var va, vb int
-		if i < len(pa) {
-			va, _ = strconv.Atoi(pa[i])
+		var va, vb string
+		if i < len(pa) && isAllDigits(pa[i]) {
+			va = strings.TrimLeft(pa[i], "0")
 		}
-		if i < len(pb) {
-			vb, _ = strconv.Atoi(pb[i])
+		if i < len(pb) && isAllDigits(pb[i]) {
+			vb = strings.TrimLeft(pb[i], "0")
+		}
+		if len(va) != len(vb) {
+			if len(va) < len(vb) {
+				return -1
+			}
+			return 1
 		}
 		if va != vb {
 			if va < vb {
@@ -250,8 +359,21 @@ func compareVersion(a, b string) int {
 
 func majorOf(version string) int {
 	head, _, _ := strings.Cut(version, ".")
-	n, _ := strconv.Atoi(head)
+	if !isAllDigits(head) {
+		return 0
+	}
+	n, err := strconv.Atoi(head)
+	if err != nil {
+		return 1 << 30 // huge major: above every threshold
+	}
 	return n
+}
+
+// majorLE reports whether the major component is <= n,
+// overflow-safe like compareVersion.
+func majorLE(version string, n int) bool {
+	head, _, _ := strings.Cut(version, ".")
+	return compareVersion(head, strconv.Itoa(n)) <= 0
 }
 
 // templateOf collapses ID-like path segments so the same

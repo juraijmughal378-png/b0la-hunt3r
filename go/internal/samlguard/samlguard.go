@@ -61,7 +61,12 @@ const maxBodyScan = 256 * 1024
 
 var (
 	assertionRe = regexp.MustCompile(`(?is)<(?:[A-Za-z0-9_-]+:)?Assertion[\s>/]`)
-	signatureRe = regexp.MustCompile(`(?is)<[^>]*:?(Signature|SignedInfo)[\s>/]`)
+	// Exact element names only: NotSignature and friends do
+	// not sign anything (hardening 2026-12-16).
+	signatureRe    = regexp.MustCompile(`(?is)<(?:[A-Za-z0-9_-]+:)?Signature[\s>/]`)
+	signedInfoRe   = regexp.MustCompile(`(?is)<(?:[A-Za-z0-9_-]+:)?SignedInfo[\s>/]`)
+	entityDescRe   = regexp.MustCompile(`<(?:[A-Za-z0-9_-]+:)?Entit(?:y|ies)Descriptor[\s>/]`)
+	metadataPathRe = regexp.MustCompile(`(?i)/saml/metadata(?:[./;]|$)`)
 )
 
 // Entry is one aggregated samlguard signal.
@@ -140,29 +145,49 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
-		params := samlParams(page, ex.RequestBody)
+		params := samlParamValues(page, ex.RequestBody)
 		host := strings.ToLower(page.Hostname())
 
-		if resp, ok := params["samlresponse"]; ok && resp != "" {
+		for _, resp := range params["samlresponse"] {
+			if resp == "" {
+				continue
+			}
 			decoded, ok := decodeSAML(resp)
-			switch {
-			case !ok:
+			if !ok {
 				add(ex, template, VerdictUndecodable, false, "")
-			case signatureRe.MatchString(decoded):
+				continue
+			}
+			// Comments/CDATA quote markup; they do not carry it.
+			decoded = stripXMLInert(decoded)
+			assertions := len(assertionRe.FindAllString(decoded, -1))
+			signatures := len(signatureRe.FindAllString(decoded, -1))
+			switch {
+			case assertions > 1 && assertions > signatures:
+				// Wrapping shape: extra assertions beyond the
+				// signed count must not hide behind a signature.
+				add(ex, template, VerdictUnsignedAssertionShape, true, "")
+			case signatures > 0 || signedInfoRe.MatchString(decoded):
 				add(ex, template, VerdictSignedAssertionShape, false, "")
-			case assertionRe.MatchString(decoded):
+			case assertions > 0:
 				add(ex, template, VerdictUnsignedAssertionShape, true, "")
 			}
 		}
-		if relay, ok := params["relaystate"]; ok && relay != "" {
-			if ext := externalHost(relay, page.Hostname()); ext != "" {
-				add(ex, template, VerdictRelayStateExternal, true, ext)
+		for _, relay := range params["relaystate"] {
+			if relay != "" {
+				if ext := externalHost(relay, page.Hostname()); ext != "" {
+					add(ex, template, VerdictRelayStateExternal, true, ext)
+				}
 			}
 		}
-		_, hasResponse := params["samlresponse"]
-		_, hasRequest := params["samlrequest"]
-		if (hasResponse || hasRequest) &&
-			strings.EqualFold(page.Scheme, "http") && !isLocalhost(host) {
+		hasSAML := false
+		for _, name := range []string{"samlresponse", "samlrequest"} {
+			for _, v := range params[name] {
+				if v != "" {
+					hasSAML = true
+				}
+			}
+		}
+		if hasSAML && strings.EqualFold(page.Scheme, "http") && !isLocalhost(host) {
 			add(ex, template, VerdictPlaintextHTTP, true, host)
 		}
 		if ex.Status >= 200 && ex.Status < 300 {
@@ -170,8 +195,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if len(body) > maxBodyScan {
 				body = body[:maxBodyScan]
 			}
-			if strings.Contains(strings.ToLower(page.Path), "/saml/metadata") ||
-				strings.Contains(body, "EntityDescriptor") {
+			if metadataPathRe.MatchString(page.Path) ||
+				entityDescRe.MatchString(stripXMLInert(body)) {
 				add(ex, template, VerdictMetadataServed, false, host)
 			}
 		}
@@ -199,15 +224,29 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-// samlParams collects SAML parameters (lower-cased names)
-// from the URL query and a form-encoded request body.
+// samlParams collects the first value of each SAML
+// parameter (lower-cased names) from the URL query and a
+// form-encoded request body.
 func samlParams(page *url.URL, requestBody string) map[string]string {
 	out := map[string]string{}
+	for name, vals := range samlParamValues(page, requestBody) {
+		if len(vals) > 0 {
+			out[name] = vals[0]
+		}
+	}
+	return out
+}
+
+// samlParamValues collects every distinct value of each
+// SAML parameter, query before body, capped per parameter.
+// Duplicate parameters are judged too: stacks disagree on
+// first-vs-last, so an unsigned/external second value is
+// still a shape worth surfacing (hardening 2026-12-16).
+func samlParamValues(page *url.URL, requestBody string) map[string][]string {
+	out := map[string][]string{}
 	collect := func(values url.Values) {
-		// Deterministic key order (coverage review
-		// 2026-12-13): case-variant duplicates must not
-		// resolve by map iteration. Exact canonical
-		// spelling wins, then sorted order.
+		// Deterministic key order: exact canonical spelling
+		// first, then sorted order.
 		keys := make([]string, 0, len(values))
 		for name := range values {
 			keys = append(keys, name)
@@ -222,13 +261,18 @@ func samlParams(page *url.URL, requestBody string) map[string]string {
 			return keys[i] < keys[j]
 		})
 		for _, name := range keys {
-			vals := values[name]
 			lower := strings.ToLower(name)
 			switch lower {
 			case "samlresponse", "samlrequest", "relaystate":
-				if len(vals) > 0 {
-					if _, seen := out[lower]; !seen {
-						out[lower] = vals[0]
+				for _, v := range values[name] {
+					seen := false
+					for _, existing := range out[lower] {
+						if existing == v {
+							seen = true
+						}
+					}
+					if !seen && len(out[lower]) < 8 {
+						out[lower] = append(out[lower], v)
 					}
 				}
 			}
@@ -243,6 +287,30 @@ func samlParams(page *url.URL, requestBody string) map[string]string {
 		collect(values)
 	}
 	return out
+}
+
+// stripXMLInert removes XML comments and CDATA sections
+// (unterminated ones swallow the rest) so quoted markup
+// is not judged as carried markup.
+func stripXMLInert(s string) string {
+	for {
+		comment := strings.Index(s, "<!--")
+		cdata := strings.Index(s, "<![CDATA[")
+		start, open, close := -1, 0, ""
+		switch {
+		case comment >= 0 && (cdata < 0 || comment < cdata):
+			start, open, close = comment, 4, "-->"
+		case cdata >= 0:
+			start, open, close = cdata, 9, "]]>"
+		default:
+			return s
+		}
+		end := strings.Index(s[start+open:], close)
+		if end < 0 {
+			return s[:start]
+		}
+		s = s[:start] + s[start+open+end+len(close):]
+	}
 }
 
 // decodeSAML base64-decodes a SAML parameter value,
@@ -291,24 +359,58 @@ func decodeSAML(value string) (string, bool) {
 
 // externalHost returns the host of an absolute or
 // protocol-relative RelayState URL when it differs from
-// the target host, else "".
+// the target host, else "". Browser cleanup applies:
+// tab/LF/CR stripped, leading C0/space trimmed, backslashes
+// read as slashes in authority position.
 func externalHost(relay, targetHost string) string {
-	ref, err := url.Parse(strings.TrimSpace(relay))
-	if err != nil || ref.Host == "" {
+	ref := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(relay)
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	lower := strings.ToLower(ref)
+	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+		head, tail := ref, ""
+		if i := strings.IndexAny(ref, "?#"); i >= 0 {
+			head, tail = ref[:i], ref[i:]
+		}
+		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	} else if len(ref) >= 2 &&
+		(ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		ref = "//" + strings.ReplaceAll(ref[2:], "\\", "/")
+	}
+	parsed, err := url.Parse(ref)
+	if err != nil || parsed.Host == "" {
 		return ""
 	}
-	// Hostname comparison: an explicit default port or
-	// case difference on the same host is not external
-	// (coverage review 2026-12-13).
-	if strings.EqualFold(ref.Hostname(), targetHost) {
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if strings.EqualFold(host, strings.TrimSuffix(targetHost, ".")) {
 		return ""
 	}
-	return strings.ToLower(ref.Hostname())
+	if len(host) > 253 {
+		return "(oversized host)"
+	}
+	return host
 }
 
 func isLocalhost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	if host == "localhost" || host == "::1" ||
+		strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	// The whole 127/8 range is loopback.
+	parts := strings.Split(host, ".")
+	if len(parts) == 4 && parts[0] == "127" {
+		for _, part := range parts[1:] {
+			if part == "" || len(part) > 3 {
+				return false
+			}
+			for _, r := range part {
+				if r < '0' || r > '9' {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // templateOf collapses ID-like path segments so the same

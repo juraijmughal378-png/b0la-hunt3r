@@ -32,6 +32,7 @@ package deviceguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -94,10 +95,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "navigator") || strings.Contains(lower, "getusermedia")) {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -150,42 +147,60 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 // apiPatterns maps each powerful-API call shape to its
 // category shape. Serial's entry point is requestPort;
-// the others request a device.
+// the others request a device. Patterns require a real
+// global reference (optional window. qualifier, no
+// identifier character or dot before it); bracket access
+// and optional chaining are normalised by lexJS.
+const globalPrefix = `(?:^|[^\w$.])(?:window\s*\.\s*)?navigator\s*\.\s*`
+
 var apiPatterns = []struct {
 	re    *regexp.Regexp
 	shape string
 }{
-	{regexp.MustCompile(`\bnavigator\s*\.\s*bluetooth\s*\.\s*requestDevice\s*\(`), "bluetooth:requestDevice"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*usb\s*\.\s*requestDevice\s*\(`), "usb:requestDevice"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*hid\s*\.\s*requestDevice\s*\(`), "hid:requestDevice"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*serial\s*\.\s*requestPort\s*\(`), "serial:requestPort"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*serial\s*\.\s*requestDevice\s*\(`), "serial:requestDevice"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*geolocation\s*\.\s*getCurrentPosition\s*\(`), "geolocation:getCurrentPosition"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*mediaDevices\s*\.\s*getUserMedia\s*\(`), "mediaDevices:getUserMedia"},
-	{regexp.MustCompile(`\bnavigator\s*\.\s*getUserMedia\s*\(`), "mediaDevices:getUserMedia"},
+	{regexp.MustCompile(globalPrefix + `bluetooth\s*\.\s*requestDevice\s*\(`), "bluetooth:requestDevice"},
+	{regexp.MustCompile(globalPrefix + `usb\s*\.\s*requestDevice\s*\(`), "usb:requestDevice"},
+	{regexp.MustCompile(globalPrefix + `hid\s*\.\s*requestDevice\s*\(`), "hid:requestDevice"},
+	{regexp.MustCompile(globalPrefix + `serial\s*\.\s*requestPort\s*\(`), "serial:requestPort"},
+	{regexp.MustCompile(globalPrefix + `serial\s*\.\s*requestDevice\s*\(`), "serial:requestDevice"},
+	{regexp.MustCompile(globalPrefix + `geolocation\s*\.\s*getCurrentPosition\s*\(`), "geolocation:getCurrentPosition"},
+	{regexp.MustCompile(globalPrefix + `geolocation\s*\.\s*watchPosition\s*\(`), "geolocation:watchPosition"},
+	{regexp.MustCompile(globalPrefix + `mediaDevices\s*\.\s*getUserMedia\s*\(`), "mediaDevices:getUserMedia"},
+	{regexp.MustCompile(globalPrefix + `getUserMedia\s*\(`), "mediaDevices:getUserMedia"},
 }
 
-// scan inventories one body. add records one hit.
+// scan inventories one body: executable snippets only,
+// lexed so quoted/commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
-	for _, pattern := range apiPatterns {
-		for range pattern.re.FindAllString(body, -1) {
-			if insecure {
-				add(VerdictInsecureContextAPI, true, pattern.shape)
-			} else {
-				add(VerdictPowerfulAPI, false, pattern.shape)
+	for _, snippet := range extractJS(body) {
+		code, _ := lexJS(snippet)
+		for _, pattern := range apiPatterns {
+			for range pattern.re.FindAllString(code, -1) {
+				if insecure {
+					add(VerdictInsecureContextAPI, true, pattern.shape)
+				} else {
+					add(VerdictPowerfulAPI, false, pattern.shape)
+				}
 			}
 		}
 	}
 }
 
 // isLoopbackHost reports whether the host is one
-// browsers treat as a secure context even over http.
+// browsers treat as a secure context even over http:
+// localhost and *.localhost (trailing dot included) and
+// any loopback IP (the whole 127/8 range, ::1 in any
+// spelling).
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // templateOf collapses ID-like path segments so the same

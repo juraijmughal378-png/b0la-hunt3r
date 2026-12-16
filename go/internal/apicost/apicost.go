@@ -59,6 +59,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -108,7 +109,6 @@ const (
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	numericRe = regexp.MustCompile(`^\d+$`)
-	aliasRe   = regexp.MustCompile(`(?:^|[\s{,])[_A-Za-z][_0-9A-Za-z]*\s*:`)
 )
 
 // limitParams are normalised names whose numeric value
@@ -378,15 +378,19 @@ func observe(ex models.Exchange) []observation {
 	params := requestParams(ex)
 	paginated := false
 	for _, p := range params {
-		norm := normalise(p.name)
-		if limitParams[norm] || paginationParams[norm] {
-			paginated = true
-		}
-		if !limitParams[norm] {
-			continue
-		}
-		if n, ok := parseCount(p.value); ok && (n >= LargePageThreshold || n == -1) {
-			out = append(out, observation{kind: KindPaginationLimit, param: p.name, observed: n})
+		for _, cand := range paramCandidates(p.name) {
+			norm := normalise(cand)
+			if (limitParams[norm] || paginationParams[norm]) &&
+				meaningfulPagination(norm, p.value) {
+				paginated = true
+			}
+			if !limitParams[norm] {
+				continue
+			}
+			if n, ok := parseCount(p.value); ok && (n >= LargePageThreshold || n == -1) {
+				out = append(out, observation{kind: KindPaginationLimit, param: cand, observed: n})
+			}
+			break // one limit candidate per parameter
 		}
 	}
 	if ex.Status >= 200 && ex.Status < 300 {
@@ -421,9 +425,12 @@ type param struct{ name, value string }
 func requestParams(ex models.Exchange) []param {
 	var out []param
 	if parsed, err := url.Parse(ex.URL); err == nil {
-		for name, values := range parsed.Query() {
-			for _, v := range values {
-				out = append(out, param{name, v})
+		// Some stacks also split pairs on ';'.
+		if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+			for name, values := range values {
+				for _, v := range values {
+					out = append(out, param{name, v})
+				}
 			}
 		}
 	}
@@ -432,12 +439,15 @@ func requestParams(ex models.Exchange) []param {
 		return out
 	}
 	if body[0] == '{' || body[0] == '[' {
-		if parsed, err := jsonx.Parse([]byte(body)); err == nil {
-			collectJSONParams(parsed, 0, &out)
+		// Duplicate keys judged worst-first: parsers
+		// disagree on first vs last, so every occurrence
+		// of a limit field is read.
+		if root, err := parseDupJSON(body); err == nil {
+			collectDupParams(root, 0, &out)
 		}
 		return out
 	}
-	if values, err := url.ParseQuery(body); err == nil {
+	if values, err := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); err == nil {
 		for name, vs := range values {
 			for _, v := range vs {
 				out = append(out, param{name, v})
@@ -445,6 +455,102 @@ func requestParams(ex models.Exchange) []param {
 		}
 	}
 	return out
+}
+
+// dupNode is a duplicate-preserving JSON tree: object
+// keys keep every occurrence in document order.
+type dupNode struct {
+	kind   byte // 'o' object, 'a' array, 's' string/number scalar, 'x' other
+	keys   []string
+	vals   []*dupNode
+	arr    []*dupNode
+	scalar string
+}
+
+func parseDupJSON(body string) (*dupNode, error) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	root, err := parseDupValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("extra data after JSON value")
+	}
+	if tok, err := dec.Token(); err == nil {
+		return nil, fmt.Errorf("extra data after JSON value: %v", tok)
+	}
+	return root, nil
+}
+
+func parseDupValue(dec *json.Decoder, depth int) (*dupNode, error) {
+	if depth > 1000 {
+		return nil, fmt.Errorf("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			node := &dupNode{kind: 'o'}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, _ := keyTok.(string)
+				val, err := parseDupValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				node.keys = append(node.keys, key)
+				node.vals = append(node.vals, val)
+			}
+			_, err := dec.Token()
+			return node, err
+		case '[':
+			node := &dupNode{kind: 'a'}
+			for dec.More() {
+				val, err := parseDupValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				node.arr = append(node.arr, val)
+			}
+			_, err := dec.Token()
+			return node, err
+		}
+		return nil, fmt.Errorf("unexpected delimiter %v", t)
+	case string:
+		return &dupNode{kind: 's', scalar: t}, nil
+	case json.Number:
+		return &dupNode{kind: 's', scalar: t.String()}, nil
+	default:
+		return &dupNode{kind: 'x'}, nil
+	}
+}
+
+func collectDupParams(node *dupNode, depth int, out *[]param) {
+	if node == nil || depth > 64 {
+		return
+	}
+	switch node.kind {
+	case 'o':
+		for i, key := range node.keys {
+			child := node.vals[i]
+			if child.kind == 's' {
+				*out = append(*out, param{key, child.scalar})
+			}
+			collectDupParams(child, depth+1, out)
+		}
+	case 'a':
+		for _, item := range node.arr {
+			collectDupParams(item, depth+1, out)
+		}
+	}
 }
 
 func collectJSONParams(value any, depth int, out *[]param) {
@@ -472,60 +578,89 @@ func collectJSONParams(value any, depth int, out *[]param) {
 
 // listLength returns the longest conventional list in a
 // JSON response: a top-level array (field "") or an
-// array under a list field, one level deep.
+// array under a list field, searching through wrapper
+// objects (data.items, data.data) and judging duplicate
+// keys worst-first.
 func listLength(body string) (int, string, bool) {
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return 0, "", false
 	}
-	parsed, err := jsonx.Parse([]byte(trimmed))
+	root, err := parseDupJSON(trimmed)
 	if err != nil {
 		return 0, "", false
 	}
-	switch v := parsed.(type) {
-	case []any:
-		return len(v), "", true
-	case *jsonx.Object:
-		best, field := 0, ""
-		for _, key := range v.Keys {
-			if !listFields[strings.ToLower(key)] {
-				continue
+	if root.kind == 'a' {
+		return len(root.arr), "", true
+	}
+	if root.kind != 'o' {
+		return 0, "", false
+	}
+	best, field := 0, ""
+	var walk func(node *dupNode, depth int)
+	walk = func(node *dupNode, depth int) {
+		if node == nil || node.kind != 'o' || depth > 4 {
+			return
+		}
+		for i, key := range node.keys {
+			child := node.vals[i]
+			if listFields[strings.ToLower(key)] && child.kind == 'a' &&
+				len(child.arr) > best {
+				best, field = len(child.arr), key
 			}
-			if arr, ok := v.Values[key].([]any); ok && len(arr) > best {
-				best, field = len(arr), key
+			if child.kind == 'o' {
+				walk(child, depth+1)
 			}
 		}
-		return best, field, best > 0
 	}
-	return 0, "", false
+	walk(root, 0)
+	return best, field, best > 0
 }
 
 // graphqlQueries extracts observable GraphQL query text:
-// a JSON envelope's "query" (single or batch array) or
+// a JSON envelope's "query" (single or batch array,
+// duplicate keys all read), a form body's query field, or
 // the ?query= parameter. Persisted envelopes yield none.
 func graphqlQueries(ex models.Exchange) []string {
 	var out []string
-	body := strings.TrimSpace(ex.RequestBody)
+	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ex.RequestBody), "\ufeff"))
 	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
-		var single struct {
-			Query string `json:"query"`
-		}
-		var batch []struct {
-			Query string `json:"query"`
-		}
-		if err := json.Unmarshal([]byte(body), &batch); err == nil {
-			for _, e := range batch {
-				if e.Query != "" {
-					out = append(out, e.Query)
+		if root, err := parseDupJSON(body); err == nil {
+			collectQuery := func(node *dupNode) {
+				if node == nil || node.kind != 'o' {
+					return
+				}
+				for i, key := range node.keys {
+					if key == "query" && node.vals[i].kind == 's' &&
+						node.vals[i].scalar != "" {
+						out = append(out, node.vals[i].scalar)
+					}
 				}
 			}
-		} else if err := json.Unmarshal([]byte(body), &single); err == nil && single.Query != "" {
-			out = append(out, single.Query)
+			if root.kind == 'a' {
+				for _, item := range root.arr {
+					collectQuery(item)
+				}
+			} else {
+				collectQuery(root)
+			}
+		}
+	} else if strings.Contains(body, "=") {
+		if values, err := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); err == nil {
+			for _, q := range values["query"] {
+				if q != "" {
+					out = append(out, q)
+				}
+			}
 		}
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
-		if q := parsed.Query().Get("query"); q != "" {
-			out = append(out, q)
+		if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+			for _, q := range values["query"] {
+				if q != "" {
+					out = append(out, q)
+				}
+			}
 		}
 	}
 	return out
@@ -539,11 +674,25 @@ func stripGraphQLNoise(query string) string {
 		switch query[i] {
 		case '"':
 			if strings.HasPrefix(query[i:], `"""`) {
-				end := strings.Index(query[i+3:], `"""`)
+				// Block string: \""" is an escaped
+				// delimiter, not the end.
+				j := i + 3
+				end := -1
+				for j < len(query) {
+					if strings.HasPrefix(query[j:], `\"""`) {
+						j += 4
+						continue
+					}
+					if strings.HasPrefix(query[j:], `"""`) {
+						end = j
+						break
+					}
+					j++
+				}
 				if end < 0 {
 					return b.String()
 				}
-				i += 3 + end + 2
+				i = end + 2
 			} else {
 				for i++; i < len(query) && query[i] != '"'; i++ {
 					if query[i] == '\\' {
@@ -582,31 +731,86 @@ func braceDepth(query string) int {
 	return max
 }
 
+// aliasCount counts Name:field aliases in selection
+// sets. Argument names, variable definitions, directive
+// arguments and input-object keys all live inside
+// parentheses and are not aliases, however many there are.
 func aliasCount(query string) int {
-	return len(aliasRe.FindAllString(stripGraphQLNoise(query), -1))
-}
-
-func parseCount(value string) (int64, bool) {
-	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-	if err != nil {
-		// A float spelling of an integer (1000.0) still sizes a page.
-		f, ferr := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		if ferr != nil || math.IsNaN(f) {
-			return 0, false
-		}
-		// Clamp instead of converting out of range: an
-		// unclamped int64(1e30) wraps negative and the
-		// enormous page size would be missed.
+	s := stripGraphQLNoise(query)
+	count, paren := 0, 0
+	isNameStart := func(c byte) bool {
+		return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	}
+	isName := func(c byte) bool {
+		return isNameStart(c) || c >= '0' && c <= '9'
+	}
+	for i := 0; i < len(s); i++ {
 		switch {
-		case f >= float64(math.MaxInt64):
-			n = math.MaxInt64
-		case f <= float64(math.MinInt64):
-			n = math.MinInt64
-		default:
-			n = int64(f)
+		case s[i] == '(':
+			paren++
+		case s[i] == ')':
+			if paren > 0 {
+				paren--
+			}
+		case isNameStart(s[i]):
+			j := i
+			for j < len(s) && isName(s[j]) {
+				j++
+			}
+			if paren == 0 {
+				k := j
+				for k < len(s) && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r' || s[k] == ',') {
+					k++
+				}
+				if k < len(s) && s[k] == ':' {
+					k++
+					for k < len(s) && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r') {
+						k++
+					}
+					if k < len(s) && isNameStart(s[k]) {
+						count++
+					}
+				}
+			}
+			i = j - 1
 		}
 	}
-	return n, true
+	return count
+}
+
+var countSyntaxRe = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
+
+func parseCount(value string) (int64, bool) {
+	value = strings.TrimSpace(value)
+	// Only plain decimal spellings size a page: Inf,
+	// NaN, hex and underscore forms are not counts, and
+	// a huge digit string clamps instead of wrapping.
+	if !countSyntaxRe.MatchString(value) {
+		return 0, false
+	}
+	if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return n, true
+	} else if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(value, "-") {
+			return math.MinInt64, true
+		}
+		return math.MaxInt64, true
+	}
+	// A float spelling of an integer (1000.0) still sizes a page.
+	f, err := strconv.ParseFloat(value, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, false
+	}
+	switch {
+	case math.IsNaN(f):
+		return 0, false
+	case f >= float64(math.MaxInt64):
+		return math.MaxInt64, true
+	case f <= float64(math.MinInt64):
+		return math.MinInt64, true
+	default:
+		return int64(f), true
+	}
 }
 
 func normalise(name string) string {
@@ -615,6 +819,53 @@ func normalise(name string) string {
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	lowered = strings.ReplaceAll(lowered, ".", "")
 	return lowered
+}
+
+// paramCandidates returns the names a parameter may be
+// sizing a page under: the full name, the base before
+// bracket syntax, each bracket segment (pagination[limit],
+// limit[]), and the last dotted segment (page.limit).
+func paramCandidates(name string) []string {
+	out := []string{name}
+	base := name
+	if i := strings.Index(name, "["); i >= 0 {
+		base = name[:i]
+		out = append(out, base)
+		rest := name[i:]
+		for strings.HasPrefix(rest, "[") {
+			end := strings.Index(rest, "]")
+			if end < 0 {
+				break
+			}
+			if inner := rest[1:end]; inner != "" {
+				out = append(out, inner)
+			}
+			rest = rest[end+1:]
+		}
+	}
+	if i := strings.LastIndex(base, "."); i >= 0 && i+1 < len(base) {
+		out = append(out, base[i+1:])
+	}
+	return out
+}
+
+// meaningfulPagination reports whether a pagination
+// parameter actually carries a usable value: an empty or
+// non-numeric limit/page sizes nothing and must not
+// suppress the unpaginated-list verdict, while a cursor
+// token is opaque text.
+func meaningfulPagination(norm, value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	switch norm {
+	case "cursor", "after", "before", "pagetoken",
+		"nexttoken", "continuationtoken":
+		return true
+	}
+	_, ok := parseCount(value)
+	return ok
 }
 
 // endpointTemplate renders scheme://host/path with

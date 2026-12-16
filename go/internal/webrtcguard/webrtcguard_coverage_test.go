@@ -233,12 +233,16 @@ func TestCoverageCredentialWindowBounds(t *testing.T) {
 	if len(entries) != 1 || entries[0].Verdict != VerdictTURNServer {
 		t.Fatalf("entries = %+v", entries)
 	}
-	// credentials: (plural) and case variants count.
+	// Wave 8: the RTCIceServer member is exactly
+	// "credential"; a capitalised key is ignored by
+	// browsers and does not make the entry loud (the
+	// earlier pin counted case variants). The TURN scheme
+	// itself is case-insensitive and still inventories.
 	entries = Analyze([]models.Exchange{
 		page("https://app.example.test/call",
 			`const cfg = {iceServers:[{urls:"TURN:turn.example.test", Credentials:"example"}]};`),
 	})
-	if len(entries) != 1 || entries[0].Verdict != VerdictTURNCredentials {
+	if len(entries) != 1 || entries[0].Verdict != VerdictTURNServer {
 		t.Fatalf("entries = %+v", entries)
 	}
 }

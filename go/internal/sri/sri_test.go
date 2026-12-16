@@ -34,7 +34,7 @@ func TestCrossOriginScriptNoIntegrityLoud(t *testing.T) {
 
 func TestIntegrityObservedQuiet(t *testing.T) {
 	entries := Analyze([]models.Exchange{
-		page(`<script src="https://cdn.example.net/lib.js" integrity="sha384-abc" crossorigin="anonymous"></script>`),
+		page(`<script src="https://cdn.example.net/lib.js" integrity="sha384-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v" crossorigin="anonymous"></script>`),
 	})
 	if len(entries) != 1 || entries[0].Verdict != VerdictIntegrityObserved || entries[0].Loud {
 		t.Fatalf("entries = %+v", entries)

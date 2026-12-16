@@ -38,6 +38,7 @@ package frameguard
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -59,9 +60,9 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	iframeTagRe = regexp.MustCompile(`(?is)<iframe\b[^>]*>`)
-	srcRe       = regexp.MustCompile(`(?is)\bsrc\s*=\s*["']([^"']*)["']`)
-	sandboxRe   = regexp.MustCompile(`(?is)\bsandbox(?:\s*=\s*["']([^"']*)["'])?`)
+	// Quote-aware tag span: a '>' inside a quoted value
+	// does not end the tag (hardening 2026-12-16).
+	iframeTagRe = regexp.MustCompile(`(?is)<iframe\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 )
 
 // Entry is one aggregated frameguard signal.
@@ -142,6 +143,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "<iframe") {
 			continue
 		}
@@ -153,24 +155,33 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		httpsPage := strings.EqualFold(page.Scheme, "https")
 
 		for _, tag := range iframeTagRe.FindAllString(body, -1) {
-			src := srcRe.FindStringSubmatch(tag)
-			if src == nil || strings.TrimSpace(src[1]) == "" {
-				continue // srcdoc/about:blank: no framed origin
+			attrs := parseAttrs(tag)
+			if _, hasSrcdoc := attrs["srcdoc"]; hasSrcdoc {
+				continue // srcdoc takes precedence over src
 			}
-			lowerSrc := strings.ToLower(strings.TrimSpace(src[1]))
+			src, ok := attrs["src"]
+			if !ok || strings.TrimSpace(src) == "" {
+				continue // about:blank-equivalent: no framed origin
+			}
+			normalized := normalizeRef(src)
+			lowerSrc := strings.ToLower(normalized)
+			sandboxValue, hasSandbox := attrs["sandbox"]
 			if strings.HasPrefix(lowerSrc, "data:") ||
 				strings.HasPrefix(lowerSrc, "blob:") {
-				if sandboxRe.FindStringSubmatch(tag) == nil {
+				if !hasSandbox {
 					add(ex, template, VerdictOpaqueSrc, true, "")
 				}
 				continue
 			}
-			resolved := resolve(page, strings.TrimSpace(src[1]))
+			resolved := resolve(page, normalized)
 			if resolved == nil || resolved.Host == "" {
 				continue
 			}
+			if scheme := strings.ToLower(resolved.Scheme); scheme != "http" && scheme != "https" {
+				continue
+			}
 			host := strings.ToLower(resolved.Hostname())
-			crossOrigin := !strings.EqualFold(resolved.Host, page.Host)
+			crossOrigin := !sameOrigin(page, resolved)
 			if httpsPage && strings.EqualFold(resolved.Scheme, "http") {
 				add(ex, template, VerdictHTTPFrame, true, host)
 			}
@@ -178,13 +189,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictSameOrigin, false, host)
 				continue
 			}
-			sandbox := sandboxRe.FindStringSubmatch(tag)
-			if sandbox == nil {
+			if !hasSandbox {
 				add(ex, template, VerdictCrossOriginUnsandboxed, true, host)
 				continue
 			}
 			tokens := map[string]bool{}
-			for _, tok := range strings.Fields(strings.ToLower(sandbox[1])) {
+			// ASCII whitespace only: NBSP does not separate
+			// sandbox tokens in a browser.
+			for _, tok := range asciiFields(strings.ToLower(sandboxValue)) {
 				tokens[tok] = true
 			}
 			if tokens["allow-scripts"] && tokens["allow-same-origin"] {
@@ -300,4 +312,104 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// attrRe matches one attribute: exact name, then a
+// double-quoted, single-quoted or unquoted value, or no
+// value. Anchoring to start/whitespace/solidus and
+// consuming quoted values whole keeps lookalikes inside a
+// quoted title (and data-src / data-sandbox) inert.
+var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
+
+// parseAttrs returns a tag's attributes, first occurrence
+// winning as in HTML parsing, values entity-decoded.
+func parseAttrs(tag string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
+		name := strings.ToLower(m[1])
+		if _, dup := attrs[name]; dup {
+			continue
+		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		if value == "" {
+			value = m[4]
+		}
+		attrs[name] = html.UnescapeString(value)
+	}
+	return attrs
+}
+
+// stripHTMLComments removes <!-- ... --> spans (an
+// unterminated comment swallows the rest, as in a browser).
+func stripHTMLComments(body string) string {
+	for {
+		start := strings.Index(body, "<!--")
+		if start < 0 {
+			return body
+		}
+		end := strings.Index(body[start+4:], "-->")
+		if end < 0 {
+			return body[:start]
+		}
+		body = body[:start] + body[start+4+end+3:]
+	}
+}
+
+// asciiFields splits on HTML ASCII whitespace only.
+func asciiFields(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	})
+}
+
+// normalizeRef applies browser URL cleanup: tab/LF/CR
+// removed, leading/trailing C0/space trimmed, backslashes
+// read as slashes in special-scheme / protocol-relative
+// references.
+func normalizeRef(ref string) string {
+	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	lower := strings.ToLower(ref)
+	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		special = true
+		ref = "//" + ref[2:]
+	}
+	if special {
+		head, tail := ref, ""
+		if i := strings.IndexAny(ref, "?#"); i >= 0 {
+			head, tail = ref[:i], ref[i:]
+		}
+		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return ref
+}
+
+// sameOrigin compares scheme, host (case/trailing-dot
+// folded) and effective port (default ports, leading
+// zeros folded).
+func sameOrigin(page, ref *url.URL) bool {
+	return strings.EqualFold(page.Scheme, ref.Scheme) &&
+		strings.EqualFold(strings.TrimSuffix(page.Hostname(), "."),
+			strings.TrimSuffix(ref.Hostname(), ".")) &&
+		effectivePort(page) == effectivePort(ref)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		if trimmed := strings.TrimLeft(p, "0"); trimmed != "" {
+			return trimmed
+		}
+		return "0"
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
 }

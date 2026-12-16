@@ -160,15 +160,20 @@ func TestCoverageAnalyzeEdgeInputs(t *testing.T) {
 		}
 	}
 
+	// Wave 12 pin correction: an unquoted src is loaded by
+	// browsers and now inventories (was: want none).
+	if entries := Analyze([]models.Exchange{page(
+		`<script src=https://cdn.example.test/jquery-3.4.1.min.js></script>`)}); len(entries) != 1 || !entries[0].Loud {
+		t.Errorf("unquoted src entries = %+v, want loud", entries)
+	}
 	// No usable versioned src: nothing inventoried.
 	for _, b := range []string{
-		`<script>var x = "jquery-3.4.1";</script>`,                           // inline only
-		`<script src=""></script>`,                                           // empty src
-		`<script src=https://cdn.example.test/jquery-3.4.1.min.js></script>`, // unquoted
-		script("https://cdn.example.test/jquery-3.4.min.js"),                 // two-part version
-		script("https://cdn.example.test/jquery.min.js"),                     // unversioned
-		script("https://cdn.example.test/angular-17.0.0.min.js"),             // modern Angular, not AngularJS
-		script("https://cdn.example.test/unknownlib-1.0.0.min.js"),           // not in table
+		`<script>var x = "jquery-3.4.1";</script>`,                 // inline only
+		`<script src=""></script>`,                                 // empty src
+		script("https://cdn.example.test/jquery-3.4.min.js"),       // two-part version
+		script("https://cdn.example.test/jquery.min.js"),           // unversioned
+		script("https://cdn.example.test/angular-17.0.0.min.js"),   // modern Angular, not AngularJS
+		script("https://cdn.example.test/unknownlib-1.0.0.min.js"), // not in table
 		``, // empty body
 		`<p>no scripts at all</p>`,
 	} {

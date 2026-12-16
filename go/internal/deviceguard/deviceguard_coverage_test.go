@@ -231,7 +231,7 @@ func TestCoverageIsLoopbackHostDirect(t *testing.T) {
 		"localhost": true, "LOCALHOST": true, "127.0.0.1": true,
 		"::1": true, "app.localhost": true,
 		"app.example.test": false, "localhost.example.test": false,
-		"127.0.0.2": false, "": false,
+		"127.0.0.2": true, // hardening wave 7: whole 127/8 is loopback "": false,
 	}
 	for host, want := range cases {
 		if got := isLoopbackHost(host); got != want {

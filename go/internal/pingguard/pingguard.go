@@ -33,11 +33,11 @@ package pingguard
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -53,7 +53,7 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var linkRe = regexp.MustCompile(`(?is)<(?:a|area)\b[^>]*>`)
+var linkRe = regexp.MustCompile(`(?is)<(?:a|area)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 
 // Entry is one aggregated pingguard signal. Shapes
 // carries target relation classes only — never URLs.
@@ -132,6 +132,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "ping") {
 			continue
 		}
@@ -142,11 +143,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 
 		for _, tag := range linkRe.FindAllString(body, -1) {
-			ping, ok := attrValue(tag, "ping")
+			ping, ok := parseAttrs(tag)["ping"]
 			if !ok {
 				continue
 			}
-			targets := strings.Fields(ping)
+			targets := asciiFields(ping)
 			origins := map[string]bool{}
 			for _, raw := range targets {
 				verdict, loud, shape, origin := classifyTarget(page, raw)
@@ -191,7 +192,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // multi-target counting (never recorded); "" for bad
 // schemes and unparseable targets.
 func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape, origin string) {
-	ref, err := url.Parse(raw)
+	ref, err := url.Parse(normalizeRef(raw))
 	if err != nil {
 		return VerdictPingBadScheme, true, "target:unparseable", ""
 	}
@@ -199,9 +200,14 @@ func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape
 		return VerdictPingBadScheme, true, "target:bad-scheme", ""
 	}
 	resolved := page.ResolveReference(ref)
-	origin = resolved.Scheme + "://" + resolved.Host
-	sameOrigin := strings.EqualFold(resolved.Scheme, page.Scheme) &&
-		strings.EqualFold(resolved.Host, page.Host)
+	// Normalised origin for multi-target counting: host
+	// case and default ports do not make a new origin.
+	origin = strings.ToLower(resolved.Scheme) + "://" +
+		strings.ToLower(resolved.Hostname())
+	if port := normalizedPort(resolved); port != "" {
+		origin += ":" + port
+	}
+	sameOrigin := sameOriginURL(page, resolved)
 	switch {
 	case strings.EqualFold(page.Scheme, "https") &&
 		strings.EqualFold(resolved.Scheme, "http"):
@@ -213,35 +219,110 @@ func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape
 	}
 }
 
-var (
-	attrRes   = map[string]*regexp.Regexp{}
-	attrResMu sync.Mutex
-)
+// asciiFields splits on HTML ASCII whitespace only; NBSP
+// and other unicode spaces do not separate ping targets.
+func asciiFields(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	})
+}
 
-// attrValue extracts an attribute value from a tag. The
-// attribute name must start at a boundary that is not a
-// hyphen, so data-ping never matches ping.
-func attrValue(tag, name string) (string, bool) {
-	attrResMu.Lock()
-	re, ok := attrRes[name]
-	attrResMu.Unlock()
-	if !ok {
-		re = regexp.MustCompile(`(?is)(?:^|[\s/])` + regexp.QuoteMeta(name) +
-			`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-		attrResMu.Lock()
-		attrRes[name] = re
-		attrResMu.Unlock()
+// attrRe matches one attribute: exact name, then a
+// double-quoted, single-quoted or unquoted value, or no
+// value at all. Anchoring to start/whitespace/solidus and
+// consuming quoted values whole keeps attribute lookalikes
+// inside a quoted title inert (hardening 2026-12-16).
+var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
+
+// parseAttrs returns a tag's attributes, first occurrence
+// winning as in HTML parsing, values entity-decoded as
+// browsers decode them before use. Presence of a bare
+// attribute is recorded with an empty value.
+func parseAttrs(tag string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
+		name := strings.ToLower(m[1])
+		if _, dup := attrs[name]; dup {
+			continue
+		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		if value == "" {
+			value = m[4]
+		}
+		attrs[name] = html.UnescapeString(value)
 	}
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
+	return attrs
+}
+
+// stripHTMLComments removes <!-- ... --> spans (an
+// unterminated comment swallows the rest, as in a browser)
+// so commented-out markup is not inventoried as served.
+func stripHTMLComments(body string) string {
+	for {
+		start := strings.Index(body, "<!--")
+		if start < 0 {
+			return body
+		}
+		end := strings.Index(body[start+4:], "-->")
+		if end < 0 {
+			return body[:start]
+		}
+		body = body[:start] + body[start+4+end+3:]
 	}
-	for _, v := range m[1:] {
-		if v != "" {
-			return v, true
+}
+
+// normalizeRef applies the URL cleanups browsers perform
+// before parsing: tab/LF/CR removed everywhere, leading
+// and trailing C0 controls/space trimmed, and backslashes
+// read as slashes in special-scheme and protocol-relative
+// references (https:\\host, \\host).
+func normalizeRef(ref string) string {
+	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	lower := strings.ToLower(ref)
+	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		special = true
+		ref = "//" + ref[2:]
+	}
+	if special {
+		head, tail := ref, ""
+		if i := strings.IndexAny(ref, "?#"); i >= 0 {
+			head, tail = ref[:i], ref[i:]
+		}
+		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return ref
+}
+
+// sameOriginURL reports whether two URLs share scheme and
+// host once default ports (https :443, http :80, leading
+// zeros included) are folded away.
+func sameOriginURL(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		normalizedPort(a) == normalizedPort(b)
+}
+
+func normalizedPort(u *url.URL) string {
+	port := strings.TrimLeft(u.Port(), "0")
+	if u.Port() != "" && port == "" {
+		port = "0"
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if port == "" || port == "443" {
+			return ""
+		}
+	case "http":
+		if port == "" || port == "80" {
+			return ""
 		}
 	}
-	return "", true
+	return port
 }
 
 // templateOf collapses ID-like path segments so the same
