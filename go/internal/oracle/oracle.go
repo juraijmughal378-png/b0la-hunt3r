@@ -7,7 +7,9 @@
 //     contains a canary marker registered to identity A,
 //     or an owner-only private value (distinctive value
 //     seen in A's traffic, never in B's own baseline).
-//  2. NOT_CONFIRMED — access was refused (401/403/404)
+//  2. NOT_CONFIRMED — access was refused (401/403/404,
+//     or another refusal 4xx against a known-good
+//     owner baseline)
 //     or B received only its own/public content: no
 //     A-marker, no A-private value.
 //  3. INCONCLUSIVE — transport error, 5xx, redirect,
@@ -56,7 +58,13 @@ const (
 	ClassObjectDelete    Class = "object_delete"
 	ClassStateTransition Class = "state_transition"
 	ClassCacheLeak       Class = "cache_leak"
-	ClassNone            Class = ""
+	// ClassFunctionLevel is a vertical (BFLA) finding:
+	// a low-privilege identity achieved a privileged
+	// function, proven by internal/bfla. It is never
+	// merged with object-level classes: the fix is a
+	// role/function check, not an ownership scope.
+	ClassFunctionLevel Class = "function_level"
+	ClassNone          Class = ""
 )
 
 // Rule names the deterministic rule that decided.
@@ -111,6 +119,16 @@ type Input struct {
 	// request with no credentials. Marker visible there
 	// is public access / broken auth, not BOLA.
 	UnauthenticatedBody string
+	// OwnerStatus is the HTTP status of the owner's own
+	// identical request (0 = unknown). It separates a
+	// refusal from a malformed request: Juice Shop
+	// answers a cross-identity address read with 400
+	// "Malicious activity detected" (found live
+	// 2026-12-16), which is enforcement, not ambiguity —
+	// but only when the owner's identical request
+	// succeeded. Without a known-good owner baseline a
+	// non-standard 4xx stays INCONCLUSIVE.
+	OwnerStatus int
 	// ObjectID identifies the owner's object. A 2xx
 	// response naming the object but carrying neither
 	// marker nor private value is a field-stripped read:
@@ -224,6 +242,10 @@ func Judge(in Input) Decision {
 		}
 		d.Verdict, d.Rule, d.Class = Confirmed, RulePrivateValue, ClassObjectRead
 		d.Field = pv.Field
+		// Bind the proof by hash so evidence packs can be
+		// built for private-value findings (live crAPI
+		// 2026-12-16); raw value never stored.
+		d.MarkerHash = canary.Hash(pv.Value)
 		d.Reason = fmt.Sprintf("%s received %s's private value for field %q",
 			in.AccessedAs, in.OwnerLabel, pv.Field)
 		return d
@@ -240,6 +262,9 @@ func Judge(in Input) Decision {
 	case status == 401 || status == 403 || status == 404:
 		d.Verdict, d.Rule = NotConfirmed, RuleRefused
 		d.Reason = fmt.Sprintf("access refused with status %d and no private data in body", status)
+	case isRefusal4xx(status) && in.OwnerStatus >= 200 && in.OwnerStatus < 300:
+		d.Verdict, d.Rule = NotConfirmed, RuleRefused
+		d.Reason = fmt.Sprintf("owner baseline succeeded (%d) but cross-identity request refused with status %d and no private data in body", in.OwnerStatus, status)
 	case status >= 500:
 		d.Verdict, d.Rule = Inconclusive, RuleServerError
 		d.Reason = fmt.Sprintf("server error status %d; cannot judge access control", status)
@@ -260,6 +285,19 @@ func Judge(in Input) Decision {
 		d.Reason = fmt.Sprintf("unexpected status %d", status)
 	}
 	return d
+}
+
+// isRefusal4xx lists client-error statuses that, against
+// a known-good owner baseline, mean the server refused
+// this identity rather than the request shape: 400 (Juice
+// Shop's anti-IDOR guard), 405, 406, 409, 410, 422.
+// 408/429 stay inconclusive (transient), as do 5xx.
+func isRefusal4xx(status int) bool {
+	switch status {
+	case 400, 405, 406, 409, 410, 422:
+		return true
+	}
+	return false
 }
 
 // ConfirmTwice combines two independent runs of the same
@@ -287,6 +325,14 @@ func ConfirmTwice(first, second Decision) Decision {
 		if first.Verdict == NotConfirmed && second.Verdict == NotConfirmed {
 			out.Verdict, out.Rule = NotConfirmed, first.Rule
 			out.Reason = first.Reason + "; confirmed enforced on second run"
+		} else if first.Verdict == Inconclusive && second.Verdict == Inconclusive &&
+			first.Rule == second.Rule && first.Rule != "" {
+			// Preserve the downgrade rule/reason (shared
+			// baseline, reflected input, public access):
+			// erasing it to a generic "no confirmation"
+			// hides why the proof was rejected.
+			out.Verdict, out.Rule = Inconclusive, first.Rule
+			out.Reason = first.Reason + "; same on second run"
 		} else {
 			out.Verdict = Inconclusive
 			out.Reason = fmt.Sprintf("no confirmation in either run (%s / %s)",
@@ -303,8 +349,12 @@ func (d Decision) Finding(endpoint string) (models.Finding, bool) {
 	if !d.Reportable || d.Verdict != Confirmed {
 		return models.Finding{}, false
 	}
+	title := fmt.Sprintf("BOLA: %s accessed %s's private object", d.AccessedAs, d.OwnerLabel)
+	if d.Class == ClassFunctionLevel {
+		title = fmt.Sprintf("BFLA: %s (low-privilege) achieved a privileged function reserved for %s", d.AccessedAs, d.OwnerLabel)
+	}
 	return models.Finding{
-		Title:         fmt.Sprintf("BOLA: %s accessed %s's private object", d.AccessedAs, d.OwnerLabel),
+		Title:         title,
 		OwnerLabel:    d.OwnerLabel,
 		AccessedAs:    d.AccessedAs,
 		Endpoint:      endpoint,

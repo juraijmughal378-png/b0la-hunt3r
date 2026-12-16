@@ -309,3 +309,20 @@ func TestPrivateValueHardeningClassifyCache(t *testing.T) {
 		t.Fatalf("unconfirmed plain must pass through unchanged: %+v", out)
 	}
 }
+
+// ConfirmTwice must preserve a downgrade rule when both
+// runs downgrade the same way: a shared-baseline
+// rejection reported as generic "no confirmation" hides
+// why the proof was rejected (found wiring
+// --baseline-export into replay, 2026-12-16).
+func TestPrivateValueHardeningConfirmTwicePreservesDowngrade(t *testing.T) {
+	in := pvHardeningInput(`{"email":"` + pvHardeningValue + `"}`)
+	in.BaselineBodies = []string{`{"email":"` + pvHardeningValue + `"}`}
+	d := ConfirmTwice(Judge(in), Judge(in))
+	if d.Verdict != Inconclusive || d.Rule != RuleSharedBaseline || d.Reportable {
+		t.Fatalf("want inconclusive/shared_baseline preserved: %+v", d)
+	}
+	if !strings.Contains(d.Reason, "baseline") {
+		t.Fatalf("downgrade reason erased: %q", d.Reason)
+	}
+}

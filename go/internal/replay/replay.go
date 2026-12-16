@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -125,7 +126,7 @@ func NewEngine(opts Options) *Engine {
 // NonDestructive reports whether method is safe to replay
 // by default.
 func NonDestructive(method string) bool {
-	switch strings.ToUpper(method) {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
@@ -166,6 +167,17 @@ type Trace struct {
 // check this before planning any write test.
 func (e *Engine) AllowsWrites() bool { return e.allowWrites }
 
+// CheckScope reports whether url is inside the engine's
+// scope allowlist, without sending any traffic.
+// Orchestration layers that plan several legs (action,
+// verify read-back, restore) must pre-check every leg
+// URL so an out-of-scope later leg is refused before
+// the first leg's traffic, not discovered after it.
+func (e *Engine) CheckScope(url string) error {
+	_, err := e.scope.Check(url)
+	return err
+}
+
 // ReplayFresh replays with cache-defeating conditions: a
 // unique cache-buster query parameter and no-cache
 // headers, so a shared cache cannot serve identity A's
@@ -174,11 +186,21 @@ func (e *Engine) AllowsWrites() bool { return e.allowWrites }
 // ownership checks (oracle.ClassifyCache).
 func (e *Engine) ReplayFresh(ctx context.Context, recorded models.Exchange, as models.Identity) (Result, error) {
 	fresh := recorded
-	sep := "?"
-	if strings.Contains(fresh.URL, "?") {
-		sep = "&"
+	// The buster belongs in the query the server sees:
+	// insert it before any fragment (appended after '#'
+	// it would never be sent).
+	base, fragment := fresh.URL, ""
+	if i := strings.IndexByte(base, '#'); i >= 0 {
+		base, fragment = base[:i], base[i:]
 	}
-	fresh.URL = fresh.URL + sep + "b0la_cache_buster=" + fmt.Sprintf("%d", e.now().UnixNano())
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+		if strings.HasSuffix(base, "?") || strings.HasSuffix(base, "&") {
+			sep = ""
+		}
+	}
+	fresh.URL = base + sep + "b0la_cache_buster=" + fmt.Sprintf("%d", e.now().UnixNano()) + fragment
 	return e.replay(ctx, fresh, as, map[string]string{
 		"Cache-Control": "no-cache, no-store",
 		"Pragma":        "no-cache",
@@ -242,7 +264,7 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	dur := e.now().Sub(start).Nanoseconds()
 	res := Result{OwnerLabel: recorded.IdentityLabel, AccessedAs: as.Label, DurationNanos: dur}
 	if err != nil {
-		res.TransportErr = err.Error()
+		res.TransportErr = scrubErr(err, recorded.URL)
 		res.Exchange = models.Exchange{
 			IdentityLabel: as.Label, Method: method, URL: recorded.URL,
 			RequestBody: recorded.RequestBody,
@@ -288,16 +310,91 @@ func (e *Engine) throttle() {
 
 // authShaped reports whether a header name carries auth
 // material and must never be carried over from a
-// recording or shown unmasked in a trace.
+// recording or shown unmasked in a trace. Matching is
+// by whole name segment (split on '-'/'_') so
+// X-Credential, X-Signature and X-Api_Key count while
+// ordinary names stay carryable.
 func authShaped(name string) bool {
-	n := strings.ToLower(name)
-	switch n {
-	case "authorization", "cookie", "set-cookie", "proxy-authorization":
-		return true
+	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+	for _, w := range words {
+		switch w {
+		case "authorization", "cookie", "token", "secret",
+			"session", "auth", "credential", "credentials",
+			"signature", "password", "passwd", "bearer",
+			"jwt", "otp", "apikey", "private":
+			return true
+		}
 	}
-	return strings.Contains(n, "token") || strings.Contains(n, "api-key") ||
-		strings.Contains(n, "apikey") || strings.Contains(n, "secret") ||
-		strings.Contains(n, "session") || strings.Contains(n, "auth")
+	joined := strings.Join(words, "")
+	return strings.Contains(joined, "apikey") ||
+		strings.Contains(joined, "accesstoken") ||
+		strings.Contains(joined, "refreshtoken")
+}
+
+// sensitiveParam reports whether a query/matrix
+// parameter name names credential material.
+func sensitiveParam(name string) bool {
+	for _, w := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
+	}) {
+		switch w {
+		case "token", "auth", "password", "passwd", "secret",
+			"session", "cookie", "credential", "credentials",
+			"signature", "sig", "jwt", "bearer", "otp",
+			"apikey", "key", "private":
+			return true
+		}
+	}
+	return false
+}
+
+// scrubTraceURL makes a recorded URL safe for the trace:
+// canary markers hashed, userinfo and the fragment
+// dropped, credential-shaped query/matrix values
+// redacted. The object reference stays readable.
+func scrubTraceURL(raw string) string {
+	raw = MaskCanaries(raw)
+	u, err := url.Parse(raw)
+	if err != nil {
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			return raw[:i]
+		}
+		return raw
+	}
+	u.User = nil
+	u.Fragment = ""
+	u.RawFragment = ""
+	if q := u.Query(); len(q) > 0 {
+		for name := range q {
+			if sensitiveParam(name) {
+				q.Set(name, "REDACTED")
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	if strings.Contains(u.Path, ";") {
+		segs := strings.Split(u.Path, "/")
+		for i, seg := range segs {
+			parts := strings.Split(seg, ";")
+			for j, param := range parts[1:] {
+				name, _, _ := strings.Cut(param, "=")
+				if sensitiveParam(name) {
+					parts[j+1] = name + "=REDACTED"
+				}
+			}
+			segs[i] = strings.Join(parts, ";")
+		}
+		u.Path = strings.Join(segs, "/")
+	}
+	return u.String()
+}
+
+// scrubErr renders a transport error without the raw
+// recorded URL (which may carry credential query values).
+func scrubErr(err error, recordedURL string) string {
+	return strings.ReplaceAll(err.Error(), recordedURL, scrubTraceURL(recordedURL))
 }
 
 // allowlistedResponseHeaders captures only the response
@@ -325,7 +422,14 @@ func replayUnsafeHeader(name string) bool {
 	switch strings.ToLower(name) {
 	case "idempotency-key", "x-idempotency-key", "x-request-id",
 		"x-correlation-id", "if-match", "if-none-match",
-		"if-modified-since", "if-unmodified-since":
+		"if-modified-since", "if-unmodified-since",
+		// A method-override header would turn a
+		// non-destructive replay into a write on servers
+		// honouring it; Range/If-Range would fetch a
+		// partial representation the oracle misreads.
+		"x-http-method-override", "x-method-override",
+		"x-original-method", "range", "if-range",
+		"host", "content-length", "transfer-encoding":
 		return true
 	}
 	return false
@@ -334,7 +438,7 @@ func replayUnsafeHeader(name string) bool {
 func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string) Trace {
 	return Trace{
 		Method:          req.Method,
-		URL:             req.URL.String(),
+		URL:             scrubTraceURL(req.URL.String()),
 		Status:          status,
 		RequestHeaders:  maskedHeaders(req.Header),
 		ResponseHeaders: maskedHeaders(respHeader),

@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
 // A write/delete finding must never be titled as a mere
@@ -213,5 +215,76 @@ func TestBuildWritePackRedactsMarkerAndToken(t *testing.T) {
 	// never from a baked-in value.
 	if !strings.Contains(pack.ReplayScript, "Authorization: $B0LA_ACCESSED_AS_AUTH") {
 		t.Fatalf("replay script must read auth from the environment:\n%s", pack.ReplayScript)
+	}
+}
+
+// TestFunctionEvidencePack pins the BFLA pack shape:
+// API5/CWE-863 mapping, admin/low/unauth matrix,
+// redacted traces, low-privilege curl placeholder, and
+// a private-value proof binding without a canary hash.
+func TestFunctionEvidencePack(t *testing.T) {
+	private := "admin-only-" + "private-value"
+	d := oracle.Decision{
+		Verdict: oracle.Confirmed, Rule: "function_privileged_proof",
+		Class: oracle.ClassFunctionLevel, OwnerLabel: "admin", AccessedAs: "bob",
+		Reportable: true, Reproductions: 2,
+		Reason: "bob received the privileged proof value",
+	}
+	ex := func(label string) models.Exchange {
+		return models.Exchange{
+			IdentityLabel: label, Method: "GET",
+			URL:    "http://127.0.0.1:8888/admin/users?note=" + private,
+			Status: 200, ResponseBody: `{"note":"` + private + `"}`,
+		}
+	}
+	pack, err := Build(Input{
+		Decision: d, Baseline: ex("admin"),
+		First:  replay.Result{Exchange: ex("bob")},
+		Second: replay.Result{Exchange: ex("bob")},
+		Function: &FunctionEvidence{
+			AdminLabel: "admin", LowLabel: "bob",
+			ProofKind: "private_value", ProofHash: hashOf(private),
+			Legs: []FunctionLeg{
+				{Name: "Admin baseline", Identity: "admin", Method: "GET",
+					URL: "http://127.0.0.1:8888/admin/users", Status: 200,
+					ProofPresent: "yes", Trace: "GET /admin/users -> 200\n< body: " + private},
+				{Name: "Low-privilege (run 1)", Identity: "bob", Method: "GET",
+					URL: "http://127.0.0.1:8888/admin/users", Status: 200, ProofPresent: "yes"},
+				{Name: "Unauthenticated", Identity: "unauthenticated", Method: "GET",
+					URL: "http://127.0.0.1:8888/admin/users", Status: 401, ProofPresent: "no"},
+			},
+			RedactValues: []string{private},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pack.Contract.Finding.OWASP != "API5:2023" || pack.Contract.Finding.CWE != "CWE-863" {
+		t.Fatalf("mapping = %s %s", pack.Contract.Finding.OWASP, pack.Contract.Finding.CWE)
+	}
+	if !strings.HasPrefix(pack.Contract.Finding.Title, "BFLA:") {
+		t.Fatalf("title = %q", pack.Contract.Finding.Title)
+	}
+	for _, artefact := range []string{pack.Markdown, pack.HTML, pack.ReplayScript, string(pack.ContractJSON)} {
+		if strings.Contains(artefact, private) {
+			t.Fatal("raw private value leaked into evidence artefact")
+		}
+	}
+	for _, want := range []string{"Comparison matrix", "Admin baseline",
+		"Unauthenticated", "Redacted traces", "function-level authorization"} {
+		if !strings.Contains(pack.Markdown, want) {
+			t.Errorf("markdown missing %q", want)
+		}
+	}
+	if !strings.Contains(pack.ReplayScript, "$B0LA_LOW_PRIV_AUTH") {
+		t.Errorf("replay script missing placeholder:\n%s", pack.ReplayScript)
+	}
+	sarifRaw, err := pack.SARIF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(sarifRaw), private) ||
+		!strings.Contains(string(sarifRaw), "Broken function level authorization") {
+		t.Fatal("sarif leak or wrong class description")
 	}
 }

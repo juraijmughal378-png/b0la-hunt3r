@@ -64,9 +64,10 @@ func TestHTMLWritePackEscapedAndComplete(t *testing.T) {
 		"Enforce object-level authorization in the data layer",
 		// Standalone styling: inline, scheme-aware, printable.
 		"<style>", "prefers-color-scheme: dark", "@media print",
-		// Injected markup, escaped in reason and endpoints.
+		// Injected markup, escaped in reason; in endpoints
+		// the wave-16 URL scrub percent-encodes it instead.
 		"&lt;script&gt;alert(1)&lt;/script&gt;",
-		"&lt;script&gt;alert(2)&lt;/script&gt;",
+		"%3Cscript%3Ealert%282%29%3C/script%3E",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("write HTML missing %q:\n%s", want, html)

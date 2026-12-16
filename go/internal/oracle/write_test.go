@@ -85,3 +85,18 @@ func TestFieldStrippedClassAndCacheClassify(t *testing.T) {
 		t.Fatal("both confirmed must stay confirmed")
 	}
 }
+
+// Live Juice Shop 2026-12-16: bob's PUT rewrote alice's
+// address and transferred ownership; owner read-back
+// refused (400). Class must stay object_write.
+func TestJudgeWritePutGoneIsObjectWrite(t *testing.T) {
+	in := WriteInput{
+		OwnerLabel: "alice", AccessedAs: "bob", Method: "PUT",
+		Pre:  Snapshot{Exists: true, MarkerPresent: true, Status: 200, ContentHash: "aaa"},
+		Post: Snapshot{Exists: false, MarkerPresent: false, Status: 400},
+	}
+	d := JudgeWrite(in)
+	if d.Verdict != Confirmed || d.Class != ClassObjectWrite {
+		t.Fatalf("want CONFIRMED object_write, got %s %s (%s)", d.Verdict, d.Class, d.Reason)
+	}
+}

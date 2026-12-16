@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
@@ -51,20 +50,20 @@ func (p Pack) SARIF() ([]byte, error) {
 	if toolVersion == "" {
 		toolVersion = ToolVersion
 	}
-	ruleID := sarifRuleID(c.Oracle.Rule)
-	uri := sarifScrubURL(accessed.URL)
+	ruleID := sarifRuleID(c)
+	uri := scrubEvidenceURL(accessed.URL)
 
-	message := c.Finding.Title
-	if detail := strings.TrimSpace(c.Oracle.Detail); detail != "" && detail != message {
+	message := replay.MaskCanaries(c.Finding.Title)
+	if detail := strings.TrimSpace(replay.MaskCanaries(c.Oracle.Detail)); detail != "" && detail != message {
 		message += " — " + detail
 	}
 
 	rule := sarifRule{
 		ID:               ruleID,
-		ShortDescription: sarifMessage{Text: "Broken object level authorization (BOLA): one identity reached another identity's private object"},
+		ShortDescription: sarifMessage{Text: sarifShortDescription(c)},
 		DefaultConfig:    sarifDefaultConfiguration{Level: "error"},
 		Properties: map[string]any{
-			"tags":     []string{"security", "bola", "access-control"},
+			"tags":     sarifTags(c),
 			"severity": c.Finding.Severity,
 			"owasp":    c.Finding.OWASP,
 			"cwe":      c.Finding.CWE,
@@ -74,7 +73,7 @@ func (p Pack) SARIF() ([]byte, error) {
 		rule.Help = &sarifMessage{Text: c.Remediation}
 	}
 	if detail := strings.TrimSpace(c.Oracle.Detail); detail != "" {
-		rule.FullDescription = &sarifMessage{Text: detail}
+		rule.FullDescription = &sarifMessage{Text: replay.MaskCanaries(detail)}
 	}
 
 	log := sarifLog{
@@ -122,12 +121,12 @@ func (p Pack) SARIF() ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
-// sarifRuleID names the rule after the deterministic oracle
-// rule that confirmed the finding (the contract carries no
-// separate finding class), e.g. BOLA-canary_marker_match.
-func sarifRuleID(oracleRule string) string {
+// sarifRuleID names the rule after the deterministic
+// oracle rule that confirmed the finding, prefixed by
+// the proven class: a BFLA pack is never labelled BOLA.
+func sarifRuleID(c proofcontract.Pack) string {
 	var b strings.Builder
-	for _, r := range strings.TrimSpace(oracleRule) {
+	for _, r := range strings.TrimSpace(c.Oracle.Rule) {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
 			b.WriteRune(r)
@@ -139,32 +138,11 @@ func sarifRuleID(oracleRule string) string {
 	if suffix == "" {
 		suffix = proofcontract.VerdictConfirmed
 	}
-	return "BOLA-" + suffix
-}
-
-// sarifScrubURL keeps the accessed URL usable as a SARIF
-// location while removing anything credential-shaped:
-// userinfo, canary markers, and sensitive query values.
-func sarifScrubURL(raw string) string {
-	raw = replay.MaskCanaries(strings.TrimSpace(raw))
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
+	prefix := "BOLA-"
+	if c.Finding.OWASP == "API5:2023" {
+		prefix = "BFLA-"
 	}
-	u.User = nil
-	if q := u.Query(); len(q) > 0 {
-		for key := range q {
-			lower := strings.ToLower(key)
-			for _, needle := range []string{"token", "auth", "password", "secret", "api_key", "apikey", "key", "canary", "marker", "session", "cookie"} {
-				if strings.Contains(lower, needle) {
-					q.Set(key, "REDACTED")
-					break
-				}
-			}
-		}
-		u.RawQuery = q.Encode()
-	}
-	return u.String()
+	return prefix + suffix
 }
 
 // sarifFingerprint gives dashboards a stable identity for
@@ -239,4 +217,21 @@ type sarifArtifactLocation struct {
 
 type sarifRegion struct {
 	StartLine int `json:"startLine"`
+}
+
+// sarifShortDescription names the proven class: a
+// function-level (BFLA) pack must never be described
+// as an object-level (BOLA) result in a dashboard.
+func sarifShortDescription(c proofcontract.Pack) string {
+	if c.Finding.OWASP == "API5:2023" {
+		return "Broken function level authorization (BFLA): a low-privilege identity achieved a privileged function"
+	}
+	return "Broken object level authorization (BOLA): one identity reached another identity's private object"
+}
+
+func sarifTags(c proofcontract.Pack) []string {
+	if c.Finding.OWASP == "API5:2023" {
+		return []string{"security", "bfla", "access-control"}
+	}
+	return []string{"security", "bola", "access-control"}
 }

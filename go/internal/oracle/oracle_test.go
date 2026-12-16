@@ -232,3 +232,36 @@ func TestJudgeNegativeControlAndPublicAccess(t *testing.T) {
 		t.Fatalf("clean controls must keep confirmation: %+v", d)
 	}
 }
+
+func TestJudgeRefusal4xxNeedsOwnerBaseline(t *testing.T) {
+	// Juice Shop live shape 2026-12-16: owner 200,
+	// cross-identity 400 "Malicious activity detected".
+	mk := func(ownerStatus int) Input {
+		return Input{OwnerLabel: "alice", AccessedAs: "bob", OwnerStatus: ownerStatus,
+			Replay: replay.Result{Exchange: models.Exchange{Status: 400,
+				ResponseBody: `{"status":"error","data":"Malicious activity detected."}`}}}
+	}
+	if d := Judge(mk(200)); d.Verdict != NotConfirmed || d.Rule != RuleRefused {
+		t.Errorf("owner 200 + cross 400 = %s/%s, want NOT_CONFIRMED/access_refused", d.Verdict, d.Rule)
+	}
+	if d := Judge(mk(0)); d.Verdict != Inconclusive {
+		t.Errorf("unknown owner baseline + cross 400 = %s, want INCONCLUSIVE", d.Verdict)
+	}
+	if d := Judge(mk(400)); d.Verdict != Inconclusive {
+		t.Errorf("owner also 400 (malformed request) = %s, want INCONCLUSIVE", d.Verdict)
+	}
+	for _, st := range []int{405, 406, 409, 410, 422} {
+		in := mk(200)
+		in.Replay.Exchange.Status = st
+		if d := Judge(in); d.Verdict != NotConfirmed {
+			t.Errorf("owner 200 + cross %d = %s, want NOT_CONFIRMED", st, d.Verdict)
+		}
+	}
+	for _, st := range []int{408, 429, 418} {
+		in := mk(200)
+		in.Replay.Exchange.Status = st
+		if d := Judge(in); d.Verdict != Inconclusive {
+			t.Errorf("owner 200 + cross %d = %s, want INCONCLUSIVE (transient/unknown)", st, d.Verdict)
+		}
+	}
+}

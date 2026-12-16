@@ -1,0 +1,383 @@
+package oracle
+
+import (
+	"encoding/json"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+)
+
+// ExtractPrivateValues pulls owner-only distinctive values
+// out of the owner's own recorded response body so the
+// replay CLI can judge cross-identity responses against
+// them. Found live 2026-12-16 on crAPI: bob received
+// alice's vehicle location and email, but the CLI never
+// populated PrivateValues, so only canary markers could
+// confirm and a real BOLA judged NOT_CONFIRMED.
+//
+// Extraction is conservative (false positives are worse
+// than misses): a value counts only when it sits in a
+// sensitive-named JSON field, or is a whole-value
+// email-shaped string, is at least MinPrivateValueLen
+// long, and does not appear in the request (URL/body)
+// where reflection could explain it. An email embedded
+// in free text ("contact alice@lab.local please") is
+// NOT extracted: only a value that is exactly an email
+// counts. The oracle's baseline/reflection/public
+// controls still apply on top.
+//
+// Hardening caps (2026-12-16 FP-killer wave): bodies
+// over MaxExtractBodyBytes yield nothing rather than
+// being parsed unbounded; at most MaxPrivateValues
+// values are returned (deterministic order: sorted
+// object keys, array order — later values are dropped,
+// a miss, never a false positive); values over
+// MaxPrivateValueLen, placeholder values (one repeated
+// rune, a strictly sequential digit run), and values
+// containing a canary marker (the canary path, with its
+// registry owner check, must decide those) are rejected.
+// Nesting depth and total walked nodes are bounded so a
+// hostile or pathological body cannot blow the stack or
+// burn unbounded CPU.
+//
+// Numeric JSON values are extracted ONLY for coordinate
+// fields (lat/latitude/lng/longitude/long) and only
+// when the literal is distinctive: in range, non-zero,
+// at least five fractional digits, at least
+// MinPrivateValueLen long. The raw literal is kept, so
+// it substring-matches the same serialisation in the
+// replayed body (a trailing-zero variant still matches
+// as a prefix; a re-rounded variant is a miss). Numeric
+// phone/account/id values are never extracted: JSON
+// numbers lose leading zeros and formatting, and short
+// integers collide with ordinary content.
+const (
+	// MaxPrivateValues caps how many private values one
+	// body contributes to a judgement.
+	MaxPrivateValues = 64
+	// MaxPrivateValueLen caps one value's length; longer
+	// strings are unwieldy evidence and costly to search.
+	MaxPrivateValueLen = 512
+	// MaxExtractBodyBytes caps the owner body size that
+	// extraction will parse at all.
+	MaxExtractBodyBytes = 1 << 20
+	maxExtractDepth     = 64
+	maxExtractNodes     = 100000
+)
+
+// sensitiveFields are normalised field names (lowercase,
+// separators stripped) whose string values are treated
+// as owner-private. Generic names (name, id, code,
+// status, type) are deliberately absent: their values
+// are routinely shared or public.
+var sensitiveFields = map[string]bool{
+	"email": true, "emailaddress": true, "owneremail": true,
+	"useremail": true, "contactemail": true,
+	"phone": true, "phonenumber": true, "mobile": true,
+	"mobilenumber": true, "telephone": true, "tel": true,
+	"ownerphone": true, "number": true,
+	"latitude": true, "longitude": true, "lat": true,
+	"lng": true, "long": true,
+	"vin": true, "pincode": true, "zipcode": true,
+	"postalcode": true,
+	"address":    true, "streetaddress": true,
+	"homeaddress": true, "billingaddress": true,
+	"shippingaddress": true,
+	"ssn":             true, "passport": true, "passportnumber": true,
+	"iban": true, "accountnumber": true, "bankaccount": true,
+	"routingnumber": true, "cardnumber": true,
+	"creditcard": true, "taxid": true,
+	"fullname": true, "firstname": true, "lastname": true,
+	"surname": true, "username": true,
+	"dateofbirth": true, "dob": true,
+}
+
+// sensitiveTokens match one token of a compound field
+// name (primary_email, contactPhone, home_address) so
+// spelling variants do not need enumerating. A deny
+// qualifier token anywhere in the name vetoes the match:
+// email_domain / phone_type / email_verified describe
+// metadata about a value, and their values ("lab.local",
+// "mobile", "true"-shaped strings) are shared content.
+var sensitiveTokens = map[string]bool{
+	"email": true, "phone": true, "telephone": true,
+	"mobile": true, "latitude": true, "longitude": true,
+	"lat": true, "lng": true, "vin": true, "ssn": true,
+	"passport": true, "iban": true, "address": true,
+	"pincode": true,
+}
+
+var denyQualifierTokens = map[string]bool{
+	"verified": true, "domain": true, "type": true,
+	"status": true, "count": true, "exists": true,
+	"visible": true, "public": true, "format": true,
+	"length": true, "provider": true, "carrier": true,
+	"country": true, "code": true, "hash": true,
+	"masked": true, "hint": true,
+}
+
+var coordinateFields = map[string]bool{
+	"latitude": true, "longitude": true, "lat": true,
+	"lng": true, "long": true,
+}
+
+var emailShape = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$`)
+
+// normaliseField lowercases and strips separators:
+// owner_email / ownerEmail / owner-email -> owneremail.
+func normaliseField(field string) string {
+	return strings.NewReplacer("_", "", "-", "", " ", "", ".", "").
+		Replace(strings.ToLower(field))
+}
+
+// fieldTokens splits a field name on separators and
+// camelCase humps: contactPhoneNumber -> contact phone
+// number; owner_email -> owner email.
+func fieldTokens(field string) []string {
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	var prev rune
+	for _, r := range field {
+		switch {
+		case r == '_' || r == '-' || r == ' ' || r == '.':
+			flush()
+		case unicode.IsUpper(r) && len(cur) > 0 && !unicode.IsUpper(prev):
+			flush()
+			cur = append(cur, r)
+		default:
+			cur = append(cur, r)
+		}
+		prev = r
+	}
+	flush()
+	return tokens
+}
+
+// isSensitiveField reports whether values under this
+// field name count as owner-private.
+func isSensitiveField(field string) bool {
+	if sensitiveFields[normaliseField(field)] {
+		return true
+	}
+	tokens := fieldTokens(field)
+	hit := false
+	for _, tok := range tokens {
+		if denyQualifierTokens[tok] {
+			return false
+		}
+		if sensitiveTokens[tok] {
+			hit = true
+		}
+	}
+	// full_name / owner_full_name tokenise to full+name,
+	// neither sensitive alone.
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == "full" && tokens[i+1] == "name" {
+			hit = true
+		}
+	}
+	return hit
+}
+
+func isCoordinateField(field string) bool {
+	if coordinateFields[normaliseField(field)] {
+		return true
+	}
+	for _, tok := range fieldTokens(field) {
+		if coordinateFields[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// coordinateOK validates a coordinate literal (string or
+// raw JSON number): parseable, in range for its axis,
+// non-zero, and precise enough to be distinctive (at
+// least five fractional digits, ~1m). A coarse or zero
+// coordinate is shared content, not proof.
+func coordinateOK(field, literal string) bool {
+	if len(literal) < MinPrivateValueLen {
+		return false
+	}
+	dot := strings.IndexByte(literal, '.')
+	if dot < 0 {
+		return false
+	}
+	frac := literal[dot+1:]
+	// Strip an exponent tail before counting precision;
+	// exponent-form coordinates are not distinctive
+	// serialisations and never substring-match reliably.
+	if strings.ContainsAny(frac, "eE") {
+		return false
+	}
+	if len(frac) < 5 {
+		return false
+	}
+	f, err := strconv.ParseFloat(literal, 64)
+	if err != nil || f == 0 {
+		return false
+	}
+	norm := normaliseField(field)
+	isLat := norm == "lat" || norm == "latitude" ||
+		hasToken(field, "lat") || hasToken(field, "latitude")
+	if isLat {
+		return f >= -90 && f <= 90
+	}
+	return f >= -180 && f <= 180
+}
+
+func hasToken(field, want string) bool {
+	for _, tok := range fieldTokens(field) {
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
+// placeholderValue rejects values that look like filler
+// rather than a person's data: one repeated rune
+// ("aaaaaaaa", "00000000") or a strictly sequential
+// digit run ("12345678", "87654321").
+func placeholderValue(v string) bool {
+	runes := []rune(v)
+	same := true
+	for _, r := range runes[1:] {
+		if r != runes[0] {
+			same = false
+			break
+		}
+	}
+	if same {
+		return true
+	}
+	asc, desc := true, true
+	for i, r := range runes {
+		if r < '0' || r > '9' {
+			return false
+		}
+		if i > 0 {
+			if r != runes[i-1]+1 {
+				asc = false
+			}
+			if r != runes[i-1]-1 {
+				desc = false
+			}
+		}
+	}
+	return asc || desc
+}
+
+// ExtractPrivateValues returns deduplicated private
+// values from a JSON response body, capped as documented
+// above. exclude holds request-side strings (URL,
+// request body); values found there — raw, URL-decoded,
+// or case-insensitively — are dropped, since reflection
+// could explain them. Non-JSON and over-cap bodies yield
+// nothing.
+func ExtractPrivateValues(body string, exclude ...string) []PrivateValue {
+	if len(body) > MaxExtractBodyBytes {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return nil
+	}
+	// Pre-expand exclusions: raw + URL-decoded forms,
+	// lowercased for case-insensitive comparison (a
+	// server may normalise case when reflecting).
+	var excludes []string
+	for _, ex := range exclude {
+		if ex == "" {
+			continue
+		}
+		excludes = append(excludes, strings.ToLower(ex))
+		if un, err := url.QueryUnescape(ex); err == nil && un != ex {
+			excludes = append(excludes, strings.ToLower(un))
+		}
+		if un, err := url.PathUnescape(ex); err == nil && un != ex {
+			excludes = append(excludes, strings.ToLower(un))
+		}
+	}
+	seen := map[string]bool{}
+	var out []PrivateValue
+	nodes := 0
+	accept := func(field, value string) {
+		if len(out) >= MaxPrivateValues {
+			return
+		}
+		value = strings.TrimSpace(value)
+		if len(value) < MinPrivateValueLen || len(value) > MaxPrivateValueLen {
+			return
+		}
+		if seen[value] || placeholderValue(value) {
+			return
+		}
+		if len(canary.FindMarkers(value)) > 0 {
+			return
+		}
+		lower := strings.ToLower(value)
+		for _, ex := range excludes {
+			if strings.Contains(ex, lower) {
+				return
+			}
+		}
+		seen[value] = true
+		out = append(out, PrivateValue{Field: field, Value: value})
+	}
+	var walk func(field string, v any, depth int)
+	walk = func(field string, v any, depth int) {
+		nodes++
+		if nodes > maxExtractNodes || depth > maxExtractDepth ||
+			len(out) >= MaxPrivateValues {
+			return
+		}
+		switch t := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(k, t[k], depth+1)
+			}
+		case []any:
+			for _, e := range t {
+				walk(field, e, depth+1)
+			}
+		case string:
+			trimmed := strings.TrimSpace(t)
+			if isCoordinateField(field) {
+				if coordinateOK(field, trimmed) {
+					accept(field, trimmed)
+				}
+				return
+			}
+			if !isSensitiveField(field) && !emailShape.MatchString(trimmed) {
+				return
+			}
+			accept(field, trimmed)
+		case json.Number:
+			if isCoordinateField(field) && coordinateOK(field, t.String()) {
+				accept(field, t.String())
+			}
+		}
+	}
+	walk("", root, 0)
+	return out
+}

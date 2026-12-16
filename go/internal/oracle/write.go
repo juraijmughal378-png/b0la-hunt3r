@@ -221,10 +221,17 @@ func JudgeWrite(in WriteInput) Decision {
 	switch {
 	case postGone && (in.Post.Status == 404 || in.Post.Status == 410 || !in.Post.Exists):
 		d.Verdict, d.Rule = Confirmed, RuleStateDeleted
-		if method != "DELETE" {
+		// Class follows the method, not the disappearance:
+		// live Juice Shop 2026-12-16, bob's PUT rewrote
+		// alice's address and transferred ownership, so the
+		// owner read-back refused — a write finding, not a
+		// delete. PUT/PATCH keep object_write; DELETE and
+		// state-transition POST that remove the object are
+		// object_delete.
+		if method == "POST" {
 			d.Class = ClassObjectDelete
 		}
-		d.Reason = fmt.Sprintf("%s's %s removed %s's canary object: owner post-state status %d, marker absent (pre-state hash %s)",
+		d.Reason = fmt.Sprintf("%s's %s removed %s's canary object from the owner: owner post-state status %d, marker absent (pre-state hash %s)",
 			in.AccessedAs, method, in.OwnerLabel, in.Post.Status, shortHash(in.Pre.ContentHash))
 	case postGone:
 		// Object still readable but marker stripped/

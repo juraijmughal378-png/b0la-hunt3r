@@ -44,22 +44,43 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	dlRow(&b, "Severity", pack.Finding.Severity)
 	dlRow(&b, "OWASP", pack.Finding.OWASP)
 	dlRow(&b, "CWE", pack.Finding.CWE)
-	dlRow(&b, "Owner identity", d.OwnerLabel)
-	dlRow(&b, "Accessed as", d.AccessedAs)
+	if in.Function != nil {
+		dlRow(&b, "Admin identity (privileged baseline)", in.Function.AdminLabel)
+		dlRow(&b, "Low-privilege identity", in.Function.LowLabel)
+		dlRow(&b, "Proof kind", in.Function.ProofKind)
+	} else {
+		dlRow(&b, "Owner identity", d.OwnerLabel)
+		dlRow(&b, "Accessed as", d.AccessedAs)
+	}
 	dlRow(&b, "Oracle verdict", fmt.Sprintf("%s (rule: %s)", d.Verdict, d.Rule))
 	dlRow(&b, "Finding class", class)
 	dlRow(&b, "Reproductions", fmt.Sprintf("%d (second clean run confirmed)", d.Reproductions))
-	fmt.Fprintf(&b, "<dt>Canary marker SHA-256</dt><dd><code>%s</code></dd>\n", esc(d.MarkerHash))
+	proofHash := d.MarkerHash
+	proofLabel := "Canary marker SHA-256"
+	if in.Function != nil {
+		proofHash = in.Function.ProofHash
+		proofLabel = "Proof value SHA-256"
+	}
+	fmt.Fprintf(&b, "<dt>%s</dt><dd><code>%s</code></dd>\n", esc(proofLabel), esc(proofHash))
 	b.WriteString("</dl>\n")
 	b.WriteString("<h3>What happened</h3>\n")
-	fmt.Fprintf(&b, "<p>%s</p>\n", esc(d.Reason))
+	reason := d.Reason
+	if in.Function != nil {
+		reason = redactValues(reason, in.Function.RedactValues)
+	}
+	fmt.Fprintf(&b, "<p>%s</p>\n", esc(reason))
 	b.WriteString("</section>\n")
 
 	// Identity manifest.
 	b.WriteString("<section aria-labelledby=\"identities-heading\">\n")
 	b.WriteString("<h2 id=\"identities-heading\">Identity manifest</h2>\n<ul>\n")
-	fmt.Fprintf(&b, "<li>Owner (victim): %s — credentials redacted, distinct provisioned account</li>\n", esc(d.OwnerLabel))
-	fmt.Fprintf(&b, "<li>Accessed as (attacker): %s — credentials redacted, distinct provisioned account</li>\n", esc(d.AccessedAs))
+	if in.Function != nil {
+		fmt.Fprintf(&b, "<li>Admin (privileged): %s — credentials redacted, distinct provisioned account</li>\n", esc(in.Function.AdminLabel))
+		fmt.Fprintf(&b, "<li>Low-privilege: %s — credentials redacted, distinct provisioned account</li>\n", esc(in.Function.LowLabel))
+	} else {
+		fmt.Fprintf(&b, "<li>Owner (victim): %s — credentials redacted, distinct provisioned account</li>\n", esc(d.OwnerLabel))
+		fmt.Fprintf(&b, "<li>Accessed as (attacker): %s — credentials redacted, distinct provisioned account</li>\n", esc(d.AccessedAs))
+	}
 	b.WriteString("<li>Unauthenticated control: no credentials sent</li>\n")
 	b.WriteString("</ul>\n</section>\n")
 
@@ -68,32 +89,43 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	b.WriteString("<h2 id=\"matrix-heading\">Comparison matrix</h2>\n")
 	b.WriteString("<div class=\"table-wrap\"><table>\n")
 	b.WriteString("<caption>Cross-identity comparison legs and controls</caption>\n")
+	proofCol := "Canary present"
+	if in.Function != nil {
+		proofCol = "Proof present"
+	}
 	b.WriteString("<thead><tr><th scope=\"col\">Leg</th><th scope=\"col\">Request</th>" +
-		"<th scope=\"col\">Status</th><th scope=\"col\">Canary present</th></tr></thead>\n<tbody>\n")
-	matrixRow(&b, "A -> A (owner baseline)",
-		strings.ToUpper(in.Baseline.Method), in.Baseline.URL, in.Baseline.Status, "yes (planted)")
-	matrixRow(&b, "B -> A (cross-identity, run 1)",
-		strings.ToUpper(in.First.Exchange.Method), in.First.Exchange.URL, in.First.Exchange.Status,
-		"yes at "+fieldPathOr(d))
-	matrixRow(&b, "B -> A (cross-identity, run 2)",
-		strings.ToUpper(in.Second.Exchange.Method), in.Second.Exchange.URL, in.Second.Exchange.Status, "yes")
-	if in.AccessedBaseline != nil {
-		matrixRow(&b, "B -> B (accessed-as baseline)",
-			strings.ToUpper(in.AccessedBaseline.Method), in.AccessedBaseline.URL,
-			in.AccessedBaseline.Status, "no (own object)")
+		"<th scope=\"col\">Status</th><th scope=\"col\">" + proofCol + "</th></tr></thead>\n<tbody>\n")
+	if in.Function != nil {
+		for _, leg := range in.Function.Legs {
+			matrixRow(&b, leg.Name+" ("+leg.Identity+")", leg.Method,
+				scrubEvidenceURL(redactValues(leg.URL, in.Function.RedactValues)), leg.Status, leg.ProofPresent)
+		}
 	} else {
-		b.WriteString("<tr><th scope=\"row\">B -&gt; B (accessed-as baseline)</th>" +
-			"<td>not captured</td><td>-</td><td>-</td></tr>\n")
-	}
-	if in.NegativeControl != nil {
-		matrixRow(&b, "Negative control (junk param)",
-			in.NegativeControl.Trace.Method, in.NegativeControl.Trace.URL,
-			in.NegativeControl.Exchange.Status, "no (no reflection)")
-	}
-	if in.Unauthenticated != nil {
-		matrixRow(&b, "Unauthenticated",
-			in.Unauthenticated.Trace.Method, in.Unauthenticated.Trace.URL,
-			in.Unauthenticated.Exchange.Status, "no (not public)")
+		matrixRow(&b, "A -> A (owner baseline)",
+			strings.ToUpper(in.Baseline.Method), scrubEvidenceURL(in.Baseline.URL), in.Baseline.Status, "yes (planted)")
+		matrixRow(&b, "B -> A (cross-identity, run 1)",
+			strings.ToUpper(in.First.Exchange.Method), scrubEvidenceURL(in.First.Exchange.URL), in.First.Exchange.Status,
+			"yes at "+fieldPathOr(d))
+		matrixRow(&b, "B -> A (cross-identity, run 2)",
+			strings.ToUpper(in.Second.Exchange.Method), scrubEvidenceURL(in.Second.Exchange.URL), in.Second.Exchange.Status, "yes")
+		if in.AccessedBaseline != nil {
+			matrixRow(&b, "B -> B (accessed-as baseline)",
+				strings.ToUpper(in.AccessedBaseline.Method), scrubEvidenceURL(in.AccessedBaseline.URL),
+				in.AccessedBaseline.Status, "no (own object)")
+		} else {
+			b.WriteString("<tr><th scope=\"row\">B -&gt; B (accessed-as baseline)</th>" +
+				"<td>not captured</td><td>-</td><td>-</td></tr>\n")
+		}
+		if in.NegativeControl != nil {
+			matrixRow(&b, "Negative control (junk param)",
+				in.NegativeControl.Trace.Method, scrubEvidenceURL(in.NegativeControl.Trace.URL),
+				in.NegativeControl.Exchange.Status, "no (no reflection)")
+		}
+		if in.Unauthenticated != nil {
+			matrixRow(&b, "Unauthenticated",
+				in.Unauthenticated.Trace.Method, scrubEvidenceURL(in.Unauthenticated.Trace.URL),
+				in.Unauthenticated.Exchange.Status, "no (not public)")
+		}
 	}
 	b.WriteString("</tbody></table></div>\n</section>\n")
 
@@ -116,10 +148,17 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	// Reproduction.
 	b.WriteString("<section aria-labelledby=\"reproduce-heading\">\n")
 	b.WriteString("<h2 id=\"reproduce-heading\">Reproduce</h2>\n")
-	b.WriteString("<p>Run <code>replay.sh</code> with the accessed-as credential in the environment " +
-		"(<code>B0LA_ACCESSED_AS_AUTH</code>), against the authorised lab target only. " +
-		"A vulnerable target returns the owner's object (canary marker present); " +
-		"a fixed target returns 403/404 without it.</p>\n</section>\n")
+	if in.Function != nil {
+		b.WriteString("<p>Run <code>replay.sh</code> with the low-privilege credential in the environment " +
+			"(<code>B0LA_LOW_PRIV_AUTH</code>), against the authorised lab target only. " +
+			"A vulnerable target serves the privileged function to the low-privilege identity " +
+			"(proof value / effect present); a fixed target refuses it (401/403/404).</p>\n</section>\n")
+	} else {
+		b.WriteString("<p>Run <code>replay.sh</code> with the accessed-as credential in the environment " +
+			"(<code>B0LA_ACCESSED_AS_AUTH</code>), against the authorised lab target only. " +
+			"A vulnerable target returns the owner's object (canary marker present); " +
+			"a fixed target returns 403/404 without it.</p>\n</section>\n")
+	}
 
 	// Write/delete state verification, when present.
 	if in.Write != nil {
