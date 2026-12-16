@@ -66,3 +66,33 @@ func TestMutatePlanCommand(t *testing.T) {
 		t.Fatalf("missing other-id code=%d, want 2", code)
 	}
 }
+
+func TestMutatePlanGlobalIDAndTypeConfusionFlag(t *testing.T) {
+	dir := t.TempDir()
+	export := filepath.Join(dir, "export.json")
+	// Relay global ID User:42 in a GraphQL variables body.
+	body := `[{"identity_label":"alice","method":"POST","url":"http://127.0.0.1:4000/graphql","status":200,` +
+		`"request_body":"{\"query\":\"query($id: ID!) { node(id: $id) { id } }\",\"variables\":{\"id\":\"VXNlcjo0Mg==\"}}",` +
+		`"response_body":"{}"}]`
+	if err := os.WriteFile(export, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Local other ID: re-encoded as User:99, kind global_id.
+	code, out, _ := runCLI("mutate-plan", "--owner-id", "42", "--other-id", "99", export)
+	if code != 0 || !strings.Contains(out, `"kind": "global_id"`) ||
+		!strings.Contains(out, "VXNlcjo5OQ==") {
+		t.Fatalf("global swap code=%d out=%s", code, out)
+	}
+	// Different-type victim (Order:99): nothing by default,
+	// flagged kind only with the opt-in flag.
+	code, out, _ = runCLI("mutate-plan", "--owner-id", "42", "--other-id", "T3JkZXI6OTk=", export)
+	if code != 0 || strings.Contains(out, "T3JkZXI6OTk=") {
+		t.Fatalf("type confusion leaked by default code=%d out=%s", code, out)
+	}
+	code, out, _ = runCLI("mutate-plan", "--owner-id", "42", "--other-id", "T3JkZXI6OTk=",
+		"--include-type-confusion", export)
+	if code != 0 || !strings.Contains(out, `"kind": "global_id_type_confusion"`) ||
+		!strings.Contains(out, "never auto-confirm") {
+		t.Fatalf("opt-in type confusion code=%d out=%s", code, out)
+	}
+}

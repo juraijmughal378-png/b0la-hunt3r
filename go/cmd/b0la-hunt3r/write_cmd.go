@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,6 +44,7 @@ type flagSet struct {
 	values  map[string]string
 	bools   map[string]bool
 	allow   []string
+	headers []string // repeatable --header values (verify-action)
 	usage   string
 	stderr  io.Writer
 	seenErr bool
@@ -72,6 +75,8 @@ func parseFlags(argv []string, valueFlags, boolFlags []string, usage string, std
 			i++
 			if name == "--allow" {
 				fs.allow = append(fs.allow, strings.Split(argv[i], ",")...)
+			} else if name == "--header" {
+				fs.headers = append(fs.headers, argv[i])
 			} else {
 				fs.values[name] = argv[i]
 			}
@@ -197,7 +202,7 @@ func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "ERROR: create response has no JSON id field for {{id}}; object may exist — clean up manually, marker NOT saved")
 			return 3
 		}
-		readURL = strings.ReplaceAll(readURL, "{{id}}", objectID)
+		readURL = strings.ReplaceAll(readURL, "{{id}}", url.PathEscape(objectID))
 	}
 	readBack, err := engine.Replay(context.Background(),
 		jsonExchange("plant-canary", "GET", readURL, ""), *owner)
@@ -241,19 +246,61 @@ func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// extractObjectID finds the created object's ID in a
+// create response. Real APIs wrap the object — Juice
+// Shop answers {"status":"success","data":{...,"id":N}}
+// (found live 2026-12-16: top-level-only extraction made
+// plant-canary fail on a real lab). Search order is
+// deterministic: the top level first, then known wrapper
+// keys, then any other nested object (sorted keys), to a
+// bounded depth. A bare JSON array's first object is
+// also accepted. Only id/_id/uuid count — a nested
+// foreign key (userId, basketId) is never the object.
 func extractObjectID(body string) string {
-	var v map[string]any
+	var v any
 	if err := json.Unmarshal([]byte(body), &v); err != nil {
 		return ""
 	}
-	for _, key := range []string{"id", "_id", "uuid"} {
-		switch t := v[key].(type) {
-		case string:
-			if t != "" {
-				return t
+	return findObjectID(v, 0)
+}
+
+func findObjectID(v any, depth int) string {
+	if depth > 3 {
+		return ""
+	}
+	switch t := v.(type) {
+	case []any:
+		if len(t) > 0 {
+			return findObjectID(t[0], depth+1)
+		}
+	case map[string]any:
+		for _, key := range []string{"id", "_id", "uuid"} {
+			switch id := t[key].(type) {
+			case string:
+				if strings.TrimSpace(id) != "" {
+					return strings.TrimSpace(id)
+				}
+			case float64:
+				// %v would render 1000000 as 1e+06.
+				return strconv.FormatFloat(id, 'f', -1, 64)
 			}
-		case float64:
-			return fmt.Sprintf("%v", t)
+		}
+		for _, key := range []string{"data", "result", "object", "item", "payload", "record"} {
+			if nested, ok := t[key]; ok {
+				if id := findObjectID(nested, depth+1); id != "" {
+					return id
+				}
+			}
+		}
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if id := findObjectID(t[k], depth+1); id != "" {
+				return id
+			}
 		}
 	}
 	return ""
@@ -433,5 +480,5 @@ func parseControlURL(rawURL, marker string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return u.Scheme + "://" + u.Host + "/b0la-negative-control?test=" + marker, nil
+	return u.Scheme + "://" + u.Host + "/b0la-negative-control?test=" + url.QueryEscape(marker), nil
 }

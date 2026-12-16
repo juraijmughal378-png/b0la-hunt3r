@@ -6,11 +6,13 @@ import (
 	"io"
 	"os"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/clientreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidenceindex"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/labplan"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/planlint"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replayplan"
 )
 
@@ -253,11 +255,17 @@ func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 // location, for cross-identity replay. Offline: sends
 // no traffic.
 func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--out <mutations.json>] <export.json> [...]"
+	const usage = "usage: b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]"
 	var ownerID, otherID, out string
+	includeTypeConfusion := false
 	var exports []string
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
+		case "--include-type-confusion":
+			// Opt-in Relay global-ID type-confusion
+			// probes, emitted under their own kind and
+			// never auto-confirmable.
+			includeTypeConfusion = true
 		case "--owner-id", "--other-id", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
@@ -300,7 +308,7 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 	mutations := []mutationOut{}
 	seenMut := map[string]bool{}
 	for _, ex := range exchanges {
-		for _, m := range mutation.Mutate(ex, ownerID, otherID) {
+		for _, m := range mutation.MutateWithOptions(ex, ownerID, otherID, mutation.Options{IncludeTypeConfusion: includeTypeConfusion}) {
 			key := m.Kind + "\x00" + m.Method + "\x00" + m.URL + "\x00" + m.Body
 			if seenMut[key] {
 				continue
@@ -331,5 +339,94 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprint(stdout, string(raw))
+	return 0
+}
+
+// cmdClientReport aggregates evidence-pack JSONs (and
+// optionally an authz-matrix JSON) into one client-grade
+// report: executive summary (confirmed only), per-finding
+// proof/remediation/retest, methodology, scope and honest
+// limitations. Offline; sends no traffic.
+func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]"
+	values := map[string]string{}
+	var packPaths []string
+	for i := 0; i < len(argv); i++ {
+		switch argv[i] {
+		case "--title", "--client", "--date", "--matrix", "--owner", "--as", "--format", "--out":
+			if i+1 >= len(argv) {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			flag := argv[i]
+			i++
+			values[flag] = argv[i]
+		default:
+			if len(argv[i]) > 0 && argv[i][0] == '-' {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			packPaths = append(packPaths, argv[i])
+		}
+	}
+	if len(packPaths) == 0 && values["--matrix"] == "" {
+		fmt.Fprintln(stderr, usage)
+		return 2
+	}
+	in := clientreport.Input{
+		Title: values["--title"], Client: values["--client"], Date: values["--date"],
+		Owner: values["--owner"], AccessedAs: values["--as"],
+	}
+	for _, path := range packPaths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		pack, err := proofcontract.Parse(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %s: %v\n", path, err)
+			return 2
+		}
+		in.Packs = append(in.Packs, pack)
+	}
+	if values["--matrix"] != "" {
+		raw, err := os.ReadFile(values["--matrix"])
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		rows, err := matrixreport.ParseRows(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.Matrix = rows
+	}
+	report, err := clientreport.Build(in)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	var out string
+	switch values["--format"] {
+	case "", "md", "markdown":
+		out = clientreport.Markdown(report)
+	case "html":
+		out = clientreport.HTML(report)
+	default:
+		fmt.Fprintf(stderr, "ERROR: --format must be md or html\n")
+		return 2
+	}
+	if path := values["--out"]; path != "" {
+		if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "client report written to %s (%d confirmed finding(s), %d matrix check(s))\n",
+			path, len(report.Findings), len(report.Matrix))
+		return 0
+	}
+	fmt.Fprint(stdout, out)
 	return 0
 }

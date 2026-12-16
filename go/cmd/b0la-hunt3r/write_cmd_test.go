@@ -254,3 +254,30 @@ func TestWriteCommandRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractObjectIDShapes(t *testing.T) {
+	cases := map[string]string{
+		`{"id":7}`:         "7",
+		`{"id":"abc-123"}`: "abc-123",
+		`{"_id":"64f1"}`:   "64f1",
+		`{"uuid":"u-1"}`:   "u-1",
+		// Juice Shop create shape, found live 2026-12-16.
+		`{"status":"success","data":{"id":42,"UserId":3}}`: "42",
+		`{"result":{"object":{"id":"nested"}}}`:            "nested",
+		`[{"id":9}]`:                                       "9",
+		`{"id":1000000}`:                                   "1000000",
+		`{"data":{"UserId":3,"basketId":5}}`:               "",
+		`{"id":""}`:                                        "",
+		`{"id":null}`:                                      "",
+		`not json`:                                         "",
+		`{"a":{"b":{"c":{"d":{"id":1}}}}}`:                 "",
+		`{"id":"  spaced  "}`:                              "spaced",
+		// Top level wins over a nested wrapper id.
+		`{"id":1,"data":{"id":2}}`: "1",
+	}
+	for body, want := range cases {
+		if got := extractObjectID(body); got != want {
+			t.Errorf("extractObjectID(%s) = %q, want %q", body, got, want)
+		}
+	}
+}

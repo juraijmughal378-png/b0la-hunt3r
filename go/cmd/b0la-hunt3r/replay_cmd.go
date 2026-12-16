@@ -32,12 +32,22 @@ import (
 // localhost labs by default; --allow adds hosts the
 // operator is authorised to test. Non-destructive
 // methods only unless --allow-writes is given.
+//
+// Baseline: the accessed-as identity's own recorded
+// response bodies downgrade shared values (a value bob
+// already legitimately sees proves nothing when it
+// appears in a replay). They are taken from exchanges
+// labelled as the accessed-as identity in the positional
+// exports, plus any --baseline-export files (repeatable;
+// each must contain exchanges labelled as that identity,
+// or the run refuses rather than silently judging
+// without the baseline the operator asked for).
 func cmdReplay(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r replay --identities <identities.yaml> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]"
+	const usage = "usage: b0la-hunt3r replay --identities <identities.yaml> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]"
 	var identitiesPath, ownerLabel, asLabel, outDir, jsonOut string
 	var allowHosts []string
 	allowWrites := false
-	var exports []string
+	var exports, baselineExports []string
 	for i := 0; i < len(argv); i++ {
 		next := func() (string, bool) {
 			if i+1 >= len(argv) {
@@ -64,6 +74,12 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			v, ok = next()
 			if ok {
 				allowHosts = append(allowHosts, strings.Split(v, ",")...)
+			}
+		case "--baseline-export":
+			var v string
+			v, ok = next()
+			if ok {
+				baselineExports = append(baselineExports, v)
 			}
 		case "--allow-writes":
 			allowWrites, ok = true, true
@@ -106,6 +122,42 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var ownerExchanges []models.Exchange
+	// Accessed-as baseline bodies (see header comment).
+	// Capped so a huge export cannot make every judge
+	// call scan unbounded text; the count is printed so
+	// the operator can see what the oracle judged
+	// against.
+	const maxBaselineBodies = 1024
+	var baselineBodies []string
+	baselineTotal := 0
+	addBaseline := func(exchanges []models.Exchange) int {
+		added := 0
+		for _, ex := range exchanges {
+			if ex.IdentityLabel == asLabel && ex.ResponseBody != "" {
+				added++
+				baselineTotal++
+				if len(baselineBodies) < maxBaselineBodies {
+					baselineBodies = append(baselineBodies, ex.ResponseBody)
+				}
+			}
+		}
+		return added
+	}
+	addBaseline(recorded)
+	if len(baselineExports) > 0 {
+		baselineRecorded := loadExports(baselineExports, stderr)
+		if baselineRecorded == nil {
+			return 2
+		}
+		if addBaseline(baselineRecorded) == 0 {
+			fmt.Fprintf(stderr, "ERROR: no exchanges recorded as %q in --baseline-export files; refusing to judge without the requested baseline\n", asLabel)
+			return 2
+		}
+	}
+	if baselineTotal > len(baselineBodies) {
+		fmt.Fprintf(stderr, "WARNING: baseline capped at %d of %d bodies; shared-value downgrade may miss values only in the dropped bodies\n",
+			len(baselineBodies), baselineTotal)
+	}
 	registry := canary.NewRegistry()
 	for _, ex := range recorded {
 		if ex.IdentityLabel != ownerLabel {
@@ -130,16 +182,23 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	engine := replay.NewEngine(replay.Options{Scope: sc, AllowStateChanging: allowWrites})
 
 	fmt.Fprintln(stdout, "Cross-identity replay (Week 3) — oracle verdicts, second clean run required")
-	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  recorded requests: %d  canaries registered: %d\n",
-		ownerLabel, asLabel, len(ownerExchanges), registry.Len())
+	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  recorded requests: %d  canaries registered: %d  baseline bodies: %d\n",
+		ownerLabel, asLabel, len(ownerExchanges), registry.Len(), len(baselineBodies))
 	confirmed, inconclusive, refused, skipped := 0, 0, 0, 0
 	var rows []matrixRow
 	for _, ex := range ownerExchanges {
+		// Owner private values from the recorded response
+		// (live crAPI fix 2026-12-16): without these only
+		// canary markers could ever confirm.
+		privateValues := oracle.ExtractPrivateValues(ex.ResponseBody, ex.URL, ex.RequestBody)
 		judge := func(res replay.Result, negBody, unauthBody string) oracle.Decision {
 			return oracle.Judge(oracle.Input{
 				OwnerLabel: ownerLabel, AccessedAs: asLabel,
 				Replay: res, Registry: registry,
+				PrivateValues:       privateValues,
+				BaselineBodies:      baselineBodies,
 				NegativeControlBody: negBody, UnauthenticatedBody: unauthBody,
+				OwnerStatus: ex.Status,
 			})
 		}
 		first, err := engine.Replay(context.Background(), ex, *as)
@@ -160,6 +219,12 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			// Gemini review controls: rule out reflected
 			// input and public access before reporting.
 			markers := canary.FindMarkers(first.Exchange.ResponseBody)
+			if len(markers) == 0 && len(privateValues) > 0 {
+				// Same controls for private-value proof:
+				// probe reflection with the deciding value
+				// itself, not an arbitrary extracted one.
+				markers = []string{decidingProbe(decision, first.Exchange.ResponseBody, privateValues)}
+			}
 			if len(markers) > 0 {
 				// Negative control: marker in a junk
 				// parameter to a control path that holds
@@ -171,7 +236,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 				junk := ex
 				if u, err := url.Parse(ex.URL); err == nil {
 					junk.URL = u.Scheme + "://" + u.Host +
-						"/b0la-negative-control?test=" + markers[0]
+						"/b0la-negative-control?test=" + url.QueryEscape(markers[0])
 				}
 				if res, err := engine.Replay(context.Background(), junk, *as); err == nil {
 					negControl = &res
@@ -279,4 +344,28 @@ func writeEvidencePack(dir string, pack evidence.Pack) error {
 		}
 	}
 	return nil
+}
+
+// decidingProbe returns the private value that decided
+// a confirmed decision (matching field, present in the
+// replayed body), falling back to any extracted value
+// present in the body, then the first extracted value.
+// The negative-control probe must carry the deciding
+// value: probing a different value cannot downgrade
+// the proof that actually confirmed.
+func decidingProbe(decision oracle.Decision, body string, values []oracle.PrivateValue) string {
+	for _, pv := range values {
+		if pv.Field == decision.Field && strings.Contains(body, pv.Value) {
+			return pv.Value
+		}
+	}
+	for _, pv := range values {
+		if strings.Contains(body, pv.Value) {
+			return pv.Value
+		}
+	}
+	if len(values) > 0 {
+		return values[0].Value
+	}
+	return ""
 }

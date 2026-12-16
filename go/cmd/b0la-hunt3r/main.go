@@ -156,11 +156,15 @@
 //	plan-lint <plan.json> [...]   offline authz-matrix plan lint
 //	matrix-report --owner <label> --as <label> --in <matrix.json>
 //	                           matrix JSON to client Markdown report
+//	client-report [--matrix <matrix.json>] [--format md|html] [--out <report>] <pack.json> [...]
+//	                           evidence packs + matrix JSON to one client report (confirmed only)
 //	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json>
 //	                           batch write/delete authorization matrix
 //	verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> --write-method <m> --write-url <url>
 //	                           write/delete BOLA state verification
-//	replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]
+//	verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>]
+//	                           vertical (BFLA) function-level verification
+//	replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]
 //	                           cross-identity replay + oracle verdicts (Week 3)
 //	proof-contract <pack.json>     validate an evidence
 //	                           pack against the offline
@@ -448,6 +452,15 @@
 //	                           (total / per-iteration /
 //	                           per-exchange ms; counts
 //	                           deterministic, timing local)
+//	similarity-bench [--iterations N]
+//	                           offline verdict benchmark:
+//	                           Autorize-equivalent similarity
+//	                           baseline (reimplementation —
+//	                           not Autorize, not Burp) vs the
+//	                           deterministic oracle over the
+//	                           built-in synthetic corpus
+//	                           (precision/recall/FP/FN +
+//	                           judging time; no live claim)
 //
 // The mass-assignment prober deliberately has no subcommand: it
 // consumes a *recorded* update Exchange — method, URL and the
@@ -764,12 +777,16 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdPlantCanary(argv[1:], stdout, stderr)
 		case "verify-write":
 			return cmdVerifyWrite(argv[1:], stdout, stderr)
+		case "verify-action":
+			return cmdVerifyAction(argv[1:], stdout, stderr)
 		case "authz-matrix":
 			return cmdAuthzMatrix(argv[1:], stdout, stderr)
 		case "plan-lint":
 			return cmdPlanLint(argv[1:], stdout, stderr)
 		case "matrix-report":
 			return cmdMatrixReport(argv[1:], stdout, stderr)
+		case "client-report":
+			return cmdClientReport(argv[1:], stdout, stderr)
 		case "draft-plan":
 			return cmdDraftPlan(argv[1:], stdout, stderr)
 		case "lab-recipes":
@@ -1024,6 +1041,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdPingGuard(argv[1:], stdout, stderr)
 		case "bench":
 			return cmdBench(argv[1:], stdout, stderr)
+		case "similarity-bench":
+			return cmdSimilarityBench(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -1103,16 +1122,18 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r proto-pollution <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r lab-recipes [--lab <name>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>")
-		fmt.Fprintln(stdout, "  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--out <mutations.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json> [--json-out <file>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>] [--allow-writes] [--out-dir <dir>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r api-cost <export.json> [...]")
@@ -1236,6 +1257,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r charset-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r ping-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r similarity-bench [--iterations N]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -2741,10 +2763,14 @@ func cmdGraphql(argv []string, stdout, stderr io.Writer) int {
 		byVerdict[e.Verdict]++
 	}
 	for _, verdict := range []string{
+		graphql.VerdictGlobalIDCrossServed,
 		graphql.VerdictCrossIDServed,
 		graphql.VerdictIntrospectionServed,
+		graphql.VerdictTypeConfusion,
 		graphql.VerdictSensitiveServed,
 		graphql.VerdictMutationMulti,
+		graphql.VerdictNodeGlobalIDServed,
+		graphql.VerdictGlobalIDServed,
 		graphql.VerdictServed,
 		graphql.VerdictInconclusive,
 		graphql.VerdictRefusedOnly,

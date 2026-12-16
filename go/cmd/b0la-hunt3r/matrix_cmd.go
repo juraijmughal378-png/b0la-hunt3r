@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,9 +13,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bfla"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canaryfile"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/findingstore"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
@@ -22,19 +26,23 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/stateverify"
 )
 
-// authz-matrix runs a plan of write/delete state-
-// verification checks against one canary object (or
-// several, via per-check marker files) and prints the
-// authorization matrix a client report needs: every
-// method, every verdict, cleanup state, and time.
-// Research steering (2026-12-15): the common partial
-// fix is a patched read handler with forgotten write/
-// delete handlers — the matrix makes that gap visible
-// in one table instead of one command per method.
+// authz-matrix runs a plan of read, write/delete
+// state-verification and function-level (BFLA) checks
+// and prints the authorization matrix a client report
+// needs: every method, every verdict, cleanup state,
+// and time. Research steering (2026-12-15): the common
+// partial fix is a patched read handler with forgotten
+// write/delete handlers — the matrix makes that gap
+// visible in one table instead of one command per
+// method. Function checks (2026-12-16) add the
+// vertical axis to the same table: a privileged
+// request replayed as the low-privilege identity via
+// internal/bfla, judged by the same deterministic
+// proof rules as verify-action.
 
 type matrixCheck struct {
 	Name          string `json:"name"`
-	Kind          string `json:"kind,omitempty"` // "write" (default) or "read"
+	Kind          string `json:"kind,omitempty"` // "write" (default), "read" or "function"
 	ReadURL       string `json:"read_url"`
 	WriteMethod   string `json:"write_method"`
 	WriteURL      string `json:"write_url"`
@@ -43,6 +51,21 @@ type matrixCheck struct {
 	RestoreURL    string `json:"restore_url,omitempty"`
 	RestoreBody   string `json:"restore_body,omitempty"`
 	MarkerFile    string `json:"marker_file,omitempty"` // overrides --marker-file
+
+	// Function-kind fields: the recorded privileged
+	// request plus its proof expectation. Admin/As name
+	// identities from the identities file, defaulting
+	// to the matrix --owner (admin baseline) and --as
+	// (low-privilege). Restore*/MarkerFile above are
+	// shared with the other kinds.
+	URL            string `json:"url,omitempty"`
+	Method         string `json:"method,omitempty"` // defaults to GET
+	Body           string `json:"body,omitempty"`
+	ExpectContains string `json:"expect_contains,omitempty"`
+	ExpectAbsent   string `json:"expect_absent,omitempty"`
+	VerifyURL      string `json:"verify_url,omitempty"`
+	Admin          string `json:"admin,omitempty"`
+	As             string `json:"as,omitempty"`
 }
 
 type matrixPlan struct {
@@ -51,6 +74,7 @@ type matrixPlan struct {
 
 type matrixRow struct {
 	Name            string `json:"name"`
+	Kind            string `json:"kind,omitempty"` // read|write|function
 	Method          string `json:"method"`
 	Verdict         string `json:"verdict"`
 	Class           string `json:"class,omitempty"`
@@ -104,17 +128,59 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ERROR: plan is not valid JSON: %v\n", err)
 		return 2
 	}
-	owner, ok := loadIdentity(fs.values["--identities"], ownerLabel, stderr)
-	if !ok {
+	// Load the identities file once: function checks
+	// may name their own admin/as identities from it.
+	allIdentities, err := identities.LoadIdentities(fs.values["--identities"])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
-	as, ok := loadIdentity(fs.values["--identities"], asLabel, stderr)
+	byLabel := make(map[string]models.Identity, len(allIdentities))
+	for _, id := range allIdentities {
+		byLabel[id.Label] = id
+	}
+	owner, ok := byLabel[ownerLabel]
 	if !ok {
+		fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", ownerLabel, fs.values["--identities"])
+		return 2
+	}
+	as, ok := byLabel[asLabel]
+	if !ok {
+		fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", asLabel, fs.values["--identities"])
 		return 2
 	}
 	engine := fs.engine(true)
 
-	fmt.Fprintln(stdout, "Authorization matrix — write/delete state verification (owner read-back proof)")
+	// Function checks are validated as a batch before
+	// any traffic: unknown admin/as labels, admin == as,
+	// declared-role mismatches and out-of-scope URLs
+	// refuse the whole run, so a mislabelled plan never
+	// sends the earlier checks first and fails halfway.
+	for _, check := range plan.Checks {
+		if !strings.EqualFold(strings.TrimSpace(check.Kind), "function") {
+			continue
+		}
+		admin, low, err := resolveFunctionIdentities(check, owner, as, byLabel)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: check %q: %v (no traffic sent)\n", check.Name, err)
+			return 2
+		}
+		if err := identities.CheckFunctionRoles(admin, low); err != nil {
+			fmt.Fprintf(stderr, "ERROR: check %q: %v (no traffic sent)\n", check.Name, err)
+			return 2
+		}
+		for _, u := range []string{check.URL, check.VerifyURL, check.RestoreURL} {
+			if strings.TrimSpace(u) == "" {
+				continue
+			}
+			if err := engine.CheckScope(strings.ReplaceAll(u, "{{marker}}", "b0la-marker")); err != nil {
+				fmt.Fprintf(stderr, "ERROR: check %q: %v (no traffic sent)\n", check.Name, err)
+				return 2
+			}
+		}
+	}
+
+	fmt.Fprintln(stdout, "Authorization matrix — read/write state verification + function-level checks (deterministic proof only)")
 	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  checks: %d\n", ownerLabel, asLabel, len(plan.Checks))
 	fmt.Fprintln(stdout, "  check | method | verdict | class | reportable | cleanup | ms")
 
@@ -138,7 +204,7 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 		// Sequential in plan order: checks against one
 		// canary object depend on each other's cleanup.
 		for i, check := range plan.Checks {
-			rows[i] = runMatrixCheck(engine, *owner, *as, ownerLabel, check, fs.values["--marker-file"])
+			rows[i] = runMatrixCheck(engine, owner, as, ownerLabel, check, fs.values["--marker-file"], byLabel)
 		}
 	} else {
 		sem := make(chan struct{}, workers)
@@ -149,7 +215,7 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				rows[i] = runMatrixCheck(engine, *owner, *as, ownerLabel, check, fs.values["--marker-file"])
+				rows[i] = runMatrixCheck(engine, owner, as, ownerLabel, check, fs.values["--marker-file"], byLabel)
 			}(i, check)
 		}
 		wg.Wait()
@@ -213,6 +279,17 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 				AccessedAs: asLabel, Method: row.Method,
 				URL: plan.Checks[i].WriteURL, Reportable: true,
 			}
+			if strings.EqualFold(strings.TrimSpace(plan.Checks[i].Kind), "function") {
+				// A function finding's "owner" is the
+				// admin baseline identity.
+				if plan.Checks[i].Admin != "" {
+					f.OwnerLabel = plan.Checks[i].Admin
+				}
+				if plan.Checks[i].As != "" {
+					f.AccessedAs = plan.Checks[i].As
+				}
+				f.URL = plan.Checks[i].URL
+			}
 			if f.URL == "" {
 				f.URL = plan.Checks[i].ReadURL
 			}
@@ -251,9 +328,42 @@ func classOrDash(c string) string {
 	return c
 }
 
-func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel string, check matrixCheck, defaultMarkerFile string) matrixRow {
+// resolveFunctionIdentities picks a function check's
+// admin/low pair: per-check admin/as labels from the
+// identities file when given, else the matrix owner
+// (admin baseline) and --as (low-privilege).
+func resolveFunctionIdentities(check matrixCheck, owner, as models.Identity, byLabel map[string]models.Identity) (admin, low models.Identity, err error) {
+	admin, low = owner, as
+	if check.Admin != "" {
+		id, ok := byLabel[check.Admin]
+		if !ok {
+			return admin, low, fmt.Errorf("admin identity %q not in identities file", check.Admin)
+		}
+		admin = id
+	}
+	if check.As != "" {
+		id, ok := byLabel[check.As]
+		if !ok {
+			return admin, low, fmt.Errorf("as identity %q not in identities file", check.As)
+		}
+		low = id
+	}
+	if admin.Label == low.Label {
+		return admin, low, fmt.Errorf("admin and as must differ (both %q)", admin.Label)
+	}
+	return admin, low, nil
+}
+
+func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel string, check matrixCheck, defaultMarkerFile string, byLabel map[string]models.Identity) matrixRow {
 	start := time.Now()
-	row := matrixRow{Name: check.Name, Method: strings.ToUpper(check.WriteMethod)}
+	kind := strings.ToLower(strings.TrimSpace(check.Kind))
+	if kind == "" {
+		kind = "write"
+	}
+	row := matrixRow{Name: check.Name, Kind: kind, Method: strings.ToUpper(check.WriteMethod)}
+	if kind == "function" {
+		return runMatrixFunctionCheck(engine, owner, as, check, defaultMarkerFile, byLabel, row, start)
+	}
 	if row.Name == "" {
 		row.Name = row.Method + " " + check.WriteURL
 	}
@@ -335,11 +445,41 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 	registry := canary.NewRegistry()
 	_ = registry.Register(canary.Canary{Marker: marker, OwnerLabel: ownerLabel, SourceEndpoint: check.ReadURL})
 	read := jsonExchange(ownerLabel, "GET", check.ReadURL, "")
+	// Owner baseline first (2026-12-16): proves the
+	// canary object is still readable by its owner and
+	// gives the oracle a known-good status, so a
+	// cross-identity refusal 4xx (Juice Shop 400) is
+	// judged NOT_CONFIRMED instead of INCONCLUSIVE.
+	// Owner private values are extracted from the same
+	// baseline body (FP-killer wave): a read check can
+	// then confirm on the owner's email/coordinates
+	// even when the canary marker itself is not in the
+	// cross-identity response. If the owner baseline
+	// carries neither the marker nor any private value,
+	// the check cannot decide and no cross traffic is
+	// sent.
+	ownerStatus := 0
+	var privateValues []oracle.PrivateValue
+	if base, err := engine.Replay(context.Background(),
+		jsonExchange("owner-baseline", "GET", check.ReadURL, ""), owner); err == nil {
+		ownerStatus = base.Exchange.Status
+		privateValues = oracle.ExtractPrivateValues(
+			base.Exchange.ResponseBody, check.ReadURL)
+		if !strings.Contains(base.Exchange.ResponseBody, marker) &&
+			len(privateValues) == 0 {
+			row.Verdict = string(oracle.Inconclusive)
+			row.Detail = "owner baseline contains neither the canary marker nor any owner private value; check cannot decide"
+			row.DurationMillis = time.Since(start).Milliseconds()
+			return row
+		}
+	}
 	judge := func(res replay.Result, neg, unauth string) oracle.Decision {
 		return oracle.Judge(oracle.Input{
 			OwnerLabel: ownerLabel, AccessedAs: as.Label,
 			Replay: res, Registry: registry,
+			PrivateValues:       privateValues,
 			NegativeControlBody: neg, UnauthenticatedBody: unauth,
+			OwnerStatus: ownerStatus,
 		})
 	}
 	first, err := engine.Replay(context.Background(), read, as)
@@ -359,7 +499,15 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 	decision := oracle.ConfirmTwice(judge(first, "", ""), judge(second, "", ""))
 	if decision.Reportable {
 		negBody, unauthBody := "", ""
-		if u, err := parseControlURL(check.ReadURL, marker); err == nil {
+		// Probe reflection with whatever decided: the
+		// marker, or the deciding private value when the
+		// marker is absent from the replayed body.
+		probe := marker
+		if !strings.Contains(first.Exchange.ResponseBody, marker) &&
+			len(privateValues) > 0 {
+			probe = decidingProbe(decision, first.Exchange.ResponseBody, privateValues)
+		}
+		if u, err := parseControlURL(check.ReadURL, probe); err == nil {
 			junk := jsonExchange(ownerLabel, "GET", u, "")
 			if res, err := engine.Replay(context.Background(), junk, as); err == nil {
 				negBody = res.Exchange.ResponseBody
@@ -384,4 +532,103 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 	row.Detail = decision.Reason + " | cleanup: read-only check, nothing to clean"
 	row.DurationMillis = time.Since(start).Milliseconds()
 	return row
+}
+
+// runMatrixFunctionCheck is the vertical half of the
+// matrix: one privileged request delegated to the bfla
+// probe (admin baseline, low-privilege replay,
+// unauthenticated + reflection controls, second clean
+// run), reported as one matrix row. Proof comes from
+// expect_contains/expect_absent when declared, from
+// {{marker}} templating with verify_url, or otherwise
+// from the marker file (the canary only the admin
+// baseline serves) — the same shapes verify-action
+// accepts, judged by the same deterministic rules.
+func runMatrixFunctionCheck(engine *replay.Engine, owner, as models.Identity, check matrixCheck, defaultMarkerFile string, byLabel map[string]models.Identity, row matrixRow, start time.Time) matrixRow {
+	method := strings.ToUpper(strings.TrimSpace(check.Method))
+	if method == "" {
+		method = "GET"
+	}
+	row.Method = method
+	if row.Name == "" {
+		row.Name = method + " " + maskMatrixProof(check.URL, check.ExpectContains, check.ExpectAbsent)
+	}
+	admin, low, err := resolveFunctionIdentities(check, owner, as, byLabel)
+	if err != nil {
+		// Pre-checked before traffic in cmdAuthzMatrix;
+		// kept as a row-level refusal for direct callers.
+		row.Verdict = string(oracle.Inconclusive)
+		row.Detail = "refused: " + err.Error()
+		row.DurationMillis = time.Since(start).Milliseconds()
+		return row
+	}
+	templated := strings.Contains(check.URL, "{{marker}}") ||
+		strings.Contains(check.Body, "{{marker}}") ||
+		strings.Contains(check.VerifyURL, "{{marker}}") ||
+		strings.Contains(check.RestoreURL, "{{marker}}") ||
+		strings.Contains(check.RestoreBody, "{{marker}}")
+	marker := ""
+	if check.ExpectContains == "" && check.ExpectAbsent == "" && !templated {
+		markerFile := check.MarkerFile
+		if markerFile == "" {
+			markerFile = defaultMarkerFile
+		}
+		m, err := canaryfile.Read(markerFile)
+		if err != nil {
+			row.Verdict = string(oracle.Inconclusive)
+			row.Detail = "marker file unreadable or invalid: " + err.Error() +
+				" (or declare expect_contains/expect_absent for this function check)"
+			row.DurationMillis = time.Since(start).Milliseconds()
+			return row
+		}
+		marker = m
+	}
+	var restore *models.Exchange
+	if check.RestoreURL != "" {
+		restoreMethod := strings.ToUpper(strings.TrimSpace(check.RestoreMethod))
+		if restoreMethod == "" {
+			restoreMethod = "PUT"
+		}
+		r := jsonExchange(admin.Label, restoreMethod, check.RestoreURL, check.RestoreBody)
+		restore = &r
+	}
+	res, err := bfla.Run(context.Background(), bfla.Input{
+		Engine: engine, Admin: admin, Low: low,
+		Request:        jsonExchange(admin.Label, method, check.URL, check.Body),
+		Marker:         marker,
+		ExpectContains: check.ExpectContains,
+		ExpectAbsent:   check.ExpectAbsent,
+		VerifyURL:      check.VerifyURL,
+		Restore:        restore,
+	})
+	row.DurationMillis = time.Since(start).Milliseconds()
+	if err != nil {
+		row.Verdict = string(oracle.Inconclusive)
+		row.Detail = "refused: " + err.Error()
+		return row
+	}
+	d := res.Decision
+	row.Verdict = string(d.Verdict)
+	row.Class = string(d.Class)
+	row.Reportable = d.Reportable
+	row.Candidate = d.Verdict == oracle.Confirmed && !d.Reportable
+	row.CleanupVerified = res.CleanupVerified
+	row.Detail = fmt.Sprintf("admin: %s  low-privilege: %s | %s", admin.Label, low.Label, d.Reason)
+	if res.CleanupApplicable {
+		row.Detail += " | cleanup: " + res.CleanupDetail
+	}
+	return row
+}
+
+// maskMatrixProof masks declared proof values in a URL
+// before it becomes a row name (printed + JSON).
+func maskMatrixProof(s string, values ...string) string {
+	s = replay.MaskCanaries(s)
+	for _, v := range values {
+		if v != "" {
+			sum := sha256.Sum256([]byte(v))
+			s = strings.ReplaceAll(s, v, "proof-sha256:"+hex.EncodeToString(sum[:]))
+		}
+	}
+	return s
 }
