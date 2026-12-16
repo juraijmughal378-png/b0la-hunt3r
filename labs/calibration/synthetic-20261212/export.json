@@ -291,7 +291,7 @@
     "status": 200,
     "url": "https://127.0.0.1:4200/quay/settings",
     "request_body": "",
-    "response_body": "<html><script src=\"https://cdn.example.net/quay.js\" integrity=\"sha384-fixture\"></script></html>"
+    "response_body": "<html><script src=\"https://cdn.example.net/quay.js\" integrity=\"sha384-fixtureAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"></script></html>"
   },
   {
     "identity_label": "mara",

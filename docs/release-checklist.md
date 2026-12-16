@@ -1,13 +1,15 @@
 # Release-readiness checklist (local, honest)
 
-State as of 2026-12-15 (daily build, local-only). This is a
+State as of 2026-12-16 (demo wave, local-only). This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
-not findings; the proof core below is the product, and it
-is built and lab-verified; live-lab benchmark proof is the remaining blocker.
+not findings; the proof core below is the product, and
+live read + write proof now exists (below); the live
+benchmark against Autorize and the licensing decision
+are the remaining v1.0 blockers.
 
-## Proof core — built, live-lab proof pending
+## Proof core — built, live read + write proof done
 
 - [x] Canary objects provisioned per identity
       (`plant-canary`, read-back verified, marker 0600).
@@ -21,18 +23,50 @@ is built and lab-verified; live-lab benchmark proof is the remaining blocker.
       script; validated against the proof contract).
 - [x] Clean-run reproduction (second confirming run
       required before reportable).
-- [ ] Canary planting + confirmation on live crAPI and
-      Juice Shop (labs not running in the build
-      environment on 2026-12-15; no live claim made).
+- [x] Canary planting + confirmation on live crAPI and
+      Juice Shop (2026-12-16,
+      `labs/verification/live-proof-2026-12-16.md`):
+      read BOLA CONFIRMED on crAPI vehicle location
+      (private-value proof, second clean run, controls
+      clean, evidence pack written); write BOLA
+      CONFIRMED on Juice Shop address PUT (two clean
+      runs, cleanup verified). Juice address read and
+      DELETE were defended (NOT_CONFIRMED).
+- [ ] Live delete BOLA confirmation (Juice DELETE
+      defended; needs a lab target whose delete is
+      actually broken, or a re-plant candidate flow
+      proven live).
+- [ ] Live BFLA confirmation (`verify-action` built;
+      refused correctly on 2026-12-16 — no admin
+      identity in either lab file. Unblock: provision
+      a lab admin, then re-run. No live BFLA claim.)
+- [ ] Live GraphQL confirmation (Relay global-ID
+      support is fixture/unit verified only; no live
+      GraphQL lab proof).
 
-The tool confirms findings on a local lab. No release
-note, demo or pitch may claim live crAPI/Juice results
-until the benchmark below exists.
+Live claims may cover exactly the two confirmed proofs
+above, labelled as local-lab results. Nothing else —
+delete, BFLA, GraphQL, benchmark — may be claimed live
+until its own proof exists.
 
-## Benchmark proof — missing
+## Benchmark proof — similarity baseline built, live Autorize pending
 
-- [ ] crAPI benchmark against Autorize (the named
-      comparator) on the same seeded cases.
+- [x] Similarity baseline built and calibrated offline
+      (2026-12-16, `similarity-bench`, 182nd CLI): the
+      Autorize-equivalent status + body-similarity
+      baseline (reimplementation — not Autorize, not
+      Burp) vs the deterministic oracle over 27
+      synthetic + recorded-shape cases. Baseline
+      precision 0.375 / recall 0.667; oracle precision
+      1.000 / recall 0.778 (corpus adversarially
+      weighted; corpus precision is not field
+      precision). Record:
+      `labs/verification/similarity-bench-2026-12-16.md`.
+- [ ] Live crAPI/Juice benchmark against Autorize
+      itself (the named comparator) on the same seeded
+      cases — not run, no Burp in this environment.
+      The similarity baseline above does not substitute
+      for it.
 - [ ] Held-out calibration on traffic the author did not
       construct (lab scorecards and the synthetic set in
       `labs/calibration/synthetic/` are consistency checks,
@@ -43,9 +77,9 @@ until the benchmark below exists.
 
 ## Licensing — decision pending
 
-- [ ] Licensing decision before v1.0: the repository is
-      MIT/public today. Selling to security companies, a
-      paid audit service, or keeping MIT are different
+- [ ] Licensing decision before v1.0 — pending the
+      user: the repository is MIT/public today. Selling
+      to security companies, a paid audit service, or keeping MIT are different
       products; the decision is the user's and has not
       been made. Do not relicense, add a commercial tier,
       or promise exclusivity before it is.
@@ -66,17 +100,27 @@ until the benchmark below exists.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (170 named
+- [x] README quickstart, CLI catalogue (183 named
       subcommands), architecture and usage docs.
+- [x] Runnable 5-minute demo script
+      (`docs/demo-script.md`, updated 2026-12-16 to
+      today's live proof flow; every command checked
+      against the real CLI).
+- [x] Client-grade report aggregation (`client-report`,
+      183rd CLI): confirmed-only findings from
+      evidence packs + optional matrix coverage,
+      Markdown/HTML, redaction asserted by tests.
 - [x] Bundled examples verified by test (every
       `examples/*.json` parses; every documented example
       command runs).
 - [ ] Demo video / recorded walkthrough on a lab target.
 - [ ] Docs site (the `docs/` folder is the site today).
-- [ ] Client-grade report template beyond the triage
-      Markdown/HTML/SARIF exports (needs the proof core
-      first; a report of unconfirmed signals must not be
-      sold as a findings report).
+- [ ] Client report proven on a real client engagement
+      (the template exists and is test-verified; it has
+      only ever aggregated lab packs. A report of
+      unconfirmed signals must not be sold as a
+      findings report — the tool already refuses to
+      count them.)
 
 ## Safety & scope — built, keep verifying
 
@@ -85,9 +129,10 @@ until the benchmark below exists.
 - [x] Owned test identities only; no credential guessing.
 - [x] Secrets never printed or stored in exports, signals
       or reports; fuzz targets pin the no-leak invariants.
-- [ ] Pre-release safety review of the replay path once
-      it exists (write exclusion, rate limits, kill
-      switch) — cannot be done before the engine.
+- [ ] Pre-release safety review of the replay/write
+      paths (write exclusion, rate limits, kill switch)
+      — the engine exists and ran live 2026-12-16, but
+      no dedicated pre-release review has been done.
 - [ ] Responsible-disclosure / authorised-use terms for
       any distributed build.
 
@@ -186,7 +231,10 @@ README). Every package ≥ 97.0%.
 
 ## Release gate
 
-v1.0 ships when the proof core, the Autorize benchmark
-and the licensing decision are done — in that order of
-honesty, whatever the calendar says. The planned date
+v1.0 ships when the proof core (live read + write done
+2026-12-16; delete/BFLA/GraphQL live proof still open),
+the live Autorize benchmark (similarity baseline built;
+Autorize itself not run) and the licensing decision
+(pending the user) are done — in that order of honesty,
+whatever the calendar says. The planned date
 (31 Jan 2027) does not waive any item above.

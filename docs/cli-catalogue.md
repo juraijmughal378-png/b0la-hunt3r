@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output on 2026-12-13. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+Generated from the binary usage output on 2026-12-16. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -52,16 +52,18 @@ Usage:
   b0la-hunt3r proto-pollution <export.json> [...]
   b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]
   b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]
-  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] <owner-export.json> [...]
+  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]
   b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>
   b0la-hunt3r lab-recipes [--lab <name>]
   b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>
-  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--out <mutations.json>] <export.json> [...]
+  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]
   b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]
   b0la-hunt3r plan-lint <plan.json> [...]
   b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
+  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]
   b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json> [--json-out <file>]
   b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>]
+  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>] [--allow-writes] [--out-dir <dir>]
   b0la-hunt3r proof-contract <pack.json>
   b0la-hunt3r calibrate <truth.json> <signals.json>
   b0la-hunt3r api-cost <export.json> [...]
@@ -106,32 +108,6 @@ Usage:
   b0la-hunt3r otp-guard <export.json> [...]
   b0la-hunt3r csv-guard <export.json> [...]
   b0la-hunt3r password-policy <export.json> [...]
-  b0la-hunt3r mixed-content <export.json> [...]
-  b0la-hunt3r form-transport <export.json> [...]
-  b0la-hunt3r target-blank <export.json> [...]
-  b0la-hunt3r iframe-sandbox <export.json> [...]
-  b0la-hunt3r meta-refresh <export.json> [...]
-  b0la-hunt3r base-tag <export.json> [...]
-  b0la-hunt3r service-worker <export.json> [...]
-  b0la-hunt3r web-manifest <export.json> [...]
-  b0la-hunt3r autocomplete-guard <export.json> [...]
-  b0la-hunt3r download-guard <export.json> [...]
-  b0la-hunt3r content-type-guard <export.json> [...]
-  b0la-hunt3r charset-guard <export.json> [...]
-  b0la-hunt3r ping-guard <export.json> [...]
-  b0la-hunt3r worker-guard <export.json> [...]
-  b0la-hunt3r svg-guard <export.json> [...]
-  b0la-hunt3r event-handler <export.json> [...]
-  b0la-hunt3r style-guard <export.json> [...]
-  b0la-hunt3r import-map <export.json> [...]
-  b0la-hunt3r speculation-rules <export.json> [...]
-  b0la-hunt3r rel-guard <export.json> [...]
-  b0la-hunt3r font-guard <export.json> [...]
-  b0la-hunt3r media-guard <export.json> [...]
-  b0la-hunt3r storage-guard <export.json> [...]
-  b0la-hunt3r device-guard <export.json> [...]
-  b0la-hunt3r clipboard-guard <export.json> [...]
-  b0la-hunt3r webrtc-guard <export.json> [...]
   b0la-hunt3r csp-report <export.json> [...]
   b0la-hunt3r trusted-types <export.json> [...]
   b0la-hunt3r document-domain <export.json> [...]
@@ -184,7 +160,42 @@ Usage:
   b0la-hunt3r media-recorder-guard <export.json> [...]
   b0la-hunt3r display-media-guard <export.json> [...]
   b0la-hunt3r webauthn-guard <export.json> [...]
+  b0la-hunt3r worker-guard <export.json> [...]
+  b0la-hunt3r svg-guard <export.json> [...]
+  b0la-hunt3r event-handler <export.json> [...]
+  b0la-hunt3r style-guard <export.json> [...]
+  b0la-hunt3r import-map <export.json> [...]
+  b0la-hunt3r speculation-rules <export.json> [...]
+  b0la-hunt3r rel-guard <export.json> [...]
+  b0la-hunt3r font-guard <export.json> [...]
+  b0la-hunt3r media-guard <export.json> [...]
+  b0la-hunt3r storage-guard <export.json> [...]
+  b0la-hunt3r device-guard <export.json> [...]
+  b0la-hunt3r clipboard-guard <export.json> [...]
+  b0la-hunt3r webrtc-guard <export.json> [...]
+  b0la-hunt3r mixed-content <export.json> [...]
+  b0la-hunt3r form-transport <export.json> [...]
+  b0la-hunt3r target-blank <export.json> [...]
+  b0la-hunt3r iframe-sandbox <export.json> [...]
+  b0la-hunt3r meta-refresh <export.json> [...]
+  b0la-hunt3r base-tag <export.json> [...]
+  b0la-hunt3r service-worker <export.json> [...]
+  b0la-hunt3r web-manifest <export.json> [...]
+  b0la-hunt3r autocomplete-guard <export.json> [...]
+  b0la-hunt3r download-guard <export.json> [...]
+  b0la-hunt3r content-type-guard <export.json> [...]
+  b0la-hunt3r charset-guard <export.json> [...]
+  b0la-hunt3r ping-guard <export.json> [...]
   b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]
+  b0la-hunt3r similarity-bench [--iterations N]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```
+
+`replay --baseline-export <export.json>` (repeatable) supplies the
+accessed-as identity's own recorded traffic: values already present
+in that baseline downgrade to INCONCLUSIVE (shared content, not a
+leak). Exchanges labelled as the accessed-as identity in the
+positional exports are used as baseline automatically. A baseline
+export with no exchanges for that identity is refused (exit 2)
+rather than judging without the requested baseline.

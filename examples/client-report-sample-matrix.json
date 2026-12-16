@@ -1,0 +1,24 @@
+[
+  {
+    "class": "function_level",
+    "cleanup_verified": true,
+    "detail": "example fixture row: privileged proof value served to low-privilege identity, controls clean, reproduced",
+    "duration_ms": 12,
+    "kind": "function",
+    "method": "GET",
+    "name": "admin-users-as-bob",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "class": "object_delete",
+    "cleanup_verified": true,
+    "detail": "example fixture row: cross-identity delete refused, owner post-state identical",
+    "duration_ms": 9,
+    "kind": "write",
+    "method": "DELETE",
+    "name": "delete-other-note",
+    "reportable": false,
+    "verdict": "NOT_CONFIRMED"
+  }
+]

@@ -149,3 +149,57 @@ oracle is never the bottleneck; network round-trips
 and the 250 ms replay rate limiter are. Matrix checks
 report per-check `duration_ms`; `--workers` parallelises
 across separate canary objects. Machine-local.
+
+## Verdict benchmark: similarity baseline vs oracle (2026-12-16)
+
+`similarity-bench` (182nd CLI) runs both verdict styles
+over the same built-in corpus — 27 synthetic +
+recorded-shape cases (9 ground-truth vulnerable, 18 not
+reportable BOLA), modelled on the 2026-12-16 live-proof
+shapes with synthetic values. The baseline is the
+**Autorize-equivalent similarity baseline
+(reimplementation — not Autorize, not Burp)**: status +
+normalised-body token-Jaccard similarity, frozen
+thresholds 0.85/0.50, frozen enforcement-detector
+patterns (Week 6 protocol §5). **Live-lab Autorize
+itself was not run (no Burp)**; these are not live
+crAPI/Juice Shop or field numbers, and the corpus is
+adversarially weighted (public/reflected/cache shapes
+over-represented), so corpus precision is not field
+precision.
+
+| Tool | TP | FP | FN | TN | Indeterminate | Precision | Recall | F1 | Flags/TP |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Similarity baseline (primary: "Is enforced??" = triage flag) | 6 | 10 | 3 | 8 | 2 | 0.375 | 0.667 | 0.480 | 2.667 |
+| Deterministic oracle (reportable only, confirmed twice) | 7 | 0 | 2 | 9 | 9 | 1.000 | 0.778 | 0.875 | 1.000 |
+
+Sensitivity: indeterminate excluded → similarity
+P 0.357 / R 0.625; indeterminate as negative →
+P 0.357 / R 0.556. Bypass threshold 0.75 and 0.95 give
+identical primary metrics — the false positives are
+identical public/reflected bodies at similarity 1.000,
+which no threshold below 1.0 separates from a real
+bypass; threshold tuning does not fix that shape.
+
+Where each tool misses, honestly: the baseline
+false-positives on identical public, reflected,
+cache-leak and public-access bodies and misses leaks
+in a 403 error body, a small private-value body and a
+list leak. The oracle misses two vulnerable cases with
+no usable proof token (none planted/extracted; marker
+returned base64-encoded) and stays indeterminate on 9
+negative shapes (reflected, field-stripped, cache,
+public-access, shared-baseline, empty, redirect, 500)
+rather than calling them findings or clean negatives.
+
+Judging time only (200 iterations, this VM,
+machine-local, noisy under concurrent load):
+similarity ≈44–62 µs/case in quiet runs, oracle
+≈3.5–13 µs/case. Both are negligible next to network
+round-trips and the 250 ms replay rate limiter, which
+this offline harness does not measure. Reproduce:
+
+```bash
+cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r && cd ..
+/tmp/b0la-hunt3r similarity-bench
+```

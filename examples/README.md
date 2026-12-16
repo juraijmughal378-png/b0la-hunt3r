@@ -375,3 +375,50 @@ alice's thing 42 content).
   examples/sample-export.json` (2026-12-15): one
   deduplicated ID-swap mutation to replay as the other
   identity; the oracle decides, the plan is not a finding.
+- `verify-action-plan.sh` +
+  `verify-action-identities.example.yaml` — the
+  `verify-action` BFLA probe (2026-12-16). The command
+  is flag-driven (no plan file), so the script is the
+  plan: read proof (`--marker-file` canary only the
+  admin function serves) and state proof
+  (`{{marker}}` create + admin read-back + restore
+  DELETE), against `http://127.0.0.1:8888` by default
+  (`BASE`/`IDENTITIES`/`MARKER_FILE`/`BIN` env vars).
+  The identities example shows the `role: admin|user`
+  tags with placeholder values only. Validated
+  2026-12-16 against a throwaway local lab: both
+  shapes CONFIRMED `function_level`, exit 1 each,
+  cleanup verified (lab not shipped; adapt the routes
+  to your own authorised target).
+- `authz-matrix-function-plan.json` — function checks
+  inside `authz-matrix` (2026-12-16): one
+  `expect_contains` read check and one `{{marker}}`
+  state check, both `"kind": "function"` with named
+  `admin`/`as` identities.
+  `b0la-hunt3r plan-lint examples/authz-matrix-function-plan.json`
+  prints
+  `OK (2 checks, no problems)`; validated live
+  against the same throwaway lab (2 CONFIRMED
+  `function_level` rows, exit 1).
+- `similarity-bench-sample-cases.json` — sample case
+  shapes for `similarity-bench` (2026-12-16).
+  **The command takes no input file** (`similarity-bench
+  [--iterations N]`; its 27-case corpus is built in) —
+  this file documents the shape of three corpus cases
+  (vulnerable canary read, identical public body,
+  defended 403) with the verdicts the command prints
+  for them; bodies are synthetic examples, not corpus
+  bodies. Run `b0la-hunt3r similarity-bench --iterations 20`
+  to see the full table.
+- `client-report-sample-pack.json` +
+  `client-report-sample-matrix.json` — sample inputs
+  for `client-report` (2026-12-16): a labelled
+  fixture evidence pack (confirmed BFLA
+  `function_level`, API5:2023/CWE-863, hash-only
+  proof, localhost) and a two-row matrix JSON
+  (one reportable function row, one not-confirmed
+  delete row; matrix rows are coverage, never added
+  to the confirmed count). Try:
+  `b0la-hunt3r client-report --title Access-control-audit-example --client Example-local-lab-fixture --date 2026-12-16 --owner admin --as bob --matrix examples/client-report-sample-matrix.json --format md --out /tmp/client-report-sample.md examples/client-report-sample-pack.json`
+  → `1 confirmed finding(s), 2 matrix check(s)`.
+  The pack also passes `proof-contract` offline.

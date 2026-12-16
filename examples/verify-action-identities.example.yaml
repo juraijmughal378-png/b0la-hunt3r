@@ -1,0 +1,25 @@
+# Example identities for verify-action / authz-matrix
+# function checks — PLACEHOLDER values only, not real
+# credentials. Copy the shape into a local file with
+# your own lab auth values and keep the filled copy OUT
+# of version control. Check any config with:
+#
+#   b0la-hunt3r validate-config <file>
+#
+# The role tags are operator metadata, never proof:
+# when declared, verify-action and authz-matrix refuse
+# before traffic if --admin is not role admin or --as
+# is. Absent role means user.
+
+identities:
+  - label: admin
+    role: admin
+    auth_headers:
+      Authorization: "REPLACE_WITH_LOCAL_LAB_AUTH"
+    cookies: {}
+
+  - label: bob
+    role: user
+    auth_headers:
+      Authorization: "REPLACE_WITH_LOCAL_LAB_AUTH"
+    cookies: {}

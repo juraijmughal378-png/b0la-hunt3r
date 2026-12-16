@@ -1,0 +1,25 @@
+{
+  "checks": [
+    {
+      "admin": "admin",
+      "as": "bob",
+      "expect_contains": "admin-only-example-note",
+      "kind": "function",
+      "method": "GET",
+      "name": "admin-users-as-bob",
+      "url": "http://127.0.0.1:8888/admin/users"
+    },
+    {
+      "admin": "admin",
+      "as": "bob",
+      "body": "{\"name\":\"{{marker}}\"}",
+      "kind": "function",
+      "method": "POST",
+      "name": "create-widget-as-bob",
+      "restore_method": "DELETE",
+      "restore_url": "http://127.0.0.1:8888/admin/widgets/{{marker}}",
+      "url": "http://127.0.0.1:8888/admin/widgets",
+      "verify_url": "http://127.0.0.1:8888/admin/widgets-list"
+    }
+  ]
+}

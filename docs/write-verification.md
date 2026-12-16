@@ -113,7 +113,11 @@ two-user regression test per object endpoint.
   window instead of forcing a verdict.
 - Matrix plans may mix `"kind": "read"` checks with
   write checks; read checks run the reflection, public
-  and cache controls before confirming.
+  and cache controls before confirming. They may also
+  mix `"kind": "function"` checks (below) — one table
+  then shows object-level and function-level
+  enforcement side by side, each row carrying its
+  `kind` in the JSON output.
 - `--workers N` (2–16) runs matrix checks concurrently
   for speed, but only across **separate** canary
   objects (per-check `marker_file`). Checks against one
@@ -134,3 +138,119 @@ two-user regression test per object endpoint.
 - `evidence-index <packs-dir>` indexes and validates a
   directory of evidence packs; exit 3 if any pack is
   invalid.
+
+## Vertical (BFLA) function-level verification
+
+`verify-action` is the function-level sibling of
+`verify-write`: instead of another identity reaching
+the owner's object, a **low-privilege identity reaches
+a privileged function**. The recorded privileged
+request runs as the admin (baseline — it must succeed
+and exhibit the proof), then as the low-privilege
+identity, then unauthenticated, then against a
+reflection control, then low-privilege a second clean
+time.
+
+Read proof — a canary marker or declared private value
+only the admin baseline serves:
+
+```sh
+b0la-hunt3r verify-action \
+  --identities identities.yaml --admin admin --as bob \
+  --url http://127.0.0.1:8888/admin/users \
+  --marker-file ./admin-canary.txt \
+  --out-dir ./evidence
+```
+
+State proof — the privileged effect, verified by an
+admin read-back. Template `{{marker}}` so each leg
+plants a fresh canary and the admin baseline cannot
+contaminate attribution:
+
+```sh
+b0la-hunt3r verify-action \
+  --identities identities.yaml --admin admin --as bob \
+  --method POST --url http://127.0.0.1:8888/admin/widgets \
+  --body '{"name":"{{marker}}"}' \
+  --verify-url http://127.0.0.1:8888/admin/widgets-list \
+  --restore-method DELETE \
+  --restore-url 'http://127.0.0.1:8888/admin/widgets/{{marker}}' \
+  --allow-writes --out-dir ./evidence
+```
+
+Rules that never bend:
+
+- Status, body-size or timing similarity **never
+  confirms**. With no marker, private value or state
+  effect supplied, a served low-privilege response is
+  INCONCLUSIVE at most; a refused one is
+  NOT_CONFIRMED.
+- Proof visible **unauthenticated** is public access /
+  broken authentication — INCONCLUSIVE here, reported
+  as its own bug, not BFLA.
+- A fixed effect value (`--expect-contains` /
+  `--expect-absent`) requires a `--restore-*` reset
+  leg verified by read-back; without it the probe
+  refuses before traffic, because the admin baseline
+  would cause the effect first.
+- State-changing methods require `--allow-writes`;
+  scope is pre-checked for action, verify and restore
+  URLs (localhost by default, `--allow host,host` to
+  extend). Exit codes: 0 not confirmed, 1 reportable,
+  2 refusal (no traffic), 3 inconclusive.
+- Identity **role tags** (optional): an identities-file
+  entry may declare `role: admin`, `role: user` or
+  `role: anonymous`. Absent means `user` and is never
+  enforced, so old files behave exactly as before; an
+  unknown role is a load error. When roles are
+  declared, `verify-action` refuses before traffic if
+  `--admin` is not role `admin` or `--as` is role
+  `admin` — the labels no longer have to be trusted
+  blindly. The tag is operator metadata, never proof:
+  the target's behaviour still decides the verdict,
+  and `role: anonymous` still needs auth material in
+  the file (the probe's synthetic unauthenticated leg
+  is what sends no credentials).
+
+## Function checks inside the authorization matrix
+
+A matrix plan check with `"kind": "function"` runs
+the same bfla probe as `verify-action` and lands as
+one matrix row (`kind: "function"`, class
+`function_level` when confirmed). The admin baseline
+defaults to the matrix `--owner` and the
+low-privilege identity to `--as`; a check may name
+its own `admin`/`as` identities from the identities
+file instead (useful when the object owner is a plain
+user and the admin is a third account):
+
+```json
+{"checks": [
+  {"name": "admin-users-as-bob", "kind": "function",
+   "admin": "admin",
+   "url": "http://127.0.0.1:8888/admin/users",
+   "method": "GET",
+   "expect_contains": "<private value only admin sees>"},
+  {"name": "create-widget-as-bob", "kind": "function",
+   "admin": "admin", "method": "POST",
+   "url": "http://127.0.0.1:8888/admin/widgets",
+   "body": "{\"name\":\"{{marker}}\"}",
+   "verify_url": "http://127.0.0.1:8888/admin/widgets-list",
+   "restore_method": "DELETE",
+   "restore_url": "http://127.0.0.1:8888/admin/widgets/{{marker}}"}
+]}
+```
+
+Proof shapes match `verify-action`: `expect_contains`
+/ `expect_absent` (+ `verify_url` and a `restore_*`
+reset for fixed effects), `{{marker}}` templating
+with `verify_url`, or — with neither expect field nor
+templating — the marker file (`--marker-file` or the
+check's `marker_file`) as the canary only the admin
+baseline serves. `plan-lint` validates function checks
+offline against the same shapes the probe refuses
+before traffic. Before the matrix sends anything,
+every function check's admin/as labels, declared
+roles and URL scope are pre-checked as a batch: a
+mislabelled plan refuses whole (exit 2), never
+halfway through.

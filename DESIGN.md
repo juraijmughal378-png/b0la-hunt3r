@@ -41,7 +41,13 @@ control looks weak; only the Oracle (pure code) may declare a finding.
    tokens, nonces, ads) before comparing responses, to kill false positives.
 8. **Oracle** (`go/internal/oracle`, BUILT 2026-12-14) — a finding exists IFF a cross-identity response
    contains another identity's canary marker or mapped private fields, AND the
-   result reproduces on a second clean run. No LLM in this path.
+   result reproduces on a second clean run. No LLM in this path. Private
+   values are extracted from the owner's recorded response
+   (`ExtractPrivateValues`: sensitive-field or email-shaped values only,
+   request-reflected values excluded) and bound into evidence packs by
+   SHA-256 hash, never raw. Live-proven 2026-12-16: crAPI vehicle-location
+   read BOLA and Juice Shop address write BOLA confirmed on native labs
+   (see labs/verification/live-proof-2026-12-16.md).
 9. **Evidence pack** (`go/internal/evidence`, BUILT 2026-12-14) — per finding: original request, replayed
    request, both responses, the oracle verdict, and a standalone replay script.
 

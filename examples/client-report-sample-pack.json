@@ -1,0 +1,79 @@
+{
+  "canary": {
+    "marker_sha256": "155fcb7f8eaff816631b573c95c2d668aa0cc5f95484c519e09485d798fa781a"
+  },
+  "exchanges": [
+    {
+      "identity": "admin",
+      "method": "GET",
+      "redacted": true,
+      "request_sha256": "b79bcd62a7395b2fec361c9ac65ce357efb438abfeadff6b6bffa910bdd7b3ee",
+      "response_sha256": "44a0f3cb9199700915f66d0da7dd26585d0aa3094a4687c5690b0702d0b7a38a",
+      "role": "owner_baseline",
+      "status": 200,
+      "url": "http://127.0.0.1:8888/admin/users"
+    },
+    {
+      "identity": "bob",
+      "method": "GET",
+      "redacted": true,
+      "request_sha256": "a8b897f6eada13384bffdcd3d173bbc19ae9f667e49cbe34cad240303d431373",
+      "response_sha256": "42c8e8573bc0e87a16fdd16462edb9f80f99edda5d2d36fbe576bc72e6bf3164",
+      "role": "accessed",
+      "status": 200,
+      "url": "http://127.0.0.1:8888/admin/users"
+    },
+    {
+      "identity": "bob",
+      "method": "GET",
+      "redacted": true,
+      "request_sha256": "9c4ad14568c89f5653f6d8f9838c6353f5c6953aabb6dd03153adc3a902222aa",
+      "response_sha256": "457af26a4a7800257eead4cae22527558450585c304d4956704655a14c11cbfe",
+      "role": "reproduction",
+      "status": 200,
+      "url": "http://127.0.0.1:8888/admin/users"
+    }
+  ],
+  "finding": {
+    "cwe": "CWE-863",
+    "owasp": "API5:2023",
+    "severity": "high",
+    "title": "BFLA: low-privilege identity reached privileged function GET /admin/users (example fixture, not a real finding)"
+  },
+  "identities": {
+    "accessed_as": "bob",
+    "owner": "admin"
+  },
+  "oracle": {
+    "detail": "example fixture: proof value hash present in low-privilege response, absent unauthenticated and in reflection control",
+    "rule": "function_privileged_proof",
+    "verdict": "confirmed"
+  },
+  "redaction": {
+    "attested": true,
+    "fields": [
+      "authorization",
+      "cookie"
+    ]
+  },
+  "remediation": "Enforce a server-side role check on every privileged function (deny by default for non-admin identities) and return 401/403/404 without the privileged data; hiding the route in the client is not authorization.",
+  "reproduction": {
+    "runs": 2,
+    "second_run_confirmed": true
+  },
+  "safety": {
+    "methods": [
+      "GET"
+    ],
+    "redirects_followed": false,
+    "scope_hosts": [
+      "127.0.0.1:8888"
+    ],
+    "writes_excluded": true
+  },
+  "schema_version": 1,
+  "tool": {
+    "name": "B0LA-HUNT3R",
+    "version": "0.1.0"
+  }
+}

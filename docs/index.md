@@ -10,14 +10,25 @@ and quickstart, then:
   the proof core (canary, replay, oracle, evidence).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
-- [Tutorial](tutorial.md) — offline end-to-end
-  walkthrough on the bundled sample, verified outputs.
+- [Tutorial](tutorial.md) — offline walkthrough on the
+  bundled sample (§§1–14), then the worked
+  verification-first proof walkthrough on the local labs
+  (§§15–23: plant-canary, replay private-value + canary,
+  verify-write, authz-matrix incl. function checks,
+  verify-action, similarity-bench, client-report), with
+  expected verdicts from the 2026-12-16 live proof and an
+  honest-limits section.
 - [Security](security.md) — threat model for the tool
   itself: recording handling, header redaction, scope
   guard, dependency note.
 - [Usage guide — signals, reports, safety-policy,
   proof-contract](usage-signals-reports.md) — the
   offline report workflow.
+- [Write/delete BOLA verification](write-verification.md) — plant-canary,
+  verify-write, authz-matrix (incl. function checks) and
+  verify-action (BFLA) operator guide.
+- [Demo script](demo-script.md) — five-minute local-lab
+  proof-core demo, honestly labelled.
 - [Benchmarks](benchmarks.md) — roll-up timing over the
   lab recordings, with reproduction commands and the
   machine-local caveat.
@@ -42,6 +53,14 @@ and quickstart, then:
 - [Lab ownership-map findings](lab-ownership-findings.md)
   — what the ownership map contains on the lab
   recordings (2026-12-03).
+- [Live-lab proof 2026-12-16](../labs/verification/live-proof-2026-12-16.md)
+  — confirmed read BOLA (crAPI) and write BOLA (Juice
+  Shop), defended read/delete, the shared-content canary
+  downgrade, and the verify-action refusal without a lab
+  admin; delete/BFLA live proof still outstanding.
+- [Similarity-baseline benchmark 2026-12-16](../labs/verification/similarity-bench-2026-12-16.md)
+  — offline oracle-vs-similarity calibration; live
+  Autorize itself not run.
 
 ## Design and research
 
@@ -52,5 +71,3 @@ and quickstart, then:
 - [Strix — study notes](strix-study.md) — the
   general-purpose AI pentesting agent.
 - [CHANGELOG.md](../CHANGELOG.md) — dated build history.
-- [Write/delete BOLA verification](write-verification.md) — plant-canary, verify-write and authz-matrix operator guide.
-- [Demo script](demo-script.md) — five-minute local-lab proof-core demo, honestly labelled.

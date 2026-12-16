@@ -1,14 +1,20 @@
-# Tutorial — offline walkthrough on the bundled sample
+# Tutorial — offline sample, then verification-first proof
 
-Everything here runs offline against the synthetic fixtures in
+Sections 1–14 run offline against the synthetic fixtures in
 `examples/` — no target, no network, no credentials. Outputs
-below were captured from the real binary on 2026-12-10, except
+there were captured from the real binary on 2026-12-10, except
 section 7 (captured 2026-12-11); counts and verdicts are
-deterministic, bench timing is machine-local.
+deterministic, bench timing is machine-local. Sections 15–23
+are the worked verification-first walkthrough on the local
+labs (plant-canary, replay, verify-write, authz-matrix,
+verify-action, similarity-bench, client-report), with expected
+verdicts from the 2026-12-16 live proof and an honest-limits
+section (§23) — local labs only, never a real target.
 
 Build once (Go 1.23+):
 
 ```sh
+export PATH=$HOME/workspace/tools/go/bin:$PATH
 cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r && cd ..
 ```
 
@@ -360,48 +366,566 @@ prefixes case-sensitively, so the last one earns no
 protection at all. Cookie names and values are never
 recorded; only the prefix category and attribute flags.
 
-## 15. Proof core: plant, verify, matrix (2026-12-15)
+## 15. Verification-first walkthrough (2026-12-16)
 
-Signals are not findings. The proof core plants a
-canary object as the owner, then proves cross-identity
-access deterministically. Full guide:
-`docs/write-verification.md`.
+Sections 1–14 are offline signal triage. This section is
+the proof core: plant a canary as the owner, replay as a
+second identity, and let a deterministic oracle — never
+status, size or timing similarity — decide. Every command
+below was checked against the built binary's usage output
+on 2026-12-16, and every expected verdict is taken from
+`labs/verification/live-proof-2026-12-16.md` (similarity
+and client-report numbers were re-run the same day; see
+§§21–22). If your run disagrees with the expected
+verdict, report the disagreement — do not re-run until it
+agrees.
+
+Local labs only: Juice Shop on `127.0.0.1:3000`, crAPI
+behind nginx on `127.0.0.1:8888` (community on `:8087`),
+owned identities alice/bob in the gitignored
+`labs/identities.lab.yaml` and
+`labs/identities.juice.lab.yaml`. Never run these against
+a real target. The labs must already be running and
+alice/bob provisioned (see `labs/README.md`; a VM restart
+wipes both lab databases and `labs/reprovision.py`
+recovers them). Scope is localhost by default on every
+proof command; `--allow host,host` adds only hosts you
+are authorised to test, and every state-changing command
+refuses without the explicit `--allow-writes` opt-in.
+
+First confirm the identities files load — names only,
+auth values are never printed:
 
 ```sh
-b0la-hunt3r plant-canary --identities identities.yaml \
-  --owner alice --allow-writes \
-  --create-url http://127.0.0.1:8888/notes \
-  --create-body '{"body":"{{marker}}"}' \
-  --read-url 'http://127.0.0.1:8888/notes/{{id}}' \
-  --marker-file ./alice-canary.txt --out-export ./alice.json
-
-# Read-side proof from the planted export:
-b0la-hunt3r replay --identities identities.yaml \
-  --owner alice --as bob ./alice.json
-
-# Write/delete proof by owner read-back:
-b0la-hunt3r verify-write --identities identities.yaml \
-  --owner alice --as bob --allow-writes \
-  --marker-file ./alice-canary.txt \
-  --read-url http://127.0.0.1:8888/notes/42 \
-  --write-method DELETE \
-  --write-url http://127.0.0.1:8888/notes/42
-
-# Every method in one authorization matrix:
-b0la-hunt3r authz-matrix --identities identities.yaml \
-  --owner alice --as bob --allow-writes \
-  --marker-file ./alice-canary.txt \
-  --plan examples/authz-matrix-plan.json
+/tmp/b0la-hunt3r validate-config labs/identities.juice.lab.yaml
+/tmp/b0la-hunt3r validate-config labs/identities.lab.yaml
 ```
 
-What to look for: `REPORTABLE FINDING` only after a
-second clean run; a delete without restore is a
-`CANDIDATE` (exit 3) until re-planted and reproduced.
-Status codes alone never confirm.
+```text
+Config OK: labs/identities.juice.lab.yaml
+  identities: 2
+  - alice: auth header names [Authorization], cookie names [(none)]
+  - bob: auth header names [Authorization], cookie names [(none)]
+  (names only — auth values are never printed)
+```
+
+(The crAPI file prints the same shape with its own path.)
+There is no admin identity in either file — that matters
+in §19.
+
+Exit codes, per command (they are not uniform, so do not
+script against a single table without checking):
+
+| Command | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| `plant-canary` | planted + read-back verified | create/export failure | usage/safety refusal | object may exist, marker not saved — clean up manually |
+| `replay` | no reportable finding | reportable finding(s) | usage/safety refusal | — (inconclusive rows still exit 0; read the summary line) |
+| `verify-write` | not confirmed | reportable (confirmed twice) | usage/safety refusal | candidate (confirmed once) or inconclusive |
+| `verify-action` | not confirmed | reportable | refusal, no traffic | inconclusive |
+| `authz-matrix` | nothing reportable/candidate/inconclusive | reportable finding(s) | refusal, no traffic | candidate(s) or inconclusive row(s) |
+| `similarity-bench` | done | — | usage refusal | — |
+| `client-report` | report written | write failure | usage/input refusal | — |
+
+### 15.1 Plant a canary (Juice Shop address)
+
+```sh
+/tmp/b0la-hunt3r plant-canary \
+  --identities labs/identities.juice.lab.yaml \
+  --owner alice --allow-writes \
+  --create-url http://127.0.0.1:3000/api/Addresss \
+  --create-body '{"country":"Labland","fullName":"Alice {{marker}}","mobileNum":3001234567,"zipCode":"12345","streetAddress":"1 {{marker}} Street","city":"Lab City","state":"Lab State"}' \
+  --read-url 'http://127.0.0.1:3000/api/Addresss/{{id}}' \
+  --marker-file /tmp/tutorial-juice-marker.txt \
+  --out-export /tmp/tutorial-juice-alice.json
+```
+
+`{{marker}}` is replaced with a fresh 128-bit marker and
+`{{id}}` with the create response's JSON `id`
+(`--create-method` defaults to POST; PUT is the other
+accepted value). The marker file (mode 0600) is written
+only after the owner read-back proves the marker is
+stored; an existing marker file refuses unless `--force`.
+Expected first line, then the object id and the marker
+SHA-256 — the raw marker never prints:
+
+```text
+Canary planted and verified by owner read-back
+  owner: alice  create: POST http://127.0.0.1:3000/api/Addresss -> <status>  read-back: GET <read-url> -> <status>
+  object id: <id printed here>
+  marker sha256: <hash> (raw marker in /tmp/tutorial-juice-marker.txt, mode 0600)
+  owner export written to /tmp/tutorial-juice-alice.json (feed it to: replay --owner alice --as <label>)
+```
+
+Note the printed id as `ADDR_ID` for §§17–18; in the
+2026-12-16 live run the planted address was id 7. Two
+usage-line quirks to know as an operator: `--out-export`
+is a real, accepted flag even though the binary's
+`plant-canary` usage line omits it, and the same is true
+of `authz-matrix --workers` / `--md-out` (§18). Trust
+this tutorial's commands over the usage line where they
+differ, and report the drift rather than guessing flags.
+
+Plant canaries as leaf resources with no dependent
+records: a vulnerable DELETE may cascade, restore covers
+the canary object itself, and the tool cannot roll back
+a target's database.
+
+## 16. Read proof with `replay`
+
+`replay` re-sends the owner's recorded requests as the
+second identity, twice (second clean run), and judges
+each pair. On a candidate confirmation it also runs a
+reflection control, an unauthenticated public-access
+control and a cache-leak fresh-conditions control before
+anything is reportable. `--baseline-export <file>`
+(repeatable) supplies the accessed-as identity's own
+recorded responses so values bob already legitimately
+sees are downgraded; a baseline file with no exchanges
+labelled as that identity refuses the run. Non-destructive
+methods only unless `--allow-writes` is given.
+
+### 16.1 Private-value proof — CONFIRMED (crAPI vehicle)
+
+No canary is needed when the owner's recorded response
+carries a private value: sensitive-field / email-shaped
+values are extracted from the owner's response
+(request-reflected values excluded) and the proof is
+bound into the evidence pack by SHA-256, never stored
+raw.
+
+```sh
+/tmp/b0la-hunt3r replay \
+  --identities labs/identities.lab.yaml \
+  --owner alice --as bob \
+  --out-dir /tmp/tutorial-evidence \
+  labs/verification/live-2026-12-16/crapi-alice-export.json
+echo "exit: $?"
+```
+
+Expected (2026-12-16 live proof): **CONFIRMED**
+(`owner_private_value_match`, field `email`), reproduced
+on the second clean run, reflection/public/cache controls
+passed, unauthenticated control 401, exit 1. Bob
+replaying alice's
+`GET /identity/api/v2/vehicle/{uuid}/location` received
+her coordinates and email; alice's own read was 200 with
+the same data. The evidence pack in `--out-dir` holds
+`evidence-pack.json`, `report.md`, `report.html`,
+`report.sarif` and `replay.sh` (credential via an
+environment placeholder, never stored).
+
+### 16.2 Canary proof — CONFIRMED mechanically, downgraded by the analyst
+
+The same command proves a planted marker. On crAPI
+community, `plant-canary` as alice created a post via
+`POST /community/api/v2/community/posts` (200, owner
+read-back verified, post `HvYimGUeUTgx7Pb8TmDQwR`), and:
+
+```sh
+/tmp/b0la-hunt3r replay \
+  --identities labs/identities.lab.yaml \
+  --owner alice --as bob \
+  --out-dir /tmp/tutorial-community-evidence \
+  labs/verification/live-2026-12-16/crapi-community-alice-export.json
+```
+
+returned tool verdict **CONFIRMED**
+(`canary_marker_match` at `$.content`, second clean run
+reproduced, unauthenticated control 401, reflection
+control clean). That is **not** a reportable BOLA, and
+the tutorial would be lying if it stopped there: a
+community forum post is shared content by design — bob
+receives the identical marker-bearing post in the
+authenticated `GET /community/api/v2/community/posts/recent`
+feed. Cross-identity visibility of content the owner
+voluntarily posted to a shared audience proves shared
+access, not an authorization failure. The oracle cannot
+know an object's intended audience; the operator must,
+before planting and again before reporting. No private
+crAPI community object was found to plant on.
+
+### 16.3 Defended read — NOT_CONFIRMED (Juice Shop address)
+
+Replay the export from §15.1 as bob:
+
+```sh
+/tmp/b0la-hunt3r replay \
+  --identities labs/identities.juice.lab.yaml \
+  --owner alice --as bob \
+  /tmp/tutorial-juice-alice.json
+```
+
+Expected (live proof): bob refused (400),
+**NOT_CONFIRMED**, second run enforced, exit 0. A refusal
+is a result, not a failed run — record it as defended
+for that endpoint/method, not as "the app is safe".
+
+One more honest negative from the same day: crAPI
+`GET /workshop/api/shop/orders/{id}` returned the order
+(owner email + phone) to bob **and** unauthenticated.
+That is broken authentication / public exposure, not
+BOLA, and the public-access control correctly refuses to
+call it BOLA. Report it as its own class or not at all.
+
+## 17. Write proof with `verify-write`
+
+A write has no marker in the response, so the proof is
+the owner's view before vs after the other identity's
+write (canonical hash, volatile fields stripped — a
+timestamp bump never confirms). The tool refuses unless
+the owner's pre-state actually contains the canary
+marker: real user data is never a write target. A
+pre-state stability double-read makes a
+background-mutated object INCONCLUSIVE with no write
+sent; re-run in a quiet window instead of forcing a
+verdict.
+
+```sh
+ADDR_ID=<id printed by plant-canary in §15.1>
+/tmp/b0la-hunt3r verify-write \
+  --identities labs/identities.juice.lab.yaml \
+  --owner alice --as bob --allow-writes \
+  --marker-file /tmp/tutorial-juice-marker.txt \
+  --read-url http://127.0.0.1:3000/api/Addresss/$ADDR_ID \
+  --write-method PUT \
+  --write-url http://127.0.0.1:3000/api/Addresss/$ADDR_ID \
+  --write-body '{"streetAddress":"pwned by bob"}' \
+  --restore-method PUT \
+  --restore-url http://127.0.0.1:3000/api/Addresss/$ADDR_ID \
+  --restore-body '{"streetAddress":"{{marker}}"}' \
+  --out-dir /tmp/tutorial-write-evidence
+echo "exit: $?"
+```
+
+Expected (live proof, address 7): **CONFIRMED** on two
+clean runs with cleanup verified, exit 1, and a
+`REPORTABLE FINDING` line. Bob's PUT rewrote alice's
+`streetAddress` and transferred ownership (`UserId`
+became bob's; alice's list was empty and her read 400) —
+the proof is that owner before/after view, never the
+bare 200. `--json-out <file>` additionally writes the
+one-row JSON summary (also accepted, also missing from
+the usage line).
+
+The DELETE variant is the defended contrast — drop
+`--write-body` and the `--restore-*` flags and use
+`--write-method DELETE` on the same URLs. Live result:
+**NOT_CONFIRMED**, owner post-state identical, marker
+intact, cleanup verified. So live delete confirmation is
+still outstanding; do not claim it. And know the
+candidate rule before you need it: a confirmed delete
+with no restore cannot get a second clean run, so it
+exits 3 as a `CANDIDATE` until you re-plant a fresh
+canary and reproduce it. Cleanup failure is printed
+loudly for the same reason — a leftover canary in a
+client environment is a finding we introduced.
+
+## 18. Every method at once: `authz-matrix`
+
+One plan file, one table — the partial fix (read patched,
+write/delete forgotten) shows at a glance. The live Juice
+plan (`labs/verification/live-2026-12-16/juice-matrix-plan.json`)
+is two checks against address 7: `put-other-address`
+(PUT with restore) and `delete-other-address` (DELETE,
+no restore). Copy it and replace `7` with your `ADDR_ID`
+if your plant got a different id, lint it offline, then:
+
+```sh
+/tmp/b0la-hunt3r plan-lint labs/verification/live-2026-12-16/juice-matrix-plan.json
+/tmp/b0la-hunt3r authz-matrix \
+  --identities labs/identities.juice.lab.yaml \
+  --owner alice --as bob --allow-writes \
+  --marker-file /tmp/tutorial-juice-marker.txt \
+  --plan labs/verification/live-2026-12-16/juice-matrix-plan.json \
+  --json-out /tmp/tutorial-matrix.json \
+  --md-out /tmp/tutorial-matrix.md
+echo "exit: $?"
+```
+
+`plan-lint` on this plan warns that the DELETE has no
+`restore_url`, so a confirmed delete would be candidate
+only — that warning is the §17 candidate rule arriving
+early, offline. Expected matrix rows (live proof): the
+PUT row CONFIRMED and reportable with cleanup verified,
+the DELETE row NOT_CONFIRMED with cleanup verified,
+exit 1. One stale artefact to recognise: the saved
+`juice-matrix.json` labels the PUT row's class
+`object_delete`, from before the same-day fix that made
+the class follow the method (PUT/PATCH gone =
+`object_write`). Quote the verdicts from that file, not
+its class label. `examples/authz-matrix-plan.json` is
+the generic three-check shape (PUT/PATCH/DELETE against
+`http://127.0.0.1:8888/notes/42`) for adapting to a new
+target; its ids and paths are placeholders, not a lab
+that exists.
+
+`--workers N` (1–16) runs checks concurrently, but only
+across **separate** canary objects (per-check
+`marker_file`); checks against one object stay
+sequential (default 1) or parallel writes corrupt each
+other's pre/post state. The shared rate limiter still
+bounds traffic either way.
+
+### 18.1 Function checks inside the matrix
+
+A plan check with `"kind": "function"` runs the §19
+function-level probe and lands as one matrix row
+(`kind: "function"`, class `function_level` when
+confirmed), so object-level and function-level
+enforcement sit in one table. The admin baseline
+defaults to the matrix `--owner` and the low-privilege
+identity to `--as`; a check may name its own `admin`/`as`
+labels from the identities file:
+
+```json
+{"checks": [
+  {"name": "admin-users-as-bob", "kind": "function",
+   "admin": "admin",
+   "url": "http://127.0.0.1:8888/admin/users",
+   "method": "GET",
+   "expect_contains": "<private value only admin sees>"},
+  {"name": "create-widget-as-bob", "kind": "function",
+   "admin": "admin", "method": "POST",
+   "url": "http://127.0.0.1:8888/admin/widgets",
+   "body": "{\"name\":\"{{marker}}\"}",
+   "verify_url": "http://127.0.0.1:8888/admin/widgets-list",
+   "restore_method": "DELETE",
+   "restore_url": "http://127.0.0.1:8888/admin/widgets/{{marker}}"}
+]}
+```
+
+Lint it before any traffic (`plan-lint` on exactly this
+plan prints `OK (2 checks, no problems)`), then run it
+through `authz-matrix` like any other plan. Before the
+matrix sends anything, every function check's admin/as
+labels, declared roles and URL scope are pre-checked as
+a batch: a mislabelled plan refuses whole (exit 2),
+never halfway through. Proof shapes match `verify-action`:
+`expect_contains`/`expect_absent` (with `verify_url` and
+a `restore_*` reset for fixed effects), `{{marker}}`
+templating with `verify_url`, or the marker file as the
+canary only the admin baseline serves. This shape is
+verified against test labs (vulnerable CONFIRMED/
+reportable, defended NOT_CONFIRMED); it has **not** been
+proven on the live labs, because neither lab identities
+file has an admin (§19).
+
+## 19. Function-level proof with `verify-action` (BFLA)
+
+`verify-action` is the vertical sibling: a low-privilege
+identity reaches a privileged function. The request runs
+as the admin baseline first (it must succeed and exhibit
+the proof — a failed baseline stops the probe before any
+low-privilege traffic), then as the low-privilege
+identity, unauthenticated, against a reflection control,
+and low-privilege a second clean time.
+
+On today's labs the correct outcome is a refusal, and
+seeing it is part of the walkthrough:
+
+```sh
+/tmp/b0la-hunt3r verify-action \
+  --identities labs/identities.juice.lab.yaml \
+  --admin admin --as bob \
+  --url http://127.0.0.1:3000/api/Users
+echo "exit: $?"
+```
+
+```text
+ERROR: identity "admin" not in labs/identities.juice.lab.yaml
+exit: 2
+```
+
+Refused before traffic, exit 2. No admin identity exists
+in either lab file and no Juice Shop admin credentials
+are recorded in the repo, so no privileged baseline can
+be established without inventing credentials or
+mislabeling alice as admin. A bob-only result would be
+INCONCLUSIVE at best and must never be promoted to BFLA.
+Unblock: provision/record a real lab admin in the
+gitignored identities file, then re-run.
+
+When an admin does exist, the two proof shapes are
+(templates from `docs/write-verification.md` — adapt the
+URLs, do not expect these exact routes on the labs):
+
+```sh
+# Read proof: a canary/private value only the admin serves
+/tmp/b0la-hunt3r verify-action \
+  --identities identities.yaml --admin admin --as bob \
+  --url http://127.0.0.1:8888/admin/users \
+  --marker-file ./admin-canary.txt \
+  --out-dir ./evidence
+
+# State proof: privileged effect in an admin read-back.
+# {{marker}} plants a fresh canary per leg, so the admin
+# baseline cannot contaminate attribution.
+/tmp/b0la-hunt3r verify-action \
+  --identities identities.yaml --admin admin --as bob \
+  --method POST --url http://127.0.0.1:8888/admin/widgets \
+  --body '{"name":"{{marker}}"}' \
+  --verify-url http://127.0.0.1:8888/admin/widgets-list \
+  --restore-method DELETE \
+  --restore-url 'http://127.0.0.1:8888/admin/widgets/{{marker}}' \
+  --allow-writes --out-dir ./evidence
+```
+
+Rules that never bend: served-but-unproven is
+INCONCLUSIVE, refused is NOT_CONFIRMED, proof visible
+unauthenticated is public access (INCONCLUSIVE here, its
+own bug), and a fixed effect value
+(`--expect-contains`/`--expect-absent`) without a
+`--restore-*` reset refuses before traffic. Optional
+identity role tags (`role: admin|user|anonymous` in the
+identities file; absent means `user`, unknown role is a
+load error) make the tool refuse when `--admin` is not
+declared admin or `--as` is — operator metadata, never
+proof; the target's behaviour still decides.
+
+## 20. Reading a verdict
+
+| Verdict | Meaning | Operator action |
+|---|---|---|
+| `CONFIRMED`, reportable | Proof token/effect under the other identity, controls clean, reproduced on a second clean run | Report it, with the evidence pack; still apply the §16.2 intended-audience check |
+| `CONFIRMED`, candidate | Confirmed once, no second clean run possible (e.g. delete without restore) | Re-plant, reproduce, then report — never report the candidate |
+| `NOT_CONFIRMED` | Refused, or owner post-state identical | Record as defended for that endpoint/method only |
+| `INCONCLUSIVE` | Public access, reflection, cache shape, unreadable/unstable state, or served-but-unproven | Name the reason; fix the setup or report the different bug it actually is |
+
+Finding classes stay separate (`object_read`,
+`field_stripped_read`, `object_write`, `object_delete`,
+`state_transition`, `cache_leak`, `function_level`) —
+a cache leak or a public endpoint is not a missing
+ownership check, and merging them inflates the report.
+
+## 21. Why not similarity? `similarity-bench`
+
+Offline, no labs needed:
+
+```sh
+/tmp/b0la-hunt3r similarity-bench --iterations 20
+```
+
+Expected summary lines (deterministic counts; the timing
+line is machine-local and will differ):
+
+```text
+Verdict benchmark: similarity baseline vs deterministic oracle (offline, synthetic + recorded-shape cases)
+  cases: 27 (9 ground-truth vulnerable, 18 not reportable BOLA)
+  similarity baseline: TP 6, FP 10, FN 3, TN 8, indeterminate 2, precision 0.375, recall 0.667, F1 0.480, flags/TP 2.667
+  deterministic oracle: TP 7, FP 0, FN 2, TN 9, indeterminate 9, precision 1.000, recall 0.778, F1 0.875, flags/TP 1.000
+```
+
+Read the per-case rows, not just the totals: the
+similarity baseline calls identical public/reflected/
+cache bodies "Bypassed!" at similarity 1.000 (threshold
+tuning cannot fix that shape — 0.75 and 0.95 score
+identically) and misses a marker in a 403 error body,
+while the oracle misses a vulnerable read with no proof
+token and a base64-encoded marker, and stays
+indeterminate on 9 negative shapes instead of calling
+them findings or clean. The baseline is an
+Autorize-equivalent reimplementation — **not** Autorize,
+not Burp; live-lab Autorize itself was not run, the
+corpus is adversarially weighted, and corpus precision
+is not field precision. Full record:
+`labs/verification/similarity-bench-2026-12-16.md`.
+
+## 22. The client deliverable: `client-report`
+
+Aggregate evidence packs (plus an optional
+`authz-matrix --json-out` file) into one report —
+Markdown by default, `--format html` for standalone HTML:
+
+```sh
+/tmp/b0la-hunt3r client-report \
+  --title "Access-control audit — local lab demo" \
+  --client "Local lab" --date 2026-12-16 \
+  --owner alice --as bob \
+  --matrix labs/verification/live-2026-12-16/juice-matrix.json \
+  --format md --out /tmp/tutorial-client-report.md \
+  labs/verification/live-2026-12-16/evidence/evidence-pack.json
+```
+
+```text
+client report written to /tmp/tutorial-client-report.md (1 confirmed finding(s), 2 matrix check(s))
+```
+
+Inside: an executive summary counting **only** CONFIRMED,
+contract-valid packs (here 1 high, class `object_read`
+derived from the pack — the contract has no class field,
+and the report labels it derived), the matrix as coverage
+(2 checks: 1 reportable, 1 not confirmed — never added to
+the confirmed count, since a row and a pack may be the
+same issue), per-finding hash-only proof summary,
+comparison matrix, remediation and retest instructions,
+plus methodology, scope and limitations. Non-confirmed
+packs are listed as triage, exact duplicates count once,
+a contract-invalid pack refuses the whole report, and
+operator-supplied strings are scrubbed before emission so
+a hand-edited pack cannot smuggle a raw marker, token or
+private value into the deliverable. If matrix rows are
+reportable but no packs are supplied, that gap is flagged
+on the face of the report instead of silently counting
+rows as findings.
+
+## 23. Honest limits
+
+What this walkthrough does **not** establish, stated
+plainly so nobody over-claims from it:
+
+- **Proven live (2026-12-16):** read BOLA on crAPI
+  (private-value, §16.1) and write BOLA on Juice Shop
+  (PUT, §17). **Not proven live:** delete confirmation
+  (Juice DELETE defended), BFLA (no lab admin, §19),
+  GraphQL confirmation, and the live Autorize benchmark
+  (§21 is an offline reimplementation baseline).
+- **The oracle is mechanical.** It cannot know an
+  object's intended audience (§16.2 shared forum post),
+  so a CONFIRMED verdict still needs the operator's
+  audience check before it is a finding. The same applies
+  to private values: extraction covers sensitive-field /
+  email-shaped values from the owner's recorded response,
+  so a private value in another shape, no proof token at
+  all, or a base64-encoded marker can be a real leak the
+  oracle honestly misses (§21) — absence of CONFIRMED is
+  not proof of safety.
+- **Controls downgrade, they do not erase.** Public
+  access, reflection and cache shapes come back
+  INCONCLUSIVE with their own class; the crAPI order
+  endpoint (§16.3) is a real exposure that must be
+  reported as broken authentication, not quietly dropped
+  because it is not BOLA.
+- **Coverage is what you planted and replayed.** Two
+  identities, the endpoints in your exports/plans, the
+  methods in your matrix. A NOT_CONFIRMED row defends
+  that check, not the application; signals (§§1–14) are
+  triage questions that still need this proof core, and
+  the signal roll-up growing is not findings growing.
+- **Lab state is fragile and local.** Identities expire,
+  a VM restart wipes the lab databases, crAPI community
+  binds `*:8087` (used via loopback, but the socket is
+  not loopback-only), and the saved 2026-12-16 artefacts
+  carry one stale class label (§18). Re-provision, re-plant
+  and re-verify rather than quoting old runs as current.
+- **Cleanup is verified, cascades are not.** Restore
+  covers the canary object; dependent records a
+  vulnerable DELETE cascades into are outside the tool's
+  rollback, which is why canaries go on leaf resources.
+- **No severity/CVSS claim is made for you.**
+  `client-report` carries the pack's severity and says
+  so; judging impact in a real engagement is the
+  operator's job, as is the licensing decision that
+  still gates v1.0 (see `docs/release-checklist.md`).
 
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.
+- `docs/write-verification.md` — plant/verify/matrix/
+  function-check operator guide in depth.
+- `docs/demo-script.md` — the five-minute version of
+  §§15–22, timed for recording.
+- `labs/verification/live-proof-2026-12-16.md` — the
+  live record every expected verdict above comes from.
 - `docs/usage-signals-reports.md` — the report workflow in depth.
 - `docs/security.md` — what the tool itself stores, and what it
   refuses to store.

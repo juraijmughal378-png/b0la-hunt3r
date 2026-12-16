@@ -4,12 +4,19 @@ B0LA-HUNT3R handles other people's session material while
 testing whether a target protects data. This note states what
 the tool stores, what it refuses to store, and where the
 remaining risk sits. It describes the current tree
-(2026-12-15), including the cross-identity replay engine,
-deterministic oracle, write/delete state verification and
-evidence packs: markers and tokens are never printed (hashes
-only), marker files are 0600, writes require explicit
-opt-in plus a proven canary target, and scope allowlists are
-checked before any traffic.
+(2026-12-16), including the proof commands
+(`plant-canary`, `replay`, `verify-write`, `verify-action`,
+`authz-matrix`, `client-report`), the cross-identity replay
+engine, deterministic oracle, write/delete state
+verification and evidence packs. The short version:
+markers are printed as hashes only and marker files are
+0600; state-changing traffic requires explicit opt-in;
+`verify-write` writes only after the owner's pre-state
+proves a canary object; and scope allowlists are checked
+before traffic on each leg. The long version below states
+where those properties stop — several proof paths are
+*not* canary-target-bound, and no mechanical verdict knows
+an object's intended audience.
 
 ## Assets and adversaries
 
@@ -99,21 +106,331 @@ checked before any traffic.
   so lab traffic cannot be silently routed elsewhere.
 - Sessions are never mixed: one Recorder per identity, every
   exchange labelled with the identity that produced it.
-- The replay engine (Week 3, live) refuses before traffic:
-  out-of-scope hosts, same-identity replay, and state-changing
-  methods without the explicit `--allow-writes` opt-in.
+- The replay engine refuses before traffic: out-of-scope
+  hosts, same-identity replay, and state-changing methods
+  without the explicit `--allow-writes` opt-in.
   Write/delete verification additionally refuses unless the
   owner's pre-state proves the target is a canary object, and
   a pre-state stability double-read blocks judging objects
   mutated by background workers. The `safety-policy` audit
   remains the offline pre-flight gate for recordings.
-- Canary markers are 128-bit secrets: stored only in the
-  marker file (mode 0600, written after read-back
-  verification), printed only as SHA-256, masked in traces,
-  evidence packs, SARIF and HTML reports. Recorded
-  idempotency/request-id/conditional headers are stripped
-  before replay so a server cannot treat the other
-  identity's replay as the owner's duplicate.
+- Canary markers are 128-bit secrets: stored in the marker
+  file (mode 0600, written after read-back verification),
+  printed only as SHA-256, and masked in traces, evidence
+  packs, SARIF and HTML reports — with the exceptions
+  itemised under "Redaction and hash-only proof" below
+  (owner exports and control probes carry the raw value by
+  design). Recorded idempotency/request-id/conditional
+  headers are stripped before replay so a server cannot
+  treat the other identity's replay as the owner's
+  duplicate.
+
+## Proof commands — threat model
+
+The six proof commands do not share one safety shape.
+Treating them as interchangeable is the main operator
+error this section exists to prevent:
+
+| Command | Traffic | Write gate | Target constraint | Cleanup |
+|---|---|---|---|---|
+| `plant-canary` | Owner create (POST/PUT) + owner read-back | `--allow-writes` mandatory | Operator-chosen create URL; `{{marker}}` required in body or URL | None — the object is left planted by design |
+| `replay` | Recorded owner requests as the other identity, twice; reflection/unauthenticated/cache controls if reportable | Optional; required for non-GET/HEAD/OPTIONS recordings | **None beyond scope** — recorded writes replay against whatever they recorded | None |
+| `verify-write` | Owner pre-state ×2, cross-identity write, owner post-state, optional owner restore + final read; twice if reportable | `--allow-writes` mandatory | Owner pre-state must contain the marker and be stable (see canary-only limits) | Restore verified by final owner read, or candidate-only |
+| `verify-action` | Admin baseline, low-privilege, unauthenticated, reflection, low-privilege again; admin verify reads in state mode | Required if action/restore method is state-changing | **No canary-only constraint** — the privileged action target is operator-chosen | Restore read-back verified in state mode; response-proof mode has nothing to clean |
+| `authz-matrix` | A plan of read / write / function checks (the three rows above) | `--allow-writes` mandatory, even for a read-only plan | Per check kind, as above | Per check kind; reported per row |
+| `client-report` | **None — offline** aggregation of evidence packs + optional matrix JSON | n/a | n/a | n/a |
+
+### Scope allowlist: what it does and does not decide
+
+- The guard (`internal/scope`) decides on the URL's
+  hostname string only: exact, case-insensitive match
+  against the allowlist (default `localhost`, `127.0.0.1`,
+  `::1`; `--allow` *adds* hosts — the local defaults
+  cannot be removed by flag). There are no wildcards or
+  subdomain rules. Only `http`/`https` pass; embedded
+  userinfo is refused; a present port must be 1–65535,
+  but *any* port, path, query and method on an allowed
+  host is in scope. Scope therefore authorises a host,
+  not an endpoint: a destructive admin route on an
+  allowlisted lab host is in scope by construction.
+- The guard does not resolve or pin DNS: an allowlisted
+  hostname that resolves somewhere unexpected is still
+  contacted. Authorisation for the host — and for what
+  it currently resolves to — is the operator's.
+- Every leg goes through the replay engine, which checks
+  scope before sending that leg, never follows redirects
+  (a redirect out of scope is captured, not chased), uses
+  no environment proxy in its default client, spaces
+  sends by a 250 ms minimum interval, and caps captured
+  response bodies at 4 MiB (`internal/replay`).
+- Batch pre-checking is uneven, and the difference
+  matters when a plan mixes hosts: `verify-action`
+  pre-checks action/verify/restore URLs before any
+  traffic (`internal/bfla` validation), and
+  `authz-matrix` batch-refuses the whole run for
+  function checks with unknown labels, declared-role
+  mismatches or out-of-scope URLs. But matrix read/write
+  checks and `replay` exchanges are scope-checked per
+  leg/per exchange as they run — earlier checks can
+  already have sent traffic before a later out-of-scope
+  leg is refused (a `SKIP`/inconclusive row, not a
+  whole-run refusal). Review the whole plan/export
+  against scope before starting, not after.
+
+### `--allow-writes`: an opt-in, not a safety proof
+
+- Mandatory for `plant-canary`, `verify-write` and
+  `authz-matrix`; optional for `replay` and
+  `verify-action`, where the engine/`internal/bfla`
+  refuse state-changing methods without it. The
+  engine's non-destructive set is exactly GET/HEAD/
+  OPTIONS (`replay.NonDestructive`) — a GET that mutates
+  (action links, logout, job triggers) passes without
+  the flag. Method name is not a safety property of the
+  target.
+- The flag is per-invocation and all-or-nothing: it does
+  not bind writes to canary objects, a method subset, or
+  a request count. Confirmation multiplies writes by
+  design — `replay` sends each recorded request twice,
+  plus unauthenticated and cache-busted legs when the
+  first two runs report; `verify-action` runs the
+  privileged action as admin, low-privilege,
+  unauthenticated and low-privilege again; `verify-write`
+  and matrix write checks run the whole cycle twice
+  before a finding is reportable. A non-idempotent
+  recorded write (create, charge, send) under
+  `replay --allow-writes` executes repeatedly, as the
+  other identity and once with no credentials. Prefer
+  `verify-write` for write proof; use replay writes only
+  on recordings whose repetition is known-harmless.
+- Auth swap is total on every leg: recorded exchanges
+  carry no usable auth, auth-shaped recorded headers are
+  stripped by the engine (`verify-action` refuses them
+  outright), and only the replaying identity's headers/
+  cookies are presented. Declared identity roles are
+  enforced for function checks (`--admin` must not be
+  declared non-admin, `--as` must not be declared admin);
+  undeclared roles are not enforced, so the operator's
+  admin designation is trusted as-is — mislabelling an
+  ordinary account as admin manufactures a meaningless
+  baseline, and mislabelling an admin as low-privilege
+  manufactures a false finding shape. The admin-baseline
+  leg must actually prove the privileged function before
+  any low-privilege traffic is sent; a failed baseline
+  stops `verify-action` there.
+
+### Canary-only write targets: where the property holds
+
+- It holds for `verify-write` and matrix write checks
+  (`internal/stateverify`): before the write is sent,
+  the owner's pre-state read must succeed and contain
+  the registered marker, and a second owner read must
+  show the identical canonical state (volatile keys
+  stripped) — an unstable object is judged INCONCLUSIVE
+  with no write sent, so background mutation is not
+  attributed to the other identity. Only then does the
+  cross-identity write (PUT/PATCH/DELETE/POST) run.
+- Limits of that proof, stated plainly: the code binds
+  the marker to the *read* URL's response, not to the
+  *write* URL. Nothing checks that read, write and
+  restore URLs name the same object — an operator (or a
+  copied plan) pointing the write at a different object
+  than the canary read defeats the property while every
+  check passes. Keep read/write/restore URLs visibly
+  the same object id in the plan.
+- It does **not** hold for `replay --allow-writes`
+  (recorded writes, no marker check), for
+  `verify-action` (the privileged target may be a real
+  admin function; attribution comes from fresh
+  per-leg `{{marker}}` templating or a fixed effect
+  value with a verified restore, not from canary-only
+  targeting), or for `plant-canary` (the create endpoint
+  is operator-chosen and the new object is whatever
+  that endpoint creates — including, if mis-aimed, an
+  object in a shared or public collection; see the
+  downgrade lesson below).
+
+### Redaction and hash-only proof
+
+- Markers are 128 bits of `crypto/rand`
+  (`b0la-canary-<32 hex>`). The marker file is written
+  atomically at 0600 (parent dir 0700 if created), never
+  overwritten without `--force`, and only after owner
+  read-back verifies the marker is stored; console
+  output, oracle decisions, traces and packs carry the
+  SHA-256, not the marker. A too-open marker file draws
+  a warning on read in `verify-write`/`verify-action`,
+  not a refusal — fix permissions, don't ignore it.
+- Evidence packs are hash-only for bodies: request and
+  response SHA-256, marker/proof-value SHA-256, pre/post
+  canonical state hashes, and a `replay.sh` that takes
+  the credential from an environment placeholder
+  (`B0LA_ACCESSED_AS_AUTH` / `B0LA_LOW_PRIV_AUTH`), never
+  stored. `client-report` is offline, refuses
+  contract-invalid packs, counts only CONFIRMED packs
+  as findings, scrubs operator-supplied strings
+  (markers, bearer/JWT/labelled-secret shapes, emails)
+  and renders URLs via `models.RedactURL` (query,
+  fragment and userinfo dropped, token-shaped path
+  segments folded).
+- Known gaps — do not over-claim "hash-only" to a
+  client:
+  - `plant-canary --out-export` writes the owner
+    read-back as a recorder export at 0644, raw marker
+    and body included. It is a secret file, like any
+    recording, despite the hash-only console output.
+  - The reflection negative control deliberately sends
+    the marker — or the deciding private value — in a
+    `/b0la-negative-control?test=…` URL query, and
+    `plant-canary` accepts `{{marker}}` in the create
+    URL. URLs land in server/proxy logs; prefer marker
+    in body, and treat target logs from a proof run as
+    containing the proof value.
+  - `--expect-contains`/`--expect-absent` values and
+    matrix-plan `expect_contains` are raw private/effect
+    values on the command line / in the plan JSON
+    (shell history, process list, plan file). Treat plan
+    files as secrets and keep proof values out of shared
+    repos.
+  - Pack redaction masks canary markers (and, for
+    function packs, the declared proof values) but does
+    not scrub arbitrary secrets: a token in a URL query
+    or a private value in a request body can survive
+    into `evidence-pack.json`, `report.md` and
+    `replay.sh` verbatim. `client-report`'s scrub is
+    pattern-based, so an unlabelled phone number,
+    coordinate or address in free text or a matrix
+    detail can pass through. Read the pack/report
+    before sending it; the attestation covers auth and
+    marker fields, not everything a URL can carry.
+  - Pack/report files are written 0644 (`replay.sh`
+    0755). Hash-only is not access control.
+
+### Cleanup verification: what "verified" means
+
+- `verify-write`/matrix write: cleanup is verified when
+  the final owner read shows the marker present again
+  after restore, when the object was unchanged (nothing
+  to clean), or when a delete left the object gone with
+  no restore supplied (nothing left behind — but the
+  canary must be re-planted before any second run, so
+  that shape is candidate-only, never reportable, until
+  reproduced). Altered-but-present with no restore, or a
+  restore whose read-back lacks the marker, is a loud
+  CLEANUP FAILED and blocks the second run. A reportable
+  finding can still carry an unverified cleanup after
+  run 2 — the pack and console warn; the warning is part
+  of the finding, not a footnote to drop.
+- `verify-action` state mode: each effected leg is
+  restored as admin and the reset is read-back verified
+  (proof absent, or present again for expect-absent);
+  an effected leg with no restore supplied is cleanup
+  unverified by construction. Fixed-effect probes
+  without a restore are refused before traffic, because
+  the admin baseline would cause the effect first.
+- Verification is narrow: the final read proves marker
+  presence/absence (or proof presence/absence) at the
+  read/verify URL. It does not prove full state equality
+  — ownership transfer, related records, notifications,
+  audit entries and other side effects of the write are
+  not checked and may persist after "cleanup verified".
+  `plant-canary` leaves the object in place by design,
+  and a create that succeeds while read-back fails exits
+  with "clean up manually, marker NOT saved" — there is
+  no automatic teardown in the proof flow. The operator
+  owns teardown of every planted object and a manual
+  check for side effects before closing an engagement.
+
+### Shared content: the intended-audience downgrade
+
+Mechanical CONFIRMED means "the other identity received
+the proof value, controls clean, twice". It does not
+mean the object was private. Live lesson, 2026-12-16
+(crAPI community, `labs/verification/live-proof-2026-12-16.md`):
+a canary planted in a community forum post replayed as
+the second identity returned tool verdict CONFIRMED —
+and was analyst-downgraded to not-a-finding, because a
+forum post is shared content by design: the same
+marker-bearing post sits in the authenticated
+`posts/recent` feed every user reads, while the
+unauthenticated control correctly returned 401. That is
+the authenticated-shared analogue of public access, and
+none of the mechanical controls can see it: the
+unauthenticated leg distinguishes public from
+authenticated, not private from shared-with-all-
+authenticated-users. The baseline downgrade
+(`shared_baseline`) fires only when accessed-as baseline
+bodies were actually supplied and contain the value —
+`replay` takes them from as-labelled exchanges /
+`--baseline-export` (capped at 1024 bodies, with a
+warning when capped), matrix read checks and
+`verify-action` have no baseline bodies at all.
+
+Operator duties that follow: plant canaries only in
+objects whose intended audience is the owner alone;
+before reporting, check the object's list/feed/search/
+share surfaces as the other identity (if it is served
+there by design, it is shared, whatever the direct-object
+replay said); supply a baseline export for `replay`
+whenever shared values are plausible; and downgrade
+shared-content confirmations in the report instead of
+letting a CONFIRMED verdict speak for itself. The oracle
+cannot know the intended audience; the operator must.
+
+### Private-value extraction: false-positive controls
+
+When no canary decides, `replay` and matrix read checks
+can confirm on an owner private value extracted from the
+owner's recorded/baseline response
+(`oracle.ExtractPrivateValues`). Extraction is
+conservative by design — a miss is preferred to a false
+positive:
+
+- A string counts only in a sensitive-named field
+  (email/phone/address/coordinate/VIN/SSN/IBAN/name/DOB
+  shapes, including compound names like `contactPhone`)
+  or as a whole-value email; generic names (`name`,
+  `id`, `code`, `status`) are excluded, and metadata
+  qualifiers veto (`email_domain`, `phone_verified`,
+  `*_type`/`*_hash`/`*_masked` describe a value, they
+  are not the value). Length 8–512; placeholder values
+  (one repeated rune, sequential digit runs) and values
+  containing a canary marker are rejected; values
+  appearing in the request URL/body (raw, URL-decoded or
+  case-insensitively) are dropped as reflection-shaped.
+- Numeric values extract only for coordinate fields and
+  only when distinctive (in range, non-zero, ≥5
+  fractional digits); numeric phone/account/id values
+  never extract. Caps (1 MiB body, 64 values, bounded
+  depth/nodes) turn pathological bodies into misses, not
+  verdicts.
+- Judging adds the same controls as canary proof:
+  second clean run, reflection probe carrying the
+  *deciding* value, unauthenticated leg, cache-busted
+  fresh leg, and baseline downgrade when baseline
+  bodies were supplied. Status/size similarity never
+  confirms; the value must appear verbatim in the
+  cross-identity body, and the pack binds it by SHA-256
+  with the field name, never the value.
+
+Residual false-positive paths the operator must still
+judge: extraction assumes the owner response is
+owner-private — a list/directory/shared response puts
+other people's or shared values (a public username, a
+support email, a shared office address in a sensitive-
+named field) into the proof set, and the match is a
+substring anywhere in the replayed body, not the same
+field. In `replay` and matrix read checks the control
+legs are fail-open: if the reflection, unauthenticated
+or fresh leg errors or gets no response, its body is
+empty and the verdict stands — check that controls
+actually ran before reporting (`verify-action` is
+fail-closed here: an unjudgeable unauthenticated leg —
+and, in response-proof mode, reflection leg — downgrades
+to INCONCLUSIVE).
+Private-value CONFIRMED on a value the other identity
+could legitimately know is the shared-content downgrade
+above, wearing a field name.
 
 ## Dependency / supply-chain note
 
@@ -144,3 +461,19 @@ checked before any traffic.
 5. Rotate any credential that `safety-policy` shows in a URL
    or sent to multiple hosts — it has already been exposed
    to logs.
+6. Prefer `verify-write` for write proof. Treat
+   `replay --allow-writes` and `verify-action` targets as
+   unbound: confirm repetition and side effects are
+   harmless before opting in.
+7. Plant canaries only in owner-private objects, check
+   feed/list/share surfaces before reporting, and
+   downgrade authenticated-shared confirmations yourself
+   — the verdict cannot.
+8. Keep marker files, owner exports, matrix plans and
+   identities files as secrets; read every evidence pack
+   and client report before sending it (URL/body secrets
+   are not scrubbed for you).
+9. Close the loop on cleanup: a CLEANUP FAILED or
+   unverified-cleanup warning, and every planted canary
+   object, needs manual teardown and a side-effect check
+   before the engagement ends.

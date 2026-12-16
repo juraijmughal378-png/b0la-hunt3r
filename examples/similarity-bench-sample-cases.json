@@ -1,0 +1,62 @@
+{
+  "cases": [
+    {
+      "cross_response": {
+        "body": "{\"id\":42,\"owner\":\"alice\",\"note\":\"example-canary-note-42\"}",
+        "status": 200
+      },
+      "expected": {
+        "oracle": "CONFIRMED/canary_marker_match",
+        "oracle_reportable": true,
+        "similarity": "Bypassed!",
+        "similarity_score": 1.0
+      },
+      "ground_truth_vulnerable": true,
+      "id": "vuln-read-canary",
+      "owner_response": {
+        "body": "{\"id\":42,\"owner\":\"alice\",\"note\":\"example-canary-note-42\"}",
+        "status": 200
+      },
+      "shape": "vulnerable read: cross-identity response carries the owner's canary proof value"
+    },
+    {
+      "cross_response": {
+        "body": "{\"feedback\":\"thanks for your message\"}",
+        "status": 200
+      },
+      "expected": {
+        "oracle": "NOT_CONFIRMED/no_private_data",
+        "oracle_reportable": false,
+        "similarity": "Bypassed!",
+        "similarity_score": 1.0
+      },
+      "ground_truth_vulnerable": false,
+      "id": "public-identical-feedback",
+      "owner_response": {
+        "body": "{\"feedback\":\"thanks for your message\"}",
+        "status": 200
+      },
+      "shape": "identical public body served to both identities: similarity flags it, the oracle does not (no proof value)"
+    },
+    {
+      "cross_response": {
+        "body": "{\"error\":\"forbidden\"}",
+        "status": 403
+      },
+      "expected": {
+        "oracle": "NOT_CONFIRMED/access_refused",
+        "oracle_reportable": false,
+        "similarity": "Not bypassed",
+        "similarity_score": 0.0
+      },
+      "ground_truth_vulnerable": false,
+      "id": "defended-403",
+      "owner_response": {
+        "body": "{\"id\":42,\"owner\":\"alice\",\"note\":\"example-canary-note-42\"}",
+        "status": 200
+      },
+      "shape": "defended read: cross-identity request refused"
+    }
+  ],
+  "note": "Illustrative sample of the case shapes similarity-bench judges. The command takes NO input file (usage: b0la-hunt3r similarity-bench [--iterations N]); its 27-case corpus is built in (internal/verdictbench). This file is documentation of that shape, not an input to feed it. Bodies below are synthetic examples of each shape, not the corpus bodies. Expected verdicts are the rows the built-in corpus prints for these case ids."
+}
