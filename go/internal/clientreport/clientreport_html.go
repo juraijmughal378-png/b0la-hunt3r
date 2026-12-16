@@ -1,0 +1,284 @@
+package clientreport
+
+import (
+	"fmt"
+	"html"
+	"strings"
+)
+
+// HTML renders the same report as Markdown as one
+// standalone document: inline CSS only, no external
+// assets, no scripts — handable to a client as a single
+// file. Every dynamic value is scrubbed, then
+// HTML-escaped, so untrusted pack/matrix text can never
+// inject markup (or a raw secret) into the deliverable.
+func HTML(r Report) string {
+	var b strings.Builder
+	title := esc(r.Title)
+	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n")
+	b.WriteString("<meta charset=\"utf-8\">\n")
+	b.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+	fmt.Fprintf(&b, "<title>%s</title>\n<style>\n%s</style>\n</head>\n<body>\n", title, htmlCSS)
+	b.WriteString("<a class=\"skip-link\" href=\"#main\">Skip to main content</a>\n")
+	fmt.Fprintf(&b, "<header>\n<h1>%s</h1>\n<ul>\n", title)
+	if r.Client != "" {
+		fmt.Fprintf(&b, "<li>Client: %s</li>\n", esc(r.Client))
+	}
+	if r.Date != "" {
+		fmt.Fprintf(&b, "<li>Date: %s</li>\n", esc(r.Date))
+	}
+	b.WriteString("<li>Tool: B0LA-HUNT3R (verification-first access-control testing)</li>\n")
+	b.WriteString("<li>Proof standard: confirmed findings only — see Methodology</li>\n</ul>\n</header>\n")
+	b.WriteString("<main id=\"main\">\n")
+
+	b.WriteString("<section aria-labelledby=\"summary-heading\">\n<h2 id=\"summary-heading\">Executive summary</h2>\n")
+	if len(r.Findings) == 0 {
+		b.WriteString("<p>No confirmed findings. Nothing in the supplied evidence met the " +
+			"confirmation bar (deterministic proof, controls clean, second clean run); " +
+			"candidates and inconclusive checks, if any, are listed for triage below " +
+			"and are not confirmed issues.</p>\n")
+	} else {
+		fmt.Fprintf(&b, "<p><strong>%d confirmed finding(s).</strong> Every finding below was "+
+			"proven with a planted canary / private-value proof under a second identity, "+
+			"with unauthenticated and reflection controls clean, and reproduced on a "+
+			"second clean run. Status, size or timing similarity never confirms a finding.</p>\n",
+			len(r.Findings))
+	}
+	b.WriteString("<table>\n<caption>Confirmed findings by severity</caption>\n<thead><tr>" +
+		"<th scope=\"col\">Severity</th><th scope=\"col\">Confirmed</th></tr></thead>\n<tbody>\n")
+	for _, sev := range severityOrder {
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", sev, r.BySeverity[sev])
+	}
+	b.WriteString("</tbody>\n</table>\n")
+	b.WriteString("<table>\n<caption>Confirmed findings by class (derived from pack)</caption>\n" +
+		"<thead><tr><th scope=\"col\">Class</th><th scope=\"col\">Confirmed</th></tr></thead>\n<tbody>\n")
+	if len(r.ByClass) == 0 {
+		b.WriteString("<tr><td>-</td><td class=\"num\">0</td></tr>\n")
+	}
+	for _, class := range sortedClassKeys(r.ByClass) {
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", esc(class), r.ByClass[class])
+	}
+	b.WriteString("</tbody>\n</table>\n")
+	if len(r.Matrix) > 0 {
+		rep, cand, inc, notConf := r.matrixCounts()
+		fmt.Fprintf(&b, "<p>Authorization matrix: %d check(s) run — %d reportable, %d candidate(s), "+
+			"%d inconclusive, %d not confirmed. Matrix rows are coverage/triage evidence and "+
+			"are not added to the confirmed count above (a row and a pack may describe the "+
+			"same issue).</p>\n", len(r.Matrix), rep, cand, inc, notConf)
+		if rep > len(r.Findings) {
+			fmt.Fprintf(&b, "<p class=\"warning\"><strong>Gap flagged:</strong> %d reportable matrix "+
+				"row(s) but %d confirmed pack(s) supplied — reportable rows without an evidence "+
+				"pack are not counted as findings here. Supply their packs or treat them as "+
+				"unproven.</p>\n", rep, len(r.Findings))
+		}
+	}
+	if r.Duplicates > 0 {
+		fmt.Fprintf(&b, "<p>%d duplicate evidence pack(s) were supplied and counted once.</p>\n", r.Duplicates)
+	}
+	if len(r.Excluded) > 0 {
+		fmt.Fprintf(&b, "<p>%d non-confirmed pack(s) were supplied and excluded from findings "+
+			"(listed under Triage).</p>\n", len(r.Excluded))
+	}
+	b.WriteString("</section>\n")
+
+	b.WriteString("<section aria-labelledby=\"findings-heading\">\n<h2 id=\"findings-heading\">Findings</h2>\n")
+	if len(r.Findings) == 0 {
+		b.WriteString("<p>None confirmed.</p>\n")
+	}
+	for i, f := range r.Findings {
+		p := f.Pack
+		b.WriteString("<article>\n")
+		fmt.Fprintf(&b, "<h3>F%d. %s</h3>\n<ul>\n", i+1, esc(p.Finding.Title))
+		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(strings.ToLower(p.Finding.Severity)))
+		fmt.Fprintf(&b, "<li>OWASP: %s</li>\n<li>CWE: %s</li>\n", esc(dash(p.Finding.OWASP)), esc(dash(p.Finding.CWE)))
+		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(f.Class))
+		fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n<li>Accessed as: %s</li>\n</ul>\n",
+			esc(p.Identities.Owner), esc(p.Identities.AccessedAs))
+		b.WriteString("<h4>Proof summary (hash-only)</h4>\n<ul>\n")
+		fmt.Fprintf(&b, "<li>Oracle verdict: %s (rule: %s)</li>\n", esc(p.Oracle.Verdict), esc(p.Oracle.Rule))
+		if strings.TrimSpace(p.Oracle.Detail) != "" {
+			fmt.Fprintf(&b, "<li>Oracle detail: %s</li>\n", esc(p.Oracle.Detail))
+		}
+		fmt.Fprintf(&b, "<li>Proof value SHA-256: <code>%s</code> (raw marker/private value "+
+			"never stored or printed)</li>\n", html.EscapeString(p.Canary.MarkerSHA256))
+		fmt.Fprintf(&b, "<li>Reproductions: %d (second clean run confirmed: %t)</li>\n</ul>\n",
+			p.Reproduction.Runs, p.Reproduction.SecondRunConfirmed)
+		b.WriteString("<h4>Comparison matrix</h4>\n<div class=\"table-wrap\" role=\"region\" " +
+			"aria-label=\"Comparison matrix\" tabindex=\"0\">\n<table>\n<caption>Comparison matrix</caption>\n" +
+			"<thead><tr><th scope=\"col\">Leg</th><th scope=\"col\">Identity</th>" +
+			"<th scope=\"col\">Request</th><th scope=\"col\">Status</th>" +
+			"<th scope=\"col\">Response SHA-256</th></tr></thead>\n<tbody>\n")
+		for _, ex := range p.Exchanges {
+			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s %s</td><td class=\"num\">%d</td>"+
+				"<td><code>%s</code></td></tr>\n",
+				esc(ex.Role), esc(ex.Identity), esc(strings.ToUpper(ex.Method)),
+				esc(safeURL(ex.URL)), ex.Status, html.EscapeString(ex.ResponseSHA256))
+		}
+		b.WriteString("</tbody>\n</table>\n</div>\n")
+		b.WriteString("<p>Request/response hashes bind this report to the redacted captures in " +
+			"the evidence pack; auth values and raw proof values are never in either artefact.</p>\n")
+		fmt.Fprintf(&b, "<h4>Remediation</h4>\n<p>%s</p>\n", esc(p.Remediation))
+		b.WriteString("<h4>Retest instructions</h4>\n<ol>\n")
+		for _, step := range retestInstructions(f) {
+			// Steps are report-authored; identity labels inside
+			// were Markdown-escaped, so unescape pipes before
+			// HTML-escaping to avoid showing "\|" literally.
+			fmt.Fprintf(&b, "<li>%s</li>\n", html.EscapeString(strings.ReplaceAll(step, `\|`, "|")))
+		}
+		b.WriteString("</ol>\n</article>\n")
+	}
+	b.WriteString("</section>\n")
+
+	b.WriteString("<section aria-labelledby=\"methodology-heading\">\n" +
+		"<h2 id=\"methodology-heading\">Methodology</h2>\n" +
+		"<p>Verification-first: signals are cheap, findings need proof.</p>\n<ul>\n" +
+		"<li>Two (or more) provisioned test identities: an owner/victim identity plants a " +
+		"canary object carrying an unguessable marker; a second identity replays the " +
+		"owner's request with its own credentials (auth swap).</li>\n" +
+		"<li>Deterministic oracle: CONFIRMED only when the owner's canary marker or an " +
+		"owner-only private value (or, for write/function findings, the verified state " +
+		"effect) is observed under the second identity. HTTP status, body size, " +
+		"similarity or timing never confirm.</li>\n" +
+		"<li>Controls: an unauthenticated replay rules out public access, a reflection " +
+		"(junk-parameter) control rules out echo, and a fresh-conditions replay " +
+		"separates cache leaks from missing authorization. A dirty control downgrades " +
+		"the verdict to INCONCLUSIVE.</li>\n" +
+		"<li>Second clean run: every reportable finding reproduced on an independent " +
+		"second run. Confirmed-once results are candidates, not findings.</li>\n" +
+		"<li>Evidence: each finding ships a proof-contract evidence pack (hashes, " +
+		"comparison matrix, redacted traces, curl replay script with credential " +
+		"placeholder) that a reviewer can verify offline.</li>\n</ul>\n</section>\n")
+
+	b.WriteString("<section aria-labelledby=\"scope-heading\">\n" +
+		"<h2 id=\"scope-heading\">Scope and guardrails</h2>\n<ul>\n")
+	fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n<li>Accessed as: %s</li>\n",
+		esc(dash(r.Owner)), esc(dash(r.AccessedAs)))
+	fmt.Fprintf(&b, "<li>In-scope hosts (from packs): %s</li>\n", esc(dash(strings.Join(r.Hosts, ", "))))
+	fmt.Fprintf(&b, "<li>Methods used: %s</li>\n", esc(dash(strings.Join(r.Methods, ", "))))
+	fmt.Fprintf(&b, "<li>State-changing writes used: %t (canary/disposable objects only, "+
+		"explicit opt-in)</li>\n", r.WritesUsed)
+	b.WriteString("<li>Redirects were not followed out of scope; scope allowlist was checked " +
+		"before traffic.</li>\n<li>Credentials, raw canary markers and private values are " +
+		"redacted from every artefact; proof is hash-only.</li>\n</ul>\n</section>\n")
+
+	if len(r.Matrix) > 0 {
+		b.WriteString("<section aria-labelledby=\"matrix-heading\">\n" +
+			"<h2 id=\"matrix-heading\">Authorization matrix (coverage and triage)</h2>\n" +
+			"<div class=\"table-wrap\" role=\"region\" aria-label=\"Authorization matrix\" tabindex=\"0\">\n" +
+			"<table>\n<caption>Authorization matrix checks</caption>\n<thead><tr>" +
+			"<th scope=\"col\">Check</th><th scope=\"col\">Kind</th><th scope=\"col\">Method</th>" +
+			"<th scope=\"col\">Verdict</th><th scope=\"col\">Class</th><th scope=\"col\">Reportable</th>" +
+			"<th scope=\"col\">Candidate</th><th scope=\"col\">Cleanup verified</th>" +
+			"<th scope=\"col\">Detail</th></tr></thead>\n<tbody>\n")
+		for _, row := range r.Matrix {
+			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
+				"<td>%t</td><td>%t</td><td>%t</td><td>%s</td></tr>\n",
+				esc(row.Name), esc(dash(row.Kind)), esc(row.Method), esc(row.Verdict),
+				esc(dash(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
+				esc(row.Detail))
+		}
+		b.WriteString("</tbody>\n</table>\n</div>\n")
+		warned := false
+		for _, row := range r.Matrix {
+			if row.CleanupVerified {
+				continue
+			}
+			if !warned {
+				b.WriteString("<ul class=\"warnings\">\n")
+				warned = true
+			}
+			fmt.Fprintf(&b, "<li>⚠ Cleanup not verified for <strong>%s</strong> (%s): the test "+
+				"object may not have been restored; verify or restore it manually before "+
+				"retesting or handing the target back.</li>\n", esc(row.Name), esc(row.Method))
+		}
+		if warned {
+			b.WriteString("</ul>\n")
+		}
+		b.WriteString("</section>\n")
+	}
+
+	if len(r.Excluded) > 0 {
+		b.WriteString("<section aria-labelledby=\"triage-heading\">\n" +
+			"<h2 id=\"triage-heading\">Triage (not findings)</h2>\n<ul>\n")
+		for _, p := range r.Excluded {
+			fmt.Fprintf(&b, "<li>%s — verdict %s; not counted. A clean confirming run is "+
+				"required before this can be reported as an issue.</li>\n",
+				esc(p.Finding.Title), esc(p.Oracle.Verdict))
+		}
+		b.WriteString("</ul>\n</section>\n")
+	}
+
+	b.WriteString("<section aria-labelledby=\"limitations-heading\">\n" +
+		"<h2 id=\"limitations-heading\">Limitations (honest)</h2>\n<ul>\n" +
+		"<li>This report aggregates only the evidence packs and matrix rows supplied to " +
+		"it. Absence of a finding means \"not confirmed in the supplied evidence\", " +
+		"never \"the application is secure\".</li>\n" +
+		"<li>Coverage is bounded by the checks actually run: endpoints, methods, roles " +
+		"or object types not exercised were not tested, and field-stripped or encoded " +
+		"leaks can leave the oracle INCONCLUSIVE rather than confirmed.</li>\n" +
+		"<li>Finding class is derived from each pack's title/OWASP mapping because the " +
+		"proof contract carries no class field; severity is the pack's recorded " +
+		"severity, not an independent CVSS assessment.</li>\n" +
+		"<li>Proof is hash-only by design: hashes bind the report to redacted captures " +
+		"but do not show response content. Reviewers who need content should re-run " +
+		"the pack's replay script against an authorised target.</li>\n" +
+		"<li>Matrix reportable rows without a supplied evidence pack are flagged as a " +
+		"gap, not counted; duplicate packs are counted once.</li>\n" +
+		"<li>Results describe the target as tested, with the test identities used; " +
+		"production data, other tenants and later deployments may behave differently. " +
+		"Retest after remediation (instructions per finding) before closure.</li>\n" +
+		"</ul>\n</section>\n")
+
+	b.WriteString("</main>\n<footer>\n<p>Generated by B0LA-HUNT3R. Only confirmed, " +
+		"contract-valid evidence packs are findings; candidates, inconclusive checks " +
+		"and matrix rows without packs need a clean confirming run and a pack before " +
+		"they can be reported as issues.</p>\n</footer>\n</body>\n</html>\n")
+	return b.String()
+}
+
+// esc scrubs, then HTML-escapes, a dynamic value.
+func esc(s string) string {
+	return html.EscapeString(scrub(s))
+}
+
+const htmlCSS = `:root {
+  color-scheme: light dark;
+  --bg: #ffffff; --fg: #1a1a1a; --muted: #555555;
+  --border: #cccccc; --surface: #f5f5f5; --accent: #0b5394;
+  --warning-bg: #fff4e0; --warning-border: #b26a00;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14181d; --fg: #e8eaed; --muted: #a7adb5;
+    --border: #3a4149; --surface: #1e242c; --accent: #8ab4f8;
+    --warning-bg: #3a2c10; --warning-border: #e0a83c;
+  }
+}
+body {
+  background: var(--bg); color: var(--fg);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.55; margin: 0 auto; max-width: 60rem; padding: 1.5rem 1rem 3rem;
+}
+h1, h2, h3, h4 { line-height: 1.25; }
+h2 { border-bottom: 2px solid var(--border); padding-bottom: .3rem; margin-top: 2rem; }
+article { border: 1px solid var(--border); border-radius: .5rem; padding: 1rem 1.25rem; margin: 1rem 0; }
+code { background: var(--surface); padding: .1em .3em; border-radius: .25rem; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; margin: 1rem 0; min-width: 100%; }
+caption { text-align: left; font-weight: 600; padding: .4rem 0; }
+th, td { border: 1px solid var(--border); padding: .4rem .6rem; text-align: left; vertical-align: top; }
+th { background: var(--surface); }
+td.num { text-align: right; }
+.warning, .warnings li {
+  background: var(--warning-bg); border-left: 4px solid var(--warning-border);
+  padding: .6rem .9rem;
+}
+.skip-link { position: absolute; left: -9999px; }
+.skip-link:focus { left: 1rem; top: 1rem; background: var(--surface); padding: .5rem 1rem; }
+footer { color: var(--muted); margin-top: 2.5rem; font-size: .9em; }
+@media print {
+  :root { --bg: #ffffff; --fg: #000000; --surface: #ffffff; --border: #999999; }
+  body { max-width: none; }
+  article { break-inside: avoid; }
+}
+`
