@@ -379,18 +379,71 @@ func unescape(s string) string {
 // steps on dots and brackets: a.__proto__.x,
 // a[__proto__][x] and a["__proto__"] all yield the step
 // __proto__. Empty steps (a[]) are dropped.
+//
+// Matching is exact, as JavaScript property access is
+// (hardening 2026-12-16): a step with surrounding spaces
+// (" __proto__ ") or literal quotes ('__proto__' as a
+// JSON key) is a different key and pollutes nothing, so
+// steps are never trimmed; only a quoted bracket step
+// (a["__proto__"]) has its quotes stripped. An unbalanced
+// bracket is not a path at all — the whole name is one
+// literal key.
 func pathSegments(name string) []string {
-	parts := strings.FieldsFunc(name, func(r rune) bool {
-		return r == '.' || r == '[' || r == ']'
-	})
-	segments := make([]string, 0, len(parts))
-	for _, part := range parts {
-		segment := strings.Trim(strings.TrimSpace(part), `"'`)
+	if !balancedBrackets(name) {
+		return []string{name}
+	}
+	segments := []string{}
+	add := func(segment string) {
 		if segment != "" {
 			segments = append(segments, segment)
 		}
 	}
+	start := 0
+	for i := 0; i < len(name); {
+		switch name[i] {
+		case '.':
+			add(name[start:i])
+			i++
+			start = i
+		case '[':
+			add(name[start:i])
+			close := strings.IndexByte(name[i:], ']')
+			content := name[i+1 : i+close]
+			if len(content) >= 2 &&
+				(content[0] == '"' || content[0] == '\'') &&
+				content[len(content)-1] == content[0] {
+				content = content[1 : len(content)-1]
+			}
+			add(content)
+			i += close + 1
+			start = i
+		default:
+			i++
+		}
+	}
+	add(name[start:])
 	return segments
+}
+
+// balancedBrackets reports whether every '[' closes with a
+// ']' before any nested '[' and no ']' stands alone.
+func balancedBrackets(name string) bool {
+	open := false
+	for i := 0; i < len(name); i++ {
+		switch name[i] {
+		case '[':
+			if open {
+				return false
+			}
+			open = true
+		case ']':
+			if !open {
+				return false
+			}
+			open = false
+		}
+	}
+	return !open
 }
 
 // scanSegments records the pollution keys in one key's

@@ -48,21 +48,26 @@
 // Guardrails: header values are not judged here (exports
 // never carry auth material), so header-vs-query conflicts stay
 // out of reach, the same boundary the tenant/header analysis hit
-// in round 2. Only ID-shaped names and ID-shaped values are
-// collected — a session/token-shaped name (token, session, csrf,
-// auth, password, secret, api key) is never an observation, so
-// no auth material can land in a report. Values shown are object
-// IDs from the operator's own recordings, the same as `analyze`
-// and `ids` already print.
+// in round 2. Only ID-shaped names and identifier-shaped values
+// (integer, UUID, ObjectId, or a short slug) are collected — a
+// session/token-shaped name in any location or spelling (token,
+// csrfToken, access_token, a /sessions/<uuid> path, a bare id
+// nested under a session object) is never an observation, and a
+// value that is not identifier-shaped (controls, a JWT, an
+// over-long token) is never collected, so no auth material can
+// land in a report. Values shown are object IDs from the
+// operator's own recordings, the same as `analyze` and `ids`
+// already print. The same identifier spelled differently (UUID
+// hex case, leading-zero integers, a JSON 42.0) is one value.
 package xloc
 
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/url"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -144,17 +149,77 @@ type observation struct {
 	keys      []string
 	location  string
 	fieldPath string // JSON field path (body) or raw name (query) or segment (path)
+	scope     string // containing scope for duplicate judgement (body parent path)
 	values    []string
 	isArray   bool
 }
 
-// denyNames are normalised parameter names that are never
-// identifier observations: session and auth material. A UUID
-// under `session` is a session id, not an object id.
-var denyNames = map[string]bool{
+// sensitiveParts are name parts that mark session/auth material,
+// never an identifier observation: a UUID under `session` or
+// `csrfToken` is a credential, not an object id. Matching is by
+// name part, so `author_id` (parts author, id) stays collectable
+// while `auth_token` and `accessToken` do not.
+var sensitiveParts = map[string]bool{
 	"token": true, "session": true, "csrf": true, "auth": true,
-	"password": true, "secret": true, "apikey": true,
-	"accesskey": true, "sessionid": true, "authtoken": true,
+	"password": true, "passwd": true, "pwd": true, "secret": true,
+	"credential": true, "credentials": true,
+}
+
+// sensitiveCompounds are glued spellings whose parts do not split.
+var sensitiveCompounds = map[string]bool{
+	"sessionid": true, "authtoken": true, "csrftoken": true,
+	"accesstoken": true, "refreshtoken": true, "apikey": true,
+	"accesskey": true, "privatekey": true, "secretkey": true,
+}
+
+// nameParts splits a parameter name into lowercase parts on
+// separators and camelCase/acronym boundaries.
+func nameParts(name string) []string {
+	runes := []rune(name)
+	parts := []string{}
+	var part strings.Builder
+	flush := func() {
+		if part.Len() > 0 {
+			parts = append(parts, strings.ToLower(part.String()))
+			part.Reset()
+		}
+	}
+	for i, r := range runes {
+		switch {
+		case r == '_' || r == '-' || r == ' ' || r == '.':
+			flush()
+		case r >= 'A' && r <= 'Z' && i > 0 &&
+			((runes[i-1] >= 'a' && runes[i-1] <= 'z') ||
+				(runes[i-1] >= '0' && runes[i-1] <= '9') ||
+				(runes[i-1] >= 'A' && runes[i-1] <= 'Z' &&
+					i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z')):
+			flush()
+			part.WriteRune(r)
+		default:
+			part.WriteRune(r)
+		}
+	}
+	flush()
+	return parts
+}
+
+// isSensitiveName reports whether a parameter or resource name
+// names session/auth material in any spelling.
+func isSensitiveName(name string) bool {
+	parts := nameParts(name)
+	for i, part := range parts {
+		if sensitiveParts[part] || sensitiveParts[singularise(part)] ||
+			sensitiveCompounds[part] {
+			return true
+		}
+		if part == "key" && i > 0 {
+			switch parts[i-1] {
+			case "api", "access", "private", "secret":
+				return true
+			}
+		}
+	}
+	return sensitiveCompounds[strings.Join(parts, "")]
 }
 
 // snake normalises a parameter name the way ownership normalises
@@ -163,40 +228,80 @@ func snake(name string) string {
 	return strings.ToLower(camelSplit.ReplaceAllString(name, "${1}_${2}"))
 }
 
-// canonicalKey reduces a parameter name to its matching key:
-// separators stripped, a trailing "id" removed ("user_id" and
-// "userId" both become "user"), the bare name "id" staying "id".
-// A resource name from a path segment ("orders") is singularised
-// lightly ("order") so it matches the parameter form.
-func canonicalKey(name string) string {
+// gluedName reduces a name to its lowercase alphanumeric form.
+func gluedName(name string) string {
 	s := snake(name)
-	s = strings.ReplaceAll(s, "_", "")
-	s = strings.ReplaceAll(s, "-", "")
-	if s == "id" {
+	var out strings.Builder
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+// nonIDWords end in the letters "id" without naming an
+// identifier (valid, paid, grid, android, hybrid).
+var nonIDWords = map[string]bool{
+	"valid": true, "invalid": true, "paid": true, "prepaid": true,
+	"grid": true, "grids": true, "android": true, "hybrid": true,
+	"rapid": true, "fluid": true, "liquid": true, "solid": true,
+}
+
+// canonicalKey reduces a parameter name to its matching key:
+// separators stripped, a trailing "id"/"ids" removed ("user_id",
+// "userId" and "userIds" all become "user"), the bare name "id"
+// staying "id". A resource name from a path segment ("orders",
+// "companies") is singularised lightly ("order", "company") so
+// it matches the parameter form.
+func canonicalKey(name string) string {
+	s := gluedName(name)
+	if s == "id" || s == "ids" {
 		return "id"
 	}
-	if strings.HasSuffix(s, "id") {
+	if strings.HasSuffix(s, "ids") && !nonIDWords[s] {
+		s = s[:len(s)-3]
+	} else if strings.HasSuffix(s, "id") && !nonIDWords[s] {
 		s = s[:len(s)-2]
 	}
 	if s == "" {
 		return "id"
 	}
-	// Light singularisation for path resource names: "orders" ->
-	// "order". Guarded so "address", "status" and "class" survive.
+	return singularise(s)
+}
+
+// singularise lightly singularises a resource name, guarded so
+// "address", "status", "class", "news" and "series" survive.
+func singularise(s string) string {
+	switch s {
+	case "news", "series", "species":
+		return s
+	}
+	if strings.HasSuffix(s, "ies") && len(s) > 4 {
+		return s[:len(s)-3] + "y"
+	}
+	for _, suffix := range []string{"sses", "xes", "zes", "ches", "shes"} {
+		if strings.HasSuffix(s, suffix) {
+			return s[:len(s)-2]
+		}
+	}
 	if strings.HasSuffix(s, "s") && !strings.HasSuffix(s, "ss") &&
 		!strings.HasSuffix(s, "us") && !strings.HasSuffix(s, "is") && len(s) > 2 {
-		s = s[:len(s)-1]
+		return s[:len(s)-1]
 	}
 	return s
 }
 
 // isIDName reports whether a parameter name marks an identifier:
-// the bare "id", or a name ending in "id" after normalisation.
+// the bare "id"/"ids", or a name ending in "id"/"ids"/"uuid"
+// after normalisation, minus words that merely end in "id".
 func isIDName(name string) bool {
-	s := snake(name)
-	s = strings.ReplaceAll(s, "_", "")
-	s = strings.ReplaceAll(s, "-", "")
-	return s == "id" || strings.HasSuffix(s, "id")
+	s := gluedName(name)
+	if nonIDWords[s] {
+		return false
+	}
+	return s == "id" || s == "ids" || strings.HasSuffix(s, "id") ||
+		strings.HasSuffix(s, "ids") || strings.HasSuffix(s, "uuid")
 }
 
 // isIDShaped reports whether a value looks like an object ID:
@@ -206,6 +311,64 @@ func isIDShaped(value string) bool {
 	return numericRe.MatchString(value) ||
 		uuidRe.MatchString(value) ||
 		objectIDRe.MatchString(value)
+}
+
+var slugRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]*$`)
+
+// isCollectableValue reports whether a value is identifier-shaped
+// enough to collect and print: an integer, UUID, ObjectId, or a
+// short slug. Controls, whitespace, a JWT shape and over-long
+// opaque tokens under an id name are not collected.
+func isCollectableValue(value string) bool {
+	if isIDShaped(value) {
+		return true
+	}
+	if len(value) == 0 || len(value) > 64 || !slugRe.MatchString(value) {
+		return false
+	}
+	if strings.Count(value, ".") == 2 && len(value) > 40 {
+		return false // JWT-shaped
+	}
+	// A long separator-free alphanumeric run is a token/hash
+	// shape, not a slug (nanoid/cuid/ULID stay under the cap).
+	if len(value) > 32 && !strings.ContainsAny(value, "-_.~") {
+		return false
+	}
+	return true
+}
+
+// normaliseValue folds spellings of the same identifier: UUID
+// and ObjectId hex case, and leading-zero integers.
+func normaliseValue(value string) string {
+	if uuidRe.MatchString(value) || objectIDRe.MatchString(value) {
+		return strings.ToLower(value)
+	}
+	if numericRe.MatchString(value) {
+		trimmed := strings.TrimLeft(value, "0")
+		if trimmed == "" {
+			return "0"
+		}
+		return trimmed
+	}
+	if strings.HasPrefix(value, "-") && numericRe.MatchString(value[1:]) {
+		trimmed := strings.TrimLeft(value[1:], "0")
+		if trimmed == "" {
+			return "0"
+		}
+		return "-" + trimmed
+	}
+	return value
+}
+
+// collectableValues filters and normalises raw values.
+func collectableValues(values []string) []string {
+	out := []string{}
+	for _, v := range values {
+		if isCollectableValue(v) {
+			out = append(out, normaliseValue(v))
+		}
+	}
+	return distinct(out)
 }
 
 // distinct returns the values deduplicated, in sorted order.
@@ -229,8 +392,14 @@ func scalarID(value any) (string, bool) {
 	case string:
 		return v, true
 	case json.Number:
-		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
-			return v.String(), true
+		// Integer-valued numbers in any spelling (42, 42.0,
+		// 4.2e1, a beyond-int64 snowflake) are the integer;
+		// a fractional value is not an identifier.
+		if len(v.String()) > 100 {
+			return "", false
+		}
+		if rat, ok := new(big.Rat).SetString(v.String()); ok && rat.IsInt() {
+			return rat.Num().String(), true
 		}
 		return "", false
 	default:
@@ -240,7 +409,9 @@ func scalarID(value any) (string, bool) {
 
 // observePath collects ID-shaped URL path segments. The parameter
 // name is the preceding segment ("/api/orders/1043" -> "orders");
-// a leading ID with no preceding segment is named "id".
+// a leading ID with no preceding segment is named "id". An ID
+// under a session/token resource segment is credential material,
+// never an observation.
 func observePath(rawURL string, out *[]observation) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -260,6 +431,9 @@ func observePath(rawURL string, out *[]observation) {
 		if i > 0 {
 			name = segments[i-1]
 		}
+		if isSensitiveName(name) {
+			continue
+		}
 		key := canonicalKey(name)
 		keys := []string{key}
 		if key != "id" {
@@ -269,39 +443,67 @@ func observePath(rawURL string, out *[]observation) {
 			keys:      keys,
 			location:  "path",
 			fieldPath: "/" + strings.Join(segments[:i+1], "/"),
-			values:    []string{seg},
+			values:    []string{normaliseValue(seg)},
 		})
 	}
 }
 
-// observeQuery collects ID-shaped query parameters, keeping
-// duplicate occurrences: url.ParseQuery groups them per name.
-func observeQuery(rawURL string, out *[]observation) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return
+// normaliseParamName folds bracket parameter spellings:
+// user_id[] and user_id[0] are user_id, user[id] is user_id.
+func normaliseParamName(name string) string {
+	name = strings.TrimSpace(name)
+	open := strings.Index(name, "[")
+	if open < 0 {
+		return name
 	}
-	query, err := url.ParseQuery(parsed.RawQuery)
-	if err != nil {
-		return
+	outer := name[:open]
+	rest := name[open:]
+	inners := []string{}
+	for strings.HasPrefix(rest, "[") {
+		close := strings.Index(rest, "]")
+		if close < 0 {
+			break
+		}
+		inners = append(inners, rest[1:close])
+		rest = rest[close+1:]
 	}
-	names := make([]string, 0, len(query))
-	for name := range query {
+	for _, inner := range inners {
+		if inner == "" || numericRe.MatchString(inner) {
+			continue
+		}
+		outer += "_" + inner
+	}
+	return outer
+}
+
+// parsePairs parses query/form pairs tolerantly: ';' separates
+// pairs as '&' does, and one malformed pair (a bad escape) does
+// not discard the rest.
+func parsePairs(raw string) map[string][]string {
+	pairs, _ := url.ParseQuery(strings.ReplaceAll(raw, ";", "&"))
+	return pairs
+}
+
+// observePairs collects ID-shaped parameters from parsed
+// query/form pairs, keeping duplicate occurrences.
+func observePairs(pairs map[string][]string, location string, out *[]observation) {
+	names := make([]string, 0, len(pairs))
+	for name := range pairs {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	for _, name := range names {
-		key := canonicalKey(name)
-		if denyNames[key] {
+	for _, rawName := range names {
+		name := normaliseParamName(rawName)
+		if isSensitiveName(name) {
 			continue
 		}
-		values := query[name]
+		rawValues := pairs[rawName]
 		// An ID parameter is one whose name marks an identifier,
 		// or whose values are ID-shaped (opaque IDs travel under
 		// arbitrary names). Bare numerics under a non-ID name
 		// (page=2, limit=10) are pagination, not identifiers.
 		shaped := false
-		for _, v := range values {
+		for _, v := range rawValues {
 			if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
 				shaped = true
 			}
@@ -309,20 +511,35 @@ func observeQuery(rawURL string, out *[]observation) {
 		if !isIDName(name) && !shaped {
 			continue
 		}
+		values := collectableValues(rawValues)
+		if len(values) == 0 {
+			continue
+		}
 		*out = append(*out, observation{
-			keys:      []string{key},
-			location:  "query",
-			fieldPath: name,
-			values:    distinct(values),
+			keys:      []string{canonicalKey(name)},
+			location:  location,
+			fieldPath: rawName,
+			values:    values,
 		})
 	}
+}
+
+// observeQuery collects ID-shaped query parameters.
+func observeQuery(rawURL string, out *[]observation) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	observePairs(parsePairs(parsed.RawQuery), "query", out)
 }
 
 // observeJSON walks a parsed JSON body collecting ID-shaped
 // fields. List items share the list's field path; an array value
 // under an ID-like key with more than one distinct ID is kept
-// as an array observation (the batch shape).
-func observeJSON(value any, path string, out *[]observation) {
+// as an array observation (the batch shape). A sensitive key is
+// never an observation, and neither is a bare id nested under a
+// sensitive parent object.
+func observeJSON(value any, path string, parentKey string, out *[]observation) {
 	switch v := value.(type) {
 	case *jsonx.Object:
 		for _, key := range v.Keys {
@@ -332,12 +549,13 @@ func observeJSON(value any, path string, out *[]observation) {
 				childPath = path + "." + key
 			}
 			ckey := canonicalKey(key)
-			if !denyNames[ckey] {
+			bareUnderSensitive := ckey == "id" && isSensitiveName(parentKey)
+			if !isSensitiveName(key) && !bareUnderSensitive {
 				if arr, ok := item.([]any); ok {
 					ids := []string{}
 					for _, elem := range arr {
-						if s, ok := scalarID(elem); ok && isIDShaped(s) {
-							ids = append(ids, s)
+						if s, ok := scalarID(elem); ok && isCollectableValue(s) {
+							ids = append(ids, normaliseValue(s))
 						}
 					}
 					if isIDName(key) && len(distinct(ids)) > 1 {
@@ -345,31 +563,31 @@ func observeJSON(value any, path string, out *[]observation) {
 							keys:      []string{ckey},
 							location:  "body",
 							fieldPath: childPath,
+							scope:     path,
 							values:    distinct(ids),
 							isArray:   true,
 						})
 					}
-				} else if s, ok := scalarID(item); ok {
-					if isIDName(key) || isIDShaped(s) {
-						// A UUID-shaped string under any name is
-						// an opaque ID; a plain string under a
-						// non-ID name is not.
-						if isIDName(key) || uuidRe.MatchString(s) || objectIDRe.MatchString(s) {
-							*out = append(*out, observation{
-								keys:      []string{ckey},
-								location:  "body",
-								fieldPath: childPath,
-								values:    []string{s},
-							})
-						}
+				} else if s, ok := scalarID(item); ok && isCollectableValue(s) {
+					// A UUID/ObjectId-shaped string under any name
+					// is an opaque ID; a plain value needs an
+					// ID-shaped name.
+					if isIDName(key) || uuidRe.MatchString(s) || objectIDRe.MatchString(s) {
+						*out = append(*out, observation{
+							keys:      []string{ckey},
+							location:  "body",
+							fieldPath: childPath,
+							scope:     path,
+							values:    []string{normaliseValue(s)},
+						})
 					}
 				}
 			}
-			observeJSON(item, childPath, out)
+			observeJSON(item, childPath, key, out)
 		}
 	case []any:
 		for _, item := range v {
-			observeJSON(item, path, out)
+			observeJSON(item, path, parentKey, out)
 		}
 	}
 }
@@ -379,49 +597,19 @@ func observeJSON(value any, path string, out *[]observation) {
 // form-encoded pairs is treated as a form body. A body that is
 // neither yields nothing.
 func observeBody(body string, out *[]observation) {
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" {
 		return
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		parsed, err := jsonx.Parse([]byte(body))
+		parsed, err := jsonx.Parse([]byte(trimmed))
 		if err != nil {
 			return
 		}
-		observeJSON(parsed, "", out)
+		observeJSON(parsed, "", "", out)
 		return
 	}
-	form, err := url.ParseQuery(trimmed)
-	if err != nil {
-		return
-	}
-	names := make([]string, 0, len(form))
-	for name := range form {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		key := canonicalKey(name)
-		if denyNames[key] {
-			continue
-		}
-		values := form[name]
-		shaped := false
-		for _, v := range values {
-			if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
-				shaped = true
-			}
-		}
-		if !isIDName(name) && !shaped {
-			continue
-		}
-		*out = append(*out, observation{
-			keys:      []string{key},
-			location:  "body",
-			fieldPath: name,
-			values:    distinct(values),
-		})
-	}
+	observePairs(parsePairs(trimmed), "body", out)
 }
 
 // observeExchange collects every ID-shaped parameter sighting in
@@ -488,10 +676,35 @@ func FindConflicts(exchanges []models.Exchange) []Conflict {
 					})
 				}
 			}
-			// Duplicate shape: one location carrying more than
-			// one distinct value for the key.
-			for _, loc := range locationOrder {
-				if values, ok := byLocation[loc]; ok && len(values) > 1 {
+			// Duplicate shape: the query or body carrying more
+			// than one distinct value for the key. The path is
+			// excluded — a nested path carries two resource ids
+			// by design — and a bare body "id" is judged within
+			// its parent object, so {"user":{"id":1},
+			// "order":{"id":2}} is two objects, not a duplicate.
+			// Aliased named keys at any body level still count.
+			for _, loc := range []string{"query", "body"} {
+				groups := map[string][]string{}
+				groupOrder := []string{}
+				for _, o := range obs {
+					if o.location != loc {
+						continue
+					}
+					scope := ""
+					if loc == "body" && key == "id" {
+						scope = o.scope
+					}
+					if _, ok := groups[scope]; !ok {
+						groupOrder = append(groupOrder, scope)
+					}
+					groups[scope] = append(groups[scope], o.values...)
+				}
+				sort.Strings(groupOrder)
+				for _, scope := range groupOrder {
+					values := distinct(groups[scope])
+					if len(values) <= 1 {
+						continue
+					}
 					// An array observation already reported
 					// this location's multiplicity; do not
 					// double-report it.

@@ -69,9 +69,10 @@
 //     method was served — the full schema is exposed to
 //     whoever can reach it.
 //   - grpc_sensitive_method_served (loud): a method whose
-//     name contains admin/delete/remove/export/dump/
-//     backup/impersonate/grant/revoke/reset
-//     (case-insensitive) was served; the detail notes
+//     name carries admin/delete/remove/export/dump/
+//     backup/impersonate/grant/revoke/reset at a
+//     camel/underscore segment start (case-insensitive;
+//     MigrantList is not a grant) was served; the detail notes
 //     when more than one identity was served it.
 //   - grpc_plaintext (loud): gRPC served over http:// —
 //     unencrypted transport.
@@ -99,6 +100,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -193,11 +195,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	byKey := map[key]*Entry{}
 	add := func(e models.Exchange, template, service, rpcMethod, verdict, keyword string, loud bool) {
-		k := key{e.Method, template, verdict}
+		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		k := key{method, template, verdict}
 		en, ok := byKey[k]
 		if !ok {
 			en = &Entry{
-				Template: template, Method: e.Method, Verdict: verdict,
+				Template: template, Method: method, Verdict: verdict,
 				Loud: loud, Service: service, RPCMethod: rpcMethod,
 				Keyword: keyword,
 			}
@@ -274,36 +277,62 @@ func isGRPC(e models.Exchange, segments []string) bool {
 	if hasGRPCContentType(e.RequestHeaders) || hasGRPCContentType(e.ResponseHeaders) {
 		return true
 	}
-	if !strings.EqualFold(e.Method, "POST") || len(segments) != 2 {
+	if !strings.EqualFold(strings.TrimSpace(e.Method), "POST") || len(segments) != 2 {
 		return false
 	}
 	return isDottedService(segments[0]) && isCamelCaseMethod(segments[1])
 }
 
 // hasGRPCContentType reports whether any recorded
-// content-type value is a gRPC media type:
-// application/grpc, optionally followed by a subtype or
-// parameter boundary (+proto, +json, -web, ; charset=…).
-// A longer type that merely starts with the same letters
-// (application/grpcfoo) is not gRPC. Nil headers (not
-// captured) yield false — unjudgeable, not absent; the
-// path rule is the fallback.
+// content-type value is a gRPC media type. The essence
+// (before any ";" parameters) must be exactly
+// application/grpc, application/grpc-web or
+// application/grpc-web-text, optionally with a "+token"
+// suffix (+proto, +json): invented suffixes
+// (application/grpc-foo), a bare "+" and junk after a
+// space are not gRPC. Nil headers (not captured) yield
+// false — unjudgeable, not absent; the path rule is the
+// fallback.
 func hasGRPCContentType(headers []models.HeaderRecord) bool {
-	const mediaType = "application/grpc"
 	for _, h := range headers {
 		if !h.Present || !strings.EqualFold(h.Name, "content-type") || h.Value == "" {
 			continue
 		}
-		value := strings.ToLower(strings.TrimSpace(h.Value))
-		if !strings.HasPrefix(value, mediaType) {
+		essence, _, _ := strings.Cut(h.Value, ";")
+		essence = strings.ToLower(strings.Trim(essence, " \t"))
+		subtype, ok := strings.CutPrefix(essence, "application/")
+		if !ok {
 			continue
 		}
-		rest := value[len(mediaType):]
-		if rest == "" || strings.ContainsRune("+-; \t", rune(rest[0])) {
-			return true
+		base, suffix, hasSuffix := strings.Cut(subtype, "+")
+		switch base {
+		case "grpc", "grpc-web", "grpc-web-text":
+		default:
+			continue
 		}
+		if hasSuffix && !isMediaToken(suffix) {
+			continue
+		}
+		return true
 	}
 	return false
+}
+
+// isMediaToken reports whether s is a non-empty media-type
+// suffix token (proto, json, …).
+func isMediaToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') ||
+			strings.ContainsRune("!#$&^_.+-", rune(c)) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // isDottedService reports whether a segment is a
@@ -364,18 +393,67 @@ func isCamelCaseMethod(segment string) bool {
 	return hasLower
 }
 
-// sensitiveKeyword returns the first sensitive keyword
-// contained in the method name, case-insensitively, or
-// "" when none matches.
+// sensitiveKeyword returns the first sensitive keyword a
+// method name carries at a camel/underscore segment start,
+// case-insensitively, or "" when none matches. A keyword
+// buried inside an unrelated word (MigrantList,
+// Readministration) is not a sensitive method; segment
+// spellings (DeleteUser, UserDelete, deleteuser,
+// EXPORTDATA) are.
 func sensitiveKeyword(rpcMethod string) string {
-	lower := strings.ToLower(rpcMethod)
+	segments := methodSegments(rpcMethod)
 	for _, keyword := range sensitiveKeywords {
-		if strings.Contains(lower, keyword) {
-			return keyword
+		for _, segment := range segments {
+			if strings.HasPrefix(segment, keyword) {
+				return keyword
+			}
 		}
 	}
 	return ""
 }
+
+// methodSegments splits a method name into lower-cased
+// camel/underscore/digit-boundary segments.
+func methodSegments(name string) []string {
+	runes := []rune(name)
+	segments := []string{}
+	start := -1
+	flush := func(end int) {
+		if start >= 0 && end > start {
+			segments = append(segments,
+				strings.ToLower(string(runes[start:end])))
+		}
+		start = -1
+	}
+	for i, r := range runes {
+		if r == '_' || r == '-' || r == '.' {
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+			continue
+		}
+		prev := runes[i-1]
+		boundary := (isLowerOrDigit(prev) && isUpper(r)) ||
+			(isUpper(prev) && isUpper(r) && i+1 < len(runes) &&
+				isLower(runes[i+1])) ||
+			(isLetter(prev) && isDigit(r)) ||
+			(isDigit(prev) && isLetter(r))
+		if boundary {
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(runes))
+	return segments
+}
+
+func isUpper(r rune) bool        { return unicode.IsUpper(r) }
+func isLower(r rune) bool        { return unicode.IsLower(r) }
+func isDigit(r rune) bool        { return r >= '0' && r <= '9' }
+func isLetter(r rune) bool       { return unicode.IsLetter(r) }
+func isLowerOrDigit(r rune) bool { return isLower(r) || isDigit(r) }
 
 // pathSegments splits a URL path into its non-empty
 // segments.

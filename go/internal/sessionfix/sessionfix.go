@@ -61,7 +61,8 @@
 //     is the likely shape, inventoried so the blind spot
 //     is sized.
 //   - sessionfix_logout_clears (quiet): logout sets a
-//     cookie — the clearing shape.
+//     session-like cookie — the clearing shape (an
+//     analytics cookie clears nothing).
 //   - sessionfix_unjudgeable (quiet): login/logout
 //     exchanges served without header capture, so cookie
 //     behaviour cannot be judged. Counted per template,
@@ -166,18 +167,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for i, ex := range exchanges {
 		templates[i] = templateOf(ex.URL)
 	}
-	// Hosts where a session-like cookie was set outside a
-	// login success — the pre-auth session supply.
+	// Hosts where a session-like cookie was set by an
+	// EARLIER exchange (recordings are in order): outside
+	// a login success for the pre-auth supply, anywhere
+	// for the logout judgement. A cookie first set after
+	// the login is the deferred rotation, not pre-auth
+	// evidence, and one first set after logout does not
+	// make that logout loud.
 	preAuthHosts := map[string]bool{}
 	sessionHosts := map[string]bool{}
-	for i, ex := range exchanges {
-		if setsSessionCookie(ex) {
-			sessionHosts[hostOf(ex.URL)] = true
-			if !isLoginSuccess(ex, templates[i]) {
-				preAuthHosts[hostOf(ex.URL)] = true
-			}
-		}
-	}
 
 	type agg struct {
 		entry      Entry
@@ -221,24 +219,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
 			case setsSessionCookie(ex):
 				add(ex, template, VerdictRotation, false, []string{"session-cookie-set"})
-			case preAuthHosts[hostOf(ex.URL)]:
+			case hostOf(ex.URL) != "" && preAuthHosts[hostOf(ex.URL)]:
 				add(ex, template, VerdictNoRotation, true, []string{"pre-auth-cookie", "no-session-cookie-on-login"})
 			default:
 				add(ex, template, VerdictTokenLogin, false, []string{"no-session-cookie-anywhere"})
 			}
-			continue
-		}
-		if isLogout(template) && served {
+		} else if isLogout(ex, template) && served {
 			switch {
 			case ex.ResponseHeaders == nil:
 				add(ex, template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
-			case models.HasHeader(ex.ResponseHeaders, "set-cookie"):
-				add(ex, template, VerdictLogoutClear, false, []string{"set-cookie-on-logout"})
+			case setsSessionCookie(ex):
+				add(ex, template, VerdictLogoutClear, false, []string{"session-cookie-on-logout"})
 			default:
-				if sessionHosts[hostOf(ex.URL)] {
+				if hostOf(ex.URL) != "" && sessionHosts[hostOf(ex.URL)] {
 					add(ex, template, VerdictLogoutNoClr, true, []string{"no-set-cookie", "session-cookie-host"})
 				} else {
 					add(ex, template, VerdictLogoutNoClr, false, []string{"no-set-cookie", "no-session-cookie-host"})
+				}
+			}
+		}
+		if setsSessionCookie(ex) {
+			if host := hostOf(ex.URL); host != "" {
+				sessionHosts[host] = true
+				if !isLoginSuccess(ex, template) {
+					preAuthHosts[host] = true
 				}
 			}
 		}
@@ -276,12 +280,38 @@ func isLoginSuccess(ex models.Exchange, template string) bool {
 	if ex.Status < 200 || ex.Status >= 400 {
 		return false
 	}
-	return hasSegment(template, "login", "signin", "authenticate")
+	if hasSegment(template, "login", "signin", "authenticate") {
+		return true
+	}
+	// POST /session(s) and POST /auth create a session in
+	// common framework shapes.
+	switch lastSegment(template) {
+	case "auth", "session", "sessions":
+		return true
+	}
+	return false
 }
 
-// isLogout reports whether the template is logout-shaped.
-func isLogout(template string) bool {
-	return hasSegment(template, "logout", "signout")
+func lastSegment(template string) string {
+	parts := strings.Split(strings.Trim(template, "/"), "/")
+	return strings.ToLower(parts[len(parts)-1])
+}
+
+// isLogout reports whether the exchange is logout-shaped:
+// a logout/signout segment, or DELETE on a session
+// resource.
+func isLogout(ex models.Exchange, template string) bool {
+	if hasSegment(template, "logout", "signout") {
+		return true
+	}
+	if !strings.EqualFold(strings.TrimSpace(ex.Method), "DELETE") {
+		return false
+	}
+	switch lastSegment(template) {
+	case "session", "sessions":
+		return true
+	}
+	return false
 }
 
 // hasSegment reports whether any template segment, split
@@ -327,32 +357,70 @@ func setsSessionCookie(ex models.Exchange) bool {
 }
 
 // sessionIDParams names the session-ID parameters a URL
-// carries, in query or ;jsessionid= path form. Names
-// only; values are never read into the inventory.
+// carries with a non-empty value, in query ("&" and ";"
+// separators) or matrix path form (;jsessionid=… and
+// kin). Names only; values are never read into the
+// inventory. A fragment parameter is not sent to a
+// server and does not count.
 func sessionIDParams(rawURL string) []string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil
 	}
 	found := map[string]bool{}
-	for name := range parsed.Query() {
-		switch strings.ToLower(name) {
-		case "jsessionid", "phpsessid", "sessionid", "session_id", "sid", "sessid":
+	for _, pair := range strings.FieldsFunc(parsed.RawQuery, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if value != "" && isSessionIDName(name) {
 			found[strings.ToLower(name)] = true
 		}
 	}
-	if strings.Contains(strings.ToLower(parsed.Path), ";jsessionid=") {
-		found[";jsessionid"] = true
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		for _, matrix := range strings.Split(seg, ";")[1:] {
+			name, value, _ := strings.Cut(matrix, "=")
+			if value != "" && isSessionIDName(name) {
+				found[";"+strings.ToLower(name)] = true
+			}
+		}
 	}
 	return sortedKeys(found)
 }
 
+// isSessionIDName matches session-ID parameter names with
+// separators dropped (session-id, connect.sid,
+// ASP.NET_SessionId are the names frameworks use).
+func isSessionIDName(name string) bool {
+	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+		Replace(strings.ToLower(name))
+	switch norm {
+	case "jsessionid", "phpsessid", "sessionid", "sid",
+		"sessid", "connectsid", "aspnetsessionid",
+		"cfid", "cftoken":
+		return true
+	}
+	return false
+}
+
+// hostOf canonicalises the host for pairing: lower case,
+// trailing dot dropped, an explicit default port folded
+// away (a non-default port stays). An unknown host is "".
 func hostOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || parsed.Hostname() == "" {
 		return ""
 	}
-	return strings.ToLower(parsed.Host)
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	port := strings.TrimLeft(parsed.Port(), "0")
+	if port == "" ||
+		strings.EqualFold(parsed.Scheme, "https") && port == "443" ||
+		strings.EqualFold(parsed.Scheme, "http") && port == "80" {
+		return host
+	}
+	return host + ":" + port
 }
 
 // templateOf collapses ID-shaped segments of a URL path

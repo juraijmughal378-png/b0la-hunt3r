@@ -19,8 +19,11 @@
 package labplan
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
+	"unicode"
 )
 
 // WriteCheck describes one mutating cross-identity check against a planted
@@ -162,43 +165,90 @@ var validRestoreMethods = map[string]bool{
 // list of human-readable strings; an empty slice means the recipe is
 // well-formed. It checks shape only — it cannot and does not verify that
 // the endpoints exist on any running lab.
+//
+// Beyond presence, it enforces the placeholder contract:
+// {{marker}} belongs only in create/restore bodies (a marker
+// must never travel in a URL, and a write-check body carrying
+// it would re-plant the canary it is meant to tamper with),
+// {{id}} only where the created object's id is already known,
+// and no unknown or unbalanced placeholders anywhere. URL
+// templates must be absolute http(s) URLs on one origin with
+// no userinfo, query or fragment; bodies must be valid JSON
+// once placeholders are substituted; a DELETE check must be
+// restored by re-creating (POST) and an update check by an
+// in-place PUT/PATCH, not the other way round.
 func Validate(r Recipe) []string {
 	var problems []string
 
 	if strings.TrimSpace(r.Lab) == "" {
 		problems = append(problems, "lab is empty")
+	} else if hasControl(r.Lab) {
+		problems = append(problems, "lab contains a control character")
 	}
 	if strings.TrimSpace(r.Name) == "" {
 		problems = append(problems, "name is empty")
+	} else if hasControl(r.Name) {
+		problems = append(problems, "name contains a control character")
 	}
 	if r.CreateMethod != "POST" {
 		problems = append(problems, fmt.Sprintf("create method %q is not POST", r.CreateMethod))
 	}
+	var createOrigin string
 	if strings.TrimSpace(r.CreateURLTemplate) == "" {
 		problems = append(problems, "create URL template is empty")
+	} else {
+		problems = append(problems,
+			checkPlaceholders("create URL template", r.CreateURLTemplate, nil)...)
+		if u, probs := parseTemplateURL("create URL template", r.CreateURLTemplate); len(probs) > 0 {
+			problems = append(problems, probs...)
+		} else {
+			createOrigin = originOf(u)
+		}
 	}
 	if !strings.Contains(r.CreateBodyTemplate, "{{marker}}") {
 		problems = append(problems, "create body template does not contain {{marker}}")
 	}
+	problems = append(problems,
+		checkPlaceholders("create body template", r.CreateBodyTemplate, map[string]bool{"marker": true})...)
+	problems = append(problems, checkJSONBody("create body template", r.CreateBodyTemplate)...)
 
 	// The read template must either address the created object via {{id}}
 	// or address the collection it was created in (same URL as create).
 	if strings.TrimSpace(r.ReadURLTemplate) == "" {
 		problems = append(problems, "read URL template is empty")
-	} else if !strings.Contains(r.ReadURLTemplate, "{{id}}") &&
-		strings.TrimSuffix(r.ReadURLTemplate, "/") != strings.TrimSuffix(r.CreateURLTemplate, "/") {
+	} else {
 		problems = append(problems,
-			"read URL template contains neither {{id}} nor the create collection URL")
+			checkPlaceholders("read URL template", r.ReadURLTemplate, map[string]bool{"id": true})...)
+		if u, probs := parseTemplateURL("read URL template", r.ReadURLTemplate); len(probs) > 0 {
+			problems = append(problems, probs...)
+		} else if createOrigin != "" && originOf(u) != createOrigin {
+			problems = append(problems, "read URL template is not on the create origin")
+		}
+		if !strings.Contains(r.ReadURLTemplate, "{{id}}") &&
+			strings.TrimRight(r.ReadURLTemplate, "/") != strings.TrimRight(r.CreateURLTemplate, "/") {
+			problems = append(problems,
+				"read URL template contains neither {{id}} nor the create collection URL")
+		}
 	}
 
 	if len(r.WriteChecks) == 0 {
 		problems = append(problems, "no write checks defined")
 	}
+	seenNames := map[string]bool{}
 	for i, wc := range r.WriteChecks {
 		label := wc.Name
 		if strings.TrimSpace(label) == "" {
 			label = fmt.Sprintf("write check %d", i)
 			problems = append(problems, label+": name is empty")
+		} else {
+			if hasControl(label) {
+				problems = append(problems, label+": name contains a control character")
+			}
+			key := strings.ToLower(strings.TrimSpace(label))
+			if seenNames[key] {
+				problems = append(problems, label+": duplicate write check name")
+			}
+			seenNames[key] = true
 		}
 		if !validWriteMethods[wc.Method] {
 			problems = append(problems,
@@ -207,14 +257,141 @@ func Validate(r Recipe) []string {
 		if !strings.Contains(wc.URLTemplate, "{{id}}") {
 			problems = append(problems, label+": URL template does not contain {{id}}")
 		}
+		problems = append(problems,
+			checkPlaceholders(label+" URL template", wc.URLTemplate, map[string]bool{"id": true})...)
+		if u, probs := parseTemplateURL(label+" URL template", wc.URLTemplate); len(probs) > 0 {
+			problems = append(problems, probs...)
+		} else if createOrigin != "" && originOf(u) != createOrigin {
+			problems = append(problems, label+": URL template is not on the create origin")
+		}
+		// A tamper body must not carry the marker (it would
+		// re-plant the canary), DELETE is bodyless, and an
+		// update with no body tampers with nothing.
+		problems = append(problems,
+			checkPlaceholders(label+" body template", wc.BodyTemplate, map[string]bool{"id": true})...)
+		if wc.Method == "DELETE" && strings.TrimSpace(wc.BodyTemplate) != "" {
+			problems = append(problems, label+": DELETE write check must not have a body")
+		}
+		if (wc.Method == "PUT" || wc.Method == "PATCH") &&
+			strings.TrimSpace(wc.BodyTemplate) == "" {
+			problems = append(problems, label+": "+wc.Method+" write check body is empty")
+		}
+		problems = append(problems, checkJSONBody(label+" body template", wc.BodyTemplate)...)
 		if !validRestoreMethods[wc.RestoreMethod] {
 			problems = append(problems,
 				fmt.Sprintf("%s: restore method %q is not one of POST, PUT, PATCH", label, wc.RestoreMethod))
+		} else if wc.Method == "DELETE" && wc.RestoreMethod != "POST" {
+			problems = append(problems,
+				label+": DELETE check must be restored by re-creating (POST), not "+wc.RestoreMethod)
+		} else if (wc.Method == "PUT" || wc.Method == "PATCH") && wc.RestoreMethod == "POST" {
+			problems = append(problems,
+				label+": update check must be restored in place (PUT/PATCH), not by re-creating (POST)")
 		}
 		if !strings.Contains(wc.RestoreBodyTemplate, "{{marker}}") {
 			problems = append(problems, label+": restore body template does not contain {{marker}}")
 		}
+		problems = append(problems, checkPlaceholders(label+" restore body template",
+			wc.RestoreBodyTemplate, map[string]bool{"marker": true, "id": true})...)
+		problems = append(problems,
+			checkJSONBody(label+" restore body template", wc.RestoreBodyTemplate)...)
 	}
 
 	return problems
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkPlaceholders reports unknown, disallowed or
+// unbalanced {{...}} placeholders in one template.
+func checkPlaceholders(label, text string, allowed map[string]bool) []string {
+	var problems []string
+	rest := text
+	for {
+		open := strings.Index(rest, "{{")
+		stray := strings.Index(rest, "}}")
+		if stray >= 0 && (open < 0 || stray < open) {
+			problems = append(problems, label+" contains an unbalanced }} placeholder")
+			rest = rest[stray+2:]
+			continue
+		}
+		if open < 0 {
+			break
+		}
+		end := strings.Index(rest[open+2:], "}}")
+		if end < 0 {
+			problems = append(problems, label+" contains an unbalanced {{ placeholder")
+			break
+		}
+		name := rest[open+2 : open+2+end]
+		if !allowed[name] {
+			problems = append(problems,
+				fmt.Sprintf("%s contains disallowed placeholder {{%s}}", label, name))
+		}
+		rest = rest[open+2+end+2:]
+	}
+	return problems
+}
+
+// parseTemplateURL parses a URL template (placeholders
+// substituted with samples) and requires an absolute
+// http(s) URL with a host and no userinfo, query or
+// fragment — credentials and markers do not belong in
+// a recipe URL.
+func parseTemplateURL(label, raw string) (*url.URL, []string) {
+	sub := strings.NewReplacer(
+		"{{marker}}", "b0la-canary-00000000000000000000000000000000",
+		"{{id}}", "123",
+	).Replace(raw)
+	u, err := url.Parse(sub)
+	if err != nil {
+		return nil, []string{label + " is not a parseable URL"}
+	}
+	var problems []string
+	if u.Scheme != "http" && u.Scheme != "https" {
+		problems = append(problems, label+" is not an absolute http(s) URL")
+	}
+	if u.Host == "" {
+		problems = append(problems, label+" has no host")
+	}
+	if u.User != nil {
+		problems = append(problems, label+" must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		problems = append(problems, label+" must not contain a query string")
+	}
+	if u.Fragment != "" {
+		problems = append(problems, label+" must not contain a fragment")
+	}
+	if len(problems) > 0 {
+		return nil, problems
+	}
+	return u, nil
+}
+
+func originOf(u *url.URL) string {
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+// checkJSONBody requires a non-empty body template to be
+// valid JSON once placeholders are substituted with
+// sample values of the right shape.
+func checkJSONBody(label, body string) []string {
+	if strings.TrimSpace(body) == "" {
+		return nil
+	}
+	sub := strings.NewReplacer(
+		"{{marker}}", "b0la-canary-00000000000000000000000000000000",
+		"{{id}}", "123",
+	).Replace(body)
+	if !json.Valid([]byte(sub)) {
+		return []string{label + " is not valid JSON"}
+	}
+	return nil
 }

@@ -53,34 +53,192 @@ const (
 // maxBodyScan bounds the body scanned per response.
 const maxBodyScan = 256 * 1024
 
-var javascriptURIRe = regexp.MustCompile(
-	`(?is)\b(?:href|src|action)\s*=\s*["']\s*javascript:`)
-
-type namedPattern struct {
-	name string
-	re   *regexp.Regexp
-	eval bool
+// globalReceivers may prefix a global name without
+// changing what it resolves to.
+var globalReceivers = map[string]bool{
+	"window": true, "self": true, "globalThis": true, "top": true,
 }
 
-var sinkPatterns = []namedPattern{
-	{"innerHTML", regexp.MustCompile(`\.innerHTML\s*\+?=`), false},
-	{"outerHTML", regexp.MustCompile(`\.outerHTML\s*\+?=`), false},
-	{"document.write", regexp.MustCompile(`\bdocument\.write\s*\(`), false},
-	{"document.writeln", regexp.MustCompile(`\bdocument\.writeln\s*\(`), false},
-	{"insertAdjacentHTML", regexp.MustCompile(`\.insertAdjacentHTML\s*\(`), false},
-	{"eval", regexp.MustCompile(`\beval\s*\(`), true},
-	{"new Function", regexp.MustCompile(`\bnew\s+Function\s*\(`), true},
-	{"setTimeout(string)", regexp.MustCompile("\\bsetTimeout\\s*\\(\\s*[\"'`]"), true},
-	{"setInterval(string)", regexp.MustCompile("\\bsetInterval\\s*\\(\\s*[\"'`]"), true},
+// receiverOK reports whether the identifier match at
+// start is the global name (bare, or window./self./
+// globalThis./top. prefixed) rather than a member of
+// some other object (foo.eval) or a lookalike ($eval).
+func receiverOK(code string, start int) bool {
+	if start == 0 {
+		return true
+	}
+	c := code[start-1]
+	if c == '$' || c == '_' || c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80 {
+		return false
+	}
+	if c != '.' {
+		return true
+	}
+	// Member access: only global receivers count. Also
+	// allow a further global prefix (window.top.eval).
+	j := start - 1
+	for j > 0 {
+		k := j
+		for k > 0 && (code[k-1] >= 'a' && code[k-1] <= 'z' ||
+			code[k-1] >= 'A' && code[k-1] <= 'Z' ||
+			code[k-1] >= '0' && code[k-1] <= '9' ||
+			code[k-1] == '$' || code[k-1] == '_') {
+			k--
+		}
+		if !globalReceivers[code[k:j]] {
+			return false
+		}
+		if k == 0 || code[k-1] != '.' {
+			return receiverOK(code, k)
+		}
+		j = k - 1
+	}
+	return true
 }
 
-var sourcePatterns = []namedPattern{
-	{"location.hash", regexp.MustCompile(`\blocation\.hash\b`), false},
-	{"location.search", regexp.MustCompile(`\blocation\.search\b`), false},
-	{"document.URL", regexp.MustCompile(`\bdocument\.URL\b`), false},
-	{"document.referrer", regexp.MustCompile(`\bdocument\.referrer\b`), false},
-	{"window.name", regexp.MustCompile(`\bwindow\.name\b`), false},
-	{"event.data", regexp.MustCompile(`\b(?:event|e)\.data\b`), false},
+var (
+	innerHTMLRe   = regexp.MustCompile(`\.innerHTML\s*\+?=([^=>]|$)`)
+	outerHTMLRe   = regexp.MustCompile(`\.outerHTML\s*\+?=([^=>]|$)`)
+	insertAdjRe   = regexp.MustCompile(`\.insertAdjacentHTML\s*\(`)
+	evalRe        = regexp.MustCompile(`\beval\s*(?:\(|\)\s*\()`)
+	functionRe    = regexp.MustCompile(`\bFunction\s*\(`)
+	timerRe       = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*\\(\\s*\x01")
+	docWriteRe    = regexp.MustCompile(`\bdocument\s*\.\s*(write|writeln)\s*\(`)
+	locationRe    = regexp.MustCompile(`\blocation\s*\.\s*(hash|search|href)\b`)
+	documentSrcRe = regexp.MustCompile(`\bdocument\s*\.\s*(URL|referrer|documentURI)\b`)
+	windowNameRe  = regexp.MustCompile(`\bwindow\s*\.\s*name\b`)
+	eventDataRe   = regexp.MustCompile(`\b(event|e)\s*\.\s*data\b`)
+)
+
+// findGlobal returns true if re matches at a position
+// whose receiver is global (see receiverOK). group, when
+// >0, is a capture group index whose start is checked
+// instead of the whole match (for document.* shapes the
+// document identifier itself is checked).
+func findGlobal(code string, re *regexp.Regexp) bool {
+	for _, loc := range re.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+// detect scans lexed executable code for sinks/sources.
+func detect(code string) (sinks, evalSinks, sources []string) {
+	if innerHTMLRe.MatchString(code) {
+		sinks = append(sinks, "innerHTML")
+	}
+	if outerHTMLRe.MatchString(code) {
+		sinks = append(sinks, "outerHTML")
+	}
+	// document.write / writeln: document must be the
+	// global document (or window.document), not foo.document.
+	seenDoc := map[string]bool{}
+	for _, loc := range docWriteRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			name := "document." + code[loc[2]:loc[3]]
+			if !seenDoc[name] {
+				seenDoc[name] = true
+				sinks = append(sinks, name)
+			}
+		}
+	}
+	if insertAdjRe.MatchString(code) {
+		sinks = append(sinks, "insertAdjacentHTML")
+	}
+	if findGlobal(code, evalRe) {
+		sinks = append(sinks, "eval")
+		evalSinks = append(evalSinks, "eval")
+	}
+	if findGlobal(code, functionRe) {
+		// new Function and Function(...) both compile code.
+		sinks = append(sinks, "new Function")
+		evalSinks = append(evalSinks, "new Function")
+	}
+	seenTimer := map[string]bool{}
+	for _, loc := range timerRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			name := code[loc[2]:loc[3]] + "(string)"
+			if !seenTimer[name] {
+				seenTimer[name] = true
+				sinks = append(sinks, name)
+				evalSinks = append(evalSinks, name)
+			}
+		}
+	}
+	seenSrc := map[string]bool{}
+	addSrc := func(name string) {
+		if !seenSrc[name] {
+			seenSrc[name] = true
+			sources = append(sources, name)
+		}
+	}
+	for _, loc := range locationRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			addSrc("location." + code[loc[2]:loc[3]])
+		}
+	}
+	for _, loc := range documentSrcRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			addSrc("document." + code[loc[2]:loc[3]])
+		}
+	}
+	if findGlobal(code, windowNameRe) {
+		addSrc("window.name")
+	}
+	for _, loc := range eventDataRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			addSrc("event.data")
+		}
+	}
+	return sinks, evalSinks, sources
+}
+
+// isJavaScriptURI applies WHATWG URL cleanup (leading C0/
+// space strip, tab/LF/CR removal; NBSP is not stripped)
+// and reports a javascript: scheme.
+func isJavaScriptURI(raw string) bool {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	return len(raw) >= len("javascript:") &&
+		strings.EqualFold(raw[:len("javascript:")], "javascript:")
+}
+
+// executableCode extracts lexed JS from a body: script
+// elements with a JS type and no src, plus inline event
+// handlers; a non-HTML body is one script. It also
+// reports a javascript: URI in a real href/src/action/
+// formaction attribute.
+func executableCode(body string) (code string, jsURI bool) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if !strings.HasPrefix(trimmed, "<") {
+		lexed, _ := lexJS(body)
+		return lexed, false
+	}
+	var parts []string
+	scanTags(body, func(tag htmlTag) {
+		for _, attr := range []string{"href", "src", "action", "formaction"} {
+			if v, ok := tag.attrs[attr]; ok && isJavaScriptURI(v) {
+				jsURI = true
+			}
+		}
+		if tag.name == "script" {
+			if _, hasSrc := tag.attrs["src"]; !hasSrc &&
+				executableScriptType(tag.attrs["type"]) {
+				parts = append(parts, tag.content)
+			}
+			return
+		}
+		for attr, value := range tag.attrs {
+			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
+				parts = append(parts, value)
+			}
+		}
+	})
+	lexed, _ := lexJS(strings.Join(parts, "\n;\n"))
+	return lexed, jsURI
 }
 
 // Entry is one aggregated domsink signal.
@@ -161,23 +319,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		var sinks, evalSinks, sources []string
-		for _, p := range sinkPatterns {
-			if p.re.MatchString(body) {
-				sinks = append(sinks, p.name)
-				if p.eval {
-					evalSinks = append(evalSinks, p.name)
-				}
-			}
-		}
-		jsURI := javascriptURIRe.MatchString(body)
+		code, jsURI := executableCode(body)
+		sinks, evalSinks, sources := detect(code)
 		if len(sinks) == 0 && !jsURI {
 			continue
-		}
-		for _, p := range sourcePatterns {
-			if p.re.MatchString(body) {
-				sources = append(sources, p.name)
-			}
 		}
 		template := templateOf(ex.URL)
 		if jsURI {
@@ -195,10 +340,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Quiet only for the non-eval sinks; a body
 			// whose sinks are all eval-family is already
 			// covered by the loud verdict above.
+			evalSet := map[string]bool{}
+			for _, s := range evalSinks {
+				evalSet[s] = true
+			}
 			var htmlSinks []string
-			for _, p := range sinkPatterns {
-				if !p.eval && p.re.MatchString(body) {
-					htmlSinks = append(htmlSinks, p.name)
+			for _, s := range sinks {
+				if !evalSet[s] {
+					htmlSinks = append(htmlSinks, s)
 				}
 			}
 			add(ex, template, VerdictSinkOnly, false, htmlSinks, nil)

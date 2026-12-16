@@ -152,7 +152,7 @@ func TestLogoutShapes(t *testing.T) {
 		{IdentityLabel: "alice", Method: "POST", Status: 200,
 			URL: "https://api.example.test/logout", ResponseHeaders: noHeaders()},
 		{IdentityLabel: "bob", Method: "GET", Status: 302,
-			URL: "https://api.example.test/signout", ResponseHeaders: plainCookie()},
+			URL: "https://api.example.test/signout", ResponseHeaders: sessionCookie()},
 		{IdentityLabel: "carol", Method: "POST", Status: 200,
 			URL: "https://api.example.test/account/logout"},
 	})

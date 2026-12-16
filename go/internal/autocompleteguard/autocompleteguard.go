@@ -42,11 +42,11 @@ package autocompleteguard
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -62,8 +62,9 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	formRe  = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form\s*>`)
-	inputRe = regexp.MustCompile(`(?is)<input\b[^>]*>`)
+	formOpenRe  = regexp.MustCompile(`(?is)<form\b((?:[^>"']|"[^"]*"|'[^']*')*)>`)
+	formCloseRe = regexp.MustCompile(`(?is)</form\s*>`)
+	inputRe     = regexp.MustCompile(`(?is)<input\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 )
 
 // Entry is one aggregated autocompleteguard signal.
@@ -140,6 +141,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "<input") {
 			continue
 		}
@@ -158,13 +160,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			method, autocomplete string
 		}
 		var spans []span
-		for _, loc := range formRe.FindAllStringSubmatchIndex(body, -1) {
-			attrs := body[loc[2]:loc[3]]
-			method, _ := attrValue(attrs, "method")
-			ac, _ := attrValue(attrs, "autocomplete")
-			spans = append(spans, span{loc[0], loc[1],
-				strings.ToLower(strings.TrimSpace(method)),
-				strings.ToLower(strings.TrimSpace(ac))})
+		for _, f := range scanForms(body) {
+			attrs := parseAttrs(f.attrs)
+			spans = append(spans, span{f.start, f.end,
+				strings.ToLower(trimASCII(attrs["method"])),
+				strings.ToLower(trimASCII(attrs["autocomplete"]))})
 		}
 		for _, loc := range inputRe.FindAllStringIndex(body, -1) {
 			input := body[loc[0]:loc[1]]
@@ -208,13 +208,20 @@ type addFunc func(ex models.Exchange, template, verdict string, loud bool, shape
 
 func judge(ex models.Exchange, template, input, formMethod, formAC string,
 	inForm bool, add addFunc) {
-	acRaw, hasAC := attrValue(input, "autocomplete")
+	attrs := parseAttrs(input)
+	if _, disabled := attrs["disabled"]; disabled {
+		return // not submitted, not autofilled
+	}
+	acRaw, hasAC := attrs["autocomplete"]
 	if !hasAC && formAC != "" {
 		acRaw, hasAC = formAC, true
 	}
 	token := fieldToken(acRaw)
-	inputType, _ := attrValue(input, "type")
-	inputType = strings.ToLower(strings.TrimSpace(inputType))
+	inputType := strings.ToLower(trimASCII(attrs["type"]))
+	switch inputType {
+	case "button", "checkbox", "file", "image", "radio", "reset", "submit":
+		return // these types take no autocomplete
+	}
 
 	category := categoryOf(input, token)
 	if category == "" {
@@ -226,7 +233,8 @@ func judge(ex models.Exchange, template, input, formMethod, formAC string,
 		return
 	}
 
-	viaGET := inForm && (formMethod == "" || formMethod == "get")
+	// Missing or invalid method is GET by HTML default.
+	viaGET := inForm && formMethod != "post"
 	tokenClass := tokenClassOf(category, token, hasAC)
 	shape := category + ":" + tokenClass
 	if viaGET {
@@ -256,23 +264,51 @@ func judge(ex models.Exchange, template, input, formMethod, formAC string,
 }
 
 // fieldToken returns the field-name token of an
-// autocomplete value: section-*/shipping/billing and
-// similar prefix tokens precede it, so the last token
-// that is not a known prefix wins. "" when absent.
+// autocomplete value, following the autofill grammar:
+// optional section-*, shipping/billing and contact-type
+// prefixes, then exactly one field token. Trailing or
+// extra tokens ("cc-number shipping", "shipping off")
+// are invalid grammar and return a sentinel that classes
+// as "other", never as the proper/off shape. Token
+// splitting is ASCII whitespace only (NBSP does not
+// separate). "" when absent or only prefixes.
 func fieldToken(ac string) string {
-	fields := strings.Fields(strings.ToLower(strings.TrimSpace(ac)))
-	for i := len(fields) - 1; i >= 0; i-- {
-		t := fields[i]
-		if strings.HasPrefix(t, "section-") {
-			continue
-		}
-		switch t {
-		case "shipping", "billing", "home", "work", "mobile", "fax", "pager":
-			continue
-		}
-		return t
+	fields := asciiFields(strings.ToLower(ac))
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	if fields[0] == "on" || fields[0] == "off" {
+		if len(fields) == 1 {
+			return fields[0]
+		}
+		return "invalid"
+	}
+	i := 0
+	if i < len(fields) && strings.HasPrefix(fields[i], "section-") &&
+		len(fields[i]) > len("section-") {
+		i++
+	}
+	if i < len(fields) && (fields[i] == "shipping" || fields[i] == "billing") {
+		i++
+	}
+	if i < len(fields) {
+		switch fields[i] {
+		case "home", "work", "mobile", "fax", "pager":
+			i++
+		}
+	}
+	rest := fields[i:]
+	if len(rest) == 1 && (rest[0] == "on" || rest[0] == "off") && i > 0 {
+		return "invalid" // on/off must stand alone
+	}
+	switch len(rest) {
+	case 0:
+		return ""
+	case 1:
+		return rest[0]
+	default:
+		return "invalid"
+	}
 }
 
 var properTokens = map[string]map[string]bool{
@@ -337,9 +373,19 @@ func categoryOf(input, token string) string {
 }
 
 func nameHintCategory(input string) string {
-	name, _ := attrValue(input, "name")
-	id, _ := attrValue(input, "id")
-	hint := normalizeHint(name + " " + id)
+	attrs := parseAttrs(input)
+	segments := hintSegments(attrs["name"] + " " + attrs["id"])
+	// A marker must be whole segments joined ("card"+"number",
+	// "verification"+"code", "otp"), never letters glued inside
+	// a longer word ("hotpot" is not an OTP field).
+	joined := map[string]bool{}
+	for i := range segments {
+		acc := ""
+		for j := i; j < len(segments) && j < i+3; j++ {
+			acc += segments[j]
+			joined[acc] = true
+		}
+	}
 	for _, probe := range []struct {
 		category string
 		markers  []string
@@ -351,10 +397,10 @@ func nameHintCategory(input string) string {
 		{"bank", []string{"iban", "bankaccount", "accountnumber",
 			"routingnumber", "sortcode"}},
 		{"one-time-code", []string{"otp", "onetimecode", "verificationcode",
-			"authcode", "smscode", "totp", "mf acode", "mfacode"}},
+			"authcode", "smscode", "totp", "mfacode"}},
 	} {
 		for _, marker := range probe.markers {
-			if strings.Contains(hint, normalizeHint(marker)) {
+			if joined[marker] {
 				return probe.category
 			}
 		}
@@ -362,41 +408,137 @@ func nameHintCategory(input string) string {
 	return ""
 }
 
-func normalizeHint(s string) string {
-	return strings.NewReplacer("-", "", "_", "", " ", "", ".", "").
-		Replace(strings.ToLower(s))
-}
-
-var (
-	attrRes   = map[string]*regexp.Regexp{}
-	attrResMu sync.Mutex
-)
-
-// attrValue extracts an attribute value from a tag's
-// attribute text (or a whole tag). The attribute name
-// must start at a word boundary that is not a hyphen, so
-// data-autocomplete never matches autocomplete.
-func attrValue(tag, name string) (string, bool) {
-	attrResMu.Lock()
-	re, ok := attrRes[name]
-	attrResMu.Unlock()
-	if !ok {
-		re = regexp.MustCompile(`(?is)(?:^|[\s/])` + regexp.QuoteMeta(name) +
-			`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-		attrResMu.Lock()
-		attrRes[name] = re
-		attrResMu.Unlock()
-	}
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, v := range m[1:] {
-		if v != "" {
-			return v, true
+// hintSegments splits a name/id into lower-case alphanumeric
+// segments, breaking camelCase transitions too.
+func hintSegments(s string) []string {
+	var out []string
+	var cur []rune
+	prevLower := false
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+			cur = nil
 		}
 	}
-	return "", true
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			cur = append(cur, r)
+			prevLower = r >= 'a' && r <= 'z'
+		case r >= 'A' && r <= 'Z':
+			if prevLower {
+				flush()
+			}
+			cur = append(cur, r-'A'+'a')
+			prevLower = false
+		default:
+			flush()
+			prevLower = false
+		}
+	}
+	flush()
+	return out
+}
+
+// attrValue extracts an attribute value from a tag's
+// attribute text (or a whole tag). Kept for direct
+// callers; parsing is exact-name, first-duplicate-wins,
+// entity-decoded (see parseAttrs), so data-autocomplete
+// never matches autocomplete and lookalikes inside a
+// quoted title are inert.
+func attrValue(tag, name string) (string, bool) {
+	v, ok := parseAttrs(tag)[name]
+	return v, ok
+}
+
+// attrRe matches one attribute: exact name, then a
+// double-quoted, single-quoted or unquoted value, or no
+// value at all. Anchoring to start/whitespace/solidus and
+// consuming quoted values whole keeps attribute lookalikes
+// inside a quoted title inert (hardening 2026-12-16).
+var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
+
+// parseAttrs returns a tag's attributes, first occurrence
+// winning as in HTML parsing, values entity-decoded as
+// browsers decode them before use. Presence of a bare
+// attribute is recorded with an empty value.
+func parseAttrs(tag string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
+		name := strings.ToLower(m[1])
+		if _, dup := attrs[name]; dup {
+			continue
+		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		if value == "" {
+			value = m[4]
+		}
+		attrs[name] = html.UnescapeString(value)
+	}
+	return attrs
+}
+
+// stripHTMLComments removes <!-- ... --> spans (an
+// unterminated comment swallows the rest, as in a browser)
+// so commented-out markup is not inventoried as served.
+func stripHTMLComments(body string) string {
+	for {
+		start := strings.Index(body, "<!--")
+		if start < 0 {
+			return body
+		}
+		end := strings.Index(body[start+4:], "-->")
+		if end < 0 {
+			return body[:start]
+		}
+		body = body[:start] + body[start+4+end+3:]
+	}
+}
+
+// asciiFields splits on HTML ASCII whitespace only; NBSP
+// and other unicode spaces do not separate tokens.
+func asciiFields(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	})
+}
+
+func trimASCII(s string) string {
+	return strings.Trim(s, " \t\n\f\r")
+}
+
+type formSpan struct {
+	start, end   int
+	attrs, inner string
+}
+
+// scanForms returns form elements with browser ownership:
+// a nested <form> start tag is ignored while a form is
+// open, the first </form> closes it, and an unclosed form
+// extends to the end of the body.
+func scanForms(body string) []formSpan {
+	var out []formSpan
+	pos := 0
+	for pos < len(body) {
+		loc := formOpenRe.FindStringSubmatchIndex(body[pos:])
+		if loc == nil {
+			break
+		}
+		start := pos + loc[0]
+		openEnd := pos + loc[1]
+		attrs := body[pos+loc[2] : pos+loc[3]]
+		end, innerEnd := len(body), len(body)
+		if closeLoc := formCloseRe.FindStringIndex(body[openEnd:]); closeLoc != nil {
+			innerEnd = openEnd + closeLoc[0]
+			end = openEnd + closeLoc[1]
+		}
+		out = append(out, formSpan{start, end, attrs, body[openEnd:innerEnd]})
+		pos = end
+	}
+	return out
 }
 
 // templateOf collapses ID-like path segments so the same

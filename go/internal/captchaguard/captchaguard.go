@@ -18,7 +18,12 @@
 // Sensitive means: a URL path segment (or form action
 // path segment) matching login/signin/signup/register/
 // recovery/reset-password/forgot/checkout/payment/otp/
-// verify, or an HTML form carrying a password field.
+// verify (extension, matrix-parameter, camelCase and
+// sign-in spellings included), or an HTML form carrying
+// a password field. A captcha marker is a real widget
+// shape — widget class, provider script/iframe, render
+// call or token field — never the word in prose, a
+// comment or an unrelated attribute.
 // Page verdicts come from served (2xx) responses; the
 // replay verdict comes from request bodies. Token
 // values are compared internally only and are NEVER
@@ -42,11 +47,15 @@
 package captchaguard
 
 import (
+	"encoding/json"
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -72,12 +81,11 @@ var sensitiveSegments = map[string]bool{
 	"verify": true,
 }
 
-// captchaMarkers are body substrings (lower-cased)
-// indicating a captcha challenge or its token field.
-var captchaMarkers = []string{
-	"recaptcha", "hcaptcha", "h-captcha", "turnstile",
-	"cf-turnstile", "g-recaptcha-response",
-	"h-captcha-response",
+// widgetClasses are class/id tokens that mount a captcha
+// widget.
+var widgetClasses = map[string]bool{
+	"g-recaptcha": true, "h-captcha": true,
+	"cf-turnstile": true,
 }
 
 // tokenFields are the form fields carrying captcha
@@ -88,9 +96,10 @@ var tokenFields = []string{
 }
 
 var (
-	formActionRe = regexp.MustCompile(`(?is)<form\b[^>]*\baction\s*=\s*["']([^"']*)["']`)
-	passwordRe   = regexp.MustCompile(`(?is)<input\b[^>]*\btype\s*=\s*["']?password\b`)
-	tokenJSONRe  = regexp.MustCompile(`"(g-recaptcha-response|h-captcha-response|cf-turnstile-response)"\s*:\s*"([^"]*)"`)
+	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*\.\s*(?:render|execute)\b`)
+	jsonPairRe   = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+	jsonKeyRe    = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:`)
+	multipartRe  = regexp.MustCompile(`(?i)name\s*=\s*["'](g-recaptcha-response|h-captcha-response|cf-turnstile-response)["'][^\r\n]*(?:\r\n\r\n|\n\n)([^\r\n]*)`)
 )
 
 // Entry is one aggregated captchaguard signal.
@@ -133,7 +142,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		fields     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, field string) {
+	add := func(ex models.Exchange, template, verdict string, loud bool, fields []string) {
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
@@ -149,21 +158,38 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		g.entry.Hits++
 		g.identities[ex.IdentityLabel] = true
 		g.statuses[ex.Status] = true
-		if field != "" {
+		for _, field := range fields {
 			g.fields[field] = true
 		}
 	}
 
 	// Replay pass: token value -> exchanges carrying it.
 	// Values live only in this map, never in an Entry.
+	// The same value under two fields in one request is
+	// one submission, so uses dedupe per exchange.
 	type tokenUse struct {
-		field string
-		ex    models.Exchange
+		ex     models.Exchange
+		fields map[string]bool
 	}
-	byToken := map[string][]tokenUse{}
-	for _, ex := range exchanges {
-		for field, value := range tokenValues(ex.RequestBody) {
-			byToken[value] = append(byToken[value], tokenUse{field, ex})
+	byToken := map[string]map[int]*tokenUse{}
+	for i, ex := range exchanges {
+		for field, values := range tokenFieldValues(ex.RequestBody) {
+			for _, value := range values {
+				if utf8.RuneCountInString(value) < minTokenLen {
+					continue
+				}
+				uses := byToken[value]
+				if uses == nil {
+					uses = map[int]*tokenUse{}
+					byToken[value] = uses
+				}
+				use := uses[i]
+				if use == nil {
+					use = &tokenUse{ex: ex, fields: map[string]bool{}}
+					uses[i] = use
+				}
+				use.fields[field] = true
+			}
 		}
 	}
 	for _, uses := range byToken {
@@ -172,7 +198,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		for _, use := range uses {
 			add(use.ex, templateOf(use.ex.URL),
-				VerdictTokenReplayedShape, true, use.field)
+				VerdictTokenReplayedShape, true, sortedKeys(use.fields))
 		}
 	}
 
@@ -185,10 +211,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
-		if hasCaptchaMarker(respBody) || hasCaptchaMarker(bounded(ex.RequestBody)) {
-			add(ex, template, VerdictSensitiveWithCaptcha, false, "")
+		if hasResponseCaptchaMarker(respBody) || hasRequestCaptchaMarker(bounded(ex.RequestBody)) {
+			add(ex, template, VerdictSensitiveWithCaptcha, false, nil)
 		} else {
-			add(ex, template, VerdictSensitiveNoCaptcha, true, "")
+			add(ex, template, VerdictSensitiveNoCaptcha, true, nil)
 		}
 	}
 
@@ -221,6 +247,136 @@ func bounded(body string) string {
 	return body
 }
 
+// htmlTag is one parsed start tag: lower-cased name and
+// entity-decoded attributes (first duplicate wins, as in
+// HTML parsing).
+type htmlTag struct {
+	name  string
+	attrs map[string]string
+}
+
+// scanTags parses start tags, skipping comments and the
+// raw-text content of script/style/textarea/title (a tag
+// quoted in a script string is not markup). Script
+// contents are returned for render-call detection.
+func scanTags(body string) ([]htmlTag, []string) {
+	var tags []htmlTag
+	var scripts []string
+	lower := strings.ToLower(body)
+	for i := 0; i < len(body); {
+		lt := strings.IndexByte(body[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		j := i + 1
+		if j >= len(body) || !(body[j] >= 'a' && body[j] <= 'z' ||
+			body[j] >= 'A' && body[j] <= 'Z') {
+			i++
+			continue
+		}
+		start := j
+		for j < len(body) && (isTagNameByte(body[j])) {
+			j++
+		}
+		name := lower[start:j]
+		attrs := map[string]string{}
+		for j < len(body) {
+			for j < len(body) && (isHTMLSpace(body[j]) || body[j] == '/') {
+				j++
+			}
+			if j >= len(body) || body[j] == '>' {
+				break
+			}
+			attrStart := j
+			for j < len(body) && !isHTMLSpace(body[j]) && body[j] != '=' &&
+				body[j] != '>' && body[j] != '/' {
+				j++
+			}
+			attrName := lower[attrStart:j]
+			for j < len(body) && isHTMLSpace(body[j]) {
+				j++
+			}
+			value := ""
+			if j < len(body) && body[j] == '=' {
+				j++
+				for j < len(body) && isHTMLSpace(body[j]) {
+					j++
+				}
+				if j < len(body) && (body[j] == '"' || body[j] == '\'') {
+					quote := body[j]
+					j++
+					valueStart := j
+					for j < len(body) && body[j] != quote {
+						j++
+					}
+					value = body[valueStart:j]
+					if j < len(body) {
+						j++
+					}
+				} else {
+					valueStart := j
+					for j < len(body) && !isHTMLSpace(body[j]) && body[j] != '>' {
+						j++
+					}
+					value = body[valueStart:j]
+				}
+			}
+			if attrName != "" {
+				if _, seen := attrs[attrName]; !seen {
+					attrs[attrName] = html.UnescapeString(value)
+				}
+			}
+			if j == attrStart {
+				j++
+			}
+		}
+		if j < len(body) && body[j] == '>' {
+			j++
+		}
+		tags = append(tags, htmlTag{name, attrs})
+		i = j
+		switch name {
+		case "script", "style", "textarea", "title":
+			close := strings.Index(lower[i:], "</"+name)
+			if close < 0 {
+				if name == "script" {
+					scripts = append(scripts, body[i:])
+				}
+				i = len(body)
+				continue
+			}
+			if name == "script" {
+				scripts = append(scripts, body[i:i+close])
+			}
+			gt := strings.IndexByte(body[i+close:], '>')
+			if gt < 0 {
+				i = len(body)
+			} else {
+				i += close + gt + 1
+			}
+		}
+	}
+	return tags, scripts
+}
+
+func isTagNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '-'
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
 // isSensitive reports whether the URL path, a form
 // action path, or a password field marks the exchange
 // as a sensitive flow.
@@ -228,68 +384,201 @@ func isSensitive(rawURL, respBody string) bool {
 	if pathSensitive(rawURL) {
 		return true
 	}
-	if passwordRe.MatchString(respBody) {
-		return true
-	}
-	for _, m := range formActionRe.FindAllStringSubmatch(respBody, -1) {
-		if pathSensitive(m[1]) {
+	tags, _ := scanTags(respBody)
+	for _, tag := range tags {
+		if tag.name == "input" &&
+			strings.EqualFold(tag.attrs["type"], "password") {
+			return true
+		}
+		if tag.name == "form" && pathSensitive(tag.attrs["action"]) {
 			return true
 		}
 	}
 	return false
 }
 
-// pathSensitive matches whole path segments, or
-// hyphen/underscore sub-segments, against the sensitive
-// set (so /forgot-password and /user/login both match,
-// /logins-history does not match on a substring).
+// sensitiveWords is the normalised sensitive set: whole
+// segments, hyphen/underscore/dot sub-segments and
+// camelCase humps are compared against it, as is their
+// concatenation (sign-in, resetPassword). Substrings do
+// not match: /logins-history is not sensitive.
+var sensitiveWords = map[string]bool{
+	"login": true, "signin": true, "signup": true,
+	"register": true, "recovery": true,
+	"resetpassword": true, "passwordreset": true,
+	"forgot": true, "forgotpassword": true,
+	"checkout": true, "payment": true, "otp": true,
+	"verify": true,
+}
+
+var pageExtensions = map[string]bool{
+	"html": true, "htm": true, "php": true, "aspx": true,
+	"asp": true, "jsp": true, "json": true, "xml": true,
+}
+
 func pathSensitive(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
-		seg = strings.ToLower(seg)
-		if sensitiveSegments[seg] {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i] // matrix parameters
+		}
+		if i := strings.LastIndex(seg, "."); i > 0 &&
+			pageExtensions[strings.ToLower(seg[i+1:])] {
+			seg = seg[:i]
+		}
+		parts := segmentParts(seg)
+		joined := ""
+		for _, part := range parts {
+			if sensitiveWords[part] {
+				return true
+			}
+			joined += part
+		}
+		if sensitiveWords[joined] {
 			return true
 		}
-		for _, sub := range strings.FieldsFunc(seg, func(r rune) bool {
-			return r == '-' || r == '_'
-		}) {
-			if sensitiveSegments[sub] {
+	}
+	return false
+}
+
+// segmentParts splits a path segment on -/_/. and
+// camelCase humps, lower-cased.
+func segmentParts(seg string) []string {
+	var parts []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			parts = append(parts, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	runes := []rune(seg)
+	for i, r := range runes {
+		if r == '-' || r == '_' || r == '.' {
+			flush()
+			continue
+		}
+		if unicode.IsUpper(r) && len(cur) > 0 &&
+			(unicode.IsLower(runes[i-1]) ||
+				(i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return parts
+}
+
+// hasResponseCaptchaMarker reports a real widget shape in
+// a served page: widget class/id token, token field,
+// provider script/iframe, or a render/execute call.
+func hasResponseCaptchaMarker(body string) bool {
+	tags, scripts := scanTags(body)
+	for _, tag := range tags {
+		for _, attr := range []string{"class", "id"} {
+			for _, token := range strings.FieldsFunc(tag.attrs[attr],
+				func(r rune) bool {
+					return r == ' ' || r == '\t' || r == '\n' ||
+						r == '\f' || r == '\r'
+				}) {
+				if widgetClasses[strings.ToLower(token)] {
+					return true
+				}
+			}
+		}
+		if tag.name == "input" || tag.name == "textarea" {
+			name := strings.ToLower(tag.attrs["name"])
+			for _, field := range tokenFields {
+				if name == field {
+					return true
+				}
+			}
+		}
+		if tag.name == "script" || tag.name == "iframe" {
+			src := strings.ToLower(tag.attrs["src"])
+			for _, marker := range []string{
+				"recaptcha", "hcaptcha", "h-captcha", "turnstile",
+			} {
+				if strings.Contains(src, marker) {
+					return true
+				}
+			}
+		}
+	}
+	for _, script := range scripts {
+		if renderCallRe.MatchString(script) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRequestCaptchaMarker reports a submitted captcha
+// token field (any value, even empty) in a form, JSON or
+// multipart request body. The word in a value is not a
+// marker.
+func hasRequestCaptchaMarker(body string) bool {
+	return len(tokenFieldValues(body)) > 0
+}
+
+// tokenFieldValues extracts captcha token field values
+// from a form-encoded, JSON or multipart request body,
+// keyed by field. JSON string escapes are decoded and
+// the last duplicate JSON key wins, as a JSON parser
+// would see it.
+func tokenFieldValues(body string) map[string][]string {
+	body = bounded(body)
+	out := map[string][]string{}
+	isTokenField := func(name string) bool {
+		for _, field := range tokenFields {
+			if name == field {
 				return true
 			}
 		}
+		return false
 	}
-	return false
-}
-
-func hasCaptchaMarker(body string) bool {
-	lower := strings.ToLower(body)
-	for _, marker := range captchaMarkers {
-		if strings.Contains(lower, marker) {
-			return true
+	// Form-encoded pairs.
+	for _, pair := range strings.Split(body, "&") {
+		key, value, _ := strings.Cut(pair, "=")
+		key, err := url.QueryUnescape(key)
+		if err != nil || !isTokenField(key) {
+			continue
+		}
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			value = decoded
+		}
+		out[key] = append(out[key], value)
+	}
+	// Multipart parts.
+	for _, m := range multipartRe.FindAllStringSubmatch(body, -1) {
+		field := strings.ToLower(m[1])
+		out[field] = append(out[field], strings.TrimRight(m[2], "\r"))
+	}
+	// JSON pairs (decoded; last duplicate wins).
+	for _, m := range jsonPairRe.FindAllStringSubmatch(body, -1) {
+		var key, value string
+		if json.Unmarshal([]byte(`"`+m[1]+`"`), &key) != nil ||
+			json.Unmarshal([]byte(`"`+m[2]+`"`), &value) != nil {
+			continue
+		}
+		if isTokenField(key) {
+			out[key] = []string{value}
 		}
 	}
-	return false
-}
-
-// tokenValues extracts captcha token field values from
-// a form-encoded or JSON request body. Values shorter
-// than minTokenLen are placeholders and ignored.
-func tokenValues(body string) map[string]string {
-	body = bounded(body)
-	out := map[string]string{}
-	if values, err := url.ParseQuery(body); err == nil {
-		for _, field := range tokenFields {
-			if v := values.Get(field); len(v) >= minTokenLen {
-				out[field] = v
+	// A JSON token key with a non-string value is still a
+	// submitted field for marker purposes.
+	for _, m := range jsonKeyRe.FindAllStringSubmatch(body, -1) {
+		var key string
+		if json.Unmarshal([]byte(`"`+m[1]+`"`), &key) != nil {
+			continue
+		}
+		if isTokenField(key) {
+			if _, seen := out[key]; !seen {
+				out[key] = []string{""}
 			}
-		}
-	}
-	for _, m := range tokenJSONRe.FindAllStringSubmatch(body, -1) {
-		if len(m[2]) >= minTokenLen {
-			out[m[1]] = m[2]
 		}
 	}
 	return out
