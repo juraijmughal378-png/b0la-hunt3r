@@ -54,11 +54,13 @@ type Args struct {
 
 // ParseArgs parses bench flags in any order:
 //
-//	[--iterations N | --iterations=N] [--spec <spec.json>] <export.json> [...]
+//	[--iterations N | --iterations=N] [--spec <spec.json> | --spec=<spec.json>] <export.json> [...]
 //
-// It returns an error for unknown flags, a missing flag
-// value, a non-integer or out-of-range iteration count, or
-// no export files. It performs no file I/O.
+// It returns an error for unknown flags, a missing or empty
+// flag value, a flag-like --spec value, an empty export
+// name, a non-integer or out-of-range iteration count, or
+// no export files. An empty --spec must not silently mean
+// "no spec". It performs no file I/O.
 func ParseArgs(argv []string) (Args, error) {
 	args := Args{Iterations: DefaultIterations}
 	for i := 0; i < len(argv); i++ {
@@ -85,12 +87,24 @@ func ParseArgs(argv []string) (Args, error) {
 				return Args{}, errors.New("--spec needs a value")
 			}
 			i++
+			if err := checkSpecPath(argv[i]); err != nil {
+				return Args{}, err
+			}
 			args.SpecPath = argv[i]
+		case strings.HasPrefix(arg, "--spec="):
+			path := strings.TrimPrefix(arg, "--spec=")
+			if path == "" {
+				return Args{}, errors.New("--spec needs a value")
+			}
+			args.SpecPath = path
 		case strings.HasPrefix(arg, "-"):
 			// Name no operator text: a mistyped flag can
 			// carry a secret value, and errors get logged.
 			return Args{}, errors.New("unknown flag (want --iterations or --spec)")
 		default:
+			if arg == "" {
+				return Args{}, errors.New("export file name is empty")
+			}
 			args.Exports = append(args.Exports, arg)
 		}
 	}
@@ -98,6 +112,21 @@ func ParseArgs(argv []string) (Args, error) {
 		return Args{}, errors.New("no export files given")
 	}
 	return args, nil
+}
+
+// checkSpecPath rejects an empty or flag-like --spec value:
+// "" would be indistinguishable from no spec at all, and a
+// following flag swallowed as a path silently drops that
+// flag. A spec file genuinely named like a flag can still
+// be given as --spec=<path>.
+func checkSpecPath(path string) error {
+	if path == "" {
+		return errors.New("--spec needs a value")
+	}
+	if strings.HasPrefix(path, "-") {
+		return errors.New("--spec value looks like a flag (use --spec=<path> for such a file name)")
+	}
+	return nil
 }
 
 func parseIterations(text string) (int, error) {
@@ -126,7 +155,7 @@ type Result struct {
 // PerIterationMs is the mean roll-up time per iteration, in
 // milliseconds.
 func (r Result) PerIterationMs() float64 {
-	if r.Iterations <= 0 {
+	if r.Iterations <= 0 || r.Total < 0 {
 		return 0
 	}
 	return float64(r.Total) / float64(time.Millisecond) / float64(r.Iterations)
@@ -136,7 +165,7 @@ func (r Result) PerIterationMs() float64 {
 // exchange, in milliseconds: total divided by
 // iterations × exchanges.
 func (r Result) PerExchangeMs() float64 {
-	if r.Iterations <= 0 || r.Exchanges <= 0 {
+	if r.Iterations <= 0 || r.Exchanges <= 0 || r.Total < 0 {
 		return 0
 	}
 	return float64(r.Total) / float64(time.Millisecond) /
@@ -151,7 +180,11 @@ func (r Result) Text() string {
 	fmt.Fprintf(&b, "  iterations: %d\n", r.Iterations)
 	fmt.Fprintf(&b, "  exchanges per iteration: %d\n", r.Exchanges)
 	fmt.Fprintf(&b, "  signals per iteration: %d (%d loud)\n", r.Signals, r.Loud)
-	fmt.Fprintf(&b, "  total: %.3f ms\n", float64(r.Total)/float64(time.Millisecond))
+	total := r.Total
+	if total < 0 {
+		total = 0
+	}
+	fmt.Fprintf(&b, "  total: %.3f ms\n", float64(total)/float64(time.Millisecond))
 	fmt.Fprintf(&b, "  per iteration: %.3f ms\n", r.PerIterationMs())
 	fmt.Fprintf(&b, "  per exchange: %.3f ms\n", r.PerExchangeMs())
 	b.WriteString("  note: timing is local to this machine and run; counts are deterministic. Signals are not findings.\n")
@@ -194,11 +227,15 @@ func Run(exchanges []models.Exchange, spec map[string]any, iterations int, now C
 				signalCount, loudCount, len(found), loud)
 		}
 	}
+	total := now().Sub(start)
+	if total < 0 {
+		return Result{}, errors.New("clock moved backwards during the run; timing would be meaningless")
+	}
 	return Result{
 		Iterations: iterations,
 		Exchanges:  len(exchanges),
 		Signals:    signalCount,
 		Loud:       loudCount,
-		Total:      now().Sub(start),
+		Total:      total,
 	}, nil
 }

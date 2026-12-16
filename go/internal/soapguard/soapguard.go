@@ -205,8 +205,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		req := scanEnvelope(e.RequestBody)
 		resp := scanEnvelope(e.ResponseBody)
+		_, hasAction := recordedAction(e.RequestHeaders)
 		ctSOAP := soapContentType(e.RequestHeaders) &&
-			models.HasHeader(e.RequestHeaders, "soapaction")
+			(models.HasHeader(e.RequestHeaders, "soapaction") || hasAction)
 		wsdlQuery := hasWSDLQuery(e.URL)
 		detected := req.envelope || resp.envelope || ctSOAP || wsdlQuery
 
@@ -282,15 +283,59 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // sensitiveOperation reports whether an operation name
-// carries a sensitive marker substring (case-insensitive).
+// carries a sensitive marker as a whole name segment
+// (camelCase / snake_case split, plural tolerated), so
+// GetAdministeredDoses is not "admin" while GetUsers is
+// still user-shaped. A name with no segment boundaries at
+// all falls back to substring matching.
 func sensitiveOperation(operation string) bool {
-	lower := strings.ToLower(operation)
-	for _, marker := range sensitiveMarkers {
-		if strings.Contains(lower, marker) {
-			return true
+	segments := nameSegments(operation)
+	if len(segments) <= 1 {
+		lower := strings.ToLower(operation)
+		for _, marker := range sensitiveMarkers {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, segment := range segments {
+		for _, marker := range sensitiveMarkers {
+			if segment == marker || segment == marker+"s" {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// nameSegments splits an operation name on camelCase
+// humps, underscores, hyphens and digits, lower-cased.
+func nameSegments(operation string) []string {
+	var segments []string
+	var current []rune
+	flush := func() {
+		if len(current) > 0 {
+			segments = append(segments, strings.ToLower(string(current)))
+			current = nil
+		}
+	}
+	runes := []rune(operation)
+	for i, r := range runes {
+		switch {
+		case r == '_' || r == '-' || r == '.' || (r >= '0' && r <= '9'):
+			flush()
+		case r >= 'A' && r <= 'Z' && len(current) > 0 &&
+			!(runes[i-1] >= 'A' && runes[i-1] <= 'Z' &&
+				i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'):
+			flush()
+			current = append(current, r)
+		default:
+			current = append(current, r)
+		}
+	}
+	flush()
+	return segments
 }
 
 // responseOperation normalises a response body element
@@ -346,14 +391,30 @@ func recordedAction(headers []models.HeaderRecord) (string, bool) {
 // actionNamesOtherOperation reports whether a recorded
 // action value names an operation other than the body
 // operation. The action's last path/URN segment is
-// compared case-insensitively; an empty or "*" action
-// names nothing and is not a mismatch.
+// compared case-insensitively after stripping any query,
+// fragment, trailing slash and percent-encoding; an empty
+// or "*" action names nothing and is not a mismatch.
 func actionNamesOtherOperation(action, operation string) bool {
 	name := strings.Trim(strings.TrimSpace(action), `"'`)
+	if i := strings.IndexByte(name, '?'); i >= 0 {
+		name = name[:i]
+	}
+	// A trailing slash after the operation is spelling; a
+	// bare authority (http://host/) names no operation.
+	if trimmed := strings.TrimSuffix(name, "/"); trimmed != name {
+		if i := strings.Index(trimmed, "://"); i >= 0 &&
+			!strings.Contains(trimmed[i+3:], "/") {
+			return false
+		}
+		name = trimmed
+	}
 	if i := strings.LastIndexAny(name, "/#:"); i >= 0 {
 		name = name[i+1:]
 	}
 	name = strings.Trim(strings.TrimSpace(name), `"'`)
+	if unescaped, err := url.PathUnescape(name); err == nil {
+		name = unescaped
+	}
 	if name == "" || name == "*" {
 		return false
 	}

@@ -34,7 +34,6 @@ package referrerleak
 import (
 	"fmt"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -50,22 +49,57 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-// sensitiveParams are query parameter names whose values
-// are credentials or capability tokens.
+// sensitiveParams are normalised parameter names (lower
+// case, "_", "-" and "." dropped, so resetToken,
+// reset_token and reset-token are one name) whose values
+// are credentials or capability tokens. Any longer name
+// ending in "token" counts too; "tokenizer" does not.
 var sensitiveParams = map[string]bool{
-	"sessionid": true, "session_id": true, "jsessionid": true,
+	"sessionid": true, "jsessionid": true,
 	"phpsessid": true, "sid": true, "sessid": true,
-	"token": true, "access_token": true, "refresh_token": true,
-	"reset_token": true, "auth_token": true, "api_key": true,
-	"apikey": true, "password": true, "passwd": true,
-	"otp": true, "code": true, "secret": true, "key": true,
+	"token": true, "apikey": true,
+	"password": true, "passwd": true,
+	"otp": true, "otpcode": true, "verificationcode": true,
+	"code": true, "secret": true, "clientsecret": true,
+	"key": true, "privatekey": true,
 }
 
-var (
-	subresourceRe = regexp.MustCompile(`(?is)<(?:script|link|img|iframe|video|audio|source)\b[^>]*(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>`)
-	policyRe      = regexp.MustCompile(`(?is)\breferrerpolicy\s*=\s*["']([^"']*)["']`)
-	metaPolicyRe  = regexp.MustCompile(`(?is)<meta\b[^>]*name\s*=\s*["']referrer["'][^>]*content\s*=\s*["']([^"']*)["'][^>]*>`)
-)
+func isSensitiveParam(name string) bool {
+	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+		Replace(strings.ToLower(name))
+	if sensitiveParams[norm] {
+		return true
+	}
+	return len(norm) > len("token") && strings.HasSuffix(norm, "token")
+}
+
+// sensitiveParamNames reads sensitive names from the query
+// ("&" and ";" separators both honoured) and from matrix
+// path parameters (;jsessionid=…), which ride in the
+// Referer path exactly like the query. Names only.
+func sensitiveParamNames(page *url.URL) []string {
+	found := map[string]bool{}
+	for _, pair := range strings.FieldsFunc(page.RawQuery, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, _, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if isSensitiveParam(name) {
+			found[strings.ToLower(name)] = true
+		}
+	}
+	for _, seg := range strings.Split(page.Path, "/") {
+		for _, matrix := range strings.Split(seg, ";")[1:] {
+			name, value, _ := strings.Cut(matrix, "=")
+			if value != "" && isSensitiveParam(name) {
+				found[strings.ToLower(name)] = true
+			}
+		}
+	}
+	return sortedKeys(found)
+}
 
 // Entry is one aggregated referrerleak signal.
 type Entry struct {
@@ -143,41 +177,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if err != nil || page.Host == "" {
 			continue
 		}
-		var params []string
-		for name := range page.Query() {
-			if sensitiveParams[strings.ToLower(name)] {
-				params = append(params, strings.ToLower(name))
-			}
-		}
+		params := sensitiveParamNames(page)
 		body := ex.ResponseBody
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		var hosts []string
-		seenHost := map[string]bool{}
-		for _, m := range subresourceRe.FindAllStringSubmatch(body, -1) {
-			resolved := resolve(page, strings.TrimSpace(m[1]))
-			if resolved == nil || resolved.Host == "" {
-				continue
-			}
-			if strings.EqualFold(resolved.Host, page.Host) {
-				continue
-			}
-			host := strings.ToLower(resolved.Hostname())
-			if !seenHost[host] {
-				seenHost[host] = true
-				hosts = append(hosts, host)
-			}
-		}
+		unprotected, unsafe := crossOriginHosts(page, body)
 		template := templateOf(ex.URL)
 		switch {
-		case len(params) > 0 && len(hosts) > 0:
-			add(ex, template, VerdictSensitiveCrossOrigin, true, params, hosts)
+		case len(params) > 0 && len(unprotected) > 0:
+			add(ex, template, VerdictSensitiveCrossOrigin, true, params, unprotected)
 		case len(params) > 0:
 			add(ex, template, VerdictSensitiveURL, false, params, nil)
 		}
-		if len(hosts) > 0 && unsafePolicy(body) {
-			add(ex, template, VerdictPolicyUnsafe, false, params, hosts)
+		if len(unsafe) > 0 {
+			add(ex, template, VerdictPolicyUnsafe, false, params, unsafe)
 		}
 	}
 
@@ -204,24 +218,184 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-// unsafePolicy reports whether the page declares a
-// referrer policy that sends the full URL cross-origin.
-func unsafePolicy(body string) bool {
-	for _, re := range []*regexp.Regexp{metaPolicyRe, policyRe} {
-		for _, m := range re.FindAllStringSubmatch(body, -1) {
-			switch strings.ToLower(strings.TrimSpace(m[1])) {
-			case "unsafe-url", "no-referrer-when-downgrade":
-				return true
+// Referrer policies that keep path+query from cross-origin
+// loads, and the two that send the full URL.
+var (
+	safePolicies = map[string]bool{
+		"no-referrer": true, "same-origin": true,
+		"strict-origin": true, "strict-origin-when-cross-origin": true,
+		"origin": true, "origin-when-cross-origin": true,
+	}
+	unsafePolicies = map[string]bool{
+		"unsafe-url": true, "no-referrer-when-downgrade": true,
+	}
+)
+
+func validPolicy(raw string) string {
+	policy := strings.ToLower(strings.TrimSpace(raw))
+	if safePolicies[policy] || unsafePolicies[policy] {
+		return policy
+	}
+	return "" // invalid values are ignored by browsers
+}
+
+// crossOriginHosts returns the cross-origin subresource
+// hosts whose effective referrer policy does not protect
+// the page URL, and the subset with an explicitly unsafe
+// policy. Only real fetched elements count (see
+// htmlscan.go): comments, data-src lookalikes, duplicate
+// second attributes, dns-prefetch/canonical links and
+// non-JS script blocks fetch nothing. A document
+// <meta name="referrer"> policy applies unless the
+// element carries its own referrerpolicy.
+func crossOriginHosts(page *url.URL, body string) (unprotected, unsafe []string) {
+	base := ""
+	docPolicy := ""
+	type load struct{ ref, policy string }
+	var loads []load
+	scanTags(body, func(tag htmlTag) {
+		switch tag.name {
+		case "base":
+			if base == "" {
+				base = tag.attrs["href"]
 			}
+		case "meta":
+			if docPolicy == "" && strings.EqualFold(tag.attrs["name"], "referrer") {
+				docPolicy = validPolicy(tag.attrs["content"])
+			}
+		case "script":
+			if isJSScriptType(tag.attrs["type"]) {
+				loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+			}
+		case "link":
+			if linkFetches(tag.attrs["rel"]) {
+				loads = append(loads, load{tag.attrs["href"], tag.attrs["referrerpolicy"]})
+			}
+		case "img", "source":
+			loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+			for _, ref := range srcsetRefs(tag.attrs["srcset"]) {
+				loads = append(loads, load{ref, tag.attrs["referrerpolicy"]})
+			}
+		case "video":
+			loads = append(loads,
+				load{tag.attrs["src"], tag.attrs["referrerpolicy"]},
+				load{tag.attrs["poster"], tag.attrs["referrerpolicy"]})
+		case "audio", "iframe", "embed", "track":
+			loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+		case "object":
+			loads = append(loads, load{tag.attrs["data"], tag.attrs["referrerpolicy"]})
+		case "input":
+			if strings.EqualFold(tag.attrs["type"], "image") {
+				loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+			}
+		}
+	})
+	seenUnprotected := map[string]bool{}
+	seenUnsafe := map[string]bool{}
+	for _, l := range loads {
+		resolved := resolveRef(page, base, l.ref)
+		if resolved == nil || resolved.Host == "" || !isCrossOrigin(page, resolved) {
+			continue
+		}
+		policy := validPolicy(l.policy)
+		if policy == "" {
+			policy = docPolicy
+		}
+		host := canonicalHostname(resolved.Hostname())
+		if !safePolicies[policy] && !seenUnprotected[host] {
+			seenUnprotected[host] = true
+			unprotected = append(unprotected, host)
+		}
+		if unsafePolicies[policy] && !seenUnsafe[host] {
+			seenUnsafe[host] = true
+			unsafe = append(unsafe, host)
+		}
+	}
+	return unprotected, unsafe
+}
+
+func isJSScriptType(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "module", "text/javascript", "application/javascript",
+		"text/ecmascript", "application/ecmascript":
+		return true
+	}
+	return false
+}
+
+// linkFetches reports whether a link rel actually fetches
+// its href (stylesheet/icon/preload family), as opposed to
+// dns-prefetch/preconnect/canonical hints and metadata.
+func linkFetches(rel string) bool {
+	for _, tok := range strings.Fields(strings.ToLower(rel)) {
+		switch tok {
+		case "stylesheet", "icon", "apple-touch-icon",
+			"apple-touch-icon-precomposed", "mask-icon",
+			"preload", "modulepreload", "manifest":
+			return true
 		}
 	}
 	return false
 }
 
+// srcsetRefs extracts candidate URLs from a srcset value.
+func srcsetRefs(srcset string) []string {
+	var refs []string
+	for _, candidate := range strings.Split(srcset, ",") {
+		fields := strings.Fields(candidate)
+		if len(fields) > 0 {
+			refs = append(refs, fields[0])
+		}
+	}
+	return refs
+}
+
+// isCrossOrigin compares canonical host, effective port
+// and scheme: an explicit default port or trailing dot is
+// the same origin, an https->http same-host load is not.
+func isCrossOrigin(page, resolved *url.URL) bool {
+	if canonicalHostname(page.Hostname()) != canonicalHostname(resolved.Hostname()) {
+		return true
+	}
+	if !strings.EqualFold(page.Scheme, resolved.Scheme) {
+		return true
+	}
+	return effectivePort(page) != effectivePort(resolved)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return strings.TrimLeft(p, "0")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
+// resolveRef resolves a subresource reference against the
+// document base when present, else the page.
+func resolveRef(page *url.URL, base, ref string) *url.URL {
+	if base != "" && cleanURLRef(ref) != "" {
+		if baseURL := resolve(page, base); baseURL != nil {
+			return resolve(baseURL, ref)
+		}
+	}
+	return resolve(page, ref)
+}
+
 // resolve parses a subresource reference against the
-// page URL.
+// page URL, with browser URL cleanup.
 func resolve(page *url.URL, src string) *url.URL {
-	if src == "" || strings.HasPrefix(strings.ToLower(src), "data:") {
+	src = cleanURLRef(src)
+	lower := strings.ToLower(src)
+	if src == "" || strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "blob:") ||
+		strings.HasPrefix(lower, "javascript:") ||
+		strings.HasPrefix(lower, "about:") {
 		return nil
 	}
 	ref, err := url.Parse(src)

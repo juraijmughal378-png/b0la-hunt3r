@@ -12,7 +12,9 @@ package soapguard
 // maxScanBytes.
 
 import (
+	"html"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -81,11 +83,22 @@ func nextTag(body string, start int) (tag, bool) {
 
 // declarationEnd returns the index just past the '>'
 // ending a <!...> declaration, or -1. A bracketed
-// internal subset may itself contain '>' characters.
+// internal subset may itself contain '>' characters;
+// quoted literals inside it may contain brackets.
 func declarationEnd(rest string) int {
 	depth := 0
+	var quote byte
 	for i := 2; i < len(rest); i++ {
-		switch rest[i] {
+		c := rest[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
 		case '[':
 			depth++
 		case ']':
@@ -145,7 +158,8 @@ func parseTag(body string, i int) (tag, bool) {
 // qualified name as scanned here (prefix colon included).
 func isNameByte(c byte) bool {
 	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
-		('0' <= c && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':'
+		('0' <= c && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':' ||
+		c >= 0x80 // XML names are unicode; UTF-8 bytes pass through
 }
 
 // localName strips a namespace prefix: soap:Envelope
@@ -188,6 +202,7 @@ func soapNamespace(attrs string) bool {
 func scanEnvelope(body string) envelopeScan {
 	body = capped(body)
 	var out envelopeScan
+	envelopeAttrs := ""
 	pos := 0
 	// Find the Envelope element. A prefixed *:Envelope
 	// counts; an unprefixed Envelope counts only with a
@@ -202,8 +217,11 @@ func scanEnvelope(body string) envelopeScan {
 		if t.closing || t.local != "Envelope" {
 			continue
 		}
-		if strings.Contains(t.name, ":") || soapNamespace(t.attrs) {
+		if soapNamespace(t.attrs) || conventionalSOAPPrefix(t.name) {
+			// A foreign-prefixed Envelope with no SOAP
+			// namespace is a business document, not SOAP.
 			out.envelope = true
+			envelopeAttrs = t.attrs
 			break
 		}
 	}
@@ -213,6 +231,7 @@ func scanEnvelope(body string) envelopeScan {
 	// inside Body is payload, not WS-Security, and never
 	// counts.
 	inHeader := 0
+	headerAttrs := ""
 	for {
 		t, ok := nextTag(body, pos)
 		if !ok {
@@ -224,12 +243,12 @@ func scanEnvelope(body string) envelopeScan {
 			case t.closing:
 				inHeader--
 			case !t.selfClosing:
-				if t.local == "Security" {
+				if isWSSecurity(t, envelopeAttrs+headerAttrs) {
 					out.hasSecurity = true
 				}
 				inHeader++
 			default:
-				if t.local == "Security" {
+				if isWSSecurity(t, envelopeAttrs+headerAttrs) {
 					out.hasSecurity = true
 				}
 			}
@@ -243,6 +262,7 @@ func scanEnvelope(body string) envelopeScan {
 		}
 		switch t.local {
 		case "Header":
+			headerAttrs = t.attrs
 			if !t.selfClosing {
 				inHeader = 1
 			}
@@ -259,24 +279,51 @@ func scanEnvelope(body string) envelopeScan {
 	}
 }
 
+// conventionalSOAPPrefix reports whether a qualified
+// Envelope name uses a conventional SOAP prefix. A custom
+// prefix counts only with a SOAP namespace declared.
+func conventionalSOAPPrefix(name string) bool {
+	i := strings.IndexByte(name, ':')
+	if i < 0 {
+		return false
+	}
+	switch strings.ToLower(name[:i]) {
+	case "soap", "env", "soapenv", "soap-env", "s", "soap12":
+		return true
+	}
+	return false
+}
+
+// isWSSecurity reports whether a header element is a
+// WS-Security Security element: the wsse prefix, or a
+// WS-Security namespace declared on the element or an
+// ancestor. A foreign Security element is payload.
+func isWSSecurity(t tag, ancestorAttrs string) bool {
+	if t.local != "Security" {
+		return false
+	}
+	if i := strings.IndexByte(t.name, ':'); i >= 0 &&
+		strings.EqualFold(t.name[:i], "wsse") {
+		return true
+	}
+	return strings.Contains(t.attrs+ancestorAttrs, "wssecurity")
+}
+
 // cleanOperation validates an element local name as a
-// recordable operation: plausible XML name shape, capped
-// length, and not token-shaped. Anything else records as
-// "" — an element name is the one body-derived string an
-// entry keeps, so it is kept on a short leash.
+// recordable operation: plausible XML name shape (unicode
+// letters allowed), capped length, and not token-shaped.
 func cleanOperation(name string) string {
 	if name == "" || len(name) > maxOperationBytes ||
 		models.IsTokenPathSegment(name) {
 		return ""
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		letter := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_'
+	for i, r := range name {
+		letter := unicode.IsLetter(r) || r == '_'
 		if i == 0 {
 			if !letter {
 				return ""
 			}
-		} else if !letter && !('0' <= c && c <= '9') && c != '-' && c != '.' {
+		} else if !letter && !unicode.IsDigit(r) && r != '-' && r != '.' {
 			return ""
 		}
 	}
@@ -349,11 +396,21 @@ func faultCategories(body string) []string {
 		if t.local != "faultstring" && t.local != "Text" {
 			continue
 		}
-		// Element text up to the next '<'.
-		end := strings.IndexByte(body[pos:], '<')
-		text := body[pos:]
-		if end >= 0 {
-			text = body[pos : pos+end]
+		// Element text up to the next '<', or a CDATA
+		// section's content. Entities are decoded before
+		// categorising; the text is never retained.
+		text := ""
+		if strings.HasPrefix(body[pos:], "<![CDATA[") {
+			if end := strings.Index(body[pos+9:], "]]>"); end >= 0 {
+				text = body[pos+9 : pos+9+end]
+			}
+		} else {
+			end := strings.IndexByte(body[pos:], '<')
+			text = body[pos:]
+			if end >= 0 {
+				text = body[pos : pos+end]
+			}
+			text = html.UnescapeString(text)
 		}
 		if cats := categoriseFaultText(text); len(cats) > 0 {
 			return cats

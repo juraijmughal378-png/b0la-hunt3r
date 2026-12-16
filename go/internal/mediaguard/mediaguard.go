@@ -33,7 +33,6 @@ package mediaguard
 import (
 	"fmt"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -157,69 +156,80 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-var (
-	mediaTagRe = regexp.MustCompile(`(?is)<(video|audio|source|track)\b([^>]*)>`)
-	srcRe      = regexp.MustCompile(`(?is)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	autoplayRe = regexp.MustCompile(`(?is)(?:^|\s)autoplay(?:\s|=|/|$)`)
-	mutedRe    = regexp.MustCompile(`(?is)(?:^|\s)muted(?:\s|=|/|$)`)
-)
-
-// scan inventories one body. add records one hit.
+// scan inventories one body. add records one hit. Only
+// real elements count: commented/template/quoted media
+// and data-src/title lookalikes are inert, duplicate
+// attributes keep the first value.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	for _, tag := range mediaTagRe.FindAllStringSubmatch(body, -1) {
-		kind := strings.ToLower(tag[1])
-		attrs := tag[2]
-		if (kind == "video" || kind == "audio") &&
-			autoplayRe.MatchString(attrs) && !mutedRe.MatchString(attrs) {
+	scanTags(body, func(tag htmlTag) {
+		kind := tag.name
+		if kind != "video" && kind != "audio" &&
+			kind != "source" && kind != "track" {
+			return
+		}
+		_, autoplay := tag.attrs["autoplay"]
+		_, muted := tag.attrs["muted"]
+		if (kind == "video" || kind == "audio") && autoplay && !muted {
 			add(VerdictAutoplayWithSound, false, kind+":autoplay-unmuted")
 		}
-		src, ok := srcValue(attrs)
+		src, ok := tag.attrs["src"]
 		if !ok || strings.TrimSpace(src) == "" {
-			continue
+			return
 		}
-		src = strings.TrimSpace(src)
+		src = cleanURLRef(src)
 		isHTTP := strings.HasPrefix(strings.ToLower(src), "http://")
 		if kind == "track" {
 			if isHTTP {
 				add(VerdictHTTPTrack, true, "track:http-source")
 			}
-			continue
+			return
 		}
 		if isHTTP && strings.EqualFold(page.Scheme, "https") {
 			add(VerdictHTTPMediaSource, true, kind+":http-source")
 		}
 		if host := srcHost(src); host != "" &&
-			!strings.EqualFold(host, page.Hostname()) {
+			host != canonicalHostname(page.Hostname()) {
 			add(VerdictCrossOriginMedia, false, kind+":cross-origin")
 		}
-	}
+	})
 }
 
 // srcValue returns the src attribute value (double,
 // single or unquoted) and whether it was present. The
 // value is used for classification only, never recorded.
 func srcValue(attrs string) (string, bool) {
-	m := srcRe.FindStringSubmatch(attrs)
-	if m == nil {
-		return "", false
-	}
-	for _, group := range m[1:] {
-		if group != "" {
-			return group, true
-		}
-	}
-	return "", true // present but empty: src=""
+	v, ok := tagAttrs(attrs)["src"]
+	return v, ok
 }
 
-// srcHost returns the host of an absolute or
+// tagAttrs parses a bare attribute list (or a whole tag)
+// into the exact attribute map: first duplicate wins,
+// values entity-decoded, lookalikes inside quoted values
+// inert.
+func tagAttrs(tag string) map[string]string {
+	i := 0
+	if strings.HasPrefix(tag, "<") {
+		i = 1
+		for i < len(tag) && (isASCIIAlnum(tag[i]) || tag[i] == '-') {
+			i++
+		}
+	}
+	attrs, _ := parseTagAttrs(tag+">", i)
+	if attrs == nil {
+		return map[string]string{}
+	}
+	return attrs
+}
+
+// srcHost returns the canonical host of an absolute or
 // protocol-relative src, or "" for relative, data: and
 // blob: sources. Classification only, never recorded.
 func srcHost(src string) string {
-	u, err := url.Parse(src)
+	u, err := url.Parse(cleanURLRef(src))
 	if err != nil {
 		return ""
 	}
-	return u.Hostname()
+	return canonicalHostname(u.Hostname())
 }
 
 // templateOf collapses ID-like path segments so the same

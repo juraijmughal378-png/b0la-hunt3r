@@ -256,11 +256,15 @@ func queryObservations(ex models.Exchange) []observation {
 		}
 	}
 	if u, err := url.Parse(ex.URL); err == nil {
-		collect(u.Query())
+		// Some stacks (Java servlet containers) also
+		// split pairs on ';', which url.ParseQuery drops.
+		if values, err := url.ParseQuery(strings.ReplaceAll(u.RawQuery, ";", "&")); err == nil {
+			collect(values)
+		}
 	}
 	if strings.Contains(ex.RequestBody, "=") &&
-		!strings.HasPrefix(strings.TrimSpace(ex.RequestBody), "{") {
-		if values, err := url.ParseQuery(ex.RequestBody); err == nil {
+		!strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff")), "{") {
+		if values, err := url.ParseQuery(strings.ReplaceAll(ex.RequestBody, ";", "&")); err == nil {
 			collect(values)
 		}
 	}
@@ -268,8 +272,12 @@ func queryObservations(ex models.Exchange) []observation {
 }
 
 // classifyName maps a raw parameter name to its base name
-// and type family: "id" scalar, "id[]" / "id[0]" array,
-// "id[name]" object, "id[$ne]" operator.
+// and type family: "id" scalar, "id[]"/"id[0]" array,
+// "id[name]" object, "id[$ne]" operator. Every bracket
+// group is judged, so a nested operator
+// ("id[foo][$ne]", "id[][$ne]") is still an operator and
+// an array of objects ("id[0][name]") is object structure.
+// Operator names are case-sensitive ($NE is a field).
 func classifyName(name string) (string, string) {
 	open := strings.Index(name, "[")
 	if open < 0 {
@@ -280,37 +288,63 @@ func classifyName(name string) (string, string) {
 		return "", ""
 	}
 	rest := name[open:]
-	// First bracket group decides the family.
-	end := strings.Index(rest, "]")
-	if end < 0 {
-		return base, "scalar"
+	family := "scalar" // unclosed bracket: not structure
+	for strings.HasPrefix(rest, "[") {
+		end := strings.Index(rest, "]")
+		if end < 0 {
+			break
+		}
+		inner := rest[1:end]
+		switch {
+		case operatorSubkeys[inner]:
+			return base, "operator"
+		case inner != "" && !isAllDigits(inner):
+			family = "object"
+		case family == "scalar":
+			family = "array"
+		}
+		rest = rest[end+1:]
 	}
-	inner := rest[1:end]
-	switch {
-	case inner == "" || isAllDigits(inner):
-		return base, "array"
-	case operatorSubkeys[strings.ToLower(inner)]:
-		return base, "operator"
-	default:
-		return base, "object"
-	}
+	return base, family
 }
 
 // jsonObservations reads top-level JSON body field type
 // families. Nested structure is hpp/injectmark territory;
 // the juggling question is the declared field's own type.
+// Duplicate keys are all read: parsers disagree on
+// first-vs-last, so {"id":"42","id":42} is multi-type.
 func jsonObservations(ex models.Exchange) []observation {
-	body := strings.TrimSpace(ex.RequestBody)
+	body := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(ex.RequestBody), "\ufeff"))
 	if !strings.HasPrefix(body, "{") {
 		return nil
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(body), &obj); err != nil {
+	dec := json.NewDecoder(strings.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return nil
 	}
 	var out []observation
-	for name, raw := range obj {
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		name, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil
+		}
 		out = append(out, observation{param: name, family: jsonFamily(raw)})
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	// Trailing junk after the object: not a JSON body.
+	if dec.More() {
+		return nil
 	}
 	return out
 }

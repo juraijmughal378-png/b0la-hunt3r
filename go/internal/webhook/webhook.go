@@ -98,6 +98,8 @@ var callbackParams = map[string]bool{
 	"callback": true, "callbackurl": true, "webhook": true,
 	"webhookurl": true, "notifyurl": true, "notificationurl": true,
 	"hookurl": true, "targeturl": true, "endpointurl": true,
+	"callbackuri": true, "webhookuri": true, "webhookendpoint": true,
+	"callbackendpoint": true, "notifyuri": true, "hookuri": true,
 	"deliveryurl": true, "postbackurl": true, "pingurl": true,
 	"eventurl": true, "subscriberurl": true,
 }
@@ -141,7 +143,20 @@ type Entry struct {
 // Detail explains the entry in one sentence. It is
 // value-free and states the header blind spot wherever
 // it matters.
+func foldControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func (e Entry) Detail() string {
+	e.Endpoint = foldControls(e.Endpoint)
+	for i := range e.Identities {
+		e.Identities[i] = foldControls(e.Identities[i])
+	}
 	where := fmt.Sprintf("%s %s", e.Method, e.Endpoint)
 	if e.Param != "" {
 		where += fmt.Sprintf(" field %q", e.Param)
@@ -200,7 +215,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = a
 		}
 		a.entry.Hits++
-		a.identities[identity] = true
+		if id := strings.TrimSpace(identity); id != "" {
+			// One identity, however spelled/padded.
+			if _, seen := a.identities[strings.ToLower(id)]; !seen {
+				a.identities[strings.ToLower(id)] = true
+				a.entry.Identities = append(a.entry.Identities, id)
+			}
+		}
 		a.statuses[status] = true
 		switch category {
 		case categoryMetadata:
@@ -236,13 +257,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Smallest name wins: params arrive in map
 			// order, so first-seen would be nondeterministic
 			// when several signature fields are present.
-			if signatureParams[norm] &&
+			if isSignatureName(norm) && (p.present || strings.TrimSpace(p.value) != "") &&
 				(signatureField == "" || p.name < signatureField) {
 				signatureField = p.name
 			}
 			if callbackParams[norm] {
+				// A callback field is a registration attempt
+				// even when its value names no classifiable
+				// host: never dress it as a receiver payload.
+				callbackSeen = true
 				if category, ok := classifyDestination(p.value); ok {
-					callbackSeen = true
 					record(method, endpoint, KindCallbackField, p.name, ex.IdentityLabel, ex.Status, category)
 				}
 			}
@@ -250,7 +274,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !webhookPath {
 			continue
 		}
-		isWrite := method == "POST" || method == "PUT" || method == "PATCH"
+		isWrite := method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
 		if isWrite {
 			// A receiver payload is a write with no callback
 			// registration field: the server is being told
@@ -270,7 +294,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						identities: map[string]bool{}, statuses: map[int]bool{}}
 					registrations[key] = r
 				}
-				r.identities[ex.IdentityLabel] = true
+				if id := strings.TrimSpace(ex.IdentityLabel); id != "" {
+					r.identities[strings.ToLower(id)] = true
+				}
 				r.statuses[ex.Status] = true
 				r.hits++
 			}
@@ -300,7 +326,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	out := []Entry{}
 	for _, a := range groups {
 		e := a.entry
-		e.Identities = sortedKeys(a.identities)
+		sort.Strings(e.Identities)
 		e.Statuses = sortedStatuses(a.statuses)
 		switch {
 		case a.metadata:
@@ -386,19 +412,34 @@ func isWebhookPath(rawURL string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(strings.ToLower(parsed.Path), "/") {
-		for _, word := range pathWords {
-			if seg == word {
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		// hook-receiver, my-hooks, hooks.json are webhook
+		// shaped; hookworm/shook (hook inside a word) are not.
+		for _, tok := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '-' || r == '_' || r == '.'
+		}) {
+			for _, word := range pathWords {
+				if tok == word {
+					return true
+				}
+			}
+			if strings.Contains(tok, "webhook") || strings.Contains(tok, "callback") {
 				return true
 			}
-		}
-		if strings.Contains(seg, "webhook") || strings.Contains(seg, "callback") {
-			return true
 		}
 	}
 	return false
 }
 
-type param struct{ name, value string }
+type param struct {
+	name, value string
+	present     bool // non-string, non-null JSON value
+}
 
 // requestParams reads query parameters plus body fields
 // (JSON string fields at any depth, form fields). Names
@@ -409,7 +450,7 @@ func requestParams(ex models.Exchange) []param {
 	if parsed, err := url.Parse(ex.URL); err == nil {
 		for name, values := range parsed.Query() {
 			for _, v := range values {
-				out = append(out, param{name, v})
+				out = append(out, param{name: name, value: v})
 			}
 		}
 	}
@@ -426,7 +467,7 @@ func requestParams(ex models.Exchange) []param {
 	if values, err := url.ParseQuery(body); err == nil {
 		for name, vs := range values {
 			for _, v := range vs {
-				out = append(out, param{name, v})
+				out = append(out, param{name: name, value: v})
 			}
 		}
 	}
@@ -441,12 +482,16 @@ func collectJSONParams(value any, depth int, out *[]param) {
 	case *jsonx.Object:
 		for _, key := range v.Keys {
 			child := v.Values[key]
-			if s, ok := child.(string); ok {
-				*out = append(*out, param{key, s})
-			} else {
+			switch c := child.(type) {
+			case string:
+				*out = append(*out, param{name: key, value: c})
+			case nil:
+				// A null signature field is no signature.
+				*out = append(*out, param{name: key})
+			default:
 				// A non-string signature field still counts
-				// as present; record the name with no value.
-				*out = append(*out, param{key, ""})
+				// as present (present flag, empty value).
+				*out = append(*out, param{name: key, present: true})
 			}
 			collectJSONParams(child, depth+1, out)
 		}
@@ -461,29 +506,55 @@ func collectJSONParams(value any, depth int, out *[]param) {
 // without keeping it. ok is false when the value is not
 // a URL/host at all.
 func classifyDestination(value string) (hostCategory, bool) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
+	// Browser URL cleanup: tab/LF/CR vanish, backslashes are
+	// slashes in special-scheme URLs.
+	trimmed := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(value))
+	if trimmed == "" || strings.Contains(trimmed, " ") {
 		return categoryNone, false
 	}
+	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
 	host := ""
 	if parsed, err := url.Parse(trimmed); err == nil && parsed.Host != "" {
 		host = parsed.Hostname()
-	} else if strings.HasPrefix(trimmed, "//") {
-		if parsed, err := url.Parse(trimmed); err == nil {
-			host = parsed.Hostname()
+	} else if !strings.Contains(trimmed, "://") {
+		// Bare host form: 169.254.169.254/latest, localhost:8080/hook.
+		// Require a dot, port, bracket or localhost so a bare
+		// word stays unclassifiable.
+		first := strings.SplitN(strings.TrimPrefix(trimmed, "//"), "/", 2)[0]
+		if strings.ContainsAny(first, ".:[") || strings.EqualFold(first, "localhost") {
+			if parsed, err := url.Parse("//" + strings.TrimPrefix(trimmed, "//")); err == nil {
+				host = parsed.Hostname()
+			}
 		}
 	}
 	if host == "" {
 		return categoryNone, false
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.TrimRight(strings.ToLower(host), ".")
+	if i := strings.Index(host, "%"); i >= 0 {
+		host = host[:i] // IPv6 zone
+	}
 	switch host {
-	case "169.254.169.254", "metadata.google.internal", "100.100.100.200":
+	case "169.254.169.254", "169.254.170.2", "metadata.google.internal",
+		"100.100.100.200", "fd00:ec2::254":
 		return categoryMetadata, true
 	case "localhost":
 		return categoryInternal, true
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if strings.HasSuffix(host, ".localhost") {
+		return categoryInternal, true
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		ip = parseAltIPv4(host)
+	}
+	if ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			switch v4.String() {
+			case "169.254.169.254", "169.254.170.2", "100.100.100.200":
+				return categoryMetadata, true
+			}
+		}
 		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 			ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
 			return categoryInternal, true
@@ -497,7 +568,68 @@ func classifyDestination(value string) (hostCategory, bool) {
 	return categoryExternal, true
 }
 
+// parseAltIPv4 reads inet_aton spellings a browser/server
+// resolver accepts: 127.1, 2130706433, 0x7f000001,
+// 0177.0.0.1. Returns nil for anything else.
+func parseAltIPv4(host string) net.IP {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil
+		}
+		base := 10
+		digits := part
+		switch {
+		case strings.HasPrefix(strings.ToLower(part), "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base, digits = 8, part[1:]
+		}
+		n, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return nil
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return nil
+		}
+	}
+	last := nums[len(nums)-1]
+	remaining := 4 - (len(nums) - 1)
+	if last >= uint64(1)<<(8*remaining) {
+		return nil
+	}
+	ip := make(net.IP, 4)
+	for i := 0; i < len(nums)-1; i++ {
+		ip[i] = byte(nums[i])
+	}
+	for i := 0; i < remaining; i++ {
+		ip[3-i] = byte(last >> (8 * i))
+	}
+	return ip
+}
+
+func isSignatureName(norm string) bool {
+	return signatureParams[norm] || strings.Contains(norm, "signature") ||
+		strings.Contains(norm, "hmac")
+}
+
 func normalise(name string) string {
+	// data[callback_url] / callback_url[] name callback_url.
+	if i := strings.Index(name, "["); i >= 0 {
+		inner := strings.TrimSuffix(name[i+1:], "]")
+		if inner != "" {
+			name = inner
+		} else {
+			name = name[:i]
+		}
+	}
 	lowered := strings.ToLower(name)
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
@@ -515,7 +647,17 @@ func endpointTemplate(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i] // matrix params (session ids) never recorded
+		}
+		if seg == "" {
+			continue
+		}
+		decoded := seg
+		if d, err := url.PathUnescape(seg); err == nil {
+			decoded = d
+		}
+		if numericRe.MatchString(decoded) || uuidRe.MatchString(decoded) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -523,7 +665,17 @@ func endpointTemplate(rawURL string) string {
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + endpoint
+		scheme := strings.ToLower(parsed.Scheme)
+		host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		if port := parsed.Port(); port != "" &&
+			!(scheme == "https" && port == "443") &&
+			!(scheme == "http" && port == "80") {
+			host += ":" + port
+		}
+		endpoint = scheme + "://" + host + endpoint
 	}
 	return endpoint
 }

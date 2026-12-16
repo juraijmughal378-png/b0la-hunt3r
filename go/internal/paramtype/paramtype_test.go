@@ -123,7 +123,7 @@ func TestClassifyName(t *testing.T) {
 		"id[0]":       {"id", "array"},
 		"id[name]":    {"id", "object"},
 		"id[$ne]":     {"id", "operator"},
-		"id[$NE]":     {"id", "operator"},
+		"id[$NE]":     {"id", "object"}, // wave 12: operators are case-sensitive
 		"a[b][c]":     {"a", "object"},
 		"[0]":         {"", ""},
 		"id[unclosed": {"id", "scalar"},

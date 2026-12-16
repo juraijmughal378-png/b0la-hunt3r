@@ -1,0 +1,322 @@
+package referrerleak
+
+import (
+	"html"
+	"strconv"
+	"strings"
+)
+
+// This file is the hardening-wave HTML surface shared in
+// shape with the other HTML guards: only real elements
+// are scanned. Comments, template content and the raw /
+// RCDATA content of script/style/textarea/title (and
+// friends) are inert, attribute names match exactly with
+// quoted values consumed whole and entity-decoded, the
+// first duplicate attribute wins, and a ">" inside a
+// quoted value does not truncate the tag.
+
+// htmlTag is one parsed start tag. Content carries the
+// raw text of script/style/textarea/title elements.
+type htmlTag struct {
+	name    string
+	attrs   map[string]string
+	content string
+}
+
+var rawTextElements = map[string]bool{
+	"script": true, "style": true, "textarea": true,
+	"title": true, "xmp": true, "iframe": true,
+	"noembed": true, "noframes": true,
+}
+
+// scanTags calls fn for every start tag outside comments
+// and template content, in document order.
+func scanTags(body string, fn func(htmlTag)) {
+	lower := asciiLower(body)
+	templateDepth := 0
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				return // unterminated comment: rest is inert
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			// <!doctype, <?pi, stray "<": bogus comment to ">".
+			if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
+				i += gt + 1
+			} else {
+				return
+			}
+			continue
+		}
+		name := lower[start:k]
+		attrs, end := parseTagAttrs(body, k)
+		if end < 0 {
+			return // unterminated tag
+		}
+		i = end
+		if closing {
+			if name == "template" && templateDepth > 0 {
+				templateDepth--
+			}
+			continue
+		}
+		if name == "plaintext" {
+			return
+		}
+		content := ""
+		if rawTextElements[name] {
+			close := rawTextClose(lower, name, i)
+			if close < 0 {
+				content = body[i:]
+				i = len(body)
+			} else {
+				content = body[i:close]
+				gt := strings.IndexByte(body[close:], '>')
+				if gt < 0 {
+					i = len(body)
+				} else {
+					i = close + gt + 1
+				}
+			}
+		}
+		if templateDepth > 0 {
+			if name == "template" {
+				templateDepth++
+			}
+			continue
+		}
+		if name == "template" {
+			templateDepth = 1
+			continue
+		}
+		fn(htmlTag{name: name, attrs: attrs, content: content})
+	}
+}
+
+// rawTextClose finds a real </name close tag (name
+// followed by whitespace, / or >) at or after from.
+func rawTextClose(lower, name string, from int) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
+}
+
+// parseTagAttrs parses attributes from just after a tag
+// name to the closing ">", returning the attribute map
+// (lower-cased exact names, first duplicate wins, values
+// entity-decoded) and the index just past ">", or -1 if
+// the tag never closes.
+func parseTagAttrs(s string, i int) (map[string]string, int) {
+	attrs := map[string]string{}
+	for i < len(s) {
+		for i < len(s) && (isHTMLSpace(s[i]) || s[i] == '/') {
+			i++
+		}
+		if i >= len(s) {
+			return nil, -1
+		}
+		if s[i] == '>' {
+			return attrs, i + 1
+		}
+		start := i
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' &&
+			s[i] != '/' && s[i] != '>' {
+			i++
+		}
+		name := asciiLower(s[start:i])
+		for i < len(s) && isHTMLSpace(s[i]) {
+			i++
+		}
+		value := ""
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && isHTMLSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				vstart := i
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				value = s[vstart:i]
+				if i < len(s) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '>' {
+					i++
+				}
+				value = s[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = html.UnescapeString(value)
+			}
+		}
+	}
+	return nil, -1
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
+// cleanURLRef applies WHATWG URL cleanup to a reference
+// against an http(s) base: leading/trailing C0 controls
+// and spaces strip, tab/LF/CR vanish anywhere, and
+// backslashes in the scheme/authority/path part (before
+// any ? or #) read as slashes for special schemes. NBSP
+// is not stripped.
+func cleanURLRef(raw string) string {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
+		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
+		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	if scheme := urlSchemeOf(raw); scheme != "" &&
+		scheme != "http" && scheme != "https" {
+		return raw // opaque scheme: backslashes are data
+	}
+	cut := len(raw)
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		cut = i
+	}
+	return strings.ReplaceAll(raw[:cut], `\`, "/") + raw[cut:]
+}
+
+// urlSchemeOf returns the lower-cased scheme of raw, or
+// "" for a relative reference.
+func urlSchemeOf(raw string) string {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ':' && i > 0 {
+			return strings.ToLower(raw[:i])
+		}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) {
+			return ""
+		}
+	}
+	return ""
+}
+
+// canonicalHostname folds a hostname the way WHATWG URL
+// parsing does for origin comparison: lower case, one
+// trailing dot dropped, and IPv4 spellings (127.1,
+// 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
+func canonicalHostname(host string) string {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if ip, ok := parseWHATWGIPv4(host); ok {
+		return ip
+	}
+	return host
+}
+
+func parseWHATWGIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	var addr uint32
+	for i := 0; i < len(nums)-1; i++ {
+		addr |= uint32(nums[i]) << (8 * (3 - i))
+	}
+	addr |= uint32(last)
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true // "0x" / "0" spell zero in WHATWG parsing
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices into the original stay valid on
+// unicode input (strings.ToLower can change byte length).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
