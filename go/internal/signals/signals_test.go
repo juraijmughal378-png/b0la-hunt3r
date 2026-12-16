@@ -209,3 +209,29 @@ func TestCollectIncludesAPIKeyLeakAndDeserial(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectIncludesGraphqlGlobalIDSignals(t *testing.T) {
+	// Same Relay global ID (User:42) served to both
+	// identities via a badly named variable: loud
+	// global_id_cross_served in the roll-up.
+	req := `{"query":"query($cursor: ID!) { node(id: $cursor) { id } }","variables":{"cursor":"VXNlcjo0Mg=="}}`
+	resp := `{"data":{"node":{"id":"VXNlcjo0Mg=="}}}`
+	mk := func(identity string) models.Exchange {
+		return models.Exchange{IdentityLabel: identity, Method: "POST",
+			URL: "http://127.0.0.1:4000/graphql", Status: 200,
+			RequestBody: req, ResponseBody: resp}
+	}
+	signals := Collect([]models.Exchange{mk("alice"), mk("bob")}, nil)
+	found := false
+	for _, s := range signals {
+		if s.Module == "graphql" && s.Verdict == "global_id_cross_served" && s.Loud {
+			found = true
+			if Remediation(s.Module, s.Verdict) == "" {
+				t.Fatalf("global-id signal without remediation: %+v", s)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("graphql global_id_cross_served loud signal missing: %+v", signals)
+	}
+}

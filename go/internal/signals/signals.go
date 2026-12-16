@@ -329,9 +329,10 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 	}
 	for _, e := range graphql.Analyze(exchanges) {
 		switch e.Verdict {
-		case graphql.VerdictCrossIDServed, graphql.VerdictIntrospectionServed:
+		case graphql.VerdictGlobalIDCrossServed, graphql.VerdictCrossIDServed, graphql.VerdictIntrospectionServed:
 			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), true)
-		case graphql.VerdictSensitiveServed, graphql.VerdictMutationMulti:
+		case graphql.VerdictTypeConfusion, graphql.VerdictNodeGlobalIDServed,
+			graphql.VerdictGlobalIDServed, graphql.VerdictSensitiveServed, graphql.VerdictMutationMulti:
 			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), false)
 		}
 	}

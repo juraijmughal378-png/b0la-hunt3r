@@ -84,7 +84,10 @@ func TestCoverageSchemeAndLoopbackMatrix(t *testing.T) {
 		{"http://app.localhost/alerts", false},
 		{"http://127.0.0.1/alerts", false},
 		{"http://[::1]/alerts", false},
-		{"http://127.0.0.2/alerts", true},
+		// Wave 8: browsers treat the whole 127/8 range as
+		// potentially trustworthy, so this is quiet (the
+		// earlier pin had it loud).
+		{"http://127.0.0.2/alerts", false},
 		{"http://localhost.evil.example.test/alerts", true},
 	}
 	for _, tc := range cases {

@@ -347,13 +347,57 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 // hasGuardHeader reports whether captured request
 // headers carry any replay/stale-read guard header.
+//
+// The name must match exactly (ASCII case aside): a
+// whitespace-padded name (" Idempotency-Key",
+// "Idempotency-Key ") is NOT a guard. Padding is not
+// valid in an HTTP field name (RFC 9110 field-line
+// grammar has no whitespace before the colon, and a
+// leading space is the obsolete line-folding shape), so
+// whether the server honoured such a header is exactly
+// what cannot be assumed — a strict server ignores or
+// rejects it, a lenient one trims it. This verdict is a
+// signal, so the uncertain shape stays loud
+// (no-idempotency-guard) rather than silently
+// suppressing it, the same stance smuggleguard takes
+// for padded framing names. That is deliberately
+// stricter than models.HasHeader, whose trimming suits
+// presence/value lookup in inventory modules; here the
+// padding itself is the evidence being judged.
 func hasGuardHeader(headers []models.HeaderRecord) bool {
-	for _, name := range guardHeaders {
-		if models.HasHeader(headers, name) {
-			return true
+	for _, h := range headers {
+		if !h.Present {
+			continue
+		}
+		for _, name := range guardHeaders {
+			if asciiEqualFold(h.Name, name) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// asciiEqualFold is exact-length ASCII case folding:
+// unicode fold lookalikes (e.g. the Kelvin sign for k)
+// are not the canonical header name.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if 'A' <= ca && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if 'A' <= cb && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // isRaceProne reports whether any path segment names a

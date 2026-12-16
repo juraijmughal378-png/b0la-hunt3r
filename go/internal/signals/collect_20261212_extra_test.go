@@ -134,7 +134,7 @@ func TestCollectParamTypeAndSRI(t *testing.T) {
 			ResponseBody: `<script src="https://cdn.example.net/lib.js"></script>`},
 		{IdentityLabel: "bob", Method: "GET", Status: 200,
 			URL:          "https://app.example.test/settings",
-			ResponseBody: `<script src="https://cdn.example.net/lib.js" integrity="sha384-x"></script>`},
+			ResponseBody: `<script src="https://cdn.example.net/lib.js" integrity="sha384-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v"></script>`},
 	}
 	got := Collect(exchanges, nil)
 	byModule := map[string][]Signal{}

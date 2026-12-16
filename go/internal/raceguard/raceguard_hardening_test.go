@@ -179,6 +179,13 @@ func TestHardeningGuardHeaderForms(t *testing.T) {
 			t.Errorf("guard header %q: verdict = %s, want surface", name, entry.Verdict)
 		}
 	}
+	// Whitespace-padded spellings are not guards: padding
+	// is invalid in a field name (leading space is the
+	// obsolete folding shape), so a strict server ignores
+	// the header and the loud verdict must stand — see
+	// hasGuardHeader. Pinning this guards against the
+	// trimming in models.HasHeader (wave-17 lookup
+	// semantics) silently suppressing the signal.
 	notGuards := []string{
 		"Idempotency", "X-Idempotency", "Idempotency-Key-Extra",
 		"If-None-Match", "If-Modified-Since", "If-Range",

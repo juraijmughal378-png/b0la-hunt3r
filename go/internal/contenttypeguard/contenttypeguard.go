@@ -148,7 +148,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if strings.TrimSpace(body) == "" {
+		if strings.Trim(body, " \t\r\n\f\v\ufeff") == "" {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -243,7 +243,9 @@ func declaredCategory(contentType string) string {
 	case mt == "application/pdf":
 		return "pdf"
 	case mt == "application/zip" || mt == "application/gzip" ||
-		mt == "application/x-tar":
+		mt == "application/x-gzip" || mt == "application/x-tar" ||
+		mt == "application/x-bzip2" || mt == "application/x-7z-compressed" ||
+		mt == "application/vnd.rar" || mt == "application/zstd":
 		return "archive"
 	case mt == "text/javascript" || mt == "application/javascript":
 		return "script"
@@ -259,70 +261,151 @@ func declaredCategory(contentType string) string {
 	}
 }
 
+// mediaTypeOf returns the lower-cased essence, or "" for
+// a value that is not a token/token media type at all.
 func mediaTypeOf(contentType string) string {
 	mt, _, _ := strings.Cut(contentType, ";")
-	return strings.ToLower(strings.TrimSpace(mt))
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	typ, subtype, ok := strings.Cut(mt, "/")
+	if !ok || !isMIMEToken(typ) || !isMIMEToken(subtype) {
+		return ""
+	}
+	return mt
+}
+
+func isMIMEToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '&', '^', '_', '.', '+', '-':
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func isTextType(contentType string) bool {
 	return strings.HasPrefix(mediaTypeOf(contentType), "text/")
 }
 
+// hasCharsetParam parses parameters as MIME parameters:
+// semicolons inside a quoted value do not split, single
+// quotes do not quote, and the first charset parameter
+// wins (a later one cannot rescue an empty first).
 func hasCharsetParam(contentType string) bool {
-	_, params, _ := strings.Cut(contentType, ";")
-	for _, p := range strings.Split(params, ";") {
+	_, params, ok := strings.Cut(contentType, ";")
+	if !ok {
+		return false
+	}
+	for _, p := range splitMIMEParams(params) {
 		name, value, ok := strings.Cut(p, "=")
-		if ok && strings.EqualFold(strings.TrimSpace(name), "charset") &&
-			strings.Trim(strings.TrimSpace(value), `"`) != "" {
-			return true
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+			continue
 		}
+		value = strings.TrimSpace(value)
+		if strings.HasPrefix(value, `"`) {
+			if len(value) < 2 || !strings.HasSuffix(value, `"`) {
+				return false
+			}
+			value = strings.TrimSpace(unescapeQuoted(value[1 : len(value)-1]))
+		} else if strings.ContainsAny(value, `"'`) {
+			return false
+		}
+		return value != ""
 	}
 	return false
 }
 
+func splitMIMEParams(params string) []string {
+	var parts []string
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(params); i++ {
+		switch params[i] {
+		case '\\':
+			if inQuotes {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case ';':
+			if !inQuotes {
+				parts = append(parts, params[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, params[start:])
+}
+
+func unescapeQuoted(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // sniffCategory classifies the body shape: html, svg,
-// json, xml, image, pdf, archive, text or binary.
+// json, xml, image, pdf, archive, text or binary. Tag
+// names need a real boundary (<htmlx> is not HTML),
+// leading comments/PIs/doctypes are stepped over, an
+// <html> inside an XML root stays XML, and UTF-16 HTML
+// (which a browser renders) shapes as HTML.
 func sniffCategory(body string) string {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if decoded, ok := decodeUTF16(body); ok {
+		body = decoded
+	}
+	trimmed := trimBOMSpace(body)
 	switch {
 	case strings.HasPrefix(trimmed, "\x89PNG"),
 		strings.HasPrefix(trimmed, "\xff\xd8\xff"),
-		strings.HasPrefix(trimmed, "GIF8"):
+		strings.HasPrefix(trimmed, "GIF8"),
+		isWebP(trimmed), isFTYPImage(trimmed),
+		strings.HasPrefix(trimmed, "\x00\x00\x01\x00"),
+		strings.HasPrefix(trimmed, "II*\x00"),
+		strings.HasPrefix(trimmed, "MM\x00*"):
 		return "image"
 	case strings.HasPrefix(trimmed, "%PDF-"):
 		return "pdf"
-	case strings.HasPrefix(trimmed, "PK\x03\x04"):
+	case strings.HasPrefix(trimmed, "PK\x03\x04"),
+		strings.HasPrefix(trimmed, "\x1f\x8b"),
+		strings.HasPrefix(trimmed, "BZh"),
+		strings.HasPrefix(trimmed, "\xfd7zXZ\x00"),
+		strings.HasPrefix(trimmed, "7z\xbc\xaf\x27\x1c"),
+		strings.HasPrefix(trimmed, "Rar!\x1a\x07"),
+		strings.HasPrefix(trimmed, "\x28\xb5\x2f\xfd"):
 		return "archive"
 	}
-	head := trimmed
-	if len(head) > 1024 {
-		head = head[:1024]
+	if shape, ok := sniffMarkup(trimmed); ok {
+		return shape
 	}
-	lower := strings.ToLower(head)
-	switch {
-	case strings.HasPrefix(lower, "<!doctype html"),
-		strings.HasPrefix(lower, "<html"),
-		strings.HasPrefix(lower, "<head"),
-		strings.HasPrefix(lower, "<body"),
-		strings.HasPrefix(lower, "<script"),
-		strings.Contains(lower, "<html ") || strings.Contains(lower, "<html>"),
-		hasHTMLTagPrefix(lower):
-		// Fragment bodies (a bare <form>, <a>, <iframe>…)
-		// are HTML too — calibration 2026-12-14 caught
-		// them sniffed as xml/text under text/html.
-		return "html"
-	case strings.HasPrefix(lower, "<svg") ||
-		(strings.HasPrefix(lower, "<?xml") && strings.Contains(lower, "<svg")):
-		return "svg"
-	case strings.HasPrefix(lower, "<?xml"):
-		return "xml"
-	case strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "["):
-		if json.Valid([]byte(trimmed)) || looksJSONish(trimmed) {
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		if json.Valid([]byte(trimmed)) {
+			return "json"
+		}
+		// A truncated (scan-capped) JSON body shapes as
+		// JSON; a closed opener with trailing garbage
+		// does not.
+		if looksJSONish(trimmed) && !jsonClosesEarly(trimmed) &&
+			!strings.HasSuffix(trimmed, "}") &&
+			!strings.HasSuffix(trimmed, "]") {
 			return "json"
 		}
 		return "text"
-	case strings.HasPrefix(lower, "<"):
-		return "xml"
+	}
+	if json.Valid([]byte(trimmed)) {
+		return "json" // scalar: 123, "ok", true, null
 	}
 	if !utf8.ValidString(trimmed) || hasControlBytes(trimmed) {
 		return "binary"
@@ -330,17 +413,179 @@ func sniffCategory(body string) string {
 	return "text"
 }
 
-// hasHTMLTagPrefix reports whether the body opens with a
-// known HTML element tag (fragment shape).
-func hasHTMLTagPrefix(lower string) bool {
-	for _, tag := range []string{"<form", "<a ", "<a>", "<iframe",
-		"<div", "<span", "<p>", "<p ", "<table", "<ul", "<ol",
-		"<input", "<button", "<img", "<link", "<meta", "<title",
-		"<h1", "<h2", "<h3", "<section", "<article", "<nav",
-		"<header", "<footer", "<main", "<label", "<select",
-		"<textarea", "<video", "<audio", "<canvas", "<base"} {
-		if strings.HasPrefix(lower, tag) {
-			return true
+func trimBOMSpace(s string) string {
+	for {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
+		if trimmed == s {
+			return s
+		}
+		s = trimmed
+	}
+}
+
+func isWebP(s string) bool {
+	return len(s) >= 12 && s[:4] == "RIFF" && s[8:12] == "WEBP"
+}
+
+func isFTYPImage(s string) bool {
+	if len(s) < 12 || s[4:8] != "ftyp" {
+		return false
+	}
+	switch s[8:12] {
+	case "avif", "avis", "heic", "heix", "hevc", "mif1", "mif2":
+		return true
+	}
+	return false
+}
+
+// decodeUTF16 converts a UTF-16 body head (BOM or the
+// <\0 pattern) to text so markup sniffing sees it.
+func decodeUTF16(body string) (string, bool) {
+	var littleEndian bool
+	switch {
+	case strings.HasPrefix(body, "\xff\xfe"):
+		littleEndian, body = true, body[2:]
+	case strings.HasPrefix(body, "\xfe\xff"):
+		body = body[2:]
+	case len(body) >= 4 && body[0] == '<' && body[1] == 0 && body[3] == 0:
+		littleEndian = true
+	case len(body) >= 4 && body[0] == 0 && body[1] == '<' && body[2] == 0:
+	default:
+		return "", false
+	}
+	if len(body) > 4096 {
+		body = body[:4096]
+	}
+	var b strings.Builder
+	for i := 0; i+1 < len(body); i += 2 {
+		var unit uint16
+		if littleEndian {
+			unit = uint16(body[i]) | uint16(body[i+1])<<8
+		} else {
+			unit = uint16(body[i])<<8 | uint16(body[i+1])
+		}
+		if unit >= 0xD800 && unit <= 0xDFFF {
+			continue
+		}
+		b.WriteRune(rune(unit))
+	}
+	return b.String(), true
+}
+
+// sniffMarkup classifies a body that opens with markup,
+// stepping over comments, processing instructions and
+// doctypes to the root/fragment tag.
+func sniffMarkup(s string) (string, bool) {
+	for {
+		s = trimBOMSpace(s)
+		lower := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(lower, "<!--"):
+			end := strings.Index(s[4:], "-->")
+			if end < 0 {
+				return "text", true
+			}
+			s = s[4+end+3:]
+		case strings.HasPrefix(lower, "<?"):
+			end := strings.Index(s[2:], "?>")
+			if end < 0 {
+				return "xml", true
+			}
+			s = s[2+end+2:]
+		case strings.HasPrefix(lower, "<!doctype") &&
+			len(s) > 9 && isMarkupSpace(s[9]):
+			end := strings.IndexByte(s, '>')
+			if end < 0 {
+				return "xml", true
+			}
+			fields := strings.Fields(lower[:end])
+			if len(fields) >= 2 && fields[1] == "html" {
+				return "html", true
+			}
+			s = s[end+1:]
+		default:
+			goto root
+		}
+	}
+root:
+	if !strings.HasPrefix(s, "<") {
+		return "", false
+	}
+	rest := s[1:]
+	rest = strings.TrimPrefix(rest, "/")
+	end := 0
+	for end < len(rest) && (rest[end] >= 'a' && rest[end] <= 'z' ||
+		rest[end] >= 'A' && rest[end] <= 'Z' ||
+		rest[end] >= '0' && rest[end] <= '9' || rest[end] == '-') {
+		end++
+	}
+	if end == 0 {
+		return "", false // "< 3" is text, not markup
+	}
+	name := strings.ToLower(rest[:end])
+	if name == "svg" {
+		return "svg", true
+	}
+	if htmlTags[name] {
+		return "html", true
+	}
+	return "xml", true
+}
+
+func isMarkupSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// htmlTags are element names whose fragment shape is
+// HTML (a bare <form>, <a>, <iframe>… — calibration
+// 2026-12-14 caught fragments sniffed as xml/text).
+var htmlTags = map[string]bool{
+	"html": true, "head": true, "body": true, "script": true,
+	"style": true, "title": true, "meta": true, "link": true,
+	"base": true, "form": true, "input": true, "button": true,
+	"select": true, "textarea": true, "label": true,
+	"fieldset": true, "legend": true, "output": true,
+	"a": true, "img": true, "iframe": true, "video": true,
+	"audio": true, "source": true, "picture": true,
+	"canvas": true, "map": true, "area": true, "object": true,
+	"embed": true, "div": true, "span": true, "p": true,
+	"table": true, "ul": true, "ol": true, "li": true,
+	"h1": true, "h2": true, "h3": true, "h4": true,
+	"h5": true, "h6": true, "section": true, "article": true,
+	"nav": true, "header": true, "footer": true, "main": true,
+	"aside": true, "figure": true, "figcaption": true,
+	"blockquote": true, "pre": true, "code": true,
+	"details": true, "summary": true, "dialog": true,
+	"template": true, "slot": true, "hr": true, "br": true,
+	"strong": true, "em": true, "small": true, "sub": true,
+	"sup": true, "mark": true, "abbr": true, "cite": true,
+	"q": true, "time": true, "data": true, "address": true,
+	"progress": true, "meter": true, "search": true,
+	"menu": true, "dl": true, "dt": true, "dd": true,
+}
+
+// jsonClosesEarly reports whether the opening bracket
+// balances before the end of the body — trailing garbage
+// after a complete value, not truncation.
+func jsonClosesEarly(s string) bool {
+	depth := 0
+	inString := false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case inString && s[i] == '\\':
+			i++
+		case s[i] == '"':
+			inString = !inString
+		case !inString && (s[i] == '{' || s[i] == '['):
+			depth++
+		case !inString && (s[i] == '}' || s[i] == ']'):
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(s[i+1:]) != ""
+			}
+			if depth < 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -359,7 +604,7 @@ func looksJSONish(s string) bool {
 
 func hasControlBytes(s string) bool {
 	for i := 0; i < len(s) && i < 512; i++ {
-		if s[i] < 0x09 || (s[i] > 0x0d && s[i] < 0x20) {
+		if s[i] < 0x09 || (s[i] > 0x0d && s[i] < 0x20) || s[i] == 0x7f {
 			return true
 		}
 	}

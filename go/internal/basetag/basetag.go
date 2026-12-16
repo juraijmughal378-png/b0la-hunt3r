@@ -30,6 +30,7 @@ package basetag
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -47,7 +48,8 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var baseRe = regexp.MustCompile(`(?is)<base\b[^>]*>`)
+// Quote-aware: a quoted attribute value may contain '>'.
+var baseRe = regexp.MustCompile(`(?is)<base\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 
 // Entry is one aggregated basetag signal. Shapes carries
 // "base:cross-origin" style shapes only — never base URLs
@@ -119,6 +121,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "<base") {
 			continue
 		}
@@ -129,9 +132,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 
 		for _, tag := range baseRe.FindAllString(body, -1) {
-			href := strings.TrimSpace(attrValue(tag, "href"))
-			if href == "" {
+			href, present := parseAttrs(tag)["href"]
+			if !present {
 				continue // target-only base: does not re-root
+			}
+			href = strings.TrimSpace(href)
+			if href == "" {
+				break // first href wins, even empty
 			}
 			_, cross, downgrade, ok := classify(page, href)
 			if !ok {
@@ -190,12 +197,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // no authority, so it can only re-root within the page's
 // own origin.
 func isRelativeRef(href string) bool {
-	u, err := url.Parse(href)
+	u, err := url.Parse(normalizeRef(href))
 	return err == nil && u.Scheme == "" && u.Host == ""
 }
 
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
-	u, err := url.Parse(strings.TrimSpace(ref))
+	u, err := url.Parse(normalizeRef(ref))
 	if err != nil {
 		return nil, false, false, false
 	}
@@ -206,25 +213,112 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, o
 	if resolved.Host == "" {
 		return nil, false, false, false
 	}
-	cross = !strings.EqualFold(resolved.Host, page.Host)
+	cross = !sameHostPort(page, resolved)
 	downgrade = strings.EqualFold(page.Scheme, "https") &&
 		strings.EqualFold(resolved.Scheme, "http")
 	return resolved, cross, downgrade, true
 }
 
 func attrValue(tag, name string) string {
-	re := regexp.MustCompile(`(?is)\b` + regexp.QuoteMeta(name) +
-		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return ""
+	return parseAttrs(tag)[name]
+}
+
+// sameHostPort reports whether two URLs share a host once
+// default ports (https :443, http :80, leading zeros
+// included) are folded away: https://h and https://h:443
+// are the same origin, not a cross-origin base.
+func sameHostPort(a, b *url.URL) bool {
+	return strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		normalizedPort(a) == normalizedPort(b)
+}
+
+func normalizedPort(u *url.URL) string {
+	port := strings.TrimLeft(u.Port(), "0")
+	if u.Port() != "" && port == "" {
+		port = "0"
 	}
-	for _, v := range m[1:] {
-		if v != "" {
-			return v
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if port == "" || port == "443" {
+			return ""
+		}
+	case "http":
+		if port == "" || port == "80" {
+			return ""
 		}
 	}
-	return ""
+	return port
+}
+
+// attrRe matches one attribute: exact name (data-href and
+// friends never pose as href), then a double-quoted,
+// single-quoted or unquoted value, or no value at all.
+// Anchoring to start/whitespace/solidus and consuming
+// quoted values whole keeps attribute lookalikes inside a
+// quoted title inert (hardening 2026-12-16).
+var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
+
+// parseAttrs returns a tag's attributes, first occurrence
+// winning as in HTML parsing, values entity-decoded as
+// browsers decode them before use.
+func parseAttrs(tag string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
+		name := strings.ToLower(m[1])
+		if _, dup := attrs[name]; dup {
+			continue
+		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		if value == "" {
+			value = m[4]
+		}
+		attrs[name] = html.UnescapeString(value)
+	}
+	return attrs
+}
+
+// stripHTMLComments removes <!-- ... --> spans (an
+// unterminated comment swallows the rest, as in a browser)
+// so commented-out markup is not inventoried as served.
+func stripHTMLComments(body string) string {
+	for {
+		start := strings.Index(body, "<!--")
+		if start < 0 {
+			return body
+		}
+		end := strings.Index(body[start+4:], "-->")
+		if end < 0 {
+			return body[:start]
+		}
+		body = body[:start] + body[start+4+end+3:]
+	}
+}
+
+// normalizeRef applies the URL cleanups browsers perform
+// before parsing: tab/LF/CR removed everywhere, leading
+// and trailing C0 controls/space trimmed, and backslashes
+// read as slashes in special-scheme and protocol-relative
+// references (https:\\host, \\host).
+func normalizeRef(ref string) string {
+	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	lower := strings.ToLower(ref)
+	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		special = true
+		ref = "//" + ref[2:]
+	}
+	if special {
+		head, tail := ref, ""
+		if i := strings.IndexAny(ref, "?#"); i >= 0 {
+			head, tail = ref[:i], ref[i:]
+		}
+		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return ref
 }
 
 // templateOf collapses ID-like path segments so the same

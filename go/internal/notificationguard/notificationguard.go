@@ -107,9 +107,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "notification") {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -161,30 +158,53 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // apiPatterns maps each Notification call shape to its
-// quiet verdict and category shape. The window. prefix
-// is optional; a bare Notification.permission read is
-// not a prompt or a show and is not inventoried.
+// quiet verdict and category shape. Identifiers are
+// case-sensitive; the Notification object may be bare or on
+// a global object (window/self/globalThis/top/parent), in
+// dot, bracket or optional-chain notation. A bare
+// Notification.permission read is not a prompt or a show
+// and is not inventoried. Matches preceded by a member dot
+// or $ (foo.Notification, $Notification) are other objects
+// and are filtered in scan.
+const globalObject = `(?:window|self|globalThis|top|parent)`
+
+func memberOf(name string) string {
+	return `(?:\s*(?:\?\.|\.)\s*` + name +
+		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
+}
+
 var apiPatterns = []struct {
 	re      *regexp.Regexp
 	verdict string
 	shape   string
+	// anyReceiver: showNotification's receiver is whatever
+	// registration object the page holds, so the member
+	// filter does not apply to it.
+	anyReceiver bool
 }{
-	{regexp.MustCompile(`(?:\bwindow\s*\.\s*)?\bNotification\s*\.\s*requestPermission\s*\(`),
-		VerdictRequestPermission, "Notification:requestPermission"},
-	{regexp.MustCompile(`\bnew\s+(?:window\s*\.\s*)?Notification\s*\(`),
-		VerdictShow, "Notification:construct"},
-	{regexp.MustCompile(`\.\s*showNotification\s*\(`),
-		VerdictShow, "service-worker:showNotification"},
+	{regexp.MustCompile(`(?:\b` + globalObject + memberOf("Notification") +
+		`|\bNotification)` + memberOf("requestPermission") +
+		`\s*(?:\?\.\s*)?\(`),
+		VerdictRequestPermission, "Notification:requestPermission", false},
+	{regexp.MustCompile(`\bnew\s+(?:` + globalObject + memberOf("Notification") +
+		`|\bNotification)\s*\(`),
+		VerdictShow, "Notification:construct", false},
+	{regexp.MustCompile(memberOf("showNotification") + `\s*(?:\?\.\s*)?\(`),
+		VerdictShow, "service-worker:showNotification", true},
 }
 
 // scan inventories one body. add records one hit. On an
 // insecure page every shape is loud instead of quiet —
 // one judgement per call, shape preserved.
-func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	body := codeView(rawBody)
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
 	for _, pattern := range apiPatterns {
-		for range pattern.re.FindAllString(body, -1) {
+		for _, m := range pattern.re.FindAllStringIndex(body, -1) {
+			if !pattern.anyReceiver && precededByMember(body, m[0]) {
+				continue
+			}
 			if insecure {
 				add(VerdictInsecureContext, true, pattern.shape)
 			} else {
@@ -195,11 +215,11 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 }
 
 // isLoopbackHost reports whether the host is one
-// browsers treat as a secure context even over http.
+// browsers treat as a secure context even over http:
+// localhost and subdomains, the whole 127/8 range in any
+// WHATWG spelling, and ::1.
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	return isLoopbackCanonical(host)
 }
 
 // templateOf collapses ID-like path segments so the same

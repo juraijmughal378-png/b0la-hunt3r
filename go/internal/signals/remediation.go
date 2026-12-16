@@ -71,6 +71,10 @@ func Remediation(module, verdict string) string {
 	case "grants":
 		return "re-validate standing grants on every use and revoke them server-side when access is withdrawn; a grant must not outlive its revocation"
 	case "graphql":
+		if verdict == "global_id_type_confusion_observed" || verdict == "node_global_id_served" ||
+			verdict == "global_id_cross_served" || verdict == "global_id_served" {
+			return "decode Relay global IDs server-side, allowlist the types each caller may resolve, and enforce ownership for the resolved type+object inside the node resolver/data layer — never trust the encoded string"
+		}
 		if verdict == "introspection_served" {
 			return "disable GraphQL introspection outside development or gate it behind an admin role"
 		}
