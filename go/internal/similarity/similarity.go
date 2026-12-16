@@ -1,0 +1,300 @@
+// Package similarity is the Autorize-equivalent
+// similarity baseline (reimplementation — not Autorize,
+// not Burp): the comparison half of the Week 6 benchmark
+// protocol (2026-12-16), frozen before any scoring run.
+//
+// It reproduces the verdict *shape* documented in
+// docs/autorize-study.md — replay the owner's request
+// under another session, compare status and response
+// length/body similarity, and flag "Bypassed!" /
+// "Not bypassed" / "Is enforced??" — with thresholds
+// that are ours, pre-registered in the protocol (§5):
+//
+//   - "Bypassed!" when the cross-identity status is 2xx,
+//     in the same status class as the owner's, and the
+//     normalised-body token-Jaccard similarity is
+//     >= 0.85;
+//   - "Not bypassed" when the cross-identity status is
+//     401/403/404, the cross body matches the frozen
+//     enforcement-detector pattern list (and the owner's
+//     does not), or similarity is < 0.50;
+//   - "Is enforced??" otherwise.
+//
+// These numbers are not Autorize's internal comparison
+// and must never be attributed to it. The baseline has
+// no ownership model, no canary, and no proof: a flag
+// here is a triage candidate for a human, exactly as in
+// Autorize's workflow. It exists so the deterministic
+// oracle can be measured against the incumbent approach
+// on identical cases (internal/verdictbench) instead of
+// against a straw man: bodies are normalised with the
+// same differ normaliser the rest of the tool uses
+// (timestamps, tokens and nonces masked), so dynamic
+// content alone does not manufacture baseline errors.
+//
+// Pure and offline: inputs are status/body pairs, no
+// network I/O, inputs never mutated, and no body text is
+// retained in the result.
+package similarity
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
+)
+
+// Verdict is one baseline flag, spelled as Autorize
+// spells its three states so benchmark tables compare
+// like with like.
+type Verdict string
+
+const (
+	Bypassed        Verdict = "Bypassed!"
+	NotBypassed     Verdict = "Not bypassed"
+	EnforcedUnknown Verdict = "Is enforced??"
+)
+
+// Response is one captured response: the owner's own
+// (baseline) or the cross-identity replay.
+type Response struct {
+	Status int
+	Body   string
+}
+
+// Config is the frozen baseline configuration. The zero
+// value is not usable; use DefaultConfig and vary the
+// thresholds only for the protocol's sensitivity rows.
+type Config struct {
+	// BypassThreshold is the minimum normalised-body
+	// token-Jaccard similarity for "Bypassed!".
+	BypassThreshold float64
+	// NotBypassedThreshold is the similarity below
+	// which the verdict is "Not bypassed".
+	NotBypassedThreshold float64
+	// DenyPatterns is the enforcement-detector
+	// equivalent: case-insensitive substrings that mark
+	// a cross-identity body as an enforcement/login
+	// response. Frozen before scoring; tuning it after
+	// seeing results invalidates a benchmark run.
+	DenyPatterns []string
+}
+
+// DefaultConfig returns the protocol-frozen baseline:
+// 0.85 / 0.50 thresholds and the deny-pattern list
+// authored from the lab response shapes known before
+// this baseline existed (generic login/forbidden pages
+// plus Juice Shop's anti-IDOR refusal text).
+func DefaultConfig() Config {
+	return Config{
+		BypassThreshold:      0.85,
+		NotBypassedThreshold: 0.50,
+		DenyPatterns: []string{
+			"access denied",
+			"authentication required",
+			"forbidden",
+			"login",
+			"malicious activity",
+			"please sign in",
+			"unauthorized",
+		},
+	}
+}
+
+// Validate reports whether cfg is a usable frozen
+// configuration: thresholds in (0, 1] with the
+// not-bypassed threshold strictly below the bypass
+// threshold, and no empty deny pattern (an empty pattern
+// would match every body).
+func (cfg Config) Validate() error {
+	if math.IsNaN(cfg.BypassThreshold) || math.IsNaN(cfg.NotBypassedThreshold) {
+		return errors.New("thresholds must not be NaN")
+	}
+	if cfg.BypassThreshold <= 0 || cfg.BypassThreshold > 1 {
+		return fmt.Errorf("bypass threshold must be in (0, 1], got %v", cfg.BypassThreshold)
+	}
+	if cfg.NotBypassedThreshold <= 0 || cfg.NotBypassedThreshold > 1 {
+		return fmt.Errorf("not-bypassed threshold must be in (0, 1], got %v", cfg.NotBypassedThreshold)
+	}
+	if cfg.NotBypassedThreshold >= cfg.BypassThreshold {
+		return errors.New("not-bypassed threshold must be below the bypass threshold")
+	}
+	for _, p := range cfg.DenyPatterns {
+		if strings.TrimSpace(p) == "" {
+			return errors.New("deny pattern must not be empty")
+		}
+	}
+	return nil
+}
+
+// Result is one baseline verdict with the measurements
+// behind it. It carries no body text.
+type Result struct {
+	Verdict     Verdict
+	Similarity  float64 // normalised-body token Jaccard, 0..1
+	LengthRatio float64 // min/max normalised body length, 0..1
+	OwnerStatus int
+	CrossStatus int
+	Reason      string
+}
+
+// Flagged reports whether the verdict needs human
+// triage under the protocol's primary analysis:
+// "Bypassed!" and "Is enforced??" both cost operator
+// time, so both count as flags.
+func (r Result) Flagged() bool {
+	return r.Verdict == Bypassed || r.Verdict == EnforcedUnknown
+}
+
+// Flagger is a validated baseline configuration.
+type Flagger struct {
+	cfg Config
+}
+
+// New validates cfg and returns a Flagger. The deny
+// patterns are copied so later caller mutation cannot
+// retune a frozen baseline mid-run.
+func New(cfg Config) (Flagger, error) {
+	if err := cfg.Validate(); err != nil {
+		return Flagger{}, err
+	}
+	patterns := make([]string, len(cfg.DenyPatterns))
+	for i, p := range cfg.DenyPatterns {
+		patterns[i] = strings.TrimSpace(p)
+	}
+	cfg.DenyPatterns = patterns
+	return Flagger{cfg: cfg}, nil
+}
+
+// Config returns the flagger's frozen configuration.
+func (f Flagger) Config() Config {
+	cfg := f.cfg
+	cfg.DenyPatterns = append([]string(nil), cfg.DenyPatterns...)
+	return cfg
+}
+
+// Flag compares the cross-identity response against the
+// owner's and returns the baseline verdict.
+func (f Flagger) Flag(owner, cross Response) Result {
+	ownerNorm := differ.NormalizeBody(owner.Body)
+	crossNorm := differ.NormalizeBody(cross.Body)
+	sim := Jaccard(Tokens(ownerNorm), Tokens(crossNorm))
+	r := Result{
+		Similarity:  sim,
+		LengthRatio: lengthRatio(ownerNorm, crossNorm),
+		OwnerStatus: owner.Status,
+		CrossStatus: cross.Status,
+	}
+	if err := f.cfg.Validate(); err != nil {
+		// A zero-value Flagger (never passed through New) must
+		// not bypass on threshold 0: it cannot judge.
+		r.Verdict = EnforcedUnknown
+		r.Reason = "invalid baseline configuration: " + err.Error()
+		return r
+	}
+	switch {
+	case cross.Status == 401 || cross.Status == 403 || cross.Status == 404:
+		r.Verdict = NotBypassed
+		r.Reason = fmt.Sprintf("cross-identity status %d is a refusal status", cross.Status)
+	case f.denyMatch(cross.Body) && !f.denyMatch(owner.Body):
+		r.Verdict = NotBypassed
+		r.Reason = "cross-identity body matches the enforcement-detector patterns and the owner's does not"
+	case cross.Status >= 200 && cross.Status < 300 &&
+		statusClass(cross.Status) == statusClass(owner.Status) &&
+		sim >= f.cfg.BypassThreshold:
+		r.Verdict = Bypassed
+		r.Reason = fmt.Sprintf("cross-identity status %d matches the owner's class and normalised-body similarity %.3f >= %.2f",
+			cross.Status, sim, f.cfg.BypassThreshold)
+	case sim < f.cfg.NotBypassedThreshold:
+		r.Verdict = NotBypassed
+		r.Reason = fmt.Sprintf("normalised-body similarity %.3f < %.2f", sim, f.cfg.NotBypassedThreshold)
+	default:
+		r.Verdict = EnforcedUnknown
+		r.Reason = fmt.Sprintf("cross-identity status %d, normalised-body similarity %.3f: neither clearly bypassed nor clearly enforced",
+			cross.Status, sim)
+	}
+	return r
+}
+
+// Flag is Flag with DefaultConfig, for callers that do
+// not vary the frozen baseline.
+func Flag(owner, cross Response) Result {
+	f, _ := New(DefaultConfig()) // DefaultConfig is valid by construction.
+	return f.Flag(owner, cross)
+}
+
+func (f Flagger) denyMatch(body string) bool {
+	lower := strings.ToLower(body)
+	for _, p := range f.cfg.DenyPatterns {
+		if strings.Contains(lower, strings.ToLower(p)) {
+			return true
+		}
+	}
+	return false
+}
+
+func statusClass(status int) int {
+	return status / 100
+}
+
+func lengthRatio(a, b string) float64 {
+	la, lb := utf8.RuneCountInString(a), utf8.RuneCountInString(b)
+	if la == 0 && lb == 0 {
+		return 1
+	}
+	if la > lb {
+		la, lb = lb, la
+	}
+	return float64(la) / float64(lb)
+}
+
+// Tokens splits a normalised body into its lowercase
+// alphanumeric token set. JSON keys, string values and
+// numbers all become tokens; punctuation and case carry
+// no weight, matching a length/body-similarity
+// comparison rather than a structural diff.
+func Tokens(normalisedBody string) map[string]bool {
+	tokens := map[string]bool{}
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens[cur.String()] = true
+			cur.Reset()
+		}
+	}
+	for _, c := range strings.ToLower(normalisedBody) {
+		// Unicode letters/digits are tokens too: an ASCII-only
+		// rule tokenises two different non-ASCII bodies to two
+		// empty sets and scores them identical (similarity 1).
+		if unicode.IsLetter(c) || unicode.IsDigit(c) {
+			cur.WriteRune(c)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// Jaccard returns |a∩b| / |a∪b|. Two empty token sets
+// are identical (1): two empty 2xx bodies look exactly
+// alike to a similarity flagger, which is itself one of
+// the shapes the benchmark measures. One empty set
+// against a non-empty set is 0.
+func Jaccard(a, b map[string]bool) float64 {
+	if len(a) == 0 && len(b) == 0 {
+		return 1
+	}
+	inter := 0
+	for tok := range a {
+		if b[tok] {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	return float64(inter) / float64(union)
+}

@@ -33,6 +33,7 @@ package iframesandbox
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -54,8 +55,7 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	iframeRe  = regexp.MustCompile(`(?is)<iframe\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
-	sandboxRe = regexp.MustCompile(`(?is)(?:^|\s)sandbox(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+)))?`)
+	iframeRe = regexp.MustCompile(`(?is)<iframe\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
 )
 
 // Entry is one aggregated iframesandbox signal. Shapes
@@ -141,6 +141,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "<iframe") {
 			continue
 		}
@@ -150,7 +151,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			escape := hasSandbox && tokens["allow-scripts"] &&
 				tokens["allow-same-origin"]
 			sandboxClass := sandboxClassOf(tokens, hasSandbox)
-			if _, hasSrcdoc := attrValue(tag, "srcdoc"); hasSrcdoc {
+			if _, hasSrcdoc := parseAttrs(tag)["srcdoc"]; hasSrcdoc {
 				shape := "srcdoc:" + sandboxClass
 				if escape {
 					add(ex, template, VerdictEscapeCombo, true, shape)
@@ -159,12 +160,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				continue
 			}
-			src, ok := attrValue(tag, "src")
+			src, ok := parseAttrs(tag)["src"]
 			if !ok || strings.TrimSpace(src) == "" {
 				continue // about:blank-equivalent, no origin
 			}
-			src = strings.TrimSpace(src)
-			ref, err := url.Parse(src)
+			ref, err := url.Parse(normalizeRef(src))
 			if err != nil {
 				continue
 			}
@@ -231,22 +231,29 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 func sandboxTokens(tag string) (map[string]bool, bool) {
-	m := sandboxRe.FindStringSubmatch(tag)
-	if m == nil {
+	value, ok := parseAttrs(tag)["sandbox"]
+	if !ok {
 		return nil, false
 	}
-	value := ""
-	for _, g := range m[1:] {
-		if g != "" {
-			value = g
-			break
-		}
-	}
 	tokens := map[string]bool{}
-	for _, tok := range strings.Fields(strings.ToLower(value)) {
+	// ASCII whitespace only: NBSP does not separate tokens.
+	for _, tok := range asciiFields(strings.ToLower(value)) {
 		tokens[tok] = true
 	}
 	return tokens, true
+}
+
+var knownSandboxTokens = map[string]bool{
+	"allow-downloads": true, "allow-forms": true,
+	"allow-modals": true, "allow-orientation-lock": true,
+	"allow-pointer-lock": true, "allow-popups": true,
+	"allow-popups-to-escape-sandbox": true,
+	"allow-presentation":             true, "allow-same-origin": true,
+	"allow-scripts": true,
+	"allow-storage-access-by-user-activation":  true,
+	"allow-top-navigation":                     true,
+	"allow-top-navigation-by-user-activation":  true,
+	"allow-top-navigation-to-custom-protocols": true,
 }
 
 func sandboxClassOf(tokens map[string]bool, hasSandbox bool) string {
@@ -258,9 +265,10 @@ func sandboxClassOf(tokens map[string]bool, hasSandbox bool) string {
 	}
 	names := make([]string, 0, len(tokens))
 	for tok := range tokens {
-		// Only allow-* token names are recorded; any
-		// other token is counted, not echoed.
-		if strings.HasPrefix(tok, "allow-") {
+		// Only known sandbox token names are recorded; an
+		// invented allow-* token is counted, not echoed, so
+		// a planted value cannot ride out in the shape.
+		if knownSandboxTokens[tok] {
 			names = append(names, tok)
 		}
 	}
@@ -348,18 +356,91 @@ func sortedStatuses(m map[int]bool) []int {
 }
 
 // attrValue returns a quoted or unquoted attribute value.
+// Parsing is exact-name, first-duplicate-wins,
+// entity-decoded (see parseAttrs), so data-src never
+// matches src and title lookalikes are inert.
 func attrValue(tag, name string) (string, bool) {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name + `\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, g := range m[1:] {
-		if g != "" {
-			return g, true
+	v, ok := parseAttrs(tag)[name]
+	return v, ok
+}
+
+// attrRe matches one attribute: exact name, then a
+// double-quoted, single-quoted or unquoted value, or no
+// value at all. Anchoring to start/whitespace/solidus and
+// consuming quoted values whole keeps attribute lookalikes
+// inside a quoted title inert (hardening 2026-12-16).
+var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
+
+// parseAttrs returns a tag's attributes, first occurrence
+// winning as in HTML parsing, values entity-decoded as
+// browsers decode them before use. Presence of a bare
+// attribute is recorded with an empty value.
+func parseAttrs(tag string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
+		name := strings.ToLower(m[1])
+		if _, dup := attrs[name]; dup {
+			continue
 		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		if value == "" {
+			value = m[4]
+		}
+		attrs[name] = html.UnescapeString(value)
 	}
-	return "", true
+	return attrs
+}
+
+// stripHTMLComments removes <!-- ... --> spans (an
+// unterminated comment swallows the rest, as in a browser)
+// so commented-out markup is not inventoried as served.
+func stripHTMLComments(body string) string {
+	for {
+		start := strings.Index(body, "<!--")
+		if start < 0 {
+			return body
+		}
+		end := strings.Index(body[start+4:], "-->")
+		if end < 0 {
+			return body[:start]
+		}
+		body = body[:start] + body[start+4+end+3:]
+	}
+}
+
+// asciiFields splits on HTML ASCII whitespace only; NBSP
+// and other unicode spaces do not separate tokens.
+func asciiFields(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	})
+}
+
+// normalizeRef applies the URL cleanups browsers perform
+// before parsing: tab/LF/CR removed everywhere, leading
+// and trailing C0 controls/space trimmed, and backslashes
+// read as slashes in special-scheme and protocol-relative
+// references (https:\\host, \\host).
+func normalizeRef(ref string) string {
+	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	lower := strings.ToLower(ref)
+	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		special = true
+		ref = "//" + ref[2:]
+	}
+	if special {
+		head, tail := ref, ""
+		if i := strings.IndexAny(ref, "?#"); i >= 0 {
+			head, tail = ref[:i], ref[i:]
+		}
+		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return ref
 }
 
 // originRelation classifies ref against page: same-origin,
@@ -383,7 +464,11 @@ func originRelation(page, ref *url.URL) string {
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
-		return p
+		// Leading zeros fold: :0443 is port 443.
+		if trimmed := strings.TrimLeft(p, "0"); trimmed != "" {
+			return trimmed
+		}
+		return "0"
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":

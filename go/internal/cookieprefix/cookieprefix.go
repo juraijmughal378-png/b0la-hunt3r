@@ -55,6 +55,7 @@ package cookieprefix
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strings"
@@ -149,7 +150,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
 		for _, h := range ex.ResponseHeaders {
-			if !h.Present || !strings.EqualFold(h.Name, "set-cookie") {
+			if !h.Present || !strings.EqualFold(strings.TrimSpace(h.Name), "set-cookie") {
 				continue
 			}
 			if len(h.Cookies) == 0 {
@@ -242,14 +243,24 @@ func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 // loopback are potentially trustworthy origins where
 // browsers accept Secure cookies over http, so lab
 // recordings there are not flagged for transport alone.
+// The whole 127/8 range is loopback, and the trailing-dot
+// FQDN spellings (localhost., dev.localhost.) name the
+// same hosts (hardening 2026-12-16); lookalike hosts
+// (localhost.evil.example, unicode homographs) are not
+// exempt.
 func insecureTransport(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || !strings.EqualFold(u.Scheme, "http") {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	return host != "localhost" && host != "127.0.0.1" && host != "::1" &&
-		!strings.HasSuffix(host, ".localhost")
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
 }
 
 // templateOf collapses ID-like path segments so the same

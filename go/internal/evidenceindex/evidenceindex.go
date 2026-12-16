@@ -34,6 +34,7 @@ package evidenceindex
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,6 +46,11 @@ import (
 // PackFile is the file name expected inside each pack
 // directory.
 const PackFile = "evidence-pack.json"
+
+// maxPackBytes caps a pack file read: a proof pack is a
+// small JSON document, and an unbounded read of a hostile
+// or corrupt file must not exhaust memory.
+const maxPackBytes = 8 << 20
 
 // Entry is one indexed pack directory.
 type Entry struct {
@@ -79,7 +85,7 @@ func Scan(root string) ([]Entry, error) {
 	root = filepath.Clean(root)
 
 	entries := []Entry{}
-	if _, err := os.Stat(filepath.Join(root, PackFile)); err == nil {
+	if _, err := os.Lstat(filepath.Join(root, PackFile)); err == nil || !os.IsNotExist(err) {
 		entries = append(entries, scanDir(root))
 	}
 
@@ -88,6 +94,9 @@ func Scan(root string) ([]Entry, error) {
 		return nil, fmt.Errorf("evidence index: %w", err)
 	}
 	for _, de := range dirEntries {
+		if strings.HasPrefix(de.Name(), ".") {
+			continue // .git and friends are not packs
+		}
 		if !de.IsDir() {
 			// Plain files, and symlinks (including
 			// symlinks to directories), are not packs.
@@ -107,7 +116,8 @@ func Scan(root string) ([]Entry, error) {
 func scanDir(dir string) Entry {
 	entry := Entry{Dir: dir, Problems: []string{}}
 
-	data, err := os.ReadFile(filepath.Join(dir, PackFile))
+	packPath := filepath.Join(dir, PackFile)
+	info, err := os.Lstat(packPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			entry.Problems = append(entry.Problems,
@@ -116,6 +126,37 @@ func scanDir(dir string) Entry {
 			entry.Problems = append(entry.Problems,
 				fmt.Sprintf("cannot read %s: %v", PackFile, err))
 		}
+		return entry
+	}
+	// Never follow a symlinked pack file out of the tree,
+	// and never block on a FIFO/device: only a regular
+	// file is a pack.
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("%s is not a regular file", PackFile))
+		return entry
+	}
+	if info.Size() > maxPackBytes {
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("%s too large: %d bytes exceeds %d byte cap", PackFile, info.Size(), maxPackBytes))
+		return entry
+	}
+	f, err := os.Open(packPath)
+	if err != nil {
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("cannot read %s: %v", PackFile, err))
+		return entry
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPackBytes+1))
+	f.Close()
+	if err != nil {
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("cannot read %s: %v", PackFile, err))
+		return entry
+	}
+	if int64(len(data)) > maxPackBytes {
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("%s too large: exceeds %d byte cap", PackFile, maxPackBytes))
 		return entry
 	}
 
@@ -190,13 +231,33 @@ func Markdown(entries []Entry) string {
 // escapeCell makes arbitrary text safe for one Markdown
 // table cell; empty text renders as "-".
 func escapeCell(s string) string {
+	// Controls, tabs and bidi overrides never reach the
+	// table; HTML and link syntax in a title/rule is text,
+	// not markup, in the rendered index.
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069):
+			return ' '
+		}
+		return r
+	}, s)
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "-"
 	}
-	s = strings.ReplaceAll(s, "|", `\|`)
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	return s
+	replacer := strings.NewReplacer(
+		"\\", "\\\\",
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"|", `\|`,
+		"[", `\[`,
+		"]", `\]`,
+		"`", "\\`",
+	)
+	return replacer.Replace(s)
 }

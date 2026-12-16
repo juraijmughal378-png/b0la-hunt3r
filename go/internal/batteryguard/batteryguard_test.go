@@ -17,7 +17,7 @@ func TestAnalyzeVerdicts(t *testing.T) {
 		loud                     bool
 	}{
 		{"get_battery", "https://app.example.test/x", `<script>navigator.getBattery()</script>`, "batteryguard_get_battery", false},
-		{"manager", "https://app.example.test/x", `<script>/* BatteryManager */</script>`, "batteryguard_manager", false},
+		{"manager", "https://app.example.test/x", `<script>'BatteryManager' in window</script>`, "batteryguard_manager", false},
 		{"insecure", "http://app.example.test/x", `<script>navigator.getBattery()</script>`, "batteryguard_insecure_context", true},
 	}
 	for _, c := range cases {

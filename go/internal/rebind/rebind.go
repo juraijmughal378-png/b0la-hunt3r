@@ -50,6 +50,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -58,7 +59,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -83,10 +84,30 @@ var stateChanging = map[string]bool{
 
 // deniedNames are normalised names that must never be treated
 // as object references: credentials and session material.
-var deniedNames = map[string]bool{
-	"sessionid": true, "tokenid": true, "authtokenid": true,
-	"csrfid": true, "passwordid": true, "secretid": true,
-	"apikeyid": true, "accesskeyid": true,
+// credentialParts mark a name as credential/session material
+// wherever they sit in a compound (x_session_id,
+// refresh_token_id), never an object reference.
+var credentialParts = []string{
+	"session", "token", "csrf", "password", "secret",
+	"apikey", "accesskey", "privatekey", "credential",
+}
+
+// nonIDWords end in the letters "id" without naming an
+// identifier (valid, paid, grid, android).
+var nonIDWords = map[string]bool{
+	"valid": true, "invalid": true, "paid": true, "prepaid": true,
+	"overpaid": true, "grid": true, "android": true, "hybrid": true,
+	"rapid": true, "fluid": true, "liquid": true, "solid": true,
+	"candid": true, "florid": true, "placid": true, "limpid": true,
+	"turbid": true, "morbid": true, "sordid": true,
+}
+
+// envelopeNames wrap the caller's own object; a bare id under
+// one is not a foreign-key binding.
+var envelopeNames = map[string]bool{
+	"data": true, "result": true, "results": true, "item": true,
+	"items": true, "object": true, "payload": true, "response": true,
+	"record": true, "entity": true, "value": true,
 }
 
 // bindingNames are owner/parent-style fields that can rebind
@@ -104,27 +125,88 @@ func normalise(name string) string {
 	return name
 }
 
+// fieldBase strips bracket suffixes: project_id[] and
+// project_ids[0] name project_id/project_ids; project[id]
+// names a nested id under project and is handled by
+// isReferenceField via the bracket content.
+func fieldBase(field string) (base, bracket string) {
+	if i := strings.Index(field, "["); i >= 0 {
+		rest := field[i+1:]
+		if j := strings.Index(rest, "]"); j >= 0 {
+			return field[:i], rest[:j]
+		}
+		return field[:i], rest
+	}
+	return field, ""
+}
+
+func isCredentialName(n string) bool {
+	for _, part := range credentialParts {
+		if strings.Contains(n, part) {
+			return true
+		}
+	}
+	return false
+}
+
 func isIDLike(field string) bool {
-	n := normalise(field)
-	return n == "id" || n == "uuid" || strings.HasSuffix(n, "id") || strings.HasSuffix(n, "ids")
+	base, _ := fieldBase(field)
+	n := normalise(base)
+	if nonIDWords[n] || isCredentialName(n) {
+		return false
+	}
+	return n == "id" || n == "uuid" || n == "guid" ||
+		strings.HasSuffix(n, "id") || strings.HasSuffix(n, "ids")
 }
 
 func isReferenceField(field string) bool {
-	n := normalise(field)
-	if deniedNames[n] || n == "id" || n == "uuid" {
+	base, bracket := fieldBase(field)
+	n := normalise(base)
+	if nonIDWords[n] || isCredentialName(n) {
+		return false
+	}
+	if b := normalise(bracket); (b == "id" || b == "uuid") &&
+		n != "" && !envelopeNames[n] {
+		return true // project[id]
+	}
+	if n == "id" || n == "uuid" {
 		return false
 	}
 	return strings.HasSuffix(n, "id") || strings.HasSuffix(n, "ids") || bindingNames[n]
 }
 
+// canonicalValue folds spellings of one identifier together:
+// surrounding space, UUID/ObjectId hex case and leading-zero
+// integers are the same value disclosed and later bound.
+func canonicalValue(v string) string {
+	v = strings.TrimSpace(v)
+	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
+		return strings.ToLower(v)
+	}
+	if numericRe.MatchString(strings.TrimPrefix(v, "-")) {
+		sign := ""
+		digits := v
+		if strings.HasPrefix(digits, "-") {
+			sign, digits = "-", digits[1:]
+		}
+		digits = strings.TrimLeft(digits, "0")
+		if digits == "" {
+			return "0"
+		}
+		return sign + digits
+	}
+	return v
+}
+
 func strongValue(v string) bool {
+	v = canonicalValue(v)
 	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
 		return true
 	}
 	if numericRe.MatchString(v) {
-		return len(v) >= 4
+		return len(strings.TrimPrefix(v, "-")) >= 4
 	}
-	return len(v) >= 8
+	return utf8.RuneCountInString(v) >= 8
 }
 
 func scalarString(v any) (string, bool) {
@@ -133,8 +215,15 @@ func scalarString(v any) (string, bool) {
 		return t, true
 	case json.Number:
 		s := t.String()
-		if strings.ContainsAny(s, ".eE") {
+		if strings.ContainsAny(s, "eE") {
 			return "", false
+		}
+		if i := strings.Index(s, "."); i >= 0 {
+			// 123456.0 is the integer 123456; 1.5 is not an id.
+			if strings.Trim(s[i+1:], "0") != "" {
+				return "", false
+			}
+			s = s[:i]
 		}
 		return s, true
 	}
@@ -145,27 +234,38 @@ func scalarString(v any) (string, bool) {
 // values for fields accepted by include. Arrays of references
 // are collected element by element.
 func collectFields(v any, include func(string) bool, out map[string][]string) {
+	collectFieldsUnder(v, "", include, out)
+}
+
+func collectFieldsUnder(v any, parent string, include func(string) bool, out map[string][]string) {
 	switch t := v.(type) {
 	case *jsonx.Object:
 		for _, k := range t.Keys {
 			val := t.Values[k]
-			if include(k) {
+			name := k
+			// {"workspace":{"id":X}} binds workspace_id; a bare
+			// id under an envelope (data/result) is the own object.
+			if n := normalise(k); (n == "id" || n == "uuid") && parent != "" &&
+				!envelopeNames[normalise(parent)] && !isCredentialName(normalise(parent)) {
+				name = parent + "_id"
+			}
+			if include(name) {
 				if s, ok := scalarString(val); ok && strongValue(s) {
-					out[k] = append(out[k], s)
+					out[name] = append(out[name], canonicalValue(s))
 				}
 				if arr, ok := val.([]any); ok {
 					for _, item := range arr {
 						if s, ok := scalarString(item); ok && strongValue(s) {
-							out[k] = append(out[k], s)
+							out[name] = append(out[name], canonicalValue(s))
 						}
 					}
 				}
 			}
-			collectFields(val, include, out)
+			collectFieldsUnder(val, k, include, out)
 		}
 	case []any:
 		for _, item := range t {
-			collectFields(item, include, out)
+			collectFieldsUnder(item, parent, include, out)
 		}
 	}
 }
@@ -187,7 +287,7 @@ func bodyFields(body string, include func(string) bool) map[string][]string {
 			}
 			for _, v := range vals {
 				if strongValue(v) {
-					out[field] = append(out[field], v)
+					out[field] = append(out[field], canonicalValue(v))
 				}
 			}
 		}
@@ -254,7 +354,7 @@ func referencesIn(ex models.Exchange) []reference {
 			}
 			for _, v := range parsed.Query()[field] {
 				if strongValue(v) {
-					refs = append(refs, reference{field, LocationQuery, v})
+					refs = append(refs, reference{field, LocationQuery, canonicalValue(v)})
 				}
 			}
 		}
@@ -290,7 +390,20 @@ type Entry struct {
 }
 
 // Detail explains the entry in one sentence.
+func foldControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 func (e Entry) Detail() string {
+	e.UsingIdentity = foldControls(e.UsingIdentity)
+	e.SourceIdentity = foldControls(e.SourceIdentity)
+	e.Field = foldControls(e.Field)
+	e.Template = foldControls(e.Template)
 	if e.SourceIdentity != "" {
 		return fmt.Sprintf("%s bound %s (%s) on %s %s to %d value(s) first disclosed to %s and never to the caller: %d hit(s), %d served, %d refused — a shared object looks identical, so ownership decides",
 			e.UsingIdentity, e.Field, e.Location, e.Method, e.Template, e.DistinctValues, e.SourceIdentity, e.Hits, e.Served, e.Refused)
@@ -314,7 +427,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	entries := map[string]*agg{}
 
 	for _, ex := range exchanges {
-		method := strings.ToUpper(ex.Method)
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
 		if stateChanging[method] {
 			template := templateOf(ex.URL)
 			for _, ref := range referencesIn(ex) {
@@ -326,7 +439,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if known {
 					source = d.firstSource
 				}
-				key := strings.Join([]string{method, template, ref.field, ref.location, source, ex.IdentityLabel}, "\x00")
+				key := strings.Join([]string{method, template, normalise(ref.field), ref.location, source, ex.IdentityLabel}, "\x00")
 				a, exists := entries[key]
 				if !exists {
 					a = &agg{

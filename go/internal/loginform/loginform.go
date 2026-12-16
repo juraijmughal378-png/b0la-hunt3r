@@ -25,6 +25,8 @@
 //     form posting to a different host than the page —
 //     credential-harvesting / misconfigured-SSO shape
 //     (panel review 2026-12-12).
+//   - loginform_script_action (loud): password form whose
+//     action is a javascript:/data:/vbscript: URI.
 //   - loginform_autocomplete_on (quiet): password input
 //     without autocomplete="off"/"new-password"/
 //     "current-password".
@@ -40,7 +42,6 @@ package loginform
 import (
 	"fmt"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -52,20 +53,13 @@ const (
 	VerdictPasswordViaGET    = "loginform_password_via_get"
 	VerdictActionDowngrade   = "loginform_action_downgrade"
 	VerdictCrossOriginAction = "loginform_cross_origin_action"
+	VerdictScriptAction      = "loginform_script_action"
 	VerdictAutocompleteOn    = "loginform_autocomplete_on"
 	VerdictPasswordForm      = "loginform_password_form"
 )
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var (
-	formRe     = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form\s*>`)
-	attrRe     = regexp.MustCompile(`(?is)\b(action|method|autocomplete)\s*=\s*["']([^"']*)["']`)
-	inputRe    = regexp.MustCompile(`(?is)<input\b[^>]*>`)
-	typeRe     = regexp.MustCompile(`(?is)\btype\s*=\s*["']([^"']*)["']`)
-	autocompRe = regexp.MustCompile(`(?is)\bautocomplete\s*=\s*["']([^"']*)["']`)
-)
 
 // Entry is one aggregated loginform signal.
 type Entry struct {
@@ -96,6 +90,9 @@ func (e Entry) Detail() string {
 	case VerdictCrossOriginAction:
 		return fmt.Sprintf("%s %s carries a password form posting cross-origin (%s) — credential-harvesting or misconfigured-SSO shape; %d hit(s), identities %s, statuses %v — signal only: federated login may be deliberate; fix if not: post credentials only to the page origin",
 			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+	case VerdictScriptAction:
+		return fmt.Sprintf("%s %s carries a password form whose action is a script/data URI — submission executes attacker-chosen script in page origin instead of posting to a server; %d hit(s), identities %s, statuses %v — signal only: confirm the handler is first-party; fix if confirmed: post to an https endpoint and bind handlers in script",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	case VerdictAutocompleteOn:
 		return fmt.Sprintf("%s %s has a password field without autocomplete restrictions; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
@@ -145,76 +142,110 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "<form") {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		httpsPage := strings.EqualFold(page.Scheme, "https")
-
-		for _, form := range formRe.FindAllStringSubmatch(body, -1) {
-			attrs := map[string]string{}
-			for _, a := range attrRe.FindAllStringSubmatch(form[1], -1) {
-				attrs[strings.ToLower(a[1])] = a[2]
-			}
-			method := strings.ToUpper(strings.TrimSpace(attrs["method"]))
-			if method == "" {
-				method = "GET" // HTML default
-			}
-			action := resolve(page, strings.TrimSpace(attrs["action"]))
-			actionHost := ""
-			actionHTTP := false
-			if action != nil {
-				actionHost = strings.ToLower(action.Hostname())
-				actionHTTP = strings.EqualFold(action.Scheme, "http")
-			}
-			if httpsPage && actionHTTP {
-				add(ex, template, VerdictActionDowngrade, true, actionHost)
+		for _, form := range collectForms(body) {
+			// Effective submissions: the form default plus
+			// each enabled submitter override.
+			type submission struct{ method, action string }
+			subs := []submission{{form.attrs["method"], form.attrs["action"]}}
+			for _, sub := range form.submitters {
+				_, hasAction := sub.attrs["formaction"]
+				_, hasMethod := sub.attrs["formmethod"]
+				if !hasAction && !hasMethod {
+					continue
+				}
+				m, a := form.attrs["method"], form.attrs["action"]
+				if hasMethod {
+					m = sub.attrs["formmethod"]
+				}
+				if hasAction {
+					a = sub.attrs["formaction"]
+				}
+				subs = append(subs, submission{m, a})
 			}
 			hasPassword := false
 			autocompleteOn := false
-			for _, input := range inputRe.FindAllString(form[2], -1) {
-				t := typeRe.FindStringSubmatch(input)
-				if t == nil || !strings.EqualFold(t[1], "password") {
+			for _, input := range form.inputs {
+				if _, disabled := input.attrs["disabled"]; disabled {
+					continue
+				}
+				if !strings.EqualFold(input.attrs["type"], "password") {
 					continue
 				}
 				hasPassword = true
-				ac := autocompRe.FindStringSubmatch(input)
-				if ac == nil {
+				if !autocompleteRestricted(form.attrs, input.attrs) {
 					autocompleteOn = true
-				} else {
-					switch strings.ToLower(strings.TrimSpace(ac[1])) {
-					case "off", "new-password", "current-password":
-					default:
-						autocompleteOn = true
-					}
 				}
 			}
+			verdicts := map[string]string{} // verdict -> host
+			anySubmission := false
+			for _, sub := range subs {
+				method := formMethod(sub.method)
+				if method == "DIALOG" {
+					continue // closes a dialog, submits nothing
+				}
+				anySubmission = true
+				action := resolveAction(page, form.base, sub.action)
+				if action == nil {
+					continue
+				}
+				actionHost := canonicalHostname(action.Hostname())
+				scheme := strings.ToLower(action.Scheme)
+				if httpsPage && scheme == "http" {
+					verdicts[VerdictActionDowngrade] = actionHost
+				}
+				if !hasPassword {
+					continue
+				}
+				switch {
+				case scheme == "javascript" || scheme == "data" || scheme == "vbscript":
+					verdicts[VerdictScriptAction] = ""
+				case scheme == "http":
+					verdicts[VerdictPasswordOverHTTP] = actionHost
+				}
+				if method == "GET" {
+					if _, ok := verdicts[VerdictPasswordViaGET]; !ok {
+						verdicts[VerdictPasswordViaGET] = actionHost
+					}
+				}
+				if action.Host != "" && !sameHostPort(page, action) {
+					verdicts[VerdictCrossOriginAction] = actionHost
+				}
+			}
+			if !anySubmission {
+				continue
+			}
 			if !hasPassword {
+				if host, ok := verdicts[VerdictActionDowngrade]; ok {
+					add(ex, template, VerdictActionDowngrade, true, host)
+				}
 				continue
 			}
 			flagged := false
-			if actionHTTP {
-				add(ex, template, VerdictPasswordOverHTTP, true, actionHost)
-				flagged = true
-			}
-			if method == "GET" {
-				add(ex, template, VerdictPasswordViaGET, true, actionHost)
-				flagged = true
-			}
-			if action != nil && action.Host != "" &&
-				!strings.EqualFold(action.Host, page.Host) {
-				add(ex, template, VerdictCrossOriginAction, true, actionHost)
-				flagged = true
+			for _, verdict := range []string{
+				VerdictPasswordOverHTTP, VerdictPasswordViaGET,
+				VerdictActionDowngrade, VerdictCrossOriginAction,
+				VerdictScriptAction,
+			} {
+				if host, ok := verdicts[verdict]; ok {
+					add(ex, template, verdict, true, host)
+					flagged = true
+				}
 			}
 			if autocompleteOn {
 				add(ex, template, VerdictAutocompleteOn, false, "")
 			}
 			if !flagged {
-				add(ex, template, VerdictPasswordForm, false, actionHost)
+				host := canonicalHostname(page.Hostname())
+				if action := resolveAction(page, form.base, form.attrs["action"]); action != nil {
+					host = canonicalHostname(action.Hostname())
+				}
+				add(ex, template, VerdictPasswordForm, false, host)
 			}
 		}
 	}
@@ -242,8 +273,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // resolve parses a form action against the page URL; an
-// empty action posts back to the page itself.
+// empty action posts back to the page itself. Browser URL
+// cleanup applies (tab/newline removal, backslash
+// authorities for special schemes, leading C0 controls).
 func resolve(page *url.URL, action string) *url.URL {
+	action = cleanURLRef(action)
 	if action == "" {
 		return page
 	}
@@ -252,6 +286,174 @@ func resolve(page *url.URL, action string) *url.URL {
 		return nil
 	}
 	return page.ResolveReference(ref)
+}
+
+// resolveAction resolves an action against the document
+// base (first <base href>) when present; an empty action
+// still posts to the document URL itself.
+func resolveAction(page *url.URL, base, action string) *url.URL {
+	if cleanURLRef(action) == "" {
+		return page
+	}
+	if base != "" {
+		if baseURL := resolve(page, base); baseURL != nil {
+			return resolve(baseURL, action)
+		}
+	}
+	return resolve(page, action)
+}
+
+// formMethod normalises the enumerated method attribute:
+// post/dialog keep their meaning, get and every invalid
+// value submit as GET (the HTML invalid-value default).
+func formMethod(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "post":
+		return "POST"
+	case "dialog":
+		return "DIALOG"
+	default:
+		return "GET"
+	}
+}
+
+// sameHostPort compares canonical hostnames and effective
+// ports, so an explicit default port or trailing dot is
+// the same origin host.
+func sameHostPort(page, action *url.URL) bool {
+	if canonicalHostname(page.Hostname()) != canonicalHostname(action.Hostname()) {
+		return false
+	}
+	return effectivePort(page) == effectivePort(action)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		// Strip leading zeros: :0443 is port 443.
+		return strings.TrimLeft(p, "0")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
+// autocompleteRestricted reports whether the password
+// field carries an autocomplete restriction, as a token
+// list ("section-blue current-password") or inherited
+// form-level autocomplete="off".
+func autocompleteRestricted(formAttrs, inputAttrs map[string]string) bool {
+	raw, ok := inputAttrs["autocomplete"]
+	if !ok {
+		return strings.EqualFold(strings.TrimSpace(formAttrs["autocomplete"]), "off")
+	}
+	for _, tok := range strings.Fields(strings.ToLower(raw)) {
+		switch tok {
+		case "off", "new-password", "current-password":
+			return true
+		}
+	}
+	return false
+}
+
+// collectedForm is one real form element with its
+// associated inputs and submitters.
+type collectedForm struct {
+	attrs      map[string]string
+	base       string
+	inputs     []htmlTag
+	submitters []htmlTag
+}
+
+// collectForms scans real elements as a browser builds
+// them: a nested <form> start is ignored while a form is
+// open, an unclosed form runs to EOF, and form="id"
+// associates a control with its named form wherever it
+// sits. Comments, templates and raw-text content are
+// inert (see htmlscan.go).
+func collectForms(body string) []*collectedForm {
+	var forms []*collectedForm
+	byID := map[string]*collectedForm{}
+	var open *collectedForm
+	base := ""
+	type orphan struct {
+		tag     htmlTag
+		submit  bool
+		formRef string
+	}
+	var orphans []orphan
+	attach := func(tag htmlTag, submit bool) {
+		if ref, ok := tag.attrs["form"]; ok {
+			orphans = append(orphans, orphan{tag, submit, ref})
+			return
+		}
+		if open == nil {
+			return
+		}
+		if submit {
+			open.submitters = append(open.submitters, tag)
+		} else {
+			open.inputs = append(open.inputs, tag)
+		}
+	}
+	scanTags(body, func(tag htmlTag) {
+		switch {
+		case tag.closing:
+			if tag.name == "form" {
+				open = nil
+			}
+		case tag.name == "base":
+			if base == "" {
+				base = tag.attrs["href"]
+			}
+		case tag.name == "form":
+			if open != nil {
+				return // nested form start is ignored
+			}
+			open = &collectedForm{attrs: tag.attrs}
+			forms = append(forms, open)
+			if id := tag.attrs["id"]; id != "" {
+				if _, dup := byID[id]; !dup {
+					byID[id] = open
+				}
+			}
+		case tag.name == "input":
+			attach(tag, false)
+			switch strings.ToLower(tag.attrs["type"]) {
+			case "submit", "image":
+				if _, disabled := tag.attrs["disabled"]; !disabled {
+					attach(tag, true)
+				}
+			}
+		case tag.name == "button":
+			// A button's missing/invalid type is submit.
+			switch strings.ToLower(tag.attrs["type"]) {
+			case "button", "reset", "menu":
+			default:
+				if _, disabled := tag.attrs["disabled"]; !disabled {
+					attach(tag, true)
+				}
+			}
+		}
+	})
+	for _, o := range orphans {
+		form := byID[o.formRef]
+		if form == nil {
+			continue
+		}
+		if o.submit {
+			form.submitters = append(form.submitters, o.tag)
+		} else {
+			form.inputs = append(form.inputs, o.tag)
+		}
+	}
+	for _, form := range forms {
+		form.base = base
+	}
+	return forms
 }
 
 // templateOf collapses ID-like path segments so the same
