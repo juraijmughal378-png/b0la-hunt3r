@@ -43,9 +43,11 @@ package fontguard
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -65,13 +67,9 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	fontFaceRe   = regexp.MustCompile(`(?is)@font-face\s*\{(.*?)\}`)
-	srcStartRe   = regexp.MustCompile(`(?is)(?:^|;)\s*src\s*:`)
-	descriptorRe = regexp.MustCompile(`(?is);\s*(?:src|font-[a-z-]+|unicode-range)\s*:`)
-	urlSrcRe     = regexp.MustCompile(`(?is)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\)\s*(?:format\(\s*["']?([a-zA-Z0-9-]+)["']?\s*\))?`)
-	localSrcRe   = regexp.MustCompile(`(?is)local\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\)`)
-	displayRe    = regexp.MustCompile(`(?is)(?:^|;)\s*font-display\s*:\s*([a-zA-Z-]+)`)
-	linkRe       = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+	urlSrcRe   = regexp.MustCompile(`(?is)url\(\s*(?:"([^"]*)"|'([^']*)'|((?:\\.|[^)])*))\)\s*(?:format\(\s*["']?([a-zA-Z0-9-]+)["']?\s*\))?`)
+	localSrcRe = regexp.MustCompile(`(?is)local\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\)`)
+	displayRe  = regexp.MustCompile(`(?is)(?:^|;)\s*font-display\s*:\s*([a-zA-Z-]+)`)
 )
 
 // Entry is one aggregated fontguard signal. Shapes
@@ -121,7 +119,9 @@ func (e Entry) Detail() string {
 // font-display keyword, "display-other" for an unknown
 // one, or "no-display" when the descriptor is absent.
 func displayCategory(block string) string {
-	m := displayRe.FindStringSubmatch(block)
+	// A font-display named inside a string or comment is
+	// not a descriptor.
+	m := displayRe.FindStringSubmatch(blankCSSStrings(blankCSSComments(block)))
 	if m == nil {
 		return "no-display"
 	}
@@ -145,12 +145,13 @@ func formatCategory(raw string) string {
 	return "other-format"
 }
 
-// corsHintHosts returns the hosts (lower-cased, internal
+// corsHintHosts returns the normalised hosts (internal
 // comparison only) that the recording preconnects to
-// with a crossorigin attribute.
+// with a crossorigin attribute. Commented-out links and
+// title lookalikes do not count.
 func corsHintHosts(page *url.URL, body string) map[string]bool {
 	hosts := map[string]bool{}
-	for _, tag := range linkRe.FindAllString(body, -1) {
+	for _, tag := range extractTags(body, "link") {
 		rel, ok := attrValue(tag, "rel")
 		if !ok || !hasAttr(tag, "crossorigin") {
 			continue
@@ -168,29 +169,329 @@ func corsHintHosts(page *url.URL, body string) map[string]bool {
 		if !ok {
 			continue
 		}
-		if t := classifyTarget(page, href); t.Host != "" {
-			hosts[strings.ToLower(t.Host)] = true
+		if t := classifyTarget(page, href); t.Host != "" &&
+			t.Relation != "opaque" && t.Relation != "malformed" {
+			hosts[t.Host] = true
 		}
 	}
 	return hosts
 }
 
 // srcDecls returns each src declaration value in an
-// @font-face block. A declaration ends at the next
-// descriptor, not at the first semicolon: a data: URI
-// contains one itself, and a second src declaration
-// (the old IE pattern) must not be consumed as the
-// first one's terminator.
+// @font-face block. Declarations split at top-level
+// semicolons only, honouring strings and parentheses, so
+// a data: URI's own semicolon, a second src declaration
+// (the old IE pattern) and a font-family string naming a
+// descriptor are all read as CSS reads them.
 func srcDecls(block string) []string {
+	block = blankCSSComments(block)
 	var out []string
-	for _, loc := range srcStartRe.FindAllStringIndex(block, -1) {
-		rest := block[loc[1]:]
-		if m := descriptorRe.FindStringIndex(rest); m != nil {
-			rest = rest[:m[0]]
+	depth := 0
+	start := 0
+	flush := func(end int) {
+		decl := strings.TrimSpace(block[start:end])
+		colon := strings.Index(decl, ":")
+		if colon < 0 {
+			return
 		}
-		out = append(out, strings.TrimSuffix(strings.TrimSpace(rest), ";"))
+		if strings.EqualFold(strings.TrimSpace(decl[:colon]), "src") {
+			out = append(out, strings.TrimSpace(decl[colon+1:]))
+		}
+	}
+	for i := 0; i < len(block); i++ {
+		switch block[i] {
+		case '"', '\'':
+			i = skipCSSString(block, i) - 1
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				flush(i)
+				start = i + 1
+			}
+		}
+	}
+	flush(len(block))
+	return out
+}
+
+// blankCSSComments replaces /* */ spans with a space,
+// honouring strings; an unterminated comment swallows
+// the rest, as in CSS.
+func blankCSSComments(css string) string {
+	var out strings.Builder
+	for i := 0; i < len(css); {
+		if css[i] == '"' || css[i] == '\'' {
+			end := skipCSSString(css, i)
+			out.WriteString(css[i:end])
+			i = end
+			continue
+		}
+		if css[i] == '/' && i+1 < len(css) && css[i+1] == '*' {
+			end := strings.Index(css[i+2:], "*/")
+			if end < 0 {
+				break
+			}
+			out.WriteByte(' ')
+			i += 2 + end + 2
+			continue
+		}
+		out.WriteByte(css[i])
+		i++
+	}
+	return out.String()
+}
+
+// blankCSSStrings replaces string contents with spaces,
+// keeping the quotes, so descriptor-shaped text inside a
+// string is inert.
+func blankCSSStrings(css string) string {
+	b := []byte(css)
+	for i := 0; i < len(b); i++ {
+		if b[i] == '"' || b[i] == '\'' {
+			end := skipCSSString(css, i)
+			for j := i + 1; j < end-1 && j < len(b); j++ {
+				b[j] = ' '
+			}
+			i = end - 1
+		}
+	}
+	return string(b)
+}
+
+// skipCSSString returns the index just past the string
+// starting at css[i] (a quote), honouring escapes.
+func skipCSSString(css string, i int) int {
+	quote := css[i]
+	for j := i + 1; j < len(css); j++ {
+		if css[j] == '\\' {
+			j++
+			continue
+		}
+		if css[j] == quote {
+			return j + 1
+		}
+		if css[j] == '\n' {
+			return j
+		}
+	}
+	return len(css)
+}
+
+// fontFaceBlocks returns the contents of every real
+// @font-face block in a stylesheet: occurrences inside
+// comments or strings are inert, a comment may sit
+// between the at-keyword and its block, and an unclosed
+// block is closed by EOF, as CSS parses it.
+func fontFaceBlocks(css string) []string {
+	lower := strings.ToLower(css)
+	var blocks []string
+	for i := 0; i < len(css); {
+		switch {
+		case css[i] == '"' || css[i] == '\'':
+			i = skipCSSString(css, i)
+		case css[i] == '/' && i+1 < len(css) && css[i+1] == '*':
+			end := strings.Index(css[i+2:], "*/")
+			if end < 0 {
+				return blocks
+			}
+			i += 2 + end + 2
+		case strings.HasPrefix(lower[i:], "@font-face") &&
+			(i+10 >= len(css) || !isCSSIdent(css[i+10])):
+			j := i + len("@font-face")
+			// Skip whitespace and comments before {.
+			for j < len(css) {
+				if isHTMLSpace(css[j]) {
+					j++
+				} else if css[j] == '/' && j+1 < len(css) && css[j+1] == '*' {
+					end := strings.Index(css[j+2:], "*/")
+					if end < 0 {
+						j = len(css)
+						break
+					}
+					j += 2 + end + 2
+				} else {
+					break
+				}
+			}
+			if j >= len(css) || css[j] != '{' {
+				i += len("@font-face")
+				continue
+			}
+			depth := 0
+			k := j
+			for k < len(css) {
+				switch {
+				case css[k] == '"' || css[k] == '\'':
+					k = skipCSSString(css, k)
+					continue
+				case css[k] == '/' && k+1 < len(css) && css[k+1] == '*':
+					end := strings.Index(css[k+2:], "*/")
+					if end < 0 {
+						k = len(css)
+						continue
+					}
+					k += 2 + end + 2
+					continue
+				case css[k] == '{':
+					depth++
+				case css[k] == '}':
+					depth--
+					if depth == 0 {
+						blocks = append(blocks, css[j+1:k])
+						k++
+						goto next
+					}
+				}
+				k++
+			}
+			blocks = append(blocks, css[j+1:])
+		next:
+			i = k
+		default:
+			i++
+		}
+	}
+	return blocks
+}
+
+func isCSSIdent(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '-' || c == '_' || c >= 0x80
+}
+
+// extractCSS returns the stylesheets in a body: <style>
+// contents for HTML (commented-out styles inert), or
+// the whole body for a CSS response.
+func extractCSS(body string) []string {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if !strings.HasPrefix(trimmed, "<") {
+		return []string{body}
+	}
+	lower := strings.ToLower(body)
+	var out []string
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		start := k
+		for k < len(body) && (isCSSIdent(body[k]) && body[k] != '_') {
+			k++
+		}
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			break
+		}
+		if start < k && lower[start:k] == "style" {
+			contentStart := end + 1
+			close := strings.Index(lower[contentStart:], "</style")
+			if close < 0 {
+				out = append(out, body[contentStart:])
+				break
+			}
+			out = append(out, body[contentStart:contentStart+close])
+			i = contentStart + close
+			continue
+		}
+		i = end + 1
 	}
 	return out
+}
+
+// cssUnescape decodes CSS escapes in a url() argument:
+// \68 ttp is http, \: is a colon, a backslash-newline
+// vanishes.
+func cssUnescape(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var out strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			out.WriteByte(s[i])
+			continue
+		}
+		c := s[i+1]
+		if c == '\n' || c == '\f' {
+			i++
+			continue
+		}
+		if c == '\r' {
+			i++
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+			continue
+		}
+		if isHex(c) {
+			j := i + 1
+			value := 0
+			for j < len(s) && j < i+7 && isHex(s[j]) {
+				value = value*16 + hexValue(s[j])
+				j++
+			}
+			if j < len(s) && isHTMLSpace(s[j]) {
+				if s[j] == '\r' && j+1 < len(s) && s[j+1] == '\n' {
+					j++
+				}
+				j++
+			}
+			if value == 0 || value > 0x10FFFF {
+				out.WriteRune('\ufffd')
+			} else {
+				out.WriteRune(rune(value))
+			}
+			i = j - 1
+			continue
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return out.String()
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func hexValue(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	default:
+		return int(c-'A') + 10
+	}
 }
 
 // Analyze inventories @font-face shapes in served
@@ -233,9 +534,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "@font-face") {
-			continue
-		}
 		page, err := url.Parse(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
@@ -244,10 +542,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		hints := corsHintHosts(page, body)
 		pageHTTPS := strings.EqualFold(page.Scheme, "https")
 
-		for _, block := range fontFaceRe.FindAllStringSubmatch(body, -1) {
-			display := displayCategory(block[1])
+		var blocks []string
+		for _, css := range extractCSS(body) {
+			blocks = append(blocks, fontFaceBlocks(css)...)
+		}
+		for _, block := range blocks {
+			display := displayCategory(block)
 			sources := 0
-			for _, decl := range srcDecls(block[1]) {
+			for _, decl := range srcDecls(block) {
+				// Mask local(...) first: a local name that
+				// looks like url(...) is not a fetch.
+				for range localSrcRe.FindAllString(decl, -1) {
+					sources++
+					add(ex, template, VerdictSameOriginFont, false,
+						"src:local:"+display)
+				}
+				decl = localSrcRe.ReplaceAllString(decl, " ")
 				for _, m := range urlSrcRe.FindAllStringSubmatch(decl, -1) {
 					raw := m[1]
 					if raw == "" {
@@ -257,7 +567,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						raw = strings.TrimSpace(m[3])
 					}
 					sources++
-					t := classifyTarget(page, raw)
+					t := classifyTarget(page, cssUnescape(strings.TrimSpace(raw)))
 					shape := "src:" + t.Form + ":" + t.Relation +
 						":" + formatCategory(m[4]) + ":" + display
 					switch {
@@ -269,18 +579,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					case t.Scheme == "http" && pageHTTPS:
 						add(ex, template, VerdictHTTPFont, true, shape)
 					case t.Relation == "cross-origin" &&
-						hints[strings.ToLower(t.Host)]:
+						hints[t.Host]:
 						add(ex, template, VerdictCrossOriginFont, false, shape)
 					case t.Relation == "cross-origin":
 						add(ex, template, VerdictCrossOriginNoCORSHint, false, shape)
 					default:
 						add(ex, template, VerdictSameOriginFont, false, shape)
 					}
-				}
-				for range localSrcRe.FindAllString(decl, -1) {
-					sources++
-					add(ex, template, VerdictSameOriginFont, false,
-						"src:local:"+display)
 				}
 			}
 			if sources == 0 {
@@ -320,7 +625,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // target is the category-only classification of one
 // referenced URL. Host is kept for internal comparison
 // only (for example matching a preconnect hint) and is
-// never recorded in a shape or detail.
+// never recorded in a shape or detail. It is normalised:
+// lower-case hostname, trailing dot folded, and a
+// non-default port appended.
 type target struct {
 	Form     string // relative, protocol-relative, http, https, data, blob, other-scheme, malformed
 	Scheme   string // resolved scheme for http/https forms, else the literal scheme
@@ -330,10 +637,48 @@ type target struct {
 
 var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 
+// cleanURLReference applies WHATWG URL cleanup: leading
+// and trailing C0 controls/space trimmed, tab/LF/CR
+// removed everywhere.
+func cleanURLReference(raw string) string {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	return strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+}
+
+// normalizeAuthority rewrites a special-scheme or
+// protocol-relative reference so Go's parser sees the
+// authority a browser sees: backslashes are slashes, and
+// https:\\host, https:/host and https:host all name host.
+func normalizeAuthority(raw string) string {
+	raw = strings.ReplaceAll(raw, `\`, "/")
+	if i := strings.Index(raw, ":"); i > 0 {
+		rest := strings.TrimLeft(raw[i+1:], "/")
+		return raw[:i+1] + "//" + rest
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "//" + strings.TrimLeft(raw, "/")
+	}
+	return raw
+}
+
+func normalizedHost(u *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := effectivePort(u)
+	if (scheme == "https" && port == "443") ||
+		(scheme == "http" && port == "80") || port == "" {
+		return host
+	}
+	return host + ":" + port
+}
+
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
-	raw = strings.TrimSpace(raw)
+	raw = cleanURLReference(raw)
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -346,39 +691,42 @@ func classifyTarget(page *url.URL, raw string) target {
 			}
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
-		ref, err := url.Parse(raw)
+		ref, err := url.Parse(normalizeAuthority(raw))
 		if err != nil || ref.Host == "" {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
 		return target{Form: scheme, Scheme: scheme,
-			Relation: originRelation(page, ref), Host: ref.Host}
+			Relation: originRelation(page, ref), Host: normalizedHost(ref)}
 	}
-	ref, err := url.Parse(raw)
+	// No scheme: relative to a special-scheme page, where
+	// backslashes are slashes (\\host is protocol-relative).
+	ref, err := url.Parse(strings.ReplaceAll(raw, `\`, "/"))
 	if err != nil {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
 	if ref.Host != "" {
-		// Protocol-relative inherits the page scheme.
 		resolved := *ref
 		resolved.Scheme = strings.ToLower(page.Scheme)
 		return target{Form: "protocol-relative",
 			Scheme:   strings.ToLower(page.Scheme),
-			Relation: originRelation(page, &resolved), Host: ref.Host}
+			Relation: originRelation(page, &resolved), Host: normalizedHost(&resolved)}
 	}
 	return target{Form: "relative",
 		Scheme:   strings.ToLower(page.Scheme),
-		Relation: "same-origin", Host: page.Host}
+		Relation: "same-origin", Host: normalizedHost(page)}
 }
 
 // originRelation classifies ref against page. A scheme
-// change is a different origin, and default ports are
-// equivalent to no port (https://h == https://h:443).
+// change is a different origin, default ports (leading
+// zeros included) are equivalent to no port, and a
+// trailing-dot host is the same host.
 func originRelation(page, ref *url.URL) string {
 	if ref.Host == "" {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		strings.EqualFold(strings.TrimSuffix(page.Hostname(), "."),
+			strings.TrimSuffix(ref.Hostname(), ".")) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -387,6 +735,9 @@ func originRelation(page, ref *url.URL) string {
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return strconv.Itoa(n)
+		}
 		return p
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -398,32 +749,141 @@ func effectivePort(u *url.URL) string {
 	return ""
 }
 
+// parseTagAttrs tokenises a tag's attributes: exact names
+// (lower-cased, first duplicate wins), quoted values
+// consumed whole (a lookalike inside a title value is
+// inert) and entity-decoded.
+func parseTagAttrs(tag string) map[string]string {
+	s := tag
+	if strings.HasPrefix(s, "<") {
+		s = s[1:]
+		// Skip the tag name.
+		i := 0
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '/' && s[i] != '>' {
+			i++
+		}
+		s = s[i:]
+	}
+	attrs := map[string]string{}
+	for i := 0; i < len(s); {
+		for i < len(s) && (isHTMLSpace(s[i]) || s[i] == '/') {
+			i++
+		}
+		if i >= len(s) || s[i] == '>' {
+			break
+		}
+		start := i
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
+			i++
+		}
+		name := strings.ToLower(s[start:i])
+		for i < len(s) && isHTMLSpace(s[i]) {
+			i++
+		}
+		value := ""
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && isHTMLSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				vstart := i
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				value = s[vstart:i]
+				if i < len(s) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '>' {
+					i++
+				}
+				value = s[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = html.UnescapeString(value)
+			}
+		}
+	}
+	return attrs
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
 // attrValue returns the value of attribute name in a tag,
 // quoted or unquoted. The boolean reports presence, so an
 // empty value is distinguishable from a missing attribute.
 func attrValue(tag, name string) (string, bool) {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name +
-		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", false
-	}
-	for _, g := range m[1:] {
-		if g != "" {
-			return g, true
-		}
-	}
-	return "", true
+	value, ok := parseTagAttrs(tag)[strings.ToLower(name)]
+	return value, ok
 }
 
 // hasAttr reports whether a boolean-style attribute is
 // present at all (for example crossorigin with no value).
 func hasAttr(tag, name string) bool {
-	if _, ok := attrValue(tag, name); ok {
-		return true
+	_, ok := parseTagAttrs(tag)[strings.ToLower(name)]
+	return ok
+}
+
+// extractTags returns the opening-tag texts for name in a
+// body, skipping HTML comments and honouring quoted
+// values (a > inside quotes does not end the tag).
+func extractTags(body, name string) []string {
+	lower := strings.ToLower(body)
+	var out []string
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		start := k
+		for k < len(body) && (body[k] >= 'a' && body[k] <= 'z' ||
+			body[k] >= 'A' && body[k] <= 'Z' ||
+			body[k] >= '0' && body[k] <= '9' || body[k] == '-') {
+			k++
+		}
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			break
+		}
+		if start < k && lower[start:k] == name {
+			out = append(out, body[i:end+1])
+		}
+		i = end + 1
 	}
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + name + `(?:\s|/?>|$)`)
-	return re.MatchString(tag)
+	return out
 }
 
 // templateOf collapses ID-like path segments so the same

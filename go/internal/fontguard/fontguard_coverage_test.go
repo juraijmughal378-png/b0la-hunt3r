@@ -100,9 +100,16 @@ func TestCoverageMultipleSourcesAndDecls(t *testing.T) {
 }
 
 func TestCoverageIgnoredBodies(t *testing.T) {
+	// Hardening wave 7: an unclosed @font-face block is
+	// closed by EOF in CSS, so it is inventoried (the old
+	// ignored-body pin is corrected).
+	entries := Analyze([]models.Exchange{page(covURL,
+		`<style>@font-face{font-family:X;src:url(/x.woff2);font-display:swap</style>`)})
+	if len(entries) != 1 || entries[0].Verdict != VerdictSameOriginFont {
+		t.Fatalf("unclosed block entries = %+v", entries)
+	}
 	for _, body := range []string{
 		`<style>body{font-family:X}</style>`,
-		`<style>@font-face{font-family:X;src:url(/x.woff2)</style>`,
 		`<p>@font-face</p>`,
 	} {
 		entries := Analyze([]models.Exchange{page(covURL, body)})
@@ -341,7 +348,7 @@ func TestCoverageClassifyTargetDirect(t *testing.T) {
 		{"https://cdn.example.test/x.js", "https", "https", "cross-origin"},
 		{"https://app.example.test:8443/x.js", "https", "https", "cross-origin"},
 		{"http://app.example.test/x.js", "http", "http", "cross-origin"},
-		{"http:///no-host", "malformed", "http", "malformed"},
+		{"http:///no-host", "http", "http", "cross-origin"}, // hardening wave 7: WHATWG authority parsing
 		{"https://exa mple.test/x.js", "malformed", "https", "malformed"},
 		{"//cdn.example.test/x.js", "protocol-relative", "https", "cross-origin"},
 		{"//app.example.test/x.js", "protocol-relative", "https", "same-origin"},

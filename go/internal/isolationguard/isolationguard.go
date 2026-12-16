@@ -29,9 +29,11 @@
 //     explicitly unsafe-none.
 //   - isolationguard_coop_missing (loud): https HTML
 //     response with no COOP at all.
-//   - isolationguard_coep_without_coop (loud): COEP
-//     present while COOP is absent or unsafe-none —
-//     isolation never achieved.
+//   - isolationguard_coep_without_coop (loud): an
+//     embedding-restricting COEP (require-corp or
+//     credentialless; unsafe-none is no policy) while
+//     COOP is absent or unsafe-none — isolation never
+//     achieved.
 //   - isolationguard_corp_cross_origin_authenticated
 //     (loud): CORP cross-origin on a response to a
 //     request carrying Authorization or Cookie.
@@ -177,8 +179,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			add(ex, template, VerdictCOOPMissing, true, "")
 		}
 
-		if models.HasHeader(resp, "cross-origin-embedder-policy") &&
-			(!coopPresent || coopUnsafe) {
+		if coepIsEmbedderPolicy(resp) && (!coopPresent || coopUnsafe) {
 			add(ex, template, VerdictCOEPWithoutCOOP, true, "")
 		}
 
@@ -189,7 +190,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			add(ex, template, VerdictCORPCrossOriginAuth, true, "")
 		}
 
-		if pp, ok := models.HeaderValue(resp, "permissions-policy"); ok {
+		for _, pp := range models.HeaderValues(resp, "permissions-policy") {
 			for _, feature := range wildcardFeatures(pp) {
 				add(ex, template, VerdictPermissionsWildcard, true, feature)
 			}
@@ -234,25 +235,84 @@ func firstToken(headers []models.HeaderRecord, name string) (string, bool) {
 	if i := strings.IndexAny(v, ";,"); i >= 0 {
 		v = v[:i]
 	}
-	return strings.ToLower(strings.TrimSpace(v)), true
+	return strings.ToLower(strings.Trim(v, " \t")), true
+}
+
+// coepIsEmbedderPolicy reports whether a COEP header
+// actually restricts embedding: require-corp or
+// credentialless. unsafe-none is the explicit no-policy
+// value and an unrecognised value is ignored by browsers,
+// so neither is a failed isolation attempt. A present
+// header with no recorded value is judged on presence —
+// never guessed, never dropped.
+func coepIsEmbedderPolicy(headers []models.HeaderRecord) bool {
+	if !models.HasHeader(headers, "cross-origin-embedder-policy") {
+		return false
+	}
+	value, known := firstToken(headers, "cross-origin-embedder-policy")
+	if !known {
+		return true
+	}
+	return value == "require-corp" || value == "credentialless"
 }
 
 // isHTTPSHTML reports whether the exchange is an https
-// HTML document: content-type text/html when captured,
-// else an <html marker in the bounded body scan.
+// HTML document: the content-type essence is text/html
+// (or application/xhtml+xml) when a value was recorded —
+// a parameter merely mentioning text/html, or text/htmlx,
+// is not a page — else an anchored <html> document start
+// in the bounded body scan.
 func isHTTPSHTML(ex models.Exchange) bool {
 	u, err := url.Parse(ex.URL)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") {
 		return false
 	}
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
-		return strings.Contains(strings.ToLower(ct), "text/html")
+		essence, _, _ := strings.Cut(ct, ";")
+		essence = strings.ToLower(strings.Trim(essence, " \t"))
+		return essence == "text/html" || essence == "application/xhtml+xml"
 	}
 	body := ex.ResponseBody
 	if len(body) > maxBodyScan {
 		body = body[:maxBodyScan]
 	}
-	return strings.Contains(strings.ToLower(body), "<html")
+	return sniffsHTMLDocument(body)
+}
+
+// sniffsHTMLDocument reports whether body opens as an HTML
+// document: optional BOM, ASCII whitespace, comments,
+// doctype and processing instructions, then an <html> tag
+// with a real tag boundary. "<html" buried in a JSON
+// string or an <htmlx> element is not a document.
+func sniffsHTMLDocument(body string) bool {
+	s := strings.TrimPrefix(body, "\ufeff")
+	for {
+		s = strings.TrimLeft(s, " \t\n\f\r")
+		lower := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(lower, "<!--"):
+			end := strings.Index(s[4:], "-->")
+			if end < 0 {
+				return false
+			}
+			s = s[4+end+3:]
+		case strings.HasPrefix(lower, "<!doctype"), strings.HasPrefix(lower, "<?"):
+			end := strings.IndexByte(s, '>')
+			if end < 0 {
+				return false
+			}
+			s = s[end+1:]
+		default:
+			if !strings.HasPrefix(lower, "<html") || len(s) == 5 {
+				return false
+			}
+			switch s[5] {
+			case ' ', '\t', '\n', '\f', '\r', '>', '/':
+				return true
+			}
+			return false
+		}
+	}
 }
 
 // wildcardFeatures returns the sensitive features a
@@ -265,14 +325,20 @@ func wildcardFeatures(value string) []string {
 		if !ok {
 			continue
 		}
-		name = strings.ToLower(strings.TrimSpace(name))
+		name = strings.ToLower(strings.Trim(name, " \t"))
 		if !sensitiveFeatures[name] {
 			continue
 		}
-		allow = strings.TrimSpace(allow)
-		allow = strings.TrimPrefix(allow, "(")
-		allow = strings.TrimSuffix(allow, ")")
-		for _, tok := range strings.Fields(allow) {
+		allow = strings.Trim(allow, " \t")
+		if len(allow) >= 2 && allow[0] == '(' && allow[len(allow)-1] == ')' {
+			allow = allow[1 : len(allow)-1]
+		}
+		// Structured-field whitespace is space/tab only:
+		// an NBSP-joined token is one invalid token, not
+		// a wildcard grant.
+		for _, tok := range strings.FieldsFunc(allow, func(r rune) bool {
+			return r == ' ' || r == '\t'
+		}) {
 			if tok == "*" {
 				found[name] = true
 			}
@@ -281,15 +347,30 @@ func wildcardFeatures(value string) []string {
 	return sortedKeys(found)
 }
 
-// splitDirectives splits on commas outside parentheses,
-// since allowlists may contain comma-free parenthesised
-// origin lists but directives are comma-separated.
+// splitDirectives splits on commas outside parentheses
+// and quoted strings, since allowlists may contain
+// parenthesised origin lists (and quoted origins may
+// themselves contain commas and parentheses) but
+// directives are comma-separated.
 func splitDirectives(value string) []string {
 	parts := []string{}
 	depth := 0
 	start := 0
+	inQuote := false
 	for i := 0; i < len(value); i++ {
-		switch value[i] {
+		c := value[i]
+		if inQuote {
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
 		case '(':
 			depth++
 		case ')':

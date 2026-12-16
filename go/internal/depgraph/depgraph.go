@@ -11,9 +11,15 @@
 //
 // Rules (both must hold for an edge):
 //
-// 1. Producer: an operation whose 2xx response schema declares at
-// least one id-like field — a field whose normalised name is `id`
-// or `uuid`, or ends in `id` (order_id, postId, vehicleId). A GET
+// 1. Producer: an operation whose 2xx response schema (201
+// Created included — the canonical create answer) declares at
+// least one id-like field at the object root, in list items, or
+// under a data/result envelope — a field whose normalised name
+// is `id`/`uuid`/`guid` or ends in `id`/`uuid` (order_id,
+// postId, vehicleId, postUuid), never a word that merely ends in
+// the letters "id" (valid, paid, grid) and never a nested
+// relation's id (author.id is the author's, not the object's).
+// A GET
 // list operation counts too: its items are identifiers the caller
 // can then consume (GET /vehicles -> GET /vehicle/{vehicleId}/
 // location).
@@ -21,9 +27,11 @@
 // segment, and the producer's path starts (segment-wise) with the
 // consumer's path up to its first parameter — the shared
 // collection prefix (POST /community/posts and GET
-// /community/posts/{postId} share /community/posts). The
-// parameter must match the producer's id field: same normalised
-// name, or a `*id` parameter against an `id`/`uuid` field.
+// /community/posts/{postId} share /community/posts; a parameter
+// may sit inside a segment, {postId}.json). The parameter must
+// match the producer's id field: same normalised name, an
+// id-like parameter against a bare `id`/`uuid`/`guid` field, or
+// a bare `{id}`/`{uuid}` parameter against any id-like field.
 //
 // Unresolved consumers are the parameterised operations no
 // producer feeds — the places the replay engine (Week 3) cannot
@@ -36,6 +44,7 @@ package depgraph
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
@@ -43,7 +52,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
-var paramRe = regexp.MustCompile(`^\{[^/{}]+\}$`)
+var paramRe = regexp.MustCompile(`\{([^{}]+)\}`)
 
 // normalise lowercases a name and drops `_`/`-`: `vehicleId` ->
 // `vehicleid`, `order_id` -> `orderid`, `uuid` -> `uuid`.
@@ -51,11 +60,36 @@ func normalise(name string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
 }
 
-// isIDLike reports whether a field name is id-like: its
-// normalised name is `id` or `uuid`, or ends in `id`.
+// nonIDWords end in the letters "id" without naming an
+// identifier; they must not manufacture producers.
+var nonIDWords = map[string]bool{
+	"valid": true, "invalid": true, "paid": true, "prepaid": true,
+	"overpaid": true, "grid": true, "android": true, "hybrid": true,
+	"rapid": true, "fluid": true, "liquid": true, "solid": true,
+	"candid": true, "florid": true, "placid": true, "limpid": true,
+	"turbid": true, "morbid": true, "sordid": true,
+}
+
+// isIDLike reports whether a field or parameter name is id-like:
+// its normalised name is `id`, `uuid` or `guid`, or ends in `id`
+// or `uuid` (userid, postUuid) — minus the nonIDWords.
 func isIDLike(fieldName string) bool {
 	normalised := normalise(fieldName)
-	return normalised == "id" || normalised == "uuid" || strings.HasSuffix(normalised, "id")
+	if nonIDWords[normalised] {
+		return false
+	}
+	return normalised == "id" || normalised == "uuid" || normalised == "guid" ||
+		strings.HasSuffix(normalised, "id") || strings.HasSuffix(normalised, "uuid")
+}
+
+// segmentParams returns the `{param}` names embedded in one path
+// segment (a whole-segment parameter, or {postId}.json / file-{id}).
+func segmentParams(segment string) []string {
+	out := []string{}
+	for _, match := range paramRe.FindAllStringSubmatch(segment, -1) {
+		out = append(out, match[1])
+	}
+	return out
 }
 
 func segments(path string) []string {
@@ -74,7 +108,7 @@ func segments(path string) []string {
 func consumerPrefix(operation models.Operation) []string {
 	segs := segments(operation.Path)
 	for i, segment := range segs {
-		if paramRe.MatchString(segment) {
+		if len(segmentParams(segment)) > 0 {
 			return segs[:i]
 		}
 	}
@@ -88,14 +122,41 @@ func paramMatches(param, idField string) bool {
 	paramNorm := normalise(param)
 	fieldNorm := normalise(idField)
 	if paramNorm == fieldNorm {
+		return isIDLike(param)
+	}
+	bare := func(norm string) bool {
+		return norm == "id" || norm == "uuid" || norm == "guid"
+	}
+	// {postId} is fed by a bare id field; a bare {id}/{uuid} is
+	// fed by any id-like field (postId, docUuid).
+	return (isIDLike(param) && bare(fieldNorm)) ||
+		(bare(paramNorm) && isIDLike(idField))
+}
+
+// envelopeSegments are response wrapper names whose contents
+// are the produced object itself ({"data": {"id": …}}), unlike a
+// nested relation ({"author": {"id": …}}).
+var envelopeSegments = map[string]bool{
+	"data": true, "result": true, "results": true, "item": true,
+	"items": true, "record": true, "records": true, "resource": true,
+}
+
+// producerPathOK reports whether a declared field's containing
+// path is the produced object: the root, list items, or one
+// envelope segment (optionally a list under it).
+func producerPathOK(path string) bool {
+	if path == "" || path == "[*]" {
 		return true
 	}
-	return strings.HasSuffix(paramNorm, "id") && (fieldNorm == "id" || fieldNorm == "uuid")
+	name := strings.TrimSuffix(path, "[*]")
+	return !strings.Contains(name, ".") && envelopeSegments[strings.ToLower(name)]
 }
 
 // ProducerIDFields returns the id-like field names an operation's
-// 2xx response declares (leaf names only — `posts[*].id` counts
-// as `id`).
+// 2xx responses declare at the produced object's root (leaf
+// names only — `posts[*].id` and `data.id` count as `id`; a
+// nested relation's `author.id` does not). Every declared 2xx
+// status is read, so a 201-only create is a producer.
 func ProducerIDFields(spec map[string]any, operation models.Operation) map[string]bool {
 	components := map[string]any{}
 	if comps, ok := spec["components"].(map[string]any); ok {
@@ -103,18 +164,40 @@ func ProducerIDFields(spec map[string]any, operation models.Operation) map[strin
 			components = schemas
 		}
 	}
-	schema := exposure.ResponseSchema(spec, operation, 200)
-	if schema == nil {
-		return map[string]bool{}
-	}
-	pairs := exposure.DeclaredFieldPairs(schema, components)
 	fields := make(map[string]bool)
-	for pair := range pairs {
-		if isIDLike(pair.Name) {
-			fields[pair.Name] = true
+	for _, status := range declared2xxStatuses(spec, operation) {
+		schema := exposure.ResponseSchema(spec, operation, status)
+		if schema == nil {
+			continue
+		}
+		for pair := range exposure.DeclaredFieldPairs(schema, components) {
+			if producerPathOK(pair.Path) && isIDLike(pair.Name) {
+				fields[pair.Name] = true
+			}
 		}
 	}
 	return fields
+}
+
+// declared2xxStatuses lists the numeric 2xx response statuses an
+// operation declares, sorted; with none declared it falls back
+// to 200 so the "2xx"/"default" schema lookup still runs.
+func declared2xxStatuses(spec map[string]any, operation models.Operation) []int {
+	paths, _ := spec["paths"].(map[string]any)
+	item, _ := paths[operation.Path].(map[string]any)
+	details, _ := item[strings.ToLower(operation.Method)].(map[string]any)
+	responses, _ := details["responses"].(map[string]any)
+	statuses := []int{}
+	for key := range responses {
+		if code, err := strconv.Atoi(key); err == nil && code >= 200 && code < 300 {
+			statuses = append(statuses, code)
+		}
+	}
+	if len(statuses) == 0 {
+		return []int{200}
+	}
+	sort.Ints(statuses)
+	return statuses
 }
 
 // DependencyGraph is the inferred producer -> consumer edges of a
@@ -132,11 +215,20 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 		operation models.Operation
 		fields    map[string]bool
 	}
-	producers := []producer{}
+	// Index producers by every segment prefix of their path, so a
+	// consumer looks up its collection prefix directly instead of
+	// scanning every producer (quadratic on a huge spec).
+	byPrefix := map[string][]producer{}
 	for _, operation := range operations {
 		fields := ProducerIDFields(spec, operation)
-		if len(fields) > 0 {
-			producers = append(producers, producer{operation, fields})
+		if len(fields) == 0 {
+			continue
+		}
+		p := producer{operation, fields}
+		segs := segments(operation.Path)
+		for i := 0; i <= len(segs); i++ {
+			key := strings.Join(segs[:i], "/")
+			byPrefix[key] = append(byPrefix[key], p)
 		}
 	}
 
@@ -149,27 +241,11 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 		}
 		params := []string{}
 		for _, segment := range segments(consumer.Path) {
-			if paramRe.MatchString(segment) {
-				params = append(params, segment[1:len(segment)-1])
-			}
+			params = append(params, segmentParams(segment)...)
 		}
 		var found []models.DependencyEdge
-		for _, p := range producers {
+		for _, p := range byPrefix[strings.Join(prefix, "/")] {
 			if p.operation == consumer {
-				continue
-			}
-			producerSegments := segments(p.operation.Path)
-			if len(producerSegments) < len(prefix) {
-				continue
-			}
-			match := true
-			for i, seg := range prefix {
-				if producerSegments[i] != seg {
-					match = false
-					break
-				}
-			}
-			if !match {
 				continue
 			}
 			for _, param := range params {
@@ -204,7 +280,10 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 		if edges[i].Consumer.Method != edges[j].Consumer.Method {
 			return edges[i].Consumer.Method < edges[j].Consumer.Method
 		}
-		return edges[i].Producer.Path < edges[j].Producer.Path
+		if edges[i].Producer.Path != edges[j].Producer.Path {
+			return edges[i].Producer.Path < edges[j].Producer.Path
+		}
+		return edges[i].Producer.Method < edges[j].Producer.Method
 	})
 	return DependencyGraph{Edges: edges, Unresolved: unresolved}
 }

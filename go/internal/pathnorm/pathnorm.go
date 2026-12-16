@@ -80,7 +80,10 @@
 //     the entry exists so that behaviour is on the
 //     record rather than invisible.
 //
-// Entries carry the canonical template (ID-shaped
+// Canonical-refused evidence and twin shapes are scoped
+// to one authority host: a refusal on one host promotes
+// nothing on another. Entries carry the canonical
+// template (ID-shaped
 // segments folded to {id}, token-shaped segments
 // folded by models.FoldPathSegment) and shape names
 // only — never the raw variant path, whose segments
@@ -212,6 +215,7 @@ func joinStatuses(statuses []int) string {
 // raw spelling already was the canonical one.
 type record struct {
 	method   string
+	host     string // authority scope for evidence/twins; "" for relative
 	template string
 	identity string
 	status   int
@@ -242,13 +246,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if method == "" {
 			continue
 		}
-		raw, ok := rawPath(e.URL)
+		raw, host, ok := rawPathHost(e.URL)
 		if !ok {
 			continue
 		}
 		canonical := canonicalPath(raw)
 		rec := &record{
 			method:   method,
+			host:     host,
 			template: templateOf(canonical),
 			identity: e.IdentityLabel,
 			status:   e.Status,
@@ -268,11 +273,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// evidence is gathered across groups because a
 	// case variant's canonical twin lives under a
 	// differently-cased template.
-	type groupKey struct{ method, template string }
+	type groupKey struct{ method, host, template string }
 	groups := map[groupKey][]*record{}
 	var order []groupKey
 	for _, rec := range records {
-		k := groupKey{rec.method, rec.template}
+		k := groupKey{rec.method, rec.host, rec.template}
 		if _, seen := groups[k]; !seen {
 			order = append(order, k)
 		}
@@ -288,9 +293,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !rec.canonicalSpelling || (rec.status != 401 && rec.status != 403) {
 			continue
 		}
-		k := groupKey{rec.method, rec.template}
+		k := groupKey{rec.method, rec.host, rec.template}
 		refusedByTemplate[k] = append(refusedByTemplate[k], rec)
-		lk := groupKey{rec.method, strings.ToLower(rec.template)}
+		lk := groupKey{rec.method, rec.host, strings.ToLower(rec.template)}
 		refusedByLower[lk] = append(refusedByLower[lk], rec)
 	}
 
@@ -339,7 +344,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				bearing = append(bearing, refusedByTemplate[k]...)
 			}
 			if v.shapes[ShapeCaseVariant] {
-				lk := groupKey{k.method, strings.ToLower(k.template)}
+				lk := groupKey{k.method, k.host, strings.ToLower(k.template)}
 				for _, r := range refusedByLower[lk] {
 					if r.template != k.template {
 						bearing = append(bearing, r)
@@ -366,16 +371,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			CanonicalRefused: len(pool),
 		}
 		shapeSet := map[string]bool{}
+		identitySet := map[string]bool{}
+		statusSet := map[int]bool{}
 		for _, v := range contributing {
 			for shape := range v.shapes {
 				shapeSet[shape] = true
 			}
-			if !contains(entry.Identities, v.identity) {
-				entry.Identities = append(entry.Identities, v.identity)
-			}
-			if !containsInt(entry.Statuses, v.status) {
-				entry.Statuses = append(entry.Statuses, v.status)
-			}
+			identitySet[v.identity] = true
+			statusSet[v.status] = true
+		}
+		for identity := range identitySet {
+			entry.Identities = append(entry.Identities, identity)
+		}
+		for status := range statusSet {
+			entry.Statuses = append(entry.Statuses, status)
 		}
 		for shape := range shapeSet {
 			entry.Shapes = append(entry.Shapes, shape)
@@ -399,11 +408,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Method != out[j].Method {
 			return out[i].Method < out[j].Method
 		}
-		// Unreachable by design: one entry is emitted
-		// per (method, template), so the verdict
-		// tiebreak never decides. Kept as a defensive
-		// total order, not faked with a test.
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		// Same template on two hosts: order by volume so
+		// the output is deterministic.
+		return out[i].Hits > out[j].Hits
 	})
 	return out
 }
@@ -421,14 +431,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // lowercase one (/Admin beside /ADMIN), every
 // spelling is a variant of the others.
 func applyTwinShapes(records []*record) {
-	type groupKey struct{ method, template string }
+	type groupKey struct{ method, host, template string }
 	canonicalSeen := map[groupKey]bool{}
 	templatesByLower := map[groupKey]map[string]bool{}
 	for _, rec := range records {
 		if rec.canonicalSpelling {
-			canonicalSeen[groupKey{rec.method, rec.template}] = true
+			canonicalSeen[groupKey{rec.method, rec.host, rec.template}] = true
 		}
-		lk := groupKey{rec.method, strings.ToLower(rec.template)}
+		lk := groupKey{rec.method, rec.host, strings.ToLower(rec.template)}
 		if templatesByLower[lk] == nil {
 			templatesByLower[lk] = map[string]bool{}
 		}
@@ -436,10 +446,10 @@ func applyTwinShapes(records []*record) {
 	}
 	for _, rec := range records {
 		if rec.trailingCandidate &&
-			canonicalSeen[groupKey{rec.method, rec.template}] {
+			canonicalSeen[groupKey{rec.method, rec.host, rec.template}] {
 			rec.shapes[ShapeTrailingSlash] = true
 		}
-		lk := groupKey{rec.method, strings.ToLower(rec.template)}
+		lk := groupKey{rec.method, rec.host, strings.ToLower(rec.template)}
 		if len(templatesByLower[lk]) > 1 &&
 			rec.template != strings.ToLower(rec.template) {
 			rec.shapes[ShapeCaseVariant] = true
@@ -465,46 +475,126 @@ func anyLoud(shapes []string) bool {
 	return false
 }
 
-// rawPath extracts the path from a recorded URL
-// exactly as spelled, without any normalisation:
-// scheme and host are stripped, query and fragment
-// cut. net/url is deliberately not used — it
-// resolves or re-encodes some spellings (dot
-// segments, escapes) that this inventory exists to
-// see. A host-only URL yields "/"; a relative
-// recording yields its path as written; an empty
-// URL yields ok=false.
+// rawPath extracts the path from a recorded URL exactly
+// as spelled; see rawPathHost.
 func rawPath(rawURL string) (string, bool) {
+	path, _, ok := rawPathHost(rawURL)
+	return path, ok
+}
+
+// rawPathHost extracts the path and authority host from a
+// recorded URL exactly as spelled, without normalisation:
+// scheme and host are stripped, query and fragment cut.
+// net/url is deliberately not used — it resolves or
+// re-encodes some spellings (dot segments, escapes) that
+// this inventory exists to see. A scheme only counts at
+// the very start ("://" later is path text), and backslash
+// authorities (https:\\host\admin, \\host\admin) are
+// authorities a browser resolves, not path segments. The
+// host scopes canonical-refused evidence and twin shapes:
+// a refusal on one host says nothing about another. A
+// host-only URL yields "/"; a relative recording yields
+// its path as written and no host; an empty URL yields
+// ok=false.
+func rawPathHost(rawURL string) (string, string, bool) {
 	s := strings.TrimSpace(rawURL)
 	if s == "" {
-		return "", false
+		return "", "", false
 	}
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		s = s[:i]
 	}
-	if i := strings.Index(s, "://"); i >= 0 {
-		rest := s[i+3:]
-		// A backslash can be the first path separator
-		// (https://host\admin): it starts the raw path
-		// exactly as spelled.
-		if j := strings.IndexAny(rest, `/\`); j >= 0 {
-			return rest[j:], true
-		}
-		return "/", true
-	}
-	if strings.HasPrefix(s, "//") {
-		// Protocol-relative: the first segment is a host.
-		rest := s[2:]
-		if j := strings.IndexAny(rest, `/\`); j >= 0 {
-			return rest[j:], true
-		}
-		return "/", true
-	}
 	if s == "" {
-		// The recording was only a query or fragment.
-		return "", false
+		return "", "", false
 	}
-	return s, true
+	rest := ""
+	sepBackslash := false
+	if i := schemeAuthorityEnd(s); i >= 0 {
+		rest = s[i:]
+		// A backslash in the authority separator is itself
+		// the non-canonical spelling; keep it visible in
+		// the raw path so the shape inventories.
+		sepBackslash = strings.Contains(s[:i], `\`)
+	} else if len(s) >= 2 && isSlashByte(s[0]) && isSlashByte(s[1]) &&
+		(s[0] == '\\' || s[1] == '\\') {
+		// Backslash protocol-relative authority. A plain
+		// "//" prefix is also an authority (below), but
+		// "//admin" recorded against a known host is the
+		// double-slash variant shape, and recordings do
+		// not distinguish the two — the established
+		// reading keeps "//" as path (see rawPath tests
+		// for the protocol-relative pin, which carries a
+		// dotted host). Dotted first segment decides.
+		rest = s[2:]
+	} else if strings.HasPrefix(s, "//") && looksLikeHost(firstSegment(s[2:])) {
+		rest = s[2:]
+	}
+	if rest != "" || schemeAuthorityEnd(s) >= 0 {
+		if j := strings.IndexAny(rest, `/\`); j >= 0 {
+			if sepBackslash {
+				return `\` + rest[j+1:], authorityHost(rest[:j]), true
+			}
+			return rest[j:], authorityHost(rest[:j]), true
+		}
+		return "/", authorityHost(rest), true
+	}
+	return s, "", true
+}
+
+func isSlashByte(b byte) bool { return b == '/' || b == '\\' }
+
+func firstSegment(s string) string {
+	if i := strings.IndexAny(s, `/\`); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// looksLikeHost reports whether a protocol-relative first
+// segment is a host (dotted, or carrying a port/userinfo)
+// rather than a double-slash path segment.
+func looksLikeHost(seg string) bool {
+	return strings.ContainsAny(seg, ".:@")
+}
+
+// schemeAuthorityEnd returns the index just past
+// "scheme:" plus any run of slashes/backslashes when s
+// starts with a scheme and an authority spelling
+// (scheme://, scheme:\\, scheme:/\), or -1. A bare
+// "scheme:path" with no slashes is not an authority URL
+// here and stays a relative path spelling.
+func schemeAuthorityEnd(s string) int {
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') {
+			i++
+			continue
+		}
+		break
+	}
+	if i == 0 || i >= len(s) || s[i] != ':' {
+		return -1
+	}
+	j := i + 1
+	for j < len(s) && isSlashByte(s[j]) {
+		j++
+	}
+	if j == i+1 {
+		return -1
+	}
+	return j
+}
+
+// authorityHost reduces an authority to its host scope:
+// userinfo stripped, lowercased, trailing dot trimmed.
+// The port stays: a different port is a different origin.
+func authorityHost(authority string) string {
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		authority = authority[i+1:]
+	}
+	return strings.TrimSuffix(strings.ToLower(authority), ".")
 }
 
 // canonicalPath computes the canonical form of a raw
@@ -526,6 +616,12 @@ func canonicalPath(raw string) string {
 		decoded = next
 	}
 	decoded = strings.ReplaceAll(decoded, `\`, "/")
+	// Slash spellings some stacks fold to '/': overlong
+	// UTF-8 (%c0%af, decoded to those raw bytes above),
+	// IIS %u escapes, and unicode slash characters.
+	decoded = strings.ReplaceAll(decoded, "\xc0\xaf", "/")
+	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", "/")
+	decoded = replaceUnicodeSlashes(decoded)
 	var stack []string
 	for _, seg := range strings.Split(decoded, "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
@@ -556,6 +652,24 @@ func percentDecode(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+5 < len(s) && (s[i+1] == 'u' || s[i+1] == 'U') {
+			// IIS %uXXXX: only the separator/dot code
+			// points some stacks fold are decoded.
+			switch strings.ToLower(s[i+2 : i+6]) {
+			case "002f", "2215", "ff0f":
+				b.WriteByte('/')
+				i += 5
+				continue
+			case "005c", "ff3c":
+				b.WriteByte('\\')
+				i += 5
+				continue
+			case "002e":
+				b.WriteByte('.')
+				i += 5
+				continue
+			}
+		}
 		if s[i] == '%' && i+2 < len(s) {
 			if hi, ok1 := hexValue(s[i+1]); ok1 {
 				if lo, ok2 := hexValue(s[i+2]); ok2 {
@@ -611,19 +725,29 @@ func intrinsicShapes(raw string) map[string]bool {
 	if hasDoubleEncoding(lower) {
 		shapes[ShapeDoubleEncoded] = true
 	}
-	if strings.Contains(raw, ";") {
+	if strings.Contains(raw, ";") || strings.Contains(lower, "%3b") {
 		shapes[ShapeMatrixParam] = true
+	}
+	if strings.Contains(lower, "%c0%af") || strings.Contains(lower, "%u002f") ||
+		strings.ContainsAny(raw, "／∕＼") {
+		shapes[ShapeEncodedSlash] = true
 	}
 	if hasEncodedUnreserved(lower) {
 		shapes[ShapeEncodedUnreserved] = true
 	}
 	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == '/' || r == '\\'
+		return r == '/' || r == '\\' || r == '／' || r == '∕' || r == '＼'
 	}) {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		switch seg {
+		if i := strings.Index(strings.ToLower(seg), "%3b"); i >= 0 {
+			seg = seg[:i]
+		}
+		// Encoded dots spell the same segment: %2e%2e and
+		// .%2e are dotdot segments, not a quieter shape.
+		decodedSeg := strings.ReplaceAll(strings.ToLower(seg), "%2e", ".")
+		switch decodedSeg {
 		case ".":
 			shapes[ShapeDotSegment] = true
 		case "..":
@@ -710,13 +834,32 @@ func templateOf(canonical string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		switch {
+		case hasControlOrInvalid(seg):
+			// A decoded control character (or invalid
+			// UTF-8) must never ride into a template:
+			// it forges log lines and report rows.
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
 			segments = append(segments, "{id}")
-		} else {
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+func hasControlOrInvalid(seg string) bool {
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f || r == '�' {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceUnicodeSlashes(s string) string {
+	return strings.NewReplacer("／", "/", "∕", "/", "＼", "/").Replace(s)
 }
 
 // isIDShaped reports whether a segment looks like an
@@ -731,21 +874,3 @@ var (
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
 )
-
-func contains(list []string, want string) bool {
-	for _, s := range list {
-		if s == want {
-			return true
-		}
-	}
-	return false
-}
-
-func containsInt(list []int, want int) bool {
-	for _, n := range list {
-		if n == want {
-			return true
-		}
-	}
-	return false
-}

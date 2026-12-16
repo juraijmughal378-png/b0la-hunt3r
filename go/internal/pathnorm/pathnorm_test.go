@@ -47,7 +47,7 @@ func TestIntrinsicShapesServed(t *testing.T) {
 		{"https://api.example.test/admin%5cusers", ShapeEncodedBackslash, "/admin/users", false},
 		{`https://api.example.test\admin`, ShapeRawBackslash, "/admin", false},
 		{`https://api.example.test/api\..\admin`, ShapeDotDotSegment, "/admin", true},
-		{"https://api.example.test/%2e%2e/admin", ShapeEncodedDot, "/admin", false},
+		{"https://api.example.test/%2e%2e/admin", ShapeEncodedDot, "/admin", true}, // encoded dotdot is loud (wave 10)
 		{"https://api.example.test/admin%252fusers", ShapeDoubleEncoded, "/admin/users", true},
 		{"https://api.example.test/admin;jsessionid=abc123", ShapeMatrixParam, "/admin", false},
 	}

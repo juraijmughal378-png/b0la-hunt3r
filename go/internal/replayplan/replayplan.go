@@ -15,7 +15,9 @@
 package replayplan
 
 import (
+	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -65,6 +67,8 @@ var authSegments = map[string]bool{
 	"token": true, "refresh": true,
 	"password": true, "passwd": true,
 	"sso": true, "saml": true, "oidc": true,
+	"forgot": true, "reset": true, "verify": true,
+	"otp": true, "mfa": true, "totp": true, "magic": true,
 }
 
 // Draft builds draft checks from the owner's recorded
@@ -98,7 +102,8 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 		if ex.IdentityLabel != ownerLabel {
 			continue
 		}
-		template, resource, ok := objectTemplate(ex.URL)
+		cleaned := cleanDraftURL(ex.URL)
+		template, resource, ok := objectTemplate(cleaned)
 		if !ok {
 			continue
 		}
@@ -111,7 +116,7 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 		checks = append(checks, DraftCheck{
 			Name:    uniqueName("read-"+resource+"-{id}", usedNames),
 			Kind:    "read",
-			ReadURL: ex.URL,
+			ReadURL: cleaned,
 		})
 		for _, method := range writeMethods {
 			seen[method+" "+template] = true
@@ -122,12 +127,12 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 			checks = append(checks, DraftCheck{
 				Name:          uniqueName(strings.ToLower(method)+"-"+resource+"-{id}", usedNames),
 				Kind:          "write",
-				ReadURL:       ex.URL,
+				ReadURL:       cleaned,
 				WriteMethod:   method,
-				WriteURL:      ex.URL,
+				WriteURL:      cleaned,
 				WriteBody:     body,
 				RestoreMethod: "PUT",
-				RestoreURL:    ex.URL,
+				RestoreURL:    cleaned,
 				RestoreBody:   placeholderRestoreBody,
 			})
 		}
@@ -149,7 +154,12 @@ func objectTemplate(rawURL string) (template, resource string, ok bool) {
 	if err != nil || u.Path == "" {
 		return "", "", false
 	}
-	segments := strings.Split(strings.Trim(u.Path, "/"), "/")
+	var segments []string
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg != "" {
+			segments = append(segments, seg)
+		}
+	}
 	lastID := -1
 	for i, seg := range segments {
 		if isAuthSegment(seg) {
@@ -180,37 +190,144 @@ func objectTemplate(rawURL string) (template, resource string, ok bool) {
 		}
 	}
 	var b strings.Builder
-	if u.Scheme != "" {
-		b.WriteString(strings.ToLower(u.Scheme))
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "" {
+		b.WriteString(scheme)
 		b.WriteString("://")
 	}
-	b.WriteString(strings.ToLower(u.Host))
+	b.WriteString(canonicalHost(scheme, u.Host))
 	b.WriteString("/")
 	b.WriteString(strings.Join(parts, "/"))
 	if u.RawQuery != "" {
+		pairs := strings.Split(u.RawQuery, "&")
+		sort.Strings(pairs)
 		b.WriteString("?")
-		b.WriteString(u.RawQuery)
+		b.WriteString(strings.Join(pairs, "&"))
 	}
 	return b.String(), resource, true
 }
 
 // isAuthSegment reports whether a path segment names a
 // login/auth endpoint, matching whole words split on
-// '-' and '_' so "auth-callback" and "reset_password"
+// '-', '_', '.' and camelCase humps so "auth-callback",
+// "reset_password", "login.json" and "resetPassword"
 // count but "author" and "tokens" do not. A segment
 // that is itself an id is never an auth segment.
 func isAuthSegment(seg string) bool {
 	if isIDSegment(seg) {
 		return false
 	}
-	for _, word := range strings.FieldsFunc(strings.ToLower(seg), func(r rune) bool {
-		return r == '-' || r == '_'
-	}) {
+	words := segmentWords(seg)
+	for _, word := range words {
 		if authSegments[word] {
 			return true
 		}
 	}
+	// "signIn" splits to sign+in; the joined form is the
+	// auth word. Only joined forms already in the set
+	// count, so "authors" (one word) stays ordinary.
+	return authSegments[strings.Join(words, "")]
+}
+
+// segmentWords splits a segment into lower-cased words
+// on '-', '_', '.' and lower-to-upper camel humps.
+func segmentWords(seg string) []string {
+	var words []string
+	var cur []rune
+	prevLower := false
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for _, r := range seg {
+		if r == '-' || r == '_' || r == '.' {
+			flush()
+			prevLower = false
+			continue
+		}
+		if prevLower && r >= 'A' && r <= 'Z' {
+			flush()
+		}
+		cur = append(cur, r)
+		prevLower = r >= 'a' && r <= 'z'
+	}
+	flush()
+	return words
+}
+
+// sensitiveQueryWords name credential material when they
+// appear as a whole word in a query parameter name.
+var sensitiveQueryWords = map[string]bool{
+	"token": true, "auth": true, "password": true,
+	"passwd": true, "secret": true, "session": true,
+	"cookie": true, "credential": true, "credentials": true,
+	"signature": true, "sig": true, "jwt": true,
+	"bearer": true, "otp": true, "apikey": true,
+	"key": true, "private": true,
+}
+
+func sensitiveParam(name string) bool {
+	for _, w := range segmentWords(name) {
+		if sensitiveQueryWords[w] {
+			return true
+		}
+	}
 	return false
+}
+
+// cleanDraftURL strips credential material a recording
+// may carry in the URL itself — userinfo, sensitive
+// query/matrix parameters and the fragment — so a saved
+// draft plan never becomes a credential leak. The
+// object reference (path, ordinary query) is kept.
+func cleanDraftURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.User = nil
+	u.Fragment = ""
+	u.RawFragment = ""
+	if q := u.Query(); len(q) > 0 {
+		for name := range q {
+			if sensitiveParam(name) {
+				q.Del(name)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	if strings.Contains(u.Path, ";") {
+		segs := strings.Split(u.Path, "/")
+		for i, seg := range segs {
+			parts := strings.Split(seg, ";")
+			kept := parts[:1]
+			for _, param := range parts[1:] {
+				name, _, _ := strings.Cut(param, "=")
+				if !sensitiveParam(name) {
+					kept = append(kept, param)
+				}
+			}
+			segs[i] = strings.Join(kept, ";")
+		}
+		u.Path = strings.Join(segs, "/")
+	}
+	return u.String()
+}
+
+// canonicalHost folds host spellings a server treats as
+// one authority: case, a trailing dot and a default
+// port (including leading-zero spellings).
+func canonicalHost(scheme, host string) string {
+	host = strings.ToLower(host)
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		if n, err := strconv.Atoi(port); err == nil &&
+			(scheme == "https" && n == 443 || scheme == "http" && n == 80) {
+			host = h
+		}
+	}
+	return strings.TrimSuffix(host, ".")
 }
 
 // isIDSegment reports whether a path segment looks like

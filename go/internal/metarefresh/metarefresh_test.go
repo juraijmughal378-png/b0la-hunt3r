@@ -206,7 +206,7 @@ func TestParseContentDirect(t *testing.T) {
 		{"", "", "", false},
 		{"url=/x", "", "", false},
 		{"soon;url=/x", "", "", false},
-		{strings.Repeat("9", 400) + ";url=/x", "", "", false},
+		{strings.Repeat("9", 400) + ";url=/x", "huge", "/x", true},
 	}
 	for _, tc := range cases {
 		delay, target, ok := parseContent(tc.in)
