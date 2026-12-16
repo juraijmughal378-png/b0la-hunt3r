@@ -1,0 +1,817 @@
+// Package globalid recognises Relay-style GraphQL global
+// IDs: base64("Type:local-id") values handed to node(id:)
+// and nodes(ids:) root fields, and to ordinary id variables
+// whose variable name may give nothing away (cursor, ref,
+// key). The 2026-12-16 audit, following arXiv:2605.25865,
+// found these treated as opaque strings everywhere in
+// B0LA-HUNT3R: never decoded, type prefix never extracted,
+// so a cross-identity global ID in a badly named variable
+// was invisible and mutate-plan could not re-encode a swap.
+//
+// Recognition is deliberately strict, because base64 is
+// everywhere (cursors, hashes, tokens) and a loose decoder
+// would manufacture signals: canonical encoding only
+// (re-encoding the decoded bytes must reproduce the
+// candidate byte for byte, which rejects non-canonical
+// trailing bits and stray padding), one alphabet only
+// (standard or URL, never mixed), bounded length, decoded
+// text must be printable ASCII of the exact shape
+// Type:local where Type is a GraphQL-name-like token and
+// the local part is a plausible object ID (numeric, UUID,
+// or a short opaque token). A double-encoded value decodes
+// to base64 text with no colon and is rejected, never
+// silently unwrapped; a local part that is itself a global
+// ID is flagged Nested rather than trusted.
+//
+// This package is pure and offline: no network, no traffic,
+// inputs never mutated, deterministic output order. Swap
+// candidates are plans for the replay/oracle pipeline,
+// never findings. Type-confusion candidates (same local ID
+// under a different type) are always flagged separately
+// with AutoConfirm false: serving one proves at most that
+// the resolver resolves across types, and confirmation
+// stays with the canary oracle.
+package globalid
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Bounds: a global ID longer than this is not an object
+// reference this package will reason about. The cap also
+// keeps adversarial megabyte strings out of the decoder.
+const (
+	MaxCandidateLen = 512
+	MaxTypeLen      = 64
+	MaxLocalLen     = 128
+)
+
+// Alphabets a recognised global ID may use.
+const (
+	AlphabetStd = "std"
+	AlphabetURL = "url"
+)
+
+// Local ID shapes inside the Type:local pair.
+const (
+	LocalNumeric = "numeric"
+	LocalUUID    = "uuid"
+	LocalOpaque  = "opaque"
+)
+
+// GlobalID is one decoded Relay-style global ID.
+type GlobalID struct {
+	Raw     string // candidate exactly as observed
+	Type    string // type prefix before the first colon
+	LocalID string // local object ID after the first colon
+	Kind    string // LocalNumeric | LocalUUID | LocalOpaque
+	// Alphabet is the alphabet the candidate evidences:
+	// '-'/'_' prove URL, '+'/'/' prove std, and a value
+	// using neither is reported std (re-encoding it in
+	// std can only differ from a URL spelling when the
+	// replacement itself introduces '+' or '/').
+	Alphabet string
+	Padded   bool // candidate carried '=' padding
+	// Nested is true when LocalID itself decodes as a
+	// global ID. Flagged, never unwrapped: re-encoding a
+	// swap must preserve the outer shape the server sent.
+	Nested bool
+}
+
+// Key is the canonical identity of the object a global ID
+// names, independent of alphabet and padding: the same
+// object encoded two ways has one key. UUID local IDs are
+// case-insensitive; numeric and opaque ones are not
+// normalised ("042" and "42" may be different objects).
+func (g GlobalID) Key() string {
+	local := g.LocalID
+	if g.Kind == LocalUUID {
+		local = strings.ToLower(local)
+	}
+	return g.Type + "\x00" + local
+}
+
+// Encode builds a global ID for typeName/localID in the
+// requested alphabet and padding. It reports false for a
+// type or local ID Decode would not recognise, so callers
+// can never mint a value their own inventory would miss.
+func Encode(typeName, localID, alphabet string, padded bool) (string, bool) {
+	if !validType(typeName) || !validLocal(localID) {
+		return "", false
+	}
+	enc, ok := encodingFor(alphabet, padded)
+	if !ok {
+		return "", false
+	}
+	return enc.EncodeToString([]byte(typeName + ":" + localID)), true
+}
+
+// WithLocal re-encodes g naming a different local object
+// of the same type, preserving alphabet and padding: the
+// cross-identity swap value for a victim object.
+func (g GlobalID) WithLocal(localID string) (string, bool) {
+	return Encode(g.Type, localID, g.Alphabet, g.Padded)
+}
+
+// WithType re-encodes g under a different type, preserving
+// alphabet and padding. This is the type-confusion shape;
+// callers must flag it, never auto-confirm it.
+func (g GlobalID) WithType(typeName string) (string, bool) {
+	return Encode(typeName, g.LocalID, g.Alphabet, g.Padded)
+}
+
+func encodingFor(alphabet string, padded bool) (*base64.Encoding, bool) {
+	switch {
+	case alphabet == AlphabetStd && padded:
+		return base64.StdEncoding, true
+	case alphabet == AlphabetStd:
+		return base64.RawStdEncoding, true
+	case alphabet == AlphabetURL && padded:
+		return base64.URLEncoding, true
+	case alphabet == AlphabetURL:
+		return base64.RawURLEncoding, true
+	}
+	return nil, false
+}
+
+// Decode recognises one candidate string as a Relay-style
+// global ID. Anything that is not canonical base64 of a
+// strict Type:local shape reports false.
+func Decode(candidate string) (GlobalID, bool) {
+	if len(candidate) < 4 || len(candidate) > MaxCandidateLen {
+		return GlobalID{}, false
+	}
+	alphabet, padded, ok := classify(candidate)
+	if !ok {
+		return GlobalID{}, false
+	}
+	enc, _ := encodingFor(alphabet, padded)
+	decoded, err := enc.DecodeString(candidate)
+	if err != nil || len(decoded) == 0 {
+		return GlobalID{}, false
+	}
+	// Canonical check: re-encoding must reproduce the
+	// candidate exactly. This rejects non-zero trailing
+	// bits, surplus padding and other spellings a strict
+	// server would not have produced.
+	if enc.EncodeToString(decoded) != candidate {
+		return GlobalID{}, false
+	}
+	if !utf8.Valid(decoded) {
+		return GlobalID{}, false
+	}
+	plain := string(decoded)
+	colon := strings.IndexByte(plain, ':')
+	if colon < 0 {
+		return GlobalID{}, false
+	}
+	// Split on the FIRST colon: the type is one token,
+	// the local ID may itself contain colons
+	// ("User:tenant:42" is type User, local tenant:42).
+	typeName, localID := plain[:colon], plain[colon+1:]
+	if !validType(typeName) || !validLocal(localID) {
+		return GlobalID{}, false
+	}
+	g := GlobalID{
+		Raw: candidate, Type: typeName, LocalID: localID,
+		Kind: localKind(localID), Alphabet: alphabet, Padded: padded,
+	}
+	if _, nested := Decode(localID); nested {
+		g.Nested = true
+	}
+	return g, true
+}
+
+// classify decides alphabet and padding from the charset,
+// rejecting mixed alphabets, misplaced padding and any
+// non-ASCII or whitespace byte before decoding.
+func classify(candidate string) (alphabet string, padded bool, ok bool) {
+	stdOnly, urlOnly := false, false
+	pad := 0
+	for i := 0; i < len(candidate); i++ {
+		c := candidate[i]
+		switch {
+		case c == '=':
+			pad++
+			if pad > 2 {
+				return "", false, false
+			}
+		case pad > 0:
+			return "", false, false // data after padding
+		case c == '+' || c == '/':
+			stdOnly = true
+		case c == '-' || c == '_':
+			urlOnly = true
+		case isAlnum(c):
+		default:
+			return "", false, false
+		}
+	}
+	if stdOnly && urlOnly {
+		return "", false, false
+	}
+	alphabet = AlphabetStd
+	if urlOnly {
+		alphabet = AlphabetURL
+	}
+	if pad > 0 {
+		// Padded base64 is always a multiple of 4.
+		if len(candidate)%4 != 0 {
+			return "", false, false
+		}
+		return alphabet, true, true
+	}
+	// Unpadded length % 4 == 1 can never be base64.
+	if len(candidate)%4 == 1 {
+		return "", false, false
+	}
+	return alphabet, false, true
+}
+
+func isAlnum(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// validType: a GraphQL-name-like token, optionally with
+// dots/dashes some frameworks use in type names
+// ("app.User"). Must start with a letter or underscore so
+// "12:34"-shaped decodings (times, ratios) never match.
+func validType(s string) bool {
+	if s == "" || len(s) > MaxTypeLen {
+		return false
+	}
+	if last := s[len(s)-1]; last == '.' || last == '-' {
+		return false // "User." / "User-" are not type names
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z':
+		case i > 0 && ('0' <= c && c <= '9' || c == '.' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validLocal: a plausible object ID — printable ASCII
+// token characters only, no whitespace, quotes or braces
+// that would mean the decoded text was prose or JSON.
+func validLocal(s string) bool {
+	if s == "" || len(s) > MaxLocalLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isAlnum(c) {
+			continue
+		}
+		switch c {
+		case '-', '_', '.', ':', '~', '=':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	numericRe = regexp.MustCompile(`^-?[0-9]+$`)
+	uuidRe    = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+func localKind(localID string) string {
+	switch {
+	case numericRe.MatchString(localID):
+		return LocalNumeric
+	case uuidRe.MatchString(localID):
+		return LocalUUID
+	default:
+		return LocalOpaque
+	}
+}
+
+// --- swap candidates ---------------------------------------
+
+// Swap candidate kinds.
+const (
+	SwapSameType      = "same_type_swap"
+	SwapTypeConfusion = "type_confusion"
+)
+
+// SwapCandidate is one planned replacement value for an
+// observed global ID. AutoConfirm is always false in this
+// package: candidates are replay inputs, and only the
+// canary oracle confirms a finding. TypeConfusion marks
+// the cross-type shape so no consumer can mistake it for
+// an ordinary same-type swap.
+type SwapCandidate struct {
+	Kind          string
+	Original      string // observed global ID
+	Value         string // replacement global ID to send
+	Type          string // type the replacement names
+	LocalID       string // local ID the replacement names
+	TypeConfusion bool
+	AutoConfirm   bool
+	Note          string
+}
+
+// GenerateSwaps builds deterministic cross-identity swap
+// candidates for one observed global ID:
+//
+//   - same-type swap: victimLocalID re-encoded under the
+//     observed type, alphabet and padding. victimLocalID
+//     may itself be a global ID; when it is, its local ID
+//     is used and a differing type makes the candidate a
+//     flagged type-confusion instead of a same-type swap.
+//   - type-confusion variants: the observed local ID
+//     re-encoded under each of confusionTypes (deduplicated,
+//     sorted, the observed type excluded), always flagged.
+//
+// It returns nil when original is not a global ID, when
+// the victim is the same object, or when nothing valid
+// can be built. No candidate is ever auto-confirmable.
+func GenerateSwaps(original, victimLocalID string, confusionTypes []string) []SwapCandidate {
+	g, ok := Decode(original)
+	if !ok {
+		return nil
+	}
+	var out []SwapCandidate
+	if victimLocalID != "" {
+		victimType, victimLocal := g.Type, victimLocalID
+		if vg, isGlobal := Decode(victimLocalID); isGlobal {
+			victimType, victimLocal = vg.Type, vg.LocalID
+		}
+		sameObject := victimType == g.Type &&
+			(victimLocal == g.LocalID ||
+				(g.Kind == LocalUUID && strings.EqualFold(victimLocal, g.LocalID)))
+		if !sameObject {
+			if value, ok := Encode(victimType, victimLocal, g.Alphabet, g.Padded); ok {
+				c := SwapCandidate{
+					Original: original, Value: value,
+					Type: victimType, LocalID: victimLocal,
+				}
+				if victimType == g.Type {
+					c.Kind = SwapSameType
+					c.Note = "same type, different local ID: replay as the other identity; oracle decides"
+				} else {
+					c.Kind = SwapTypeConfusion
+					c.TypeConfusion = true
+					c.Note = "victim ID names a different type: type-confusion probe, never auto-confirm"
+				}
+				out = append(out, c)
+			}
+		}
+	}
+	seen := map[string]bool{g.Type: true}
+	types := []string{}
+	for _, t := range confusionTypes {
+		if !seen[t] && validType(t) {
+			seen[t] = true
+			types = append(types, t)
+		}
+	}
+	sort.Strings(types)
+	for _, t := range types {
+		value, ok := g.WithType(t)
+		if !ok {
+			continue
+		}
+		out = append(out, SwapCandidate{
+			Kind: SwapTypeConfusion, Original: original, Value: value,
+			Type: t, LocalID: g.LocalID, TypeConfusion: true,
+			Note: "same local ID under a different type: type-confusion probe, never auto-confirm",
+		})
+	}
+	return out
+}
+
+// --- GraphQL reference scanning ----------------------------
+
+// Reference is one object-ID reference found in a GraphQL
+// query or JSON body: a node(id:)/nodes(ids:) argument, an
+// id-named variable, or any variable/argument whose value
+// decodes as a global ID whatever its name.
+type Reference struct {
+	Field       string // root/field name when known ("node", "nodes", ...)
+	Argument    string // argument name when known ("id", "ids", ...)
+	Variable    string // variable name when the value came via $variable
+	Path        string // JSON path for body references, e.g. variables.input.ids[0]
+	Value       string // literal value, empty for unresolved $variable refs
+	Global      GlobalID
+	IsGlobal    bool
+	IsNodeField bool // node/nodes root-field shape
+}
+
+// idNameRe mirrors the graphql inventory's boundary rule:
+// "valid"/"grid" are not ID names.
+var idNameRe = regexp.MustCompile(`(^id$|^Id$|^ID$|_id$|[a-z0-9]Id$|_ID$|[a-z]ID$|^uuid$|_uuid$|[a-z]Uuid$|UUID$|^guid$|_guid$|[a-z]Guid$|GUID$|^ids$|^Ids$|^IDS$|_ids$|[a-z0-9]Ids$|_IDS$|[a-z]IDs$)`)
+
+// IsIDName reports whether a variable/argument name is
+// ID-shaped.
+func IsIDName(name string) bool { return idNameRe.MatchString(name) }
+
+var (
+	// field(argument-list) with one level of list nesting
+	// inside the arguments (nodes(ids: ["a", "b"])).
+	fieldArgsRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*\(((?:[^()\[\]]|\[[^\]]*\])*)\)`)
+	argRe       = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\[[^\]]*\]|"(?:\\.|[^"\\])*"|\$[A-Za-z_][A-Za-z0-9_]*|-?[0-9]+)`)
+	stringLitRe = regexp.MustCompile(`"((?:\\.|[^"\\])*)"`)
+	varRefRe    = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)$`)
+	// $name: Type = "value" / = ["a", "b"] variable defaults.
+	varDefaultRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[A-Za-z_][A-Za-z0-9_\[\]!]*\s*=\s*(\[[^\]]*\]|"(?:\\.|[^"\\])*")`)
+)
+
+// ScanQuery extracts ID references from GraphQL query
+// text: node(id:)/nodes(ids:) arguments (literal or
+// $variable), other id-named inline arguments, and any
+// inline string literal that decodes as a global ID under
+// whatever argument name. Comments are stripped outside
+// string literals first; order is document order.
+func ScanQuery(query string) []Reference {
+	if len(query) > 1<<20 {
+		query = query[:1<<20]
+	}
+	clean := stripComments(query)
+	var out []Reference
+	seen := map[string]bool{}
+	add := func(r Reference) {
+		key := r.Field + "\x00" + r.Argument + "\x00" + r.Variable + "\x00" + r.Value
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		if g, ok := Decode(r.Value); ok {
+			r.Global, r.IsGlobal = g, true
+		}
+		out = append(out, r)
+	}
+	for _, m := range fieldArgsRe.FindAllStringSubmatch(clean, -1) {
+		field, args := m[1], m[2]
+		isNode := field == "node" || field == "nodes"
+		for _, a := range argRe.FindAllStringSubmatch(args, -1) {
+			name, raw := a[1], a[2]
+			nodeArg := isNode && (name == "id" || name == "ids")
+			switch {
+			case strings.HasPrefix(raw, "["):
+				for _, lit := range stringLitRe.FindAllStringSubmatch(raw, -1) {
+					value := unquote(lit[1])
+					if nodeArg || idNameRe.MatchString(name) {
+						add(Reference{Field: field, Argument: name, Value: value, IsNodeField: isNode})
+					} else if _, ok := Decode(value); ok {
+						add(Reference{Field: field, Argument: name, Value: value, IsNodeField: isNode})
+					}
+				}
+				if vm := varRefRe.FindStringSubmatch(strings.TrimSpace(raw)); vm != nil && nodeArg {
+					add(Reference{Field: field, Argument: name, Variable: vm[1], IsNodeField: true})
+				}
+			case strings.HasPrefix(raw, "$"):
+				if nodeArg || idNameRe.MatchString(name) {
+					add(Reference{Field: field, Argument: name, Variable: raw[1:], IsNodeField: isNode})
+				}
+			case strings.HasPrefix(raw, `"`):
+				value := unquote(raw[1 : len(raw)-1])
+				if nodeArg || idNameRe.MatchString(name) {
+					add(Reference{Field: field, Argument: name, Value: value, IsNodeField: isNode})
+				} else if _, ok := Decode(value); ok {
+					add(Reference{Field: field, Argument: name, Value: value, IsNodeField: isNode})
+				}
+			default: // numeric literal
+				if nodeArg || idNameRe.MatchString(name) {
+					add(Reference{Field: field, Argument: name, Value: raw, IsNodeField: isNode})
+				}
+			}
+		}
+	}
+	// Variable default values: query($id: ID = "...") carries
+	// the ID in the document even when variables omit it.
+	for _, m := range varDefaultRe.FindAllStringSubmatch(clean, -1) {
+		name, raw := m[1], m[2]
+		if strings.HasPrefix(raw, "[") {
+			for _, lit := range stringLitRe.FindAllStringSubmatch(raw, -1) {
+				value := unquote(lit[1])
+				if idNameRe.MatchString(name) {
+					add(Reference{Variable: name, Value: value})
+				} else if _, ok := Decode(value); ok {
+					add(Reference{Variable: name, Value: value})
+				}
+			}
+			continue
+		}
+		value := unquote(raw[1 : len(raw)-1])
+		if idNameRe.MatchString(name) {
+			add(Reference{Variable: name, Value: value})
+		} else if _, ok := Decode(value); ok {
+			add(Reference{Variable: name, Value: value})
+		}
+	}
+	return out
+}
+
+func unquote(inner string) string {
+	var s string
+	if err := json.Unmarshal([]byte(`"`+inner+`"`), &s); err == nil {
+		return s
+	}
+	return inner
+}
+
+// stripComments removes # comments outside string
+// literals, preserving string contents.
+func stripComments(query string) string {
+	var b strings.Builder
+	inString := false
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		if inString {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(query) {
+				i++
+				b.WriteByte(query[i])
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' && i+2 < len(query) && query[i+1] == '"' && query[i+2] == '"' {
+			// Block string: description text, never executable
+			// query. Replace with an empty string literal so a
+			// node(id:) shape inside it cannot inventory, and a
+			// # inside it cannot start a comment.
+			j := i + 3
+			for j+2 < len(query) {
+				if query[j] == '\\' && j+3 < len(query) &&
+					query[j+1] == '"' && query[j+2] == '"' && query[j+3] == '"' {
+					j += 4 // escaped triple quote
+					continue
+				}
+				if query[j] == '"' && query[j+1] == '"' && query[j+2] == '"' {
+					break
+				}
+				j++
+			}
+			if j+2 < len(query) {
+				i = j + 2
+			} else {
+				i = len(query)
+			}
+			b.WriteString(`""`)
+			continue
+		}
+		if c == '"' {
+			inString = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '#' {
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+			if i < len(query) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// CollectFromVariables harvests ID references from a
+// decoded GraphQL variables object: id-named variables
+// (nested, lists) and — the audit gap — any string value
+// that decodes as a global ID under any name (cursor,
+// ref, key). Paths are deterministic (sorted keys).
+func CollectFromVariables(vars map[string]any) []Reference {
+	var out []Reference
+	collectValue(vars, "variables", "", 0, &out)
+	return out
+}
+
+// maxCollectDepth bounds recursion: a hand-built cyclic or
+// pathologically nested variables value must terminate
+// instead of exhausting the stack/memory. Real GraphQL
+// variables nest a handful of levels.
+const maxCollectDepth = 256
+
+func collectValue(v any, path, name string, depth int, out *[]Reference) {
+	if depth > maxCollectDepth {
+		return
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		names := make([]string, 0, len(t))
+		for k := range t {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			collectValue(t[k], path+"."+k, k, depth+1, out)
+		}
+	case []any:
+		for i, item := range t {
+			collectValue(item, path+"["+itoa(i)+"]", name, depth+1, out)
+		}
+	case string:
+		if t == "" {
+			return
+		}
+		if g, ok := Decode(t); ok {
+			*out = append(*out, Reference{
+				Variable: name, Path: path, Value: t,
+				Global: g, IsGlobal: true,
+			})
+		} else if idNameRe.MatchString(name) {
+			*out = append(*out, Reference{Variable: name, Path: path, Value: t})
+		}
+	case json.Number:
+		if idNameRe.MatchString(name) {
+			*out = append(*out, Reference{Variable: name, Path: path, Value: t.String()})
+		}
+	case float64:
+		if idNameRe.MatchString(name) {
+			raw, err := json.Marshal(t)
+			if err == nil {
+				*out = append(*out, Reference{Variable: name, Path: path, Value: string(raw)})
+			}
+		}
+	case int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32:
+		// Hand-built variables (not JSON-decoded) carry Go
+		// integer types; an id-named one is still an ID ref.
+		if idNameRe.MatchString(name) {
+			*out = append(*out, Reference{Variable: name, Path: path,
+				Value: formatNumber(t)})
+		}
+	}
+}
+
+func formatNumber(v any) string {
+	switch n := v.(type) {
+	case int:
+		return strconv.FormatInt(int64(n), 10)
+	case int8:
+		return strconv.FormatInt(int64(n), 10)
+	case int16:
+		return strconv.FormatInt(int64(n), 10)
+	case int32:
+		return strconv.FormatInt(int64(n), 10)
+	case int64:
+		return strconv.FormatInt(n, 10)
+	case uint:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint64:
+		return strconv.FormatUint(n, 10)
+	case float32:
+		raw, err := json.Marshal(float64(n))
+		if err == nil {
+			return string(raw)
+		}
+	}
+	return ""
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	digits := []byte{}
+	for i > 0 {
+		digits = append([]byte{byte('0' + i%10)}, digits...)
+		i /= 10
+	}
+	return string(digits)
+}
+
+type envelope struct {
+	Query string `json:"query"`
+	// Variables stays raw so a non-object variables value
+	// cannot blind the query scan; it is decoded separately.
+	Variables json.RawMessage `json:"variables"`
+}
+
+// variablesObject decodes the raw variables value; a
+// non-object (or null/absent) value yields nil.
+func (e envelope) variablesObject() map[string]any {
+	if len(e.Variables) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(string(e.Variables)))
+	dec.UseNumber()
+	var vars map[string]any
+	if err := dec.Decode(&vars); err != nil {
+		return nil
+	}
+	return vars
+}
+
+// ScanBody extracts ID references from a GraphQL JSON
+// request body (single envelope or batched array): query
+// references with $variables resolved against the
+// variables object, plus every id-named or global-valued
+// variable. Non-GraphQL JSON yields nil. Deterministic:
+// envelope order, then query order, then sorted variable
+// paths; duplicates by path/value are dropped.
+func ScanBody(body string) []Reference {
+	if len(body) > 4<<20 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return nil
+	}
+	decode := func(data string, v any) error {
+		dec := json.NewDecoder(strings.NewReader(data))
+		dec.UseNumber()
+		if err := dec.Decode(v); err != nil {
+			return err
+		}
+		// Trailing garbage / a second value means this is not
+		// one GraphQL envelope; do not half-trust it.
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+	var envelopes []envelope
+	if strings.HasPrefix(trimmed, "[") {
+		if err := decode(body, &envelopes); err != nil {
+			return nil
+		}
+	} else {
+		var single envelope
+		if err := decode(body, &single); err != nil {
+			return nil
+		}
+		envelopes = []envelope{single}
+	}
+	var out []Reference
+	seen := map[string]bool{}
+	add := func(r Reference) {
+		key := r.Path + "\x00" + r.Field + "\x00" + r.Argument + "\x00" + r.Variable + "\x00" + r.Value
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, r)
+	}
+	for i, env := range envelopes {
+		vars := env.variablesObject()
+		if env.Query == "" && vars == nil {
+			continue
+		}
+		prefix := ""
+		if len(envelopes) > 1 {
+			prefix = "[" + itoa(i) + "]."
+		}
+		varRefs := CollectFromVariables(vars)
+		byVariable := map[string][]Reference{}
+		for _, r := range varRefs {
+			// Only top-level variables resolve $name refs
+			// (a top-level list resolves element by element).
+			if r.Path == "variables."+r.Variable ||
+				strings.HasPrefix(r.Path, "variables."+r.Variable+"[") {
+				byVariable[r.Variable] = append(byVariable[r.Variable], r)
+			}
+		}
+		for _, r := range ScanQuery(env.Query) {
+			if r.Variable != "" && r.Value == "" {
+				resolved := byVariable[r.Variable]
+				if len(resolved) == 0 {
+					r.Path = prefix + "variables." + r.Variable
+					add(r)
+					continue
+				}
+				for _, v := range resolved {
+					merged := r
+					merged.Value = v.Value
+					merged.Global, merged.IsGlobal = v.Global, v.IsGlobal
+					merged.Path = prefix + v.Path
+					add(merged)
+				}
+				continue
+			}
+			add(r)
+		}
+		for _, r := range varRefs {
+			r.Path = prefix + r.Path
+			add(r)
+		}
+	}
+	return out
+}

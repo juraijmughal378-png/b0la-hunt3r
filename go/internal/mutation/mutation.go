@@ -15,6 +15,20 @@
 // keys, JSON keys and the URL fragment are never touched:
 // they do not name the object.
 //
+// Relay GraphQL global IDs (base64 Type:local, see
+// internal/globalid) in JSON string fields are swapped
+// semantically, not textually: when the owner ID is the
+// local ID inside an encoded value, or the encoded value
+// itself, the replacement is re-encoded under the same
+// type, alphabet and padding, so variables.id stays a
+// global ID naming the other identity's object instead of
+// degrading to a bare local ID the resolver would reject
+// for the wrong reason. A replacement naming a different
+// type is a type-confusion probe: never emitted by
+// Mutate, only by MutateWithOptions with
+// IncludeTypeConfusion set, and then under its own kind
+// so no consumer can auto-confirm it by accident.
+//
 // This package only builds request variants; it sends no
 // traffic. Scope, method and rate guardrails stay with
 // the replay engine.
@@ -28,7 +42,10 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/globalid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -45,7 +62,24 @@ const (
 	KindJSONBody = "json_body"
 	KindFormBody = "form_body"
 	KindHeader   = "header"
+	// KindGlobalID: a Relay global ID in a JSON string
+	// field, re-encoded under the same type.
+	KindGlobalID = "global_id"
+	// KindGlobalIDTypeConfusion: opt-in only, flagged
+	// separately, never auto-confirm.
+	KindGlobalIDTypeConfusion = "global_id_type_confusion"
 )
+
+// Options tunes MutateWithOptions. The zero value is
+// exactly Mutate.
+type Options struct {
+	// IncludeTypeConfusion additionally emits global-ID
+	// replacements naming a different type than the
+	// observed value. Off by default: serving one proves
+	// at most cross-type resolution, so it must be an
+	// explicit operator choice.
+	IncludeTypeConfusion bool
+}
 
 // Mutation is one ID-swapped variant of a recorded
 // request. Method, URL and Body are the full request to
@@ -94,6 +128,11 @@ var commonIDHeaders = map[string]bool{
 // It returns nil when either ID is empty, the IDs are
 // equal, or the owner ID occurs nowhere it can be swapped.
 func Mutate(ex models.Exchange, ownerID, otherID string) []Mutation {
+	return MutateWithOptions(ex, ownerID, otherID, Options{})
+}
+
+// MutateWithOptions is Mutate with explicit Options.
+func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options) []Mutation {
 	if ownerID == "" || otherID == "" || ownerID == otherID {
 		return nil
 	}
@@ -127,14 +166,26 @@ func Mutate(ex models.Exchange, ownerID, otherID string) []Mutation {
 		m := base
 		m.Kind = KindQuery
 		m.URL = parts.withQuery(replaceAt(parts.query, hit.start, hit.end, url.QueryEscape(otherID)))
-		m.Description = fmt.Sprintf("swap owner ID in query parameter %q", hit.name)
+		m.Description = fmt.Sprintf("swap owner ID in query parameter %q", cleanName(hit.name))
 		add(m)
 	}
+	bodyHits := globalIDHits(ex.RequestBody, ownerID, otherID, opts.IncludeTypeConfusion)
 	for _, hit := range jsonHits(ex.RequestBody, ownerID, otherID) {
+		if overlapsAny(hit, bodyHits) {
+			continue // global-ID hit owns this span
+		}
+		bodyHits = append(bodyHits, hit)
+	}
+	sort.Slice(bodyHits, func(i, j int) bool { return bodyHits[i].start < bodyHits[j].start })
+	for _, hit := range bodyHits {
 		m := base
 		m.Kind = KindJSONBody
-		m.Body = replaceAt(ex.RequestBody, hit.start, hit.end, hit.replacement)
 		m.Description = "swap owner ID in JSON " + hit.what + " field"
+		if hit.kind != "" {
+			m.Kind = hit.kind
+			m.Description = hit.description
+		}
+		m.Body = replaceAt(ex.RequestBody, hit.start, hit.end, hit.replacement)
 		add(m)
 	}
 	if formAllowed(ex) {
@@ -142,7 +193,7 @@ func Mutate(ex models.Exchange, ownerID, otherID string) []Mutation {
 			m := base
 			m.Kind = KindFormBody
 			m.Body = replaceAt(ex.RequestBody, hit.start, hit.end, url.QueryEscape(otherID))
-			m.Description = fmt.Sprintf("swap owner ID in form field %q", hit.name)
+			m.Description = fmt.Sprintf("swap owner ID in form field %q", cleanName(hit.name))
 			add(m)
 		}
 	}
@@ -157,7 +208,7 @@ func Mutate(ex models.Exchange, ownerID, otherID string) []Mutation {
 				m.Headers = map[string]string{
 					h.Name: replaceAt(h.Value, hit.start, hit.end, otherID),
 				}
-				m.Description = fmt.Sprintf("swap owner ID in header %q", h.Name)
+				m.Description = fmt.Sprintf("swap owner ID in header %q", cleanName(h.Name))
 				add(m)
 			}
 		}
@@ -221,16 +272,59 @@ func splitURL(raw string) urlParts {
 		} else {
 			pathStart = len(rest)
 		}
+	} else if i := strings.Index(rest, `:\\`); i >= 0 || strings.HasPrefix(rest, `\\`) {
+		// Backslash authority: the
+		// authority is still not the object; the path
+		// separators canonicalise to '/'.
+		authStart := i + 3
+		if strings.HasPrefix(rest, `\\`) {
+			authStart = 2
+		}
+		rest = strings.ReplaceAll(rest, `\`, "/")
+		if j := strings.IndexByte(rest[authStart:], '/'); j >= 0 {
+			pathStart = authStart + j
+		} else {
+			pathStart = len(rest)
+		}
 	} else if strings.HasPrefix(rest, "//") {
 		if j := strings.IndexByte(rest[2:], '/'); j >= 0 {
 			pathStart = 2 + j
 		} else {
 			pathStart = len(rest)
 		}
+	} else if i := strings.IndexByte(rest, ':'); i > 0 && isScheme(rest[:i]) {
+		// Opaque URI (mailto:..., urn:...): no path or
+		// query names an object, so nothing swaps.
+		p.head = rest
+		return p
 	}
 	p.head = rest[:pathStart]
 	p.path = rest[pathStart:]
 	return p
+}
+
+func isScheme(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' ||
+			i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.')
+		if !ok {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// cleanName folds control/bidi characters in a name
+// quoted into a mutation Description, so a hostile
+// parameter name cannot forge log lines.
+func cleanName(name string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return '\ufffd'
+		}
+		return r
+	}, name)
 }
 
 func (p urlParts) String() string {
@@ -259,6 +353,116 @@ type hit struct {
 	name        string // query/form: parameter or field name
 	what        string // JSON: "string" or "number"
 	replacement string // JSON: pre-escaped replacement text
+	kind        string // global-ID hits: mutation kind override
+	description string // global-ID hits: full description
+}
+
+func overlapsAny(h hit, others []hit) bool {
+	for _, o := range others {
+		if h.start < o.end && o.start < h.end {
+			return true
+		}
+	}
+	return false
+}
+
+// globalIDHits finds whole-string Relay global IDs in
+// JSON string values naming the owner object and builds
+// the re-encoded replacement. The owner may be given as
+// the local ID ("42" matches an encoded User:42) or as a
+// global ID in any alphabet/padding spelling; the other
+// ID may be a local ID (re-encoded under the observed
+// type) or a global ID (same type: re-encoded in the
+// observed spelling; different type: type-confusion,
+// opt-in only). Embedded-in-a-larger-string values are
+// not touched: a GraphQL global ID is a whole value.
+func globalIDHits(body, ownerID, otherID string, includeConfusion bool) []hit {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') || !json.Valid([]byte(trimmed)) {
+		return nil
+	}
+	ownerGlobal, ownerIsGlobal := globalid.Decode(ownerID)
+	otherGlobal, otherIsGlobal := globalid.Decode(otherID)
+	var hits []hit
+	for i := 0; i < len(body); {
+		if body[i] != '"' {
+			i++
+			continue
+		}
+		end := scanJSONString(body, i)
+		if end < 0 {
+			return hits
+		}
+		if !isJSONKey(body, end) {
+			var value string
+			if err := json.Unmarshal([]byte(body[i:end]), &value); err == nil {
+				if h, ok := globalIDHit(value, ownerID, otherID,
+					ownerGlobal, ownerIsGlobal, otherGlobal, otherIsGlobal,
+					includeConfusion); ok {
+					h.start, h.end = i+1, end-1
+					hits = append(hits, h)
+				}
+			}
+		}
+		i = end
+	}
+	return hits
+}
+
+func globalIDHit(value, ownerID, otherID string,
+	ownerGlobal globalid.GlobalID, ownerIsGlobal bool,
+	otherGlobal globalid.GlobalID, otherIsGlobal bool,
+	includeConfusion bool) (hit, bool) {
+	g, ok := globalid.Decode(value)
+	if !ok {
+		return hit{}, false
+	}
+	if ownerIsGlobal {
+		if g.Key() != ownerGlobal.Key() {
+			return hit{}, false
+		}
+	} else if g.LocalID != ownerID &&
+		!(g.Kind == globalid.LocalUUID && strings.EqualFold(g.LocalID, ownerID)) {
+		return hit{}, false
+	}
+	if otherIsGlobal {
+		if otherGlobal.Key() == g.Key() {
+			return hit{}, false // same object
+		}
+		replacement, ok := globalid.Encode(otherGlobal.Type, otherGlobal.LocalID, g.Alphabet, g.Padded)
+		if !ok {
+			return hit{}, false
+		}
+		if otherGlobal.Type == g.Type {
+			return hit{
+				what: "string", replacement: jsonStringInner(replacement, false),
+				kind:        KindGlobalID,
+				description: fmt.Sprintf("swap owner ID in JSON global-id field (type %s, re-encoded)", g.Type),
+			}, true
+		}
+		if !includeConfusion {
+			return hit{}, false
+		}
+		return hit{
+			what: "string", replacement: jsonStringInner(replacement, false),
+			kind: KindGlobalIDTypeConfusion,
+			description: fmt.Sprintf(
+				"TYPE-CONFUSION probe, never auto-confirm: swap JSON global-id field type %s -> %s (re-encoded)",
+				g.Type, otherGlobal.Type),
+		}, true
+	}
+	if otherID == g.LocalID {
+		return hit{}, false
+	}
+	replacement, ok := g.WithLocal(otherID)
+	if !ok {
+		return hit{}, false
+	}
+	return hit{
+		what: "string", replacement: jsonStringInner(replacement, false),
+		kind:        KindGlobalID,
+		description: fmt.Sprintf("swap owner ID in JSON global-id field (type %s, re-encoded)", g.Type),
+	}, true
 }
 
 // findOccurrences returns the non-overlapping,
@@ -306,11 +510,15 @@ func findOccurrences(s string, needles []string) []hit {
 }
 
 func boundaryOK(s string, start, end int) bool {
-	if start > 0 && isAlnum(s[start-1]) {
-		return false
+	if start > 0 {
+		if r, _ := utf8.DecodeLastRuneInString(s[:start]); unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
 	}
-	if end < len(s) && isAlnum(s[end]) {
-		return false
+	if end < len(s) {
+		if r, _ := utf8.DecodeRuneInString(s[end:]); unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
 	}
 	return true
 }
@@ -321,23 +529,46 @@ func isAlnum(c byte) bool {
 
 // escapedNeedles returns the spellings an ID may take in
 // a URL path, query or form value: raw, path-escaped and
-// query-escaped, deduplicated.
+// query-escaped (either hex case — servers decode both),
+// and fully percent-encoded, deduplicated.
 func escapedNeedles(id string) []string {
-	out := []string{id}
-	for _, esc := range []string{url.PathEscape(id), url.QueryEscape(id)} {
-		if esc != id {
-			dup := false
-			for _, have := range out {
-				if have == esc {
-					dup = true
-				}
+	var out []string
+	add := func(v string) {
+		for _, have := range out {
+			if have == v {
+				return
 			}
-			if !dup {
-				out = append(out, esc)
+		}
+		out = append(out, v)
+	}
+	add(id)
+	for _, esc := range []string{url.PathEscape(id), url.QueryEscape(id)} {
+		add(esc)
+		add(lowerPercentHex(esc))
+	}
+	var full strings.Builder
+	for i := 0; i < len(id); i++ {
+		fmt.Fprintf(&full, "%%%02X", id[i])
+	}
+	add(full.String())
+	add(lowerPercentHex(full.String()))
+	return out
+}
+
+// lowerPercentHex lower-cases the hex digits of every
+// %XX escape in s.
+func lowerPercentHex(s string) string {
+	b := []byte(s)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] == '%' {
+			for _, j := range []int{i + 1, i + 2} {
+				if 'A' <= b[j] && b[j] <= 'F' {
+					b[j] += 'a' - 'A'
+				}
 			}
 		}
 	}
-	return out
+	return string(b)
 }
 
 // pathHits finds owner ID occurrences inside path
@@ -431,8 +662,8 @@ func pairHits(pairs, ownerID string, requireFormShape bool) []hit {
 // number, so the mutated body stays valid JSON of the
 // same shape.
 func jsonHits(body, ownerID, otherID string) []hit {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') || !json.Valid([]byte(body)) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') || !json.Valid([]byte(trimmed)) {
 		return nil
 	}
 	var hits []hit
@@ -445,7 +676,8 @@ func jsonHits(body, ownerID, otherID string) []hit {
 			}
 			if !isJSONKey(body, end) {
 				inner := body[i+1 : end-1]
-				needles := []string{ownerID, jsonStringInner(ownerID, false), jsonStringInner(ownerID, true)}
+				needles := []string{ownerID, jsonStringInner(ownerID, false), jsonStringInner(ownerID, true),
+					jsonUnicodeEscaped(ownerID), strings.ReplaceAll(ownerID, "/", `\/`)}
 				for _, h := range findOccurrences(inner, needles) {
 					h.start += i + 1
 					h.end += i + 1
@@ -558,9 +790,34 @@ func numericEqual(a, b string) bool {
 	if !looseNumeric(b) {
 		return false
 	}
+	// A hostile exponent (1e1000000) must not turn the
+	// comparison into a big-number blow-up; beyond a
+	// generous bound only identical spellings are equal.
+	if len(a) > 10000 || len(b) > 10000 || exponentMagnitude(a) > 9999 || exponentMagnitude(b) > 9999 {
+		return a == b
+	}
 	ra, okA := new(big.Rat).SetString(a)
 	rb, okB := new(big.Rat).SetString(b)
 	return okA && okB && ra.Cmp(rb) == 0
+}
+
+// exponentMagnitude returns |exponent| of a numeric
+// spelling, capped above the guard bound.
+func exponentMagnitude(s string) int {
+	i := strings.IndexAny(s, "eE")
+	if i < 0 {
+		return 0
+	}
+	n := 0
+	for _, c := range s[i+1:] {
+		if '0' <= c && c <= '9' {
+			n = n*10 + int(c-'0')
+			if n > 9999 {
+				return n
+			}
+		}
+	}
+	return n
 }
 
 // looseNumeric reports whether s is a plain numeric
@@ -624,6 +881,26 @@ func jsonStringInner(id string, escapeHTML bool) string {
 	return id
 }
 
+// jsonUnicodeEscaped spells id with every non-ASCII or
+// control rune as a JSON \uXXXX escape, the spelling a
+// JSON encoder with ASCII output produces.
+func jsonUnicodeEscaped(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if r < 0x20 || r > 0x7e {
+			if r > 0xffff {
+				r -= 0x10000
+				fmt.Fprintf(&b, `\u%04x\u%04x`, 0xd800+(r>>10), 0xdc00+(r&0x3ff))
+			} else {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			}
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // --- form body / headers -------------------------------------------
 
 // formAllowed reports whether the request body may be
@@ -631,12 +908,13 @@ func jsonStringInner(id string, escapeHTML bool) string {
 // no recorded content type and a body that is not JSON.
 // A recorded non-form content type is respected.
 func formAllowed(ex models.Exchange) bool {
-	trimmed := strings.TrimSpace(ex.RequestBody)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
 	if trimmed == "" || trimmed[0] == '{' || trimmed[0] == '[' {
 		return false
 	}
 	if ct, ok := models.HeaderValue(ex.RequestHeaders, "content-type"); ok {
-		return strings.Contains(strings.ToLower(ct), "application/x-www-form-urlencoded")
+		essence, _, _ := strings.Cut(ct, ";")
+		return strings.EqualFold(strings.TrimSpace(essence), "application/x-www-form-urlencoded")
 	}
 	return true
 }

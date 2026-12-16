@@ -29,6 +29,19 @@
 //     data. Schema disclosure, not an access-control proof.
 //   - sensitive_field_served: a sensitive field name was
 //     selected and present in the served data.
+//   - global_id_cross_served: the same Relay global ID
+//     (base64 Type:local, decoded by internal/globalid
+//     whatever the variable is named) served to two or
+//     more identities — cross_id_served with the type
+//     prefix known, so the probe target is exact.
+//   - global_id_type_confusion_observed: one local ID
+//     served under two or more type prefixes — the
+//     resolver resolves across types; whether it should
+//     is a probe question, never auto-confirmed here.
+//   - node_global_id_served / global_id_served: a
+//     node(id:)/nodes(ids:) root field, or any field,
+//     served a decoded global ID. Quiet inventory of the
+//     global-ID surface an operator must probe.
 //   - mutation_multi_identity: a mutation root field served
 //     to several identities (normal for own-object writes;
 //     listed so cross-ID mutations are not the only ones
@@ -54,12 +67,17 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/globalid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // Verdicts, loudest first.
 const (
+	VerdictGlobalIDCrossServed = "global_id_cross_served"
 	VerdictCrossIDServed       = "cross_id_served"
+	VerdictTypeConfusion       = "global_id_type_confusion_observed"
+	VerdictNodeGlobalIDServed  = "node_global_id_served"
+	VerdictGlobalIDServed      = "global_id_served"
 	VerdictIntrospectionServed = "introspection_served"
 	VerdictSensitiveServed     = "sensitive_field_served"
 	VerdictMutationMulti       = "mutation_multi_identity"
@@ -84,6 +102,13 @@ type Entry struct {
 	CrossIDValues   int      // distinct ID values served to 2+ identities
 	SensitiveFields []string
 	Introspection   bool
+	// Global-ID surface (values never copied into an
+	// entry: type names and counts only).
+	GlobalIDTypes       []string // decoded type prefixes seen
+	GlobalIDValues      int      // distinct global IDs observed
+	CrossGlobalIDValues int      // distinct global IDs served to 2+ identities
+	TypeConfusionLocals int      // local IDs served under 2+ type prefixes
+	NodeField           bool     // node/nodes root field
 }
 
 // Detail explains the verdict and carries the fix an
@@ -91,6 +116,18 @@ type Entry struct {
 func (e Entry) Detail() string {
 	subject := e.Operation + " " + e.RootField
 	switch e.Verdict {
+	case VerdictGlobalIDCrossServed:
+		return fmt.Sprintf("%s: %d Relay global ID value(s) (type(s) %s) served to multiple identities (%s) — shared/public objects look identical, so this is a probe target, not a finding; fix if confirmed: decode the global ID server-side, then enforce ownership for the resolved type+object inside the node resolver/data layer",
+			subject, e.CrossGlobalIDValues, strings.Join(e.GlobalIDTypes, ", "), strings.Join(e.ServedTo, ", "))
+	case VerdictTypeConfusion:
+		return fmt.Sprintf("%s: %d local ID(s) served under multiple global-ID type prefixes (%s) — the resolver resolves across types; probe whether a type the caller should not reach is accepted, never auto-confirm from this signal; fix if confirmed: allowlist resolvable types per caller and authorise the resolved object, not the encoded string",
+			subject, e.TypeConfusionLocals, strings.Join(e.GlobalIDTypes, ", "))
+	case VerdictNodeGlobalIDServed:
+		return fmt.Sprintf("%s: node/nodes root field served Relay global ID(s) of type(s) %s to %s — generic node resolution must authorise every resolvable type; probe with another identity's global ID before trusting it",
+			subject, strings.Join(e.GlobalIDTypes, ", "), strings.Join(e.ServedTo, ", "))
+	case VerdictGlobalIDServed:
+		return fmt.Sprintf("%s: Relay global ID(s) of type(s) %s served to %s — inventory of the global-ID surface; probe cross-identity before trusting the resolver's ownership check",
+			subject, strings.Join(e.GlobalIDTypes, ", "), strings.Join(e.ServedTo, ", "))
 	case VerdictCrossIDServed:
 		return fmt.Sprintf("%s: %d object-ID value(s) served to multiple identities (%s) — shared/public objects look identical, so this is a Week 3/4 probe target, not a finding; fix if confirmed: enforce ownership inside the resolver/data layer for every root field, not only the REST handler",
 			subject, e.CrossIDValues, strings.Join(e.ServedTo, ", "))
@@ -118,6 +155,8 @@ type operation struct {
 	endpoint  string
 	identity  string
 	ids       map[string][]string // variable name -> values
+	globals   []globalid.GlobalID // decoded global IDs in ids/inline args
+	node      bool                // node/nodes root field
 	sensitive []string
 	introspec bool
 	outcome   string // served | refused | inconclusive
@@ -158,15 +197,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 func rank(verdict string) int {
 	switch verdict {
-	case VerdictCrossIDServed:
+	case VerdictGlobalIDCrossServed, VerdictCrossIDServed:
 		return 0
 	case VerdictIntrospectionServed:
 		return 1
-	case VerdictSensitiveServed:
+	case VerdictTypeConfusion, VerdictSensitiveServed:
 		return 2
 	case VerdictMutationMulti:
 		return 3
-	case VerdictServed:
+	case VerdictNodeGlobalIDServed, VerdictGlobalIDServed, VerdictServed:
 		return 4
 	case VerdictInconclusive:
 		return 5
@@ -183,9 +222,20 @@ func summarise(ops []operation) Entry {
 	sensitive := map[string]bool{}
 	// ID value -> identities it was served to.
 	servedIDs := map[string]map[string]bool{}
+	globalTypes := map[string]bool{}
+	globalKeys := map[string]bool{}
+	servedGlobals := map[string]map[string]bool{}    // global key -> identities
+	servedLocalTypes := map[string]map[string]bool{} // local ID -> types served
 	for _, op := range ops {
 		e.Hits++
 		identities[op.identity] = true
+		if op.node {
+			e.NodeField = true
+		}
+		for _, g := range op.globals {
+			globalTypes[g.Type] = true
+			globalKeys[g.Key()] = true
+		}
 		if op.introspec {
 			e.Introspection = true
 		}
@@ -196,6 +246,20 @@ func summarise(ops []operation) Entry {
 		case "served":
 			e.Served++
 			servedTo[op.identity] = true
+			for _, g := range op.globals {
+				if servedGlobals[g.Key()] == nil {
+					servedGlobals[g.Key()] = map[string]bool{}
+				}
+				servedGlobals[g.Key()][op.identity] = true
+				local := g.LocalID
+				if g.Kind == globalid.LocalUUID {
+					local = strings.ToLower(local)
+				}
+				if servedLocalTypes[local] == nil {
+					servedLocalTypes[local] = map[string]bool{}
+				}
+				servedLocalTypes[local][g.Type] = true
+			}
 			for _, f := range op.sensitive {
 				sensitive[f] = true
 			}
@@ -226,19 +290,39 @@ func summarise(ops []operation) Entry {
 			e.CrossIDValues++
 		}
 	}
+	for _, set := range servedGlobals {
+		if len(set) >= 2 {
+			e.CrossGlobalIDValues++
+		}
+	}
+	for _, types := range servedLocalTypes {
+		if len(types) >= 2 {
+			e.TypeConfusionLocals++
+		}
+	}
+	e.GlobalIDTypes = sortedKeys(globalTypes)
+	e.GlobalIDValues = len(globalKeys)
 	e.Identities = sortedKeys(identities)
 	e.ServedTo = sortedKeys(servedTo)
 	e.IDVariables = sortedKeys(idNames)
 	e.SensitiveFields = sortedKeys(sensitive)
 	switch {
+	case e.CrossGlobalIDValues > 0:
+		e.Verdict = VerdictGlobalIDCrossServed
 	case e.CrossIDValues > 0:
 		e.Verdict = VerdictCrossIDServed
 	case e.Introspection && e.Served > 0:
 		e.Verdict = VerdictIntrospectionServed
+	case e.TypeConfusionLocals > 0:
+		e.Verdict = VerdictTypeConfusion
 	case len(e.SensitiveFields) > 0:
 		e.Verdict = VerdictSensitiveServed
 	case e.Operation == "mutation" && len(e.ServedTo) >= 2:
 		e.Verdict = VerdictMutationMulti
+	case e.NodeField && e.GlobalIDValues > 0 && e.Served > 0:
+		e.Verdict = VerdictNodeGlobalIDServed
+	case e.GlobalIDValues > 0 && e.Served > 0:
+		e.Verdict = VerdictGlobalIDServed
 	case e.Served > 0:
 		e.Verdict = VerdictServed
 	case e.Inconclusive > 0:
@@ -330,7 +414,34 @@ func parseExchange(ex models.Exchange) []operation {
 		}
 		varIDs := map[string][]string{}
 		collectIDVariables(env.Variables, varIDs)
+		// Global IDs are harvested by VALUE, not variable
+		// name: a global ID in variables.cursor/ref/key is
+		// the audit gap this closes. The value joins the
+		// ID set under its variable name so cross-identity
+		// serving is judged exactly like a named ID.
+		var varGlobals []globalid.GlobalID
+		for _, ref := range globalid.CollectFromVariables(env.Variables) {
+			if !ref.IsGlobal {
+				continue
+			}
+			varGlobals = append(varGlobals, ref.Global)
+			found := false
+			for _, v := range varIDs[ref.Variable] {
+				if v == ref.Value {
+					found = true
+				}
+			}
+			if !found {
+				varIDs[ref.Variable] = append(varIDs[ref.Variable], ref.Value)
+			}
+		}
 		inlineByRoot := inlineIDArgumentsByRoot(env.Query)
+		inlineGlobalsByField := map[string][]globalid.GlobalID{}
+		for _, ref := range globalid.ScanQuery(env.Query) {
+			if ref.IsGlobal && ref.Value != "" {
+				inlineGlobalsByField[ref.Field] = append(inlineGlobalsByField[ref.Field], ref.Global)
+			}
+		}
 		sensitive := sensitiveSelected(selected)
 		// Sensitive verdict requires presence in data.
 		present := []string{}
@@ -349,9 +460,14 @@ func parseExchange(ex models.Exchange) []operation {
 					ids[name] = []string{value}
 				}
 			}
+			globals := dedupeGlobals(append(
+				append([]globalid.GlobalID{}, varGlobals...),
+				inlineGlobalsByField[root.field]...))
 			ops = append(ops, operation{
 				typ: typ, rootField: root.field, endpoint: endpoint,
 				identity: ex.IdentityLabel, ids: ids,
+				globals:   globals,
+				node:      root.field == "node" || root.field == "nodes",
 				sensitive: present,
 				introspec: root.field == "__schema" || root.field == "__type",
 				outcome:   judgeRoot(ex.Status, response, root.key, len(roots) == 1),
@@ -359,6 +475,21 @@ func parseExchange(ex models.Exchange) []operation {
 		}
 	}
 	return ops
+}
+
+// dedupeGlobals keeps one GlobalID per canonical key, in
+// first-seen order: the same object in std and URL
+// spellings is one global ID.
+func dedupeGlobals(in []globalid.GlobalID) []globalid.GlobalID {
+	seen := map[string]bool{}
+	out := []globalid.GlobalID{}
+	for _, g := range in {
+		if !seen[g.Key()] {
+			seen[g.Key()] = true
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 func endpointPath(raw string) string {
