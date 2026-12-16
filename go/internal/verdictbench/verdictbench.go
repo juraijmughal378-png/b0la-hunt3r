@@ -1,0 +1,436 @@
+// Package verdictbench is the calibration harness that
+// runs BOTH verdict styles over identical cases: the
+// Autorize-equivalent similarity baseline
+// (reimplementation — not Autorize, not Burp;
+// internal/similarity) and B0LA-HUNT3R's deterministic
+// oracle (internal/oracle, second-clean-run reportable
+// bar included). It is the offline, synthetic half of
+// the Week 6 benchmark protocol (2026-12-16): the live
+// crAPI/Juice Shop run against real Burp + Autorize has
+// not been run (no Burp in this environment) and no
+// number produced here is a live-lab or field result.
+//
+// Scoring follows the protocol (§4):
+//
+//   - Ground truth per case is "exploitable private
+//     BOLA, reportable" vs not. Public-by-design,
+//     reflected-input, field-stripped, shared-cache and
+//     public-access shapes are not reportable BOLA, so
+//     flagging them is a false positive for the
+//     similarity baseline and an indeterminate (never a
+//     finding) for the oracle.
+//   - Similarity primary analysis counts "Is enforced??"
+//     as a flag requiring human triage. Sensitivity rows
+//     report it excluded and as negative, and the bypass
+//     threshold at 0.75 / 0.95.
+//   - Oracle positive means reportable only: CONFIRMED
+//     on two clean runs. INCONCLUSIVE is its own bucket,
+//     never a finding and never silently a true negative.
+//   - Precision is TP/(TP+FP); recall is TP over all
+//     ground-truth vulnerable cases. The built-in corpus
+//     is adversarially weighted (public/reflected shapes
+//     are deliberately over-represented, per protocol
+//     §9), so corpus precision is not field precision.
+//
+// Timing covers judging only (corpus construction and
+// file I/O excluded), repeated for stability; verdicts
+// must be identical every iteration or the run errors,
+// because both judges are deterministic by design.
+package verdictbench
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/similarity"
+)
+
+// MaxIterations caps the timing loop, mirroring
+// internal/bench.
+const MaxIterations = 10000
+
+// DefaultIterations is the CLI timing repetition count.
+const DefaultIterations = 200
+
+// Case is one benchmark case: the same owner/cross
+// response pair judged by both tools. Oracle carries
+// the proof context a real run would have (canary
+// registry, private values, baselines, controls); Fresh,
+// when set, is the cache-busted fresh-session replay
+// used by oracle.ClassifyCache. The second clean run is
+// the same recorded cross response judged again — on
+// recorded shapes that models determinism, not a live
+// re-request, and reports say so.
+type Case struct {
+	ID         string
+	Shape      string
+	Vulnerable bool // ground truth: reportable exploitable-private BOLA
+	Owner      similarity.Response
+	Cross      similarity.Response
+	Oracle     oracle.Input
+	Fresh      *oracle.Input
+	Note       string
+}
+
+// Metrics is one confusion matrix. Indeterminate counts
+// verdicts that were neither positive nor negative; in
+// the similarity primary analysis those verdicts are
+// also counted in TP/FP (they cost triage), so the
+// columns overlap by design and Text says so.
+type Metrics struct {
+	TruePositives  int
+	FalsePositives int
+	FalseNegatives int
+	TrueNegatives  int
+	Indeterminate  int
+	Precision      *float64
+	Recall         *float64
+	F1             *float64
+	FlagsPerTP     *float64
+}
+
+// CaseResult is the per-case appendix row.
+type CaseResult struct {
+	ID               string
+	Shape            string
+	Vulnerable       bool
+	Similarity       similarity.Result
+	OracleVerdict    oracle.Verdict
+	OracleRule       string
+	OracleClass      oracle.Class
+	OracleReportable bool
+}
+
+// SensitivityRow is one alternative scoring of the
+// similarity baseline.
+type SensitivityRow struct {
+	Label   string
+	Metrics Metrics
+}
+
+// Report is one harness run. Counts are deterministic
+// for the same corpus; elapsed times are local to the
+// machine and run.
+type Report struct {
+	Cases             []CaseResult
+	CorpusSize        int
+	VulnerableCount   int
+	Iterations        int
+	Similarity        Metrics
+	Oracle            Metrics
+	Sensitivity       []SensitivityRow
+	SimilarityElapsed time.Duration
+	OracleElapsed     time.Duration
+}
+
+// Clock supplies the current time; tests inject a fake.
+type Clock func() time.Time
+
+type outcomeClass int
+
+const (
+	classNegative outcomeClass = iota
+	classPositive
+	classIndeterminate
+)
+
+type outcome struct {
+	vulnerable bool
+	class      outcomeClass
+}
+
+// treatment selects how indeterminate verdicts score.
+type treatment int
+
+const (
+	// treatIndeterminateAsFlag: protocol primary for
+	// the similarity baseline (triage burden).
+	treatIndeterminateAsFlag treatment = iota
+	// treatIndeterminateSeparate: oracle scoring;
+	// indeterminate is its own bucket.
+	treatIndeterminateSeparate
+	// treatIndeterminateExcluded: sensitivity row.
+	treatIndeterminateExcluded
+	// treatIndeterminateAsNegative: sensitivity row.
+	treatIndeterminateAsNegative
+)
+
+func score(outcomes []outcome, treat treatment) Metrics {
+	var m Metrics
+	vulnerableScored := 0
+	for _, o := range outcomes {
+		if o.class == classIndeterminate {
+			m.Indeterminate++
+		}
+		positive := o.class == classPositive ||
+			(o.class == classIndeterminate && treat == treatIndeterminateAsFlag)
+		switch {
+		case o.class == classIndeterminate && treat == treatIndeterminateExcluded:
+			// Not scored at all.
+		case o.class == classIndeterminate && treat == treatIndeterminateSeparate:
+			if o.vulnerable {
+				vulnerableScored++
+			}
+		case o.vulnerable && positive:
+			m.TruePositives++
+			vulnerableScored++
+		case o.vulnerable:
+			m.FalseNegatives++
+			vulnerableScored++
+		case positive:
+			m.FalsePositives++
+		default:
+			m.TrueNegatives++
+		}
+	}
+	if m.TruePositives+m.FalsePositives > 0 {
+		p := float64(m.TruePositives) / float64(m.TruePositives+m.FalsePositives)
+		m.Precision = &p
+	}
+	if vulnerableScored > 0 {
+		r := float64(m.TruePositives) / float64(vulnerableScored)
+		m.Recall = &r
+	}
+	if m.Precision != nil && m.Recall != nil {
+		f := 0.0
+		if *m.Precision+*m.Recall > 0 {
+			f = 2 * *m.Precision * *m.Recall / (*m.Precision + *m.Recall)
+		}
+		m.F1 = &f
+	}
+	if m.TruePositives > 0 {
+		flags := float64(m.TruePositives+m.FalsePositives) / float64(m.TruePositives)
+		m.FlagsPerTP = &flags
+	}
+	return m
+}
+
+func similarityClass(r similarity.Result) outcomeClass {
+	switch r.Verdict {
+	case similarity.Bypassed:
+		return classPositive
+	case similarity.EnforcedUnknown:
+		return classIndeterminate
+	default:
+		return classNegative
+	}
+}
+
+// judgeOracle runs the full oracle bar for one case:
+// plain judge, cache classification when a fresh replay
+// exists, then the second-clean-run reportable check.
+func judgeOracle(c Case) oracle.Decision {
+	decide := func() oracle.Decision {
+		d := oracle.Judge(c.Oracle)
+		if c.Fresh != nil {
+			d = oracle.ClassifyCache(d, oracle.Judge(*c.Fresh))
+		}
+		return d
+	}
+	return oracle.ConfirmTwice(decide(), decide())
+}
+
+func oracleClass(d oracle.Decision) outcomeClass {
+	switch {
+	case d.Reportable && d.Verdict == oracle.Confirmed:
+		return classPositive
+	case d.Verdict == oracle.Inconclusive:
+		return classIndeterminate
+	default:
+		return classNegative
+	}
+}
+
+// Run judges every case with both tools, times each
+// judge over iterations repetitions, and scores the
+// results. cfg is the frozen similarity configuration;
+// sensitivity rows vary it without retuning the primary.
+func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report, error) {
+	if len(cases) == 0 {
+		return Report{}, errors.New("no cases to benchmark")
+	}
+	if iterations < 1 || iterations > MaxIterations {
+		return Report{}, fmt.Errorf("iterations must be between 1 and %d, got %d", MaxIterations, iterations)
+	}
+	flagger, err := similarity.New(cfg)
+	if err != nil {
+		return Report{}, err
+	}
+	seen := map[string]bool{}
+	for _, c := range cases {
+		if c.ID == "" || strings.TrimSpace(c.ID) != c.ID ||
+			strings.ContainsFunc(c.ID, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return Report{}, fmt.Errorf("case ID %q is empty, padded or carries control characters", c.ID)
+		}
+		if seen[c.ID] {
+			return Report{}, fmt.Errorf("duplicate case ID %q", c.ID)
+		}
+		seen[c.ID] = true
+	}
+	if now == nil {
+		now = time.Now
+	}
+
+	// First pass: the scored verdicts.
+	results := make([]CaseResult, len(cases))
+	simOutcomes := make([]outcome, len(cases))
+	oracleOutcomes := make([]outcome, len(cases))
+	vulnerable := 0
+	for i, c := range cases {
+		sim := flagger.Flag(c.Owner, c.Cross)
+		dec := judgeOracle(c)
+		results[i] = CaseResult{
+			ID: c.ID, Shape: c.Shape, Vulnerable: c.Vulnerable,
+			Similarity: sim, OracleVerdict: dec.Verdict,
+			OracleRule: dec.Rule, OracleClass: dec.Class,
+			OracleReportable: dec.Reportable,
+		}
+		simOutcomes[i] = outcome{c.Vulnerable, similarityClass(sim)}
+		oracleOutcomes[i] = outcome{c.Vulnerable, oracleClass(dec)}
+		if c.Vulnerable {
+			vulnerable++
+		}
+	}
+
+	// Timing passes: identical work, verdicts checked
+	// for drift every iteration.
+	start := now()
+	for n := 0; n < iterations; n++ {
+		for i, c := range cases {
+			if got := flagger.Flag(c.Owner, c.Cross); got.Verdict != results[i].Similarity.Verdict {
+				return Report{}, fmt.Errorf("similarity verdict drifted on case %q; the baseline must be deterministic", c.ID)
+			}
+		}
+	}
+	simElapsed := clampElapsed(now().Sub(start))
+
+	start = now()
+	for n := 0; n < iterations; n++ {
+		for i, c := range cases {
+			if got := judgeOracle(c); got.Verdict != results[i].OracleVerdict || got.Reportable != results[i].OracleReportable {
+				return Report{}, fmt.Errorf("oracle verdict drifted on case %q; the oracle must be deterministic", c.ID)
+			}
+		}
+	}
+	oracleElapsed := clampElapsed(now().Sub(start))
+
+	report := Report{
+		Cases:             results,
+		CorpusSize:        len(cases),
+		VulnerableCount:   vulnerable,
+		Iterations:        iterations,
+		Similarity:        score(simOutcomes, treatIndeterminateAsFlag),
+		Oracle:            score(oracleOutcomes, treatIndeterminateSeparate),
+		SimilarityElapsed: simElapsed,
+		OracleElapsed:     oracleElapsed,
+	}
+
+	// Sensitivity rows (protocol §4/§5): indeterminate
+	// handling, then bypass thresholds 0.75 / 0.95 with
+	// the primary indeterminate treatment.
+	report.Sensitivity = append(report.Sensitivity,
+		SensitivityRow{"similarity, indeterminate excluded", score(simOutcomes, treatIndeterminateExcluded)},
+		SensitivityRow{"similarity, indeterminate as negative", score(simOutcomes, treatIndeterminateAsNegative)},
+	)
+	for _, threshold := range []float64{0.75, 0.95} {
+		alt := cfg
+		alt.BypassThreshold = threshold
+		altFlagger, err := similarity.New(alt)
+		if err != nil {
+			// A valid primary config can make a sensitivity
+			// threshold unscoreable (not-bypassed threshold at
+			// or above it); skip that row, never fail the run.
+			continue
+		}
+		altOutcomes := make([]outcome, len(cases))
+		for i, c := range cases {
+			altOutcomes[i] = outcome{c.Vulnerable, similarityClass(altFlagger.Flag(c.Owner, c.Cross))}
+		}
+		report.Sensitivity = append(report.Sensitivity, SensitivityRow{
+			fmt.Sprintf("similarity, bypass threshold %.2f", threshold),
+			score(altOutcomes, treatIndeterminateAsFlag),
+		})
+	}
+	return report, nil
+}
+
+// clampElapsed keeps a backwards-stepping injected clock
+// from reporting negative judging time.
+func clampElapsed(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// foldControls replaces control characters so a hostile
+// case ID or label cannot forge report lines or escapes.
+func foldControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func formatMetric(v *float64) string {
+	if v == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.3f", *v)
+}
+
+func metricsLine(label string, m Metrics) string {
+	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s, recall %s, F1 %s, flags/TP %s\n",
+		label, m.TruePositives, m.FalsePositives, m.FalseNegatives,
+		m.TrueNegatives, m.Indeterminate, formatMetric(m.Precision),
+		formatMetric(m.Recall), formatMetric(m.F1), formatMetric(m.FlagsPerTP))
+}
+
+// Text renders the report as the CLI prints it. Every
+// line except the two timing lines is deterministic.
+func (r Report) Text() string {
+	var b strings.Builder
+	b.WriteString("Verdict benchmark: similarity baseline vs deterministic oracle (offline, synthetic + recorded-shape cases)\n")
+	b.WriteString("  baseline label: Autorize-equivalent similarity baseline (reimplementation — not Autorize, not Burp)\n")
+	b.WriteString("  live-lab Autorize itself was NOT run (no Burp); these are not live crAPI/Juice Shop or field numbers\n")
+	fmt.Fprintf(&b, "  cases: %d (%d ground-truth vulnerable, %d not reportable BOLA)\n",
+		r.CorpusSize, r.VulnerableCount, r.CorpusSize-r.VulnerableCount)
+	b.WriteString("  corpus is adversarially weighted (public/reflected/cache shapes over-represented); corpus precision is not field precision\n")
+	b.WriteString("  similarity primary counts \"Is enforced??\" as a triage flag (indeterminate overlaps TP/FP); oracle positive = reportable only (CONFIRMED twice)\n")
+	b.WriteString(metricsLine("similarity baseline", r.Similarity))
+	b.WriteString(metricsLine("deterministic oracle", r.Oracle))
+	for _, row := range r.Sensitivity {
+		b.WriteString(metricsLine(foldControls(row.Label), row.Metrics))
+	}
+	perCase := func(elapsed time.Duration) float64 {
+		if r.Iterations <= 0 || r.CorpusSize <= 0 {
+			return 0
+		}
+		return float64(elapsed) / float64(time.Microsecond) /
+			float64(r.Iterations) / float64(r.CorpusSize)
+	}
+	fmt.Fprintf(&b, "  timing (judging only, %d iterations, machine-local): similarity %.3f ms total, %.2f us/case; oracle %.3f ms total, %.2f us/case\n",
+		r.Iterations,
+		float64(r.SimilarityElapsed)/float64(time.Millisecond), perCase(r.SimilarityElapsed),
+		float64(r.OracleElapsed)/float64(time.Millisecond), perCase(r.OracleElapsed))
+	b.WriteString("  per-case verdicts (GT = ground truth vulnerable):\n")
+	cases := append([]CaseResult(nil), r.Cases...)
+	sort.Slice(cases, func(i, j int) bool { return cases[i].ID < cases[j].ID })
+	for _, c := range cases {
+		gt := "no"
+		if c.Vulnerable {
+			gt = "yes"
+		}
+		fmt.Fprintf(&b, "    %-28s GT %-3s similarity %-14s (sim %.3f)  oracle %s/%s reportable=%v\n",
+			foldControls(c.ID), gt, c.Similarity.Verdict, c.Similarity.Similarity,
+			c.OracleVerdict, foldControls(c.OracleRule), c.OracleReportable)
+	}
+	b.WriteString("  note: second clean run re-judges the same recorded cross response (determinism model, not a live re-request); network and rate-limiter costs are not measured here.\n")
+	return b.String()
+}
