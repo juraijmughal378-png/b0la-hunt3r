@@ -169,10 +169,58 @@ func resolveSchema(schema map[string]any, spec map[string]any, depth int) map[st
 // (the application/json content type preferred), resolved
 // through $refs, or nil when the operation declares no
 // request body schema.
+// isIDsName reports whether a property/key names an ID
+// array: ids, *_ids, or camelCase *Ids / Ids. Lookalikes
+// without the capital boundary (valids, userids) do not.
+func isIDsName(name string) bool {
+	lowered := strings.ToLower(name)
+	return lowered == "ids" || strings.HasSuffix(lowered, "_ids") ||
+		strings.HasSuffix(name, "Ids")
+}
+
+// schemaType returns a schema's type, accepting the
+// OpenAPI 3.1 array form (["integer","null"]): the first
+// non-null entry wins.
+func schemaType(schema map[string]any) string {
+	switch v := schema["type"].(type) {
+	case string:
+		return v
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "null" {
+				return s
+			}
+		}
+	case []string:
+		for _, s := range v {
+			if s != "null" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
 func requestBodySchema(op map[string]any, spec map[string]any) map[string]any {
 	body, _ := op["requestBody"].(map[string]any)
 	if body == nil {
 		return nil
+	}
+	// A requestBody $ref to #/components/requestBodies/<Name>
+	// resolves like a schema ref, depth-guarded.
+	for depth := 0; depth < 5; depth++ {
+		ref, _ := body["$ref"].(string)
+		if !strings.HasPrefix(ref, "#/components/requestBodies/") {
+			break
+		}
+		name := strings.TrimPrefix(ref, "#/components/requestBodies/")
+		components, _ := spec["components"].(map[string]any)
+		bodies, _ := components["requestBodies"].(map[string]any)
+		target, _ := bodies[name].(map[string]any)
+		if target == nil {
+			return nil
+		}
+		body = target
 	}
 	content, _ := body["content"].(map[string]any)
 	if content == nil {
@@ -207,7 +255,7 @@ func requestBodySchema(op map[string]any, spec map[string]any) map[string]any {
 // the items are neither — the array is data, not identifiers.
 func itemKindOf(items map[string]any, spec map[string]any) string {
 	items = resolveSchema(items, spec, 5)
-	switch items["type"] {
+	switch schemaType(items) {
 	case "integer", "string":
 		return ItemIDScalars
 	case "object":
@@ -228,7 +276,7 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 		return "", "", false
 	}
 	schema = resolveSchema(schema, spec, 5)
-	if schema["type"] == "array" {
+	if schemaType(schema) == "array" {
 		items, _ := schema["items"].(map[string]any)
 		if items == nil {
 			return "", "", false
@@ -246,15 +294,14 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 	sort.Strings(names)
 	for _, name := range names {
 		raw := props[name]
-		lowered := strings.ToLower(name)
-		if lowered != "ids" && !strings.HasSuffix(lowered, "_ids") {
+		if !isIDsName(name) {
 			continue
 		}
 		prop, _ := raw.(map[string]any)
 		if prop != nil {
 			prop = resolveSchema(prop, spec, 5)
 		}
-		if prop == nil || prop["type"] != "array" {
+		if prop == nil || schemaType(prop) != "array" {
 			continue
 		}
 		items, _ := prop["items"].(map[string]any)
@@ -325,15 +372,21 @@ func collectionPrefix(path string) string {
 // operation.
 func findSibling(operations []models.Operation, bulk models.Operation) *models.Operation {
 	prefix := collectionPrefix(bulk.Path)
+	// Root bulk route (/batch): the sibling is /{id}, so
+	// the join prefix is "/" itself, not "//".
+	join := prefix + "/"
+	if prefix == "/" {
+		join = "/"
+	}
 	for i := range operations {
 		op := &operations[i]
 		if op.Method != "GET" {
 			continue
 		}
-		if !strings.HasPrefix(op.Path, prefix+"/") {
+		if !strings.HasPrefix(op.Path, join) {
 			continue
 		}
-		rest := strings.TrimPrefix(op.Path, prefix+"/")
+		rest := strings.TrimPrefix(op.Path, join)
 		if strings.HasPrefix(rest, "{") && !strings.Contains(rest, "/") {
 			return op
 		}
@@ -394,8 +447,11 @@ func batchSize(body string) int {
 			best = n
 		}
 	}
-	var walk func(value any)
-	walk = func(value any) {
+	var walk func(value any, depth int)
+	walk = func(value any, depth int) {
+		if depth <= 0 {
+			return
+		}
 		switch v := value.(type) {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
@@ -405,15 +461,15 @@ func batchSize(body string) int {
 						best = n
 					}
 				}
-				walk(item)
+				walk(item, depth-1)
 			}
 		case []any:
 			for _, item := range v {
-				walk(item)
+				walk(item, depth-1)
 			}
 		}
 	}
-	walk(parsed)
+	walk(parsed, 64)
 	return best
 }
 
@@ -424,8 +480,7 @@ func idArrayLen(arr []any, key string) int {
 	if len(arr) == 0 {
 		return 0
 	}
-	lowered := strings.ToLower(key)
-	if lowered == "ids" || strings.HasSuffix(lowered, "_ids") {
+	if isIDsName(key) {
 		for _, item := range arr {
 			if _, ok := idString(item); !ok {
 				return 0

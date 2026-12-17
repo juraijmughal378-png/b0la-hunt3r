@@ -24,6 +24,12 @@
 //   - metarefresh_self_refresh (quiet): no target URL —
 //     the page reloads itself after the delay.
 //
+// Only real meta elements are inventoried: shapes inside
+// comments, raw-text/RCDATA elements, template content or
+// quoted attribute values are inert, and a <base href>
+// before the meta retargets relative targets as a browser
+// resolves them (wave 39).
+//
 // Delay and target category shapes are recorded; target
 // URLs, hosts and query values never are. Signals, not
 // findings: a cross-origin refresh may be a deliberate
@@ -53,13 +59,9 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	// Quote-aware: a quoted attribute value may contain '>'.
-	metaRe = regexp.MustCompile(`(?is)<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
-	// Refresh grammar: integer or fractional delay, then a
-	// ';' or ',' separator before the optional target.
-	contentRe = regexp.MustCompile(`(?is)^\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(?:[;,]\s*(?:url\s*=\s*)?(.*?)\s*)?$`)
-)
+// Refresh grammar: integer or fractional delay, then a
+// ';' or ',' separator before the optional target.
+var contentRe = regexp.MustCompile(`(?is)^\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(?:[;,]\s*(?:url\s*=\s*)?(.*?)\s*)?$`)
 
 // Entry is one aggregated metarefresh signal. Shapes carries
 // "delay=N:cross-origin" style shapes only — never target
@@ -109,7 +111,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -122,7 +124,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -137,8 +139,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
-		if !strings.Contains(strings.ToLower(body), "<meta") {
+		if !strings.Contains(asciiLower(body), "<meta") {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -147,52 +148,70 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		for _, tag := range metaRe.FindAllString(body, -1) {
-			attrs := parseAttrs(tag)
-			if !strings.EqualFold(strings.TrimSpace(attrs["http-equiv"]), "refresh") {
-				continue
+		// Only real meta elements judge: scanTags keeps
+		// comments, raw-text/RCDATA, template and quoted
+		// attribute shapes inert (wave 39). A <base href>
+		// seen before the meta retargets relative targets,
+		// as in a browser.
+		baseHref := ""
+		baseSeen := false
+		scanTags(body, func(tag htmlTag) {
+			if tag.closing {
+				return
 			}
-			delay, target, ok := parseContent(attrs["content"])
-			if !ok {
-				continue
-			}
-			if target == "" {
-				shape := fmt.Sprintf("delay=%s:self", delay)
-				add(ex, template, VerdictSelfRefresh, false, shape)
+			switch tag.name {
+			case "base":
+				if !baseSeen {
+					if href, ok := tag.attrs["href"]; ok {
+						baseHref, baseSeen = href, true
+					}
+				}
+			case "meta":
+				attrs := tag.attrs
+				if !strings.EqualFold(strings.TrimSpace(attrs["http-equiv"]), "refresh") {
+					return
+				}
+				delay, target, ok := parseContent(attrs["content"])
+				if !ok {
+					return
+				}
+				if target == "" {
+					shape := fmt.Sprintf("delay=%s:self", delay)
+					add(ex, template, VerdictSelfRefresh, false, shape)
+					if delay == "0" {
+						add(ex, template, VerdictZeroDelay, false, shape)
+					}
+					return
+				}
+				_, cross, downgrade, ok := classifyAgainst(page, baseHref, target)
+				if !ok {
+					return // non-http(s) scheme: not inventoried
+				}
+				kind := "same-origin"
+				if cross {
+					kind = "cross-origin"
+				}
+				if downgrade {
+					kind = "http"
+				}
+				shape := fmt.Sprintf("delay=%s:%s", delay, kind)
+				loud := false
+				if cross {
+					add(ex, template, VerdictCrossOriginTarget, true, shape)
+					loud = true
+				}
+				if downgrade {
+					add(ex, template, VerdictHTTPTarget, true, shape)
+					loud = true
+				}
+				if !loud {
+					add(ex, template, VerdictSameOriginTarget, false, shape)
+				}
 				if delay == "0" {
 					add(ex, template, VerdictZeroDelay, false, shape)
 				}
-				continue
 			}
-			resolved, cross, downgrade, ok := classify(page, target)
-			if !ok {
-				continue // non-http(s) scheme: not inventoried
-			}
-			_ = resolved
-			kind := "same-origin"
-			if cross {
-				kind = "cross-origin"
-			}
-			if downgrade {
-				kind = "http"
-			}
-			shape := fmt.Sprintf("delay=%s:%s", delay, kind)
-			loud := false
-			if cross {
-				add(ex, template, VerdictCrossOriginTarget, true, shape)
-				loud = true
-			}
-			if downgrade {
-				add(ex, template, VerdictHTTPTarget, true, shape)
-				loud = true
-			}
-			if !loud {
-				add(ex, template, VerdictSameOriginTarget, false, shape)
-			}
-			if delay == "0" {
-				add(ex, template, VerdictZeroDelay, false, shape)
-			}
-		}
+		})
 	}
 
 	out := []Entry{}
@@ -242,11 +261,31 @@ func parseContent(content string) (delay, target string, ok bool) {
 // leaves the page's host or downgrades https to http. Only
 // http(s) targets are inventoried.
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
+	return classifyAgainst(page, "", ref)
+}
+
+// classifyAgainst resolves ref against the document base
+// (first <base href> before the meta, when present) while
+// judging cross-origin against the page itself.
+func classifyAgainst(page *url.URL, baseHref, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
+	base := page
+	if baseHref != "" {
+		if b, err := url.Parse(normalizeRef(baseHref)); err == nil {
+			if cand := page.ResolveReference(b); cand.Host != "" &&
+				(cand.Scheme == "http" || cand.Scheme == "https") {
+				base = cand
+			}
+		}
+	}
 	u, err := url.Parse(normalizeRef(ref))
 	if err != nil {
 		return nil, false, false, false
 	}
-	resolved = page.ResolveReference(u)
+	u = specialSchemeRef(page, u)
+	if u == nil {
+		return nil, false, false, false
+	}
+	resolved = base.ResolveReference(u)
 	if resolved.Scheme != "http" && resolved.Scheme != "https" {
 		return nil, false, false, false
 	}
@@ -259,6 +298,42 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, o
 	return resolved, cross, downgrade, true
 }
 
+// specialSchemeRef applies WHATWG handling of opaque
+// special-scheme references: https:host/path from an http
+// page names an authority, while https:path from an https
+// page is a relative path. Returns nil when unparseable.
+func specialSchemeRef(page, u *url.URL) *url.URL {
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host != "" {
+		return u
+	}
+	rest := u.Opaque
+	if rest == "" {
+		rest = u.Path
+		if rest == "" || strings.HasPrefix(rest, "//") {
+			return u
+		}
+		if strings.EqualFold(scheme, page.Scheme) {
+			return u // absolute path on the base host
+		}
+		rest = strings.TrimPrefix(rest, "/")
+	} else if strings.EqualFold(scheme, page.Scheme) {
+		return &url.URL{Path: rest, RawQuery: u.RawQuery, Fragment: u.Fragment}
+	}
+	authority := scheme + "://" + rest
+	if u.RawQuery != "" {
+		authority += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		authority += "#" + u.Fragment
+	}
+	parsed, err := url.Parse(authority)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
 func attrValue(tag, name string) string {
 	return parseAttrs(tag)[name]
 }
@@ -267,7 +342,9 @@ func attrValue(tag, name string) string {
 // default ports (https :443, http :80, leading zeros
 // included) are folded away.
 func sameHostPort(a, b *url.URL) bool {
-	return strings.EqualFold(a.Hostname(), b.Hostname()) &&
+	// Canonical hostnames fold trailing dots and WHATWG
+	// IPv4 spellings (127.1, 0x7f000001) to the same host.
+	return canonicalHostname(a.Hostname()) == canonicalHostname(b.Hostname()) &&
 		normalizedPort(a) == normalizedPort(b)
 }
 
@@ -317,23 +394,6 @@ func parseAttrs(tag string) map[string]string {
 		attrs[name] = html.UnescapeString(value)
 	}
 	return attrs
-}
-
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
-		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
-		}
-		body = body[:start] + body[start+4+end+3:]
-	}
 }
 
 // normalizeRef applies the URL cleanups browsers perform
@@ -434,4 +494,30 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel strips control characters (detail-line
+// injection) and surrounding padding from an identity
+// label so padding variants aggregate together.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it, so padded
+// spellings aggregate and cannot inject detail lines.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

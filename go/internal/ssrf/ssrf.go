@@ -68,6 +68,7 @@
 package ssrf
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -232,8 +233,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*entryAgg{}
 	record := func(method, endpoint, param, identity string, status int, category hostCategory) {
-		key := method + "\x00" + endpoint + "\x00" + normaliseParam(param)
 		param = canonicalParam(param)
+		key := method + "\x00" + endpoint + "\x00" + param
 		agg, ok := groups[key]
 		if !ok {
 			agg = &entryAgg{
@@ -244,7 +245,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		if label := strings.TrimSpace(identity); label != "" {
+		if label := cleanIdentity(identity); label != "" {
 			agg.identities[label] = true
 		}
 		agg.statuses[status] = true
@@ -376,6 +377,7 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = stripControl(seg)
 		if seg == "" {
 			continue
 		}
@@ -388,9 +390,14 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
-	if parsed.Host != "" {
+	switch {
+	case parsed.Host != "" && parsed.Scheme != "":
 		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			normaliseHost(parsed.Host) + endpoint
+			normaliseHost(parsed.Scheme, parsed.Host) + endpoint
+	case parsed.Host != "":
+		// Scheme-less recorded URL: //host/path, never
+		// the malformed "://host/path" (wave 41).
+		endpoint = "//" + normaliseHost(parsed.Scheme, parsed.Host) + endpoint
 	}
 	query := url.Values{}
 	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
@@ -451,6 +458,13 @@ func bodyParams(body string) []paramValue {
 				if name != "" {
 					out = append(out, paramValue{name, v})
 				}
+			case json.Number:
+				// {"host":2130706433} names loopback in
+				// integer form; a bare number under a weak
+				// name is just a number (wave 41).
+				if strongHostParams[normaliseParam(name)] {
+					out = append(out, paramValue{name, v.String()})
+				}
 			}
 		}
 		walk(parsed, "", 6)
@@ -505,9 +519,17 @@ func extractHost(value string, destination, strongHost bool) (string, bool) {
 	if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
 		return host, true
 	}
-	if strings.Contains(trimmed, "%") {
-		if decoded, err := url.QueryUnescape(trimmed); err == nil && decoded != trimmed {
-			return extractHostOnce(strings.TrimSpace(decoded), destination, strongHost)
+	// Up to three decoding rounds: a fetcher that decodes
+	// twice dereferences a double-encoded destination
+	// (wave 41).
+	for i := 0; i < 3 && strings.Contains(trimmed, "%"); i++ {
+		decoded, err := url.QueryUnescape(trimmed)
+		if err != nil || decoded == trimmed {
+			break
+		}
+		trimmed = strings.TrimSpace(decoded)
+		if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
+			return host, true
 		}
 	}
 	return "", false
@@ -672,11 +694,60 @@ func classifyIP(ip net.IP) hostCategory {
 		ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
 		return categoryInternal
 	}
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
-		// 0.0.0.0/8, "this host on this network".
-		return categoryInternal
+	if ip4 := ip.To4(); ip4 != nil {
+		switch {
+		case ip4[0] == 0:
+			// 0.0.0.0/8, "this host on this network".
+			return categoryInternal
+		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127:
+			// 100.64.0.0/10 CGNAT shared address space
+			// (the metadata address inside it is judged
+			// above).
+			return categoryInternal
+		case ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0:
+			// 192.0.0.0/24 IETF special registry.
+			return categoryInternal
+		case ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19):
+			// 198.18.0.0/15 benchmarking.
+			return categoryInternal
+		case ip4[0] >= 240:
+			// 240.0.0.0/4 reserved (broadcast above).
+			return categoryInternal
+		}
+		return categoryExternal
+	}
+	// IPv6 forms embedding an IPv4 address (wave 41):
+	// compatible ::a.b.c.d, NAT64 64:ff9b::/96 and
+	// 64:ff9b:1::/48, and 6to4 2002::/16 are judged by the
+	// embedded address.
+	if ip16 := ip.To16(); ip16 != nil {
+		if embedded, ok := embeddedIPv4(ip16); ok {
+			return classifyIP(embedded)
+		}
 	}
 	return categoryExternal
+}
+
+// embeddedIPv4 extracts the IPv4 address embedded in an
+// IPv4-compatible, NAT64 or 6to4 IPv6 address.
+func embeddedIPv4(ip16 net.IP) (net.IP, bool) {
+	switch {
+	case ip16[0] == 0x20 && ip16[1] == 0x02:
+		// 6to4: 2002:<ipv4>::/48.
+		return net.IPv4(ip16[2], ip16[3], ip16[4], ip16[5]), true
+	case ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b:
+		// NAT64 well-known / local-use prefixes.
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15]), true
+	}
+	for i := 0; i < 12; i++ {
+		if ip16[i] != 0 {
+			return nil, false
+		}
+	}
+	// :: and ::1 are unspecified/loopback, judged by the
+	// caller before this point; anything else here is an
+	// IPv4-compatible spelling.
+	return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15]), true
 }
 
 // parseLooseIP decodes inet_aton-style IPv4 spellings the
@@ -761,14 +832,34 @@ func sortedStatuses(set map[int]bool) []int {
 	return out
 }
 
-func normaliseHost(host string) string {
+// normaliseHost lowercases the host, drops a trailing dot
+// and drops the port only when it is the scheme's default
+// (wave 41).
+func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
+		port := host[i+1:]
+		if (strings.EqualFold(scheme, "http") && port == "80") ||
+			(strings.EqualFold(scheme, "https") && port == "443") {
 			host = host[:i]
 		}
 	}
 	return strings.TrimSuffix(host, ".")
+}
+
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// cleanIdentity normalises an identity label for grouping
+// and display (wave 41).
+func cleanIdentity(label string) string {
+	return strings.TrimSpace(stripControl(label))
 }
 
 func shortIDSegment(seg string) bool {
@@ -791,7 +882,15 @@ func shortIDSegment(seg string) bool {
 }
 
 func canonicalParam(name string) string {
-	switch normaliseParam(name) {
+	// A secret/ID-shaped parameter name must not ride into
+	// a report verbatim (wave 41); ordinary names, however
+	// long and compound, are recorded normalised.
+	normalised := normaliseParam(name)
+	if len(normalised) > 48 || models.IsTokenPathSegment(strings.TrimSpace(name)) ||
+		models.IsTokenPathSegment(normalised) {
+		return "{redacted}"
+	}
+	switch normalised {
 	case "avatarurl":
 		return "avatar_url"
 	case "imageurl":

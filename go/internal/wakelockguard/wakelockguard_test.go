@@ -17,7 +17,7 @@ func TestAnalyzeVerdicts(t *testing.T) {
 		loud                     bool
 	}{
 		{"request", "https://app.example.test/x", `<script>navigator.wakeLock.request('screen')</script>`, "wakelockguard_request", false},
-		{"sentinel", "https://app.example.test/x", `<script>let s; /* WakeLockSentinel */</script>`, "wakelockguard_sentinel", false},
+		{"sentinel", "https://app.example.test/x", `<script>typeof WakeLockSentinel</script>`, "wakelockguard_sentinel", false},
 		{"insecure", "http://app.example.test/x", `<script>navigator.wakeLock.request('screen')</script>`, "wakelockguard_insecure_context", true},
 	}
 	for _, c := range cases {

@@ -22,9 +22,11 @@ package wakelockguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -82,19 +84,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "wakelock")) {
-			continue
-		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-		insecure := strings.EqualFold(page.Scheme, "http") &&
-			!isLoopbackHost(page.Hostname())
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -107,21 +103,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
 			}
 		}
-		for _, p := range patterns {
-			for range p.re.FindAllStringIndex(body, -1) {
-				if insecure {
-					add(VerdictInsecureContext, true, p.shape)
-				} else {
-					add(p.verdict, p.loud, p.shape)
-				}
-			}
-		}
+		scan(body, page, add)
 	}
 	out := []Entry{}
 	for _, g := range groups {
@@ -145,26 +133,245 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-type pattern struct {
-	re      *regexp.Regexp
-	verdict string
-	shape   string
-	loud    bool
+const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
+const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
+
+var placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+
+// scan inventories one body: executable snippets only,
+// lexed so quoted or commented code is inert (wave 25).
+func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	insecure := strings.EqualFold(page.Scheme, "http") &&
+		!isLoopbackHost(page.Hostname())
+	emit := func(verdict, shape string) {
+		if insecure {
+			add(VerdictInsecureContext, true, shape)
+		} else {
+			add(verdict, false, shape)
+		}
+	}
+	// Cheap prefilter: every matchable shape carries a
+	// needle (or a \u escape spelling one); bodies
+	// without any cannot match, so skip the lex.
+	lower := strings.ToLower(body)
+	hit := false
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return
+	}
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, emit)
+	}
 }
 
-var patterns = []pattern{
-	{regexp.MustCompile(`\bnavigator\s*(?:\?\.|\.)\s*wakeLock\s*(?:\?\.|\.)\s*request\s*\(`), VerdictRequest, "wakeLock.request", false},
-	{regexp.MustCompile(`\bWakeLockSentinel\b`), VerdictSentinel, "WakeLockSentinel", false},
+func literalName(literals []string, expr string) string {
+	name := ""
+	for _, p := range placeholderRe.FindAllStringSubmatch(expr, -1) {
+		name += literalValue(literals, p[1])
+	}
+	return name
 }
 
+// boundaryBefore: not glued to a preceding identifier
+// character or dot, so lookalikes (foo.navigator,
+// mynavigator) stay inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+func boundaryAfter(code string, i int) bool {
+	if i >= len(code) {
+		return true
+	}
+	c := code[i]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		c >= '0' && c <= '9' ||
+		c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z'
+}
+
+// parsePage: browsers percent-decode the host before
+// resolving it; Go's parser rejects escapes there, so a
+// host that only parses after decoding is decoded and
+// re-parsed (decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel trims an identity label and drops
+// control characters, so padded spellings aggregate
+// together and a label cannot inject detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost: hosts browsers treat as secure
+// contexts even over http: localhost/*.localhost
+// (trailing dot included), any 127/8 or ::1 spelling,
+// and inet_aton spellings (127.1, 0x7f000001,
+// 2130706433) with browser bounds on each part.
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return isAtonLoopback(host)
+}
+
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return false
+		}
+		values[i] = n
+	}
+	if len(parts) == 1 {
+		return values[0]>>24 == 127
+	}
+	return values[0] == 127
+}
+
+var (
+	wakeDirectRe   = regexp.MustCompile(navigatorQualifier + `\s*\.\s*wakeLock\s*\.\s*request\s*\(`)
+	wakeFeatureRe  = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\b`)
+	wakeReqFeatRe  = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\s*\.\s*wakeLock\b`)
+	sentinelFeatRe = regexp.MustCompile(literalExpr + `\s+in\s+(?:window|globalThis|self)\b`)
+	sentinelTypeof = regexp.MustCompile(`typeof\s*(?:\(\s*)?` + globalQualifier + `WakeLockSentinel`)
+	sentinelInstOf = regexp.MustCompile(`instanceof\s+(?:\(\s*)?` + globalQualifier + `WakeLockSentinel`)
+	sentinelQualRe = regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*WakeLockSentinel`)
+)
+
+var scanNeedles = []string{"wakelock", "sentinel", "navigator", `\u`}
+
+func scanCode(code string, literals []string, emit func(verdict, shape string)) {
+	for _, m := range wakeDirectRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			emit(VerdictRequest, "wakeLock.request")
+		}
+	}
+	for _, m := range wakeFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) && literalName(literals, code[m[2]:m[3]]) == "wakeLock" {
+			emit(VerdictRequest, "navigator.wakeLock")
+		}
+	}
+	for _, m := range wakeReqFeatRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) && literalName(literals, code[m[2]:m[3]]) == "request" {
+			emit(VerdictRequest, "wakeLock.request")
+		}
+	}
+	for _, m := range sentinelFeatRe.FindAllStringSubmatchIndex(code, -1) {
+		if literalName(literals, code[m[2]:m[3]]) == "WakeLockSentinel" {
+			emit(VerdictSentinel, "WakeLockSentinel")
+		}
+	}
+	for _, re := range []*regexp.Regexp{sentinelTypeof, sentinelInstOf} {
+		for _, m := range re.FindAllStringIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+				emit(VerdictSentinel, "WakeLockSentinel")
+			}
+		}
+	}
+	for _, m := range sentinelQualRe.FindAllStringIndex(code, -1) {
+		before := strings.TrimSpace(code[:m[0]])
+		if strings.HasSuffix(before, "typeof") || strings.HasSuffix(before, "instanceof") {
+			continue
+		}
+		if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+			emit(VerdictSentinel, "WakeLockSentinel")
+		}
+	}
 }
 
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -176,6 +383,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

@@ -73,11 +73,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -94,6 +96,72 @@ func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
 		objectIDRe.MatchString(segment)
+}
+
+// isIDField reports whether a JSON field name names an
+// object ID: id, *_id, or camelCase *Id / *ID
+// (ownerId, userID). Lookalikes ending in lowercase
+// "id" (valid, grid, covid) are not ID fields.
+func isIDField(key string) bool {
+	lowered := strings.ToLower(key)
+	if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+		return true
+	}
+	if strings.HasSuffix(key, "Id") || strings.HasSuffix(key, "ID") {
+		prefix := key[:len(key)-2]
+		return prefix != "" && !strings.HasSuffix(prefix, "_")
+	}
+	return false
+}
+
+// normalizeLabel folds identity-label padding: format
+// characters drop, controls/whitespace break fields,
+// first field wins. Case is preserved.
+func normalizeLabel(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(cleaned); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases and drops whitespace and
+// controls, keeping token characters.
+func normalizeMethod(method string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(method) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// canonicalID folds ID spellings that name the same
+// object: numeric leading zeros, UUID/ObjectId case.
+// The raw first-seen spelling is kept on the stored
+// object; only map keys use the canonical form.
+func canonicalID(id string) string {
+	if numericRe.MatchString(id) {
+		trimmed := strings.TrimLeft(id, "0")
+		if trimmed == "" {
+			return "0"
+		}
+		return trimmed
+	}
+	if uuidRe.MatchString(id) || objectIDRe.MatchString(id) {
+		return strings.ToLower(id)
+	}
+	return id
 }
 
 // contentDigest is a stable fingerprint of a parsed JSON value
@@ -159,8 +227,7 @@ func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
 			return
 		}
 		leaves[path] = value
-		lowered := strings.ToLower(key)
-		if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+		if isIDField(key) {
 			idPaths[path] = true
 		}
 	}
@@ -212,10 +279,17 @@ func numbersEqual(a, b json.Number) bool {
 	if aErr == nil && bErr == nil {
 		return ai == bi
 	}
-	af, aErr := strconv.ParseFloat(a.String(), 64)
-	bf, bErr := strconv.ParseFloat(b.String(), 64)
-	if aErr == nil && bErr == nil {
-		return af == bf
+	// Exact decimal comparison: float64 would call
+	// distinct big integers equal and mark a private
+	// object shared. Bounded so a hostile exponent
+	// cannot blow up the comparison.
+	if len(a.String()) > 10000 || len(b.String()) > 10000 {
+		return a.String() == b.String()
+	}
+	ra, okA := new(big.Rat).SetString(a.String())
+	rb, okB := new(big.Rat).SetString(b.String())
+	if okA && okB {
+		return ra.Cmp(rb) == 0
 	}
 	return a.String() == b.String()
 }
@@ -259,8 +333,7 @@ func idsFromJSON(value any, path string, container *jsonx.Object, out *[]idTripl
 			if path != "" {
 				childPath = path + "." + key
 			}
-			lowered := strings.ToLower(key)
-			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+			if isIDField(key) {
 				if idStr, ok := idString(item); ok && idStr != "" {
 					*out = append(*out, idTriple{idStr, childPath, v})
 				}
@@ -359,7 +432,7 @@ func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 	seen := make(map[[2]string]bool)
 	result := []models.ObjectRef{}
 	for _, ref := range refs {
-		key := [2]string{ref.ObjectID, ref.Family}
+		key := [2]string{canonicalID(ref.ObjectID), ref.Family}
 		if !seen[key] {
 			seen[key] = true
 			result = append(result, ref)
@@ -375,8 +448,8 @@ func ExtractObjectIDs(exchange models.Exchange) []string {
 	seen := make(map[string]bool)
 	result := []string{}
 	for _, ref := range ExtractObjectRefs(exchange) {
-		if !seen[ref.ObjectID] {
-			seen[ref.ObjectID] = true
+		if !seen[canonicalID(ref.ObjectID)] {
+			seen[canonicalID(ref.ObjectID)] = true
 			result = append(result, ref.ObjectID)
 		}
 	}
@@ -389,9 +462,9 @@ func ExtractObjectIDs(exchange models.Exchange) []string {
 // every token-shaped segment by "{redacted}" (wave 9). Two
 // calls to the same route for different objects share a family.
 func EndpointFamily(endpoint, objectID string) string {
-	raw := endpoint
+	raw := strings.TrimSpace(endpoint)
 	if i := strings.Index(raw, " "); i >= 0 {
-		raw = raw[i+1:]
+		raw = strings.TrimSpace(raw[i+1:])
 	}
 	parsed, err := url.Parse(raw)
 	path := ""
@@ -494,21 +567,25 @@ func NewOwnershipMap() *OwnershipMap {
 // and received identical content for that object, the object is
 // marked shared (see IsShared).
 func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
-	endpoint := exchange.Method + " " + exchange.URL
+	label := normalizeLabel(exchange.IdentityLabel)
+	if label == "" {
+		return []models.OwnedObject{}
+	}
+	endpoint := normalizeMethod(exchange.Method) + " " + exchange.URL
 	refs := ExtractObjectRefs(exchange)
 	learned := []models.OwnedObject{}
 	for _, ref := range refs {
-		if obj, ok := m.claimInFamily(ref.ObjectID, exchange.IdentityLabel, ref.Family, endpoint, nil); ok {
+		if obj, ok := m.claimInFamily(ref.ObjectID, label, ref.Family, endpoint, nil); ok {
 			learned = append(learned, obj)
 		}
 	}
-	if strings.ToUpper(exchange.Method) == "GET" && exchange.Status >= 200 && exchange.Status < 300 {
+	if normalizeMethod(exchange.Method) == "GET" && exchange.Status >= 200 && exchange.Status < 300 {
 		for _, ref := range refs {
 			if ref.ContentHash != "" {
-				m.noteFetch(ref.ObjectID, ref.Family, exchange.IdentityLabel, ref.ContentHash)
+				m.noteFetch(ref.ObjectID, ref.Family, label, ref.ContentHash)
 			}
 			if ref.CoreProjection != nil {
-				m.noteCoreFetch(ref.ObjectID, ref.Family, exchange.IdentityLabel, ref.CoreProjection)
+				m.noteCoreFetch(ref.ObjectID, ref.Family, label, ref.CoreProjection)
 			}
 		}
 	}
@@ -520,7 +597,7 @@ func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
 // shared when a different identity received identical content
 // for the same (family, ID).
 func (m *OwnershipMap) noteFetch(objectID, family, identityLabel, digest string) {
-	key := [2]string{objectID, family}
+	key := [2]string{canonicalID(objectID), family}
 	perIdentity := m.fetchHashes[key]
 	if perIdentity == nil {
 		perIdentity = make(map[string]string)
@@ -544,7 +621,7 @@ func (m *OwnershipMap) noteFetch(objectID, family, identityLabel, digest string)
 // server stripping a private field for a non-owner produces
 // exactly that shape, and it must stay unmarked.
 func (m *OwnershipMap) noteCoreFetch(objectID, family, identityLabel string, core []models.CoreProjectionPair) {
-	key := [2]string{objectID, family}
+	key := [2]string{canonicalID(objectID), family}
 	perIdentity := m.fetchCores[key]
 	if perIdentity == nil {
 		perIdentity = make(map[string][]models.CoreProjectionPair)
@@ -582,16 +659,21 @@ func (m *OwnershipMap) claim(objectID, ownerLabel, sourceEndpoint string, prebui
 // different family is cross-collection reuse and is stored
 // without a conflict (see AmbiguousIDs).
 func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoint string, prebuilt *models.OwnedObject) (models.OwnedObject, bool) {
-	key := [2]string{objectID, family}
+	ownerLabel = normalizeLabel(ownerLabel)
+	if objectID == "" || ownerLabel == "" {
+		return models.OwnedObject{}, false
+	}
+	key := [2]string{canonicalID(objectID), family}
 	if existing, ok := m.objects[key]; ok {
 		if existing.OwnerLabel != ownerLabel {
-			m.recordConflict(objectID, existing.OwnerLabel, ownerLabel, family)
+			m.recordConflict(existing.ObjectID, existing.OwnerLabel, ownerLabel, family)
 		}
 		return models.OwnedObject{}, false
 	}
 	var obj models.OwnedObject
 	if prebuilt != nil {
 		obj = *prebuilt
+		obj.OwnerLabel = ownerLabel
 	} else {
 		obj = models.OwnedObject{
 			ObjectID:       objectID,
@@ -609,7 +691,7 @@ func (m *OwnershipMap) recordConflict(objectID, keptOwner, rejectedOwner, family
 	for _, existing := range m.conflicts {
 		// Dedupe on the triple: one conflict per (object, pair),
 		// however many families it was seen in.
-		if existing.ObjectID == c.ObjectID && existing.KeptOwner == c.KeptOwner && existing.RejectedOwner == c.RejectedOwner {
+		if canonicalID(existing.ObjectID) == canonicalID(c.ObjectID) && existing.KeptOwner == c.KeptOwner && existing.RejectedOwner == c.RejectedOwner {
 			return
 		}
 	}
@@ -624,7 +706,7 @@ func (m *OwnershipMap) recordConflict(objectID, keptOwner, rejectedOwner, family
 // identities — use OwnerOfAt there.
 func (m *OwnershipMap) OwnerOf(objectID string) string {
 	for _, key := range m.order {
-		if key[0] == objectID {
+		if key[0] == canonicalID(objectID) {
 			return m.objects[key].OwnerLabel
 		}
 	}
@@ -634,7 +716,7 @@ func (m *OwnershipMap) OwnerOf(objectID string) string {
 // OwnerOfAt returns the owner of objectID within endpoint's
 // family, or "" if the map has no such attribution.
 func (m *OwnershipMap) OwnerOfAt(objectID, endpoint string) string {
-	obj, ok := m.objects[[2]string{objectID, EndpointFamily(endpoint, objectID)}]
+	obj, ok := m.objects[[2]string{canonicalID(objectID), EndpointFamily(endpoint, objectID)}]
 	if !ok {
 		return ""
 	}
@@ -644,6 +726,7 @@ func (m *OwnershipMap) OwnerOfAt(objectID, endpoint string) string {
 // ObjectsOwnedBy returns all objects attributed to one identity,
 // in first-seen order.
 func (m *OwnershipMap) ObjectsOwnedBy(ownerLabel string) []models.OwnedObject {
+	ownerLabel = normalizeLabel(ownerLabel)
 	out := []models.OwnedObject{}
 	for _, key := range m.order {
 		if obj := m.objects[key]; obj.OwnerLabel == ownerLabel {
@@ -697,7 +780,7 @@ func (m *OwnershipMap) Conflicts() [][3]string {
 func (m *OwnershipMap) SharedConflicts() [][3]string {
 	out := [][3]string{}
 	for _, c := range m.conflicts {
-		if m.shared[[2]string{c.ObjectID, c.Family}] {
+		if m.shared[[2]string{canonicalID(c.ObjectID), c.Family}] {
 			out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
 		}
 	}
@@ -711,7 +794,7 @@ func (m *OwnershipMap) SharedConflicts() [][3]string {
 func (m *OwnershipMap) NonSharedConflicts() [][3]string {
 	out := [][3]string{}
 	for _, c := range m.conflicts {
-		if !m.shared[[2]string{c.ObjectID, c.Family}] {
+		if !m.shared[[2]string{canonicalID(c.ObjectID), c.Family}] {
 			out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
 		}
 	}
@@ -758,7 +841,7 @@ func (m *OwnershipMap) AmbiguousIDs() map[string][][2]string {
 // public/shared content, not one identity's private object.
 func (m *OwnershipMap) IsShared(objectID string) bool {
 	for key := range m.shared {
-		if key[0] == objectID {
+		if key[0] == canonicalID(objectID) {
 			return true
 		}
 	}
@@ -770,7 +853,7 @@ func (m *OwnershipMap) IsShared(objectID string) bool {
 func (m *OwnershipMap) IsSharedAt(objectID, endpoint string) bool {
 	family := EndpointFamily(endpoint, objectID)
 	for key := range m.shared {
-		if key[0] == objectID && (key[1] == family || strings.HasPrefix(key[1], family+"#")) {
+		if key[0] == canonicalID(objectID) && (key[1] == family || strings.HasPrefix(key[1], family+"#")) {
 			return true
 		}
 	}

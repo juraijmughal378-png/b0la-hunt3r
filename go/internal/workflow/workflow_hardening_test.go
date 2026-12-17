@@ -132,10 +132,12 @@ func TestHardeningErrorOnlyIsInconclusiveNotRefused(t *testing.T) {
 	}
 }
 
-// Only POST/PUT/PATCH/DELETE are state-changing. Case is
-// normalised, surrounding whitespace is not.
+// Only POST/PUT/PATCH/DELETE are state-changing. Case and
+// surrounding whitespace are normalised (wave 62: padding
+// is recording noise, not a different verb); internal junk
+// is not.
 func TestHardeningMethodBoundaries(t *testing.T) {
-	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "post", "Put", "pAtCh", "delete"} {
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "post", "Put", "pAtCh", "delete", " POST", "POST ", "POST\n"} {
 		entries := Analyze([]models.Exchange{
 			ex("alice", method, "http://lab/orders/1001/cancel", 200),
 		})
@@ -143,7 +145,7 @@ func TestHardeningMethodBoundaries(t *testing.T) {
 			t.Errorf("method %q: entries = %+v, want 1", method, entries)
 		}
 	}
-	for _, method := range []string{"GET", "HEAD", "OPTIONS", "TRACE", "CONNECT", "PURGE", "", " POST", "POST ", "POST\n", "POSTS"} {
+	for _, method := range []string{"GET", "HEAD", "OPTIONS", "TRACE", "CONNECT", "PURGE", "", "PO ST", "POST\nFAKE", "POSTS"} {
 		entries := Analyze([]models.Exchange{
 			ex("alice", method, "http://lab/orders/1001/cancel", 200),
 		})
@@ -206,17 +208,17 @@ func TestHardeningCrossCounting(t *testing.T) {
 	}
 }
 
-// Identity labels are compared byte-exactly: an empty label
-// counts as an identity of its own, and case or whitespace
-// variants of one label count as different identities. All
-// three shapes therefore read as a cross. Pinned: recordings
-// are expected to carry clean labels, but an unlabelled
-// (anonymous) recording next to a labelled one manufactures
-// a cross-identity signal out of one real identity.
+// Identity labels are whitespace-normalised (wave 62):
+// padding variants of one label are one identity, and an
+// empty label is an unknown identity that cannot prove a
+// cross and is not listed in ServedBy. Case variants still
+// count as different identities. This replaces the old
+// byte-exact pin, under which " alice" next to "alice" (or
+// an unlabelled recording next to a labelled one)
+// manufactured a cross-identity signal.
 func TestHardeningIdentityLabelsComparedExactly(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"alice", ""},
-		{"alice", "Alice"},
 		{"alice", " alice"},
 		{"alice", "alice "},
 	} {
@@ -224,17 +226,25 @@ func TestHardeningIdentityLabelsComparedExactly(t *testing.T) {
 			ex(pair[0], "POST", "http://lab/orders/1001/cancel", 200),
 			ex(pair[1], "POST", "http://lab/orders/1001/cancel", 200),
 		}))
-		if entry.CrossObjects != 1 || entry.Verdict != VerdictCrossServed {
-			t.Errorf("identities %q/%q: entry = %+v, want cross (exact-label pin)", pair[0], pair[1], entry)
+		if entry.CrossObjects != 0 || entry.Verdict != VerdictServed ||
+			!reflect.DeepEqual(entry.ServedBy, []string{"alice"}) {
+			t.Errorf("identities %q/%q: entry = %+v, want no cross, ServedBy [alice]", pair[0], pair[1], entry)
 		}
 	}
-	// Two unlabelled recordings are the same "" identity:
-	// no cross.
 	entry := hardeningOnly(t, Analyze([]models.Exchange{
+		ex("alice", "POST", "http://lab/orders/1001/cancel", 200),
+		ex("Alice", "POST", "http://lab/orders/1001/cancel", 200),
+	}))
+	if entry.CrossObjects != 1 || entry.Verdict != VerdictCrossServed {
+		t.Fatalf("case-variant identities = %+v, want cross", entry)
+	}
+	// Two unlabelled recordings: served, nobody listed, no
+	// cross.
+	entry = hardeningOnly(t, Analyze([]models.Exchange{
 		ex("", "POST", "http://lab/orders/1001/cancel", 200),
 		ex("", "POST", "http://lab/orders/1001/cancel", 200),
 	}))
-	if entry.CrossObjects != 0 || !reflect.DeepEqual(entry.ServedBy, []string{""}) {
+	if entry.CrossObjects != 0 || entry.Served != 2 || len(entry.ServedBy) != 0 {
 		t.Fatalf("unlabelled pair = %+v", entry)
 	}
 }
@@ -296,11 +306,10 @@ func TestHardeningObjectIdentitySpellings(t *testing.T) {
 	if entry.DistinctObjects != 2 || entry.CrossObjects != 0 {
 		t.Fatalf("leading-zero entry = %+v, want 2 objects, no cross", entry)
 	}
-	// KNOWN GAP, pinned: UUIDs and 24-hex ObjectIds are
-	// case-insensitive identifiers, but the object key is
-	// the raw segment, so the upper- and lower-case
-	// spellings of one object count as two objects and a
-	// genuine cross between them is missed.
+	// UUIDs and 24-hex ObjectIds are case-insensitive
+	// identifiers, so the object key canonicalises them to
+	// lower case (wave 62; previously the raw segment made
+	// the two spellings two objects and missed the cross).
 	for _, pair := range [][2]string{
 		{"550E8400-E29B-41D4-A716-446655440000", "550e8400-e29b-41d4-a716-446655440000"},
 		{"507F1F77BCF86CD799439011", "507f1f77bcf86cd799439011"},
@@ -309,64 +318,63 @@ func TestHardeningObjectIdentitySpellings(t *testing.T) {
 			ex("alice", "POST", "http://lab/orders/"+pair[0]+"/cancel", 200),
 			ex("bob", "POST", "http://lab/orders/"+pair[1]+"/cancel", 200),
 		}))
-		if entry.DistinctObjects != 2 || entry.CrossObjects != 0 || entry.Verdict != VerdictServed {
-			t.Errorf("hex case pair %q/%q: entry = %+v, want 2 objects, no cross (pinned gap)",
+		if entry.DistinctObjects != 1 || entry.CrossObjects != 1 || entry.Verdict != VerdictCrossServed {
+			t.Errorf("hex case pair %q/%q: entry = %+v, want 1 crossed object",
 				pair[0], pair[1], entry)
 		}
 	}
-	// The transition word matches case-insensitively but
-	// the template keeps the recorded case, so CANCEL and
-	// cancel are separate entries and the same object
-	// served under both spellings never crosses. Pinned:
-	// paths are case-sensitive in principle, but the
-	// detector already treats the word itself as
-	// case-insensitive, so the split is inconsistent.
-	entries := Analyze([]models.Exchange{
+	// The transition word matches case-insensitively and
+	// canonicalises to lower case in the template (wave
+	// 62), so CANCEL and cancel are one entry and the same
+	// object served under both spellings crosses. Resource
+	// segment case is still preserved.
+	entry = hardeningOnly(t, Analyze([]models.Exchange{
 		ex("alice", "POST", "http://lab/orders/1001/cancel", 200),
 		ex("bob", "POST", "http://lab/orders/1001/CANCEL", 200),
-	})
-	if len(entries) != 2 {
-		t.Fatalf("case-variant entries = %+v, want 2", entries)
+	}))
+	if entry.Template != "/orders/{id}/cancel" || entry.CrossObjects != 1 ||
+		entry.Verdict != VerdictCrossServed {
+		t.Fatalf("case-variant entry = %+v, want merged cross", entry)
 	}
-	for _, e := range entries {
-		if e.CrossObjects != 0 || e.Verdict != VerdictServed {
-			t.Fatalf("case-variant entry = %+v, want served, no cross (pinned split)", e)
-		}
-		if !reflect.DeepEqual(e.Transitions, []string{"cancel"}) {
-			t.Fatalf("case-variant transitions = %v, want [cancel]", e.Transitions)
-		}
+	if !reflect.DeepEqual(entry.Transitions, []string{"cancel"}) {
+		t.Fatalf("case-variant transitions = %v, want [cancel]", entry.Transitions)
 	}
 }
 
-// Scope the template cannot see: scheme, host and port are
-// dropped, and only the LAST ID segment is the object key,
-// so parent scoping (tenant, group, owner) is invisible.
-// Both shapes can manufacture a cross out of two different
-// objects that happen to share a trailing ID. Pinned as
-// known limitations of a path-only inventory.
+// Scope (wave 62): grouping is by (host, template) and
+// ancestor ID segments scope the object key, so neither a
+// cross-host nor a cross-tenant ID collision fabricates a
+// cross. This replaces the path-only pin under which both
+// shapes merged into one crossed object. The template
+// itself stays path-only; Entry.Host carries the host.
 func TestHardeningScopeInvisibleToTemplate(t *testing.T) {
-	entry := hardeningOnly(t, Analyze([]models.Exchange{
+	entries := Analyze([]models.Exchange{
 		ex("alice", "POST", "https://api.example.test/orders/1001/cancel", 200),
 		ex("bob", "POST", "http://other.example.test:8443/orders/1001/cancel", 200),
-	}))
-	if entry.Template != "/orders/{id}/cancel" || entry.CrossObjects != 1 {
-		t.Fatalf("cross-host entry = %+v, want merged template with a cross (pinned)", entry)
+	})
+	if len(entries) != 2 {
+		t.Fatalf("cross-host entries = %+v, want 2 separate", entries)
 	}
-	entry = hardeningOnly(t, Analyze([]models.Exchange{
+	for _, e := range entries {
+		if e.Template != "/orders/{id}/cancel" || e.CrossObjects != 0 || e.Hits != 1 {
+			t.Fatalf("cross-host entry = %+v, want no cross", e)
+		}
+	}
+	entry := hardeningOnly(t, Analyze([]models.Exchange{
 		ex("alice", "POST", "http://lab/tenants/111/orders/1001/cancel", 200),
 		ex("bob", "POST", "http://lab/tenants/222/orders/1001/cancel", 200),
 	}))
 	if entry.Template != "/tenants/{id}/orders/{id}/cancel" ||
-		entry.DistinctObjects != 1 || entry.CrossObjects != 1 {
-		t.Fatalf("cross-tenant entry = %+v, want one crossed object (pinned)", entry)
+		entry.DistinctObjects != 2 || entry.CrossObjects != 0 {
+		t.Fatalf("cross-tenant entry = %+v, want 2 objects, no cross", entry)
 	}
-	// Last ID wins, including an ID after the transition
-	// word, which then replaces the real object.
-	if _, _, objectID := parsePath("http://lab/users/7/orders/1001/cancel"); objectID != "1001" {
-		t.Fatalf("nested objectID = %q, want 1001", objectID)
+	// The object key joins every ID segment in path order,
+	// including one after the transition word.
+	if _, _, objectID := parsePath("http://lab/users/7/orders/1001/cancel"); objectID != "7/1001" {
+		t.Fatalf("nested objectID = %q, want 7/1001", objectID)
 	}
-	if _, _, objectID := parsePath("http://lab/orders/1001/cancel/2002"); objectID != "2002" {
-		t.Fatalf("trailing objectID = %q, want 2002 (last ID wins)", objectID)
+	if _, _, objectID := parsePath("http://lab/orders/1001/cancel/2002"); objectID != "1001/2002" {
+		t.Fatalf("trailing objectID = %q, want 1001/2002", objectID)
 	}
 }
 
@@ -383,7 +391,7 @@ func TestHardeningIDSegmentBoundaries(t *testing.T) {
 		{"0", "/orders/{id}/cancel", "0"},
 		{"007", "/orders/{id}/cancel", "007"},
 		{"12345678901234567890", "/orders/{id}/cancel", "12345678901234567890"},
-		{"550E8400-E29B-41D4-A716-446655440000", "/orders/{id}/cancel", "550E8400-E29B-41D4-A716-446655440000"},
+		{"550E8400-E29B-41D4-A716-446655440000", "/orders/{id}/cancel", "550e8400-e29b-41d4-a716-446655440000"}, // key canonicalised
 		{"507f1f77bcf86cd799439011", "/orders/{id}/cancel", "507f1f77bcf86cd799439011"},                         // 24-hex ObjectId
 		{"507f1f77bcf86cd79943901", "/orders/{id}/cancel", "507f1f77bcf86cd79943901"},                           // 23 hex: opaque rule
 		{"a1b2c3d4e5f6g7h8i9j0k1l2", "/orders/{id}/cancel", "a1b2c3d4e5f6g7h8i9j0k1l2"},                         // 24 mixed, non-hex
@@ -438,6 +446,7 @@ func TestHardeningTransitionMatching(t *testing.T) {
 		{"/orders/1001/approve/cancel", "approve"}, // first segment wins
 		{"/orders/1001/cancel-approve", "cancel"},  // first part wins
 		{"/orders/1001/approve-cancel", "approve"},
+		{"/orders/1001/cancel;jsessionid=ABC123456", "cancel"}, // matrix param stripped (wave 62)
 	}
 	for _, tc := range matched {
 		if _, transition, _ := parsePath("http://lab" + tc.path); transition != tc.transition {
@@ -452,8 +461,7 @@ func TestHardeningTransitionMatching(t *testing.T) {
 		"/orders/1001/2cancel",
 		"/orders/1001/cancel.json", // extension suffix defeats the match
 		"/orders/1001/cancel.html",
-		"/orders/1001/cancel;jsessionid=ABC123456", // matrix parameter defeats the match
-		"/orders/1001/cancel%20now",                // encoded space is not a separator
+		"/orders/1001/cancel%20now", // encoded space is not a separator
 		"/orders/1001/items",
 	}
 	for _, path := range unmatched {
@@ -516,20 +524,39 @@ func TestHardeningTransitionVocabulary(t *testing.T) {
 // redundant slashes collapse, dot segments do not, and
 // junk URLs are ignored rather than panicking.
 func TestHardeningURLShapes(t *testing.T) {
-	merged := hardeningOnly(t, Analyze([]models.Exchange{
+	// Absolute spellings on one host merge (redundant
+	// slashes, trailing slash, scheme-relative); a relative
+	// URL has an unknown host and groups separately (wave
+	// 62), so it cannot fabricate a cross with a known host.
+	entries := Analyze([]models.Exchange{
 		ex("alice", "POST", "http://lab/orders/1001/cancel", 200),
 		ex("bob", "POST", "http://lab//orders//1001//cancel/", 200),
 		ex("carol", "POST", "orders/1001/cancel", 200),
 		ex("dave", "POST", "//lab/orders/1001/cancel", 200),
-	}))
-	if merged.Template != "/orders/{id}/cancel" || merged.Hits != 4 ||
-		merged.CrossObjects != 1 || len(merged.ServedBy) != 4 {
-		t.Fatalf("merged-spelling entry = %+v", merged)
+	})
+	if len(entries) != 2 {
+		t.Fatalf("merged-spelling entries = %+v, want lab + unknown-host", entries)
+	}
+	// Both entries share the template; the lab one is the
+	// crossed entry with 3 hits, the relative one stands
+	// alone with 1.
+	var labEntry, relEntry *Entry
+	for i := range entries {
+		if entries[i].Host == "lab" {
+			labEntry = &entries[i]
+		} else {
+			relEntry = &entries[i]
+		}
+	}
+	if labEntry == nil || relEntry == nil || labEntry.Hits != 3 ||
+		labEntry.CrossObjects != 1 || len(labEntry.ServedBy) != 3 ||
+		relEntry.Hits != 1 || relEntry.CrossObjects != 0 {
+		t.Fatalf("merged-spelling entries = %+v", entries)
 	}
 	// Dot segments are kept verbatim, so the same route
 	// spelled with ./ or ../ splits into separate entries
 	// and never crosses the plain spelling. Pinned.
-	entries := Analyze([]models.Exchange{
+	entries = Analyze([]models.Exchange{
 		ex("alice", "POST", "http://lab/orders/1001/cancel", 200),
 		ex("bob", "POST", "http://lab/orders/./1001/cancel", 200),
 		ex("carol", "POST", "http://lab/orders/../orders/1001/cancel", 200),
@@ -563,20 +590,25 @@ func TestHardeningURLShapes(t *testing.T) {
 	}
 }
 
-// Nothing outside the path reaches the template or Detail:
-// userinfo, host, query and fragment values stay out. A
-// decoded control character inside a kept segment, however,
-// is carried through verbatim (pinned: Detail can contain a
-// raw newline, so log consumers must not trust it as one
-// line).
+// Nothing secret reaches the template or Detail: userinfo,
+// query and fragment values stay out. The host names the
+// entry in Detail only (wave 62 grouping), never the
+// template. A decoded control character inside a kept
+// segment renders as a %XX escape, so Detail stays one
+// line (wave 62; previously the raw newline was carried).
 func TestHardeningTemplateAndDetailHygiene(t *testing.T) {
 	entry := hardeningOnly(t, Analyze([]models.Exchange{
 		ex("alice", "POST", "https://user:placeholder@api.example.test/orders/1001/cancel?next=queryvalue123#fragmentvalue123", 200),
 	}))
-	for _, leaked := range []string{"placeholder", "api.example.test", "queryvalue123", "fragmentvalue123", "1001"} {
+	for _, leaked := range []string{"placeholder", "queryvalue123", "fragmentvalue123", "1001"} {
 		if strings.Contains(entry.Template, leaked) || strings.Contains(entry.Detail(), leaked) {
 			t.Errorf("%q leaked into template %q / detail %q", leaked, entry.Template, entry.Detail())
 		}
+	}
+	if strings.Contains(entry.Template, "api.example.test") ||
+		!strings.Contains(entry.Detail(), "api.example.test/orders/{id}/cancel") {
+		t.Errorf("host must name the entry in Detail only: template %q detail %q",
+			entry.Template, entry.Detail())
 	}
 	// Object values of every ID shape stay out of Detail.
 	for _, object := range []string{
@@ -595,8 +627,9 @@ func TestHardeningTemplateAndDetailHygiene(t *testing.T) {
 	entry = hardeningOnly(t, Analyze([]models.Exchange{
 		ex("alice", "POST", "http://lab/foo%0abar/orders/1001/cancel", 200),
 	}))
-	if !strings.Contains(entry.Template, "\n") || !strings.Contains(entry.Detail(), "\n") {
-		t.Fatalf("newline segment: template %q detail %q, want raw newline carried (pinned)",
+	if strings.Contains(entry.Template, "\n") || strings.Contains(entry.Detail(), "\n") ||
+		!strings.Contains(entry.Template, "foo%0abar") {
+		t.Fatalf("newline segment: template %q detail %q, want %%0a escape, no raw newline",
 			entry.Template, entry.Detail())
 	}
 }
@@ -726,20 +759,22 @@ func TestHardeningDetailEdges(t *testing.T) {
 	if !strings.Contains(negative, "-3 hit(s)") || !strings.Contains(negative, "-1 served") {
 		t.Fatalf("negative counts not rendered as-is: %q", negative)
 	}
-	// Identity labels print raw, commas and newlines
-	// included (pinned: a label can forge extra names or
-	// lines in the one-sentence Detail).
+	// Identity labels are normalised (wave 62): a comma in
+	// a label cannot forge extra names in the comma-joined
+	// list, and a newline cannot inject a Detail line.
 	entry := hardeningOnly(t, Analyze([]models.Exchange{
 		ex("alice,bob", "POST", "http://lab/orders/1001/cancel", 200),
 	}))
-	if !strings.Contains(entry.Detail(), "served to alice,bob") {
-		t.Fatalf("comma label Detail = %q", entry.Detail())
+	if !strings.Contains(entry.Detail(), "served to alice bob") ||
+		!reflect.DeepEqual(entry.ServedBy, []string{"alice bob"}) {
+		t.Fatalf("comma label Detail = %q ServedBy = %v", entry.Detail(), entry.ServedBy)
 	}
 	entry = hardeningOnly(t, Analyze([]models.Exchange{
 		ex("alice\nforged line", "POST", "http://lab/orders/1001/cancel", 200),
 	}))
-	if !strings.Contains(entry.Detail(), "\nforged line") {
-		t.Fatalf("newline label Detail = %q, want raw newline (pinned)", entry.Detail())
+	if strings.Contains(entry.Detail(), "\n") ||
+		!strings.Contains(entry.Detail(), "served to alice forged line") {
+		t.Fatalf("newline label Detail = %q, want collapsed onto one line", entry.Detail())
 	}
 	// Refused-only Detail still renders the empty served-to
 	// list rather than omitting it.

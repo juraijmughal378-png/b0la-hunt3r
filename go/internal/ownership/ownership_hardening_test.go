@@ -270,8 +270,11 @@ func TestHardeningExtractFieldFamilyForms(t *testing.T) {
 	// Request-body IDs come before response-body IDs; the same
 	// (ID, field family) seen in both is deduplicated. A UUID in a
 	// non-ID field is still attributed to that field's family,
-	// "ID" counts as an ID field, while camelCase userId, a float
-	// *_id and an empty *_id do not.
+	// "ID" counts as an ID field, a float *_id and an
+	// empty *_id do not. Wave 52 pin change: camelCase
+	// userId now counts too (consistent with secondpath
+	// and bulk; camelCase APIs otherwise lose owner
+	// attribution entirely).
 	e := exchange("alice", "POST", "http://127.0.0.1:8888/api/rentals",
 		`{"vehicle_id": 7, "vehicle": {"id": 7}}`,
 		`{"vehicle_id": 7, "ref": "`+uuidValue+`", "userId": 9, "ID": 11, "score_id": 1.5, "empty_id": ""}`,
@@ -284,6 +287,7 @@ func TestHardeningExtractFieldFamilyForms(t *testing.T) {
 		{"7", "api/rentals#vehicle_id"},
 		{"7", "api/rentals#vehicle.id"},
 		{uuidValue, "api/rentals#ref"},
+		{"9", "api/rentals#userId"},
 		{"11", "api/rentals#ID"},
 	}
 	if !reflect.DeepEqual(refs, want) {

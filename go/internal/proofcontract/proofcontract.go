@@ -45,10 +45,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 )
 
 const SchemaVersion = 1
@@ -153,9 +156,21 @@ var (
 	}
 )
 
-// Parse strictly decodes a pack: unknown fields and
-// trailing data are errors, never silently ignored.
+// Parse strictly decodes a pack: unknown fields, trailing
+// data, duplicate object keys and case-variant keys are
+// errors, never silently ignored. Duplicate/case-variant
+// keys would let the same bytes mean different packs to
+// different JSON readers (Go's decoder takes the last
+// duplicate and matches keys case-insensitively), which is
+// exactly how a refused verdict becomes confirmed in one
+// reader and stays refused in another.
 func Parse(data []byte) (Pack, error) {
+	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
+		return Pack{}, fmt.Errorf("proof contract: pack must be a JSON object")
+	}
+	if err := rejectDuplicateKeys(data); err != nil {
+		return Pack{}, fmt.Errorf("proof contract: %w", err)
+	}
 	var pack Pack
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -165,7 +180,130 @@ func Parse(data []byte) (Pack, error) {
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return Pack{}, fmt.Errorf("proof contract: trailing data after pack")
 	}
+	canonical, err := json.Marshal(pack)
+	if err != nil {
+		return Pack{}, fmt.Errorf("proof contract: %w", err)
+	}
+	if err := rejectNonCanonicalKeys(data, canonical); err != nil {
+		return Pack{}, fmt.Errorf("proof contract: %w", err)
+	}
 	return pack, nil
+}
+
+// rejectDuplicateKeys token-scans one JSON document and
+// fails if any object repeats a key.
+func rejectDuplicateKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := scanValue(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("trailing data after pack")
+	}
+	return nil
+}
+
+func scanValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil // scalar
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				return fmt.Errorf("duplicate object key %q", key)
+			}
+			seen[key] = true
+			if err := scanValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // consume '}'
+		return err
+	case '[':
+		for dec.More() {
+			if err := scanValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // consume ']'
+		return err
+	}
+	return fmt.Errorf("unexpected delimiter %q", delim)
+}
+
+// rejectNonCanonicalKeys fails if the input document uses
+// any object key that is not spelled exactly as in the
+// canonical re-marshal of the decoded pack (Go's decoder
+// would otherwise accept case variants like
+// "SCHEMA_VERSION").
+func rejectNonCanonicalKeys(data, canonical []byte) error {
+	var in, canon any
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(canonical, &canon); err != nil {
+		return err
+	}
+	return checkKeys(in, canon)
+}
+
+func checkKeys(in, canon any) error {
+	switch inVal := in.(type) {
+	case map[string]any:
+		canonMap, ok := canon.(map[string]any)
+		if !ok {
+			return fmt.Errorf("object where the contract has no object")
+		}
+		for key, val := range inVal {
+			canonVal, ok := canonMap[key]
+			if !ok {
+				return fmt.Errorf("non-canonical object key %q", key)
+			}
+			if err := checkKeys(val, canonVal); err != nil {
+				return err
+			}
+		}
+	case []any:
+		canonArr, ok := canon.([]any)
+		if !ok || len(canonArr) == 0 {
+			if len(inVal) == 0 {
+				return nil
+			}
+			return fmt.Errorf("array where the contract has no array")
+		}
+		for i, val := range inVal {
+			template := canonArr[0]
+			if i < len(canonArr) {
+				template = canonArr[i]
+			}
+			if err := checkKeys(val, template); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// redactMarkers replaces any raw canary marker in s with
+// its hash form, so validation problems never echo the
+// secret they are complaining about.
+func redactMarkers(s string) string {
+	for _, m := range canary.FindMarkers(s) {
+		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
+	}
+	return s
 }
 
 // Validate checks a parsed pack against every contract
@@ -173,7 +311,10 @@ func Parse(data []byte) (Pack, error) {
 func Validate(pack Pack) Result {
 	problems := []string{}
 	add := func(format string, args ...any) {
-		problems = append(problems, fmt.Sprintf(format, args...))
+		// Problems quote pack values (identities, hosts);
+		// a value that is itself a raw marker must never be
+		// echoed back into a report.
+		problems = append(problems, redactMarkers(fmt.Sprintf(format, args...)))
 	}
 
 	if pack.SchemaVersion != SchemaVersion {
@@ -188,7 +329,7 @@ func Validate(pack Pack) Result {
 	if strings.TrimSpace(pack.Finding.Title) == "" {
 		add("finding.title is required")
 	}
-	if !severities[strings.ToLower(pack.Finding.Severity)] {
+	if !severities[strings.ToLower(strings.TrimSpace(pack.Finding.Severity))] {
 		add("finding.severity must be critical|high|medium|low|info, got %q", pack.Finding.Severity)
 	}
 	if strings.TrimSpace(pack.Finding.OWASP) == "" {
@@ -211,14 +352,24 @@ func Validate(pack Pack) Result {
 
 	scopeHosts := map[string]bool{}
 	for _, h := range pack.Safety.ScopeHosts {
-		scopeHosts[strings.ToLower(strings.TrimSpace(h))] = true
+		h = canonicalScopeHost(h)
+		if h == "" {
+			add("safety.scope_hosts must not contain blank entries")
+			continue
+		}
+		scopeHosts[h] = true
 	}
 	if len(scopeHosts) == 0 {
 		add("safety.scope_hosts must name at least one in-scope host")
 	}
 	allowedMethods := map[string]bool{}
 	for _, m := range pack.Safety.Methods {
-		allowedMethods[strings.ToUpper(strings.TrimSpace(m))] = true
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if m == "" {
+			add("safety.methods must not contain blank entries")
+			continue
+		}
+		allowedMethods[m] = true
 	}
 	if len(allowedMethods) == 0 {
 		add("safety.methods must name at least one allowed method")
@@ -252,8 +403,20 @@ func Validate(pack Pack) Result {
 		}
 		if u, err := url.Parse(ex.URL); err != nil || u.Host == "" {
 			add("%s.url must be an absolute URL with a host", where)
-		} else if len(scopeHosts) > 0 && !scopeHosts[strings.ToLower(u.Host)] {
-			add("%s.url host %q is outside safety.scope_hosts", where, u.Host)
+		} else {
+			scheme := strings.ToLower(u.Scheme)
+			if scheme != "http" && scheme != "https" {
+				add("%s.url scheme %q must be http or https", where, u.Scheme)
+			}
+			if u.User != nil {
+				// Credentials embedded in an evidence URL
+				// are a secret leak the redaction
+				// attestation does not cover.
+				add("%s.url must not contain userinfo/credentials", where)
+			}
+			if len(scopeHosts) > 0 && !scopeHosts[canonicalURLHost(u)] {
+				add("%s.url host %q is outside safety.scope_hosts", where, u.Host)
+			}
 		}
 		if ex.Status < 100 || ex.Status > 599 {
 			add("%s.status must be an HTTP status, got %d", where, ex.Status)
@@ -282,6 +445,9 @@ func Validate(pack Pack) Result {
 	if strings.TrimSpace(pack.Oracle.Rule) == "" {
 		add("oracle.rule is required (the deterministic rule that decided the verdict)")
 	}
+	if pack.Reproduction.Runs < 0 {
+		add("reproduction.runs must not be negative, got %d", pack.Reproduction.Runs)
+	}
 	if pack.Oracle.Verdict == VerdictConfirmed {
 		if pack.Reproduction.Runs < 2 {
 			add("a confirmed verdict requires reproduction.runs >= 2, got %d", pack.Reproduction.Runs)
@@ -293,13 +459,119 @@ func Validate(pack Pack) Result {
 	if !pack.Redaction.Attested {
 		add("redaction.attested must be true")
 	}
-	if len(pack.Redaction.Fields) == 0 {
+	namedFields := 0
+	for _, f := range pack.Redaction.Fields {
+		if strings.TrimSpace(f) == "" {
+			add("redaction.fields must not contain blank entries")
+		} else {
+			namedFields++
+		}
+	}
+	if namedFields == 0 {
 		add("redaction.fields must name the redacted fields (e.g. authorization, cookie)")
 	}
 	if strings.TrimSpace(pack.Remediation) == "" {
 		add("remediation is required: findings carry fix recommendations")
 	}
 
+	// The marker may appear only as its SHA-256 hash. A raw
+	// marker in any free-text field turns the evidence pack
+	// itself into the leak, however valid the rest is.
+	for field, value := range packTextFields(pack) {
+		if len(canary.FindMarkers(value)) > 0 {
+			add("%s must not contain a raw canary marker (hash only)", field)
+		}
+	}
+
 	sort.Strings(problems)
+	// Identical problems (e.g. two blank entries) collapse
+	// to one line; the pack is no more invalid twice.
+	problems = dedupeSorted(problems)
 	return Result{Valid: len(problems) == 0, Problems: problems}
+}
+
+// packTextFields names every free-text string in the pack
+// for the raw-marker scan.
+func packTextFields(pack Pack) map[string]string {
+	fields := map[string]string{
+		"tool.name":              pack.Tool.Name,
+		"tool.version":           pack.Tool.Version,
+		"finding.title":          pack.Finding.Title,
+		"finding.severity":       pack.Finding.Severity,
+		"finding.owasp":          pack.Finding.OWASP,
+		"finding.cwe":            pack.Finding.CWE,
+		"identities.owner":       pack.Identities.Owner,
+		"identities.accessed_as": pack.Identities.AccessedAs,
+		"oracle.verdict":         pack.Oracle.Verdict,
+		"oracle.rule":            pack.Oracle.Rule,
+		"oracle.detail":          pack.Oracle.Detail,
+		"remediation":            pack.Remediation,
+	}
+	for i, h := range pack.Safety.ScopeHosts {
+		fields[fmt.Sprintf("safety.scope_hosts[%d]", i)] = h
+	}
+	for i, m := range pack.Safety.Methods {
+		fields[fmt.Sprintf("safety.methods[%d]", i)] = m
+	}
+	for i, f := range pack.Redaction.Fields {
+		fields[fmt.Sprintf("redaction.fields[%d]", i)] = f
+	}
+	for i, ex := range pack.Exchanges {
+		where := fmt.Sprintf("exchanges[%d]", i)
+		fields[where+".role"] = ex.Role
+		fields[where+".identity"] = ex.Identity
+		fields[where+".method"] = ex.Method
+		fields[where+".url"] = ex.URL
+	}
+	return fields
+}
+
+// canonicalScopeHost normalises a declared scope host:
+// case-folded, trimmed, trailing dot dropped. A port, if
+// declared, is kept (and normalised) — scope for one port
+// is not scope for every service on the host.
+func canonicalScopeHost(h string) string {
+	h = strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		return net.JoinHostPort(strings.TrimRight(host, "."), normalisePort(port))
+	}
+	return h
+}
+
+// canonicalURLHost normalises an exchange URL's host the
+// same way, dropping an explicit default port so
+// https://host:443 matches a bare "host" scope entry,
+// while a non-default port must be declared in scope.
+func canonicalURLHost(u *url.URL) string {
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	port := normalisePort(u.Port())
+	scheme := strings.ToLower(u.Scheme)
+	if port == "" || (scheme == "https" && port == "443") ||
+		(scheme == "http" && port == "80") {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func normalisePort(port string) string {
+	if port == "" {
+		return ""
+	}
+	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
+		return trimmed
+	}
+	return "0"
+}
+
+func dedupeSorted(sorted []string) []string {
+	out := sorted[:0]
+	for i, s := range sorted {
+		if i == 0 || s != sorted[i-1] {
+			out = append(out, s)
+		}
+	}
+	return out
 }

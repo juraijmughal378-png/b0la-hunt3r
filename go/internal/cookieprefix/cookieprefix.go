@@ -58,6 +58,7 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -127,7 +128,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shapes []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -140,7 +141,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		for _, s := range shapes {
 			g.shapes[s] = true
@@ -189,6 +190,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// judge applies the prefix contract to one cookie's
+// attribute flags. A cookie with no prefix category is
+// not this module's business and yields no verdict.
 // judge applies the prefix contract to one cookie's
 // attribute flags. A cookie with no prefix category is
 // not this module's business and yields no verdict.
@@ -247,20 +251,90 @@ func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 // FQDN spellings (localhost., dev.localhost.) name the
 // same hosts (hardening 2026-12-16); lookalike hosts
 // (localhost.evil.example, unicode homographs) are not
-// exempt.
+// exempt. WHATWG IPv4 spellings (127.1, 0x7f000001,
+// 2130706433, 0177.0.0.1) and IPv4-mapped IPv6 fold to
+// dotted decimal before the check (wave 39). A hostless
+// or unparseable URL invents no transport shape.
 func insecureTransport(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || !strings.EqualFold(u.Scheme, "http") {
 		return false
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return false
+	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 		return false
 	}
+	if canonical, ok := parseWHATWGIPv4(host); ok {
+		return !strings.HasPrefix(canonical, "127.")
+	}
 	return true
+}
+
+// parseWHATWGIPv4 folds WHATWG IPv4 spellings (127.1,
+// 0x7f000001, 0177.0.0.1, 2130706433) to dotted decimal,
+// as in the shared htmlscan surface.
+func parseWHATWGIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	var addr uint32
+	for i := 0; i < len(nums)-1; i++ {
+		addr |= uint32(nums[i]) << (8 * (3 - i))
+	}
+	addr |= uint32(last)
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // templateOf collapses ID-like path segments so the same
@@ -337,4 +411,30 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel strips control characters (detail-line
+// injection) and surrounding padding from an identity
+// label so padding variants aggregate together.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it, so padded
+// spellings aggregate and cannot inject detail lines.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

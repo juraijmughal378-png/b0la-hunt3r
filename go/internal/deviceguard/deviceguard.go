@@ -36,6 +36,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -62,17 +63,31 @@ type Entry struct {
 	Shapes     []string
 }
 
+// singleLine folds line-breaking and control characters
+// to spaces so no field can inject a line into Detail.
+func singleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := singleLine(strings.Join(e.Identities, ", "))
+	shapes := singleLine(strings.Join(e.Shapes, ", "))
+	method := singleLine(e.Method)
+	template := singleLine(e.Template)
 	switch e.Verdict {
 	case VerdictInsecureContextAPI:
 		return fmt.Sprintf("%s %s uses a powerful device API (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run inherits that risk; signal only: browsers normally block these APIs outside secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s uses a powerful device API (%s) — physical-world access (devices, location, camera/microphone) a reviewer should consciously approve; signal only: permission prompts may gate it as designed; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -95,13 +110,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -114,7 +129,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -148,10 +163,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // apiPatterns maps each powerful-API call shape to its
 // category shape. Serial's entry point is requestPort;
 // the others request a device. Patterns require a real
-// global reference (optional window. qualifier, no
+// global reference (optional window/globalThis/self
+// qualifier, no
 // identifier character or dot before it); bracket access
 // and optional chaining are normalised by lexJS.
-const globalPrefix = `(?:^|[^\w$.])(?:window\s*\.\s*)?navigator\s*\.\s*`
+const globalPrefix = `(?:^|[^\w$.])(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*`
 
 var apiPatterns = []struct {
 	re    *regexp.Regexp
@@ -170,7 +186,29 @@ var apiPatterns = []struct {
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted/commented code is inert.
+// scanNeedles is the cheap prefilter: every matchable
+// shape carries a needle (navigator itself, a global
+// qualifier for a bracket-concatenated name, a \u escape
+// spelling one, or an HTML entity in a handler); bodies
+// without any cannot match, so skip the lex entirely.
+var scanNeedles = []string{
+	"navigator", "window", "globalthis", "self", `\u`, "&",
+}
+
+func mayContain(body string) bool {
+	lower := strings.ToLower(body)
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	if !mayContain(body) {
+		return
+	}
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
 	for _, snippet := range extractJS(body) {
@@ -191,7 +229,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // browsers treat as a secure context even over http:
 // localhost and *.localhost (trailing dot included) and
 // any loopback IP (the whole 127/8 range, ::1 in any
-// spelling).
+// spelling) and inet_aton spellings of 127/8.
 func isLoopbackHost(host string) bool {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
@@ -200,13 +238,127 @@ func isLoopbackHost(host string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback()
 	}
-	return false
+	return isAtonLoopback(host)
+}
+
+// isAtonLoopback reports whether host is an inet_aton
+// spelling of a 127/8 address (127.1, 0x7f000001,
+// 0177.0.0.1, 2130706433), which browsers normalise to
+// dotted decimal and treat as a secure context. Part
+// bounds follow the browser IPv4 parser: non-final
+// parts are single bytes and the final part fills the
+// remaining bytes, so an overflowing spelling is a
+// (loud) domain name, not loopback.
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return false
+		}
+		values[i] = n
+	}
+	if len(parts) == 1 {
+		return values[0]>>24 == 127
+	}
+	return values[0] == 127
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop and whitespace runs
+// collapse, so padded spellings of one identity
+// aggregate together and a label cannot inject lines
+// into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace, control and zero-width characters in it,
+// so padded spellings aggregate with the clean one.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }
 
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -218,6 +370,14 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		// A percent-encoded control character in a
+		// segment must not inject a Detail line.
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

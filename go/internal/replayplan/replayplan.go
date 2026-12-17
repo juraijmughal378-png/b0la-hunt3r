@@ -69,6 +69,12 @@ var authSegments = map[string]bool{
 	"sso": true, "saml": true, "oidc": true,
 	"forgot": true, "reset": true, "verify": true,
 	"otp": true, "mfa": true, "totp": true, "magic": true,
+	// Wave 29: session/2FA/CSRF endpoints are auth
+	// surface too — a drafted DELETE on /session/{id}
+	// logs the owner out, it does not test ownership.
+	"session": true, "2fa": true, "twofactor": true,
+	"csrf": true, "xsrf": true, "captcha": true,
+	"webauthn": true, "passkey": true,
 }
 
 // Draft builds draft checks from the owner's recorded
@@ -152,6 +158,15 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 func objectTemplate(rawURL string) (template, resource string, ok bool) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Path == "" {
+		return "", "", false
+	}
+	// Only http/https (or a relative recording) can be
+	// replayed; drafting write checks for ftp/file/ws/
+	// javascript URLs puts un-runnable, out-of-scope
+	// targets in the plan file (wave 29).
+	switch strings.ToLower(u.Scheme) {
+	case "", "http", "https":
+	default:
 		return "", "", false
 	}
 	var segments []string
@@ -266,15 +281,25 @@ var sensitiveQueryWords = map[string]bool{
 	"signature": true, "sig": true, "jwt": true,
 	"bearer": true, "otp": true, "apikey": true,
 	"key": true, "private": true,
+	// Wave 29: pwd/pass/code/csrf spellings leaked
+	// verbatim into drafted plans.
+	"pwd": true, "pass": true, "passphrase": true,
+	"csrf": true, "xsrf": true, "code": true,
+	"passcode": true, "authcode": true,
+	"accesstoken": true, "refreshtoken": true,
+	"idtoken": true, "clientsecret": true,
 }
 
 func sensitiveParam(name string) bool {
-	for _, w := range segmentWords(name) {
+	words := segmentWords(name)
+	for _, w := range words {
 		if sensitiveQueryWords[w] {
 			return true
 		}
 	}
-	return false
+	// Joined spellings ("accessToken" already splits,
+	// but "accesstoken"/"authcode" do not).
+	return sensitiveQueryWords[strings.Join(words, "")]
 }
 
 // cleanDraftURL strips credential material a recording
@@ -290,13 +315,25 @@ func cleanDraftURL(raw string) string {
 	u.User = nil
 	u.Fragment = ""
 	u.RawFragment = ""
-	if q := u.Query(); len(q) > 0 {
-		for name := range q {
-			if sensitiveParam(name) {
-				q.Del(name)
+	if u.RawQuery != "" {
+		// Split pairs manually on '&' AND ';': some
+		// stacks treat ';' as a separator, and
+		// url.ParseQuery drops a semicolon pair whole,
+		// which used to leave "?view=full;token=…"
+		// verbatim in the draft (wave 29). A pair whose
+		// name cannot be decoded is dropped too — its
+		// value cannot be proven non-sensitive.
+		var kept []string
+		for _, pair := range strings.FieldsFunc(u.RawQuery,
+			func(r rune) bool { return r == '&' || r == ';' }) {
+			name, _, _ := strings.Cut(pair, "=")
+			decoded, err := url.QueryUnescape(name)
+			if err != nil || sensitiveParam(decoded) {
+				continue
 			}
+			kept = append(kept, pair)
 		}
-		u.RawQuery = q.Encode()
+		u.RawQuery = strings.Join(kept, "&")
 	}
 	if strings.Contains(u.Path, ";") {
 		segs := strings.Split(u.Path, "/")
@@ -305,6 +342,9 @@ func cleanDraftURL(raw string) string {
 			kept := parts[:1]
 			for _, param := range parts[1:] {
 				name, _, _ := strings.Cut(param, "=")
+				if decoded, err := url.PathUnescape(name); err == nil {
+					name = decoded
+				}
 				if !sensitiveParam(name) {
 					kept = append(kept, param)
 				}
@@ -317,17 +357,26 @@ func cleanDraftURL(raw string) string {
 }
 
 // canonicalHost folds host spellings a server treats as
-// one authority: case, a trailing dot and a default
-// port (including leading-zero spellings).
+// one authority: case, a trailing dot (with or without a
+// port) and a default port (including leading-zero
+// spellings). IPv6 literals keep their brackets so
+// "[::1]:80" and "[::1]" template identically (wave 29:
+// the bracketless form previously split the template).
 func canonicalHost(scheme, host string) string {
 	host = strings.ToLower(host)
-	if h, port, err := net.SplitHostPort(host); err == nil {
-		if n, err := strconv.Atoi(port); err == nil &&
-			(scheme == "https" && n == 443 || scheme == "http" && n == 80) {
-			host = h
-		}
+	h, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.TrimSuffix(host, ".")
 	}
-	return strings.TrimSuffix(host, ".")
+	h = strings.TrimSuffix(h, ".")
+	if n, err := strconv.Atoi(port); err == nil &&
+		(scheme == "https" && n == 443 || scheme == "http" && n == 80) {
+		if strings.Contains(h, ":") {
+			return "[" + h + "]"
+		}
+		return h
+	}
+	return net.JoinHostPort(h, port)
 }
 
 // isIDSegment reports whether a path segment looks like

@@ -103,6 +103,7 @@
 package headerpolicy
 
 import (
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -245,17 +246,38 @@ func templateOf(rawURL string) string {
 		return "/"
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(u.Path, "/") {
+	// EscapedPath, decoded per segment: an encoded slash
+	// or control (%2F, %0A) is one segment's data, never
+	// template structure or a Detail line (wave 43).
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
 		if seg == "" {
 			continue
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
 		}
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, escapeSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+// escapeSegment percent-escapes a rendered segment
+// carrying characters that would change the template's
+// shape (decoded slash, control, space, ?/#/%).
+func escapeSegment(seg string) string {
+	if seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	for _, r := range seg {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune(`/?#%\`, r) {
+			return url.PathEscape(seg)
+		}
+	}
+	return seg
 }
 
 // cacheDirectives parses a Cache-Control value into
@@ -299,13 +321,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			accs[key] = a
 		}
 		a.entry.Hits++
-		if identity != "" {
+		if identity = normalizeLabel(identity); identity != "" {
 			a.identities[identity] = true
 		}
 	}
 
 	for _, ex := range exchanges {
-		method := strings.ToUpper(ex.Method)
+		method := normalizeMethod(ex.Method)
 		endpoint := templateOf(ex.URL)
 		success := ex.Status >= 200 && ex.Status < 300
 
@@ -316,15 +338,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			success && (method == "GET" || method == "HEAD") && authenticated(ex) {
 			d := cacheDirectives(cc)
 			_, noStore := d["no-store"]
-			_, noCache := d["no-cache"]
-			_, private := d["private"]
+			// Field-qualified private/no-cache
+			// (private="Set-Cookie") restricts only
+			// those fields; the rest stays
+			// shared-cacheable (wave 43).
+			noCacheVal, hasNoCache := d["no-cache"]
+			privateVal, hasPrivate := d["private"]
+			noCache := hasNoCache && noCacheVal == ""
+			private := hasPrivate && privateVal == ""
 			if !noStore && !noCache && !private {
 				if _, public := d["public"]; public {
 					add(VerdictPrivatePublicCache, method, endpoint, ex.IdentityLabel)
-				} else if raw, has := d["s-maxage"]; has {
-					if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-						add(VerdictPrivateSharedCache, method, endpoint, ex.IdentityLabel)
-					}
+				} else if raw, has := d["s-maxage"]; has && positiveDeltaSeconds(raw) {
+					add(VerdictPrivateSharedCache, method, endpoint, ex.IdentityLabel)
 				}
 			}
 		}
@@ -380,12 +406,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 func externalOrigin(origin, rawURL string) bool {
-	o, err1 := url.Parse(origin)
-	u, err2 := url.Parse(rawURL)
+	o, err1 := parseURLLoose(origin)
+	u, err2 := parseURLLoose(rawURL)
 	if err1 != nil || err2 != nil || o.Host == "" || u.Host == "" {
 		return false
 	}
-	return !strings.EqualFold(o.Host, u.Host)
+	// Host spellings of one authority (default port,
+	// trailing dot, percent-encoded, loopback forms)
+	// are not external (wave 43).
+	return canonicalAuthority(o) != canonicalAuthority(u)
+}
+
+// canonicalAuthority renders scheme-default-port-folded
+// host:port with the hostname canonicalised.
+func canonicalAuthority(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := canonicalHostname(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := strings.TrimLeft(u.Port(), "0")
+	if port == "" ||
+		scheme == "https" && port == "443" ||
+		scheme == "http" && port == "80" {
+		return host
+	}
+	return host + ":" + port
 }
 
 // cookieFlagsOf returns every recorded Set-Cookie flag set.
@@ -423,8 +469,24 @@ func hstsWeak(value string) bool {
 	for _, part := range strings.Split(value, ";") {
 		name, val, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if ok && strings.EqualFold(strings.TrimSpace(name), "max-age") {
-			n, err := strconv.Atoi(strings.Trim(strings.TrimSpace(val), `"`))
-			return err != nil || n < hstsMinMaxAge
+			// Compare as digit strings: an overflowing
+			// or zero-padded max-age at/above one year
+			// is strong, not unparseable (wave 43).
+			digits := strings.TrimLeft(
+				strings.Trim(strings.TrimSpace(val), `"`), "0")
+			if digits == "" {
+				return true // zero
+			}
+			for _, r := range digits {
+				if r < '0' || r > '9' {
+					return true
+				}
+			}
+			min := strconv.Itoa(hstsMinMaxAge)
+			if len(digits) != len(min) {
+				return len(digits) < len(min)
+			}
+			return digits < min
 		}
 	}
 	return true // no max-age directive at all
@@ -503,7 +565,9 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		if !c.SessionLike {
 			continue
 		}
-		if c.SameSite == "none" && !c.Secure {
+		// Judge the flag in any recorded case (wave 43).
+		sameSite := strings.ToLower(strings.TrimSpace(c.SameSite))
+		if sameSite == "none" && !c.Secure {
 			add(VerdictSessionCookieNoneNoSec)
 		} else if !c.Secure {
 			add(VerdictSessionCookieNoSecure)
@@ -511,7 +575,7 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		if !c.HTTPOnly {
 			add(VerdictSessionCookieNoHTTPOnly)
 		}
-		switch c.SameSite {
+		switch sameSite {
 		case "":
 			add(VerdictSessionCookieNoSameSite)
 		case "invalid":
@@ -574,4 +638,150 @@ func rank(verdict string) int {
 	default:
 		return 18
 	}
+}
+
+// normalizeLabel folds an identity label to its first
+// field with controls blanked and zero-width characters
+// dropped, so padding spellings aggregate and a label
+// cannot inject Detail lines (wave 43, sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost reports whether a hostname (no port, no
+// brackets) names this machine in any spelling a browser
+// resolves to loopback: localhost and *.localhost, the
+// 127/8 range in dotted, inet_aton (127.1, 2130706433,
+// 0x7f000001, 0177.0.0.1) forms, ::1 and the
+// IPv4-mapped form. Percent-encoded spellings decode
+// first. Wave 43, sibling-guard pattern.
+func isLoopbackHost(host string) bool {
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return false
+		}
+		values = append(values, v)
+	}
+	// inet_aton: the first part is the high byte in every
+	// form except the single-number form, where it is the
+	// whole 32-bit address.
+	if len(values) == 1 {
+		return values[0]>>24 == 127 && values[0] <= 0xffffffff
+	}
+	return values[0] == 127
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	return v, err == nil
+}
+
+// canonicalHostname folds host spellings of one authority:
+// percent-decoded, lower-cased, trailing root dot dropped,
+// loopback spellings folded to "localhost".
+func canonicalHostname(host string) string {
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if isLoopbackHost(host) {
+		return "localhost"
+	}
+	return host
+}
+
+// positiveDeltaSeconds reports whether a delta-seconds
+// value is a positive integer, however many digits it
+// carries (an overflowing s-maxage is still > 0).
+func positiveDeltaSeconds(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	positive := false
+	for _, r := range raw {
+		if r < '0' || r > '9' {
+			return false
+		}
+		if r != '0' {
+			positive = true
+		}
+	}
+	return positive
+}
+
+// parseURLLoose parses a URL, retrying with a
+// percent-decoded authority so a browser-resolved
+// percent-encoded host still parses (wave 43).
+func parseURLLoose(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(rawURL)
+	if err == nil {
+		return parsed, nil
+	}
+	i := strings.Index(rawURL, "://")
+	if i < 0 {
+		return nil, err
+	}
+	rest := rawURL[i+3:]
+	end := strings.IndexAny(rest, "/?#")
+	authority, tail := rest, ""
+	if end >= 0 {
+		authority, tail = rest[:end], rest[end:]
+	}
+	decoded, derr := url.PathUnescape(authority)
+	if derr != nil || decoded == authority {
+		return nil, err
+	}
+	return url.Parse(rawURL[:i+3] + decoded + tail)
 }

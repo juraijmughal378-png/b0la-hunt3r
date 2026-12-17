@@ -202,7 +202,7 @@ func TestHardeningBatchSizeShapes(t *testing.T) {
 		`{"items":[{"id":1},2]}`:                  0,
 		`{"ids":"not-an-array"}`:                  0,
 		`{"ids":[1,2]} trailing`:                  0, // trailing data rejected
-		`{"documentIds":[1,2,3]}`:                 0, // camelCase: documented ids/*_ids only
+		`{"documentIds":[1,2,3]}`:                 3, // wave45: camelCase counts, mirroring secondpath's isIDsKey (was pinned 0)
 		`{"a":{"b":{"c":{"ids":[7,8,9,10,11]}}}}`: 5,
 	}
 	for body, want := range cases {

@@ -3,6 +3,7 @@ package deviceguard
 import (
 	"html"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -23,9 +24,13 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
-	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
-	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	bracketConcatRe = regexp.MustCompile(
+		"\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	optionalBracketRe = regexp.MustCompile(`\?\.\s*\[`)
+	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
+	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
+	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
@@ -49,6 +54,30 @@ func extractJS(body string) []string {
 				break
 			}
 			i += 4 + end + 3
+			sawMarkup = true
+			continue
+		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			// Doctype, bogus comment (<?...>, <![CDATA[
+			// in HTML content) or declaration: browsers
+			// skip to the first >, so markup spelled
+			// inside is inert text.
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			sawMarkup = true
+			continue
+		}
+		if i+2 < len(body) && body[i+1] == '/' &&
+			!isASCIIAlnum(body[i+2]) && body[i+2] != '>' {
+			// Bogus comment (</ ...>): skipped to >.
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
 			sawMarkup = true
 			continue
 		}
@@ -87,7 +116,27 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
-		if name == "script" && body[i+1] != '/' {
+		opening := body[i+1] != '/'
+		if opening {
+			// Only a real event-handler content
+			// attribute on an opening tag runs:
+			// onbanana= is inert data and attributes
+			// on a closing tag are dropped by the
+			// parser. This includes a script
+			// element's own onload/onerror.
+			// Sorted for deterministic snippet order.
+			names := make([]string, 0, len(attrs))
+			for attr := range attrs {
+				if isEventHandlerAttr(attr) {
+					names = append(names, attr)
+				}
+			}
+			sort.Strings(names)
+			for _, attr := range names {
+				out = append(out, attrs[attr])
+			}
+		}
+		if name == "script" && opening {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
 			var content string
@@ -108,17 +157,231 @@ func extractJS(body string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
-				out = append(out, value)
-			}
-		}
 		i = end + 1
+		if opening && isInertContent(name) {
+			// Raw-text, RCDATA, template and
+			// noscript (scripting enabled) content
+			// is inert text, never markup: a
+			// <script> or handler spelled inside
+			// <textarea>/<title>/<style>/<template>
+			// does not run. The element's own
+			// handler above is real and stays.
+			i = skipInertContent(body, lower, i, name)
+		}
 	}
 	if !sawMarkup {
 		return []string{body}
 	}
 	return out
+}
+
+// isInertContent names elements whose content a browser
+// never parses as markup (raw text / RCDATA), plus
+// template and noscript (scripting enabled) content.
+func isInertContent(name string) bool {
+	switch name {
+	case "style", "textarea", "title", "xmp", "noembed",
+		"noframes", "iframe", "template", "noscript",
+		"plaintext":
+		return true
+	}
+	return false
+}
+
+// tagEnd returns the index of the > ending the tag at i,
+// quote-aware, or -1 if the tag is unterminated.
+func tagEnd(body string, i int) int {
+	var quote byte
+	for end := i; end < len(body); end++ {
+		c := body[end]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '>' {
+			return end
+		}
+	}
+	return -1
+}
+
+// skipInertContent returns the index just past the
+// matching close tag for inert content starting at i
+// (template nesting counted; plaintext runs to EOF).
+// It walks the content once, so deeply nested templates
+// stay linear rather than rescanning for each close.
+func skipInertContent(body, lower string, i int, name string) int {
+	if name == "plaintext" {
+		return len(body)
+	}
+	if name != "template" {
+		// Raw-text/RCDATA: only the appropriate end
+		// tag closes it; everything else is text.
+		for i < len(body) {
+			close := strings.Index(lower[i:], "</"+name)
+			if close < 0 {
+				return len(body)
+			}
+			close += i
+			after := close + 2 + len(name)
+			if after < len(lower) &&
+				!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+				i = after // e.g. </textareax> is not a close
+				continue
+			}
+			if end := tagEnd(body, close); end >= 0 {
+				return end + 1
+			}
+			return len(body)
+		}
+		return len(body)
+	}
+	// Template content is parsed as markup but never
+	// runs. Walk its tags once: nested templates deepen,
+	// and a </template> spelled inside a comment, a
+	// quoted attribute, a script or another inert
+	// element does not close the outer template.
+	depth := 1
+	for i < len(body) {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return len(body)
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				return len(body)
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			if i+1 < len(body) && (body[i+1] == '!' ||
+				body[i+1] == '?' || body[i+1] == '/') {
+				gt := strings.IndexByte(body[i:], '>')
+				if gt < 0 {
+					return len(body)
+				}
+				i += gt + 1
+				continue
+			}
+			i++
+			continue
+		}
+		tname := lower[start:k]
+		end := tagEnd(body, i)
+		if end < 0 {
+			return len(body)
+		}
+		i = end + 1
+		if closing {
+			if tname == "template" {
+				depth--
+				if depth == 0 {
+					return i
+				}
+			}
+			continue
+		}
+		switch {
+		case tname == "template":
+			depth++
+		case tname == "plaintext":
+			return len(body)
+		case tname == "script":
+			close := scriptClose(lower, i)
+			if close < 0 {
+				return len(body)
+			}
+			if gt := tagEnd(body, close); gt >= 0 {
+				i = gt + 1
+			} else {
+				return len(body)
+			}
+		case isInertContent(tname):
+			i = skipInertContent(body, lower, i, tname)
+		}
+	}
+	return len(body)
+}
+
+// isEventHandlerAttr reports whether attr is a real HTML
+// event-handler content attribute name (lower-cased by
+// parseAttrs). Anything else starting with "on" is inert
+// data, however handler-shaped its value looks.
+func isEventHandlerAttr(attr string) bool {
+	return eventHandlerAttrs[attr]
+}
+
+var eventHandlerAttrs = map[string]bool{
+	"onabort": true, "onafterprint": true,
+	"onanimationcancel": true, "onanimationend": true,
+	"onanimationiteration": true, "onanimationstart": true,
+	"onauxclick": true, "onbeforeinput": true,
+	"onbeforematch": true, "onbeforeprint": true,
+	"onbeforetoggle": true, "onbeforeunload": true,
+	"onblur": true, "oncancel": true, "oncanplay": true,
+	"oncanplaythrough": true, "onchange": true,
+	"onclick": true, "onclose": true,
+	"oncontentvisibilityautostatechange": true,
+	"oncontextlost":                      true, "oncontextmenu": true,
+	"oncontextrestored": true, "oncopy": true,
+	"oncuechange": true, "oncut": true, "ondblclick": true,
+	"ondrag": true, "ondragend": true, "ondragenter": true,
+	"ondragleave": true, "ondragover": true,
+	"ondragstart": true, "ondrop": true,
+	"ondurationchange": true, "onemptied": true,
+	"onended": true, "onenterpictureinpicture": true,
+	"onerror": true, "onfocus": true, "onfocusin": true,
+	"onfocusout": true, "onformdata": true,
+	"ongotpointercapture": true, "onhashchange": true,
+	"oninput": true, "oninvalid": true, "onkeydown": true,
+	"onkeypress": true, "onkeyup": true,
+	"onlanguagechange": true, "onleavepictureinpicture": true,
+	"onload": true, "onloadeddata": true,
+	"onloadedmetadata": true, "onloadstart": true,
+	"onlostpointercapture": true, "onmessage": true,
+	"onmessageerror": true, "onmousedown": true,
+	"onmouseenter": true, "onmouseleave": true,
+	"onmousemove": true, "onmouseout": true,
+	"onmouseover": true, "onmouseup": true,
+	"onoffline": true, "ononline": true, "onpagehide": true,
+	"onpageshow": true, "onpaste": true, "onpause": true,
+	"onplay": true, "onplaying": true,
+	"onpointercancel": true, "onpointerdown": true,
+	"onpointerenter": true, "onpointerleave": true,
+	"onpointermove": true, "onpointerout": true,
+	"onpointerover": true, "onpointerrawupdate": true,
+	"onpointerup": true, "onpopstate": true,
+	"onprogress": true, "onratechange": true,
+	"onreadystatechange": true, "onrejectionhandled": true,
+	"onreset": true, "onresize": true, "onscroll": true,
+	"onscrollend": true, "onsearch": true,
+	"onsecuritypolicyviolation": true, "onseeked": true,
+	"onseeking": true, "onselect": true, "onshow": true,
+	"onslotchange": true, "onstalled": true,
+	"onstorage": true, "onsubmit": true, "onsuspend": true,
+	"ontimeupdate": true, "ontoggle": true,
+	"ontouchcancel": true, "ontouchend": true,
+	"ontouchmove": true, "ontouchstart": true,
+	"ontransitioncancel": true, "ontransitionend": true,
+	"ontransitionrun": true, "ontransitionstart": true,
+	"onunhandledrejection": true, "onunload": true,
+	"onvolumechange": true, "onwaiting": true,
+	"onwheel": true,
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -221,10 +484,25 @@ func isASCIIAlnum(c byte) bool {
 func lexJS(src string) (string, []string) {
 	var out strings.Builder
 	var literals []string
-	lexInto(src, &out, &literals)
+	lexInto(src, &out, &literals, 0, false)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
+	// window?.['Name'] is window['Name']: drop the ?.
+	// before the bracket so bracket normalisation
+	// yields one dot, not two.
+	code = optionalBracketRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	// window['Na'+'me'] is window['Name']: fold a
+	// concatenated literal member name into one
+	// placeholder before bracket normalisation.
+	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
+		var value strings.Builder
+		for _, sub := range placeholderScanRe.FindAllStringSubmatch(m, -1) {
+			value.WriteString(literalValue(literals, sub[1]))
+		}
+		literals = append(literals, value.String())
+		return "[\x01" + strconv.Itoa(len(literals)-1) + "\x02]"
+	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])
@@ -236,16 +514,50 @@ func lexJS(src string) (string, []string) {
 	return code, literals
 }
 
-func lexInto(src string, out *strings.Builder, literals *[]string) {
+// maxTemplateDepth bounds template-interpolation
+// recursion depth in a recorded body. Past the cap the
+// rest of the snippet is treated as one inert literal.
+// Interpolations are lexed in place (no matching-brace
+// pre-scan), so nesting stays linear, not exponential.
+const maxTemplateDepth = 64
+
+// lexInto lexes src into out and returns the bytes
+// consumed. With stopBrace it stops just past the }
+// closing a template interpolation, tracking nested
+// braces in code (braces inside literals, comments
+// and regexes are consumed by their scanners).
+func lexInto(src string, out *strings.Builder, literals *[]string,
+	depth int, stopBrace bool) int {
+	braceDepth := 0
 	prevSignificant := byte(0)
+	// prevWord is the identifier immediately before the
+	// cursor, so a regex literal after a keyword
+	// (return /re/, typeof /re/) is not mistaken for
+	// division and its contents scanned as code.
+	prevWord := ""
+	if depth == 0 && strings.HasPrefix(src, "#!") {
+		// Hashbang line: not code.
+		if nl := strings.IndexByte(src, '\n'); nl >= 0 {
+			src = src[nl:]
+		} else {
+			src = ""
+		}
+	}
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		prevWord = ""
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--"):
+			// Annex B HTML-like comment: to end of line.
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			out.WriteByte(' ')
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -264,12 +576,14 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			emitLiteral(value)
 			i = next
 		case c == '`':
-			i = scanTemplate(src, i, out, literals, emitLiteral)
+			i = scanTemplate(src, i, out, literals, emitLiteral, depth)
 			prevSignificant = '"'
-		case c == '/' && regexAllowed(prevSignificant):
+			prevWord = ""
+		case c == '/' && regexAllowed(prevSignificant, prevWord):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
@@ -277,8 +591,10 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 					len(decoded) == 1 && isASCIIAlnum(decoded[0]) {
 					out.WriteString(decoded)
 					prevSignificant = 'a'
+					prevWord += decoded
 				} else {
 					out.WriteByte(' ')
+					prevWord = ""
 				}
 				i = next
 			} else {
@@ -292,22 +608,54 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				prevWord = "\x00"
 			}
 			i += size
+		case stopBrace && c == '{':
+			braceDepth++
+			out.WriteByte(c)
+			prevSignificant = c
+			prevWord = ""
+			i++
+		case stopBrace && c == '}':
+			if braceDepth == 0 {
+				return i + 1
+			}
+			braceDepth--
+			out.WriteByte(c)
+			prevSignificant = c
+			prevWord = ""
+			i++
 		default:
 			out.WriteByte(c)
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				if isASCIIAlnum(c) || c == '_' || c == '$' {
+					if len(prevWord) < 16 {
+						prevWord += string(c)
+					}
+				} else {
+					prevWord = ""
+				}
 			}
 			i++
 		}
 	}
+	return len(src)
 }
 
-func regexAllowed(prev byte) bool {
+func regexAllowed(prev byte, prevWord string) bool {
 	switch prev {
 	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
+		return true
+	}
+	// After a keyword a slash opens a regex literal,
+	// not division: return /re/, typeof /re/, case /re/.
+	switch prevWord {
+	case "return", "typeof", "case", "delete", "void",
+		"in", "of", "instanceof", "new", "throw",
+		"yield", "await", "else", "do":
 		return true
 	}
 	return false
@@ -365,7 +713,7 @@ func scanQuoted(src string, i int) (string, int) {
 // becomes one placeholder; interpolated expressions are
 // real code and are lexed in place between placeholders.
 func scanTemplate(src string, i int, out *strings.Builder,
-	literals *[]string, emitLiteral func(string)) int {
+	literals *[]string, emitLiteral func(string), depth int) int {
 	var value strings.Builder
 	j := i + 1
 	for j < len(src) {
@@ -375,12 +723,16 @@ func scanTemplate(src string, i int, out *strings.Builder,
 			return j + 1
 		}
 		if c == '$' && j+1 < len(src) && src[j+1] == '{' {
+			if depth >= maxTemplateDepth {
+				emitLiteral(value.String() + "\x00")
+				return len(src)
+			}
 			emitLiteral(value.String())
 			value.Reset()
-			end := matchingBrace(src, j+1)
-			lexInto(src[j+2:end], out, literals)
+			consumed := lexInto(src[j+2:], out, literals,
+				depth+1, true)
 			out.WriteByte(' ')
-			j = end + 1
+			j += 2 + consumed
 			continue
 		}
 		if c == '\\' && j+1 < len(src) {
@@ -394,31 +746,6 @@ func scanTemplate(src string, i int, out *strings.Builder,
 	}
 	emitLiteral(value.String() + "\x00")
 	return j
-}
-
-// matchingBrace returns the index of the } matching the {
-// at src[open], honouring nested braces and literals.
-func matchingBrace(src string, open int) int {
-	depth := 0
-	for i := open; i < len(src); i++ {
-		switch src[i] {
-		case '\'', '"':
-			_, next := scanQuoted(src, i)
-			i = next - 1
-		case '`':
-			var discard strings.Builder
-			var lits []string
-			i = scanTemplate(src, i, &discard, &lits, func(string) {}) - 1
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return len(src)
 }
 
 func decodeEscape(src string, i int) (string, int) {

@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -39,12 +40,19 @@ func Parse(data []byte) (any, error) {
 		return nil, err
 	}
 	// Trailing data after the first value is an error
-	// (Python json.loads "Extra data" parity).
+	// (Python json.loads "Extra data" parity). A stray
+	// closing delimiter is trailing data too: Token
+	// reports it as a syntax error, not EOF, so only a
+	// clean EOF proves the document ended (wave 38:
+	// "{}]" and "[1]]" were silently accepted).
 	if dec.More() {
 		return nil, fmt.Errorf("extra data after JSON value")
 	}
-	if tok, err := dec.Token(); err == nil {
-		return nil, fmt.Errorf("extra data after JSON value: %v", tok)
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("extra data after JSON value: %v", tok)
+		}
+		return nil, fmt.Errorf("extra data after JSON value: %w", err)
 	}
 	return v, nil
 }
@@ -114,8 +122,17 @@ func parseValue(dec *json.Decoder, depth int) (any, error) {
 
 // Canonical renders a parsed JSON value with sorted object keys
 // and compact separators.
+// maxRenderDepth bounds Canonical/Dumps recursion on
+// hand-built values (Parse output is already capped by
+// MaxDepth): a cyclic structure must error/terminate,
+// never recurse until the stack dies.
+const maxRenderDepth = 2000
+
 func Canonical(value any) ([]byte, error) {
-	plain := toPlain(value)
+	plain, err := toPlain(value, 0)
+	if err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -130,11 +147,15 @@ func Canonical(value any) ([]byte, error) {
 // key order.
 func Dumps(value any) string {
 	var sb strings.Builder
-	writePythonJSON(&sb, value)
+	writePythonJSON(&sb, value, 0)
 	return sb.String()
 }
 
-func writePythonJSON(sb *strings.Builder, value any) {
+func writePythonJSON(sb *strings.Builder, value any, depth int) {
+	if depth > maxRenderDepth {
+		sb.WriteString("null")
+		return
+	}
 	switch v := value.(type) {
 	case nil:
 		sb.WriteString("null")
@@ -148,17 +169,34 @@ func writePythonJSON(sb *strings.Builder, value any) {
 		raw, _ := json.Marshal(v)
 		sb.Write(raw)
 	case json.Number:
-		sb.WriteString(v.String())
+		// A hand-built invalid Number must not emit
+		// invalid JSON into a request body.
+		if raw, err := json.Marshal(v); err == nil {
+			sb.Write(raw)
+		} else {
+			sb.WriteString("null")
+		}
 	case *Object:
+		if v == nil {
+			sb.WriteString("null")
+			return
+		}
 		sb.WriteString("{")
-		for i, key := range v.Keys {
-			if i > 0 {
+		seen := make(map[string]bool, len(v.Keys))
+		first := true
+		for _, key := range v.Keys {
+			if seen[key] {
+				continue // duplicate Keys render once
+			}
+			seen[key] = true
+			if !first {
 				sb.WriteString(", ")
 			}
+			first = false
 			raw, _ := json.Marshal(key)
 			sb.Write(raw)
 			sb.WriteString(": ")
-			writePythonJSON(sb, v.Values[key])
+			writePythonJSON(sb, v.Values[key], depth+1)
 		}
 		sb.WriteString("}")
 	case []any:
@@ -167,32 +205,51 @@ func writePythonJSON(sb *strings.Builder, value any) {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
-			writePythonJSON(sb, item)
+			writePythonJSON(sb, item, depth+1)
 		}
 		sb.WriteString("]")
 	default:
-		raw, _ := json.Marshal(v)
-		sb.Write(raw)
+		// NaN/Inf/func/chan cannot be JSON: null, never
+		// an empty hole that invalidates the document.
+		if raw, err := json.Marshal(v); err == nil {
+			sb.Write(raw)
+		} else {
+			sb.WriteString("null")
+		}
 	}
 }
 
 // toPlain converts an ordered Object to a plain map for canonical
 // marshaling (encoding/json sorts map keys).
-func toPlain(value any) any {
+func toPlain(value any, depth int) (any, error) {
+	if depth > maxRenderDepth {
+		return nil, fmt.Errorf("JSON value nested deeper than %d (cyclic?)", maxRenderDepth)
+	}
 	switch v := value.(type) {
 	case *Object:
+		if v == nil {
+			return nil, nil
+		}
 		m := make(map[string]any, len(v.Keys))
 		for _, k := range v.Keys {
-			m[k] = toPlain(v.Values[k])
+			plain, err := toPlain(v.Values[k], depth+1)
+			if err != nil {
+				return nil, err
+			}
+			m[k] = plain
 		}
-		return m
+		return m, nil
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = toPlain(item)
+			plain, err := toPlain(item, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = plain
 		}
-		return out
+		return out, nil
 	default:
-		return value
+		return value, nil
 	}
 }
