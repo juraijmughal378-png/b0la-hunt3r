@@ -49,8 +49,6 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var tagRe = regexp.MustCompile(`(?is)<(script|link|img|iframe|form|video|audio|source|track|object|embed|input|button)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
-
 // Entry is one aggregated mixedcontent signal. Shapes
 // carries "tag:scheme:origin" only — never hosts/URLs.
 type Entry struct {
@@ -93,7 +91,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -106,7 +104,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -117,7 +115,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" ||
 			!strings.EqualFold(page.Scheme, "https") {
 			continue
@@ -126,15 +124,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
 		if !strings.Contains(body, "<") {
 			continue
 		}
 		template := templateOf(ex.URL)
-		for _, m := range tagRe.FindAllStringSubmatch(body, -1) {
-			tag := strings.ToLower(m[1])
-			full := m[0]
-			attrs := parseAttrs(full)
+		for _, scanned := range scanTags(body) {
+			tag := scanned.name
+			switch tag {
+			case "script", "link", "img", "iframe", "form", "video",
+				"audio", "source", "track", "object", "embed",
+				"input", "button":
+			default:
+				continue
+			}
+			attrs := scanned.attrs
 			type candidate struct {
 				shapeTag string
 				raw      string
@@ -156,7 +159,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			inputType := strings.ToLower(strings.TrimSpace(attrs["type"]))
 			if attr != "" && !(tag == "input" && inputType != "image") {
 				if raw, ok := attrs[attr]; ok {
-					candidates = append(candidates, candidate{tag, raw, isActive(tag, full)})
+					candidates = append(candidates, candidate{tag, raw, isActive(tag, attrs)})
 				}
 			}
 			// formaction overrides the form action on submit
@@ -192,7 +195,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if raw == "" || strings.HasPrefix(raw, "#") {
 					continue
 				}
-				ref, err := url.Parse(raw)
+				ref, err := parsePage(raw)
 				if err != nil {
 					continue
 				}
@@ -200,15 +203,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if scheme != "" && scheme != "http" && scheme != "https" {
 					continue // data:, blob:, javascript: etc.
 				}
-				relationRef := ref
-				if ref.Host != "" && scheme == "" {
-					// Protocol-relative inherits the page
-					// scheme for origin comparison.
-					effective := *ref
-					effective.Scheme = page.Scheme
-					relationRef = &effective
+				// Resolve the browser way (special-scheme
+				// spellings without slashes included); a
+				// relative ref inherits https and is not
+				// inventoried, protocol-relative keeps its
+				// own shape label.
+				resolved, err := resolveRef(page, cand.raw)
+				if err != nil {
+					continue
 				}
-				relation := originRelation(page, relationRef)
+				relation := originRelation(page, resolved)
+				if scheme == "http" && isLoopbackHost(resolved.Hostname()) {
+					// Loopback http is a secure context, not
+					// mixed content: never loud, inventoried
+					// with the https shapes.
+					add(ex, template, VerdictHTTPSSubresource, false,
+						cand.shapeTag+":http-loopback:"+relation)
+					continue
+				}
+				if scheme == "https" {
+					scheme = strings.ToLower(resolved.Scheme)
+					if canonicalHost(resolved.Hostname()) ==
+						canonicalHost(page.Hostname()) &&
+						!strings.Contains(raw, "//") {
+						// https:host/path on an https page is a
+						// relative path, judged same-origin.
+						relation = "same-origin"
+					}
+				}
 				switch {
 				case scheme == "http" && cand.active:
 					add(ex, template, VerdictActiveHTTP, true,
@@ -252,12 +274,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-func isActive(tag, full string) bool {
+func isActive(tag string, attrs map[string]string) bool {
 	switch tag {
 	case "script", "iframe", "form", "object", "embed":
 		return true
 	case "link":
-		rel, _ := attrValue(full, "rel")
+		rel := attrs["rel"]
 		return relHasToken(rel, "stylesheet") || relHasToken(rel, "preload") ||
 			relHasToken(rel, "modulepreload") || relHasToken(rel, "import")
 	}
@@ -296,7 +318,7 @@ func relHasToken(rel, want string) bool {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -308,6 +330,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -406,23 +434,6 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
-		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
-		}
-		body = body[:start] + body[start+4+end+3:]
-	}
-}
-
 // normalizeRef applies the URL cleanups browsers perform
 // before parsing: tab/LF/CR removed everywhere, leading
 // and trailing C0 controls/space trimmed, and backslashes
@@ -454,12 +465,7 @@ func originRelation(page, ref *url.URL) string {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Host, ref.Host) {
-		return "same-origin"
-	}
-	// Default-port equivalence: https://h == https://h:443.
-	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		canonicalHost(page.Hostname()) == canonicalHost(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}

@@ -134,6 +134,10 @@ const (
 	ShapeTrailingSlash     = "trailing_slash"
 	ShapeCaseVariant       = "case_variant"
 	ShapeEncodedUnreserved = "encoded_unreserved"
+	// ShapeControlChar: a raw tab/newline (which browsers
+	// strip from URLs) or a percent-encoded control
+	// character in the spelling.
+	ShapeControlChar = "control_char"
 )
 
 // loudShapes are the served shapes that make a
@@ -201,6 +205,38 @@ func (e Entry) Detail() string {
 	return seen
 }
 
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins), so same-identity
+// evidence cannot be dodged by padding and a label cannot
+// inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200f || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 func joinStatuses(statuses []int) string {
 	parts := make([]string, len(statuses))
 	for i, s := range statuses {
@@ -242,7 +278,7 @@ func (r *record) isVariant() bool { return len(r.shapes) > 0 }
 func Analyze(exchanges []models.Exchange) []Entry {
 	records := make([]*record, 0, len(exchanges))
 	for _, e := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		method := normalizeMethod(e.Method)
 		if method == "" {
 			continue
 		}
@@ -255,7 +291,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			method:   method,
 			host:     host,
 			template: templateOf(canonical),
-			identity: e.IdentityLabel,
+			identity: normalizeLabel(e.IdentityLabel),
 			status:   e.Status,
 			shapes:   intrinsicShapes(raw),
 		}
@@ -377,7 +413,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			for shape := range v.shapes {
 				shapeSet[shape] = true
 			}
-			identitySet[v.identity] = true
+			if v.identity != "" {
+				identitySet[v.identity] = true
+			}
 			statusSet[v.status] = true
 		}
 		for identity := range identitySet {
@@ -508,13 +546,20 @@ func rawPathHost(rawURL string) (string, string, bool) {
 		return "", "", false
 	}
 	rest := ""
-	sepBackslash := false
+	scheme := ""
+	// prefix re-attaches an authority-separator spelling
+	// (backslash, or excess slashes) to the raw path so
+	// the shape inventories instead of vanishing.
+	prefix := ""
 	if i := schemeAuthorityEnd(s); i >= 0 {
 		rest = s[i:]
-		// A backslash in the authority separator is itself
-		// the non-canonical spelling; keep it visible in
-		// the raw path so the shape inventories.
-		sepBackslash = strings.Contains(s[:i], `\`)
+		scheme = strings.ToLower(s[:strings.Index(s, ":")])
+		sep := s[strings.Index(s, ":")+1 : i]
+		if strings.Contains(sep, `\`) {
+			prefix = `\`
+		} else if len(sep) > 2 {
+			prefix = "/"
+		}
 	} else if len(s) >= 2 && isSlashByte(s[0]) && isSlashByte(s[1]) &&
 		(s[0] == '\\' || s[1] == '\\') {
 		// Backslash protocol-relative authority. A plain
@@ -531,12 +576,9 @@ func rawPathHost(rawURL string) (string, string, bool) {
 	}
 	if rest != "" || schemeAuthorityEnd(s) >= 0 {
 		if j := strings.IndexAny(rest, `/\`); j >= 0 {
-			if sepBackslash {
-				return `\` + rest[j+1:], authorityHost(rest[:j]), true
-			}
-			return rest[j:], authorityHost(rest[:j]), true
+			return prefix + rest[j:], authorityHost(scheme, rest[:j]), true
 		}
-		return "/", authorityHost(rest), true
+		return prefix + "/", authorityHost(scheme, rest), true
 	}
 	return s, "", true
 }
@@ -588,13 +630,99 @@ func schemeAuthorityEnd(s string) int {
 }
 
 // authorityHost reduces an authority to its host scope:
-// userinfo stripped, lowercased, trailing dot trimmed.
-// The port stays: a different port is a different origin.
-func authorityHost(authority string) string {
+// userinfo stripped, percent-decoded, lowercased,
+// trailing dot trimmed, the scheme's default port
+// dropped, and loopback spellings folded to "localhost"
+// — one authority, however spelled, is one scope. A
+// non-default port stays: a different port is a
+// different origin.
+func authorityHost(scheme, authority string) string {
 	if i := strings.LastIndex(authority, "@"); i >= 0 {
 		authority = authority[i+1:]
 	}
-	return strings.TrimSuffix(strings.ToLower(authority), ".")
+	host, port := authority, ""
+	if strings.HasPrefix(authority, "[") {
+		if j := strings.Index(authority, "]"); j >= 0 {
+			host = authority[:j+1]
+			if rest := authority[j+1:]; strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			}
+		}
+	} else if i := strings.LastIndex(authority, ":"); i >= 0 {
+		host, port = authority[:i], authority[i+1:]
+	}
+	host = strings.TrimSuffix(strings.ToLower(percentDecode(host)), ".")
+	if scheme == "http" && port == "80" || scheme == "https" && port == "443" {
+		port = ""
+	}
+	if isLoopbackHost(host) {
+		host = "localhost"
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+// isLoopbackHost reports whether a canonicalised host is
+// a loopback spelling: localhost, *.localhost, ::1, an
+// IPv4-mapped loopback, or a 127/8 address in dotted,
+// shortened or integer inet_aton form.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "[::1]" || host == "[0:0:0:0:0:0:0:1]" {
+		return true
+	}
+	inner := strings.Trim(host, "[]")
+	if strings.HasPrefix(inner, "::ffff:") {
+		inner = inner[len("::ffff:"):]
+	}
+	if n, ok := parseAtonIPv4(inner); ok {
+		return n>>24 == 127
+	}
+	return false
+}
+
+// parseAtonIPv4 parses inet_aton IPv4 spellings (1-4
+// parts, decimal/octal/hex) to a 32-bit address.
+func parseAtonIPv4(s string) (uint32, bool) {
+	parts := strings.Split(s, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			// ParseUint base 0 rejects leading-zero
+			// decimal with 8/9; aton reads it as octal
+			// only when valid, else decimal in some
+			// stacks — treat plain digits as decimal.
+			v, err = strconv.ParseUint(part, 10, 32)
+			if err != nil {
+				return 0, false
+			}
+		}
+		vals[i] = v
+	}
+	// Last part fills the remaining bytes.
+	last := vals[len(vals)-1]
+	remaining := 4 - (len(vals) - 1)
+	if last >= 1<<(8*remaining) {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(last)
+	return addr, true
 }
 
 // canonicalPath computes the canonical form of a raw
@@ -607,7 +735,9 @@ func authorityHost(authority string) string {
 // is preserved. A relative path is canonicalised as
 // if rooted at "/".
 func canonicalPath(raw string) string {
-	decoded := raw
+	// Browsers strip raw tab/newline from URLs before
+	// resolving them.
+	decoded := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
 	for pass := 0; pass < 3; pass++ {
 		next := percentDecode(decoded)
 		if next == decoded {
@@ -620,7 +750,9 @@ func canonicalPath(raw string) string {
 	// UTF-8 (%c0%af, decoded to those raw bytes above),
 	// IIS %u escapes, and unicode slash characters.
 	decoded = strings.ReplaceAll(decoded, "\xc0\xaf", "/")
+	decoded = strings.ReplaceAll(decoded, "\xc1\xaf", "/")
 	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", "/")
+	decoded = strings.ReplaceAll(decoded, "\xc1\x9c", "/")
 	decoded = replaceUnicodeSlashes(decoded)
 	var stack []string
 	for _, seg := range strings.Split(decoded, "/") {
@@ -728,9 +860,18 @@ func intrinsicShapes(raw string) map[string]bool {
 	if strings.Contains(raw, ";") || strings.Contains(lower, "%3b") {
 		shapes[ShapeMatrixParam] = true
 	}
-	if strings.Contains(lower, "%c0%af") || strings.Contains(lower, "%u002f") ||
+	if strings.Contains(lower, "%c0%af") || strings.Contains(lower, "%c1%af") ||
+		strings.Contains(lower, "%u002f") || strings.Contains(lower, "%u2215") ||
+		strings.Contains(lower, "%uff0f") ||
 		strings.ContainsAny(raw, "／∕＼") {
 		shapes[ShapeEncodedSlash] = true
+	}
+	if strings.Contains(lower, "%c0%9c") || strings.Contains(lower, "%c1%9c") ||
+		strings.Contains(lower, "%u005c") || strings.Contains(lower, "%uff3c") {
+		shapes[ShapeEncodedBackslash] = true
+	}
+	if strings.ContainsAny(raw, "\t\r\n") || hasEncodedControl(lower) {
+		shapes[ShapeControlChar] = true
 	}
 	if hasEncodedUnreserved(lower) {
 		shapes[ShapeEncodedUnreserved] = true
@@ -755,6 +896,27 @@ func intrinsicShapes(raw string) map[string]bool {
 		}
 	}
 	return shapes
+}
+
+// hasEncodedControl reports whether the (lowercased)
+// raw path percent-encodes a control character
+// (%00-%1f, %7f): a spelling some layers strip or
+// reject and others pass through.
+func hasEncodedControl(lower string) bool {
+	for i := 0; i+2 < len(lower); i++ {
+		if lower[i] != '%' {
+			continue
+		}
+		hi, ok1 := hexValue(lower[i+1])
+		lo, ok2 := hexValue(lower[i+2])
+		if !ok1 || !ok2 {
+			continue
+		}
+		if c := hi<<4 | lo; c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // hasEncodedUnreserved reports whether the (lowercased)

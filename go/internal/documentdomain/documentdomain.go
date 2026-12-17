@@ -21,11 +21,14 @@
 //
 // Shapes carry "assignment:literal"/"assignment:expression"
 // or "read:comparison"/"read:plain" only — the assigned
-// domain value is never recorded. Signals, not findings:
-// a match inside a comment or string literal is counted
-// (the recording is text, not an AST), and assignment to
-// the page's own host relaxes nothing; confirm in a
-// browser before acting.
+// domain value is never recorded. Only executable JS is
+// scanned (wave 39, the shared lex.go surface): matches
+// inside comments, strings, regex literals, prose,
+// non-JS script blocks and template content stay quiet,
+// as do lookalike objects (config.document.domain).
+// Signals, not findings: assignment to the page's own
+// host relaxes nothing; confirm in a browser before
+// acting.
 package documentdomain
 
 import (
@@ -80,7 +83,7 @@ func (e Entry) Detail() string {
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	if e.Verdict == VerdictAssignment {
-		return fmt.Sprintf("%s %s assigns document.domain (%s) — same-origin relaxation: sibling subdomains gain script access to this page's DOM; %d hit(s), identities %s, statuses %v — signal only: a comment/string match or assignment to the page's own host relaxes nothing; fix if confirmed: remove the assignment and use postMessage with origin checks (or Origin-Agent-Cluster)",
+		return fmt.Sprintf("%s %s assigns document.domain (%s) — same-origin relaxation: sibling subdomains gain script access to this page's DOM; %d hit(s), identities %s, statuses %v — signal only: assignment to the page's own host relaxes nothing; fix if confirmed: remove the assignment and use postMessage with origin checks (or Origin-Agent-Cluster)",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 	return fmt.Sprintf("%s %s reads document.domain without assigning it (%s) — no relaxation; %d hit(s), identities %s, statuses %v",
@@ -98,7 +101,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -111,7 +114,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -130,17 +133,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = decodeIdentifierEscapes(body)
-		if !strings.Contains(body, "document") {
+		// Keyword prefilter before lexing: an escaped
+		// spelling (docu\u006dent) carries no literal
+		// "document", so escapes pass the gate too.
+		if !strings.Contains(body, "document") &&
+			!strings.Contains(body, `\u`) {
 			continue
 		}
 		template := templateOf(ex.URL)
-		for _, loc := range occurrenceRe.FindAllStringIndex(body, -1) {
-			if !identifierBoundary(body, loc) {
+		for _, snippet := range extractJS(body) {
+			code, _ := lexJS(snippet)
+			if !strings.Contains(code, "document") {
 				continue
 			}
-			verdict, loud, shape := classifySuffix(body[loc[1]:])
-			add(ex, template, verdict, loud, shape)
+			for _, loc := range occurrenceRe.FindAllStringIndex(code, -1) {
+				if !identifierBoundary(code, loc) ||
+					!qualifiedDocument(code, loc[0]) {
+					continue
+				}
+				verdict, loud, shape := classifySuffix(code[loc[1]:])
+				add(ex, template, verdict, loud, shape)
+			}
 		}
 	}
 
@@ -166,14 +179,56 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// qualifiedDocument reports whether the document at start
+// is the page document: bare, or qualified by a window
+// global (window/self/globalThis/top/parent/frames/this/
+// opener/contentWindow, frames[N] included). A lookalike
+// object (config.document.domain) is another object's
+// property and stays quiet (wave 39).
+func qualifiedDocument(code string, start int) bool {
+	prefix := strings.TrimRight(code[:start], " \t\r\n\f\v")
+	if !strings.HasSuffix(prefix, ".") {
+		return true
+	}
+	prefix = strings.TrimRight(prefix[:len(prefix)-1], " \t\r\n\f\v")
+	if strings.HasSuffix(prefix, "]") {
+		open := strings.LastIndex(prefix, "[")
+		if open < 0 {
+			return false
+		}
+		prefix = strings.TrimRight(prefix[:open], " \t\r\n\f\v")
+	}
+	i := len(prefix)
+	for i > 0 {
+		c := prefix[i-1]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '$' || c == '_' {
+			i--
+			continue
+		}
+		break
+	}
+	switch prefix[i:] {
+	case "window", "self", "globalThis", "top", "parent",
+		"frames", "this", "opener", "contentWindow":
+		return true
+	}
+	return false
+}
+
 // classifySuffix judges what follows one document.domain
 // occurrence: assignment (loud) versus read/comparison.
 func classifySuffix(rest string) (verdict string, loud bool, shape string) {
 	s := stripLeadingSpaceAndComments(rest)
+	for _, op := range []string{"**=", "<<=", ">>=", ">>>=",
+		"+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
+		"&&=", "||=", "??="} {
+		if strings.HasPrefix(s, op) {
+			return VerdictAssignment, true,
+				"assignment:" + rhsKind(s[len(op):])
+		}
+	}
 	switch {
-	case strings.HasPrefix(s, "+="), strings.HasPrefix(s, "&&="),
-		strings.HasPrefix(s, "||="), strings.HasPrefix(s, "??="):
-		return VerdictAssignment, true, "assignment:" + rhsKind(strings.TrimLeft(s, "+&|?="))
 	case strings.HasPrefix(s, "=="), strings.HasPrefix(s, "!="),
 		strings.HasPrefix(s, "<="), strings.HasPrefix(s, ">="):
 		return VerdictRead, false, "read:comparison"
@@ -188,7 +243,8 @@ func classifySuffix(rest string) (verdict string, loud bool, shape string) {
 // without recording it.
 func rhsKind(rhs string) string {
 	s := stripLeadingSpaceAndComments(rhs)
-	if s != "" && (s[0] == '\'' || s[0] == '"' || s[0] == '`') {
+	if s != "" && (s[0] == '\'' || s[0] == '"' || s[0] == '`' ||
+		s[0] == '\x01') { // \x01: lexed literal placeholder
 		return "literal"
 	}
 	return "expression"
@@ -338,4 +394,30 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel strips control characters (detail-line
+// injection) and surrounding padding from an identity
+// label so padding variants aggregate together.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it, so padded
+// spellings aggregate and cannot inject detail lines.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

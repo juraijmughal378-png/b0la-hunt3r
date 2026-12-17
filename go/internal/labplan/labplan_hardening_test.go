@@ -97,3 +97,34 @@ func TestHardeningValidateCleanShapesStillPass(t *testing.T) {
 		t.Error("unknown placeholder in huge restore body missed")
 	}
 }
+
+// TestCrAPICommunityRecipeMatchesLiveLab pins the recipe
+// to the endpoint actually verified live on 2026-12-16
+// (POST /community/api/v2/community/posts) and to the
+// shared-feed warning: a community post is readable by
+// every authenticated identity via the recent feed, so
+// the recipe must never present a cross-identity read as
+// a finding without the feed baseline.
+func TestCrAPICommunityRecipeMatchesLiveLab(t *testing.T) {
+	for _, r := range Recipes() {
+		if r.Lab != "crAPI" {
+			continue
+		}
+		if r.CreateURLTemplate != "http://127.0.0.1:8888/community/api/v2/community/posts" {
+			t.Fatalf("create URL = %q, want live-verified community path", r.CreateURLTemplate)
+		}
+		for _, wc := range r.WriteChecks {
+			if wc.URLTemplate != "http://127.0.0.1:8888/community/api/v2/community/posts/{{id}}" {
+				t.Fatalf("write check %s URL = %q", wc.Name, wc.URLTemplate)
+			}
+		}
+		for _, want := range []string{"shared by design", "posts/recent", "--baseline-export", "NOT"} {
+			if !strings.Contains(r.Notes, want) {
+				t.Fatalf("notes missing %q: %s", want, r.Notes)
+			}
+		}
+		if problems := Validate(r); len(problems) != 0 {
+			t.Fatalf("recipe no longer validates: %v", problems)
+		}
+	}
+}

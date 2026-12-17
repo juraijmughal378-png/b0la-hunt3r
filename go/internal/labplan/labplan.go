@@ -81,21 +81,24 @@ func Recipes() []Recipe {
 			Lab:               "crAPI",
 			Name:              "community-post",
 			CreateMethod:      "POST",
-			CreateURLTemplate: "http://127.0.0.1:8888/identity/api/v2/community/posts",
+			CreateURLTemplate: "http://127.0.0.1:8888/community/api/v2/community/posts",
 			CreateBodyTemplate: `{"title":"canary {{marker}}",` +
 				`"content":"B0LA-HUNT3R canary object {{marker}} — do not delete"}`,
-			ReadURLTemplate: "http://127.0.0.1:8888/identity/api/v2/community/posts/{{id}}",
-			Notes: "Endpoint from crAPI lab documentation/recordings; verify against " +
-				"the running lab before use. Create as the owner identity, learn {{id}} " +
-				"from the create response, then read/write as other identities. " +
-				"Community posts may be intentionally public in some crAPI versions — " +
-				"confirm the expected visibility in the running lab before treating a " +
-				"cross-identity read as a finding.",
+			ReadURLTemplate: "http://127.0.0.1:8888/community/api/v2/community/posts/{{id}}",
+			Notes: "Create endpoint live-verified 2026-12-16 on the native lab " +
+				"(POST /community/api/v2/community/posts, owner read-back verified). " +
+				"WARNING — shared by design: every authenticated identity receives " +
+				"the post in the GET /community/api/v2/community/posts/recent feed, " +
+				"so a cross-identity read of a community post is shared access, NOT " +
+				"reportable BOLA (analyst downgrade, 2026-12-16). Use this recipe " +
+				"only with the accessed-as identity's feed recording as baseline " +
+				"(--baseline-export); the write checks remain meaningful because " +
+				"shared readability does not imply shared writability.",
 			WriteChecks: []WriteCheck{
 				{
 					Name:                "update-post",
 					Method:              "PUT",
-					URLTemplate:         "http://127.0.0.1:8888/identity/api/v2/community/posts/{{id}}",
+					URLTemplate:         "http://127.0.0.1:8888/community/api/v2/community/posts/{{id}}",
 					BodyTemplate:        `{"title":"tampered","content":"cross-identity write probe"}`,
 					RestoreMethod:       "PUT",
 					RestoreBodyTemplate: `{"title":"canary {{marker}}","content":"B0LA-HUNT3R canary object {{marker}} — do not delete"}`,
@@ -103,7 +106,7 @@ func Recipes() []Recipe {
 				{
 					Name:                "delete-post",
 					Method:              "DELETE",
-					URLTemplate:         "http://127.0.0.1:8888/identity/api/v2/community/posts/{{id}}",
+					URLTemplate:         "http://127.0.0.1:8888/community/api/v2/community/posts/{{id}}",
 					BodyTemplate:        "",
 					RestoreMethod:       "POST",
 					RestoreBodyTemplate: `{"title":"canary {{marker}}","content":"B0LA-HUNT3R canary object {{marker}} — do not delete"}`,

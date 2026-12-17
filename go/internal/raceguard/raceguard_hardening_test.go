@@ -270,7 +270,11 @@ func TestHardeningMethodBoundaries(t *testing.T) {
 			t.Errorf("method %q: entry method = %q", method, entry.Method)
 		}
 	}
-	for _, method := range []string{"GET", "HEAD", "OPTIONS", "TRACE", "CONNECT", "", " post", "POST "} {
+	// Wave 52 pin change: padded methods (" post",
+	// "POST ") now normalise like every sibling module
+	// instead of being dropped; see
+	// TestWave52IdentityAndMethodPaddingAggregate.
+	for _, method := range []string{"GET", "HEAD", "OPTIONS", "TRACE", "CONNECT", ""} {
 		entries := Analyze([]models.Exchange{
 			ex("alice", method, "https://api.test/api/redeem", 200, "{}"),
 		})

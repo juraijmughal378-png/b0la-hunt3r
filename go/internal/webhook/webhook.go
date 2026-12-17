@@ -145,14 +145,43 @@ type Entry struct {
 // it matters.
 func foldControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
 		return r
 	}, s)
 }
 
+// canonicalIdentity is the one spelling an identity is
+// grouped and shown under: trimmed, lowercased and free
+// of zero-width padding, so "Alice", " alice " and a
+// zero-width-padded spelling are one identity in any
+// input order (wave 48).
+func canonicalIdentity(identity string) string {
+	identity = strings.Map(func(r rune) rune {
+		if r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff' {
+			return -1
+		}
+		return r
+	}, identity)
+	return strings.ToLower(strings.TrimSpace(identity))
+}
+
+// canonicalMethod strips whitespace/control padding from
+// inside a method token: a recorded method is one token,
+// and a forged line inside it must never reach Detail.
+func canonicalMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 func (e Entry) Detail() string {
+	e.Method = foldControls(e.Method)
 	e.Endpoint = foldControls(e.Endpoint)
 	for i := range e.Identities {
 		e.Identities[i] = foldControls(e.Identities[i])
@@ -215,10 +244,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = a
 		}
 		a.entry.Hits++
-		if id := strings.TrimSpace(identity); id != "" {
-			// One identity, however spelled/padded.
-			if _, seen := a.identities[strings.ToLower(id)]; !seen {
-				a.identities[strings.ToLower(id)] = true
+		if id := canonicalIdentity(identity); id != "" {
+			// One identity, however spelled/padded, shown
+			// under its canonical spelling either way round.
+			if _, seen := a.identities[id]; !seen {
+				a.identities[id] = true
 				a.entry.Identities = append(a.entry.Identities, id)
 			}
 		}
@@ -246,7 +276,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	registrations := map[string]*registration{}
 
 	for _, ex := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := canonicalMethod(ex.Method)
 		endpoint := endpointTemplate(ex.URL)
 		webhookPath := isWebhookPath(ex.URL)
 		params := requestParams(ex)
@@ -257,9 +287,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Smallest name wins: params arrive in map
 			// order, so first-seen would be nondeterministic
 			// when several signature fields are present.
-			if isSignatureName(norm) && (p.present || strings.TrimSpace(p.value) != "") &&
-				(signatureField == "" || p.name < signatureField) {
-				signatureField = p.name
+			if isSignatureName(norm) && (p.present || strings.TrimSpace(p.value) != "") {
+				// Only a canonical field name is recorded:
+				// a bracket prefix or a canary glued onto a
+				// signature-shaped name is attacker-chosen
+				// text, not a field name worth keeping.
+				if name := canonicalSignatureName(p.name); signatureField == "" || name < signatureField {
+					signatureField = name
+				}
 			}
 			if callbackParams[norm] {
 				// A callback field is a registration attempt
@@ -267,7 +302,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// host: never dress it as a receiver payload.
 				callbackSeen = true
 				if category, ok := classifyDestination(p.value); ok {
-					record(method, endpoint, KindCallbackField, p.name, ex.IdentityLabel, ex.Status, category)
+					record(method, endpoint, KindCallbackField, canonicalParamName(p.name), ex.IdentityLabel, ex.Status, category)
 				}
 			}
 		}
@@ -294,8 +329,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						identities: map[string]bool{}, statuses: map[int]bool{}}
 					registrations[key] = r
 				}
-				if id := strings.TrimSpace(ex.IdentityLabel); id != "" {
-					r.identities[strings.ToLower(id)] = true
+				if id := canonicalIdentity(ex.IdentityLabel); id != "" {
+					r.identities[id] = true
 				}
 				r.statuses[ex.Status] = true
 				r.hits++
@@ -488,6 +523,28 @@ func collectJSONParams(value any, depth int, out *[]param) {
 			case nil:
 				// A null signature field is no signature.
 				*out = append(*out, param{name: key})
+			case bool:
+				// "signature": false carries no signature.
+				*out = append(*out, param{name: key, present: c})
+			case []any:
+				// An array field's string elements are its
+				// values (a list of callback destinations,
+				// a list of signatures); an empty or
+				// all-empty array carries nothing.
+				present := false
+				for _, item := range c {
+					if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+						present = true
+					} else if item != nil {
+						if b, ok := item.(bool); !ok || b {
+							present = true
+						}
+					}
+				}
+				*out = append(*out, param{name: key, present: present})
+				collectArrayValues(key, c, depth+1, out)
+			case *jsonx.Object:
+				*out = append(*out, param{name: key, present: len(c.Keys) > 0})
 			default:
 				// A non-string signature field still counts
 				// as present (present flag, empty value).
@@ -498,6 +555,24 @@ func collectJSONParams(value any, depth int, out *[]param) {
 	case []any:
 		for _, item := range v {
 			collectJSONParams(item, depth+1, out)
+		}
+	}
+}
+
+// collectArrayValues emits a field's string array
+// elements as values of that field, recursing into
+// nested arrays. Objects inside the array are collected
+// by collectJSONParams under their own keys.
+func collectArrayValues(key string, arr []any, depth int, out *[]param) {
+	if depth > 64 {
+		return
+	}
+	for _, item := range arr {
+		switch c := item.(type) {
+		case string:
+			*out = append(*out, param{name: key, value: c})
+		case []any:
+			collectArrayValues(key, c, depth+1, out)
 		}
 	}
 }
@@ -516,27 +591,49 @@ func classifyDestination(value string) (hostCategory, bool) {
 	host := ""
 	if parsed, err := url.Parse(trimmed); err == nil && parsed.Host != "" {
 		host = parsed.Hostname()
-	} else if !strings.Contains(trimmed, "://") {
-		// Bare host form: 169.254.169.254/latest, localhost:8080/hook.
-		// Require a dot, port, bracket or localhost so a bare
-		// word stays unclassifiable.
-		first := strings.SplitN(strings.TrimPrefix(trimmed, "//"), "/", 2)[0]
-		if strings.ContainsAny(first, ".:[") || strings.EqualFold(first, "localhost") {
-			if parsed, err := url.Parse("//" + strings.TrimPrefix(trimmed, "//")); err == nil {
-				host = parsed.Hostname()
-			}
-		}
 	}
 	if host == "" {
+		// url.Parse rejects a percent-encoded host outright;
+		// a browser percent-decodes it and resolves the
+		// result, so extract the authority by hand and let
+		// canonicalHost decode it. The bare-host form
+		// (169.254.169.254/latest, localhost:8080/hook)
+		// lands here too; require a dot, port, bracket or
+		// localhost there so a bare word stays
+		// unclassifiable.
+		rest := trimmed
+		bare := true
+		if i := strings.Index(rest, "://"); i >= 0 {
+			rest, bare = rest[i+3:], false
+		} else if strings.HasPrefix(rest, "//") {
+			rest, bare = rest[2:], false
+		}
+		authority := rest
+		if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+			authority = authority[:i]
+		}
+		if bare && !strings.ContainsAny(authority, ".:[") &&
+			!strings.EqualFold(authority, "localhost") {
+			return categoryNone, false
+		}
+		if i := strings.LastIndex(authority, "@"); i >= 0 {
+			authority = authority[i+1:]
+		}
+		host = authority
+		if strings.HasPrefix(host, "[") {
+			if i := strings.Index(host, "]"); i >= 0 {
+				host = host[1:i]
+			}
+		} else if i := strings.LastIndex(host, ":"); i >= 0 {
+			host = host[:i] // port
+		}
+	}
+	host = canonicalHost(host)
+	if host == "" || strings.ContainsAny(host, "/@") {
 		return categoryNone, false
 	}
-	host = strings.TrimRight(strings.ToLower(host), ".")
-	if i := strings.Index(host, "%"); i >= 0 {
-		host = host[:i] // IPv6 zone
-	}
 	switch host {
-	case "169.254.169.254", "169.254.170.2", "metadata.google.internal",
-		"100.100.100.200", "fd00:ec2::254":
+	case "metadata.google.internal":
 		return categoryMetadata, true
 	case "localhost":
 		return categoryInternal, true
@@ -549,23 +646,136 @@ func classifyDestination(value string) (hostCategory, bool) {
 		ip = parseAltIPv4(host)
 	}
 	if ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			switch v4.String() {
-			case "169.254.169.254", "169.254.170.2", "100.100.100.200":
-				return categoryMetadata, true
+		return classifyIP(ip), true
+	}
+	if ipShaped(host) {
+		// Numeric/hex labels that parse as no address
+		// (256.256.256.256, 4294967296) name no
+		// destination: never dress them external or
+		// internal-by-single-label.
+		return categoryNone, false
+	}
+	// Wildcard-DNS names embedding the target address
+	// (127.0.0.1.nip.io, 10-0-0-9.sslip.io) resolve to
+	// the embedded address, so judge that address.
+	for _, suffix := range []string{".nip.io", ".sslip.io"} {
+		if strings.HasSuffix(host, suffix) {
+			if embedded := embeddedIPv4(strings.TrimSuffix(host, suffix)); embedded != nil {
+				return classifyIP(embedded), true
 			}
+			return categoryExternal, true
 		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return categoryInternal, true
-		}
-		return categoryExternal, true
 	}
 	if strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
 		!strings.Contains(host, ".") {
 		return categoryInternal, true
 	}
 	return categoryExternal, true
+}
+
+// canonicalHost folds the spellings a resolver folds:
+// percent-encoding, fullwidth characters and the IDNA
+// dot variants, then lowercases and drops trailing dots.
+// An IPv6 zone is dropped before decoding so its "%25"
+// is never mistaken for an encoded character.
+func canonicalHost(host string) string {
+	if strings.Contains(host, ":") {
+		if i := strings.Index(host, "%"); i >= 0 {
+			host = host[:i]
+		}
+	} else {
+		for i := 0; i < 3; i++ {
+			decoded, err := url.PathUnescape(host)
+			if err != nil || decoded == host {
+				break
+			}
+			host = decoded
+		}
+	}
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3002' || r == '\uff61':
+			return '.'
+		}
+		return r
+	}, host)
+	return strings.TrimRight(strings.ToLower(host), ".")
+}
+
+// classifyIP judges one parsed address; metadata
+// addresses match by value, so expanded and v4-mapped
+// spellings ([fd00:0ec2:...:254], [::ffff:a9fe:a9fe])
+// are metadata, not merely private.
+func classifyIP(ip net.IP) hostCategory {
+	for _, metadata := range []string{
+		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254",
+	} {
+		if ip.Equal(net.ParseIP(metadata)) {
+			return categoryMetadata
+		}
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return categoryInternal
+	}
+	return categoryExternal
+}
+
+// ipShaped reports whether every label is decimal or
+// 0x-hex: an address spelling, valid or not, rather
+// than a DNS name.
+func ipShaped(host string) bool {
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+		digits, hex := label, false
+		if strings.HasPrefix(label, "0x") {
+			digits, hex = label[2:], true
+		}
+		if digits == "" {
+			return false
+		}
+		for _, r := range digits {
+			if !(r >= '0' && r <= '9' || hex && r >= 'a' && r <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// embeddedIPv4 finds a dotted quad (127.0.0.1) or dashed
+// quad (127-0-0-1) among a wildcard-DNS name's labels.
+func embeddedIPv4(name string) net.IP {
+	labels := strings.Split(name, ".")
+	for i, label := range labels {
+		if parts := strings.Split(label, "-"); len(parts) == 4 {
+			if ip := quadIP(parts); ip != nil {
+				return ip
+			}
+		}
+		if i+4 <= len(labels) {
+			if ip := quadIP(labels[i : i+4]); ip != nil {
+				return ip
+			}
+		}
+	}
+	return nil
+}
+
+func quadIP(parts []string) net.IP {
+	ip := make(net.IP, 4)
+	for i, part := range parts {
+		n, err := strconv.ParseUint(part, 10, 8)
+		if err != nil || part == "" || (len(part) > 1 && part[0] == '0') {
+			return nil
+		}
+		ip[i] = byte(n)
+	}
+	return ip
 }
 
 // parseAltIPv4 reads inet_aton spellings a browser/server
@@ -616,8 +826,62 @@ func parseAltIPv4(host string) net.IP {
 }
 
 func isSignatureName(norm string) bool {
-	return signatureParams[norm] || strings.Contains(norm, "signature") ||
-		strings.Contains(norm, "hmac")
+	if signatureParams[norm] {
+		return true
+	}
+	// A meta field about a signature (signature_verified,
+	// signature_status, hmac_algorithm) carries no
+	// signature itself and must not quiet the verdict.
+	for _, meta := range []string{
+		"verified", "isvalid", "signaturevalid", "validsignature",
+		"present", "status", "algorithm", "checked", "result",
+	} {
+		if strings.Contains(norm, meta) {
+			return false
+		}
+	}
+	return strings.Contains(norm, "signature") || strings.Contains(norm, "hmac")
+}
+
+// canonicalParamName unwraps bracket nesting:
+// data[callback_url] and callback_url[] both record as
+// callback_url. The bracket prefix is attacker-chosen
+// text and is never recorded (wave 48).
+func canonicalParamName(name string) string {
+	for i := 0; i < 8; i++ {
+		open := strings.Index(name, "[")
+		if open < 0 {
+			return name
+		}
+		inner := strings.TrimSuffix(name[open+1:], "]")
+		if inner == "" {
+			return name[:open]
+		}
+		name = inner
+	}
+	return name
+}
+
+// knownSignatureNames are signature field names recorded
+// verbatim; any other signature-shaped name records as
+// the generic word, so text glued onto such a name
+// (signature-<canary>) never reaches an entry.
+var knownSignatureNames = map[string]bool{
+	"stripe-signature": true, "x-hub-signature": true,
+	"x-hub-signature-256": true, "webhook-signature": true,
+	"x-webhook-signature": true, "x-slack-signature": true,
+	"slack-signature": true, "x-shopify-hmac-sha256": true,
+}
+
+func canonicalSignatureName(name string) string {
+	name = canonicalParamName(name)
+	if signatureParams[normalise(name)] || knownSignatureNames[strings.ToLower(name)] {
+		return name
+	}
+	if strings.Contains(normalise(name), "hmac") {
+		return "hmac"
+	}
+	return "signature"
 }
 
 func normalise(name string) string {

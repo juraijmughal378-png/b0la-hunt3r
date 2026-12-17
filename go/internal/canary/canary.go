@@ -26,10 +26,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -160,14 +162,31 @@ func (r *Registry) Register(c Canary) error {
 	// owner into two, and refuse control characters, which
 	// have no place in an identity label and would inject
 	// lines into reports/logs that print it.
-	c.OwnerLabel = strings.TrimSpace(c.OwnerLabel)
+	c.OwnerLabel = normalizeOwner(c.OwnerLabel)
 	if c.OwnerLabel == "" {
 		return errors.New("canary owner label is required")
 	}
-	for _, ch := range c.OwnerLabel {
-		if unicode.IsControl(ch) {
-			return errors.New("canary owner label contains a control character")
-		}
+	// Format characters (bidi overrides, zero-width) and
+	// line/paragraph separators are refused alongside
+	// controls: they make visually identical labels distinct
+	// owners and can spoof report/log lines. The binding
+	// fields get the same treatment — they are printed in
+	// cleanup lists and reports too. Lengths are bounded so
+	// a label cannot bloat every error that names it.
+	if err := checkLabel("canary owner label", c.OwnerLabel, 256); err != nil {
+		return err
+	}
+	if err := checkLabel("canary object id", c.ObjectID, 1024); err != nil {
+		return err
+	}
+	if err := checkLabel("canary source endpoint", c.SourceEndpoint, 8192); err != nil {
+		return err
+	}
+	if u, err := url.Parse(c.SourceEndpoint); err == nil && u.User != nil {
+		// The endpoint is printed in cleanup lists and
+		// reports; embedded credentials must never ride
+		// along. The error names no part of the value.
+		return errors.New("canary source endpoint must not carry userinfo credentials")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -179,11 +198,16 @@ func (r *Registry) Register(c Canary) error {
 			return fmt.Errorf("canary %s already registered to %q, cannot reassign to %q",
 				Hash(c.Marker), prev.OwnerLabel, c.OwnerLabel)
 		}
-		// Re-registering the bare mint record must not erase
-		// the planted object binding: the cleanup list is
-		// built from it, and losing it strands the object.
-		if c.ObjectID == "" && c.SourceEndpoint == "" {
-			c.ObjectID, c.SourceEndpoint = prev.ObjectID, prev.SourceEndpoint
+		// Re-registering must not erase the planted object
+		// binding: the cleanup list is built from it, and
+		// losing it strands the object. Each half is
+		// preserved independently, so a partial update
+		// (object id only, or endpoint only) keeps the rest.
+		if c.ObjectID == "" {
+			c.ObjectID = prev.ObjectID
+		}
+		if c.SourceEndpoint == "" {
+			c.SourceEndpoint = prev.SourceEndpoint
 		}
 	}
 	r.byMarker[c.Marker] = c
@@ -199,7 +223,7 @@ func (r *Registry) MintFor(ownerLabel string) (Canary, error) {
 	if err != nil {
 		return Canary{}, err
 	}
-	c := Canary{Marker: marker, OwnerLabel: strings.TrimSpace(ownerLabel)}
+	c := Canary{Marker: marker, OwnerLabel: normalizeOwner(ownerLabel)}
 	if err := r.Register(c); err != nil {
 		return Canary{}, err
 	}
@@ -226,7 +250,7 @@ func (r *Registry) Lookup(marker string) (Canary, bool) {
 // ForOwner returns every canary owned by ownerLabel,
 // sorted by marker for determinism.
 func (r *Registry) ForOwner(ownerLabel string) []Canary {
-	ownerLabel = strings.TrimSpace(ownerLabel)
+	ownerLabel = normalizeOwner(ownerLabel)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []Canary
@@ -271,4 +295,43 @@ func (r *Registry) Len() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.byMarker)
+}
+
+// checkLabel refuses control, format (bidi/zero-width) and
+// line/paragraph-separator characters in a registry label,
+// and bounds its length in bytes.
+func checkLabel(what, value string, maxBytes int) error {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%s is not valid UTF-8", what)
+	}
+	if len(FindMarkers(value)) > 0 {
+		// A label carrying the raw marker would leak it into
+		// every report, cleanup list and error that prints
+		// the label; only the hash may travel.
+		return fmt.Errorf("%s must not contain a raw canary marker", what)
+	}
+	if len(value) > maxBytes {
+		return fmt.Errorf("%s is too long (%d bytes, max %d)", what, len(value), maxBytes)
+	}
+	for _, ch := range value {
+		if unicode.IsControl(ch) || unicode.Is(unicode.Cf, ch) ||
+			unicode.Is(unicode.Zl, ch) || unicode.Is(unicode.Zp, ch) {
+			return fmt.Errorf("%s contains a control or format character", what)
+		}
+	}
+	return nil
+}
+
+// normalizeOwner folds runs of ordinary whitespace
+// (including NBSP) to one space. Line/paragraph
+// separators are NOT folded: checkLabel refuses them.
+func normalizeOwner(label string) string {
+	label = strings.TrimSpace(label)
+	return strings.Join(strings.FieldsFunc(label, func(r rune) bool {
+		switch r {
+		case ' ', '\t', 0xa0:
+			return true
+		}
+		return false
+	}), " ")
 }

@@ -85,6 +85,14 @@ var signatureParams = map[string]bool{
 	"signature": true, "sig": true,
 }
 
+// weakSignatureParams mark a presigned URL only beside an
+// expiry parameter: a bare token= in a URL is a session
+// token shape (another module's surface), while
+// token=…&expires_in=… is a minted download link (wave 41).
+var weakSignatureParams = map[string]bool{
+	"token": true, "sign": true, "authkey": true,
+}
+
 // durationParams carry lifetime in seconds directly.
 var durationParams = map[string]bool{
 	"xamzexpires": true, "xgoogexpires": true,
@@ -97,6 +105,11 @@ var epochParams = map[string]bool{
 }
 
 var urlRe = regexp.MustCompile(`https?://[^\s"'<>\\)\]]+`)
+
+// relativeURLRe finds path-relative URLs carrying a query
+// string in a response body; observe() still requires a
+// signature parameter, so ordinary links stay quiet.
+var relativeURLRe = regexp.MustCompile(`/[^\s"'<>\\)\]]*\?[^\s"'<>\\)\]]+`)
 
 // Entry is one (method, scheme://host, expiry parameter)
 // inventory row. MaxLifetimeSeconds is 0 when no lifetime
@@ -178,6 +191,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		candidates := []string{ex.URL}
 		body := strings.NewReplacer("&amp;", "&", `\/`, "/", `\u0026`, "&").Replace(ex.ResponseBody)
 		candidates = append(candidates, urlRe.FindAllString(body, -1)...)
+		// Relative presigned links minted in a body
+		// ("/download?sig=…&expires_in=…"). A match whose
+		// preceding byte is alphanumeric or a dot is the
+		// path tail of an absolute URL already collected.
+		for _, loc := range relativeURLRe.FindAllStringIndex(body, -1) {
+			if loc[0] > 0 {
+				prev := body[loc[0]-1]
+				if prev == '.' || prev == '/' || prev == ':' ||
+					(prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+					(prev >= '0' && prev <= '9') {
+					continue
+				}
+			}
+			candidates = append(candidates, body[loc[0]:loc[1]])
+		}
 		seen := map[string]bool{}
 		for _, candidate := range candidates {
 			ob, ok := observe(candidate)
@@ -201,7 +229,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = a
 			}
 			a.entry.Hits++
-			if label := strings.TrimSpace(ex.IdentityLabel); label != "" {
+			if label := cleanIdentity(ex.IdentityLabel); label != "" {
 				a.identities[label] = true
 			}
 			a.statuses[ex.Status] = true
@@ -269,9 +297,21 @@ func rank(verdict string) int {
 // carries no signature-shaped parameter.
 func observe(raw string) (observation, bool) {
 	parsed, err := url.Parse(strings.TrimRight(raw, ".,;"))
-	if err != nil || parsed.Host == "" {
+	if err != nil {
 		return observation{}, false
 	}
+	// A relative presigned URL ("/download?sig=…") has no
+	// host to record; an opaque scheme:path is not a
+	// presigned URL shape (wave 41).
+	if parsed.Host == "" && (parsed.Scheme != "" || parsed.Path == "") {
+		return observation{}, false
+	}
+	// Semicolon separators and percent-encoded separators
+	// (%26/%3D) carry the same parameters to many servers;
+	// url.ParseQuery would drop semicolon pairs entirely
+	// (wave 41).
+	parsed.RawQuery = strings.NewReplacer(
+		";", "&", "%26", "&", "%3D", "=", "%3d", "=").Replace(parsed.RawQuery)
 	query := parsed.Query()
 	// Parameters are judged in sorted (name, value) order:
 	// query maps iterate randomly, and a URL can carry
@@ -280,17 +320,25 @@ func observe(raw string) (observation, bool) {
 	// (wave-8 review).
 	type qparam struct{ norm, name, value string }
 	params := []qparam{}
-	signed := false
+	signed, weakSigned, hasExpiry := false, false, false
 	for name, values := range query {
 		norm := normalise(name)
+		if durationParams[norm] || epochParams[norm] {
+			hasExpiry = true
+		}
 		for _, value := range values {
-			if signatureParams[norm] && strings.TrimSpace(value) != "" {
-				signed = true
+			if strings.TrimSpace(value) != "" {
+				if signatureParams[norm] {
+					signed = true
+				}
+				if weakSignatureParams[norm] {
+					weakSigned = true
+				}
 			}
 			params = append(params, qparam{norm, canonicalParam(norm, name), value})
 		}
 	}
-	if !signed {
+	if !signed && !(weakSigned && hasExpiry) {
 		return observation{}, false
 	}
 	sort.Slice(params, func(i, j int) bool {
@@ -307,7 +355,16 @@ func observe(raw string) (observation, bool) {
 		}
 		return qparam{}, false
 	}
-	ob := observation{endpoint: strings.ToLower(parsed.Scheme) + "://" + normaliseHost(parsed.Host)}
+	ob := observation{}
+	switch {
+	case parsed.Host != "" && parsed.Scheme != "":
+		ob.endpoint = strings.ToLower(parsed.Scheme) + "://" + normaliseHost(parsed.Scheme, parsed.Host)
+	case parsed.Host != "":
+		ob.endpoint = "//" + normaliseHost(parsed.Scheme, parsed.Host)
+	default:
+		// Relative link: the path is never recorded.
+		ob.endpoint = "(relative)"
+	}
 	// Duration expiry proves lifetime directly; when
 	// several are present the longest proven lifetime
 	// wins (ties keep the smallest parameter name).
@@ -328,11 +385,30 @@ func observe(raw string) (observation, bool) {
 	if ob.proven {
 		return ob, true
 	}
-	// Paired timestamps: X-Amz-Date + epoch Expires, or
-	// Azure SAS st + se. An expiry before its issue time
-	// proves no lifetime: fall through to unjudgeable.
+	// Paired timestamps: X-Amz-Date / X-Goog-Date + epoch
+	// Expires, iat + exp epoch pair, or Azure SAS st + se.
+	// An expiry before its issue time proves no lifetime:
+	// fall through to unjudgeable (wave 41).
+	if exp, ok := first("exp"); ok {
+		if iat, ok := first("iat"); ok {
+			issued, err1 := strconv.ParseInt(strings.TrimSpace(iat.value), 10, 64)
+			epoch, err2 := strconv.ParseInt(strings.TrimSpace(exp.value), 10, 64)
+			if err1 == nil && err2 == nil && epoch >= issued {
+				ob.param, ob.proven = exp.name, true
+				ob.lifetime = epoch - issued
+				if issued < 0 && epoch > math.MaxInt64+issued {
+					ob.lifetime = math.MaxInt64
+				}
+				return ob, true
+			}
+		}
+	}
 	if exp, ok := first("expires"); ok {
-		if date, ok := first("xamzdate"); ok {
+		date, hasDate := first("xamzdate")
+		if !hasDate {
+			date, hasDate = first("xgoogdate")
+		}
+		if hasDate {
 			if issued, err := time.Parse("20060102T150405Z", date.value); err == nil {
 				epoch, err := strconv.ParseInt(strings.TrimSpace(exp.value), 10, 64)
 				if err != nil && isAllDigits(strings.TrimSpace(exp.value)) {
@@ -420,14 +496,25 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func normaliseHost(host string) string {
+// normaliseHost lowercases the host, drops a trailing dot
+// and drops the port only when it is the scheme's default
+// (wave 41).
+func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
+		port := host[i+1:]
+		if (strings.EqualFold(scheme, "http") && port == "80") ||
+			(strings.EqualFold(scheme, "https") && port == "443") {
 			host = host[:i]
 		}
 	}
 	return strings.TrimSuffix(host, ".")
+}
+
+// cleanIdentity normalises an identity label for grouping
+// and display (wave 41).
+func cleanIdentity(label string) string {
+	return strings.TrimSpace(stripControl(label))
 }
 
 // canonicalParam gives one display name per normalised

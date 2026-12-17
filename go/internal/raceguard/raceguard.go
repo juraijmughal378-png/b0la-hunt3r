@@ -82,11 +82,13 @@ package raceguard
 import (
 	"crypto/sha256"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -146,6 +148,12 @@ var mutatingMethods = map[string]bool{
 // template) pair. Counts describe the whole group;
 // see the package comment.
 type Entry struct {
+	// Host is the canonical authority (scheme://host,
+	// default port dropped) the group was recorded on;
+	// empty for relative recordings. Groups never merge
+	// across hosts: one success per host is not a
+	// duplicate success.
+	Host            string
 	Template        string
 	Method          string
 	Verdict         string
@@ -192,6 +200,7 @@ func joinStatuses(statuses []int) string {
 
 // group accumulates one (method, template) pair.
 type group struct {
+	host     string
 	template string
 	method   string
 
@@ -232,24 +241,25 @@ type dupKey struct {
 // with a loud verdict never also gets the quiet
 // surface entry.
 func Analyze(exchanges []models.Exchange) []Entry {
-	type key struct{ method, template string }
+	type key struct{ host, method, template string }
 	groups := map[key]*group{}
 
 	for _, e := range exchanges {
-		method := strings.ToUpper(e.Method)
+		method := normalizeMethod(e.Method)
 		if !mutatingMethods[method] {
 			continue
 		}
-		parsed, err := url.Parse(e.URL)
+		parsed, err := url.Parse(cleanURL(e.URL))
 		if err != nil || !isRaceProne(parsed.Path) {
 			continue
 		}
 		template := templateOf(parsed.Path)
-		k := key{method, template}
+		host := canonicalAuthority(parsed)
+		k := key{host, method, template}
 		g, ok := groups[k]
 		if !ok {
 			g = &group{
-				template: template, method: method,
+				host: host, template: template, method: method,
 				allRefused: true,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
@@ -257,8 +267,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			groups[k] = g
 		}
+		label := normalizeLabel(e.IdentityLabel)
 		g.hits++
-		g.identities[e.IdentityLabel] = true
+		g.identities[label] = true
 		g.statuses[e.Status] = true
 		if e.RequestHeaders != nil {
 			g.headersCaptured = true
@@ -276,7 +287,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				g.servedGuard = true
 			}
 		}
-		dk := dupKey{e.IdentityLabel, sha256.Sum256([]byte(e.RequestBody))}
+		dk := dupKey{label, sha256.Sum256([]byte(e.RequestBody))}
 		g.dupCounts[dk]++
 		if g.dupCounts[dk] > g.maxDuplicates {
 			g.maxDuplicates = g.dupCounts[dk]
@@ -286,6 +297,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	out := []Entry{}
 	for _, g := range groups {
 		base := Entry{
+			Host:            g.host,
 			Template:        g.template,
 			Method:          g.method,
 			Identities:      sortedKeys(g.identities),
@@ -334,6 +346,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Loud != out[j].Loud {
 			return out[i].Loud
 		}
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
+		}
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
@@ -342,6 +357,130 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		return out[i].Verdict < out[j].Verdict
 	})
+	return out
+}
+
+// normalizeLabel folds identity-label padding: format
+// characters (zero-width, bidi) drop, controls and
+// whitespace break fields, first field wins. Case is
+// preserved (Alice and alice stay distinct) and the
+// empty label stays its own identity.
+func normalizeLabel(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(cleaned); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases and drops whitespace and
+// controls, keeping token characters: " post " and
+// "P OST" are POST, "POST2" stays POST2.
+func normalizeMethod(method string) string {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(method) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// cleanURL applies browser URL spelling rules that
+// affect path identity: tabs/newlines strip, and
+// backslashes are path separators for special schemes.
+func cleanURL(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	if i := strings.Index(raw, "://"); i >= 0 {
+		raw = raw[:i+3] + strings.ReplaceAll(raw[i+3:], `\`, "/")
+	}
+	return raw
+}
+
+// canonicalAuthority renders scheme://host with the
+// host lower-cased, percent-decoded, trailing dot
+// dropped, loopback spellings folded and only the
+// scheme's default port dropped. Relative recordings
+// yield "".
+func canonicalAuthority(u *url.URL) string {
+	if u.Host == "" {
+		return ""
+	}
+	host := u.Hostname()
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if isLoopbackHost(host) {
+		host = "localhost"
+	}
+	authority := host
+	if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" && !isDefaultPort(u.Scheme, port) {
+		authority += ":" + port
+	}
+	if u.Scheme == "" {
+		return "//" + authority
+	}
+	return strings.ToLower(u.Scheme) + "://" + authority
+}
+
+func isDefaultPort(scheme, port string) bool {
+	switch strings.ToLower(scheme) {
+	case "http", "ws":
+		return port == "80"
+	case "https", "wss":
+		return port == "443"
+	}
+	return false
+}
+
+func isLoopbackHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	// inet_aton spellings of 127.0.0.1.
+	switch host {
+	case "127.1", "2130706433", "0x7f000001", "0177.0.0.1", "127.0.1":
+		return true
+	}
+	return false
+}
+
+// cleanSegments splits a path into judged segments:
+// matrix parameters (";jsessionid=...") strip, dot
+// segments resolve, empty segments drop.
+func cleanSegments(path string) []string {
+	var out []string
+	for _, seg := range strings.Split(path, "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			seg = seg[:i]
+		}
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, seg)
+	}
 	return out
 }
 
@@ -406,7 +545,7 @@ func asciiEqualFold(a, b string) bool {
 // tokens joined (gift-card -> giftcard, top-up ->
 // topup), all case-insensitive exact matches.
 func isRaceProne(path string) bool {
-	for _, seg := range strings.Split(path, "/") {
+	for _, seg := range cleanSegments(path) {
 		if seg == "" {
 			continue
 		}
@@ -437,10 +576,7 @@ func tokens(segment string) []string {
 // endpoint.
 func templateOf(path string) string {
 	segments := []string{}
-	for _, seg := range strings.Split(path, "/") {
-		if seg == "" {
-			continue
-		}
+	for _, seg := range cleanSegments(path) {
 		if models.IsTokenPathSegment(seg) {
 			segments = append(segments, "{redacted}")
 		} else if isIDShaped(seg) {

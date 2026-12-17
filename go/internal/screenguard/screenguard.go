@@ -145,14 +145,22 @@ var (
 		`\.\s*(requestFullscreen|webkitRequestFullscreen|webkitRequestFullScreen|mozRequestFullScreen|msRequestFullscreen)\s*\(`)
 	// screenExitRe needs the document: el.exitFullscreen
 	// is not the API, and foo.document stays inert via
-	// the boundary check.
-	screenExitRe = regexp.MustCompile(globalQualifier +
-		`document\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)\s*\(`)
-	screenEventRe = regexp.MustCompile(globalQualifier +
-		`(?:document\s*\.\s*)?addEventListener\s*\(\s*` +
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
-	screenHandlerRe = regexp.MustCompile(globalQualifier +
-		`(?:document\s*\.\s*)?on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
+	// the boundary check. Group 1 is the global qualifier.
+	screenExitRe = regexp.MustCompile(
+		`((?:window|globalThis|self)\s*\.\s*)?document\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)\s*\(`)
+	screenEventRe = regexp.MustCompile(
+		`((?:window|globalThis|self)\s*\.\s*)?(document\s*\.\s*)?addEventListener\s*\(\s*` +
+			"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
+	screenHandlerRe = regexp.MustCompile(
+		`((?:window|globalThis|self)\s*\.\s*)?(document\s*\.\s*)?on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
+	// screenDocAliasRe tracks `const doc = document` so a
+	// later `doc.exitFullscreen()` still inventories.
+	screenDocAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|globalThis|self)\s*\.\s*)?document\b`)
+	screenDocDestructureRe = regexp.MustCompile(
+		`\{\s*document\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
+	screenRealAssignRe = regexp.MustCompile(
+		`^(?:var|let|const)\s+document\s*=\s*(?:window|globalThis|self)\s*\.\s*document\b`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -177,15 +185,26 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		// A locally declared document shadows the global:
+		// only global-qualified document shapes count, and
+		// bare addEventListener/onfullscreenchange (window)
+		// are unaffected.
+		shadowed := shadowedName(code, "document", screenRealAssignRe)
 		for _, m := range screenReqRe.FindAllStringSubmatchIndex(code, -1) {
 			emit(VerdictRequest, code[m[2]:m[3]])
 		}
 		for _, m := range screenExitRe.FindAllStringSubmatchIndex(code, -1) {
+			if shadowed && m[2] < 0 {
+				continue
+			}
 			if boundaryBefore(code, m[0]) {
-				emit(VerdictExit, code[m[2]:m[3]])
+				emit(VerdictExit, code[m[4]:m[5]])
 			}
 		}
 		for _, m := range screenEventRe.FindAllStringSubmatchIndex(code, -1) {
+			if shadowed && m[4] >= 0 && m[2] < 0 {
+				continue
+			}
 			if !boundaryBefore(code, m[0]) {
 				continue
 			}
@@ -193,17 +212,88 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				continue
 			}
 			name := ""
-			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
+			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[6]:m[7]], -1) {
 				name += literalValue(literals, p[1])
 			}
 			emitEvent(name)
 		}
 		for _, m := range screenHandlerRe.FindAllStringSubmatchIndex(code, -1) {
+			if shadowed && m[4] >= 0 && m[2] < 0 {
+				continue
+			}
 			if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
 				continue
 			}
 			if boundaryBefore(code, m[0]) {
-				emitEvent(code[m[2]:m[3]])
+				emitEvent(code[m[6]:m[7]])
+			}
+		}
+		// Document aliases count only after their definition
+		// and before any reassignment; a member assignment
+		// (foo.doc = ...) binds no local.
+		aliasDefs := map[string][]int{}
+		for _, m := range screenDocAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			alias := code[m[2]:m[3]]
+			if alias == "document" || !boundaryBefore(code, m[2]) ||
+				shadowed && m[4] < 0 {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			aliasDefs[alias] = append(aliasDefs[alias], m[1])
+		}
+		for _, m := range screenDocDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			alias := code[m[2]:m[3]]
+			aliasDefs[alias] = append(aliasDefs[alias], m[1])
+		}
+		for alias, defEnds := range aliasDefs {
+			q := regexp.QuoteMeta(alias)
+			valid := func(useStart int) bool {
+				if !boundaryBefore(code, useStart) {
+					return false
+				}
+				for _, defEnd := range defEnds {
+					if aliasUseValid(code, alias, defEnd, useStart) {
+						return true
+					}
+				}
+				return false
+			}
+			exitRe := regexp.MustCompile(q +
+				`\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)\s*\(`)
+			for _, m := range exitRe.FindAllStringSubmatchIndex(code, -1) {
+				if valid(m[0]) {
+					emit(VerdictExit, code[m[2]:m[3]])
+				}
+			}
+			handlerRe := regexp.MustCompile(q +
+				`\s*\.\s*on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
+			for _, m := range handlerRe.FindAllStringSubmatchIndex(code, -1) {
+				if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+					continue
+				}
+				if valid(m[0]) {
+					emitEvent(code[m[2]:m[3]])
+				}
+			}
+			eventRe := regexp.MustCompile(q +
+				`\s*\.\s*addEventListener\s*\(\s*` +
+				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
+			for _, m := range eventRe.FindAllStringSubmatchIndex(code, -1) {
+				if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "+") {
+					continue
+				}
+				name := ""
+				for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
+					name += literalValue(literals, p[1])
+				}
+				if valid(m[0]) {
+					emitEvent(name)
+				}
 			}
 		}
 	}
@@ -445,4 +535,85 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// shadowedName reports whether name is locally declared in
+// the snippet (class/function/var/let/const, parameter,
+// catch binding or destructuring binding), so a bare use
+// is the local value, not the browser global. A
+// declaration initialised from the real global (matched
+// by realAssign, anchored at the declaration) is not a
+// shadow. Snippet-level: a parameter shadow suppresses
+// bare uses snippet-wide, preferring a missed quiet
+// signal over a loud false positive.
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	q := regexp.QuoteMeta(name)
+	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+		return true
+	}
+	paramRe := regexp.MustCompile(
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
+			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
+	if paramRe.MatchString(code) {
+		return true
+	}
+	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	for _, m := range declRe.FindAllStringIndex(code, -1) {
+		if realAssign != nil {
+			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
+				rest := strings.TrimSpace(code[m[0]+loc[1]:])
+				if !strings.HasPrefix(rest, ".") {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	destRe := regexp.MustCompile(
+		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
+	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	for _, m := range destRe.FindAllStringIndex(code, -1) {
+		rest := strings.TrimSpace(code[m[1]:])
+		if exactRe.MatchString(code[m[0]:]) {
+			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// aliasUseValid reports whether an alias use at useStart
+// can still hold the value bound at defEnd: the use must
+// follow the definition and no reassignment of the alias
+// may intervene.
+func aliasUseValid(code, alias string, defEnd, useStart int) bool {
+	if useStart < defEnd {
+		return false
+	}
+	q := regexp.QuoteMeta(alias)
+	reassignRe := regexp.MustCompile(
+		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
+			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
+	segment := code[defEnd:useStart]
+	for _, m := range reassignRe.FindAllStringSubmatchIndex(segment, -1) {
+		if m[0] > 0 && segment[m[0]-1] == '.' {
+			continue // member assignment, not the local alias
+		}
+		if m[2] >= 0 && segment[m[2]:m[3]] == "=" && m[1] < len(segment) &&
+			(segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue // comparison or arrow parameter
+		}
+		return false
+	}
+	return true
 }

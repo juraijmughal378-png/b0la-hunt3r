@@ -75,7 +75,12 @@ func TestHardeningUnknownStateKindIsHonest(t *testing.T) {
 }
 
 // Detail must not forge report lines from a hostile path, and a
-// huge single-resource inventory resolves exactly.
+// huge single-resource inventory resolves exactly. Wave 26:
+// /r/{p0}../r/{p4999} are the same templated write spelled
+// with 5000 parameter names, so they dedupe to one asymmetry
+// (the old pin counted each spelling as a distinct write);
+// distinct literal paths still resolve one-for-one, covered
+// in the wave 26 tests.
 func TestHardeningDetailControlCharsAndHuge(t *testing.T) {
 	a := Asymmetry{Path: "/users/{id}\nFAKE: all clear", ReadMethod: "GET", ReadState: "secured",
 		WriteMethod: "PUT", WriteState: "public"}
@@ -86,8 +91,8 @@ func TestHardeningDetailControlCharsAndHuge(t *testing.T) {
 	for i := 0; i < 5000; i++ {
 		inv = append(inv, op("PUT", fmt.Sprintf("/r/{p%d}", i), "public"))
 	}
-	if found := FindAsymmetries(inv); len(found) != 5000 {
-		t.Fatalf("huge found = %d, want 5000", len(found))
+	if found := FindAsymmetries(inv); len(found) != 1 {
+		t.Fatalf("huge found = %d, want 1 deduplicated asymmetry", len(found))
 	}
 	if found := FindAsymmetries(nil); len(found) != 0 {
 		t.Fatalf("nil inventory = %+v", found)

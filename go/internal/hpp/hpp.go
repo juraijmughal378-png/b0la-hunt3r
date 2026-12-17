@@ -55,11 +55,26 @@
 // The body kind comes from the recorded content-type
 // when header capture recorded one; otherwise it is
 // inferred from the body shape (a leading "{" is JSON, a
-// strict name=value&… shape is a form). Parameter names
-// are recorded (they are schema); parameter values are
-// only compared in memory to tell "different" from
-// "same" and are never recorded, hashed into the entry,
-// or echoed in Detail.
+// strict name=value&… shape is a form). A UTF-8 BOM and
+// edge whitespace on a recorded body are transport
+// dressing and are stripped before parsing. Parameter
+// names are recorded (they are schema) after cleaning
+// padding/control/zero-width characters, and a
+// token-shaped or over-long name is folded to
+// "{redacted}" — a secret used as a name is a value in
+// disguise; parameter values are only compared in memory
+// to tell "different" from "same" and are never recorded,
+// hashed into the entry, or echoed in Detail. Copies are
+// grouped case-insensitively (ID/id is one parameter to
+// case-insensitive layers; the recorded Param is the
+// lexicographically smallest spelling seen, so it does
+// not depend on input order), and method/identity labels
+// are cleaned of padding and control characters before
+// grouping so they cannot split an entry or inject lines
+// into Detail. Across query/JSON, a JSON scalar compares
+// by its value spelling (?id=1 with {"id":1} is the same
+// copy); within JSON, type-differing copies ("1" vs 1)
+// still count as different.
 //
 // A verdict is a signal, never a finding. The framework
 // may take the first (or last) copy consistently at
@@ -227,8 +242,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if copies > dst.MaxCopies {
 			dst.MaxCopies = copies
 		}
-		if !contains(dst.Identities, e.IdentityLabel) {
-			dst.Identities = append(dst.Identities, e.IdentityLabel)
+		if id := cleanIdentity(e.IdentityLabel); id != "" && !contains(dst.Identities, id) {
+			dst.Identities = append(dst.Identities, id)
 		}
 		if !containsInt(dst.Statuses, e.Status) {
 			dst.Statuses = append(dst.Statuses, e.Status)
@@ -247,16 +262,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(e.URL)
 		for _, o := range obs {
-			method := strings.ToUpper(e.Method)
-			sk := shapeKey{method, template, o.param, o.source}
+			method := cleanMethod(e.Method)
+			sk := shapeKey{method, template, strings.ToLower(o.param), o.source}
 			if isServed {
 				verdict, loud := verdictFor(o)
-				k := key{method, template, verdict, o.param, o.source}
+				k := key{method, template, verdict, strings.ToLower(o.param), o.source}
 				en, ok := served[k]
 				if !ok {
 					en = &Entry{Template: template, Method: method,
 						Verdict: verdict, Loud: loud, Param: o.param, Source: o.source}
 					served[k] = en
+				} else if o.param < en.Param {
+					en.Param = o.param
 				}
 				record(en, o.copies, e)
 				servedShapes[sk] = true
@@ -266,6 +283,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					en = &Entry{Template: template, Method: method,
 						Verdict: VerdictRefusedOnly, Param: o.param, Source: o.source}
 					refused[sk] = en
+				} else if o.param < en.Param {
+					en.Param = o.param
 				}
 				record(en, o.copies, e)
 			}
@@ -309,12 +328,15 @@ func finish(en *Entry) Entry {
 	return *en
 }
 
-// paramValues groups one source's parameters: name ->
-// values in arrival order. Values live only for the
-// duration of one exchange's analysis.
+// paramValues groups one source's parameters by
+// lower-cased cleaned name -> values in arrival order,
+// remembering the smallest spelling seen for display.
+// Values live only for the duration of one exchange's
+// analysis.
 type paramValues struct {
-	order  []string
-	values map[string][]string
+	order   []string // lower-cased group keys, first-seen order
+	display map[string]string
+	values  map[string][]string
 	// comparable marks names whose every value can be
 	// compared across sources (JSON objects/arrays
 	// cannot; everything else can).
@@ -322,17 +344,26 @@ type paramValues struct {
 }
 
 func newParamValues() *paramValues {
-	return &paramValues{values: map[string][]string{}, comparable: map[string]bool{}}
+	return &paramValues{display: map[string]string{},
+		values: map[string][]string{}, comparable: map[string]bool{}}
 }
 
 func (p *paramValues) add(name, value string, comparable bool) {
-	if _, ok := p.values[name]; !ok {
-		p.order = append(p.order, name)
-		p.comparable[name] = true
+	name = canonicalParam(name)
+	if name == "" {
+		return
 	}
-	p.values[name] = append(p.values[name], value)
+	group := strings.ToLower(name)
+	if _, ok := p.values[group]; !ok {
+		p.order = append(p.order, group)
+		p.display[group] = name
+		p.comparable[group] = true
+	} else if name < p.display[group] {
+		p.display[group] = name
+	}
+	p.values[group] = append(p.values[group], value)
 	if !comparable {
-		p.comparable[name] = false
+		p.comparable[group] = false
 	}
 }
 
@@ -340,13 +371,57 @@ func (p *paramValues) add(name, value string, comparable bool) {
 // observations of one source.
 func (p *paramValues) duplicates(source string) []observation {
 	var out []observation
-	for _, name := range p.order {
-		vals := p.values[name]
+	for _, group := range p.order {
+		vals := p.values[group]
 		if len(vals) >= 2 && !allEqual(vals) {
-			out = append(out, observation{param: name, source: source, copies: len(vals)})
+			out = append(out, observation{param: p.display[group], source: source, copies: len(vals)})
 		}
 	}
 	return out
+}
+
+// canonicalParam cleans a parameter name as sent —
+// padding, control and zero-width characters stripped,
+// case and separators preserved — and folds a
+// token-shaped or over-long name to "{redacted}" so a
+// secret used as a name never rides into a report.
+func canonicalParam(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.TrimSpace(name)
+	if len(name) > 48 || models.IsTokenPathSegment(name) {
+		return "{redacted}"
+	}
+	return name
+}
+
+// cleanIdentity normalises an identity label for
+// grouping and display: control characters (including
+// newlines that would inject Detail lines) stripped,
+// padding trimmed. An empty result is not recorded.
+func cleanIdentity(label string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label))
+}
+
+// cleanMethod normalises a method token for grouping:
+// whitespace/control dressing removed, upper-cased.
+func cleanMethod(method string) string {
+	return strings.ToUpper(strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method))
 }
 
 func allEqual(vals []string) bool {
@@ -371,22 +446,31 @@ func observations(e models.Exchange) []observation {
 	// Cross-source: same name on both sides, comparable
 	// values, and not every copy identical. Same-value
 	// collisions are as benign as same-value duplicates.
-	for _, name := range query.order {
-		bodyVals, ok := body.values[name]
-		if !ok || !body.comparable[name] {
+	// A JSON scalar compares by its value spelling, so
+	// ?id=1 with {"id":1} (or true/null) is one copy
+	// twice, not a collision; the type prefix only
+	// distinguishes copies within the JSON body itself.
+	for _, group := range query.order {
+		bodyVals, ok := body.values[group]
+		if !ok || !body.comparable[group] {
 			continue
 		}
-		all := []string{}
-		for _, qv := range query.values[name] {
+		all := append([]string{}, query.values[group]...)
+		for _, bv := range bodyVals {
 			if bodySource == SourceJSON {
-				qv = "s:" + qv
+				if _, bare, found := strings.Cut(bv, ":"); found {
+					bv = bare
+				}
 			}
-			all = append(all, qv)
+			all = append(all, bv)
 		}
-		all = append(all, bodyVals...)
 		if !allEqual(all) {
+			param := query.display[group]
+			if body.display[group] < param {
+				param = body.display[group]
+			}
 			out = append(out, observation{
-				param: name, source: SourceQueryBody,
+				param: param, source: SourceQueryBody,
 				copies: len(all), cross: true,
 			})
 		}
@@ -437,8 +521,8 @@ func parsePairs(p *paramValues, s string) {
 // malformed body yields no parameters.
 func parseBody(e models.Exchange) (*paramValues, string) {
 	empty := newParamValues()
-	body := e.RequestBody
-	if strings.TrimSpace(body) == "" {
+	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(e.RequestBody), "\ufeff"))
+	if body == "" {
 		return empty, SourceBody
 	}
 	if ct, ok := models.HeaderValue(e.RequestHeaders, "content-type"); ok {
@@ -494,6 +578,7 @@ func formShaped(body string) bool {
 // would invent shapes.
 func parseJSONBody(body string) *paramValues {
 	p := newParamValues()
+	body = strings.TrimPrefix(strings.TrimSpace(body), "\ufeff")
 	s := &jsonScanner{s: body}
 	s.skipWS()
 	if !s.consume('{') {
@@ -803,31 +888,29 @@ func (s *jsonScanner) skipComposite(depth int) bool {
 }
 
 // normalizeRaw strips whitespace outside strings from a
-// raw JSON composite so two copies differing only in
-// formatting compare equal.
+// raw JSON composite and re-spells strings canonically,
+// so two copies differing only in formatting or escape
+// spelling ("\u0061" vs "a") compare equal. The raw text
+// was already validated by skipComposite.
 func normalizeRaw(raw string) string {
 	var b strings.Builder
-	inString := false
-	for i := 0; i < len(raw); i++ {
+	for i := 0; i < len(raw); {
 		c := raw[i]
-		if inString {
-			b.WriteByte(c)
-			if c == '\\' && i+1 < len(raw) {
-				i++
-				b.WriteByte(raw[i])
-			} else if c == '"' {
-				inString = false
-			}
-			continue
-		}
 		switch c {
 		case '"':
-			inString = true
-			b.WriteByte(c)
+			sc := &jsonScanner{s: raw[i:]}
+			if v, ok := sc.parseString(); ok {
+				b.WriteString(strconv.Quote(v))
+				i += sc.i
+			} else {
+				b.WriteByte(c)
+				i++
+			}
 		case ' ', '\t', '\n', '\r':
-			// formatting only: drop
+			i++ // formatting only: drop
 		default:
 			b.WriteByte(c)
+			i++
 		}
 	}
 	return b.String()

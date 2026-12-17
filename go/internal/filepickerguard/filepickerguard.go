@@ -141,14 +141,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 var (
-	pickerRe = regexp.MustCompile(globalQualifier +
-		`(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*\(`)
+	pickerRe = regexp.MustCompile(
+		`((?:window|globalThis|self)\s*\.\s*)?(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*\(`)
 	createWritableRe = regexp.MustCompile(`\.\s*createWritable\s*\(`)
 	fsHandleRe       = regexp.MustCompile(`\.\s*getAsFileSystemHandle\s*\(`)
 	pickerFeatureRe  = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+(?:window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s*\\(?\\s*(?:window|globalThis|self)\\b")
+	// pickerAliasRe tracks `const save = window.showSaveFilePicker`
+	// so a later `save()` still inventories.
+	pickerAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|globalThis|self)\s*\.\s*)?(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\b`)
+	pickerDestructureRe = regexp.MustCompile(
+		`\{\s*(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
+
+var pickerNames = []string{
+	"showSaveFilePicker", "showDirectoryPicker", "showOpenFilePicker",
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert. A picker
@@ -178,12 +188,71 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		// A locally declared picker shadows that global:
+		// only its global-qualified shape counts.
+		shadowed := map[string]bool{}
+		for _, name := range pickerNames {
+			realAssign := regexp.MustCompile(
+				`^(?:var|let|const)\s+` + name +
+					`\s*=\s*(?:window|globalThis|self)\s*\.\s*` + name + `\b`)
+			shadowed[name] = shadowedName(code, name, realAssign)
+		}
 		for _, m := range pickerRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[4]:m[5]]
+			if shadowed[name] && m[2] < 0 {
+				continue
+			}
 			if boundaryBefore(code, m[0]) {
-				emitPicker(code[m[2]:m[3]])
+				emitPicker(name)
+			}
+		}
+		// Aliases count only after their definition and
+		// before any reassignment; a member assignment
+		// (foo.save = ...) binds no local.
+		type aliasDef struct {
+			picker string
+			defEnd int
+		}
+		aliasDefs := map[string][]aliasDef{}
+		for _, m := range pickerAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			alias, picker := code[m[2]:m[3]], code[m[6]:m[7]]
+			if alias == picker || !boundaryBefore(code, m[2]) || shadowed[picker] && m[4] < 0 {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			aliasDefs[alias] = append(aliasDefs[alias], aliasDef{picker, m[1]})
+		}
+		for _, m := range pickerDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			alias := code[m[4]:m[5]]
+			if alias == code[m[2]:m[3]] {
+				continue
+			}
+			aliasDefs[alias] = append(aliasDefs[alias],
+				aliasDef{code[m[2]:m[3]], m[1]})
+		}
+		for alias, defs := range aliasDefs {
+			useRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			for _, m := range useRe.FindAllStringIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) {
+					continue
+				}
+				for _, def := range defs {
+					if aliasUseValid(code, alias, def.defEnd, m[0]) {
+						emitPicker(def.picker)
+						break
+					}
+				}
 			}
 		}
 		for _, m := range pickerFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue // 'x' in window.foo tests the member
+			}
 			name := ""
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
@@ -435,4 +504,85 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// shadowedName reports whether name is locally declared in
+// the snippet (class/function/var/let/const, parameter,
+// catch binding or destructuring binding), so a bare use
+// is the local value, not the browser global. A
+// declaration initialised from the real global (matched
+// by realAssign, anchored at the declaration) is not a
+// shadow. Snippet-level: a parameter shadow suppresses
+// bare uses snippet-wide, preferring a missed quiet
+// signal over a loud false positive.
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	q := regexp.QuoteMeta(name)
+	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+		return true
+	}
+	paramRe := regexp.MustCompile(
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
+			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
+	if paramRe.MatchString(code) {
+		return true
+	}
+	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	for _, m := range declRe.FindAllStringIndex(code, -1) {
+		if realAssign != nil {
+			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
+				rest := strings.TrimSpace(code[m[0]+loc[1]:])
+				if !strings.HasPrefix(rest, ".") {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	destRe := regexp.MustCompile(
+		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
+	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	for _, m := range destRe.FindAllStringIndex(code, -1) {
+		rest := strings.TrimSpace(code[m[1]:])
+		if exactRe.MatchString(code[m[0]:]) {
+			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// aliasUseValid reports whether an alias use at useStart
+// can still hold the value bound at defEnd: the use must
+// follow the definition and no reassignment of the alias
+// may intervene.
+func aliasUseValid(code, alias string, defEnd, useStart int) bool {
+	if useStart < defEnd {
+		return false
+	}
+	q := regexp.QuoteMeta(alias)
+	reassignRe := regexp.MustCompile(
+		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
+			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
+	segment := code[defEnd:useStart]
+	for _, m := range reassignRe.FindAllStringSubmatchIndex(segment, -1) {
+		if m[0] > 0 && segment[m[0]-1] == '.' {
+			continue // member assignment, not the local alias
+		}
+		if m[2] >= 0 && segment[m[2]:m[3]] == "=" && m[1] < len(segment) &&
+			(segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue // comparison or arrow parameter
+		}
+		return false
+	}
+	return true
 }

@@ -58,7 +58,14 @@
 // are never recorded — only templates, version names,
 // host names, identities and counts. Response bodies
 // are parsed only to find the "deprecated" key; no body
-// text is kept.
+// text is kept. Families group within one registrable
+// domain (or one IP / hostless recording): a verdict is
+// never assembled across unrelated hosts. Path spelling
+// is normalised before grouping — dot segments,
+// backslash separators and matrix parameters are not new
+// families, and version spellings canonicalise (v02,
+// V2 and v2.0 are all v2), so spelling alone fabricates
+// no old/new pair.
 package zombieapi
 
 import (
@@ -77,7 +84,7 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
-	versionRe  = regexp.MustCompile(`^v(\d+)(?:\.(\d+))?$`)
+	versionRe  = regexp.MustCompile(`^v(\d{1,6})(?:\.(\d{1,6}))?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -107,11 +114,6 @@ func isIDShaped(segment string) bool {
 		objectIDRe.MatchString(segment)
 }
 
-func isVersionSegment(segment string) bool {
-	lowered := strings.ToLower(segment)
-	return versionRe.MatchString(lowered) || lowered == "beta" || lowered == "legacy"
-}
-
 func isSuccess(status int) bool {
 	return status >= 200 && status < 300
 }
@@ -138,7 +140,7 @@ func versionRank(variant string) int {
 	if m[2] != "" {
 		minor = atoi(m[2])
 	}
-	return 1000 + major*100000 + minor
+	return 1000 + major*1000000 + minor
 }
 
 func atoi(s string) int {
@@ -149,52 +151,261 @@ func atoi(s string) int {
 	return n
 }
 
+// stripControls replaces control characters (and the
+// Unicode line/paragraph separators) with spaces, so a
+// smuggled newline in a label, method or path segment
+// cannot inject a line into Detail output.
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// cleanIdentity normalises an identity label for
+// grouping and display: padding and control characters
+// do not make a new identity, and an empty label is no
+// identity at all.
+func cleanIdentity(label string) string {
+	return strings.Join(strings.Fields(stripControls(label)), " ")
+}
+
+// cleanMethod normalises a method for grouping and
+// display: the first token, upper-cased; padding or a
+// smuggled second line does not make a new method.
+func cleanMethod(method string) string {
+	fields := strings.Fields(stripControls(method))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToUpper(fields[0])
+}
+
+// canonicalVariant names a version segment canonically:
+// v02, V2 and v2.0 are all v2, v2.01 is v2.1. Spelling
+// alone must not fabricate an old/new pair.
+func canonicalVariant(segment string) (string, bool) {
+	lowered := strings.ToLower(segment)
+	if lowered == "beta" || lowered == "legacy" {
+		return lowered, true
+	}
+	m := versionRe.FindStringSubmatch(lowered)
+	if m == nil {
+		return "", false
+	}
+	major := strings.TrimLeft(m[1], "0")
+	if major == "" {
+		major = "0"
+	}
+	minor := strings.TrimLeft(m[2], "0")
+	if minor == "" {
+		return "v" + major, true
+	}
+	return "v" + major + "." + minor, true
+}
+
+// sensitiveSegmentNames are name=value path segment
+// names whose value is a credential by construction,
+// however short: the value never reaches a template.
+var sensitiveSegmentNames = map[string]bool{
+	"token": true, "accesstoken": true, "refreshtoken": true,
+	"idtoken": true, "session": true, "sessionid": true,
+	"jsessionid": true, "phpsessid": true, "auth": true,
+	"authorization": true, "password": true, "passwd": true,
+	"pwd": true, "secret": true, "apikey": true,
+	"privatekey": true, "credential": true, "credentials": true,
+	"otp": true, "authcode": true, "verificationcode": true,
+}
+
+// foldSegment renders one surviving path segment for a
+// template: ID-shaped collapses to {id}, a sensitive
+// name=value keeps only its name, and the shared token
+// rule folds the rest.
+func foldSegment(seg string) string {
+	if isIDShaped(seg) {
+		return "{id}"
+	}
+	if i := strings.Index(seg, "="); i > 0 {
+		name := seg[:i]
+		normalised := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(name))
+		if sensitiveSegmentNames[normalised] {
+			if models.FoldPathSegment(name) != name {
+				return "{redacted}"
+			}
+			return name + "={redacted}"
+		}
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// normalisedSegments splits a decoded URL path into
+// route segments with spelling normalised: backslash
+// is a separator, matrix parameters (;jsessionid=...)
+// are dropped with their values, dot segments resolve,
+// and padding/control characters are stripped. A
+// double-encoded segment stays a route word: one
+// decoding pass (url.Parse) is the recorded path.
+func normalisedSegments(path string) []string {
+	segments := []string{}
+	for _, raw := range strings.Split(path, "/") {
+		for _, seg := range strings.Split(raw, "\\") {
+			if i := strings.Index(seg, ";"); i >= 0 {
+				seg = seg[:i]
+			}
+			seg = strings.TrimSpace(stripControls(seg))
+			switch seg {
+			case "":
+				continue
+			case ".":
+				continue
+			case "..":
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+				continue
+			}
+			segments = append(segments, seg)
+		}
+	}
+	return segments
+}
+
 // familyOf derives the version-stripped family template
 // and the variant from a URL path: ID-shaped segments
 // collapse to {id}, and the first version segment is
-// removed and named as the variant (unversioned when
-// there is none).
+// removed and named (canonically) as the variant
+// (unversioned when there is none).
 func familyOf(rawURL string) (template, variant string) {
+	template, variant, _, _ = parseExchangeURL(rawURL)
+	return template, variant
+}
+
+// parseExchangeURL is familyOf plus the raw host, from
+// one parse of the recorded URL. ok is false for a
+// malformed URL, or one with neither host nor path:
+// such an exchange names no family, and deprecation
+// evidence on it must not verdict a template "/".
+func parseExchangeURL(rawURL string) (template, variant, host string, ok bool) {
 	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return "/", VariantUnversioned
+	if err != nil || (parsed.Host == "" && parsed.Path == "") {
+		return "/", VariantUnversioned, "", false
 	}
 	segments := []string{}
 	variant = VariantUnversioned
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
-			continue
+	for _, seg := range normalisedSegments(parsed.Path) {
+		if variant == VariantUnversioned {
+			if canonical, ok := canonicalVariant(seg); ok {
+				variant = canonical
+				continue
+			}
 		}
-		if variant == VariantUnversioned && isVersionSegment(seg) {
-			variant = strings.ToLower(seg)
-			continue
+		segments = append(segments, foldSegment(seg))
+	}
+	return "/" + strings.Join(segments, "/"), variant, parsed.Host, true
+}
+
+// splitHost separates a recorded host into hostname
+// and port (either may be empty).
+func splitHost(host string) (hostname, port string) {
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		return h, p
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), ""
+}
+
+// normaliseHost lowercases a host and drops a trailing
+// dot, keeping any port: spelling does not make a new
+// host in the inventory. A token-shaped label is
+// redacted: it is a value, not host structure.
+func normaliseHost(host string) string {
+	hostname, port := splitHost(host)
+	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if net.ParseIP(hostname) == nil {
+		labels := strings.Split(hostname, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) {
+				labels[i] = "{redacted}"
+			}
 		}
-		if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		hostname = strings.Join(labels, ".")
+	}
+	if strings.Contains(hostname, ":") {
+		hostname = "[" + hostname + "]"
+	}
+	if port != "" {
+		return hostname + ":" + port
+	}
+	return hostname
+}
+
+// sharedSuffixes are public-suffix-like endings under
+// which each subdomain is a different tenant: the
+// registrable domain sits one label above them.
+var sharedSuffixes = []string{
+	"github.io", "gitlab.io", "herokuapp.com",
+	"netlify.app", "vercel.app", "appspot.com",
+	"azurewebsites.net", "cloudfront.net",
+	"s3.amazonaws.com",
+}
+
+// registrableDomain approximates the registrable domain
+// of a host: the last two labels, three under a
+// second-level public suffix (example.co.uk), one above
+// a shared-hosting suffix (alice.github.io). IP hosts
+// and single labels are their own domain; a hostless
+// recording groups under "". Families group within one
+// registrable domain, so no verdict is assembled across
+// unrelated services.
+func registrableDomain(host string) string {
+	hostname, _ := splitHost(host)
+	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if hostname == "" || net.ParseIP(hostname) != nil {
+		return hostname
+	}
+	parts := strings.Split(hostname, ".")
+	if len(parts) <= 2 {
+		return hostname
+	}
+	for _, suffix := range sharedSuffixes {
+		if strings.HasSuffix(hostname, "."+suffix) {
+			n := strings.Count(suffix, ".") + 2
+			if len(parts) > n {
+				return strings.Join(parts[len(parts)-n:], ".")
+			}
+			return hostname
 		}
 	}
-	return "/" + strings.Join(segments, "/"), variant
+	// example.co.uk / example.com.au: a two-letter TLD
+	// under a generic second level keeps three labels.
+	switch parts[len(parts)-2] {
+	case "co", "com", "org", "net", "ac", "gov", "edu":
+		if len(parts[len(parts)-1]) == 2 {
+			return strings.Join(parts[len(parts)-3:], ".")
+		}
+	}
+	return strings.Join(parts[len(parts)-2:], ".")
 }
 
 // isNonProdHost reports whether the host's subdomain
-// labels (all labels except the last two) carry a
-// non-production marker. IP hosts and bare domains are
-// never non-production by this rule.
+// labels (the labels above its registrable domain)
+// carry a non-production marker. IP hosts and bare or
+// registrable domains are never non-production by this
+// rule: staging.co.uk is a domain, not a staging
+// subdomain.
 func isNonProdHost(host string) bool {
-	hostname := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		hostname = h
-	}
-	if net.ParseIP(hostname) != nil {
+	hostname, _ := splitHost(host)
+	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if hostname == "" || net.ParseIP(hostname) != nil {
 		return false
 	}
-	parts := strings.Split(strings.ToLower(hostname), ".")
-	if len(parts) < 3 {
+	parts := strings.Split(hostname, ".")
+	domainLabels := strings.Count(registrableDomain(host), ".") + 1
+	if len(parts) <= domainLabels {
 		return false
 	}
-	for _, label := range parts[:len(parts)-2] {
+	for _, label := range parts[:len(parts)-domainLabels] {
 		if nonProdMarkers[label] {
 			return true
 		}
@@ -220,11 +431,41 @@ func deprecatedResponse(ex models.Exchange) bool {
 	if ex.ResponseBody == "" {
 		return false
 	}
+	// A huge body with no marker spelling is not parsed
+	// at all. An escaped key ("depre\u0063ated") carries
+	// a \u escape, so that spelling still parses.
+	if !containsFoldASCII(ex.ResponseBody, "deprecated") &&
+		!strings.Contains(ex.ResponseBody, `\u`) {
+		return false
+	}
 	parsed, err := jsonx.Parse([]byte(ex.ResponseBody))
 	if err != nil {
 		return false
 	}
 	return hasDeprecatedTrue(parsed, 0)
+}
+
+// containsFoldASCII reports whether s contains the
+// lowercase ASCII needle, case-insensitively, without
+// allocating a lowered copy of a possibly huge body.
+func containsFoldASCII(s, needle string) bool {
+	for i := 0; i+len(needle) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(needle); j++ {
+			c := s[i+j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func hasDeprecatedTrue(value any, depth int) bool {
@@ -280,10 +521,31 @@ type Entry struct {
 // so no judgement is made there.
 const lowTrafficMinExchanges = 50
 
+// displayField renders one interpolated Detail field on
+// a single line, however the entry was constructed.
+func displayField(s string) string {
+	return strings.Join(strings.Fields(stripControls(s)), " ")
+}
+
+// displayList renders a Detail list, "none" when empty
+// rather than a blank.
+func displayList(list []string) string {
+	cleaned := make([]string, 0, len(list))
+	for _, item := range list {
+		if item = displayField(item); item != "" {
+			cleaned = append(cleaned, item)
+		}
+	}
+	if len(cleaned) == 0 {
+		return "none"
+	}
+	return strings.Join(cleaned, ", ")
+}
+
 // Detail explains the entry in one sentence, value-free.
 func (e Entry) Detail() string {
 	seen := fmt.Sprintf("%d hit(s), methods %s, identities %s, statuses %s",
-		e.Hits, strings.Join(e.Methods, ", "), strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, displayList(e.Methods), displayList(e.Identities), joinStatuses(e.Statuses))
 	fix := "fix if confirmed: retire the old version deliberately with a sunset date, route all traffic through the gateway inventory, and require a spec entry for every route in CI"
 	note := ""
 	if e.LowTraffic {
@@ -292,13 +554,13 @@ func (e Entry) Detail() string {
 	switch e.Verdict {
 	case VerdictDeprecatedServed:
 		return fmt.Sprintf("%s is served with deprecation evidence (Deprecation/Sunset header or deprecated marker in the response) (%s) — signal only: the endpoint is marked end-of-life yet still answers; %s%s",
-			e.Template, seen, fix, note)
+			displayField(e.Template), seen, fix, note)
 	case VerdictOldVersionServed:
 		return fmt.Sprintf("%s is served under versions %s to %s and the oldest version %s still serves successes (%s) — signal only: an old version stays live after its replacement shipped; %s%s",
-			e.Template, e.Oldest, e.Newest, e.Oldest, seen, fix, note)
+			displayField(e.Template), displayField(e.Oldest), displayField(e.Newest), displayField(e.Oldest), seen, fix, note)
 	default:
 		return fmt.Sprintf("%s is served from non-production host %s as well as %s (%s) — signal only: a staging/dev host answers the same family; check it carries no production data and the same controls; %s%s",
-			e.Template, e.NonProdHost, e.ProdHost, seen, fix, note)
+			displayField(e.Template), displayField(e.NonProdHost), displayField(e.ProdHost), seen, fix, note)
 	}
 }
 
@@ -320,6 +582,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		hits      int
 	}
 	type agg struct {
+		template   string
 		methods    map[string]bool
 		identities map[string]bool
 		statuses   map[int]bool
@@ -330,12 +593,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		prod       map[string]bool
 		hits       int
 	}
-	families := map[string]*agg{}
+	// Families group within one registrable domain:
+	// the same template on unrelated hosts is different
+	// services, and no verdict is assembled across them.
+	type familyKey struct {
+		domain   string
+		template string
+	}
+	families := map[familyKey]*agg{}
 	for _, ex := range exchanges {
-		template, variant := familyOf(ex.URL)
-		a, ok := families[template]
+		template, variant, host, ok := parseExchangeURL(ex.URL)
+		if !ok {
+			continue
+		}
+		key := familyKey{domain: registrableDomain(host), template: template}
+		a, ok := families[key]
 		if !ok {
 			a = &agg{
+				template:   template,
 				methods:    map[string]bool{},
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
@@ -343,11 +618,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				nonProd:    map[string]bool{},
 				prod:       map[string]bool{},
 			}
-			families[template] = a
+			families[key] = a
 		}
 		a.hits++
-		a.methods[strings.ToUpper(strings.TrimSpace(ex.Method))] = true
-		a.identities[ex.IdentityLabel] = true
+		if method := cleanMethod(ex.Method); method != "" {
+			a.methods[method] = true
+		}
+		if identity := cleanIdentity(ex.IdentityLabel); identity != "" {
+			a.identities[identity] = true
+		}
 		a.statuses[ex.Status] = true
 		va, ok := a.versions[variant]
 		if !ok {
@@ -364,26 +643,31 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if deprecatedResponse(ex) {
 			a.deprecated = true
 		}
-		if host := hostOf(ex.URL); host != "" && isSuccess(ex.Status) {
+		if host != "" && isSuccess(ex.Status) {
 			if isNonProdHost(host) {
-				a.nonProd[strings.ToLower(host)] = true
+				a.nonProd[normaliseHost(host)] = true
 			} else {
-				a.prod[strings.ToLower(host)] = true
+				a.prod[normaliseHost(host)] = true
 			}
 		}
 	}
 	out := []Entry{}
-	for template, a := range families {
+	for _, a := range families {
 		// Oldest/newest versioned variants, by rank.
+		// Ranks are computed once, not per comparison:
+		// a recording with thousands of distinct version
+		// spellings must not re-run the regex in the sort.
 		versioned := []string{}
+		ranks := map[string]int{}
 		for variant := range a.versions {
-			if versionRank(variant) >= 0 {
+			if r := versionRank(variant); r >= 0 {
 				versioned = append(versioned, variant)
+				ranks[variant] = r
 			}
 		}
 		sort.Slice(versioned, func(i, j int) bool {
-			if versionRank(versioned[i]) != versionRank(versioned[j]) {
-				return versionRank(versioned[i]) < versionRank(versioned[j])
+			if ranks[versioned[i]] != ranks[versioned[j]] {
+				return ranks[versioned[i]] < ranks[versioned[j]]
 			}
 			return versioned[i] < versioned[j]
 		})
@@ -399,7 +683,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			prodHost = sortedKeys(a.prod)[0]
 		}
 		e := Entry{
-			Template:    template,
+			Template:    a.template,
 			Methods:     sortedKeys(a.methods),
 			Identities:  sortedKeys(a.identities),
 			Statuses:    sortedStatuses(a.statuses),
@@ -427,7 +711,36 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if rank(out[i].Verdict) != rank(out[j].Verdict) {
 			return rank(out[i].Verdict) < rank(out[j].Verdict)
 		}
-		return out[i].Template < out[j].Template
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		// Same template on several domains: order by the
+		// remaining observable fields so reversed input
+		// and map order cannot change the output. Entries
+		// equal on all of these are interchangeable.
+		a, b := out[i], out[j]
+		if a.Oldest != b.Oldest {
+			return a.Oldest < b.Oldest
+		}
+		if a.Newest != b.Newest {
+			return a.Newest < b.Newest
+		}
+		if a.NonProdHost != b.NonProdHost {
+			return a.NonProdHost < b.NonProdHost
+		}
+		if a.ProdHost != b.ProdHost {
+			return a.ProdHost < b.ProdHost
+		}
+		if a.Hits != b.Hits {
+			return a.Hits < b.Hits
+		}
+		if aj, bj := strings.Join(a.Identities, ","), strings.Join(b.Identities, ","); aj != bj {
+			return aj < bj
+		}
+		if aj, bj := strings.Join(a.Methods, ","), strings.Join(b.Methods, ","); aj != bj {
+			return aj < bj
+		}
+		return joinStatuses(a.Statuses) < joinStatuses(b.Statuses)
 	})
 	return out
 }
@@ -441,14 +754,6 @@ func rank(verdict string) int {
 	default:
 		return 2
 	}
-}
-
-func hostOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return parsed.Host
 }
 
 func sortedKeys(set map[string]bool) []string {
