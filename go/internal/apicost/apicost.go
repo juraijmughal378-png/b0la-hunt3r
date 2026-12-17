@@ -67,6 +67,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -197,6 +198,38 @@ func (e Entry) Detail() string {
 	}
 }
 
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and
+// blanking controls, so padded spellings aggregate and
+// no label can inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 func joinStatuses(statuses []int) string {
 	parts := make([]string, 0, len(statuses))
 	for _, s := range statuses {
@@ -233,7 +266,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = a
 		}
 		a.entry.Hits++
-		a.identities[identity] = true
+		if identity != "" {
+			a.identities[identity] = true
+		}
 		a.statuses[status] = true
 		if ob.observed > a.entry.MaxObserved {
 			a.entry.MaxObserved = ob.observed
@@ -254,18 +289,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	repeats := map[string]*repeat{}
 
 	for _, ex := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
+		identity := normalizeLabel(ex.IdentityLabel)
 		endpoint := endpointTemplate(ex.URL)
 		for _, ob := range observe(ex) {
-			record(method, endpoint, ob, ex.IdentityLabel, ex.Status)
+			record(method, endpoint, ob, identity, ex.Status)
 		}
 		if len(ex.ResponseBody) >= ExpensiveResponseThreshold &&
 			ex.Status >= 200 && ex.Status < 300 {
-			sum := sha256.Sum256([]byte(ex.IdentityLabel + "\x00" + method + "\x00" + ex.URL + "\x00" + ex.RequestBody))
+			sum := sha256.Sum256([]byte(identity + "\x00" + method + "\x00" + ex.URL + "\x00" + ex.RequestBody))
 			key := hex.EncodeToString(sum[:])
 			r, ok := repeats[key]
 			if !ok {
-				r = &repeat{method: method, endpoint: endpoint, identity: ex.IdentityLabel, statuses: map[int]bool{}}
+				r = &repeat{method: method, endpoint: endpoint, identity: identity, statuses: map[int]bool{}}
 				repeats[key] = r
 			}
 			r.count++
@@ -388,7 +424,7 @@ func observe(ex models.Exchange) []observation {
 				continue
 			}
 			if n, ok := parseCount(p.value); ok && (n >= LargePageThreshold || n == -1) {
-				out = append(out, observation{kind: KindPaginationLimit, param: cand, observed: n})
+				out = append(out, observation{kind: KindPaginationLimit, param: displayParam(cand), observed: n})
 			}
 			break // one limit candidate per parameter
 		}
@@ -413,7 +449,25 @@ func observe(ex models.Exchange) []observation {
 			out = append(out, observation{kind: KindGraphQLAliases, observed: int64(a)})
 		}
 	}
-	return out
+	// One exchange contributes at most one hit per
+	// (kind, parameter): duplicate limit spellings in a
+	// single request are one costly request, judged by
+	// the largest value.
+	deduped := out[:0]
+	seen := map[string]int{}
+	for _, ob := range out {
+		key := ob.kind + "\x00" + ob.param
+		if i, ok := seen[key]; ok {
+			if ob.observed > deduped[i].observed {
+				deduped[i].observed = ob.observed
+			}
+			deduped[i].servedBy = deduped[i].servedBy || ob.servedBy
+			continue
+		}
+		seen[key] = len(deduped)
+		deduped = append(deduped, ob)
+	}
+	return deduped
 }
 
 type param struct{ name, value string }
@@ -714,16 +768,27 @@ func stripGraphQLNoise(query string) string {
 }
 
 func braceDepth(query string) int {
-	depth, max := 0, 0
+	// Selection-set nesting only: input-object braces
+	// inside argument parentheses are data, not resolver
+	// depth.
+	depth, max, paren := 0, 0, 0
 	for _, r := range stripGraphQLNoise(query) {
 		switch r {
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
 		case '{':
-			depth++
-			if depth > max {
-				max = depth
+			if paren == 0 {
+				depth++
+				if depth > max {
+					max = depth
+				}
 			}
 		case '}':
-			if depth > 0 {
+			if paren == 0 && depth > 0 {
 				depth--
 			}
 		}
@@ -731,12 +796,75 @@ func braceDepth(query string) int {
 	return max
 }
 
+// skippedFieldRe matches a field removed by a literal
+// @skip(if: true) / @include(if: false): it never
+// executes, so its aliases cost nothing.
+var skippedFieldRe = regexp.MustCompile(
+	`(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?[A-Za-z_][A-Za-z0-9_]*\s*(\((?:[^()]|\([^()]*\))*\))?\s*(?:@[A-Za-z_][A-Za-z0-9_]*(\((?:[^()]|\([^()]*\))*\))?\s*)*?@(?:skip\s*\(\s*if\s*:\s*true\s*\)|include\s*\(\s*if\s*:\s*false\s*\))(\s*\{(?:[^{}]|\{[^{}]*\})*\})?`)
+
+// executedGraphQL drops fragment definitions that are
+// never spread and fields removed by literal skip/include
+// directives, so alias counting judges what executes.
+func executedGraphQL(query string) string {
+	s := stripGraphQLNoise(query)
+	for {
+		loc := fragmentDefRe.FindStringSubmatchIndex(s)
+		if loc == nil {
+			break
+		}
+		name := s[loc[2]:loc[3]]
+		open := strings.Index(s[loc[1]:], "{")
+		if open < 0 {
+			break
+		}
+		open += loc[1]
+		end := matchBrace(s, open)
+		rest := s[:loc[0]] + s[end:]
+		if strings.Contains(rest, "..."+name) {
+			// Spread somewhere: keep the definition but
+			// stop scanning past it to avoid looping.
+			head := s[:end]
+			s = head + executedGraphQLTail(s[end:])
+			break
+		}
+		s = rest
+	}
+	return skippedFieldRe.ReplaceAllString(s, " ")
+}
+
+func executedGraphQLTail(s string) string {
+	// Continue dropping unspread fragments in the tail;
+	// recursion depth is bounded by fragment count and
+	// each call consumes one definition.
+	if fragmentDefRe.FindStringIndex(s) == nil {
+		return s
+	}
+	return executedGraphQL(s)
+}
+
+var fragmentDefRe = regexp.MustCompile(`\bfragment\s+([A-Za-z_][A-Za-z0-9_]*)\s+on\s+[A-Za-z_][A-Za-z0-9_]*`)
+
+func matchBrace(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		if s[i] == '{' {
+			depth++
+		} else if s[i] == '}' {
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(s)
+}
+
 // aliasCount counts Name:field aliases in selection
 // sets. Argument names, variable definitions, directive
 // arguments and input-object keys all live inside
 // parentheses and are not aliases, however many there are.
 func aliasCount(query string) int {
-	s := stripGraphQLNoise(query)
+	s := executedGraphQL(query)
 	count, paren := 0, 0
 	isNameStart := func(c byte) bool {
 		return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
@@ -813,12 +941,48 @@ func parseCount(value string) (int64, bool) {
 	}
 }
 
+// foldName folds fullwidth ASCII to ASCII and drops
+// zero-width/format characters, so obfuscated spellings
+// of a parameter name judge as the name itself.
+func foldName(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e:
+			return -1
+		}
+		return r
+	}, name)
+}
+
 func normalise(name string) string {
+	// Parameter names are byte-exact on the wire: a
+	// fullwidth or zero-width spelling is a different
+	// parameter the server almost certainly ignores, so
+	// it must not claim a page was sized (pinned).
 	lowered := strings.ToLower(name)
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	lowered = strings.ReplaceAll(lowered, ".", "")
 	return lowered
+}
+
+// displayParam renders a parameter name safe to record:
+// folded, control-free and bounded.
+func displayParam(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, foldName(name))
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	return name
 }
 
 // paramCandidates returns the names a parameter may be
@@ -872,26 +1036,89 @@ func meaningfulPagination(norm, value string) bool {
 // numeric and UUID segments folded to {id}; query,
 // fragment and userinfo are stripped.
 func endpointTemplate(rawURL string) string {
+	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
-		if seg == "" {
-			continue
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i] // matrix params are never recorded
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+		default:
+			if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+				segments = append(segments, "{id}")
+			} else {
+				segments = append(segments, models.FoldPathSegment(seg))
+			}
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + endpoint
+		endpoint = strings.ToLower(parsed.Scheme) + "://" + canonicalHost(parsed) + endpoint
 	}
 	return endpoint
+}
+
+// canonicalHost renders a host for grouping and display:
+// lower-cased, percent-decoded, trailing dot dropped,
+// the scheme's default port dropped, and token-shaped
+// labels folded — a credential riding as a subdomain is
+// never recorded.
+func canonicalHost(parsed *url.URL) string {
+	host := parsed.Hostname()
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if !strings.Contains(host, ":") { // not an IPv6 literal
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			labels[i] = models.FoldPathSegment(label)
+		}
+		host = strings.Join(labels, ".")
+	}
+	port := parsed.Port()
+	if port == "" {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	if n, err := strconv.Atoi(port); err == nil {
+		scheme := strings.ToLower(parsed.Scheme)
+		if (scheme == "https" && n == 443) || (scheme == "http" && n == 80) {
+			if strings.Contains(host, ":") {
+				return "[" + host + "]"
+			}
+			return host
+		}
+		port = strconv.Itoa(n)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
 }
 
 func sortedKeys(set map[string]bool) []string {

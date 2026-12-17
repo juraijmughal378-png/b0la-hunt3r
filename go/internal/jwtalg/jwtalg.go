@@ -59,6 +59,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -217,7 +218,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(shapes) == 0 {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		endpoint := endpointTemplate(ex.URL)
 		seen := map[groupKey]bool{}
 		for _, shape := range shapes {
@@ -242,7 +243,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				seen[key] = true
 				agg.entry.Hits++
 			}
-			agg.identities[ex.IdentityLabel] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				agg.identities[label] = true
+			}
 			agg.statuses[ex.Status] = true
 			if ex.Status >= 200 && ex.Status < 300 {
 				agg.served = true
@@ -309,8 +312,14 @@ func rank(verdict string) int {
 // and bodies. Token strings live only for the duration of
 // this call, as dedupe keys.
 func shapesInExchange(ex models.Exchange) []headerShape {
-	sources := []string{ex.URL, ex.RequestBody, ex.ResponseBody}
-	if decoded, err := url.QueryUnescape(ex.URL); err == nil && decoded != ex.URL {
+	// A fragment is never sent to the server, so a token
+	// carried only there was not presented (wave 43).
+	urlSource := ex.URL
+	if i := strings.Index(urlSource, "#"); i >= 0 {
+		urlSource = urlSource[:i]
+	}
+	sources := []string{urlSource, ex.RequestBody, ex.ResponseBody}
+	if decoded, err := url.QueryUnescape(urlSource); err == nil && decoded != urlSource {
 		sources = append(sources, decoded)
 		// A second pass: dots double-encoded (%252e) reach
 		// stacks that decode the query twice.
@@ -416,10 +425,13 @@ func decodeHeader(token string) (headerShape, bool) {
 			text, isString := value.(string)
 			switch key {
 			case "alg":
-				if !isString {
-					return headerShape{}, false
+				// A non-string duplicate must not hide a
+				// string alg beside it (worst-first, wave
+				// 43); a lone non-string alg still fails
+				// the len(algs) gate below.
+				if isString {
+					algs = append(algs, text)
 				}
-				algs = append(algs, text)
 			case "typ":
 				if isString && !typSeen {
 					typSeen = true
@@ -429,6 +441,16 @@ func decodeHeader(token string) (headerShape, bool) {
 				shape.hasKid = true
 				if isString && kidInjectionShaped(text) {
 					shape.kidInjectionShaped = true
+				}
+				// A NoSQL-operator kid object ({"$gt":""})
+				// is injection-shaped for a lookup that
+				// passes kid into a query (wave 43).
+				if obj, isObj := value.(map[string]any); isObj {
+					for name := range obj {
+						if strings.HasPrefix(name, "$") {
+							shape.kidInjectionShaped = true
+						}
+					}
 				}
 			}
 		default:
@@ -441,7 +463,10 @@ func decodeHeader(token string) (headerShape, bool) {
 	if _, err := dec.Token(); err != nil { // closing brace
 		return headerShape{}, false
 	}
-	if dec.More() || len(algs) == 0 {
+	// Exactly one JSON object: trailing closers or a
+	// second object are not a JOSE header (wave 43).
+	if strings.TrimSpace(string(raw[dec.InputOffset():])) != "" ||
+		len(algs) == 0 {
 		return headerShape{}, false
 	}
 	shape.algorithm = normaliseAlg(algs[0])
@@ -498,6 +523,12 @@ func kidInjectionShaped(kid string) bool {
 		"..%2f", "..%5c", "%2e%2e",
 		"..%252f", "..%255c", "%252e%252e",
 		"%c0%af", "%c0%9c",
+		// Filter-bypass spellings (wave 43): the doubled
+		// form a naive "../" stripper collapses back to
+		// "../", mixed encoded dots, and a NUL before
+		// the separator.
+		"....//", `....\\`, ".%2e/", `.%2e\`,
+		"%2e./", `%2e.\`, "..%00/", `..%00\`,
 	} {
 		if strings.Contains(lowered, marker) {
 			return true
@@ -521,7 +552,15 @@ func kidInjectionShaped(kid string) bool {
 func endpointTemplate(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/"
+		// A percent-encoded host is rejected by url.Parse
+		// but resolved by browsers; decode the authority
+		// and retry before giving up (wave 43).
+		if repaired, ok := decodeAuthority(rawURL); ok {
+			parsed, err = url.Parse(repaired)
+		}
+		if err != nil {
+			return "/"
+		}
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
@@ -538,12 +577,12 @@ func endpointTemplate(rawURL string) string {
 		}
 	}
 	path := "/" + strings.Join(segments, "/")
+	scheme := strings.ToLower(parsed.Scheme)
 	switch {
 	case parsed.Host != "" && parsed.Scheme != "":
-		return strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + path
+		return scheme + "://" + foldAuthority(scheme, parsed) + path
 	case parsed.Host != "":
-		return "//" + strings.ToLower(parsed.Host) + path
+		return "//" + foldAuthority(scheme, parsed) + path
 	default:
 		return path
 	}
@@ -575,4 +614,145 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel folds an identity label to its first
+// field with controls blanked and zero-width characters
+// dropped, so padding spellings aggregate and a label
+// cannot inject Detail lines (wave 43, sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost reports whether a hostname (no port, no
+// brackets) names this machine in any spelling a browser
+// resolves to loopback: localhost and *.localhost, the
+// 127/8 range in dotted, inet_aton (127.1, 2130706433,
+// 0x7f000001, 0177.0.0.1) forms, ::1 and the
+// IPv4-mapped form. Percent-encoded spellings decode
+// first. Wave 43, sibling-guard pattern.
+func isLoopbackHost(host string) bool {
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return false
+		}
+		values = append(values, v)
+	}
+	// inet_aton: the first part is the high byte in every
+	// form except the single-number form, where it is the
+	// whole 32-bit address.
+	if len(values) == 1 {
+		return values[0]>>24 == 127 && values[0] <= 0xffffffff
+	}
+	return values[0] == 127
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	return v, err == nil
+}
+
+// canonicalHostname folds host spellings of one authority:
+// percent-decoded, lower-cased, trailing root dot dropped,
+// loopback spellings folded to "localhost".
+func canonicalHostname(host string) string {
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if isLoopbackHost(host) {
+		return "localhost"
+	}
+	return host
+}
+
+// foldAuthority renders a URL authority canonically:
+// hostname folded (percent-decoded, lower-cased, root
+// dot dropped, loopback spellings to localhost) and the
+// scheme's default port dropped, so spellings of one
+// endpoint group together (wave 43).
+func foldAuthority(scheme string, parsed *url.URL) string {
+	host := canonicalHostname(parsed.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := strings.TrimLeft(parsed.Port(), "0")
+	if port == "" ||
+		scheme == "https" && port == "443" ||
+		scheme == "http" && port == "80" {
+		return host
+	}
+	return host + ":" + port
+}
+
+// decodeAuthority percent-decodes the authority part of
+// a URL (between "://" and the next /, ? or #) so a
+// browser-resolved percent-encoded host parses.
+func decodeAuthority(rawURL string) (string, bool) {
+	i := strings.Index(rawURL, "://")
+	if i < 0 {
+		return "", false
+	}
+	rest := rawURL[i+3:]
+	end := strings.IndexAny(rest, "/?#")
+	authority, tail := rest, ""
+	if end >= 0 {
+		authority, tail = rest[:end], rest[end:]
+	}
+	decoded, err := url.PathUnescape(authority)
+	if err != nil || decoded == authority {
+		return "", false
+	}
+	return rawURL[:i+3] + decoded + tail, true
 }

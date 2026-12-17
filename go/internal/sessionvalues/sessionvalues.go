@@ -71,12 +71,26 @@ const maxSessionValueLen = 16384
 // be learned: non-empty (an empty placeholder filled by
 // script must never overwrite a real token) and bounded.
 func learnableValue(value string) bool {
-	return value != "" && len(value) <= maxSessionValueLen
+	// Whitespace-only placeholders must never overwrite
+	// a real token.
+	return strings.TrimSpace(value) != "" &&
+		len(value) <= maxSessionValueLen
 }
 
 // normaliseName lowercases a field name and strips
 // non-alphanumerics.
 func normaliseName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			return 'A' + (r - 'Ａ')
+		}
+		return r
+	}, name)
 	return nonAlnumRe.ReplaceAllString(strings.ToLower(name), "")
 }
 
@@ -159,7 +173,7 @@ func extractFromJSON(value any, found *foundSet, depth int) {
 			item := v.Values[key]
 			if IsSessionField(key) {
 				if text, ok := scalarToStr(item); ok && learnableValue(text) {
-					found.set(normaliseName(key), key, text)
+					found.set(normaliseName(key), key, strings.TrimSpace(text))
 				}
 			}
 			if depth < maxLookupDepth {
@@ -188,6 +202,9 @@ func extractFromHTML(body string, found *foundSet) {
 			return
 		}
 		name := tag.attrs["name"]
+		if name == "" && tag.name == "meta" {
+			name = tag.attrs["property"]
+		}
 		if name == "" || !IsSessionField(name) {
 			return
 		}
@@ -196,7 +213,7 @@ func extractFromHTML(body string, found *foundSet) {
 			value, ok = tag.attrs["content"]
 		}
 		if ok && learnableValue(value) {
-			found.set(normaliseName(name), name, value)
+			found.set(normaliseName(name), name, strings.TrimSpace(value))
 		}
 	})
 }
@@ -249,7 +266,7 @@ func NewSessionValueStore() *SessionValueStore {
 // the newest and reports the change.
 func (s *SessionValueStore) Observe(exchange models.Exchange) []models.SessionValue {
 	learned := []models.SessionValue{}
-	source := exchange.Method + " " + exchange.URL
+	source := sourceEndpoint(exchange)
 	items := extractFromExchange(exchange)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,28 +356,60 @@ func (s *SessionValueStore) substituteURL(rawURL string) string {
 	if err != nil || parsed.RawQuery == "" {
 		return rawURL
 	}
-	pairs := parseQSL(parsed.RawQuery)
-	refreshed := make([][2]string, 0, len(pairs))
-	for _, pair := range pairs {
-		if sv, ok := s.values[normaliseName(pair[0])]; ok {
-			refreshed = append(refreshed, [2]string{pair[0], sv.Value})
-		} else {
-			refreshed = append(refreshed, pair)
-		}
-	}
-	if pairsEqual(refreshed, pairs) {
+	refreshed, changed := s.substitutePairs(parsed.RawQuery)
+	if !changed {
 		return rawURL
 	}
-	parsed.RawQuery = encodePairs(refreshed)
+	parsed.RawQuery = refreshed
 	return parsed.String()
 }
 
+// substitutePairs refreshes session fields in a query /
+// form string chunk by chunk. Chunks that are not
+// refreshed — flag parameters without "=", undecodable
+// pairs, unrelated fields — are preserved verbatim
+// instead of being dropped by a parse/re-encode round
+// trip.
+func (s *SessionValueStore) substitutePairs(raw string) (string, bool) {
+	chunks := strings.Split(raw, "&")
+	changed := false
+	for i, chunk := range chunks {
+		eq := strings.Index(chunk, "=")
+		if eq < 0 {
+			continue
+		}
+		name, err := url.QueryUnescape(chunk[:eq])
+		if err != nil {
+			continue
+		}
+		value, err := url.QueryUnescape(chunk[eq+1:])
+		if err != nil {
+			continue
+		}
+		var replacement string
+		if sv, ok := s.values[normaliseName(name)]; ok {
+			replacement = url.QueryEscape(name) + "=" +
+				url.QueryEscape(sv.Value)
+			if replacement != chunk {
+				changed = true
+			}
+		} else {
+			// Decodable unrelated pairs keep the historic
+			// re-encoded form.
+			replacement = url.QueryEscape(name) + "=" +
+				url.QueryEscape(value)
+		}
+		chunks[i] = replacement
+	}
+	return strings.Join(chunks, "&"), changed
+}
+
 func (s *SessionValueStore) substituteBody(body string) string {
-	body = strings.TrimPrefix(body, "\ufeff")
-	if body == "" {
+	trimmed := strings.TrimPrefix(body, "\ufeff")
+	if trimmed == "" {
 		return body
 	}
-	parsed, err := jsonx.Parse([]byte(body))
+	parsed, err := jsonx.Parse([]byte(trimmed))
 	if err == nil {
 		switch parsed.(type) {
 		case *jsonx.Object, []any:
@@ -371,19 +420,8 @@ func (s *SessionValueStore) substituteBody(body string) string {
 			return jsonx.Dumps(refreshed)
 		}
 	}
-	pairs := parseQSL(body)
-	if len(pairs) > 0 && allChunksHaveEquals(body) {
-		refreshed := make([][2]string, 0, len(pairs))
-		for _, pair := range pairs {
-			if sv, ok := s.values[normaliseName(pair[0])]; ok {
-				refreshed = append(refreshed, [2]string{pair[0], sv.Value})
-			} else {
-				refreshed = append(refreshed, pair)
-			}
-		}
-		if !pairsEqual(refreshed, pairs) {
-			return encodePairs(refreshed)
-		}
+	if refreshed, changed := s.substitutePairs(trimmed); changed {
+		return refreshed
 	}
 	return body
 }
@@ -405,7 +443,7 @@ func (s *SessionValueStore) refreshJSON(value any, depth int) (any, bool) {
 					// A numeric field stays numeric when
 					// the learned value is an integer.
 					if _, isNumber := item.(json.Number); isNumber {
-						if _, err := strconv.ParseInt(sv.Value, 10, 64); err == nil {
+						if isCanonicalInt(sv.Value) {
 							refreshed.Values[key] = json.Number(sv.Value)
 						} else {
 							refreshed.Values[key] = sv.Value
@@ -518,4 +556,93 @@ func ExtractSessionValues(exchanges []models.Exchange) []models.SessionValue {
 	store := NewSessionValueStore()
 	store.Learn(exchanges)
 	return store.All()
+}
+
+// isCanonicalInt reports whether s is a canonical JSON
+// integer spelling ("0", "123", "-45"): learned values
+// like "0123" or "+123" must stay strings, or the
+// substituted body would carry invalid/lossy JSON.
+func isCanonicalInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	digits := strings.TrimPrefix(s, "-")
+	if digits == "" || len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseInt(s, 10, 64)
+	return err == nil
+}
+
+// sourceEndpoint renders where a value was learned
+// without leaking the URL's secrets: method normalised,
+// userinfo/query/fragment dropped, ID/token-shaped path
+// segments folded.
+func sourceEndpoint(exchange models.Exchange) string {
+	method := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, exchange.Method)
+	if fields := strings.Fields(method); len(fields) > 0 {
+		method = strings.ToUpper(fields[0])
+	} else {
+		method = "GET"
+	}
+	parsed, err := url.Parse(exchange.URL)
+	if err != nil || parsed.Host == "" {
+		return method + " /"
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
+		if seg == "" {
+			continue
+		}
+		if isIDSegment(seg) {
+			segments = append(segments, "{id}")
+		} else {
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+	}
+	return method + " " + parsed.Scheme + "://" + parsed.Host +
+		"/" + strings.Join(segments, "/")
+}
+
+func isIDSegment(seg string) bool {
+	digits := seg != ""
+	for _, r := range seg {
+		if r < '0' || r > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits {
+		return true
+	}
+	if len(seg) == 36 && seg[8] == '-' && seg[13] == '-' &&
+		seg[18] == '-' && seg[23] == '-' {
+		return true
+	}
+	if len(seg) == 24 {
+		for _, r := range seg {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' ||
+				r >= 'A' && r <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

@@ -74,6 +74,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -154,7 +155,66 @@ var sensitiveNames = map[string]bool{
 }
 
 func normalise(name string) string {
-	return strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(name))
+	name = strings.TrimSpace(name)
+	if i := strings.Index(name, "["); i >= 0 {
+		name = name[:i]
+	}
+	return strings.NewReplacer("_", "", "-", "", ".", "").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
+}
+
+// canonicalHost folds host spellings for scope and
+// credential comparison: case, trailing dot, the
+// scheme's own default port, percent-decoded and
+// WHATWG IPv4 spellings, loopback to "localhost".
+func canonicalHost(host, scheme string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	port := ""
+	if strings.HasPrefix(host, "[") {
+		if end := strings.Index(host, "]"); end >= 0 {
+			if rest := host[end+1:]; strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			}
+			host = host[1:end]
+		}
+	} else if i := strings.LastIndex(host, ":"); i >= 0 {
+		if p := host[i+1:]; p != "" && isAllDigits(p) {
+			host, port = host[:i], p
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = strings.ToLower(decoded)
+	}
+	if isLoopbackHost(host) {
+		host = "localhost"
+	} else if ip, ok := parseWHATWGIPv4(host); ok {
+		host = ip
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+		}
+		def := (scheme == "https" && port == "443") ||
+			(scheme == "http" && port == "80") ||
+			(scheme == "" && (port == "80" || port == "443"))
+		if def {
+			port = ""
+		}
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func isSensitive(name string) bool { return sensitiveNames[normalise(name)] }
@@ -176,6 +236,10 @@ var (
 func templateOf(u *url.URL) string {
 	segments := []string{}
 	for _, seg := range strings.Split(u.Path, "/") {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}
@@ -202,9 +266,30 @@ func bodySecrets(body string) (map[string][]string, bool) {
 	if strings.TrimSpace(body) == "" {
 		return out, false
 	}
+	if len(body) > 4<<20 {
+		body = body[:4<<20]
+	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return out, false
+		// Form-encoded bodies carry the same fields.
+		for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			name, _ = url.QueryUnescape(strings.ReplaceAll(name, "+", " "))
+			value, _ = url.QueryUnescape(strings.ReplaceAll(value, "+", " "))
+			n := normalise(name)
+			if n == "idempotencykey" || n == "idempotency" {
+				idem = true
+			}
+			if value != "" && isSensitive(name) {
+				out[n] = append(out[n], value)
+			}
+		}
+		return out, idem
 	}
 	var walk func(v any, depth int)
 	walk = func(v any, depth int) {
@@ -233,19 +318,52 @@ func bodySecrets(body string) (map[string][]string, bool) {
 	return out, idem
 }
 
+// externalHost returns the canonical external host a
+// redirect-shaped value points at, or "" for same-host
+// and relative values. Userinfo, ports and query tails
+// never leak into the recorded host.
 func externalHost(value, ownHost string) string {
 	trimmed := strings.TrimSpace(value)
-	if strings.HasPrefix(trimmed, "//") {
-		return strings.SplitN(strings.TrimPrefix(trimmed, "//"), "/", 2)[0]
+	trimmed = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(trimmed)
+	authority := ""
+	switch {
+	case strings.HasPrefix(trimmed, "//") ||
+		strings.HasPrefix(trimmed, "/\\") ||
+		strings.HasPrefix(trimmed, "\\/") ||
+		strings.HasPrefix(trimmed, "\\\\"):
+		authority = strings.TrimLeft(trimmed, "/\\")
+	default:
+		if parsed, err := url.Parse(trimmed); err == nil &&
+			parsed.Scheme != "" && parsed.Host != "" {
+			authority = parsed.Host
+		} else if i := strings.Index(trimmed, ":"); i > 0 {
+			// https:evil.example/x names that host.
+			scheme := strings.ToLower(trimmed[:i])
+			rest := strings.TrimLeft(trimmed[i+1:], "/")
+			if scheme == "http" || scheme == "https" {
+				authority = rest
+			}
+		}
 	}
-	if strings.HasPrefix(trimmed, "/\\") || strings.HasPrefix(trimmed, "\\/") || strings.HasPrefix(trimmed, "\\\\") {
-		return strings.SplitN(strings.TrimLeft(trimmed, "/\\"), "/", 2)[0]
+	if authority == "" {
+		return ""
 	}
-	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" && parsed.Host != "" &&
-		!strings.EqualFold(parsed.Host, ownHost) {
-		return parsed.Host
+	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+		authority = authority[:j]
 	}
-	return ""
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	host := canonicalHost(authority, "")
+	if host == "" || host == canonicalHost(ownHost, "") {
+		return ""
+	}
+	// Only host-shaped authorities count.
+	if !strings.Contains(host, ".") && host != "localhost" &&
+		!strings.Contains(host, ":") {
+		return ""
+	}
+	return host
 }
 
 var destructiveWords = []string{
@@ -258,10 +376,19 @@ func isDestructive(method, path string) bool {
 	if method == "DELETE" {
 		return true
 	}
-	lower := strings.ToLower(path)
+	// Split camel humps too: deleteUser is a delete.
+	var spaced strings.Builder
+	for i, r := range path {
+		if i > 0 && r >= 'A' && r <= 'Z' {
+			spaced.WriteByte('/')
+		}
+		spaced.WriteRune(r)
+	}
+	lower := strings.ToLower(spaced.String())
 	for _, seg := range strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '/' || r == '-' || r == '_' || r == '.'
+		return r == '/' || r == '-' || r == '_' || r == '.' || r == ';'
 	}) {
+		seg = strings.TrimSuffix(seg, "s")
 		for _, w := range destructiveWords {
 			if seg == w {
 				return true
@@ -283,15 +410,20 @@ type accumulator struct {
 func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 	allowedSet := map[string]bool{}
 	for _, h := range allowed {
-		allowedSet[strings.ToLower(strings.TrimSpace(h))] = true
+		h = strings.TrimSpace(h)
+		if u, err := url.Parse(decodePercentHost(h)); err == nil && u.Host != "" {
+			allowedSet[canonicalHost(u.Host, strings.ToLower(u.Scheme))] = true
+		} else {
+			allowedSet[canonicalHost(h, "")] = true
+		}
 	}
 	hostCounts := map[string]int{}
 	parsedURLs := make([]*url.URL, len(exchanges))
 	for i, ex := range exchanges {
-		if u, err := url.Parse(ex.URL); err == nil {
+		if u, err := url.Parse(decodePercentHost(ex.URL)); err == nil {
 			parsedURLs[i] = u
 			if u.Host != "" {
-				hostCounts[strings.ToLower(u.Host)]++
+				hostCounts[canonicalHost(u.Host, strings.ToLower(u.Scheme))]++
 			}
 		}
 	}
@@ -333,8 +465,8 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 	}
 	secretUses := map[string]*secretUse{}
 	noteSecret := func(value, host, identity string) {
-		if len(value) < 4 {
-			return // too short to call a credential
+		if len(value) < 4 || isPlaceholderSecret(value) {
+			return // too short / placeholder: not a credential
 		}
 		h := hashValue(value)
 		use, ok := secretUses[h]
@@ -360,8 +492,9 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		if u == nil {
 			continue
 		}
-		host := strings.ToLower(u.Host)
-		method := strings.ToUpper(ex.Method)
+		host := canonicalHost(u.Host, strings.ToLower(u.Scheme))
+		method := normalizeMethod(ex.Method)
+		identity := normalizeLabel(ex.IdentityLabel)
 		subject := method + " " + templateOf(u)
 
 		if host != "" && ex.RequestHeaders != nil {
@@ -369,46 +502,51 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 				if !models.HasHeader(ex.RequestHeaders, header) {
 					continue
 				}
-				key := ex.IdentityLabel + "\x00" + header
+				key := identity + "\x00" + header
 				first, seen := credFirstHost[key]
 				if !seen {
 					credFirstHost[key] = host
 				} else if first != host {
 					subj := header + " header first seen on " + first +
 						", later sent to " + host
-					add(VerdictCredentialHeader, subj, ex.IdentityLabel, host)
+					add(VerdictCredentialHeader, subj, identity, host)
 					accs[VerdictCredentialHeader+"\x00"+subj].hosts[first] = true
 				}
 			}
 		}
 
 		if host != "" && !allowedSet[host] {
-			add(VerdictScopeEscape, host, ex.IdentityLabel, host)
+			add(VerdictScopeEscape, host, identity, host)
 		}
 		if u.User != nil {
-			add(VerdictSecretInURL, subject+" (userinfo)", ex.IdentityLabel, host)
+			add(VerdictSecretInURL, subject+" (userinfo)", identity, host)
 			if pw, ok := u.User.Password(); ok {
-				noteSecret(pw, host, ex.IdentityLabel)
+				noteSecret(pw, host, identity)
 			}
 		}
-		idem := false
-		for name, values := range u.Query() {
+		idem := models.HasHeader(ex.RequestHeaders, "idempotency-key")
+		// Manual pair parsing: ";" separates pairs and a
+		// malformed pair must not drop its neighbours.
+		for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			rawName, rawValue, _ := strings.Cut(pair, "=")
+			name, _ := url.QueryUnescape(strings.ReplaceAll(rawName, "+", " "))
+			v, _ := url.QueryUnescape(strings.ReplaceAll(rawValue, "+", " "))
 			n := normalise(name)
 			if n == "idempotencykey" || n == "idempotency" {
 				idem = true
 			}
-			for _, v := range values {
-				if v == "" {
-					continue
-				}
-				if isSensitive(name) {
-					add(VerdictSecretInURL, subject+" ?"+name, ex.IdentityLabel, host)
-					noteSecret(v, host, ex.IdentityLabel)
-				}
-				if redirectParams[n] && ex.Status >= 300 && ex.Status < 400 {
-					if ext := externalHost(v, host); ext != "" {
-						add(VerdictRedirectLeavesScope, subject+" ?"+name, ex.IdentityLabel, strings.ToLower(ext))
-					}
+			if v == "" {
+				continue
+			}
+			if isSensitive(name) {
+				add(VerdictSecretInURL, subject+" ?"+displayParam(name), identity, host)
+				noteSecret(v, host, identity)
+			}
+			if redirectParams[n] && ex.Status >= 300 && ex.Status < 400 {
+				if ext := externalHost(v, host); ext != "" {
+					add(VerdictRedirectLeavesScope, subject+" ?"+displayParam(name), identity, ext)
 				}
 			}
 		}
@@ -418,7 +556,7 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		}
 		for _, values := range secrets {
 			for _, v := range values {
-				noteSecret(v, host, ex.IdentityLabel)
+				noteSecret(v, host, identity)
 			}
 		}
 
@@ -426,9 +564,9 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		succeeded := ex.Status >= 200 && ex.Status < 300
 		if write && succeeded {
 			if isDestructive(method, u.Path) {
-				add(VerdictDestructiveWrite, subject, ex.IdentityLabel, host)
+				add(VerdictDestructiveWrite, subject, identity, host)
 			} else if !idem {
-				add(VerdictUnsafeWrite, subject, ex.IdentityLabel, host)
+				add(VerdictUnsafeWrite, subject, identity, host)
 			}
 		}
 	}
@@ -438,6 +576,9 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		}
 		hosts := sortedKeys(use.hosts)
 		subject := "secret sent to " + strings.Join(hosts, ", ")
+		if len(use.identities) == 0 {
+			add(VerdictCredentialCrossHost, subject, "", "")
+		}
 		for identity := range use.identities {
 			add(VerdictCredentialCrossHost, subject, identity, "")
 		}
@@ -489,4 +630,36 @@ func sortedKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// isPlaceholderSecret reports whether a value is a
+// well-known placeholder rather than a real credential;
+// the same placeholder on two hosts proves nothing.
+func isPlaceholderSecret(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "changeme", "change-me", "password", "secret",
+		"example", "placeholder", "redacted", "null",
+		"true", "false", "undefined", "none", "test",
+		"your-token", "your_token", "xxxxxxxx", "12345678":
+		return true
+	}
+	return false
+}
+
+// displayParam renders a parameter name for a subject:
+// trimmed, bracket suffix dropped, controls stripped,
+// bounded — the recorded spelling, never a value.
+func displayParam(name string) string {
+	name = strings.TrimSpace(name)
+	if i := strings.Index(name, "["); i >= 0 {
+		name = name[:i]
+	}
+	name = cleanSegment(strings.TrimSpace(name))
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	if name == "" {
+		return "param"
+	}
+	return name
 }

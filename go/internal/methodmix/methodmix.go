@@ -116,6 +116,42 @@ func templateOf(rawURL string) string {
 	return "/" + strings.Join(segments, "/")
 }
 
+// validMethodToken reports whether method is a plausible
+// HTTP method token (RFC 9110 tchar, bounded length).
+func validMethodToken(method string) bool {
+	if len(method) == 0 || len(method) > 64 {
+		return false
+	}
+	for _, r := range method {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// effectivePort is the explicit port (leading zeros folded)
+// or the scheme default.
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		if trimmed := strings.TrimLeft(p, "0"); trimmed != "" {
+			return trimmed
+		}
+		return "0"
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
+}
+
 func stripControl(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -193,20 +229,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if template == "" {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(stripControl(ex.Method)))
-		if fields := strings.Fields(method); len(fields) > 0 {
-			method = fields[0]
-		}
-		if method == "" {
+		fields := strings.Fields(ex.Method)
+		if len(fields) == 0 {
 			continue
 		}
-		// Group per host: same path on two hosts is two
-		// surfaces, never one asymmetry.
-		host := ""
-		if parsed, err := url.Parse(ex.URL); err == nil {
-			host = strings.ToLower(parsed.Hostname())
+		method := strings.ToUpper(fields[0])
+		if !validMethodToken(method) {
+			// Not an HTTP method token (or absurdly long):
+			// whatever was stuffed into the field must not
+			// be inventoried or printed as a verb.
+			continue
 		}
-		groupKey := host + "\x00" + template
+		// Group per origin: same path on two hosts, schemes
+		// or ports is two surfaces, never one asymmetry. An
+		// explicit default port and a trailing dot are the
+		// same origin.
+		origin := ""
+		if parsed, err := url.Parse(ex.URL); err == nil {
+			origin = strings.ToLower(parsed.Scheme) + "://" +
+				strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".") +
+				":" + effectivePort(parsed)
+		}
+		groupKey := origin + "\x00" + template
 		byMethod, ok := templates[groupKey]
 		if !ok {
 			byMethod = map[string]*MethodStat{}
@@ -258,11 +302,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		out = append(out, entry)
 	}
 	severity := map[string]int{VerdictAsymmetry: 0, VerdictOpen: 1, VerdictRefused: 2}
+	// Entries from different origins can share verdict and
+	// template; the method signature breaks the tie so map
+	// iteration order never leaks into the output.
+	signature := func(e Entry) string {
+		parts := make([]string, len(e.Methods))
+		for i, m := range e.Methods {
+			parts[i] = fmt.Sprintf("%s/%d/%d/%d", m.Method, m.Hits, m.Successes, m.Refusals)
+		}
+		return strings.Join(parts, ",")
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if severity[out[i].Verdict] != severity[out[j].Verdict] {
 			return severity[out[i].Verdict] < severity[out[j].Verdict]
 		}
-		return out[i].Template < out[j].Template
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		return signature(out[i]) < signature(out[j])
 	})
 	return out
 }

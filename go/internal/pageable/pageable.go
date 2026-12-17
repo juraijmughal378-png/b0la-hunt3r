@@ -130,19 +130,27 @@ type Entry struct {
 
 // Detail explains the entry in one sentence, value-free.
 func (e Entry) Detail() string {
+	// Sanitised even for a manually built Entry: a label
+	// or param carrying a newline must not inject extra
+	// lines into a report (wave 58).
+	identities := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		identities[i] = normalizeLabel(id)
+	}
+	param := normalizeLabel(e.Param)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictLargePage:
 		return fmt.Sprintf("largest %s requested was %d records, served 2xx; %s",
-			e.Param, e.MaxPageSize, seen)
+			param, e.MaxPageSize, seen)
 	case VerdictDeepOffset:
 		if e.MaxOffset > 0 {
 			return fmt.Sprintf("deepest %s requested was %d, served 2xx; %s",
-				e.Param, e.MaxOffset, seen)
+				param, e.MaxOffset, seen)
 		}
 		return fmt.Sprintf("deepest %s requested was page %d, served 2xx; %s",
-			e.Param, e.MaxPage, seen)
+			param, e.MaxPage, seen)
 	case VerdictListUnpaged:
 		return fmt.Sprintf("served a list of up to %d items with no pagination parameter; %s",
 			e.MaxListItems, seen)
@@ -175,15 +183,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			byKey[k] = en
 		}
 		en.Hits++
-		if pageSize > en.MaxPageSize {
+		// Equal maxima keep the lexicographically smallest
+		// canonical parameter name, so reversed input
+		// yields the same Param/Detail (wave 58).
+		if pageSize > en.MaxPageSize ||
+			(pageSize == en.MaxPageSize && pageSize > 0 && param != "" && param < en.Param) {
 			en.MaxPageSize = pageSize
 			en.Param = param
 		}
-		if offset > en.MaxOffset {
+		if offset > en.MaxOffset ||
+			(offset == en.MaxOffset && offset > 0 && param != "" && param < en.Param) {
 			en.MaxOffset = offset
 			en.Param = param
 		}
-		if page > en.MaxPage {
+		if page > en.MaxPage ||
+			(page == en.MaxPage && page > 0 && en.MaxOffset == 0 && param != "" && param < en.Param) {
 			en.MaxPage = page
 			if en.MaxOffset == 0 {
 				en.Param = param
@@ -204,8 +218,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if param != "" && en.Param == "" {
 			en.Param = param
 		}
-		if !contains(en.Identities, e.IdentityLabel) {
-			en.Identities = append(en.Identities, e.IdentityLabel)
+		if label := normalizeLabel(e.IdentityLabel); !contains(en.Identities, label) {
+			en.Identities = append(en.Identities, label)
 		}
 		if !containsInt(en.Statuses, e.Status) {
 			en.Statuses = append(en.Statuses, e.Status)
@@ -216,7 +230,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if e.Status < 200 || e.Status > 299 {
 			continue
 		}
-		if strings.ToUpper(e.Method) != "GET" {
+		method := normalizeMethod(e.Method)
+		if method != "GET" {
 			continue
 		}
 		u, err := url.Parse(e.URL)
@@ -229,30 +244,36 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		offset, offsetParam := largestIntParam(q, offsetParams)
 		page, pageNumParam := largestIntParam(q, pageParams)
 		hasPaging := pageSize >= 0 || offset >= 0 || page >= 0
-		for key := range q {
+		for key, values := range q {
 			switch strings.ToLower(key) {
 			case "cursor", "after", "before", "next_cursor", "nextcursor", "starting_after", "ending_before":
-				hasPaging = true
+				// An empty/whitespace cursor is a client
+				// placeholder, not paging (wave 58).
+				for _, v := range values {
+					if strings.TrimSpace(v) != "" {
+						hasPaging = true
+					}
+				}
 			}
 		}
 
 		if pageSize >= largePageSize {
-			add(strings.ToUpper(e.Method), template, VerdictLargePage, pageParam, pageSize, 0, 0, 0, 0, e)
+			add(method, template, VerdictLargePage, pageParam, pageSize, 0, 0, 0, 0, e)
 		}
 		if offset >= deepOffset || page >= deepPageNumber {
 			param := offsetParam
 			if offset < deepOffset {
 				param = pageNumParam
 			}
-			add(strings.ToUpper(e.Method), template, VerdictDeepOffset, param, 0, offset, page, 0, 0, e)
+			add(method, template, VerdictDeepOffset, param, 0, offset, page, 0, 0, e)
 		}
 		if !hasPaging {
 			bodyBytes := len(e.ResponseBody)
 			if bodyBytes >= largeBodyBytes {
-				add(strings.ToUpper(e.Method), template, VerdictLargeBody, "", 0, 0, 0, bodyBytes, 0, e)
+				add(method, template, VerdictLargeBody, "", 0, 0, 0, bodyBytes, 0, e)
 			}
 			if n := listLength(e.ResponseBody); n >= minListItems {
-				add(strings.ToUpper(e.Method), template, VerdictListUnpaged, "", 0, 0, 0, bodyBytes, n, e)
+				add(method, template, VerdictListUnpaged, "", 0, 0, 0, bodyBytes, n, e)
 			}
 		}
 	}
@@ -281,7 +302,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 // templateOf collapses ID-shaped segments of a URL path
 // to {id} and folds token-shaped segments, so one entry
-// covers every object of a list endpoint.
+// covers every object of a list endpoint. Matrix
+// parameters (;jsessionid=...), name=value segments and
+// name:secret segments keep only the name half: session
+// and credential values never reach a template, and
+// spellings differing only in those values aggregate
+// (wave 58).
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -292,13 +318,118 @@ func templateOf(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
-		}
+		segments = append(segments, templateSegments(seg)...)
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+// templateSegments canonicalises one raw path segment,
+// which may decode (possibly repeatedly, for
+// double-encoded spellings) into several segments.
+func templateSegments(seg string) []string {
+	// parsed.Path is already decoded once; keep decoding
+	// while an encoded separator (; = : / \) remains, so
+	// %253Bjsessionid%253D... cannot smuggle a matrix
+	// parameter past the strip below. Bounded passes;
+	// each successful decode shrinks the segment.
+	for i := 0; i < 4 && hasEncodedSeparator(seg); i++ {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || decoded == seg {
+			break
+		}
+		seg = decoded
+	}
+	var out []string
+	for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if folded := foldSegment(part); folded != "" {
+			out = append(out, folded)
+		}
+	}
+	return out
+}
+
+func hasEncodedSeparator(seg string) bool {
+	lower := strings.ToLower(seg)
+	for _, enc := range []string{"%3b", "%3d", "%3a", "%2f", "%5c"} {
+		if strings.Contains(lower, enc) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldSegment renders one segment for a template: IDs to
+// {id}, tokens to {redacted}, and value-bearing shapes
+// (matrix, name=value, sensitive name:value) to the name
+// half only. A benign colon route word (status:active)
+// is kept whole.
+func foldSegment(seg string) string {
+	// Strip value-bearing suffixes before folding: the
+	// shared folder now folds a whole matrix segment to
+	// {id}, which would split aggregation across session
+	// spellings (wave-63 models change, integration fix
+	// 2026-12-17). The name half still folds below.
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = seg[:i]
+	}
+	if i := strings.Index(seg, "="); i >= 0 {
+		seg = seg[:i]
+	}
+	if i := strings.Index(seg, ":"); i > 0 && !strings.HasPrefix(seg, "[") &&
+		colonValueSensitive(seg[:i], seg[i+1:]) {
+		seg = seg[:i]
+	}
+	if seg == "" {
+		return ""
+	}
+	if isIDShaped(seg) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// colonValueSensitive reports whether the value half of a
+// name:value segment looks like a credential/identifier
+// rather than a route word: a sensitive name, a digit, or
+// a token/opaque shape in the value.
+func colonValueSensitive(name, value string) bool {
+	switch strings.ToLower(name) {
+	case "user", "username", "token", "session", "password",
+		"passwd", "secret", "auth", "key", "api-key", "apikey":
+		return true
+	}
+	if strings.ContainsAny(value, "0123456789") {
+		return true
+	}
+	return models.FoldPathSegment(value) != value
+}
+
+// normalizeLabel strips control characters (detail-line
+// injection) and surrounding padding from an identity
+// label so padding variants aggregate together.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it, so padded
+// spellings aggregate and cannot inject detail lines.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }
 
 // isIDShaped reports whether a segment looks like an
@@ -345,8 +476,12 @@ func largestIntParam(q url.Values, names map[string]bool) (int, string) {
 			if n < 0 {
 				continue
 			}
-			if n > best {
-				best, bestName = n, key
+			// Canonical lowercase name; equal values keep
+			// the smallest name so the result does not
+			// depend on spelling or order (wave 58).
+			if name := strings.ToLower(key); n > best ||
+				(n == best && bestName != "" && name < bestName) {
+				best, bestName = n, name
 			}
 		}
 	}

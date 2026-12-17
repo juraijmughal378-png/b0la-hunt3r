@@ -166,7 +166,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		label := strings.TrimSpace(ex.IdentityLabel)
+		label := normalizeLabel(ex.IdentityLabel)
 		if label != "" {
 			agg.identities[label] = true
 		}
@@ -177,17 +177,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
-		parsed, err := url.Parse(ex.URL)
+		parsed, err := url.Parse(decodePercentHost(ex.URL))
 		if err != nil {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
+		// Method token characters only: whitespace and
+		// punctuation drop (no detail injection), but
+		// digits survive so OPTIONS2 stays OPTIONS2 and
+		// never poses as a preflight.
+		method := strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-' {
 				return r
 			}
 			return -1
-		}, method)
+		}, ex.Method)
+		method = strings.ToUpper(method)
 		if method == "" {
 			continue
 		}
@@ -271,6 +276,7 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 		return false
 	}
 	body := strings.NewReplacer(`\/`, "/", "&amp;", "&").Replace(ex.ResponseBody)
+	body = decodeUnicodeEscapes(body)
 	for _, value := range originValues(parsed, ex.RequestBody) {
 		value = strings.TrimSpace(value)
 		if !meaningfulOrigin(value) {
@@ -290,7 +296,9 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 // string values only) and as form-encoded otherwise.
 func originValues(parsed *url.URL, requestBody string) []string {
 	values := []string{}
-	if query, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+	// ParseQuery returns the pairs it could parse even
+	// when one pair is malformed; keep them.
+	if query, _ := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); query != nil {
 		for name, vals := range query {
 			if isOriginParam(name) {
 				values = append(values, vals...)
@@ -308,7 +316,7 @@ func originValues(parsed *url.URL, requestBody string) []string {
 			return values
 		}
 	}
-	if form, err := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); err == nil {
+	if form, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); form != nil {
 		for name, vals := range form {
 			if isOriginParam(name) {
 				values = append(values, vals...)
@@ -377,13 +385,26 @@ func endpointTemplate(parsed *url.URL) string {
 		return path
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +
-		normaliseHost(parsed.Host) + path
+		normaliseHost(parsed.Scheme, parsed.Host) + path
 }
 
-func normaliseHost(host string) string {
+// normaliseHost lowercases the host and drops the
+// scheme's default port (only that scheme's), including
+// bracketed IPv6 spellings.
+func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
+	defaultPort := ""
+	switch strings.ToLower(scheme) {
+	case "http", "ws":
+		defaultPort = "80"
+	case "https", "wss":
+		defaultPort = "443"
+	}
+	if defaultPort != "" {
+		if strings.HasSuffix(host, "]:"+defaultPort) {
+			host = host[:len(host)-len(defaultPort)-1]
+		} else if i := strings.LastIndex(host, ":"); i >= 0 &&
+			!strings.Contains(host[i:], "]") && host[i+1:] == defaultPort {
 			host = host[:i]
 		}
 	}
@@ -430,8 +451,13 @@ func meaningfulOrigin(value string) bool {
 	if len(value) < 4 {
 		return false
 	}
-	if strings.Contains(value, "://") {
-		return true
+	if i := strings.Index(value, "://"); i >= 0 {
+		host := value[i+3:]
+		if j := strings.IndexAny(host, "/?#"); j >= 0 {
+			host = host[:j]
+		}
+		return host == "localhost" || strings.Contains(host, ".") ||
+			strings.HasPrefix(host, "[")
 	}
 	return strings.Contains(value, ".") && !strings.ContainsAny(value, " \t")
 }
@@ -474,4 +500,80 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+var unicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
+// decodeUnicodeEscapes decodes \uXXXX escapes for ASCII
+// characters so a JSON-escaped reflection still counts.
+func decodeUnicodeEscapes(body string) string {
+	if !strings.Contains(body, `\u`) {
+		return body
+	}
+	return unicodeEscapeRe.ReplaceAllStringFunc(body, func(m string) string {
+		n, err := strconv.ParseUint(m[2:], 16, 32)
+		if err != nil || n >= 0x80 {
+			return m
+		}
+		return string(rune(n))
+	})
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// decodePercentHost percent-decodes plain host
+// characters in the authority of a raw URL, as browsers
+// do; Go's url.Parse rejects percent-encoded hosts
+// outright, which would drop the exchange entirely.
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
 }

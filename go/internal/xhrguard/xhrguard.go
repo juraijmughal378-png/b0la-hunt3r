@@ -22,12 +22,15 @@
 //     target — the ordinary shape.
 //
 // Literal method/URL arguments only. withCredentials is
-// matched by receiver name anywhere in the same body, so
-// a reused variable name can attribute the flag to more
-// than one open() — one reason these are signals, not
-// findings. A bare new XMLHttpRequest() with no literal
-// open() is not inventoried. Target categories and the
-// method are recorded; target URLs and hosts never are.
+// matched by receiver chain (obj.xhr, a simple alias of
+// it) anywhere in the same snippet, so a reused variable
+// name can attribute the flag to more than one open() —
+// one reason these are signals, not findings. A bare
+// new XMLHttpRequest() with no literal open() is not
+// inventoried; an anonymous call-result receiver is
+// inventoried but never credentialed. Target categories
+// and the method are recorded; target URLs and hosts
+// never are.
 package xhrguard
 
 import (
@@ -35,6 +38,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -66,21 +70,28 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if id = normalizeIdentity(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	method := normalizeMethod(e.Method)
+	template := cleanDetailField(e.Template)
+	shapes := cleanDetailField(strings.Join(e.Shapes, ", "))
 	switch e.Verdict {
 	case VerdictCredentialedCrossOrigin:
 		return fmt.Sprintf("%s %s opens an XMLHttpRequest to a literal cross-origin target with withCredentials=true (%s) — the request fires with the user's cookies to another host; signal only: a first-party API subdomain looks like this; fix if confirmed: scope credentials to origins that need them and require CSRF tokens on state-changing calls; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
 	case VerdictHTTPDowngrade:
 		return fmt.Sprintf("%s %s is an https page opening an XMLHttpRequest to a literal http target (%s) — the exchange downgrades to cleartext; fix if confirmed: open the https target; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
 	case VerdictCrossOrigin:
 		return fmt.Sprintf("%s %s opens an XMLHttpRequest to a literal cross-origin target (%s) — inventoried beside the same-origin shapes; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s opens an XMLHttpRequest to a literal same-origin target (%s) — the ordinary shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
 	}
 }
 
@@ -103,17 +114,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, ".open")) {
+		// Cheap prefilter that cannot hide an executed
+		// spelling: a literal method/URL argument needs a
+		// quote or backtick, and the spellings without one
+		// (entity- or escape-spelled member names in a
+		// handler) carry "op", a \u/\x escape or an entity
+		// reference. Bracket concatenation ("o"+"p"+"e"+"n")
+		// carries quotes but no "op".
+		if !strings.ContainsAny(body, "\"'`") &&
+			!strings.Contains(body, "op") &&
+			!strings.Contains(body, `\u`) &&
+			!strings.Contains(body, `\x`) &&
+			!strings.Contains(body, "&#") {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(decodePercentHost(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
+		method := normalizeMethod(ex.Method)
+		identity := normalizeIdentity(ex.IdentityLabel)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -126,7 +148,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			if identity != "" {
+				g.identities[identity] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -157,9 +181,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+const chainPat = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*`
+
 var (
-	xhrOpenRe         = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*open\s*\(`)
-	withCredentialsRe = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*withCredentials\s*=\s*true\b`)
+	// A receiver is a dotted chain (obj.xhr), a
+	// parenthesised chain ((x)), or an anonymous
+	// call/index result (getXHR(), arr[0]) whose
+	// withCredentials cannot be named.
+	xhrOpenRe = regexp.MustCompile(
+		`(?:\(\s*(` + chainPat + `)\s*\)|(` + chainPat + `)|([)\]](?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*))\s*\.\s*open\s*\(`)
+	xhrOpenCallRe = regexp.MustCompile(
+		`(` + chainPat + `)\s*\.\s*open\s*\.\s*(call|apply)\s*\(\s*(` + chainPat + `)?\s*,`)
+	withCredentialsRe = regexp.MustCompile(
+		`(?:\(\s*(` + chainPat + `)\s*\)|(` + chainPat + `))\s*\.\s*withCredentials\s*=\s*`)
+	aliasRe = regexp.MustCompile(
+		`(?:^|[^A-Za-z0-9_$.])(?:var\s+|let\s+|const\s+)?` +
+			`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(` + chainPat + `)\s*\)?\s*(?:[;,)\]}]|$)`)
+	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 )
 
 // httpMethods bounds open() to HTTP method literals, so
@@ -169,59 +207,370 @@ var httpMethods = map[string]bool{
 	"DELETE": true, "HEAD": true, "OPTIONS": true,
 }
 
-// scan inventories one body. add records one hit.
+// scan inventories one body. add records one hit. Only
+// executable code is scanned (lex.go): calls quoted in
+// comments/strings/regexes/prose are inert, while bracket
+// access, optional chaining, escaped identifiers and
+// literal concatenation are the same call.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	credentialed := map[string]bool{}
-	for _, m := range withCredentialsRe.FindAllStringSubmatch(body, -1) {
-		credentialed[m[1]] = true
+	for _, snippet := range extractJS(body) {
+		code, literals := lexJS(snippet)
+		aliases := receiverAliases(code)
+		credentialed := credentialedReceivers(code, literals, aliases)
+		record := func(receiver string, pos int, apply bool) {
+			if apply {
+				pos = skipSpace(code, pos)
+				if pos >= len(code) || code[pos] != '[' {
+					return
+				}
+				pos++
+			}
+			method, end, ok := literalExpr(code, literals, pos)
+			if !ok || !httpMethods[strings.ToUpper(method)] {
+				return
+			}
+			end = skipSpace(code, end)
+			if end >= len(code) || code[end] != ',' {
+				return
+			}
+			literal, end, ok := literalExpr(code, literals, end+1)
+			if !ok {
+				return
+			}
+			// A literal glued to a dynamic part ("https://h/"
+			// + path) is not a literal target.
+			end = skipSpace(code, end)
+			if apply {
+				if end >= len(code) || code[end] != ']' {
+					return
+				}
+				end = skipSpace(code, end+1)
+			}
+			if end < len(code) && code[end] != ',' && code[end] != ')' {
+				return
+			}
+			target := targetKind(page, literal)
+			if target == "script-scheme" || target == "data-scheme" ||
+				target == "other-scheme" || target == "unparseable" {
+				return
+			}
+			shape := "open:" + strings.ToUpper(method) + ":" + target
+			if credentialed[receiver] {
+				shape += ":withCredentials"
+			}
+			loud := false
+			if target == "http-downgrade" {
+				add(VerdictHTTPDowngrade, true, shape)
+				loud = true
+			}
+			if credentialed[receiver] &&
+				(target == "cross-origin" || target == "http-downgrade") {
+				add(VerdictCredentialedCrossOrigin, true, shape)
+				loud = true
+			}
+			if loud {
+				return
+			}
+			if target == "cross-origin" {
+				add(VerdictCrossOrigin, false, shape)
+			} else {
+				add(VerdictSameOrigin, false, shape)
+			}
+		}
+		for _, m := range xhrOpenRe.FindAllStringSubmatchIndex(code, -1) {
+			receiver, ok := receiverOf(code, m, aliases)
+			if !ok {
+				continue
+			}
+			record(receiver, m[1], false)
+		}
+		for _, m := range xhrOpenCallRe.FindAllStringSubmatchIndex(code, -1) {
+			if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
+				continue
+			}
+			// The thisArg, when a plain chain, is the
+			// receiver whose credentials ride along.
+			receiver := code[m[2]:m[3]]
+			if m[6] >= 0 {
+				receiver = code[m[6]:m[7]]
+			}
+			receiver = resolveReceiver(receiver, aliases)
+			if isPopupReceiver(receiver) {
+				continue
+			}
+			record(receiver, m[1], code[m[4]:m[5]] == "apply")
+		}
 	}
-	for _, m := range xhrOpenRe.FindAllStringSubmatchIndex(body, -1) {
-		receiver := body[m[2]:m[3]]
-		if receiver == "window" || receiver == "document" ||
-			receiver == "self" || receiver == "globalThis" {
-			continue // window.open is a popup, not XHR
+}
+
+// receiverOf resolves an xhrOpenRe match to its canonical
+// receiver chain ("" for an anonymous call/index result),
+// or reports the match is a popup open() or the suffix of
+// a longer expression.
+func receiverOf(code string, m []int, aliases map[string]string) (string, bool) {
+	switch {
+	case m[6] >= 0:
+		return "", true // getXHR().open / arr[0].open
+	case m[2] >= 0:
+		// Parenthesised chain: foo(x).open is a call
+		// result, not the parenthesised x.
+		if m[0] > 0 && (isIdentByte(code[m[0]-1]) ||
+			code[m[0]-1] == '.' || code[m[0]-1] == ')' ||
+			code[m[0]-1] == ']') {
+			return "", true
 		}
-		method, end, ok := parseLiteral(body, m[1])
-		if !ok || !httpMethods[strings.ToUpper(method)] {
-			continue
+		receiver := resolveReceiver(code[m[2]:m[3]], aliases)
+		return receiver, !isPopupReceiver(receiver)
+	default:
+		if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
+			return "", false // suffix of a longer expression
 		}
-		rest := body[end:]
-		comma := strings.Index(rest, ",")
-		if comma < 0 || strings.TrimSpace(rest[:comma]) != "" {
-			continue
+		receiver := resolveReceiver(code[m[4]:m[5]], aliases)
+		return receiver, !isPopupReceiver(receiver)
+	}
+}
+
+// isPopupReceiver reports whether open() on this chain is
+// a window/document popup shape, not XHR: the last segment
+// names a window or document however it was reached
+// (window.document, frame.contentWindow, an alias of
+// window). window.xhr is an XHR held on the window.
+func isPopupReceiver(receiver string) bool {
+	last := receiver
+	if i := strings.LastIndex(receiver, "."); i >= 0 {
+		last = receiver[i+1:]
+	}
+	switch last {
+	case "window", "document", "self", "globalThis",
+		"contentWindow", "parent", "top", "opener", "frames":
+		return true
+	}
+	return false
+}
+
+// receiverAliases collects simple receiver aliases
+// (const y = x, let y = obj.xhr) by name, last assignment
+// winning, so a flag set through one name credentials a
+// call through the other. Scope is not modelled, as with
+// the receiver-name matching itself.
+func receiverAliases(code string) map[string]string {
+	aliases := map[string]string{}
+	for _, m := range aliasRe.FindAllStringSubmatch(code, -1) {
+		if target := normalizeChain(m[2]); target != m[1] {
+			aliases[m[1]] = target
 		}
-		literal, _, ok := parseLiteral(body, end+comma+1)
+	}
+	return aliases
+}
+
+// resolveReceiver canonicalises a receiver chain: spaces
+// dropped, and an aliased head segment expanded through
+// the alias map (cycle-guarded).
+func resolveReceiver(chain string, aliases map[string]string) string {
+	chain = normalizeChain(chain)
+	// The step cap bounds a pathological alias chain
+	// (a1=a2, a2=a3, ... with many calls) to linear work.
+	for seen, steps := map[string]bool{}, 0; !seen[chain] && steps < 64; steps++ {
+		seen[chain] = true
+		head, rest := chain, ""
+		if i := strings.Index(chain, "."); i >= 0 {
+			head, rest = chain[:i], chain[i:]
+		}
+		target, ok := aliases[head]
 		if !ok {
+			return chain
+		}
+		chain = target + rest
+	}
+	return chain
+}
+
+func normalizeChain(chain string) string {
+	return strings.NewReplacer(" ", "", "\t", "", "\n", "",
+		"\r", "", "\f", "", "\v", "").Replace(chain)
+}
+
+// credentialedReceivers judges withCredentials by its
+// last simple assignment per receiver name: a later
+// false/0/""/unknown value clears an earlier true, and a
+// compound expression is not a plain true.
+func credentialedReceivers(code string, literals []string, aliases map[string]string) map[string]bool {
+	credentialed := map[string]bool{}
+	for _, m := range withCredentialsRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
 			continue
 		}
-		target := targetKind(page, literal)
-		if target == "script-scheme" || target == "data-scheme" ||
-			target == "other-scheme" || target == "unparseable" {
-			continue
+		if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+			continue // == / === / => is not an assignment
 		}
-		shape := "open:" + strings.ToUpper(method) + ":" + target
-		if credentialed[receiver] {
-			shape += ":withCredentials"
+		chain := ""
+		if m[2] >= 0 && m[0] > 0 && (isIdentByte(code[m[0]-1]) ||
+			code[m[0]-1] == '.' || code[m[0]-1] == ')' ||
+			code[m[0]-1] == ']') {
+			continue // foo(x).withCredentials is not x's flag
 		}
-		loud := false
-		if target == "http-downgrade" {
-			add(VerdictHTTPDowngrade, true, shape)
-			loud = true
-		}
-		if credentialed[receiver] &&
-			(target == "cross-origin" || target == "http-downgrade") {
-			add(VerdictCredentialedCrossOrigin, true, shape)
-			loud = true
-		}
-		if loud {
-			continue
-		}
-		if target == "cross-origin" {
-			add(VerdictCrossOrigin, false, shape)
+		if m[2] >= 0 {
+			chain = code[m[2]:m[3]]
 		} else {
-			add(VerdictSameOrigin, false, shape)
+			chain = code[m[4]:m[5]]
+		}
+		credentialed[resolveReceiver(chain, aliases)] =
+			simpleTruthy(code, literals, m[1])
+	}
+	return credentialed
+}
+
+// simpleTruthy reports whether the expression at i is a
+// single truthy literal (true, !0, !!true, (true), a
+// non-zero number, a non-empty string) followed by a
+// statement terminator.
+func simpleTruthy(code string, literals []string, i int) bool {
+	negations := 0
+	for i < len(code) && code[i] == '!' {
+		negations++
+		i = skipSpace(code, i+1)
+	}
+	parens := 0
+	for i < len(code) && code[i] == '(' {
+		parens++
+		i = skipSpace(code, i+1)
+	}
+	truthy, n := simpleLiteral(code, literals, i)
+	if n == 0 {
+		return false
+	}
+	end := skipSpace(code, i+n)
+	for ; parens > 0; parens-- {
+		if end >= len(code) || code[end] != ')' {
+			return false
+		}
+		end = skipSpace(code, end+1)
+	}
+	if end < len(code) && !strings.ContainsRune(";,)]}", rune(code[end])) {
+		return false // compound expression: not a plain value
+	}
+	if negations%2 == 1 {
+		return !truthy
+	}
+	return truthy
+}
+
+// simpleLiteral reads one literal at i, returning its
+// truthiness and bytes consumed (0 if not a literal).
+func simpleLiteral(code string, literals []string, i int) (bool, int) {
+	rest := code[i:]
+	if m := placeholderRe.FindStringSubmatch(rest); m != nil {
+		return literalValue(literals, m[1]) != "", len(m[0])
+	}
+	for _, kw := range []struct {
+		word   string
+		truthy bool
+	}{
+		{"true", true}, {"false", false},
+		{"null", false}, {"undefined", false},
+	} {
+		if strings.HasPrefix(rest, kw.word) &&
+			(len(rest) == len(kw.word) || !isIdentByte(rest[len(kw.word)])) {
+			return kw.truthy, len(kw.word)
 		}
 	}
+	// Numeric literal (decimal, hex, binary, octal,
+	// exponent, BigInt suffix): truthy iff non-zero.
+	j := 0
+	for j < len(rest) && (isASCIIAlnum(rest[j]) || rest[j] == '.' ||
+		rest[j] == '_' ||
+		(rest[j] == '+' || rest[j] == '-') && j > 0 &&
+			(rest[j-1] == 'e' || rest[j-1] == 'E')) {
+		j++
+	}
+	if j > 0 && (rest[0] >= '0' && rest[0] <= '9' || rest[0] == '.') {
+		token := strings.ReplaceAll(rest[:j], "_", "")
+		token = strings.TrimSuffix(token, "n")
+		for prefix, base := range map[string]int{
+			"0x": 16, "0X": 16, "0b": 2, "0B": 2, "0o": 8, "0O": 8,
+		} {
+			if strings.HasPrefix(token, prefix) {
+				n, err := strconv.ParseUint(token[2:], base, 64)
+				if err != nil {
+					return false, 0
+				}
+				return n != 0, j
+			}
+		}
+		f, err := strconv.ParseFloat(token, 64)
+		if err != nil {
+			return false, 0
+		}
+		return f != 0, j
+	}
+	return false, 0
+}
+
+// literalExpr reads a string literal or a concatenation
+// of string literals at or after i in lexed code.
+// Parenthesised pieces (("GET"), "GE"+("T")) are the
+// same literal to a browser.
+func literalExpr(code string, literals []string, i int) (string, int, bool) {
+	return literalExprDepth(code, literals, i, 0)
+}
+
+func literalExprDepth(code string, literals []string, i, depth int) (string, int, bool) {
+	if depth > 8 {
+		return "", i, false
+	}
+	i = skipSpace(code, i)
+	var b strings.Builder
+	for {
+		i = skipSpace(code, i)
+		if i < len(code) && code[i] == '(' {
+			inner, end, ok := literalExprDepth(code, literals, i+1, depth+1)
+			if !ok {
+				return "", i, false
+			}
+			end = skipSpace(code, end)
+			if end >= len(code) || code[end] != ')' {
+				return "", i, false
+			}
+			b.WriteString(inner)
+			i = end + 1
+		} else {
+			m := placeholderRe.FindStringSubmatch(code[i:])
+			if m == nil {
+				return "", i, false
+			}
+			b.WriteString(literalValue(literals, m[1]))
+			i += len(m[0])
+		}
+		i = skipSpace(code, i)
+		if i < len(code) && code[i] == '+' {
+			next := skipSpace(code, i+1)
+			if next < len(code) && (code[next] == '(' ||
+				placeholderRe.MatchString(code[next:])) {
+				i = next
+				continue
+			}
+		}
+		if placeholderRe.MatchString(code[i:]) {
+			// Adjacent placeholder: a template literal
+			// whose interpolation was itself a literal
+			// (`GE${'T'}`) lexes to adjacent pieces.
+			continue
+		}
+		return b.String(), i, true
+	}
+}
+
+func skipSpace(code string, i int) int {
+	for i < len(code) && (code[i] == ' ' || code[i] == '\t' ||
+		code[i] == '\n' || code[i] == '\r' || code[i] == '\f' || code[i] == '\v') {
+		i++
+	}
+	return i
+}
+
+func isIdentByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '_' || c == '$' || c >= 0x80
 }
 
 // targetKind classifies a literal target against the
@@ -230,8 +579,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // (a scheme-only difference is the downgrade shape);
 // default ports are normalised away.
 func targetKind(page *url.URL, literal string) string {
-	cleaned := strings.NewReplacer("\t", "", "\r", "", "\n", "").
-		Replace(strings.TrimSpace(literal))
+	cleaned := cleanURLRef(literal)
 	lower := strings.ToLower(cleaned)
 	for _, scheme := range []string{"javascript:", "vbscript:"} {
 		if strings.HasPrefix(lower, scheme) {
@@ -250,28 +598,42 @@ func targetKind(page *url.URL, literal string) string {
 		return "other-scheme"
 	}
 	resolved := page.ResolveReference(ref)
+	// An http loopback target is potentially trustworthy:
+	// browsers exempt it from mixed-content blocking and
+	// it never crosses the network, so it is not a
+	// cleartext downgrade. Credentialed cross-host
+	// loopback is still judged cross-origin below.
+	loopback := isLoopbackHost(canonicalHostname(resolved.Hostname()))
 	if strings.EqualFold(page.Scheme, "https") &&
-		strings.EqualFold(resolved.Scheme, "http") {
+		strings.EqualFold(resolved.Scheme, "http") && !loopback {
 		return "http-downgrade"
 	}
 	if !strings.EqualFold(originHost(page), originHost(resolved)) {
 		return "cross-origin"
 	}
-	if !strings.EqualFold(page.Scheme, resolved.Scheme) {
+	if !strings.EqualFold(page.Scheme, resolved.Scheme) && !loopback {
 		return "cross-origin"
 	}
 	return "same-origin"
 }
 
-// originHost is the lower-cased host with a default port
-// stripped, so app.test and app.test:443 compare equal.
+// originHost is the canonical host with a default port
+// stripped, so app.test, app.test:0443, APP.example.test.
+// and 127.1 (for 127.0.0.1) compare equal.
 func originHost(u *url.URL) string {
-	host := strings.ToLower(u.Host)
-	if (strings.EqualFold(u.Scheme, "https") && strings.HasSuffix(host, ":443")) ||
-		(strings.EqualFold(u.Scheme, "http") && strings.HasSuffix(host, ":80")) {
-		host = host[:strings.LastIndex(host, ":")]
+	host := canonicalHostname(u.Hostname())
+	port := u.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+		}
 	}
-	return host
+	if port == "" ||
+		(strings.EqualFold(u.Scheme, "https") && port == "443") ||
+		(strings.EqualFold(u.Scheme, "http") && port == "80") {
+		return host
+	}
+	return host + ":" + port
 }
 
 // parseLiteral reads a JS string literal at or after i
@@ -381,7 +743,14 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if strings.ContainsFunc(seg, func(r rune) bool {
+			return r < 0x20 || r == 0x7f
+		}) {
+			// A control-bearing segment (a %0A in the
+			// recorded path) must not inject lines
+			// into the template or Detail.
+			parts = append(parts, "{id}")
+		} else if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
@@ -419,6 +788,58 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return s != ""
+}
+
+// normalizeIdentity folds an identity label for grouping
+// and display: padding trimmed, internal whitespace and
+// commas collapsed, so " alice " groups with "alice", an
+// empty label lists nothing, and a newline/comma in a
+// label cannot inject a Detail line or a fake identity.
+func normalizeIdentity(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == ',' || r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
+// normalizeMethod folds an exchange method to one token:
+// upper-cased, padding and any non-token character (a
+// newline above all) read as '-', empty as "-".
+func normalizeMethod(method string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r - 'a' + 'A'
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+			return r
+		default:
+			return '-'
+		}
+	}, strings.TrimSpace(method))
+	cleaned = strings.Trim(cleaned, "-")
+	for strings.Contains(cleaned, "--") {
+		cleaned = strings.ReplaceAll(cleaned, "--", "-")
+	}
+	if cleaned == "" {
+		return "-"
+	}
+	return cleaned
+}
+
+// cleanDetailField collapses control characters and
+// whitespace runs so a rendered field stays on one line.
+func cleanDetailField(s string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(cleaned), " ")
 }
 
 func sortedKeys(m map[string]bool) []string {

@@ -14,28 +14,56 @@
 //
 // The discipline is the project's usual one, in both directions:
 //
-//   - Masking is by NAME for bookkeeping/session fields (the same
-//     volatile-key rule ownership's core projection uses, plus
-//     sessionvalues' session-field names) and by SHAPE for string
+//   - Masking is by NAME for bookkeeping/session/secret fields
+//     (the same volatile-key rule ownership's core projection
+//     uses, plus sessionvalues' session-field names and a
+//     conservative secret-field list: password, api_key,
+//     access_token, authorization, …) and by SHAPE for string
 //     values (ISO-8601 timestamps, JWTs, epoch strings, long hex
 //     tokens) — but shape masking never applies under an
 //     ID-shaped key: object identifiers are the signal this tool
 //     exists to compare, and two different IDs must stay
-//     different after normalisation. UUIDs are NOT shape-masked
-//     in JSON at all: a UUID is the canonical unguessable object
-//     ID (see idanalysis), so in structured bodies it is treated
-//     as an identifier wherever it appears; a per-request UUID
-//     an API embeds (request_id and friends) shows up as one
-//     named difference, which is honest noise next to the risk
-//     of masking a foreign object's ID into equality. In free
-//     text, where UUIDs are overwhelmingly trace IDs in log and
-//     error lines, they are masked.
+//     different after normalisation. ID-shaped wins over
+//     session/secret naming too (csrf_id is an identifier), with
+//     one exception: session_id is a credential, not a mere
+//     identifier, so it is masked as a secret. UUIDs are NOT
+//     shape-masked in JSON at all: a UUID is the canonical
+//     unguessable object ID (see idanalysis), so in structured
+//     bodies it is treated as an identifier wherever it appears;
+//     a per-request UUID an API embeds (request_id and friends)
+//     shows up as one named difference, which is honest noise
+//     next to the risk of masking a foreign object's ID into
+//     equality. In free text, where UUIDs are overwhelmingly
+//     trace IDs in log and error lines, they are masked.
+//   - Field-name matching is spelling-tolerant (wave 63):
+//     padding, kebab/dot/space separators, camelCase, fullwidth
+//     and zero-width characters do not change a field's class,
+//     so "owner-id", " owner_id " and "iD" are ID keys and
+//     "view-count" is a counter. Lookalikes stay content:
+//     "account", "discount" and "format" are not counters or
+//     timestamps, "secret_question" and "token_type" are not
+//     secrets.
+//   - Masking erases a rotating VALUE, never a state: null,
+//     bool and empty-string values under a volatile/session/
+//     secret key are preserved, so {"deleted_at":null} never
+//     compares equal to a soft-deleted object and an absent
+//     CSRF token never equals a present one. Containers under
+//     a volatile key are recursed into (a "likes" array of
+//     users is content, not a counter); containers under a
+//     session/secret key keep masking their scalar leaves.
+//     A canary marker under any masked key is preserved as
+//     the marker alone — proof material is never masked away,
+//     and nothing around it leaks.
 //   - Equality is exact after masking. There is deliberately no
 //     subset or similarity mode: a response that merely carries
 //     LESS (a server stripping a private field for a non-owner)
 //     must not compare equal to the full one — that confusion is
 //     what reclassified a genuine leak as public during the
 //     shared-marking work, and the differ does not repeat it.
+//     Numbers compare by value (1, 1.0 and 1e2 are one number;
+//     -0 is 0), object key order never matters, and difference
+//     order is deterministic (sorted keys) regardless of the
+//     order keys arrived in.
 //
 // Pure and offline: inputs are response-body strings, outputs are
 // values; no network I/O, inputs never mutated. The replay engine
@@ -45,12 +73,16 @@
 package differ
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionvalues"
@@ -61,6 +93,7 @@ import (
 const (
 	MaskVolatile = "<volatile>"
 	MaskSession  = "<session>"
+	MaskSecret   = "<secret>"
 	MaskTime     = "<timestamp>"
 	MaskUUID     = "<uuid>"
 	MaskJWT      = "<jwt>"
@@ -68,12 +101,20 @@ const (
 	MaskHex      = "<hex>"
 )
 
+// maskDeep replaces a subtree nested past maxNormalizeDepth
+// (hand-built cyclic values; parsed bodies are already capped
+// by jsonx). It bounds recursion instead of overflowing.
+const maskDeep = "<deep>"
+
 // Difference is one structural difference between two normalised
 // bodies. Path is dot-joined object keys with [i] for array
-// indices ("items[2].owner_id"); "$" names the root. Kind is
-// "changed", "added" (present only in B) or "removed" (present
-// only in A). A and B carry the NORMALISED renderings of the two
-// sides (truncated), so a masked secret can never land in a diff.
+// indices ("items[2].owner_id"); "$" names the root. Keys are
+// escaped (a literal dotted key renders "a\.b", distinct from
+// nested a.b) and a key that is itself secret-shaped (long hex,
+// JWT) renders as "<masked-key>". Kind is "changed", "added"
+// (present only in B) or "removed" (present only in A). A and B
+// carry the NORMALISED renderings of the two sides (truncated),
+// so a masked secret can never land in a diff.
 type Difference struct {
 	Path string
 	Kind string
@@ -90,87 +131,298 @@ type Result struct {
 
 var (
 	isoTimeRe = regexp.MustCompile(
-		`^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$`)
-	longHexRe  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
-	epochRe    = regexp.MustCompile(`^\d{10}$|^\d{13}$`)
-	camelSplit = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+		`^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?$`)
+	longHexRe   = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+	epochRe     = regexp.MustCompile(`^\d{10}$|^\d{13}$`)
+	camelAcro   = regexp.MustCompile(`([A-Z]+)([A-Z][a-z])`)
+	camelSplit  = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+	canaryRe    = regexp.MustCompile(`b0la-canary-[0-9a-fA-F]{32,}`)
+	bearerRe    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	userinfoRe  = regexp.MustCompile(`://[^\s/@:]+:[^\s/@]+@`)
+	secretKeyRe = regexp.MustCompile(`(?i)(["']?(?:passwords?|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|authorization|set[_-]?cookie|cookies?|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|tokens?|secrets?)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
 
 	// Text-level shapes, for non-JSON bodies: the same classes,
 	// found inside prose/HTML instead of as whole scalars. Epoch
 	// strings are not masked in text — a bare 10-digit run in
-	// prose is too ambiguous to call a timestamp.
+	// prose is too ambiguous to call a timestamp. The hex shape
+	// has no word boundaries on purpose (wave 63): a token glued
+	// to a prefix by "_" ("tok_<32 hex>") is still a token.
 	textUUIDRe = regexp.MustCompile(
 		`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	textISOTimeRe = regexp.MustCompile(
-		`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?`)
+		`\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?`)
 	textJWTRe = regexp.MustCompile(
-		`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
-	textHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
+		`eyJ[A-Za-z0-9_-]+={0,2}(?:\.[A-Za-z0-9_-]*={0,2}){2,}`)
+	textHexRe = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
 )
 
-// snakeKey normalises a field name the way ownership does:
-// camelCase split, lowercased (CreatedAt -> created_at).
+// snakeKey normalises a field name for classification only:
+// fullwidth folded to ASCII, zero-width characters dropped,
+// camelCase split (including acronym boundaries), lowercased,
+// and every run of non-alphanumerics folded to one underscore
+// with padding trimmed. "owner-id", " owner_id ", "ownerId"
+// and "ｏｗｎｅｒ＿ｉｄ" all classify as owner_id.
 func snakeKey(key string) string {
-	return strings.ToLower(camelSplit.ReplaceAllString(key, "${1}_${2}"))
+	var folded strings.Builder
+	for _, r := range key {
+		switch {
+		case r >= '０' && r <= '９':
+			r = '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			r = 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			r = 'A' + (r - 'Ａ')
+		case r == '＿':
+			r = '_'
+		case r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff':
+			continue
+		}
+		folded.WriteRune(r)
+	}
+	s := camelAcro.ReplaceAllString(folded.String(), "${1}_${2}")
+	s = camelSplit.ReplaceAllString(s, "${1}_${2}")
+	s = strings.ToLower(s)
+	var out strings.Builder
+	pendingSep := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
+			(r > 127 && (unicode.IsLetter(r) || unicode.IsNumber(r))) {
+			if pendingSep && out.Len() > 0 {
+				out.WriteByte('_')
+			}
+			pendingSep = false
+			out.WriteRune(r)
+		} else {
+			pendingSep = true
+		}
+	}
+	return out.String()
 }
 
-// isVolatileKey mirrors ownership's rule: timestamps and counters
-// whose values legitimately change between fetches of one object.
-func isVolatileKey(key string) bool {
-	snake := snakeKey(key)
-	return strings.HasSuffix(snake, "_at") ||
-		strings.HasSuffix(snake, "_count") ||
-		snake == "timestamp" || snake == "count" ||
-		snake == "views" || snake == "likes" || snake == "downloads"
+func compactKey(snake string) string {
+	return strings.ReplaceAll(snake, "_", "")
 }
 
-// isIDKey reports whether a field name marks an object
-// identifier: id, *_id, uuid, *_uuid (after snake normalisation).
+// isVolatileSnake mirrors ownership's rule: timestamps and
+// counters whose values legitimately change between fetches of
+// one object. Segment boundaries are required — "account",
+// "discount" and "format" are content — except for a short list
+// of separator-less compounds APIs actually emit.
+func isVolatileSnake(snake string) bool {
+	if strings.HasSuffix(snake, "_at") ||
+		strings.HasSuffix(snake, "_count") {
+		return true
+	}
+	switch snake {
+	case "timestamp", "count", "views", "likes", "downloads":
+		return true
+	}
+	for _, compound := range []string{
+		"createdat", "updatedat", "deletedat", "expiresat",
+		"verifiedat", "viewcount", "likecount", "commentcount",
+		"sharecount", "downloadcount",
+	} {
+		if strings.HasSuffix(snake, compound) {
+			return true
+		}
+	}
+	return false
+}
+
+func isVolatileKey(key string) bool { return isVolatileSnake(snakeKey(key)) }
+
+// isIDSnake reports whether a field name marks an object
+// identifier: id, *_id, uuid, *_uuid, or a separator-less
+// compound ending in id/uuid (ownerid, iD). The compound rule
+// over-matches words like "valid" on purpose: preserving a
+// value that might be an identifier is the safe direction.
 // Shape masking never applies under these keys.
-func isIDKey(key string) bool {
-	snake := snakeKey(key)
-	return snake == "id" || strings.HasSuffix(snake, "_id") ||
-		snake == "uuid" || strings.HasSuffix(snake, "_uuid")
+func isIDSnake(snake string) bool {
+	if snake == "id" || strings.HasSuffix(snake, "_id") ||
+		snake == "uuid" || strings.HasSuffix(snake, "_uuid") {
+		return true
+	}
+	compact := compactKey(snake)
+	return strings.HasSuffix(compact, "id") ||
+		strings.HasSuffix(compact, "uuid")
 }
 
-// looksLikeJWT reports whether s is a JWT: three base64url
-// segments whose header segment decodes to a JSON object with an
-// "alg" key. The header check keeps dotted non-tokens
-// ("archive.tar.gz") out of the mask.
-func looksLikeJWT(s string) bool {
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
+func isIDKey(key string) bool { return isIDSnake(snakeKey(key)) }
+
+// isSessionIDSnake: session_id names a credential, not a mere
+// identifier, so it is masked as a secret despite the _id
+// suffix. token_id / api_key_id stay identifiers.
+func isSessionIDSnake(snake string) bool {
+	return strings.HasSuffix(compactKey(snake), "sessionid")
+}
+
+// isSecretSnake reports whether a field name marks a secret
+// value. Conservative segment matching: secret_question,
+// token_type, password_hint and secretary are not secrets.
+func isSecretSnake(snake string) bool {
+	segments := strings.Split(snake, "_")
+	// Adjacent-segment pairs first (secret_key must win over
+	// the metadata-suffix rule below).
+	for i := 0; i+1 < len(segments); i++ {
+		switch segments[i] + "_" + segments[i+1] {
+		case "api_key", "private_key", "secret_key", "access_key",
+			"signing_key", "encryption_key", "master_key",
+			"session_key", "auth_key", "mfa_code",
+			"verification_code":
+			return true
+		}
+	}
+	switch compactKey(snake) {
+	case "apikey", "accesstoken", "refreshtoken", "authtoken",
+		"idtoken", "privatekey", "secretkey", "clientsecret",
+		"sessiontoken":
+		return true
+	}
+	// Metadata suffixes describe a secret, they are not one.
+	switch segments[len(segments)-1] {
+	case "type", "count", "hint", "policy", "length", "required",
+		"question", "enabled", "format", "pattern", "expires",
+		"expiry", "id", "uuid":
 		return false
 	}
-	header, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
+	for _, seg := range segments {
+		switch seg {
+		case "password", "passwords", "passwd", "passphrase",
+			"pwd", "secret", "secrets", "authorization",
+			"cookie", "cookies", "credential", "credentials",
+			"token", "tokens", "bearer", "jwt", "otp", "totp":
+			return true
+		}
+	}
+	return snake == "auth"
+}
+
+// looksLikeJWT reports whether s is a JWT/JWE: three or more
+// base64 segments whose header segment decodes to a JSON object
+// with a non-empty string "alg". The header check keeps dotted
+// non-tokens ("archive.tar.gz") out of the mask. Padded and
+// standard-alphabet spellings are accepted (wave 63).
+func looksLikeJWT(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) < 3 {
+		return false
+	}
+	for i, part := range parts {
+		if part == "" && i == len(parts)-1 {
+			continue // unsigned token: empty signature
+		}
+		if !validJWTSegment(part) {
+			return false
+		}
+	}
+	header, ok := decodeJWTSegment(parts[0])
+	if !ok {
 		return false
 	}
 	var claims map[string]any
 	if err := json.Unmarshal(header, &claims); err != nil {
 		return false
 	}
-	_, ok := claims["alg"]
-	return ok
+	alg, ok := claims["alg"].(string)
+	return ok && alg != ""
+}
+
+func validJWTSegment(part string) bool {
+	if part == "" {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9', c == '-', c == '_',
+			c == '+', c == '/', c == '=':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func decodeJWTSegment(part string) ([]byte, bool) {
+	for _, enc := range []*base64.Encoding{
+		base64.RawURLEncoding, base64.URLEncoding,
+		base64.RawStdEncoding, base64.StdEncoding,
+	} {
+		if decoded, err := enc.DecodeString(part); err == nil {
+			return decoded, true
+		}
+	}
+	// Missing padding: restore it and retry the padded forms.
+	if rem := len(part) % 4; rem != 0 {
+		padded := part + strings.Repeat("=", 4-rem)
+		for _, enc := range []*base64.Encoding{
+			base64.URLEncoding, base64.StdEncoding,
+		} {
+			if decoded, err := enc.DecodeString(padded); err == nil {
+				return decoded, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// validISOTime range-checks an ISO-shaped string so a lookalike
+// ("9999-99-99T99:99:99Z") stays content.
+func validISOTime(s string) bool {
+	if len(s) < 16 {
+		return false
+	}
+	num := func(i, n int) int {
+		v, err := strconv.Atoi(s[i : i+n])
+		if err != nil {
+			return -1
+		}
+		return v
+	}
+	year, month, day := num(0, 4), num(5, 2), num(8, 2)
+	hour, minute := num(11, 2), num(14, 2)
+	if month < 1 || month > 12 || hour > 23 || minute > 59 {
+		return false
+	}
+	daysInMonth := [...]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+	maxDay := daysInMonth[month-1]
+	if month == 2 && year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+		maxDay = 29
+	}
+	if day < 1 || day > maxDay {
+		return false
+	}
+	if len(s) > 16 && s[16] == ':' {
+		if second := num(17, 2); second > 60 {
+			return false
+		}
+	}
+	return true
 }
 
 // maskString applies value-shape masking to one string scalar.
 // idKey suppresses every shape mask (identifiers are signal).
+// Surrounding whitespace does not defeat a shape, and secrets
+// embedded in a longer string (Bearer …, password=…, a JWT in
+// prose) are masked in place; embedded UUID/hex/ISO shapes are
+// not — in structured bodies those are signal.
 func maskString(s string, idKey bool) string {
 	if idKey {
 		return s
 	}
+	trimmed := strings.TrimSpace(s)
 	switch {
-	case looksLikeJWT(s):
+	case looksLikeJWT(trimmed):
 		return MaskJWT
-	case isoTimeRe.MatchString(s):
+	case isoTimeRe.MatchString(trimmed) && validISOTime(trimmed):
 		return MaskTime
-	case epochRe.MatchString(s) && plausibleEpoch(s):
+	case epochRe.MatchString(trimmed) && plausibleEpoch(trimmed):
 		return MaskEpoch
-	case longHexRe.MatchString(s):
+	case longHexRe.MatchString(trimmed):
 		return MaskHex
 	}
-	return s
+	return maskEmbeddedSecrets(s)
 }
 
 // plausibleEpoch keeps the epoch mask honest: the digits must
@@ -186,49 +438,326 @@ func plausibleEpoch(s string) bool {
 	return n >= 978307200 && n <= 4102444800
 }
 
-// NormalizeValue masks one parsed JSON value (as produced by
-// jsonx.Parse) and returns the masked tree. Object values under
-// volatile or session keys are replaced wholesale, whatever
-// their shape; every other string scalar passes shape masking.
-func NormalizeValue(value any) any {
-	return normalize(value, false)
+// mapCanarySegments applies fn to the parts of s outside canary
+// markers, preserving markers verbatim. Single pass: the old
+// placeholder-and-Replace loop was quadratic in marker count
+// and a literal placeholder in the body could collide.
+func mapCanarySegments(s string, fn func(string) string) string {
+	locs := canaryRe.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return fn(s)
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	last := 0
+	for _, loc := range locs {
+		out.WriteString(fn(s[last:loc[0]]))
+		out.WriteString(s[loc[0]:loc[1]])
+		last = loc[1]
+	}
+	out.WriteString(fn(s[last:]))
+	return out.String()
 }
 
-func normalize(value any, idKey bool) any {
+// maskEmbeddedSegment masks secret material embedded in prose:
+// JWTs, Bearer/Basic credentials, URL userinfo passwords and
+// secret-named assignments (password=…, "api_key": "…").
+func maskEmbeddedSegment(s string) string {
+	out := textJWTRe.ReplaceAllString(s, MaskJWT)
+	out = bearerRe.ReplaceAllString(out, "$1 "+MaskSecret)
+	out = userinfoRe.ReplaceAllString(out, "://"+MaskSecret+"@")
+	out = secretKeyRe.ReplaceAllStringFunc(out, func(match string) string {
+		groups := secretKeyRe.FindStringSubmatch(match)
+		if groups == nil {
+			return match
+		}
+		value := strings.Trim(groups[2], `"'`)
+		if value == MaskSecret || strings.EqualFold(value, "bearer") ||
+			strings.EqualFold(value, "basic") {
+			return match // already masked / scheme word, not a value
+		}
+		return groups[1] + MaskSecret
+	})
+	return out
+}
+
+func maskEmbeddedSecrets(s string) string {
+	// Cheap trigger check: embedded secrets need a JWT, an
+	// assignment separator, userinfo, or a scheme word.
+	if !strings.ContainsAny(s, "=:") && !strings.Contains(s, "eyJ") &&
+		!bearerRe.MatchString(s) {
+		return s
+	}
+	return mapCanarySegments(s, maskEmbeddedSegment)
+}
+
+// normalizeText masks the recognisable shapes inside a non-JSON
+// body. JWT/secrets first, then UUIDs, timestamps, long hex.
+// Canary markers are preserved verbatim (they are signal, and
+// differ output is internal comparison, not a report).
+func normalizeText(body string) string {
+	return mapCanarySegments(body, func(segment string) string {
+		out := maskEmbeddedSegment(segment)
+		out = textUUIDRe.ReplaceAllString(out, MaskUUID)
+		out = textISOTimeRe.ReplaceAllStringFunc(out, func(match string) string {
+			if validISOTime(match) {
+				return MaskTime
+			}
+			return match
+		})
+		out = textHexRe.ReplaceAllString(out, MaskHex)
+		return out
+	})
+}
+
+// maskedKeyName replaces a secret-shaped object key (long hex,
+// JWT, secret assignment) with a deterministic hash placeholder:
+// the key value never lands in normalised output or a diff path,
+// while distinct keys stay distinct. Literal keys that merely
+// look like a placeholder are escaped so the renaming cannot
+// merge two different keys.
+func maskedKeyName(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
+		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) ||
+		(strings.ContainsAny(key, "=:") && secretKeyRe.MatchString(key)) ||
+		bearerRe.MatchString(key) {
+		sum := sha256.Sum256([]byte(key))
+		return "<masked-key:" + hex.EncodeToString(sum[:8]) + ">"
+	}
+	if strings.HasPrefix(key, "<masked-key:") {
+		return "<masked-key:literal:" + key + ">"
+	}
+	return key
+}
+
+// normCtx is the masking context inherited through containers:
+// id preserves scalar leaves verbatim, mask replaces them with
+// the given placeholder.
+type normCtx struct {
+	id   bool
+	mask string
+}
+
+// maxNormalizeDepth aligns with jsonx's parse cap, so a
+// normalised tree always stays renderable by jsonx.Canonical.
+const maxNormalizeDepth = 1000
+
+// NormalizeValue masks one parsed JSON value (as produced by
+// jsonx.Parse; plain map[string]any trees are accepted too)
+// and returns the masked tree. Inputs are never mutated.
+func NormalizeValue(value any) any {
+	return normalize(value, normCtx{}, 0)
+}
+
+func normalize(value any, ctx normCtx, depth int) any {
+	if depth > maxNormalizeDepth {
+		return maskDeep
+	}
 	switch v := value.(type) {
 	case *jsonx.Object:
+		if v == nil {
+			return nil
+		}
 		out := &jsonx.Object{Values: make(map[string]any, len(v.Keys))}
+		seen := make(map[string]bool, len(v.Keys))
 		for _, key := range v.Keys {
-			out.Keys = append(out.Keys, key)
-			child := v.Values[key]
-			switch {
-			case isVolatileKey(key):
-				out.Values[key] = MaskVolatile
-			case sessionvalues.IsSessionField(key):
-				out.Values[key] = MaskSession
-			default:
-				out.Values[key] = normalize(child, isIDKey(key))
+			outKey := maskedKeyName(key)
+			if seen[outKey] {
+				continue // duplicate Keys: last value wins, once
 			}
+			seen[outKey] = true
+			out.Keys = append(out.Keys, outKey)
+			out.Values[outKey] = normalizeField(key, v.Values[key], ctx, depth)
+		}
+		return out
+	case map[string]any:
+		if v == nil {
+			return nil
+		}
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out := &jsonx.Object{Values: make(map[string]any, len(v))}
+		for _, key := range keys {
+			outKey := maskedKeyName(key)
+			out.Keys = append(out.Keys, outKey)
+			out.Values[outKey] = normalizeField(key, v[key], ctx, depth)
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = normalize(item, idKey)
+			out[i] = normalize(item, ctx, depth+1)
 		}
 		return out
 	case string:
-		return maskString(v, idKey)
+		if v == "" {
+			return v // empty is a state, not a rotating value
+		}
+		if ctx.mask != "" {
+			return maskedScalar(v, ctx.mask)
+		}
+		return maskString(v, ctx.id)
+	case json.Number:
+		if ctx.mask != "" {
+			return ctx.mask
+		}
+		return normalizeNumber(v)
+	case float64, float32, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64:
+		if ctx.mask != "" {
+			return ctx.mask
+		}
+		return value
 	default:
+		// bool and nil are states: preserved under every key.
 		return value
 	}
+}
+
+// maskedScalar replaces a string under a session/secret key,
+// preserving any canary markers it carries (and nothing else).
+func maskedScalar(s, placeholder string) string {
+	if markers := canaryRe.FindAllString(s, -1); len(markers) > 0 {
+		return strings.Join(markers, " ")
+	}
+	return placeholder
+}
+
+// normalizeField classifies one object field and normalises its
+// value. Precedence: session_id (credential) > ID-shaped
+// (signal) > volatile > session > secret > inherited context.
+func normalizeField(key string, child any, ctx normCtx, depth int) any {
+	snake := snakeKey(key)
+	switch {
+	case isSessionIDSnake(snake):
+		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
+	case isIDSnake(snake):
+		return normalize(child, normCtx{id: true}, depth+1)
+	case isVolatileSnake(snake):
+		if isMaskableScalar(child) {
+			if s, ok := child.(string); ok {
+				return maskedScalar(s, MaskVolatile)
+			}
+			return MaskVolatile
+		}
+		// Container/null/bool/empty: structure and state are
+		// content; recurse with the inherited context.
+		return normalize(child, ctx, depth+1)
+	case sessionvalues.IsSessionField(key):
+		return normalize(child, normCtx{mask: MaskSession}, depth+1)
+	case isSecretSnake(snake):
+		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
+	default:
+		return normalize(child, ctx, depth+1)
+	}
+}
+
+// isMaskableScalar reports whether a value is a rotating scalar
+// (non-empty string or number) rather than a state or structure.
+func isMaskableScalar(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return v != ""
+	case json.Number, float64, float32, int, int8, int16,
+		int32, int64, uint, uint8, uint16, uint32, uint64:
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeNumber renders a JSON number by value, exactly:
+// 1.0, 1 and 1e2 are the same number, -0 is 0, and no float
+// rounding ever merges distinct integers. Plain notation is
+// used for ordinary magnitudes, scientific beyond them, so a
+// hostile exponent (1e1000000) stays a short string.
+func normalizeNumber(n json.Number) json.Number {
+	s := strings.TrimSpace(n.String())
+	negative := false
+	if strings.HasPrefix(s, "-") {
+		negative, s = true, s[1:]
+	} else if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	exponent := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		expText := s[i+1:]
+		s = s[:i]
+		if len(expText) > 9 {
+			return n // absurd exponent: keep the literal
+		}
+		parsed, err := strconv.Atoi(expText)
+		if err != nil {
+			return n
+		}
+		exponent = parsed
+	}
+	intPart, fracPart := s, ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart, fracPart = s[:i], s[i+1:]
+	}
+	digits := intPart + fracPart
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return n // not a plain decimal literal: keep it
+		}
+	}
+	if digits == "" {
+		return n
+	}
+	// value = digits * 10^power
+	power := exponent - len(fracPart)
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return json.Number("0")
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	power += len(digits) - len(trimmed)
+	digits = trimmed
+	// Scientific exponent: value = d.ddd * 10^e.
+	e := power + len(digits) - 1
+	var out strings.Builder
+	if negative {
+		out.WriteByte('-')
+	}
+	switch {
+	case e >= -6 && e <= 20:
+		switch {
+		case e >= len(digits)-1:
+			out.WriteString(digits)
+			out.WriteString(strings.Repeat("0", e-(len(digits)-1)))
+		case e >= 0:
+			out.WriteString(digits[:e+1])
+			out.WriteByte('.')
+			out.WriteString(digits[e+1:])
+		default:
+			out.WriteString("0.")
+			out.WriteString(strings.Repeat("0", -e-1))
+			out.WriteString(digits)
+		}
+	default:
+		out.WriteByte(digits[0])
+		if len(digits) > 1 {
+			out.WriteByte('.')
+			out.WriteString(digits[1:])
+		}
+		out.WriteByte('e')
+		out.WriteString(strconv.Itoa(e))
+	}
+	return json.Number(out.String())
 }
 
 // NormalizeBody normalises one response body and renders it
 // deterministically: canonical JSON (sorted keys, compact) for
 // JSON bodies, text-masked output for anything else. Two bodies
-// that differ only in masked content render identically.
+// that differ only in masked content render identically. A
+// leading BOM is an encoding marker, not content.
 func NormalizeBody(body string) string {
+	body = strings.TrimPrefix(body, "\ufeff")
 	if parsed, err := jsonx.Parse([]byte(body)); err == nil {
 		if canonical, err := jsonx.Canonical(NormalizeValue(parsed)); err == nil {
 			return string(canonical)
@@ -237,40 +766,38 @@ func NormalizeBody(body string) string {
 	return normalizeText(body)
 }
 
-// normalizeText masks the recognisable shapes inside a non-JSON
-// body. JWT first (its segments are hex/base64-shaped), then
-// UUIDs, timestamps, long hex.
-var canaryTextRe = regexp.MustCompile(`b0la-canary-[0-9a-fA-F]{32}`)
-
-func normalizeText(body string) string {
-	// Protect canary markers first: their hex tail would
-	// otherwise be masked as generic hex, erasing the
-	// exact difference the oracle cares about. The
-	// marker itself is kept verbatim (it is signal, and
-	// differ output is internal comparison, not a report).
-	markers := canaryTextRe.FindAllString(body, -1)
-	protected := body
-	for i, m := range markers {
-		protected = strings.Replace(protected, m, fmt.Sprintf("\x00canary%d\x00", i), 1)
-	}
-	out := textJWTRe.ReplaceAllString(protected, MaskJWT)
-	out = textUUIDRe.ReplaceAllString(out, MaskUUID)
-	out = textISOTimeRe.ReplaceAllString(out, MaskTime)
-	out = textHexRe.ReplaceAllString(out, MaskHex)
-	for i, m := range markers {
-		out = strings.Replace(out, fmt.Sprintf("\x00canary%d\x00", i), m, 1)
-	}
-	return out
-}
-
-// Diff compares two response bodies after normalisation.
+// Diff compares two response bodies after normalisation. Each
+// body is parsed and normalised once.
 func Diff(a, b string) Result {
-	na, nb := NormalizeBody(a), NormalizeBody(b)
+	a = strings.TrimPrefix(a, "\ufeff")
+	b = strings.TrimPrefix(b, "\ufeff")
+	pa, errA := jsonx.Parse([]byte(a))
+	pb, errB := jsonx.Parse([]byte(b))
+	var normA, normB any
+	var na, nb string
+	if errA == nil {
+		normA = NormalizeValue(pa)
+		if canonical, err := jsonx.Canonical(normA); err == nil {
+			na = string(canonical)
+		} else {
+			na = normalizeText(a)
+		}
+	} else {
+		na = normalizeText(a)
+	}
+	if errB == nil {
+		normB = NormalizeValue(pb)
+		if canonical, err := jsonx.Canonical(normB); err == nil {
+			nb = string(canonical)
+		} else {
+			nb = normalizeText(b)
+		}
+	} else {
+		nb = normalizeText(b)
+	}
 	if na == nb {
 		return Result{Equal: true}
 	}
-	pa, errA := jsonx.Parse([]byte(a))
-	pb, errB := jsonx.Parse([]byte(b))
 	if errA != nil || errB != nil {
 		// At least one side is not JSON: the normalised texts
 		// differ, and there is no structure to point into.
@@ -280,7 +807,7 @@ func Diff(a, b string) Result {
 		}}}
 	}
 	var diffs []Difference
-	diffValue("$", NormalizeValue(pa), NormalizeValue(pb), &diffs)
+	diffValue("$", normA, normB, &diffs)
 	if len(diffs) == 0 {
 		// Normalised trees are structurally equal but rendered
 		// differently — should not happen (canonical rendering is
@@ -293,6 +820,22 @@ func Diff(a, b string) Result {
 	return Result{Differences: diffs}
 }
 
+func sortedObjectKeys(obj *jsonx.Object) []string {
+	keys := make([]string, 0, len(obj.Keys))
+	seen := make(map[string]bool, len(obj.Keys))
+	for _, key := range obj.Keys {
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// diffValue walks both trees in sorted-key order so the
+// difference list is deterministic however the source bodies
+// ordered their keys (array order stays significant).
 func diffValue(path string, a, b any, out *[]Difference) {
 	switch av := a.(type) {
 	case *jsonx.Object:
@@ -301,24 +844,36 @@ func diffValue(path string, a, b any, out *[]Difference) {
 			addChanged(path, a, b, out)
 			return
 		}
-		seen := make(map[string]bool, len(av.Keys))
+		// Union of keys in sorted order: the report order is
+		// the same for Diff(a, b) and Diff(b, a).
+		union := make(map[string]bool, len(av.Keys)+len(bv.Keys))
 		for _, key := range av.Keys {
-			seen[key] = true
-			childPath := joinPath(path, key)
-			if _, present := bv.Values[key]; !present {
-				*out = append(*out, Difference{
-					Path: childPath, Kind: "removed",
-					A: truncate(render(av.Values[key])),
-				})
-				continue
-			}
-			diffValue(childPath, av.Values[key], bv.Values[key], out)
+			union[key] = true
 		}
 		for _, key := range bv.Keys {
-			if !seen[key] {
+			union[key] = true
+		}
+		keys := make([]string, 0, len(union))
+		for key := range union {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			childPath := joinPath(path, key)
+			aValue, inA := av.Values[key]
+			bValue, inB := bv.Values[key]
+			switch {
+			case inA && inB:
+				diffValue(childPath, aValue, bValue, out)
+			case inA:
 				*out = append(*out, Difference{
-					Path: joinPath(path, key), Kind: "added",
-					B: truncate(render(bv.Values[key])),
+					Path: childPath, Kind: "removed",
+					A: renderExcerpt(aValue),
+				})
+			default:
+				*out = append(*out, Difference{
+					Path: childPath, Kind: "added",
+					B: renderExcerpt(bValue),
 				})
 			}
 		}
@@ -334,34 +889,89 @@ func diffValue(path string, a, b any, out *[]Difference) {
 		for i := len(bv); i < len(av); i++ {
 			*out = append(*out, Difference{
 				Path: indexPath(path, i), Kind: "removed",
-				A: truncate(render(av[i])),
+				A: renderExcerpt(av[i]),
 			})
 		}
 		for i := len(av); i < len(bv); i++ {
 			*out = append(*out, Difference{
 				Path: indexPath(path, i), Kind: "added",
-				B: truncate(render(bv[i])),
+				B: renderExcerpt(bv[i]),
 			})
 		}
 	default:
-		if render(a) != render(b) {
+		if !scalarEqual(a, b) {
 			addChanged(path, a, b, out)
 		}
 	}
 }
 
+// scalarEqual compares two non-container values without
+// rendering huge strings.
+func scalarEqual(a, b any) bool {
+	if a == b {
+		return true
+	}
+	if _, ok := a.(string); ok {
+		return false // strings compared above; b differs or is not one
+	}
+	if _, ok := b.(string); ok {
+		return false
+	}
+	return render(a) == render(b)
+}
+
 func addChanged(path string, a, b any, out *[]Difference) {
 	*out = append(*out, Difference{
 		Path: path, Kind: "changed",
-		A: truncate(render(a)), B: truncate(render(b)),
+		A: renderExcerpt(a), B: renderExcerpt(b),
 	})
+}
+
+// escapeKey renders one key as a path segment: structural
+// characters are backslash-escaped so a dotted key cannot be
+// confused with nesting, a secret-shaped key is masked, and
+// the segment is length-bounded.
+func escapeKey(key string) string {
+	if key == "" {
+		return `""`
+	}
+	trimmed := strings.TrimSpace(key)
+	if (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
+		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) {
+		return "<masked-key>"
+	}
+	var out strings.Builder
+	for _, r := range key {
+		switch r {
+		case '\\', '.', '[', ']', '$':
+			out.WriteByte('\\')
+			out.WriteRune(r)
+		case '\n':
+			out.WriteString(`\n`)
+		case '\r':
+			out.WriteString(`\r`)
+		case '\t':
+			out.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				hex := strconv.FormatInt(int64(r), 16)
+				out.WriteString(`\u` + strings.Repeat("0", 4-len(hex)) + hex)
+			} else {
+				out.WriteRune(r)
+			}
+		}
+		if out.Len() > maxExcerpt {
+			break
+		}
+	}
+	return truncate(out.String())
 }
 
 func joinPath(path, key string) string {
 	if path == "$" {
-		return key
+		return escapeKey(key)
 	}
-	return path + "." + key
+	return path + "." + escapeKey(key)
 }
 
 func indexPath(path string, i int) string {
@@ -379,9 +989,149 @@ func render(value any) string {
 
 const maxExcerpt = 80
 
+// renderExcerpt renders a normalised value bounded to the
+// excerpt length: a huge removed subtree is never rendered in
+// full just to be truncated.
+func renderExcerpt(value any) string {
+	var out strings.Builder
+	writeBounded(&out, value, 0)
+	return truncate(out.String())
+}
+
+func writeBounded(out *strings.Builder, value any, depth int) {
+	if out.Len() > maxExcerpt || depth > maxNormalizeDepth {
+		return
+	}
+	switch v := value.(type) {
+	case nil:
+		writeRawBounded(out, "null")
+	case bool:
+		if v {
+			writeRawBounded(out, "true")
+		} else {
+			writeRawBounded(out, "false")
+		}
+	case string:
+		writeJSONStringBounded(out, v)
+	case json.Number:
+		writeRawBounded(out, v.String())
+	case *jsonx.Object:
+		if v == nil {
+			writeRawBounded(out, "null")
+			return
+		}
+		writeRawBounded(out, "{")
+		for i, key := range sortedObjectKeys(v) {
+			if out.Len() > maxExcerpt {
+				return
+			}
+			if i > 0 {
+				writeRawBounded(out, ",")
+			}
+			writeJSONStringBounded(out, key)
+			writeRawBounded(out, ":")
+			writeBounded(out, v.Values[key], depth+1)
+		}
+		writeRawBounded(out, "}")
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		writeRawBounded(out, "{")
+		for i, key := range keys {
+			if out.Len() > maxExcerpt {
+				return
+			}
+			if i > 0 {
+				writeRawBounded(out, ",")
+			}
+			writeJSONStringBounded(out, key)
+			writeRawBounded(out, ":")
+			writeBounded(out, v[key], depth+1)
+		}
+		writeRawBounded(out, "}")
+	case []any:
+		writeRawBounded(out, "[")
+		for i, item := range v {
+			if out.Len() > maxExcerpt {
+				return
+			}
+			if i > 0 {
+				writeRawBounded(out, ",")
+			}
+			writeBounded(out, item, depth+1)
+		}
+		writeRawBounded(out, "]")
+	default:
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return
+		}
+		writeRawBounded(out, string(raw))
+	}
+}
+
+// writeRawBounded writes at most enough of s to prove the
+// excerpt overflows, on a rune boundary.
+func writeRawBounded(out *strings.Builder, s string) {
+	room := maxExcerpt + 1 - out.Len()
+	if room <= 0 {
+		return
+	}
+	if len(s) > room {
+		cut := room
+		for cut > 0 && cut < len(s) && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	out.WriteString(s)
+}
+
+func writeJSONStringBounded(out *strings.Builder, s string) {
+	writeRawBounded(out, `"`)
+	for _, r := range s {
+		if out.Len() > maxExcerpt {
+			return
+		}
+		switch r {
+		case '"':
+			writeRawBounded(out, `\"`)
+		case '\\':
+			writeRawBounded(out, `\\`)
+		case '\n':
+			writeRawBounded(out, `\n`)
+		case '\r':
+			writeRawBounded(out, `\r`)
+		case '\t':
+			writeRawBounded(out, `\t`)
+		default:
+			if r < 0x20 {
+				writeRawBounded(out, `\u00`)
+				hex := strconv.FormatInt(int64(r), 16)
+				if len(hex) == 1 {
+					hex = "0" + hex
+				}
+				writeRawBounded(out, hex)
+			} else {
+				writeRawBounded(out, string(r))
+			}
+		}
+	}
+	writeRawBounded(out, `"`)
+}
+
+// truncate bounds an excerpt to maxExcerpt bytes on a rune
+// boundary, marking the cut with an ellipsis.
 func truncate(s string) string {
 	if len(s) <= maxExcerpt {
 		return s
 	}
-	return s[:maxExcerpt] + "…"
+	cut := maxExcerpt
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }
