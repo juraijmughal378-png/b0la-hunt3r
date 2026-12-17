@@ -441,6 +441,18 @@ func ScanQuery(query string) []Reference {
 		query = query[:1<<20]
 	}
 	clean := stripComments(query)
+	// String literal contents are data, not query text: a
+	// node(id:) shape inside a search string must not
+	// inventory (wave 38).
+	spans := stringSpans(clean)
+	insideString := func(pos int) bool {
+		for _, span := range spans {
+			if pos > span[0] && pos < span[1] {
+				return true
+			}
+		}
+		return false
+	}
 	var out []Reference
 	seen := map[string]bool{}
 	add := func(r Reference) {
@@ -454,8 +466,11 @@ func ScanQuery(query string) []Reference {
 		}
 		out = append(out, r)
 	}
-	for _, m := range fieldArgsRe.FindAllStringSubmatch(clean, -1) {
-		field, args := m[1], m[2]
+	for _, loc := range fieldArgsRe.FindAllStringSubmatchIndex(clean, -1) {
+		if insideString(loc[0]) {
+			continue
+		}
+		field, args := clean[loc[2]:loc[3]], clean[loc[4]:loc[5]]
 		isNode := field == "node" || field == "nodes"
 		for _, a := range argRe.FindAllStringSubmatch(args, -1) {
 			name, raw := a[1], a[2]
@@ -493,8 +508,11 @@ func ScanQuery(query string) []Reference {
 	}
 	// Variable default values: query($id: ID = "...") carries
 	// the ID in the document even when variables omit it.
-	for _, m := range varDefaultRe.FindAllStringSubmatch(clean, -1) {
-		name, raw := m[1], m[2]
+	for _, loc := range varDefaultRe.FindAllStringSubmatchIndex(clean, -1) {
+		if insideString(loc[0]) {
+			continue
+		}
+		name, raw := clean[loc[2]:loc[3]], clean[loc[4]:loc[5]]
 		if strings.HasPrefix(raw, "[") {
 			for _, lit := range stringLitRe.FindAllStringSubmatch(raw, -1) {
 				value := unquote(lit[1])
@@ -585,6 +603,37 @@ func stripComments(query string) string {
 	return b.String()
 }
 
+// stringSpans returns [start,end) spans of string literals
+// in comment-stripped query text (block strings have already
+// been replaced with empty literals by stripComments).
+func stringSpans(query string) [][2]int {
+	var spans [][2]int
+	for i := 0; i < len(query); i++ {
+		if query[i] != '"' {
+			continue
+		}
+		start := i
+		i++
+		for i < len(query) {
+			if query[i] == '\\' {
+				i += 2
+				continue
+			}
+			if query[i] == '"' {
+				break
+			}
+			i++
+		}
+		end := i + 1
+		if end > len(query) {
+			end = len(query)
+		}
+		spans = append(spans, [2]int{start, end})
+		i = end - 1
+	}
+	return spans
+}
+
 // CollectFromVariables harvests ID references from a
 // decoded GraphQL variables object: id-named variables
 // (nested, lists) and — the audit gap — any string value
@@ -592,9 +641,17 @@ func stripComments(query string) string {
 // ref, key). Paths are deterministic (sorted keys).
 func CollectFromVariables(vars map[string]any) []Reference {
 	var out []Reference
-	collectValue(vars, "variables", "", 0, &out)
+	budget := maxCollectNodes
+	collectValue(vars, "variables", "", 0, &out, &budget)
 	return out
 }
+
+// maxCollectNodes bounds total visited nodes: a hand-built
+// shared/cyclic structure (the same map referenced from many
+// parents) is a DAG whose naive walk is exponential, and
+// depth alone does not bound it (wave 38: 40 levels of
+// two-way sharing exhausted memory).
+const maxCollectNodes = 100000
 
 // maxCollectDepth bounds recursion: a hand-built cyclic or
 // pathologically nested variables value must terminate
@@ -602,10 +659,11 @@ func CollectFromVariables(vars map[string]any) []Reference {
 // variables nest a handful of levels.
 const maxCollectDepth = 256
 
-func collectValue(v any, path, name string, depth int, out *[]Reference) {
-	if depth > maxCollectDepth {
+func collectValue(v any, path, name string, depth int, out *[]Reference, budget *int) {
+	if depth > maxCollectDepth || *budget <= 0 {
 		return
 	}
+	*budget--
 	switch t := v.(type) {
 	case map[string]any:
 		names := make([]string, 0, len(t))
@@ -614,11 +672,11 @@ func collectValue(v any, path, name string, depth int, out *[]Reference) {
 		}
 		sort.Strings(names)
 		for _, k := range names {
-			collectValue(t[k], path+"."+k, k, depth+1, out)
+			collectValue(t[k], path+"."+k, k, depth+1, out, budget)
 		}
 	case []any:
 		for i, item := range t {
-			collectValue(item, path+"["+itoa(i)+"]", name, depth+1, out)
+			collectValue(item, path+"["+itoa(i)+"]", name, depth+1, out, budget)
 		}
 	case string:
 		if t == "" {
@@ -748,17 +806,49 @@ func ScanBody(body string) []Reference {
 		}
 		return nil
 	}
+	// Envelope keys are case-sensitive (wave 38):
+	// encoding/json struct decoding matches "Query" to
+	// Query, scanning a body no GraphQL server would
+	// treat as an envelope; a non-string query likewise
+	// hid harvestable variables behind a decode error.
+	parseEnvelope := func(raw json.RawMessage) (envelope, bool) {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			return envelope{}, false
+		}
+		env := envelope{Variables: fields["variables"]}
+		if rawQuery, ok := fields["query"]; ok {
+			_ = json.Unmarshal(rawQuery, &env.Query)
+		}
+		return env, true
+	}
 	var envelopes []envelope
 	if strings.HasPrefix(trimmed, "[") {
-		if err := decode(body, &envelopes); err != nil {
+		var entries []json.RawMessage
+		if err := decode(body, &entries); err != nil {
 			return nil
+		}
+		for _, entry := range entries {
+			env, ok := parseEnvelope(entry)
+			if !ok {
+				// A batch with a non-object element is
+				// not a GraphQL batch to guess at
+				// (pinned behaviour): the server would
+				// not execute any of it.
+				return nil
+			}
+			envelopes = append(envelopes, env)
 		}
 	} else {
-		var single envelope
-		if err := decode(body, &single); err != nil {
+		var raw json.RawMessage
+		if err := decode(body, &raw); err != nil {
 			return nil
 		}
-		envelopes = []envelope{single}
+		env, ok := parseEnvelope(raw)
+		if !ok {
+			return nil
+		}
+		envelopes = []envelope{env}
 	}
 	var out []Reference
 	seen := map[string]bool{}

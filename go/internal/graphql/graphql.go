@@ -61,6 +61,7 @@ package graphql
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -272,6 +273,11 @@ func summarise(ops []operation) Entry {
 					k := value
 					if uuidLike(value) {
 						k = strings.ToLower(value)
+					} else if canon, ok := canonicalNumericID(value); ok {
+						// 42, "42" and 42.0 are one object;
+						// exact integer arithmetic, so
+						// distinct large IDs never collide.
+						k = canon
 					}
 					if servedIDs[k] == nil {
 						servedIDs[k] = map[string]bool{}
@@ -348,25 +354,35 @@ func sortedKeys(m map[string]bool) []string {
 // yields one inconclusive persisted entry.
 func parseExchange(ex models.Exchange) []operation {
 	endpoint := endpointPath(ex.URL)
-	decode := func(data string, v any) error {
-		dec := json.NewDecoder(strings.NewReader(data))
-		dec.UseNumber()
-		return dec.Decode(v)
-	}
 	var envelopes []envelope
 	var responses []any
 	body := strings.TrimSpace(ex.RequestBody)
 	if body != "" {
-		var single envelope
-		var batch []envelope
-		if err := decode(body, &batch); err == nil && len(batch) > 0 && anyGraphQL(batch) {
-			envelopes = batch
-			var respBatch []any
-			if err := decode(ex.ResponseBody, &respBatch); err == nil {
-				responses = respBatch
+		if decoded, ok := decodeExact(body); ok {
+			switch v := decoded.(type) {
+			case []any:
+				batch := []envelope{}
+				for _, item := range v {
+					if env, ok := envelopeOf(item); ok {
+						batch = append(batch, env)
+					} else {
+						batch = append(batch, envelope{})
+					}
+				}
+				if len(batch) > 0 && anyGraphQL(batch) {
+					envelopes = batch
+					if resp, ok := decodeExact(ex.ResponseBody); ok {
+						if respBatch, ok := resp.([]any); ok {
+							responses = respBatch
+						}
+					}
+				}
+			case map[string]any:
+				if env, ok := envelopeOf(v); ok &&
+					(env.Query != "" || env.Ext != nil) {
+					envelopes = []envelope{env}
+				}
 			}
-		} else if err := decode(body, &single); err == nil && (single.Query != "" || single.Ext != nil) {
-			envelopes = []envelope{single}
 		}
 	}
 	if len(envelopes) == 0 {
@@ -376,10 +392,18 @@ func parseExchange(ex models.Exchange) []operation {
 			if query != "" || q.Get("extensions") != "" {
 				env := envelope{Query: query, OperationName: q.Get("operationName")}
 				if raw := q.Get("variables"); raw != "" {
-					_ = decode(raw, &env.Variables)
+					if vars, ok := decodeExact(raw); ok {
+						if m, ok := vars.(map[string]any); ok {
+							env.Variables = m
+						}
+					}
 				}
 				if raw := q.Get("extensions"); raw != "" {
-					_ = decode(raw, &env.Ext)
+					if ext, ok := decodeExact(raw); ok {
+						if m, ok := ext.(map[string]any); ok {
+							env.Ext = m
+						}
+					}
 				}
 				envelopes = []envelope{env}
 			}
@@ -388,8 +412,7 @@ func parseExchange(ex models.Exchange) []operation {
 	if len(envelopes) == 0 {
 		return nil
 	}
-	var singleResponse any
-	_ = decode(ex.ResponseBody, &singleResponse)
+	singleResponse, _ := decodeExact(ex.ResponseBody)
 
 	ops := []operation{}
 	for i, env := range envelopes {
@@ -398,17 +421,20 @@ func parseExchange(ex models.Exchange) []operation {
 			response = responses[i]
 		}
 		if strings.TrimSpace(env.Query) == "" {
-			if env.Ext == nil {
-				continue // not a GraphQL operation
+			// Only a persistedQuery extension is a
+			// persisted query; tracing/other extensions
+			// are not an operation.
+			if _, ok := env.Ext["persistedQuery"]; !ok {
+				continue
 			}
 			ops = append(ops, operation{
 				typ: "persisted", rootField: "(persisted-query)",
-				endpoint: endpoint, identity: ex.IdentityLabel,
+				endpoint: endpoint, identity: normalizeLabel(ex.IdentityLabel),
 				ids: map[string][]string{}, outcome: "inconclusive",
 			})
 			continue
 		}
-		typ, roots, selected := parseDocumentNamed(env.Query, env.OperationName)
+		typ, roots, selected, aliases := parseDocumentNamed(env.Query, env.OperationName)
 		if typ == "" || len(roots) == 0 {
 			continue
 		}
@@ -443,11 +469,20 @@ func parseExchange(ex models.Exchange) []operation {
 			}
 		}
 		sensitive := sensitiveSelected(selected)
-		// Sensitive verdict requires presence in data.
+		// Sensitive verdict requires presence in data,
+		// under the field name or its response alias,
+		// with a non-null value.
 		present := []string{}
 		for _, f := range sensitive {
 			if dataHasField(response, f) {
 				present = append(present, f)
+				continue
+			}
+			for _, alias := range aliases[f] {
+				if dataHasField(response, alias) {
+					present = append(present, f)
+					break
+				}
 			}
 		}
 		for _, root := range roots {
@@ -465,7 +500,7 @@ func parseExchange(ex models.Exchange) []operation {
 				inlineGlobalsByField[root.field]...))
 			ops = append(ops, operation{
 				typ: typ, rootField: root.field, endpoint: endpoint,
-				identity: ex.IdentityLabel, ids: ids,
+				identity: normalizeLabel(ex.IdentityLabel), ids: ids,
 				globals:   globals,
 				node:      root.field == "node" || root.field == "nodes",
 				sensitive: present,
@@ -475,6 +510,54 @@ func parseExchange(ex models.Exchange) []operation {
 		}
 	}
 	return ops
+}
+
+// decodeExact decodes one JSON document and rejects
+// trailing data after it.
+func decodeExact(data string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+// envelopeOf reads a GraphQL envelope with exact
+// (case-sensitive) keys: {"Query": ...} is not a
+// GraphQL request a server would execute. Variables may
+// be an object or a JSON-encoded string of one (some
+// clients send the string form).
+func envelopeOf(v any) (envelope, bool) {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return envelope{}, false
+	}
+	var env envelope
+	if q, ok := obj["query"].(string); ok {
+		env.Query = q
+	}
+	if name, ok := obj["operationName"].(string); ok {
+		env.OperationName = name
+	}
+	switch vars := obj["variables"].(type) {
+	case map[string]any:
+		env.Variables = vars
+	case string:
+		if decoded, ok := decodeExact(vars); ok {
+			if m, ok := decoded.(map[string]any); ok {
+				env.Variables = m
+			}
+		}
+	}
+	if ext, ok := obj["extensions"].(map[string]any); ok {
+		env.Ext = ext
+	}
+	return env, true
 }
 
 // dedupeGlobals keeps one GlobalID per canonical key, in
@@ -492,11 +575,82 @@ func dedupeGlobals(in []globalid.GlobalID) []globalid.GlobalID {
 	return out
 }
 
+// endpointPath renders the endpoint path template: ID
+// and token segments fold, query/fragment/userinfo
+// never appear, and an unparseable URL yields "/" —
+// never the raw URL, which may carry credentials.
 func endpointPath(raw string) string {
-	if u, err := url.Parse(raw); err == nil && u.Path != "" {
-		return u.Path
+	if raw == "" {
+		return ""
 	}
-	return raw
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" {
+		return "/"
+	}
+	parts := []string{}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
+		if seg == "" {
+			continue
+		}
+		if isAllDigits(seg) || uuidLike(seg) ||
+			(len(seg) == 24 && isHex(seg)) {
+			parts = append(parts, "{id}")
+		} else {
+			parts = append(parts, models.FoldPathSegment(seg))
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isHex(s string) bool {
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' ||
+			r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// normalizeLabel folds identity padding (see domsink).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
 // judge decides served / refused / inconclusive. GraphQL
@@ -557,7 +711,7 @@ var (
 // definitions ($name: Type) and directives (@name) are not
 // fields; fragment spreads (...Name) are not fields either.
 func parseDocument(query string) (string, []string, []string) {
-	typ, roots, selected := parseDocumentNamed(query, "")
+	typ, roots, selected, _ := parseDocumentNamed(query, "")
 	names := []string{}
 	for _, r := range roots {
 		names = append(names, r.field)
@@ -574,16 +728,24 @@ var (
 // first), wherever it sits in the document — fragment
 // definitions may precede it and several operations may
 // share one document. Selected fields include fragment
-// definition bodies.
-func parseDocumentNamed(query, opName string) (string, []rootField, []string) {
+// definition bodies. Aliases maps a field name to its
+// response keys. An operationName matching no definition
+// selects nothing (a server would error, not run the
+// first operation).
+func parseDocumentNamed(query, opName string) (string, []rootField, []string, map[string][]string) {
 	clean := commentRe.ReplaceAllString(stringRe.ReplaceAllString(query, `""`), " ")
 	type def struct {
 		typ, name, body string
 	}
 	defs := []def{}
 	for _, m := range opDefRe.FindAllStringSubmatchIndex(clean, -1) {
-		rest := clean[m[1]:]
-		open := strings.Index(rest, "{")
+		// Only definitions at brace depth 0 count: a
+		// field named query/mutation inside a selection
+		// set is not an operation definition.
+		if braceDepth(clean[:m[0]]) != 0 {
+			continue
+		}
+		open := selectionBrace(clean[m[1]:])
 		if open < 0 {
 			continue
 		}
@@ -591,55 +753,104 @@ func parseDocumentNamed(query, opName string) (string, []rootField, []string) {
 		if m[4] >= 0 {
 			name = clean[m[4]:m[5]]
 		}
-		defs = append(defs, def{clean[m[2]:m[3]], name, rest[open:]})
+		defs = append(defs, def{clean[m[2]:m[3]], name, clean[m[1]+open:]})
 	}
 	if len(defs) == 0 {
 		if strings.HasPrefix(strings.TrimSpace(clean), "{") {
 			defs = append(defs, def{"query", "", clean[strings.Index(clean, "{"):]})
 		} else {
-			return "", nil, nil
+			return "", nil, nil, nil
 		}
 	}
 	chosen := defs[0]
-	for _, d := range defs {
-		if opName != "" && d.name == opName {
-			chosen = d
-			break
+	if opName != "" {
+		found := false
+		for _, d := range defs {
+			if d.name == opName {
+				chosen = d
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", nil, nil, nil
 		}
 	}
-	roots, selected := walkSelection(chosen.body)
+	roots, selected, aliases := walkSelection(chosen.body)
 	// Fragment definition fields count as selected.
 	seen := map[string]bool{}
 	for _, f := range selected {
 		seen[f] = true
 	}
 	for _, m := range fragDefRe.FindAllStringIndex(clean, -1) {
-		rest := clean[m[1]:]
-		open := strings.Index(rest, "{")
+		if braceDepth(clean[:m[0]]) != 0 {
+			continue
+		}
+		open := selectionBrace(clean[m[1]:])
 		if open < 0 {
 			continue
 		}
-		_, fragSel := walkSelection(rest[open:])
+		_, fragSel, fragAliases := walkSelection(clean[m[1]+open:])
 		for _, f := range fragSel {
 			if !seen[f] {
 				seen[f] = true
 				selected = append(selected, f)
 			}
 		}
+		for f, keys := range fragAliases {
+			aliases[f] = append(aliases[f], keys...)
+		}
 	}
 	if len(roots) == 0 {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
-	return chosen.typ, roots, selected
+	return chosen.typ, roots, selected, aliases
+}
+
+// braceDepth is the net { } depth of a document prefix
+// (strings/comments already stripped).
+func braceDepth(prefix string) int {
+	depth := 0
+	for i := 0; i < len(prefix); i++ {
+		switch prefix[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		}
+	}
+	return depth
+}
+
+// selectionBrace finds the selection-set opening brace,
+// skipping variable definitions and directive arguments
+// in parentheses (whose default values may contain
+// object braces).
+func selectionBrace(rest string) int {
+	paren := 0
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '(':
+			paren++
+		case ')':
+			paren--
+		case '{':
+			if paren == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // walkSelection walks one selection set returning root
 // fields (with response keys) and all selected names.
-func walkSelection(body string) ([]rootField, []string) {
+func walkSelection(body string) ([]rootField, []string, map[string][]string) {
 	roots := []rootField{}
 	seenRoot := map[string]bool{}
 	selected := []string{}
 	seenSel := map[string]bool{}
+	aliases := map[string][]string{}
 	depth := 0
 	i := 0
 	for i < len(body) {
@@ -652,7 +863,7 @@ func walkSelection(body string) ([]rootField, []string) {
 			depth--
 			i++
 			if depth == 0 {
-				return roots, selected
+				return roots, selected, aliases
 			}
 		case c == '(':
 			level := 0
@@ -709,6 +920,9 @@ func walkSelection(body string) ([]rootField, []string) {
 				seenSel[name] = true
 				selected = append(selected, name)
 			}
+			if key != name {
+				aliases[name] = append(aliases[name], key)
+			}
 			if depth == 1 && !seenRoot[key] {
 				seenRoot[key] = true
 				roots = append(roots, rootField{field: name, key: key})
@@ -717,7 +931,7 @@ func walkSelection(body string) ([]rootField, []string) {
 			i++
 		}
 	}
-	return roots, selected
+	return roots, selected, aliases
 }
 
 func isIdentStart(c byte) bool {
@@ -735,6 +949,13 @@ var idListNameRe = regexp.MustCompile(`(^ids$|_ids$|[a-z0-9]Ids$|_IDS$|[a-z]IDs$
 // sorted-key order (deterministic), including ID lists.
 // Numbers keep literal form via json.Number.
 func collectIDVariables(vars map[string]any, out map[string][]string) {
+	collectIDVariablesDepth(vars, out, 32)
+}
+
+func collectIDVariablesDepth(vars map[string]any, out map[string][]string, depth int) {
+	if depth <= 0 {
+		return
+	}
 	names := make([]string, 0, len(vars))
 	for name := range vars {
 		names = append(names, name)
@@ -744,11 +965,11 @@ func collectIDVariables(vars map[string]any, out map[string][]string) {
 		value := vars[name]
 		switch v := value.(type) {
 		case map[string]any:
-			collectIDVariables(v, out)
+			collectIDVariablesDepth(v, out, depth-1)
 		case []any:
 			for _, item := range v {
 				if nested, ok := item.(map[string]any); ok {
-					collectIDVariables(nested, out)
+					collectIDVariablesDepth(nested, out, depth-1)
 				} else if idListNameRe.MatchString(name) {
 					if sv, ok := scalarID(item); ok {
 						out[name] = append(out[name], sv)
@@ -778,6 +999,8 @@ func scalarID(v any) (string, bool) {
 }
 
 var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"([^"]+)"|(-?[0-9]+))`)
+var inlineIDListRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\[([^\]]*)\]`)
+var inlineStringRe = regexp.MustCompile(`"([^"]+)"|-?[0-9]+`)
 
 // stripComments removes # comments outside string
 // literals, preserving string contents.
@@ -822,33 +1045,108 @@ func stripComments(query string) string {
 func inlineIDArgumentsByRoot(query string) map[string]map[string]string {
 	clean := stripComments(query)
 	out := map[string]map[string]string{}
-	// Find field(argument-list) occurrences at any depth;
-	// attribution to the nearest enclosing root is
-	// approximated by the field itself for root fields,
-	// which is where ID arguments live in practice.
-	fieldArgsRe := regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)`)
-	for _, m := range fieldArgsRe.FindAllStringSubmatch(clean, -1) {
-		field, args := m[1], m[2]
-		for _, a := range inlineIDRe.FindAllStringSubmatch(args, -1) {
-			if !idNameRe.MatchString(a[1]) {
+	add := func(field, name, value string) {
+		if value == "" {
+			return
+		}
+		if out[field] == nil {
+			out[field] = map[string]string{}
+		}
+		// First value wins per argument name; list
+		// values join under suffixed keys so every
+		// element is judged for cross-identity serving.
+		key := name
+		for i := 2; ; i++ {
+			if _, ok := out[field][key]; !ok {
+				out[field][key] = value
+				return
+			}
+			if out[field][key] == value {
+				return
+			}
+			key = name + "#" + strconv.Itoa(i)
+		}
+	}
+	// Field(argument-list) occurrences at any depth,
+	// allowing one level of nested parentheses.
+	fieldArgsRe := regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*\(((?:[^()]|\([^()]*\))*)\)`)
+	for _, m := range fieldArgsRe.FindAllStringSubmatchIndex(clean, -1) {
+		field := clean[m[2]:m[3]]
+		args := clean[m[4]:m[5]]
+		spans := stringSpans(args)
+		insideString := func(pos int) bool {
+			for _, span := range spans {
+				if pos > span[0] && pos < span[1] {
+					return true
+				}
+			}
+			return false
+		}
+		for _, a := range inlineIDListRe.FindAllStringSubmatchIndex(args, -1) {
+			name := args[a[2]:a[3]]
+			if insideString(a[0]) || !idListNameRe.MatchString(name) {
 				continue
 			}
-			value := a[2]
-			if value == "" {
-				value = a[3]
+			for _, v := range inlineStringRe.FindAllStringSubmatch(args[a[4]:a[5]], -1) {
+				value := v[1]
+				if value == "" {
+					value = v[0]
+				}
+				add(field, name, value)
 			}
-			if value == "" {
+		}
+		for _, a := range inlineIDRe.FindAllStringSubmatchIndex(args, -1) {
+			name := args[a[2]:a[3]]
+			if insideString(a[0]) || !idNameRe.MatchString(name) {
 				continue
 			}
-			if out[field] == nil {
-				out[field] = map[string]string{}
+			value := ""
+			if a[4] >= 0 {
+				value = args[a[4]:a[5]]
+			} else if a[6] >= 0 {
+				value = args[a[6]:a[7]]
 			}
-			if _, ok := out[field][a[1]]; !ok {
-				out[field][a[1]] = value
-			}
+			add(field, name, value)
 		}
 	}
 	return out
+}
+
+// stringSpans returns [start,end) spans of string and
+// block-string literals in a GraphQL fragment.
+func stringSpans(s string) [][2]int {
+	spans := [][2]int{}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '"' {
+			continue
+		}
+		if strings.HasPrefix(s[i:], `\"\"\"`) {
+			end := strings.Index(s[i+3:], `\"\"\"`)
+			if end < 0 {
+				return append(spans, [2]int{i, len(s)})
+			}
+			spans = append(spans, [2]int{i, i + 3 + end + 3})
+			i += 3 + end + 2
+			continue
+		}
+		j := i + 1
+		for j < len(s) {
+			if s[j] == '\\' {
+				j += 2
+				continue
+			}
+			if s[j] == '"' {
+				break
+			}
+			j++
+		}
+		if j >= len(s) {
+			return append(spans, [2]int{i, len(s)})
+		}
+		spans = append(spans, [2]int{i, j + 1})
+		i = j
+	}
+	return spans
 }
 
 var sensitiveNames = map[string]bool{
@@ -909,7 +1207,7 @@ func dataHasField(response any, field string) bool {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, val := range t {
-				if k == field || walk(val) {
+				if k == field && val != nil || walk(val) {
 					return true
 				}
 			}
@@ -923,4 +1221,29 @@ func dataHasField(response any, field string) bool {
 		return false
 	}
 	return walk(obj["data"])
+}
+
+var numericIDRe = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
+
+// canonicalNumericID renders an integer-valued numeric
+// ID canonically ("042", "+42", "42.0" -> "42") using
+// string arithmetic only.
+func canonicalNumericID(value string) (string, bool) {
+	if !numericIDRe.MatchString(value) {
+		return "", false
+	}
+	neg := strings.HasPrefix(value, "-")
+	value = strings.TrimLeft(value, "+-")
+	intPart, frac, _ := strings.Cut(value, ".")
+	if strings.Trim(frac, "0") != "" {
+		return "", false
+	}
+	intPart = strings.TrimLeft(intPart, "0")
+	if intPart == "" {
+		return "0", true
+	}
+	if neg {
+		return "-" + intPart, true
+	}
+	return intPart, true
 }

@@ -199,16 +199,17 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 	}
 	if headerValueSafe(otherID) {
 		for _, h := range ex.RequestHeaders {
-			if !h.Present || h.Value == "" || !commonIDHeaders[strings.ToLower(h.Name)] {
+			name := strings.TrimSpace(h.Name)
+			if !h.Present || h.Value == "" || !commonIDHeaders[strings.ToLower(name)] {
 				continue
 			}
 			for _, hit := range findOccurrences(h.Value, []string{ownerID}) {
 				m := base
 				m.Kind = KindHeader
 				m.Headers = map[string]string{
-					h.Name: replaceAt(h.Value, hit.start, hit.end, otherID),
+					name: replaceAt(h.Value, hit.start, hit.end, otherID),
 				}
-				m.Description = fmt.Sprintf("swap owner ID in header %q", cleanName(h.Name))
+				m.Description = fmt.Sprintf("swap owner ID in header %q", cleanName(name))
 				add(m)
 			}
 		}
@@ -589,7 +590,14 @@ func pathHits(path, ownerID string) []hit {
 		}
 		if seg != "" {
 			segment++
-			for _, h := range findOccurrences(seg, escapedNeedles(ownerID)) {
+			// Matrix parameters (";jsessionid=...") are
+			// session plumbing, never the object: only
+			// the segment proper is judged.
+			judged := seg
+			if i := strings.IndexByte(judged, ';'); i >= 0 {
+				judged = judged[:i]
+			}
+			for _, h := range findOccurrences(judged, escapedNeedles(ownerID)) {
 				h.start += offset
 				h.end += offset
 				h.segment = segment
