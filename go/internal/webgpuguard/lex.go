@@ -44,11 +44,7 @@ func extractJS(body string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				break
-			}
-			i += 4 + end + 3
+			i = skipHTMLComment(body, i)
 			sawMarkup = true
 			continue
 		}
@@ -86,6 +82,7 @@ func extractJS(body string) []string {
 			break
 		}
 		sawMarkup = true
+		closing := body[i+1] == '/'
 		attrs := parseAttrs(body[k:end])
 		if name == "script" && body[i+1] != '/' {
 			contentStart := end + 1
@@ -109,11 +106,26 @@ func extractJS(body string) []string {
 			continue
 		}
 		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
+			if !closing && len(attr) > 2 && strings.HasPrefix(attr, "on") {
 				out = append(out, value)
 			}
 		}
 		i = end + 1
+		// Inert containers: template content and raw-text
+		// element content is text, not markup — a script
+		// or handler quoted inside never runs. The
+		// element's own handler attributes above are live.
+		if !closing {
+			switch name {
+			case "template":
+				i = skipTemplateContent(lower, i)
+			case "style", "textarea", "title", "xmp",
+				"noembed", "noframes", "noscript", "iframe":
+				i = skipRawContent(lower, i, name)
+			case "plaintext":
+				i = len(body)
+			}
+		}
 	}
 	if !sawMarkup {
 		return []string{body}
@@ -486,4 +498,91 @@ func literalValue(literals []string, idx string) string {
 		return ""
 	}
 	return literals[n]
+}
+
+// skipHTMLComment returns the index just past a comment
+// starting at i, honouring abrupt <!--> / <!---> closes
+// and the incorrect --!> close; unterminated swallows rest.
+func skipHTMLComment(body string, i int) int {
+	rest := body[i+4:]
+	if strings.HasPrefix(rest, ">") {
+		return i + 5
+	}
+	if strings.HasPrefix(rest, "->") {
+		return i + 6
+	}
+	end, width := -1, 0
+	if j := strings.Index(rest, "-->"); j >= 0 {
+		end, width = j, 3
+	}
+	if j := strings.Index(rest, "--!>"); j >= 0 && (end < 0 || j < end) {
+		end, width = j, 4
+	}
+	if end < 0 {
+		return len(body)
+	}
+	return i + 4 + end + width
+}
+
+func skipRawContent(lower string, i int, name string) int {
+	close := "</" + name
+	for from := i; ; {
+		idx := strings.Index(lower[from:], close)
+		if idx < 0 {
+			return len(lower)
+		}
+		at := from + idx
+		after := at + len(close)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			gt := strings.IndexByte(lower[at:], '>')
+			if gt < 0 {
+				return len(lower)
+			}
+			return at + gt + 1
+		}
+		from = after
+	}
+}
+
+func skipTemplateContent(lower string, i int) int {
+	depth := 1
+	for i < len(lower) {
+		open := indexTagBoundary(lower, i, "<template")
+		close := indexTagBoundary(lower, i, "</template")
+		if close < 0 {
+			return len(lower)
+		}
+		if open >= 0 && open < close {
+			depth++
+			i = open + len("<template")
+			continue
+		}
+		depth--
+		gt := strings.IndexByte(lower[close:], '>')
+		if gt < 0 {
+			return len(lower)
+		}
+		i = close + gt + 1
+		if depth == 0 {
+			return i
+		}
+	}
+	return i
+}
+
+func indexTagBoundary(lower string, from int, prefix string) int {
+	for {
+		idx := strings.Index(lower[from:], prefix)
+		if idx < 0 {
+			return -1
+		}
+		at := from + idx
+		after := at + len(prefix)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return at
+		}
+		from = after
+	}
 }

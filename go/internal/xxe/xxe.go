@@ -171,7 +171,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(markers) == 0 {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		endpoint := endpointTemplate(ex.URL)
 		for _, marker := range markers {
 			key := method + "\x00" + endpoint + "\x00" + marker
@@ -185,7 +185,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = agg
 			}
 			agg.entry.Hits++
-			agg.identities[ex.IdentityLabel] = true
+			agg.identities[normalizeLabel(ex.IdentityLabel)] = true
 			agg.statuses[ex.Status] = true
 			if ex.Status >= 200 && ex.Status < 300 {
 				agg.served = true
@@ -310,7 +310,7 @@ func detectMarkers(body string) []string {
 // an ENTITY quoted in a comment or trailing after the
 // root element resolves nothing.
 func scanBody(body string, found map[string]bool) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	i := 0
 	for i < len(body) {
 		lt := strings.IndexByte(body[i:], '<')
@@ -348,9 +348,40 @@ func scanBody(body string, found map[string]bool) {
 			}
 			i = next
 		default:
-			i++
+			// An element tag: skip it quote-aware so markup
+			// quoted inside an attribute value is inert.
+			if i+1 < len(body) && (isNameStart(body[i+1]) || body[i+1] == '/') {
+				i = skipTag(body, i)
+			} else {
+				i++
+			}
 		}
 	}
+}
+
+func isNameStart(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80
+}
+
+// skipTag returns the index just past the '>' ending the
+// tag at body[i], honouring quoted attribute values.
+func skipTag(body string, i int) int {
+	var quote byte
+	for i < len(body) {
+		c := body[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '>':
+			return i + 1
+		}
+		i++
+	}
+	return len(body)
 }
 
 // parseDoctype splits a DOCTYPE declaration (starting
@@ -374,6 +405,14 @@ func parseDoctype(body string, i int) (head, subset string, next int) {
 				break
 			}
 			i += 4 + end + 3
+			continue
+		}
+		if quote == 0 && strings.HasPrefix(body[i:], "<?") {
+			end := strings.Index(body[i+2:], "?>")
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
 			continue
 		}
 		if quote != 0 {
@@ -418,17 +457,34 @@ func parseDoctype(body string, i int) (head, subset string, next int) {
 }
 
 func stripXMLComments(s string) string {
+	// Single pass with a builder: repeated concatenation
+	// was quadratic on comment-stuffed subsets (wave 51).
+	var b strings.Builder
 	for {
 		start := strings.Index(s, "<!--")
 		if start < 0 {
-			return s
+			b.WriteString(s)
+			return b.String()
 		}
+		b.WriteString(s[:start])
 		end := strings.Index(s[start+4:], "-->")
 		if end < 0 {
-			return s[:start]
+			return b.String()
 		}
-		s = s[:start] + s[start+4+end+3:]
+		s = s[start+4+end+3:]
 	}
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets into the original body.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 func isXMLSpace(b byte) bool {
@@ -544,12 +600,16 @@ func hex4(s string) (int, bool) {
 // recording without a host templates to its path alone,
 // and a malformed URL to "/".
 func endpointTemplate(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(browserURLSpelling(rawURL))
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}
@@ -563,9 +623,9 @@ func endpointTemplate(rawURL string) string {
 	switch {
 	case parsed.Host != "" && parsed.Scheme != "":
 		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + endpoint
+			canonicalHostPort(parsed.Scheme, parsed.Host) + endpoint
 	case parsed.Host != "":
-		endpoint = "//" + strings.ToLower(parsed.Host) + endpoint
+		endpoint = "//" + canonicalHostPort("", parsed.Host) + endpoint
 	}
 	return endpoint
 }

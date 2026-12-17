@@ -22,19 +22,37 @@ import (
 // real call, and escape-spelled identifiers still match.
 
 var (
-	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
+	// Bracket member access with one literal, or several
+	// concatenated/interpolated literals: ['op'+'en'],
+	// [`op${'en'}`].
+	bracketMemberRe = regexp.MustCompile("\\[\\s*((?:\x01[0-9]+\x02\\s*\\+?\\s*)+)\\]")
+	placeholderRe   = regexp.MustCompile("\x01([0-9]+)\x02")
+	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
 	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
+	optionalIndexRe = regexp.MustCompile(`\?\.\s*\[`)
 	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
-	if !strings.HasPrefix(trimmed, "<") {
+// A recorded content type decides HTML vs script when
+// present; otherwise markup anywhere in the body makes
+// it HTML (prose before the first tag stays prose) and
+// a body with no markup is one script.
+func extractJS(body, contentType string) []string {
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	lowerBody := asciiLower(body)
+	if !strings.Contains(ct, "html") && !strings.HasPrefix(trimmed, "<") &&
+		!strings.Contains(lowerBody, "<script") &&
+		!strings.Contains(lowerBody, "</") &&
+		!strings.Contains(lowerBody, "<!--") &&
+		!strings.Contains(lowerBody, "<!doctype") {
+		return []string{body}
+	}
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -109,13 +127,33 @@ func extractJS(body string) []string {
 			continue
 		}
 		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
+			if eventHandlerAttrs[attr] {
 				out = append(out, value)
 			}
 		}
 		i = end + 1
+		if body[i-1] == '>' && name == "plaintext" {
+			break
+		}
+		if rawTextElements[name] && (i < 2 || body[i-2] != '/') {
+			// Raw-text/template content is not markup:
+			// a script quoted inside it never runs.
+			close := rawTextClose(lower, i, name)
+			if close < 0 {
+				break
+			}
+			gt := strings.IndexByte(body[close:], '>')
+			if gt < 0 {
+				break
+			}
+			i = close + gt + 1
+		}
 	}
-	if !sawMarkup {
+	if !sawMarkup && !strings.Contains(ct, "html") &&
+		!strings.Contains(lowerBody, "<script") &&
+		!strings.Contains(lowerBody, "</") &&
+		!strings.Contains(lowerBody, "<!--") &&
+		!strings.Contains(lowerBody, "<!doctype") {
 		return []string{body}
 	}
 	return out
@@ -224,20 +262,29 @@ func lexJS(src string) (string, []string) {
 	lexInto(src, &out, &literals)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
+	code = optionalIndexRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
-		n, err := strconv.Atoi(sub[1])
-		if err != nil || n < 0 || n >= len(literals) || !identRe.MatchString(literals[n]) {
+		name := ""
+		for _, idx := range placeholderRe.FindAllStringSubmatch(sub[1], -1) {
+			n, err := strconv.Atoi(idx[1])
+			if err != nil || n < 0 || n >= len(literals) {
+				return m
+			}
+			name += literals[n]
+		}
+		if !identRe.MatchString(name) {
 			return m
 		}
-		return "." + literals[n]
+		return "." + name
 	})
 	return code, literals
 }
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	prevWord := ""
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
@@ -247,10 +294,13 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		c := src[i]
 		switch {
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
-			for i < len(src) && src[i] != '\n' {
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' &&
+				!strings.HasPrefix(src[i:], "\u2028") &&
+				!strings.HasPrefix(src[i:], "\u2029") {
 				i++
 			}
 			out.WriteByte(' ')
+			prevWord = ""
 		case c == '/' && i+1 < len(src) && src[i+1] == '*':
 			end := strings.Index(src[i+2:], "*/")
 			if end < 0 {
@@ -266,7 +316,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
-		case c == '/' && regexAllowed(prevSignificant):
+		case c == '/' && regexAllowed(prevSignificant, prevWord):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
@@ -299,12 +349,22 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
 			}
+			if isIdentByte(c) {
+				prevWord += string(c)
+			} else if !isHTMLSpace(c) {
+				prevWord = ""
+			}
 			i++
 		}
 	}
 }
 
-func regexAllowed(prev byte) bool {
+func regexAllowed(prev byte, prevWord string) bool {
+	switch prevWord {
+	case "return", "typeof", "case", "delete", "void", "in",
+		"of", "new", "yield", "await", "else", "do":
+		return true
+	}
 	switch prev {
 	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
@@ -486,4 +546,101 @@ func literalValue(literals []string, idx string) string {
 		return ""
 	}
 	return literals[n]
+}
+
+// rawTextElements carry text, not markup: a script
+// quoted inside one never runs. Template content is
+// inert until cloned; noscript content is text when
+// scripting is enabled.
+var rawTextElements = map[string]bool{
+	"style": true, "textarea": true, "title": true,
+	"xmp": true, "noscript": true, "template": true,
+	"iframe": true, "noembed": true, "noframes": true,
+}
+
+// rawTextClose finds the matching close tag for a
+// raw-text element, honouring nested template elements.
+func rawTextClose(lower string, from int, name string) int {
+	depth := 1
+	for from < len(lower) {
+		close := strings.Index(lower[from:], "</"+name)
+		if close < 0 {
+			return -1
+		}
+		close += from
+		after := close + 2 + len(name)
+		if after < len(lower) &&
+			!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			from = after
+			continue
+		}
+		if name == "template" {
+			depth += strings.Count(lower[from:close], "<template")
+			depth--
+			if depth > 0 {
+				gt := strings.IndexByte(lower[close:], '>')
+				if gt < 0 {
+					return -1
+				}
+				from = close + gt + 1
+				continue
+			}
+		}
+		return close
+	}
+	return -1
+}
+
+// eventHandlerAttrs are the standard inline event
+// handler content attributes; an unknown on* attribute
+// (once=, oncustom=) registers nothing in a browser.
+var eventHandlerAttrs = map[string]bool{
+	"onabort": true, "onafterprint": true, "onanimationend": true,
+	"onanimationiteration": true, "onanimationstart": true,
+	"onauxclick": true, "onbeforeinput": true, "onbeforeprint": true,
+	"onbeforeunload": true, "onblur": true, "oncancel": true,
+	"oncanplay": true, "oncanplaythrough": true, "onchange": true,
+	"onclick": true, "onclose": true, "oncontextmenu": true,
+	"oncopy": true, "oncuechange": true, "oncut": true,
+	"ondblclick": true, "ondrag": true, "ondragend": true,
+	"ondragenter": true, "ondragleave": true, "ondragover": true,
+	"ondragstart": true, "ondrop": true, "ondurationchange": true,
+	"onemptied": true, "onended": true, "onerror": true,
+	"onfocus": true, "onfocusin": true, "onfocusout": true,
+	"onformdata": true, "ongotpointercapture": true, "onhashchange": true,
+	"oninput": true, "oninvalid": true, "onkeydown": true,
+	"onkeypress": true, "onkeyup": true, "onlanguagechange": true,
+	"onload": true, "onloadeddata": true, "onloadedmetadata": true,
+	"onloadstart": true, "onlostpointercapture": true, "onmessage": true,
+	"onmousedown": true, "onmouseenter": true, "onmouseleave": true,
+	"onmousemove": true, "onmouseout": true, "onmouseover": true,
+	"onmouseup": true, "onoffline": true, "ononline": true,
+	"onpagehide": true, "onpageshow": true, "onpaste": true,
+	"onpause": true, "onplay": true, "onplaying": true,
+	"onpointercancel": true, "onpointerdown": true, "onpointerenter": true,
+	"onpointerleave": true, "onpointermove": true, "onpointerout": true,
+	"onpointerover": true, "onpointerup": true, "onpopstate": true,
+	"onprogress": true, "onratechange": true, "onreset": true,
+	"onresize": true, "onscroll": true, "onsearch": true,
+	"onseeked": true, "onseeking": true, "onselect": true,
+	"onslotchange": true, "onstalled": true, "onsubmit": true,
+	"onsuspend": true, "ontimeupdate": true, "ontoggle": true,
+	"ontouchcancel": true, "ontouchend": true, "ontouchmove": true,
+	"ontouchstart": true, "ontransitionend": true, "onunhandledrejection": true,
+	"onunload": true, "onvolumechange": true, "onwaiting": true,
+	"onwheel": true,
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte offsets in bodies with invalid UTF-8 (where
+// strings.ToLower would substitute U+FFFD and shift
+// every index after it).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }

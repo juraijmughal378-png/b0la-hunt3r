@@ -108,7 +108,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				g.shapes[shape] = true
 			}
 		}
-		scan(body, page, add)
+		contentType, _ := models.HeaderValue(ex.ResponseHeaders, "content-type")
+		scan(body, contentType, page, add)
 	}
 	out := []Entry{}
 	for _, g := range groups {
@@ -140,10 +141,16 @@ var cacheMethodRe = regexp.MustCompile(globalQualifier + `caches\s*\.\s*(open|ma
 // window/globalThis/self-qualified); a member
 // lookalike such as foo.caches stays inert, and a
 // bare reference without a call is not a use.
-func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+func scan(body, contentType string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
-	for _, snippet := range extractJS(body) {
+	for _, snippet := range extractJS(body, contentType) {
+		// Keyword prefilter: every matchable shape carries
+		// "caches" or a \u escape spelling part of it.
+		if !strings.Contains(snippet, "caches") &&
+			!strings.Contains(snippet, `\u`) {
+			continue
+		}
 		code, _ := lexJS(snippet)
 		for _, m := range cacheMethodRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
@@ -242,11 +249,17 @@ func parsePage(raw string) (*url.URL, error) {
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
 // normalizeMethod upper-cases a method and drops

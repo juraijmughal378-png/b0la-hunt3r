@@ -19,7 +19,8 @@
 //     attribute inside an SVG block.
 //   - svgguard_javascript_href (loud): href/xlink:href
 //     with a javascript: target (entity/whitespace
-//     obfuscation normalised before judging).
+//     obfuscation normalised before judging), including
+//     an <animate>/<set> that retargets href to one.
 //   - svgguard_foreign_object (quiet): <foreignObject>
 //     element — embedded HTML surface.
 //   - svgguard_clean_svg (quiet): SVG block with none of
@@ -53,17 +54,70 @@ const (
 	VerdictCleanSVG       = "svgguard_clean_svg"
 )
 
+// knownSVGEvents is the set of event-handler content
+// attributes a browser actually compiles (HTML global
+// handlers plus the SVG animation/zoom handlers). An
+// unknown on* attribute (onbanana=, oncustomthing=) is
+// inert markup, not a handler (wave 61; this supersedes
+// the wave-8 "other" pin for unknown names).
 var knownSVGEvents = map[string]bool{
-	"onload": true, "onerror": true, "onclick": true,
-	"onmouseover": true, "onmouseout": true, "onfocus": true,
-	"onblur": true, "onbegin": true, "onend": true,
-	"onrepeat": true, "onactivate": true, "onresize": true,
-	"onscroll": true, "onunload": true, "onabort": true,
-	"onkeydown": true, "onkeyup": true, "onkeypress": true,
-	"onmousedown": true, "onmouseup": true, "onmousemove": true,
-	"onanimationstart": true, "onanimationend": true,
-	"ontransitionend": true, "onpointerdown": true,
-	"onpointerup": true, "ontouchstart": true, "ontouchend": true,
+	"onabort": true, "onactivate": true, "onafterprint": true,
+	"onanimationcancel": true, "onanimationend": true,
+	"onanimationiteration": true, "onanimationstart": true,
+	"onauxclick": true, "onbeforeinput": true,
+	"onbeforematch": true, "onbeforeprint": true,
+	"onbeforetoggle": true, "onbeforeunload": true,
+	"onbegin": true, "onblur": true, "oncancel": true,
+	"oncanplay": true, "oncanplaythrough": true,
+	"onchange": true, "onclick": true, "onclose": true,
+	"oncontentvisibilityautostatechange": true,
+	"oncontextlost":                      true, "oncontextmenu": true,
+	"oncontextrestored": true, "oncopy": true,
+	"oncuechange": true, "oncut": true, "ondblclick": true,
+	"ondrag": true, "ondragend": true, "ondragenter": true,
+	"ondragleave": true, "ondragover": true,
+	"ondragstart": true, "ondrop": true,
+	"ondurationchange": true, "onemptied": true,
+	"onend": true, "onended": true,
+	"onenterpictureinpicture": true, "onerror": true,
+	"onfocus": true, "onfocusin": true, "onfocusout": true,
+	"onformdata": true, "ongotpointercapture": true,
+	"onhashchange": true, "oninput": true, "oninvalid": true,
+	"onkeydown": true, "onkeypress": true, "onkeyup": true,
+	"onlanguagechange": true, "onleavepictureinpicture": true,
+	"onload": true, "onloadeddata": true,
+	"onloadedmetadata": true, "onloadstart": true,
+	"onlostpointercapture": true, "onmessage": true,
+	"onmessageerror": true, "onmousedown": true,
+	"onmouseenter": true, "onmouseleave": true,
+	"onmousemove": true, "onmouseout": true,
+	"onmouseover": true, "onmouseup": true,
+	"onmousewheel": true, "onoffline": true, "ononline": true,
+	"onpagehide": true, "onpageshow": true, "onpaste": true,
+	"onpause": true, "onplay": true, "onplaying": true,
+	"onpointercancel": true, "onpointerdown": true,
+	"onpointerenter": true, "onpointerleave": true,
+	"onpointermove": true, "onpointerout": true,
+	"onpointerover": true, "onpointerrawupdate": true,
+	"onpointerup": true, "onpopstate": true,
+	"onprogress": true, "onratechange": true,
+	"onreadystatechange": true, "onrepeat": true,
+	"onrejectionhandled": true, "onreset": true,
+	"onresize": true, "onscroll": true, "onscrollend": true,
+	"onsearch": true, "onsecuritypolicyviolation": true,
+	"onseeked": true, "onseeking": true, "onselect": true,
+	"onshow": true, "onslotchange": true, "onstalled": true,
+	"onstorage": true, "onsubmit": true, "onsuspend": true,
+	"ontimeupdate": true, "ontoggle": true,
+	"ontouchcancel": true, "ontouchend": true,
+	"ontouchmove": true, "ontouchstart": true,
+	"ontransitioncancel": true, "ontransitionend": true,
+	"ontransitionrun": true, "ontransitionstart": true,
+	"onunhandledrejection": true, "onunload": true,
+	"onvolumechange": true, "onwaiting": true,
+	"onwebkitanimationend": true, "onwebkitanimationstart": true,
+	"onwebkittransitionend": true, "onwheel": true,
+	"onzoom": true,
 }
 
 // maxBodyScan bounds the HTML/SVG scanned per response.
@@ -119,7 +173,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -132,7 +186,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if identity := normalizeIdentity(ex.IdentityLabel); identity != "" {
+			g.identities[identity] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -148,6 +204,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		if !svgOpenRe.MatchString(body) {
+			continue
+		}
+		// A JSON body quoting SVG markup is data, not a
+		// document a browser parses as HTML/SVG.
+		if essence, ok := contentTypeEssence(ex); ok &&
+			(essence == "application/json" ||
+				strings.HasSuffix(essence, "+json")) {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -228,34 +291,217 @@ func xmlMode(ex models.Exchange, page *url.URL) bool {
 	return strings.HasSuffix(strings.ToLower(page.Path), ".svg")
 }
 
-// isJavaScriptTarget normalises a link target the way a
-// browser's scheme check effectively does — character
-// references decoded once, whitespace/control characters
-// removed — then judges the scheme. A non-breaking space
-// is not URL whitespace and keeps the target relative.
+// isJavaScriptTarget judges an HTML attribute value as a
+// javascript: target. isJavaScriptTargetMode does the
+// same for the document's actual mode: in XML only the
+// five predefined entities and valid numeric references
+// decode (an undefined &Tab; is a well-formedness error,
+// not a tab), and literal tab/newline in an attribute
+// value normalise to a space before judging, while a
+// character-reference tab/newline survives to the URL
+// parser.
 func isJavaScriptTarget(raw string) bool {
-	decoded := html.UnescapeString(raw)
+	return isJavaScriptTargetMode(raw, false)
+}
+
+func isJavaScriptTargetMode(raw string, xml bool) bool {
+	decoded, ok := decodeAttrValue(raw, xml)
+	return ok && isJavaScriptDecoded(decoded)
+}
+
+// isJavaScriptDecoded applies the WHATWG URL cleanup a
+// browser's scheme check does: tab/LF/CR vanish anywhere
+// and leading/trailing C0 controls and spaces strip, then
+// the scheme is judged. An internal space or other
+// control (java script:, java\x01script:) is not URL
+// whitespace and keeps the target relative, as does a
+// leading non-breaking space.
+func isJavaScriptDecoded(decoded string) bool {
 	var b strings.Builder
-	for _, r := range decoded {
-		if r > ' ' && r != 0x7f {
-			b.WriteRune(r)
+	b.Grow(len(decoded))
+	for i := 0; i < len(decoded); i++ {
+		if c := decoded[i]; c != '\t' && c != '\n' && c != '\r' {
+			b.WriteByte(c)
 		}
 	}
-	return strings.HasPrefix(strings.ToLower(b.String()), "javascript:")
+	s := b.String()
+	for len(s) > 0 && s[0] <= ' ' {
+		s = s[1:]
+	}
+	return strings.HasPrefix(asciiLower(s), "javascript:")
+}
+
+// decodeAttrValue decodes an attribute value exactly
+// once, in the document's mode. ok is false for an XML
+// value a parser would reject outright (undefined or
+// malformed entity, invalid character reference, a
+// literal "<"), which makes the whole document inert.
+func decodeAttrValue(raw string, xml bool) (string, bool) {
+	if !xml {
+		return html.UnescapeString(
+			strings.ReplaceAll(raw, "\x00", "\ufffd")), true
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		switch c := raw[i]; c {
+		case '\t', '\n', '\r':
+			b.WriteByte(' ')
+			i++
+		case '<':
+			return "", false
+		case '&':
+			semi := strings.IndexByte(raw[i:], ';')
+			if semi < 0 {
+				return "", false
+			}
+			entity := raw[i+1 : i+semi]
+			switch entity {
+			case "amp":
+				b.WriteByte('&')
+			case "lt":
+				b.WriteByte('<')
+			case "gt":
+				b.WriteByte('>')
+			case "quot":
+				b.WriteByte('"')
+			case "apos":
+				b.WriteByte('\'')
+			default:
+				r, ok := xmlCharRef(entity)
+				if !ok {
+					return "", false
+				}
+				b.WriteRune(r)
+			}
+			i += semi + 1
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), true
+}
+
+// xmlCharRef parses a numeric character reference body
+// ("#106" / "#x6a") and reports the rune only when it is
+// a character XML allows.
+func xmlCharRef(entity string) (rune, bool) {
+	if len(entity) < 2 || entity[0] != '#' {
+		return 0, false
+	}
+	digits, base := entity[1:], 10
+	if len(digits) > 1 && digits[0] == 'x' {
+		digits, base = digits[1:], 16
+	}
+	if digits == "" || len(digits) > 7 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(digits); i++ {
+		d := digits[i]
+		var v int
+		switch {
+		case d >= '0' && d <= '9':
+			v = int(d - '0')
+		case base == 16 && d >= 'a' && d <= 'f':
+			v = int(d-'a') + 10
+		case base == 16 && d >= 'A' && d <= 'F':
+			v = int(d-'A') + 10
+		default:
+			return 0, false
+		}
+		n = n*base + v
+	}
+	if n == 0x9 || n == 0xa || n == 0xd ||
+		n >= 0x20 && n <= 0xd7ff ||
+		n >= 0xe000 && n <= 0xfffd ||
+		n >= 0x10000 && n <= 0x10ffff {
+		return rune(n), true
+	}
+	return 0, false
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices into the original stay valid on
+// unicode input (a Kelvin sign or dotted capital I must
+// not shift offsets the way strings.ToLower does).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func asciiUpper(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' {
+			b[i] = c - ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// normalizeIdentity folds an identity label for
+// aggregation and Detail: padding, internal whitespace
+// (including newlines) and zero-width/bidi dressing
+// cannot split one identity or inject a fake detail
+// line. Only the first field is the identity.
+func normalizeIdentity(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod folds a recorded method for grouping:
+// whitespace/control/zero-width dressing vanishes and the
+// token upper-cases, so " post ", "PO\nST" and POST are
+// one method and none can inject a detail line.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == 0x85 ||
+			r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e || r == 0x2028 ||
+			r == 0x2029 || r >= 0x2060 && r <= 0x2064 {
+			return -1
+		}
+		return r
+	}, method)
+	return asciiUpper(method)
 }
 
 type svgAttr struct{ name, value string }
 
 // scanSVG walks real tags in the body, tracking SVG element
 // depth. Comments, CDATA, processing instructions, text
-// content and raw-text element content are inert; only
-// attributes on tags inside an SVG element (or the svg tag
-// itself) are judged, by exact name, first duplicate wins.
-// Nested, unclosed and self-closing SVG elements are blocks
-// as a browser builds them.
+// content, template content, plaintext and raw-text element
+// content are inert; only attributes on tags inside an SVG
+// element (or the svg tag itself) are judged, by exact
+// name, first duplicate wins. Nested, unclosed and
+// self-closing SVG elements are blocks as a browser builds
+// them.
 func scanSVG(body, context string, xml bool,
 	add func(verdict string, loud bool, shape string)) {
 	depth := 0
+	templateDepth := 0
+	foreignDepth := 0
 	blockFound := false
 	emit := func(verdict string, loud bool, shape string) {
 		add(verdict, loud, context+":"+shape)
@@ -270,12 +516,7 @@ func scanSVG(body, context string, xml bool,
 		rest := body[i:]
 		switch {
 		case strings.HasPrefix(rest, "<!--"):
-			end := strings.Index(rest[4:], "-->")
-			if end < 0 {
-				i = len(body)
-			} else {
-				i += 4 + end + 3
-			}
+			i += skipComment(rest, xml)
 			continue
 		case strings.HasPrefix(rest, "<![CDATA["):
 			end := strings.Index(rest[9:], "]]>")
@@ -303,14 +544,39 @@ func scanSVG(body, context string, xml bool,
 			}
 			continue
 		}
-		name, attrs, selfClosing, next, closing, ok := parseTag(rest)
+		// A bogus comment (</ followed by a non-letter, or
+		// the dropped </>) runs to the next ">": markup
+		// spelled inside it is inert.
+		if strings.HasPrefix(rest, "</") && len(rest) > 2 &&
+			!isASCIILetter(rest[2]) {
+			if gt := strings.IndexByte(rest, '>'); gt >= 0 {
+				i += gt + 1
+			} else {
+				i = len(body)
+			}
+			continue
+		}
+		name, attrs, selfClosing, next, closing, ok := parseTag(rest, xml)
 		if !ok {
 			i++
 			continue
 		}
 		i += next
 		local := localName(name, xml)
+		// In foreign content a self-closing slash is
+		// acknowledged; in HTML content it is ignored, so
+		// <script/> and <template/> still open their
+		// inert content.
+		foreignSelfClosing := selfClosing && depth > 0 &&
+			foreignDepth == 0
 		if closing {
+			if !xml && local == "template" && templateDepth > 0 {
+				templateDepth--
+				continue
+			}
+			if templateDepth > 0 {
+				continue
+			}
 			if local == "svg" && depth > 0 {
 				depth--
 				if depth == 0 {
@@ -320,6 +586,22 @@ func scanSVG(body, context string, xml bool,
 					blockFound = false
 				}
 			}
+			if isForeignObject(local, xml) && foreignDepth > 0 {
+				foreignDepth--
+			}
+			continue
+		}
+		if templateDepth > 0 {
+			// Template content is inert until cloned:
+			// only nested templates and raw-text content
+			// (whose close tag could hide a </template>
+			// spelling) change the state.
+			switch {
+			case !xml && local == "template" && !foreignSelfClosing:
+				templateDepth++
+			case !xml && isRawTextElement(local) && !foreignSelfClosing:
+				i += skipRawText(body[i:], local)
+			}
 			continue
 		}
 		isSVG := local == "svg"
@@ -328,27 +610,31 @@ func scanSVG(body, context string, xml bool,
 			for _, attr := range attrs {
 				attrName := attr.name
 				if !xml {
-					attrName = strings.ToLower(attrName)
+					attrName = asciiLower(attrName)
 				}
-				if isHandlerName(attrName) {
-					handler := attrName
-					if !knownSVGEvents[handler] {
-						handler = "other"
-					}
+				if knownSVGEvents[attrName] {
 					emit(VerdictEventHandler, true,
-						"event-handler:"+handler)
+						"event-handler:"+attrName)
 				}
 				if (attrName == "href" || attrName == "xlink:href") &&
-					isJavaScriptTarget(attr.value) {
+					isJavaScriptTargetMode(attr.value, xml) {
 					emit(VerdictJavaScriptHref, true, "javascript-href")
 				}
 			}
-			if depth > 0 && local == "script" {
+			if depth > 0 && local == "script" &&
+				scriptTypeExecutable(attrs, xml) {
 				emit(VerdictScriptInSVG, true, "script")
 			}
-			if depth > 0 && (local == "foreignObject" ||
-				!xml && local == "foreignobject") {
+			if depth > 0 && (local == "animate" || local == "set") &&
+				animateJavaScriptHref(attrs, xml) {
+				emit(VerdictJavaScriptHref, true,
+					"animate-javascript-href")
+			}
+			if depth > 0 && isForeignObject(local, xml) {
 				emit(VerdictForeignObject, false, "foreign-object")
+				if !selfClosing {
+					foreignDepth++
+				}
 			}
 		}
 		if isSVG {
@@ -368,13 +654,148 @@ func scanSVG(body, context string, xml bool,
 			}
 			continue
 		}
-		if !xml && !selfClosing && isRawTextElement(local) {
+		if !xml && local == "plaintext" {
+			break // the rest of the document is text
+		}
+		if !xml && local == "template" {
+			if !foreignSelfClosing {
+				templateDepth = 1
+			}
+			continue
+		}
+		if !xml && isRawTextElement(local) && !foreignSelfClosing {
 			i += skipRawText(body[i:], local)
 		}
 	}
 	if depth > 0 && !blockFound {
 		add(VerdictCleanSVG, false, context+":clean")
 	}
+}
+
+func isForeignObject(local string, xml bool) bool {
+	return local == "foreignObject" ||
+		!xml && local == "foreignobject"
+}
+
+func isASCIILetter(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// skipComment returns the bytes a comment at the start of
+// rest consumes. In HTML the abrupt closes <!--> and
+// <!---> and the incorrect --!> close end the comment and
+// live markup after them counts; in XML only --> closes
+// (the other spellings are not well-formed). The scan is
+// a single pass over "--" occurrences, so many comments
+// stay linear.
+func skipComment(rest string, xml bool) int {
+	if !xml {
+		if strings.HasPrefix(rest, "<!-->") {
+			return 5
+		}
+		if strings.HasPrefix(rest, "<!--->") {
+			return 6
+		}
+	}
+	for from := 4; from < len(rest); {
+		j := strings.Index(rest[from:], "--")
+		if j < 0 {
+			return len(rest)
+		}
+		j += from
+		if j+2 < len(rest) && rest[j+2] == '>' {
+			return j + 3
+		}
+		if !xml && j+3 < len(rest) && rest[j+2] == '!' &&
+			rest[j+3] == '>' {
+			return j + 4
+		}
+		from = j + 1
+	}
+	return len(rest)
+}
+
+// attrValue returns the first attribute with the given
+// name (exact in XML, ASCII-folded in HTML), raw.
+func attrValue(attrs []svgAttr, name string, xml bool) (string, bool) {
+	for _, attr := range attrs {
+		attrName := attr.name
+		if !xml {
+			attrName = asciiLower(attrName)
+		}
+		if attrName == name {
+			return attr.value, true
+		}
+	}
+	return "", false
+}
+
+// scriptTypeExecutable reports whether a script element's
+// type lets it run: absent/empty, a JavaScript MIME type
+// essence, or module. A data block such as
+// type="application/json" inside SVG executes nothing.
+func scriptTypeExecutable(attrs []svgAttr, xml bool) bool {
+	raw, ok := attrValue(attrs, "type", xml)
+	if !ok {
+		return true
+	}
+	decoded, ok := decodeAttrValue(raw, xml)
+	if !ok {
+		return false
+	}
+	essence := asciiLower(strings.TrimSpace(decoded))
+	if i := strings.Index(essence, ";"); i >= 0 {
+		essence = strings.TrimSpace(essence[:i])
+	}
+	switch essence {
+	case "", "module", "text/javascript",
+		"application/javascript", "text/ecmascript",
+		"application/ecmascript", "text/jscript",
+		"text/livescript", "application/x-javascript",
+		"text/x-javascript":
+		return true
+	}
+	return false
+}
+
+// animateJavaScriptHref reports whether an <animate> or
+// <set> retargets href/xlink:href to a javascript: URL
+// (values list, to, from or by), which a click on the
+// animated link then runs. The attributeName value is
+// case-sensitive: HREF names no real attribute.
+func animateJavaScriptHref(attrs []svgAttr, xml bool) bool {
+	nameAttr := "attributename"
+	if xml {
+		nameAttr = "attributeName"
+	}
+	raw, ok := attrValue(attrs, nameAttr, xml)
+	if !ok {
+		return false
+	}
+	target, ok := decodeAttrValue(raw, xml)
+	if !ok || (target != "href" && target != "xlink:href") {
+		return false
+	}
+	for _, name := range []string{"values", "to", "from", "by"} {
+		raw, ok := attrValue(attrs, name, xml)
+		if !ok {
+			continue
+		}
+		decoded, ok := decodeAttrValue(raw, xml)
+		if !ok {
+			continue
+		}
+		candidates := []string{decoded}
+		if name == "values" {
+			candidates = strings.Split(decoded, ";")
+		}
+		for _, candidate := range candidates {
+			if isJavaScriptDecoded(candidate) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // localName folds a tag name for comparison: HTML names are
@@ -387,24 +808,17 @@ func localName(name string, xml bool) string {
 		}
 		return name
 	}
-	return strings.ToLower(name)
+	return asciiLower(name)
 }
 
-func isHandlerName(name string) bool {
-	if len(name) < 3 || !strings.HasPrefix(name, "on") {
-		return false
-	}
-	for _, r := range name[2:] {
-		if r < 'a' || r > 'z' {
-			return false
-		}
-	}
-	return true
-}
-
+// isRawTextElement lists the HTML elements whose content
+// is raw text or RCDATA: markup spelled inside is text,
+// not elements. Noscript content is raw text while
+// scripting is enabled, which is the recorded-page case.
 func isRawTextElement(name string) bool {
 	switch name {
-	case "script", "style", "textarea", "title":
+	case "script", "style", "textarea", "title", "xmp",
+		"iframe", "noembed", "noframes", "noscript":
 		return true
 	}
 	return false
@@ -440,51 +854,132 @@ func skipDeclaration(rest string) int {
 }
 
 // skipRawText skips raw-text content up to and including
-// the matching close tag.
+// the matching close tag. The search folds ASCII case in
+// place — no lower-cased copy of the remaining body, so
+// unicode before the close tag cannot shift offsets and
+// many raw-text elements stay linear.
 func skipRawText(rest, name string) int {
-	lower := strings.ToLower(rest)
-	needle := "</" + name
+	if name == "script" {
+		return skipScriptText(rest)
+	}
 	for from := 0; ; {
-		i := strings.Index(lower[from:], needle)
+		i := strings.Index(rest[from:], "</")
 		if i < 0 {
 			return len(rest)
 		}
 		i += from
-		after := i + len(needle)
-		if after >= len(rest) || strings.ContainsRune(
-			" \t\n\f\r/>", rune(rest[after])) {
-			if gt := strings.IndexByte(rest[after:], '>'); gt >= 0 {
-				return after + gt + 1
+		if equalFoldASCII(rest[i+2:], name) {
+			after := i + 2 + len(name)
+			if after >= len(rest) || isTagDelimiter(rest[after]) {
+				if gt := strings.IndexByte(rest[after:], '>'); gt >= 0 {
+					return after + gt + 1
+				}
+				return len(rest)
+			}
+		}
+		from = i + 2
+	}
+}
+
+// skipScriptText is skipRawText for script, honouring the
+// HTML script-data escaped states: inside <!-- ... --> a
+// nested <script> double-escapes, and the next </script>
+// only drops back to escaped instead of closing the
+// element, so markup quoted there stays inert.
+func skipScriptText(rest string) int {
+	const (
+		normal = iota
+		escaped
+		doubleEscaped
+	)
+	state := normal
+	for i := 0; i < len(rest); {
+		if state == escaped && strings.HasPrefix(rest[i:], "-->") {
+			state = normal
+			i += 3
+			continue
+		}
+		if rest[i] != '<' {
+			i++
+			continue
+		}
+		switch {
+		case strings.HasPrefix(rest[i:], "<!--"):
+			if state == normal {
+				state = escaped
+			}
+			i += 4
+		case equalFoldASCII(rest[i+1:], "/script") &&
+			(i+8 >= len(rest) || isTagDelimiter(rest[i+8])):
+			if state == doubleEscaped {
+				state = escaped
+				i += 8
+				continue
+			}
+			if gt := strings.IndexByte(rest[i:], '>'); gt >= 0 {
+				return i + gt + 1
 			}
 			return len(rest)
+		case state == escaped && equalFoldASCII(rest[i+1:], "script") &&
+			(i+7 >= len(rest) || isTagDelimiter(rest[i+7])):
+			state = doubleEscaped
+			i += 7
+		default:
+			i++
 		}
-		from = after
 	}
+	return len(rest)
+}
+
+func isTagDelimiter(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' ||
+		c == '\r' || c == '/' || c == '>'
+}
+
+// equalFoldASCII reports whether s begins with the
+// lower-case ASCII word, folding A-Z only.
+func equalFoldASCII(s, word string) bool {
+	if len(s) < len(word) {
+		return false
+	}
+	for i := 0; i < len(word); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != word[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // parseTag parses one tag at the start of rest (which
 // begins with <): name, attributes in order (first
-// duplicate wins, decided by the caller-visible list),
-// self-closing flag, bytes consumed and closing flag.
-// Attribute values are returned raw; entity decoding is
-// the judgement's job, exactly once.
-func parseTag(rest string) (name string, attrs []svgAttr,
+// duplicate wins — folded in HTML, exact in XML, where
+// HREF and href are different attributes), self-closing
+// flag, bytes consumed and closing flag. Attribute values
+// are returned raw; entity decoding is the judgement's
+// job, exactly once. A "<" not starting a name is text.
+func parseTag(rest string, xml bool) (name string, attrs []svgAttr,
 	selfClosing bool, next int, closing bool, ok bool) {
 	i := 1
 	if i < len(rest) && rest[i] == '/' {
 		closing = true
 		i++
 	}
+	if i >= len(rest) || !isASCIILetter(rest[i]) &&
+		!(xml && (rest[i] == '_' || rest[i] == ':' ||
+			rest[i] >= 0x80)) {
+		return "", nil, false, 0, false, false
+	}
 	start := i
 	for i < len(rest) && !isTagSpace(rest[i]) && rest[i] != '/' &&
 		rest[i] != '>' {
 		i++
 	}
-	if start == i {
-		return "", nil, false, 0, false, false
-	}
 	name = rest[start:i]
-	seen := map[string]bool{}
+	var seen map[string]bool
 	for i < len(rest) {
 		for i < len(rest) && isTagSpace(rest[i]) {
 			i++
@@ -543,9 +1038,18 @@ func parseTag(rest string) (name string, attrs []svgAttr,
 				value = rest[valueStart:i]
 			}
 		}
-		if attrName != "" && !seen[strings.ToLower(attrName)] {
-			seen[strings.ToLower(attrName)] = true
-			attrs = append(attrs, svgAttr{attrName, value})
+		if attrName != "" {
+			key := attrName
+			if !xml {
+				key = asciiLower(attrName)
+			}
+			if seen == nil {
+				seen = map[string]bool{}
+			}
+			if !seen[key] {
+				seen[key] = true
+				attrs = append(attrs, svgAttr{attrName, value})
+			}
 		}
 	}
 	return name, attrs, selfClosing, len(rest), closing, true
@@ -576,13 +1080,42 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts,
+				cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// cleanSegment percent-encodes control bytes in a path
+// segment so a decoded %0A cannot inject a detail line.
+func cleanSegment(seg string) string {
+	needs := false
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < 0x20 || seg[i] == 0x7f {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return seg
+	}
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c < 0x20 || c == 0x7f {
+			const hex = "0123456789ABCDEF"
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func isIDShaped(seg string) bool {

@@ -113,7 +113,17 @@ func extractJS(body string) []string {
 				out = append(out, value)
 			}
 		}
+		opening := body[i+1] != '/'
 		i = end + 1
+		// Raw-text, RCDATA and template content is
+		// inert text, never markup: a <script> spelled
+		// inside <textarea>/<title>/<style>/<template>
+		// does not run, and scanning it false-positives
+		// (wave 29). The element's own on* handler
+		// above is real and stays collected.
+		if opening && isInertContent(name) {
+			i = skipInertContent(body, lower, i, name)
+		}
 	}
 	if !sawMarkup {
 		return []string{body}
@@ -136,6 +146,65 @@ func scriptClose(lower string, from int) int {
 		}
 		from = after
 	}
+}
+
+// isInertContent names elements whose content a browser
+// never parses as markup (raw text / RCDATA), plus
+// template and noscript (scripting enabled) content.
+func isInertContent(name string) bool {
+	switch name {
+	case "style", "textarea", "title", "xmp", "noembed",
+		"noframes", "iframe", "template", "noscript",
+		"plaintext":
+		return true
+	}
+	return false
+}
+
+// skipInertContent returns the index just past the
+// matching close tag for inert content starting at i
+// (template nesting counted; plaintext runs to EOF).
+func skipInertContent(body, lower string, i int, name string) int {
+	if name == "plaintext" {
+		return len(body)
+	}
+	depth := 1
+	for i < len(body) {
+		close := strings.Index(lower[i:], "</"+name)
+		if close < 0 {
+			return len(body)
+		}
+		close += i
+		after := close + 2 + len(name)
+		if after < len(lower) &&
+			!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			i = after // e.g. </textareax> is not a close
+			continue
+		}
+		if name == "template" {
+			// A nested <template> before this close
+			// deepens; its close is consumed first.
+			if open := strings.Index(lower[i:], "<template"); open >= 0 && i+open < close {
+				oa := i + open + len("<template")
+				if oa >= len(lower) ||
+					strings.ContainsRune(" \t\n\f\r/>", rune(lower[oa])) {
+					depth++
+					i = oa
+					continue
+				}
+			}
+		}
+		gt := strings.IndexByte(body[close:], '>')
+		if gt < 0 {
+			return len(body)
+		}
+		i = close + gt + 1
+		depth--
+		if depth == 0 {
+			return i
+		}
+	}
+	return i
 }
 
 func executableScriptType(typ string) bool {

@@ -15,14 +15,14 @@
 // that makes one parser read the userinfo as the host and
 // another read the real host after the @.
 //
-// Limit, stated plainly: models.Exchange records NO
-// headers. The Host header is unobservable in the
-// recording, and so are X-Forwarded-Host, X-Host and
-// Forwarded as headers, so this module cannot see the
-// classic header-injection attempt at all. It inventories
-// only the parameter mirrors of those headers and
-// userinfo-bearing URLs. A clean result here says nothing
-// about header trust; that needs a live probe.
+// Limit, stated plainly: the Host header itself is every
+// request, not a signal, and recorded header values for
+// host-shaped names are redacted by design, so this
+// module judges the presence of X-Forwarded-Host and its
+// kin, their parameter mirrors, and userinfo-bearing
+// URLs — never whether the supplied value was trusted. A
+// clean result here says nothing about header trust; that
+// needs a live probe.
 //
 // Entries are grouped by (method, endpoint template,
 // parameter) — the endpoint is scheme://host/path with
@@ -60,6 +60,7 @@ package hostinject
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -99,10 +100,92 @@ var hostParams = map[string]bool{
 	"baseurl": true, "siteurl": true, "domain": true,
 	"xoriginalhost": true, "forwardedhost": true, "originalhost": true,
 	"httphost": true, "servername": true,
+	"xforwardedserver": true, "xhttphostoverride": true,
+}
+
+// hostHeaderNames maps a normalised recorded header name
+// to the canonical parameter name it is inventoried
+// under. Presence is the signal: recorded values for
+// these names are redacted by design and never read.
+var hostHeaderNames = map[string]string{
+	"xforwardedhost": "x-forwarded-host", "xhost": "x-host",
+	"forwarded": "forwarded", "xoriginalhost": "x-original-host",
+	"xforwardedserver":  "x-forwarded-server",
+	"xhttphostoverride": "x-http-host-override",
+}
+
+// foldFullwidth maps fullwidth ASCII and ideographic /
+// fullwidth dots to their ASCII forms, the UTS46 mapping
+// a browser applies to host spellings.
+func foldFullwidth(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			return 'A' + (r - 'Ａ')
+		case r == '。' || r == '．':
+			return '.'
+		case r == '－':
+			return '-'
+		case r == '＿':
+			return '_'
+		}
+		return r
+	}, s)
+}
+
+// normalizeLabel folds padded/control spellings of one
+// identity to its first field, so an identity can neither
+// split into several nor inject a line into Detail. The
+// label is length-capped so a hostile recording cannot
+// bloat the report.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, foldFullwidth(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	out := fields[0]
+	if runes := []rune(out); len(runes) > 64 {
+		out = string(runes[:64])
+	}
+	return out
+}
+
+// normalizeMethod takes the first field of a method,
+// upper-cases it and keeps token characters only. Digits
+// stay: GET2 is a different method from GET, not a padded
+// spelling of it.
+func normalizeMethod(method string) string {
+	fields := strings.Fields(foldFullwidth(method))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r - ('a' - 'A')
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
+			return r
+		}
+		return -1
+	}, fields[0])
 }
 
 func normaliseParam(name string) string {
-	name = strings.TrimSpace(name)
+	name = strings.TrimSpace(foldFullwidth(name))
 	if i := strings.IndexAny(name, " \t\r\n#"); i >= 0 {
 		name = name[:i]
 	}
@@ -201,7 +284,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		if label := strings.TrimSpace(identity); label != "" {
+		if label := normalizeLabel(identity); label != "" {
 			agg.identities[label] = true
 		}
 		agg.statuses[status] = true
@@ -210,18 +293,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	for _, ex := range exchanges {
-		rawURL := strings.ReplaceAll(ex.URL, "\\", "/")
-		parsed, err := url.Parse(rawURL)
+		parsed, err := parseRecordedURL(ex.URL)
 		if err != nil {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		method := normalizeMethod(ex.Method)
 		if method == "" {
 			continue
 		}
@@ -234,9 +310,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, false)
 			}
 		}
-		for _, header := range []string{"x-forwarded-host", "x-host", "forwarded", "x-original-host"} {
-			if models.HasHeader(ex.RequestHeaders, header) {
-				record(method, endpoint, header, ex.IdentityLabel, ex.Status, false)
+		seenHeaders := map[string]bool{}
+		for _, header := range ex.RequestHeaders {
+			if !header.Present {
+				continue
+			}
+			canonical, ok := hostHeaderNames[normaliseHeaderName(header.Name)]
+			if ok && !seenHeaders[canonical] {
+				seenHeaders[canonical] = true
+				record(method, endpoint, canonical, ex.IdentityLabel, ex.Status, false)
 			}
 		}
 		for _, param := range bodyParams(ex.RequestBody) {
@@ -341,22 +423,255 @@ func endpointTemplate(parsed *url.URL) string {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
+	// Bound the template: a hostile recording must not
+	// mint an unbounded endpoint (or Detail) from a huge
+	// path. Ordinary routes are far below either cap.
+	for i, seg := range segments {
+		if runes := []rune(seg); len(runes) > 128 {
+			segments[i] = string(runes[:128])
+		}
+	}
+	if len(segments) > 32 {
+		segments = append(segments[:32], "…")
+	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			normaliseHost(parsed.Host) + endpoint
+		scheme := strings.ToLower(parsed.Scheme)
+		prefix := scheme + "://"
+		if scheme == "" {
+			prefix = "//"
+		}
+		endpoint = prefix + normaliseHost(scheme, parsed.Host) + endpoint
 	}
 	return endpoint
 }
 
-func normaliseHost(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
-			host = host[:i]
+// parseRecordedURL parses a recorded URL the way a
+// browser resolves it: tab/newline bytes are stripped
+// anywhere, backslashes are slashes before the query, a
+// special scheme's authority needs no slashes, a stray
+// percent is literal, and a percent-encoded host decodes
+// before resolution (Go's parser rejects escapes in the
+// host). Without this, one obfuscated spelling silently
+// drops the whole exchange from the inventory.
+func parseRecordedURL(raw string) (*url.URL, error) {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if i := strings.IndexAny(clean, "?#"); i >= 0 {
+		clean = strings.ReplaceAll(clean[:i], "\\", "/") + clean[i:]
+	} else {
+		clean = strings.ReplaceAll(clean, "\\", "/")
+	}
+	lowered := strings.ToLower(clean)
+	for _, scheme := range []string{"https", "http", "wss", "ws", "ftp"} {
+		if !strings.HasPrefix(lowered, scheme+":") {
+			continue
+		}
+		rest := clean[len(scheme)+1:]
+		switch {
+		case strings.HasPrefix(rest, "//"), rest == "",
+			strings.HasPrefix(rest, "?"), strings.HasPrefix(rest, "#"):
+			clean = scheme + ":" + rest
+		case strings.HasPrefix(rest, "/"):
+			clean = scheme + "://" + rest[1:]
+		default:
+			clean = scheme + "://" + rest
+		}
+		break
+	}
+	clean = neutraliseStrayPercents(clean)
+	parsed, err := url.Parse(clean)
+	if err == nil {
+		return parsed, nil
+	}
+	// Percent-encoded host fallback: decode the hostport
+	// (after any userinfo) and retry, provided the decoded
+	// form is plain host characters.
+	start := -1
+	if strings.HasPrefix(clean, "//") {
+		start = 2
+	} else if i := strings.Index(clean, "://"); i >= 0 {
+		start = i + 3
+	}
+	if start < 0 {
+		return nil, err
+	}
+	rest := clean[start:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return nil, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == '_' || r == ':' || r == '[' || r == ']' || r > 127) {
+			return nil, err
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	return url.Parse(clean[:start] + userinfo + decoded + suffix)
+}
+
+// neutraliseStrayPercents escapes a percent that is not
+// a valid escape, so one malformed byte cannot make the
+// whole URL unparseable.
+func neutraliseStrayPercents(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	isHex := func(c byte) bool {
+		return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+			c >= 'A' && c <= 'F'
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && (i+2 >= len(s) || !isHex(s[i+1]) || !isHex(s[i+2])) {
+			b.WriteString("%25")
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// normaliseHeaderName folds a recorded header name to
+// lowercase alphanumerics only, so underscore, colon and
+// spacing spellings of one header aggregate.
+func normaliseHeaderName(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r - ('A' - 'a')
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			return r
+		}
+		return -1
+	}, foldFullwidth(name))
+}
+
+// normaliseHost renders a host[:port] authority in
+// canonical form so spellings of one service group
+// together: case and fullwidth folding, trailing dots
+// dropped, IP spellings folded (inet_aton IPv4 forms and
+// IPv6), token-shaped labels redacted, and the port
+// dropped only when it is the scheme's default —
+// https://host:80 is a different service from
+// https://host and must not merge with it.
+func normaliseHost(scheme, hostport string) string {
+	hostport = strings.ToLower(foldFullwidth(strings.TrimSpace(hostport)))
+	host, port := hostport, ""
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		host, port = h, p
+	} else {
+		host = strings.TrimSuffix(host, ":")
+		host = strings.TrimPrefix(host, "[")
+		host = strings.TrimSuffix(host, "]")
+	}
+	zone := ""
+	if i := strings.Index(host, "%"); i >= 0 {
+		host, zone = host[:i], host[i:]
+	}
+	host = strings.TrimRight(host, ".")
+	isIP := false
+	if ip := net.ParseIP(host); ip != nil {
+		host, isIP = ip.String(), true
+	} else if v4, ok := parseAtonIPv4(host); ok {
+		host, isIP = v4, true
+	}
+	if !isIP {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	host += zone
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" || port == "" {
+		port = trimmed
+	} else {
+		port = "0"
+	}
+	defaultPort := map[string]string{
+		"http": "80", "https": "443", "ws": "80",
+		"wss": "443", "ftp": "21",
+	}[scheme]
+	if port == "" || port == defaultPort {
+		return host
+	}
+	return host + ":" + port
+}
+
+// parseAtonIPv4 folds inet_aton IPv4 spellings (127.1,
+// 2130706433, 0x7f000001, 0177.0.0.1) to dotted decimal.
+func parseAtonIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	var addr uint32
+	for i := 0; i < len(nums)-1; i++ {
+		addr |= uint32(nums[i]) << (8 * (3 - i))
+	}
+	addr |= uint32(last)
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base, digits := 10, part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func shortIDSegment(seg string) bool {
@@ -390,6 +705,18 @@ func canonicalParam(name string) string {
 		return "x-original-host"
 	case "xhost":
 		return "x-host"
+	case "forwardedhost":
+		return "forwarded-host"
+	case "originalhost":
+		return "original-host"
+	case "httphost":
+		return "http-host"
+	case "servername":
+		return "server-name"
+	case "xforwardedserver":
+		return "x-forwarded-server"
+	case "xhttphostoverride":
+		return "x-http-host-override"
 	}
 	return normaliseParam(name)
 }
@@ -398,9 +725,11 @@ func canonicalParam(name string) string {
 // Values are checked for presence by the caller and never
 // recorded.
 func queryParams(parsed *url.URL) []paramValue {
-	query := url.Values{}
-	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
-		query = values
+	// Keep the pairs that did parse: one malformed pair
+	// must not discard a host parameter beside it.
+	query, _ := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&"))
+	if query == nil {
+		query = url.Values{}
 	}
 	names := make([]string, 0, len(query))
 	for name := range query {
@@ -423,7 +752,8 @@ func queryParams(parsed *url.URL) []paramValue {
 // are checked for presence by the caller and never
 // recorded.
 func bodyParams(body string) []paramValue {
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(body), "\ufeff"))
 	if trimmed == "" {
 		return nil
 	}

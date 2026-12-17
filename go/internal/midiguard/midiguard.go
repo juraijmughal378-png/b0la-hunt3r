@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -142,20 +143,27 @@ var (
 	midiRequestRe = regexp.MustCompile(
 		navigatorQualifier + `\s*\.\s*requestMIDIAccess\s*\(`)
 	midiFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+(?:navigator|window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:(?:window|globalThis|self)\\s*\\.\\s*)?navigator\\b")
 	// midiSysexRe matches a sysex key (identifier or
 	// quoted) set true (or minified !0) — only ever
 	// applied inside a requestMIDIAccess argument, at
 	// the options object's own brace depth, so an
 	// unrelated {sysex:true} elsewhere stays inert.
 	midiSysexRe = regexp.MustCompile(
-		"(?:\\bsysex|\x01([0-9]+)\x02)\\s*:\\s*(?:true\\b|!\\s*0\\b)")
+		"(?:\\bsysex|\x01([0-9]+)\x02|\\.sysex)\\s*:\\s*(!\\s*0\\b|true\\b|!\\s*1\\b|false\\b|.)")
 	// midiInstanceRe tracks variables holding a
 	// MIDIAccess, so their statechange shape counts
 	// while a generic onstatechange stays inert.
 	midiInstanceRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?\(?\s*` + navigatorQualifier + `\s*\.\s*requestMIDIAccess\s*\(`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	// midiFnAliasRe / midiDestructureRe track the request
+	// function taken off navigator, so a later bare call
+	// (with its sysex shape) still inventories.
+	midiFnAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*requestMIDIAccess\b`)
+	midiDestructureRe = regexp.MustCompile(
+		`\{\s*requestMIDIAccess(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
 )
 
 // scan inventories one body: executable snippets only,
@@ -171,6 +179,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet, "IDI", "ccess", "ysex", "tatechange") {
+			continue
+		}
 		code, literals := lexJS(snippet)
 		for _, m := range midiRequestRe.FindAllStringIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
@@ -186,12 +197,66 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
 			}
-			if name == "requestMIDIAccess" {
+			if name == "requestMIDIAccess" && boundaryBefore(code, m[0]) &&
+				receiverEndsHere(code, m[1]) {
 				emit(VerdictRequestAccess, "requestMIDIAccess", false)
 			}
 		}
-		for _, m := range midiInstanceRe.FindAllStringSubmatch(code, -1) {
-			handlerRe := regexp.MustCompile(regexp.QuoteMeta(m[1]) + `\s*\.\s*onstatechange\s*=`)
+		fnAliases := map[string]bool{}
+		for _, m := range midiFnAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "(") ||
+				strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") {
+				continue
+			}
+			fnAliases[code[m[2]:m[3]]] = true
+		}
+		for _, m := range midiDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !receiverEndsHere(code, m[1]) {
+				continue
+			}
+			nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
+			if nav < 0 {
+				continue
+			}
+			start := m[0] + nav
+			prefix := strings.TrimSpace(code[:start])
+			for _, q := range []string{"window.", "globalThis.", "self."} {
+				if strings.HasSuffix(prefix, q) {
+					start = strings.LastIndex(code[:start], strings.TrimSuffix(q, "."))
+				}
+			}
+			if !boundaryBefore(code, start) {
+				continue
+			}
+			alias := "requestMIDIAccess"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			fnAliases[alias] = true
+		}
+		for alias := range fnAliases {
+			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			for _, m := range callRe.FindAllStringIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) {
+					continue
+				}
+				emit(VerdictRequestAccess, "requestMIDIAccess", false)
+				if sysexRequested(code[m[1]:], literals) {
+					emit(VerdictSysex, "sysex:true", true)
+				}
+			}
+		}
+		instances := map[string]bool{}
+		for _, m := range midiInstanceRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && !memberAfterCall(code, m[1]-1) {
+				instances[code[m[2]:m[3]]] = true
+			}
+		}
+		for instance := range instances {
+			handlerRe := regexp.MustCompile(regexp.QuoteMeta(instance) + `\s*\.\s*onstatechange\s*=`)
 			for _, hm := range handlerRe.FindAllStringIndex(code, -1) {
 				// Assignment only: == and => are not.
 				if hm[1] < len(code) && (code[hm[1]] == '=' || code[hm[1]] == '>') {
@@ -201,7 +266,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					emit(VerdictStateChange, "MIDIAccess.statechange", false)
 				}
 			}
-			listenerRe := regexp.MustCompile(regexp.QuoteMeta(m[1]) +
+			listenerRe := regexp.MustCompile(regexp.QuoteMeta(instance) +
 				`\s*\.\s*addEventListener\s*\(\s*` +
 				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 			for _, lm := range listenerRe.FindAllStringSubmatchIndex(code, -1) {
@@ -222,7 +287,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 
 // sysexRequested reports whether the argument list
 // starting just after requestMIDIAccess's opening paren
-// carries sysex:true at the options object's own depth.
+// is an options object literal carrying sysex:true at
+// its own top level. A sysex key inside a nested call,
+// array or sub-object is some other object's option;
+// duplicate keys resolve last-wins, and a later spread
+// or non-literal value makes the result unprovable, so
+// the loud verdict stays off.
 func sysexRequested(rest string, literals []string) bool {
 	depth := 1
 	end := len(rest)
@@ -238,22 +308,79 @@ func sysexRequested(rest string, literals []string) bool {
 			}
 		}
 	}
-	args := rest[:end]
+	args := strings.TrimSpace(rest[:end])
+	if !strings.HasPrefix(args, "{") {
+		return false
+	}
+	sysex := false
+	seen := false
 	for _, m := range midiSysexRe.FindAllStringSubmatchIndex(args, -1) {
 		if m[2] >= 0 && literalValue(literals, args[m[2]:m[3]]) != "sysex" {
 			continue
 		}
-		brace := 0
+		brace, paren, bracket := 0, 0, 0
 		for i := 0; i < m[0]; i++ {
 			switch args[i] {
 			case '{':
 				brace++
 			case '}':
 				brace--
+			case '(':
+				paren++
+			case ')':
+				paren--
+			case '[':
+				bracket++
+			case ']':
+				bracket--
 			}
 		}
-		if brace == 1 {
-			return true
+		if brace != 1 || paren != 0 || bracket != 0 {
+			continue
+		}
+		seen = true
+		switch value := strings.ReplaceAll(args[m[4]:m[5]], " ", ""); value {
+		case "true", "!0":
+			sysex = true
+		default:
+			// false, !1 or any non-literal value: the
+			// last word is not a proven true.
+			sysex = false
+		}
+		// A spread after this entry could override it.
+		if sysex && spreadAfter(args, m[1]) {
+			sysex = false
+		}
+	}
+	return seen && sysex
+}
+
+// spreadAfter reports whether a top-level spread entry
+// follows position i in an options object literal.
+func spreadAfter(args string, i int) bool {
+	brace, paren, bracket := 1, 0, 0
+	for ; i < len(args); i++ {
+		switch args[i] {
+		case '{':
+			brace++
+		case '}':
+			brace--
+			if brace == 0 {
+				return false
+			}
+		case '(':
+			paren++
+		case ')':
+			paren--
+		case '[':
+			bracket++
+		case ']':
+			bracket--
+		case '.':
+			if brace == 1 && paren == 0 && bracket == 0 &&
+				strings.HasPrefix(args[i:], "...") {
+				return true
+			}
 		}
 	}
 	return false
@@ -336,30 +463,105 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings of one
-// identity aggregate together and a label cannot
-// inject lines into a rendered detail.
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines into a
+// rendered detail: control/format characters drop,
+// every unicode space folds to one ASCII space.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it, so
+// padded spellings aggregate together.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
 	}, method)
 	return strings.ToUpper(method)
+}
+
+// foldHost maps fullwidth ASCII and ideographic /
+// fullwidth dots to ASCII, as browser host parsing
+// (UTS-46) does before resolving: ｌocalhost and
+// app。localhost are loopback spellings.
+func foldHost(host string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3002' || r == '\uff61':
+			return '.'
+		}
+		return r
+	}, host)
+}
+
+// receiverEndsHere reports whether a feature-test
+// receiver ending at i really ends there: a following
+// member access ('x' in navigator.foo) tests a
+// different object and stays inert.
+func receiverEndsHere(code string, i int) bool {
+	rest := strings.TrimSpace(code[i:])
+	return !strings.HasPrefix(rest, ".") &&
+		!strings.HasPrefix(rest, "[")
+}
+
+// memberAfterCall reports whether the call whose
+// opening paren is at open is followed by a member
+// access or index, so the assigned value is a member
+// of the result, not the result itself.
+func memberAfterCall(code string, open int) bool {
+	depth := 0
+	for i := open; i < len(code); i++ {
+		switch code[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				rest := strings.TrimSpace(code[i+1:])
+				return strings.HasPrefix(rest, ".") ||
+					strings.HasPrefix(rest, "[")
+			}
+		}
+	}
+	return false
+}
+
+// snippetMayMatch is the keyword prefilter: a snippet
+// with no keyword fragment and no unicode escape
+// cannot contain a listed shape (every escape-spelled
+// keyword carries a \u), so large benign bodies skip
+// the lexer entirely.
+func snippetMayMatch(snippet string, fragments ...string) bool {
+	if strings.Contains(snippet, `\u`) ||
+		strings.Contains(snippet, "'+") || strings.Contains(snippet, "+'") ||
+		strings.Contains(snippet, `"+`) || strings.Contains(snippet, `+"`) {
+		// Escape-spelled and literal-concatenated
+		// keywords carry no plain fragment.
+		return true
+	}
+	for _, fragment := range fragments {
+		if strings.Contains(snippet, fragment) {
+			return true
+		}
+	}
+	return false
 }
 
 // isLoopbackHost reports whether the host is one
@@ -371,6 +573,7 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
+	host = foldHost(host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true

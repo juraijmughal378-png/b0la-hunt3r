@@ -54,10 +54,12 @@ package fieldvis
 
 import (
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -66,7 +68,8 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^[+-]?\d+$`)
+	hexIDRe    = regexp.MustCompile(`^0[xX][0-9a-fA-F]+$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -76,61 +79,488 @@ const (
 	VerdictUniform   = "field_set_uniform"
 )
 
-// sensitiveParts are the field-name fragments that mark a
-// field as sensitive-named, matched case-insensitively
-// against the last path component.
-var sensitiveParts = []string{
-	"password", "passwd", "hash", "token", "secret",
-	"apikey", "api_key", "api-key", "ssn", "role", "admin",
-	"internal", "private", "salary", "bank", "card",
-	"cvv", "otp", "session", "credential",
+// sensitiveTokens are the whole field-name tokens that
+// mark a field as sensitive-named, matched against the
+// tokens of the last path component (split on separators
+// and camelCase humps), never as substrings — so
+// "discardCount", "secretary" and "hashtag" stay quiet
+// while "passwordHash" and "tokenCount" flag. This is
+// the exposure module's matching rule, with this
+// module's wider token set (role, admin, internal, ...).
+var sensitiveTokens = map[string]bool{
+	"password": true, "passwd": true, "pwd": true,
+	"passphrase": true, "passcode": true, "hash": true,
+	"token": true, "secret": true, "apikey": true,
+	"ssn": true, "role": true, "admin": true,
+	"internal": true, "private": true, "salary": true,
+	"bank": true, "card": true, "cvv": true, "cvc": true,
+	"otp": true, "session": true, "credential": true,
+	"pin": true, "pincode": true, "salt": true,
+	"iban": true, "authorization": true, "jwt": true,
 }
 
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
+		hexIDRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
 		objectIDRe.MatchString(segment)
 }
 
+// isSensitive judges the last recorded path component:
+// components are dot-joined with literal dots escaped
+// (see escapeComponent), so the last unescaped dot is
+// the separator and a dotted single key ("pass.word",
+// recorded pass\.word) is judged whole.
 func isSensitive(field string) bool {
 	last := field
-	if i := strings.LastIndex(field, "."); i >= 0 {
-		last = field[i+1:]
+	for i := len(field) - 1; i >= 0; i-- {
+		if field[i] == '.' && (i == 0 || field[i-1] != '\\') {
+			last = field[i+1:]
+			break
+		}
 	}
-	lowered := strings.ToLower(last)
-	for _, part := range sensitiveParts {
-		if strings.Contains(lowered, part) {
-			return true
+	return isSensitiveName(last)
+}
+
+// homoglyphs folds lookalike letters (Cyrillic/Greek
+// letters that render as Latin ones, common accented
+// Latin) to the letter they imitate, so a field name
+// cannot hide a sensitive token behind a swapped code
+// point. Same table as the exposure module.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
+	'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e',
+	'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o', 'ø': 'o',
+	'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u',
+	'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+	'À': 'A', 'Á': 'A', 'Â': 'A', 'Ã': 'A', 'Ä': 'A', 'Å': 'A',
+	'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E',
+	'Ì': 'I', 'Í': 'I', 'Î': 'I', 'Ï': 'I',
+	'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Õ': 'O', 'Ö': 'O', 'Ø': 'O',
+	'Ù': 'U', 'Ú': 'U', 'Û': 'U', 'Ü': 'U',
+	'Ý': 'Y', 'Ñ': 'N', 'Ç': 'C',
+}
+
+// normalizeFieldName undoes obfuscation spellings before
+// tokenising: percent-encoding (bounded passes, so
+// double encoding unwraps but a hostile name cannot
+// loop), fullwidth ASCII, zero-width/format characters,
+// homoglyph letters, and leet @/$ between letters
+// ("p@ssword"). A literal percent that is not valid
+// encoding stays.
+func normalizeFieldName(name string) string {
+	for pass := 0; pass < 3; pass++ {
+		decoded, changed := percentDecodeOnce(name)
+		name = decoded
+		if !changed {
+			break
+		}
+	}
+	runes := []rune(name)
+	var b strings.Builder
+	b.Grow(len(name))
+	for i, r := range runes {
+		switch {
+		case r >= '！' && r <= '～': // fullwidth ASCII
+			b.WriteRune(r - '！' + '!')
+		case r == '　': // ideographic space
+			b.WriteRune(' ')
+		case r >= '\u200b' && r <= '\u200f' || r == '\ufeff' ||
+			r == '\u00ad' || r == '\u2060' || r == '\u180e':
+			// Zero-width / format characters join the
+			// surrounding letters instead of splitting.
+		case (r == '@' || r == '$') && i > 0 && i+1 < len(runes) &&
+			isASCIILetter(runes[i-1]) && isASCIILetter(runes[i+1]):
+			if r == '@' {
+				b.WriteRune('a')
+			} else {
+				b.WriteRune('s')
+			}
+		default:
+			if folded, ok := homoglyphs[r]; ok {
+				r = folded
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isASCIILetter(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+}
+
+func percentDecodeOnce(s string) (string, bool) {
+	if !strings.Contains(s, "%") {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexValue(s[i+1]); ok1 {
+				if lo, ok2 := hexValue(s[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					changed = true
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), changed
+}
+
+func hexValue(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// fieldNameTokens splits a field name into lowercase
+// tokens on separators and camelCase humps; with acronym
+// set, "OTPCode" also splits as [otp code]. Both
+// tokenisations are checked, as in exposure.
+func fieldNameTokens(name string, acronym bool) []string {
+	tokens := []string{}
+	var current strings.Builder
+	flush := func() {
+		if current.Len() > 0 {
+			tokens = append(tokens, strings.ToLower(current.String()))
+			current.Reset()
+		}
+	}
+	runes := []rune(normalizeFieldName(name))
+	for i, r := range runes {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			current.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			split := false
+			if i > 0 {
+				prev := runes[i-1]
+				if prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9' {
+					split = true
+				}
+				if acronym && prev >= 'A' && prev <= 'Z' &&
+					i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z' {
+					split = true
+				}
+			}
+			if split {
+				flush()
+			}
+			current.WriteRune(r)
+		default:
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// tokenForms returns the spellings each token is checked
+// under, level by level: as-is, trailing digits stripped
+// ("password1"), plural stripped too ("api_keys" ->
+// "key"), and leet-folded ("passw0rd", "t0ken") with and
+// without the plural. No level matches a substring.
+func tokenForms(tokens []string) [][]string {
+	levels := make([][]string, 7)
+	for level := range levels {
+		levels[level] = make([]string, len(tokens))
+		for i, tok := range tokens {
+			form := tok
+			switch level {
+			case 1, 2, 3:
+				form = strings.TrimRight(form, "0123456789")
+				if level == 2 {
+					form = stripPlural(form, "s")
+				} else if level == 3 {
+					form = stripPlural(form, "es")
+				}
+			case 4, 5, 6:
+				form = leetFold(form)
+				if level == 5 {
+					form = stripPlural(form, "s")
+				} else if level == 6 {
+					form = stripPlural(form, "es")
+				}
+			}
+			levels[level][i] = form
+		}
+	}
+	return levels
+}
+
+// stripPlural removes one plural suffix; both spellings
+// are tried as separate levels because "roles" needs
+// the "s" strip (role) while "addresses" needs "es".
+func stripPlural(form, suffix string) string {
+	if strings.HasSuffix(form, suffix) && len(form) > len(suffix) {
+		return form[:len(form)-len(suffix)]
+	}
+	return form
+}
+
+func leetFold(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '0':
+			return 'o'
+		case '1':
+			return 'i'
+		case '3':
+			return 'e'
+		case '4':
+			return 'a'
+		case '5':
+			return 's'
+		case '7':
+			return 't'
+		}
+		return r
+	}, s)
+}
+
+// maxSensitiveTokenLen bounds the concatenation window
+// ("authorization" is the longest sensitive token), so a
+// huge name stays linear work.
+const maxSensitiveTokenLen = 13
+
+// isSensitiveName reports whether a field name's tokens
+// mark it sensitive. A sensitive word split into pieces
+// ("pass_wo_rd", "api key") counts via contiguous-token
+// concatenation.
+func isSensitiveName(name string) bool {
+	for _, acronym := range []bool{false, true} {
+		for _, tokens := range tokenForms(fieldNameTokens(name, acronym)) {
+			for i, tok := range tokens {
+				if sensitiveTokens[tok] {
+					return true
+				}
+				joined := tok
+				for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
+					joined += tokens[j]
+					if len(joined) > maxSensitiveTokenLen {
+						break
+					}
+					if sensitiveTokens[joined] {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
 }
 
+// maxDisplayLen caps any recorded label, segment or
+// field-name component. A truncated value carries a
+// short hash of the whole, so distinct long values stay
+// distinct records without printing unbounded text (or
+// amplifying a giant parent key into every child path).
+const maxDisplayLen = 256
+
+func capDisplay(s string) string {
+	if len(s) <= maxDisplayLen {
+		return s
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	cut := s[:maxDisplayLen]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return fmt.Sprintf("%s~%08x", cut, h.Sum32())
+}
+
+// escapeControls renders control characters as \uXXXX
+// so a recorded value can never inject a line into
+// Detail or a report.
+func escapeControls(s string) string {
+	if !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			fmt.Fprintf(&b, `\u%04x`, r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // templateOf renders a URL path with ID-shaped segments
-// collapsed.
+// collapsed. An unparseable or empty URL renders "/";
+// Analyze skips those instead of grouping them there.
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	template, _ := parseTemplate(rawURL)
+	return template
+}
+
+func parseTemplate(rawURL string) (string, bool) {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return "/", false
+	}
+	// Recordings from Windows tooling carry backslash
+	// separators; browsers treat them as slashes too.
+	parsed, err := url.Parse(strings.ReplaceAll(raw, `\`, "/"))
 	if err != nil {
-		return "/"
+		return "/", false
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
-			continue
+		segments = appendSegment(segments, seg, 0)
+	}
+	return "/" + strings.Join(segments, "/"), true
+}
+
+// appendSegment folds one raw path segment onto the
+// template stack: matrix parameters ("42;jsessionid=…")
+// and name=value values are dropped so the values they
+// carry never print, percent-encoding is unwrapped
+// (bounded, so double-encoded IDs and dot segments
+// resolve), "." is dropped and ".." pops.
+func appendSegment(segments []string, seg string, depth int) []string {
+	if depth > 4 {
+		return segments
+	}
+	for pass := 0; pass < 3; pass++ {
+		seg = strings.TrimSpace(seg)
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = strings.TrimSpace(seg[:i])
 		}
-		if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || decoded == seg {
+			break
+		}
+		seg = decoded
+	}
+	seg = strings.TrimSpace(seg)
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = strings.TrimSpace(seg[:i])
+	}
+	if seg == "" || seg == "." {
+		return segments
+	}
+	if strings.ContainsAny(seg, `/\`) {
+		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			segments = appendSegment(segments, part, depth+1)
+		}
+		return segments
+	}
+	if seg == ".." {
+		if len(segments) > 0 {
+			return segments[:len(segments)-1]
+		}
+		return segments
+	}
+	if i := strings.Index(seg, "="); i >= 0 {
+		name := strings.TrimSpace(seg[:i])
+		if name == "" || models.IsTokenPathSegment(name) {
+			return append(segments, "{redacted}")
+		}
+		if isIDShaped(name) {
+			name = "{id}"
+		}
+		return append(segments, capDisplay(escapeControls(name))+"={redacted}")
+	}
+	if isIDShaped(seg) {
+		return append(segments, "{id}")
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 {
+		if base, ext := seg[:i], seg[i+1:]; isIDShaped(base) &&
+			len(ext) >= 1 && len(ext) <= 10 && isAlphaNumeric(ext) {
+			return append(segments, "{id}."+strings.ToLower(ext))
 		}
 	}
-	return "/" + strings.Join(segments, "/")
+	return append(segments, capDisplay(escapeControls(models.FoldPathSegment(seg))))
 }
+
+func isAlphaNumeric(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// escapeComponent records one JSON key as a path
+// component: literal dots, commas, backslashes and
+// control characters are escaped, so a dotted key is
+// never confused with nesting, a comma cannot fabricate
+// Detail list items, and no key injects a line.
+func escapeComponent(key string) string {
+	var b strings.Builder
+	for _, r := range key {
+		switch {
+		case r == '\\' || r == '.' || r == ',':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return capDisplay(b.String())
+}
+
+// foldFieldKey records one JSON key. A dynamic map key
+// that is itself an identifier or token value (an email,
+// UUID, JWT, hex digest, opaque wallet id, numeric id)
+// folds to {id}/{redacted} — field names are recorded,
+// values are not, and a key can be a value. A
+// sensitive-named key keeps its name even when it
+// carries digits ("sha256Hash", "base64Token"): that is
+// a field name, and folding it would hide the signal.
+func foldFieldKey(key string) string {
+	if !isSensitiveName(key) {
+		switch {
+		case isIDShaped(key):
+			return "{id}"
+		case models.IsTokenPathSegment(key):
+			return "{redacted}"
+		case models.IsOpaqueIDSegment(key) && strings.ContainsAny(key, "-_."):
+			return "{id}"
+		}
+	}
+	return escapeComponent(key)
+}
+
+// maxFieldNodes bounds the breadth walk of one body
+// (the depth cap alone does not): a huge array of
+// objects records at most this many visited nodes.
+const maxFieldNodes = 100000
 
 // fieldPaths collects the JSON field paths in a response
 // body: nested objects by dot path, arrays traversed into
-// object elements under the same prefix. Depth-capped so a
-// pathological body cannot blow up the inventory.
+// object elements under the same prefix. Depth-capped and
+// node-budgeted so a pathological body cannot blow up
+// the inventory. An empty key keeps its level: {"":…}
+// records "" and ".child", never a bare "child".
 func fieldPaths(body string) map[string]bool {
 	out := map[string]bool{}
 	if body == "" {
@@ -140,28 +570,38 @@ func fieldPaths(body string) map[string]bool {
 	if err != nil {
 		return out
 	}
-	var walk func(value any, prefix string, depth int)
-	walk = func(value any, prefix string, depth int) {
-		if depth <= 0 {
+	budget := maxFieldNodes
+	var walk func(value any, prefix string, hasPrefix bool, depth int)
+	walk = func(value any, prefix string, hasPrefix bool, depth int) {
+		if depth <= 0 || budget <= 0 {
 			return
 		}
 		switch v := value.(type) {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
-				path := key
-				if prefix != "" {
-					path = prefix + "." + key
+				if budget <= 0 {
+					return
+				}
+				budget--
+				component := foldFieldKey(key)
+				path := component
+				if hasPrefix {
+					path = prefix + "." + component
 				}
 				out[path] = true
-				walk(v.Values[key], path, depth-1)
+				walk(v.Values[key], path, true, depth-1)
 			}
 		case []any:
 			for _, item := range v {
-				walk(item, prefix, depth-1)
+				if budget <= 0 {
+					return
+				}
+				budget--
+				walk(item, prefix, hasPrefix, depth-1)
 			}
 		}
 	}
-	walk(parsed, "", 6)
+	walk(parsed, "", false, 6)
 	return out
 }
 
@@ -177,16 +617,76 @@ type Template struct {
 	Verdict         string
 }
 
+// detailSafe makes one rendered value safe for the
+// one-sentence Detail: control characters are escaped
+// (no line injection, even for a manually built
+// Template) and, for list items, commas are escaped so
+// one identity or field cannot read as several.
+func detailSafe(s string, listItem bool) string {
+	s = escapeControls(s)
+	if listItem && strings.Contains(s, ",") {
+		// Escape commas that are not already escaped
+		// (recorded field names escape their own).
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			if s[i] == ',' && (i == 0 || s[i-1] != '\\') {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(s[i])
+		}
+		s = b.String()
+	}
+	return s
+}
+
+func detailList(items []string) string {
+	safe := make([]string, len(items))
+	for i, item := range items {
+		safe[i] = detailSafe(item, true)
+	}
+	return strings.Join(safe, ", ")
+}
+
 // Detail explains the template in one sentence.
 func (t Template) Detail() string {
+	method := detailSafe(t.Method, false)
+	template := detailSafe(t.Template, false)
 	switch t.Verdict {
 	case VerdictSensitive:
-		return fmt.Sprintf("%s %s served sensitive-named field(s) %s — field names only are recorded here; whether they describe the caller or someone else needs the oracle", t.Method, t.Template, strings.Join(t.SensitiveFields, ", "))
+		return fmt.Sprintf("%s %s served sensitive-named field(s) %s — field names only are recorded here; whether they describe the caller or someone else needs the oracle", method, template, detailList(t.SensitiveFields))
 	case VerdictDiffers:
-		return fmt.Sprintf("%s %s served different field sets to different identities (%s) — the server projects by caller; the differing fields are the role-gated ones to watch in the wrong hands", t.Method, t.Template, strings.Join(t.Identities, ", "))
+		return fmt.Sprintf("%s %s served different field sets to different identities (%s) — the server projects by caller; the differing fields are the role-gated ones to watch in the wrong hands", method, template, detailList(t.Identities))
 	default:
-		return fmt.Sprintf("%s %s served the same fields to every identity and none is sensitive-named", t.Method, t.Template)
+		return fmt.Sprintf("%s %s served the same fields to every identity and none is sensitive-named", method, template)
 	}
+}
+
+// normalizeMethod trims padding, upper-cases and
+// neutralises control characters, so " get " aggregates
+// with "GET" and no method injects a line. An empty
+// result marks a malformed recording.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, method)
+	return capDisplay(strings.ToUpper(strings.TrimSpace(method)))
+}
+
+// normalizeIdentity trims padding and neutralises
+// control characters, so " alice " is alice — padding
+// must not fabricate a second identity or a difference.
+// Case and emptiness still distinguish identities.
+func normalizeIdentity(identity string) string {
+	identity = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, identity)
+	return capDisplay(strings.TrimSpace(identity))
 }
 
 // Analyze inventories response field visibility per
@@ -198,27 +698,35 @@ func Analyze(exchanges []models.Exchange) []Template {
 		template string
 		byID     map[string]map[string]bool
 	}
-	templates := map[string]*templateAgg{}
+	type templateKey struct{ method, template string }
+	templates := map[templateKey]*templateAgg{}
 	for _, ex := range exchanges {
 		if ex.Status < 200 || ex.Status >= 300 {
+			continue
+		}
+		method := normalizeMethod(ex.Method)
+		template, ok := parseTemplate(ex.URL)
+		if method == "" || !ok {
+			// A malformed recording has no endpoint to
+			// inventory; grouping it at "" or "/" would
+			// fabricate a record (and a difference).
 			continue
 		}
 		fields := fieldPaths(ex.ResponseBody)
 		if len(fields) == 0 {
 			continue
 		}
-		method := strings.ToUpper(ex.Method)
-		template := templateOf(ex.URL)
-		key := method + " " + template
+		key := templateKey{method, template}
 		agg, ok := templates[key]
 		if !ok {
 			agg = &templateAgg{method: method, template: template, byID: map[string]map[string]bool{}}
 			templates[key] = agg
 		}
-		set, ok := agg.byID[ex.IdentityLabel]
+		identity := normalizeIdentity(ex.IdentityLabel)
+		set, ok := agg.byID[identity]
 		if !ok {
 			set = map[string]bool{}
-			agg.byID[ex.IdentityLabel] = set
+			agg.byID[identity] = set
 		}
 		for field := range fields {
 			set[field] = true
@@ -232,8 +740,7 @@ func Analyze(exchanges []models.Exchange) []Template {
 			FieldsByID: map[string][]string{},
 		}
 		sensitive := map[string]bool{}
-		var reference string
-		haveReference := false
+		var reference []string
 		differs := false
 		for identity, set := range agg.byID {
 			fields := sortedKeys(set)
@@ -244,11 +751,12 @@ func Analyze(exchanges []models.Exchange) []Template {
 					sensitive[field] = true
 				}
 			}
-			joined := strings.Join(fields, "\x00")
-			if !haveReference {
-				reference = joined
-				haveReference = true
-			} else if joined != reference {
+			// Compare the sorted slices themselves: a
+			// joined-string comparison lets a separator
+			// inside a field name fabricate equality.
+			if reference == nil {
+				reference = fields
+			} else if !equalStrings(fields, reference) {
 				differs = true
 			}
 		}
@@ -275,6 +783,18 @@ func Analyze(exchanges []models.Exchange) []Template {
 		return out[i].Method < out[j].Method
 	})
 	return out
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func sortedKeys(set map[string]bool) []string {

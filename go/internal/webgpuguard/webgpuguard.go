@@ -160,6 +160,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
+		// Keyword prefilter before lexing: a real shape
+		// carries request/Adapter/Device/gpu text, or a
+		// unicode escape spelling one of them.
+		if !strings.Contains(snippet, "request") &&
+			!strings.Contains(snippet, "Adapter") &&
+			!strings.Contains(snippet, "Device") &&
+			!strings.Contains(snippet, "gpu") &&
+			!strings.Contains(snippet, `\u`) {
+			continue
+		}
 		code, _ := lexJS(snippet)
 		for _, m := range adapterRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
@@ -183,7 +193,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // is accepted.
 func deviceReceiverOK(code string, i int) bool {
 	j := i
-	for j > 0 && (code[j-1] == ' ' || code[j-1] == '\t') {
+	for j > 0 && (code[j-1] == ' ' || code[j-1] == '\t' ||
+		code[j-1] == '\n' || code[j-1] == '\r' ||
+		code[j-1] == '\f' || code[j-1] == '\v') {
 		j--
 	}
 	if j == 0 {

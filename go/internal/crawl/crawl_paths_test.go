@@ -131,11 +131,21 @@ func TestRecordRefreshFailureAborts(t *testing.T) {
 
 // TestRecordParallelRefreshOn401: the parallel path
 // (recordOne) refreshes and retries like Record, keeping
-// each retry directly after its 401 in seed order. Two
-// seeds expire together: refreshes are serialised, so
-// exactly one retry carries the then-current token and
-// succeeds; the other seed's refresh rotates past it and
-// its retry is recorded as a second 401.
+// each retry directly after its 401 in seed order.
+//
+// Wave 63 pin change: this test previously pinned the
+// buggy behaviour its own comment described — each
+// worker refreshed separately, the second refresh
+// rotated the token past the first retry, and one seed
+// was left with a spurious final 401 (logins=3, 1 ok /
+// 3 unauthorized). That contradicted RecordParallel's
+// documented contract ("simultaneous expiries cost one
+// login... the retry uses the fresh session"). The pin
+// now asserts the contract: one shared refresh, both
+// seeds end 200. Exchange count is 3 or 4 depending on
+// whether the second seed started before the refresh
+// (401+retry) or after it (straight 200), so the
+// assertions are on invariants, not a fixed count.
 func TestRecordParallelRefreshOn401(t *testing.T) {
 	login := newRotatingLoginServer(t)
 	defer login.server.Close()
@@ -149,15 +159,24 @@ func TestRecordParallelRefreshOn401(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordParallel: %v", err)
 	}
-	if len(exchanges) != 4 {
-		t.Fatalf("exchanges = %d, want 4 (401+retry per seed)", len(exchanges))
+	if len(exchanges) < 3 || len(exchanges) > 4 {
+		t.Fatalf("exchanges = %d, want 3 or 4 (401+retry per seed, less any seed started after the refresh)", len(exchanges))
 	}
 	ok, unauthorized := 0, 0
+	lastByURL := map[string]int{}
+	prevSeed := -1
 	for i, ex := range exchanges {
-		// Seed order: pairs (a, a-retry), (b, b-retry).
-		if ex.URL != urls[i/2] {
-			t.Fatalf("exchange %d URL = %q, want %q (seed order lost)", i, ex.URL, urls[i/2])
+		seedIdx := -1
+		for j, u := range urls {
+			if ex.URL == u {
+				seedIdx = j
+			}
 		}
+		if seedIdx < prevSeed {
+			t.Fatalf("exchange %d URL = %q breaks seed order", i, ex.URL)
+		}
+		prevSeed = seedIdx
+		lastByURL[ex.URL] = ex.Status
 		switch ex.Status {
 		case http.StatusOK:
 			ok++
@@ -167,11 +186,16 @@ func TestRecordParallelRefreshOn401(t *testing.T) {
 			t.Fatalf("exchange %d status = %d, want 200 or 401", i, ex.Status)
 		}
 	}
-	if ok != 1 || unauthorized != 3 {
-		t.Fatalf("statuses = %d ok / %d unauthorized, want 1/3", ok, unauthorized)
+	if ok != 2 || unauthorized != len(exchanges)-2 {
+		t.Fatalf("statuses = %d ok / %d unauthorized, want 2 ok and only initial 401s", ok, unauthorized)
 	}
-	if login.logins["alice"] != 3 {
-		t.Fatalf("alice logins = %d, want 3 (initial + one refresh per seed)", login.logins["alice"])
+	for _, u := range urls {
+		if lastByURL[u] != http.StatusOK {
+			t.Fatalf("seed %s final status = %d, want 200", u, lastByURL[u])
+		}
+	}
+	if login.logins["alice"] != 2 {
+		t.Fatalf("alice logins = %d, want 2 (initial + one shared refresh)", login.logins["alice"])
 	}
 }
 

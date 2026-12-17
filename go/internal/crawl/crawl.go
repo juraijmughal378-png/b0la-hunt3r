@@ -22,9 +22,15 @@
 package crawl
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
@@ -43,29 +49,126 @@ type Crawler struct {
 	refreshMu sync.Mutex
 	// captureHeaders opts every recorder this crawler
 	// creates into sanitised header capture (recorder
-	// headers.go). Default off.
-	captureHeaders bool
+	// headers.go). Default off. Atomic: toggling it while
+	// a crawl runs must not race the recorder builders.
+	captureHeaders atomic.Bool
 }
 
 // SetHeaderCapture opts the crawl into header capture for
-// every identity/worker recorder. Call before recording.
-func (c *Crawler) SetHeaderCapture(on bool) { c.captureHeaders = on }
+// every identity/worker recorder. Call before recording;
+// toggling mid-crawl is race-free but only affects
+// recorders built after the toggle. A nil Crawler is a
+// no-op rather than a panic.
+func (c *Crawler) SetHeaderCapture(on bool) {
+	if c == nil {
+		return
+	}
+	c.captureHeaders.Store(on)
+}
 
 // newRecorder builds a recorder honouring the crawler's
 // header-capture setting.
 func (c *Crawler) newRecorder(id models.Identity) *recorder.Recorder {
 	rec := recorder.NewRecorderWithClient(id, c.scope, c.client)
-	rec.SetHeaderCapture(c.captureHeaders)
+	rec.SetHeaderCapture(c.captureHeaders.Load())
 	return rec
 }
 
 // NewCrawler returns a Crawler over the given session manager. A nil
-// client gets the default direct (no-proxy) client.
+// client gets the default direct (no-proxy) client, time-bounded
+// like the session package's login client so a hanging seed cannot
+// hang the crawl forever. A nil scope refuses every seed: it must
+// not silently widen to the recorder's localhost default, which
+// would send traffic the operator never allowlisted. A nil manager
+// is stored as-is; every entry point then fails closed with an
+// error instead of panicking.
 func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionManager) *Crawler {
 	if client == nil {
-		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
+		client = &http.Client{
+			Transport: &http.Transport{Proxy: nil},
+			Timeout:   30 * time.Second,
+		}
+	}
+	if s == nil {
+		s = scope.NewScope() // empty allowlist: refuse all
 	}
 	return &Crawler{client: client, scope: s, manager: manager}
+}
+
+// guard fails closed on a nil Crawler or nil session
+// manager, so malformed construction is an error at the
+// entry point, never a panic mid-crawl.
+func (c *Crawler) guard() error {
+	if c == nil || c.manager == nil {
+		return fmt.Errorf("crawler has no session manager: log in first")
+	}
+	return nil
+}
+
+// safeLabel renders a known identity label for an error
+// message: control/format characters stripped and length
+// bounded, so a label can never inject log lines or
+// bloat an error. Unknown labels are never echoed at
+// all (see Record): the supplied string is untrusted
+// and could be a pasted secret.
+func safeLabel(label string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range label {
+		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+			continue
+		}
+		if n >= 64 {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	if b.Len() == 0 {
+		return "?"
+	}
+	return b.String()
+}
+
+// seedError wraps a per-seed failure for label without
+// leaking seed-URL secrets into the error text. A
+// *url.Error carries the full seed URL — path segments,
+// query and fragment can all hold tokens — so it is
+// reduced to operation + host + underlying cause. Other
+// errors (scope refusals, oversized bodies) keep their
+// chain for errors.As/Is, unless their text embeds the
+// seed's query, fragment or userinfo, which is scrubbed.
+func seedError(label, seed string, err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		host := ""
+		if parsed, perr := url.Parse(urlErr.URL); perr == nil {
+			host = parsed.Host
+		}
+		if host != "" {
+			return fmt.Errorf("identity '%s': %s %s: %w",
+				safeLabel(label), urlErr.Op, host, urlErr.Err)
+		}
+		return fmt.Errorf("identity '%s': %s: %w",
+			safeLabel(label), urlErr.Op, urlErr.Err)
+	}
+	msg := err.Error()
+	scrubbed := msg
+	if parsed, perr := url.Parse(seed); perr == nil {
+		for _, sensitive := range []string{parsed.RawQuery, parsed.Fragment} {
+			if sensitive != "" {
+				scrubbed = strings.ReplaceAll(scrubbed, sensitive, "<redacted>")
+			}
+		}
+		if parsed.User != nil {
+			scrubbed = strings.ReplaceAll(scrubbed, parsed.User.String(), "<redacted>")
+		}
+	}
+	if scrubbed != msg {
+		return fmt.Errorf("identity '%s': %s", safeLabel(label), scrubbed)
+	}
+	return fmt.Errorf("identity '%s': %w", safeLabel(label), err)
 }
 
 // Record visits every URL as label's live session and returns the
@@ -81,16 +184,23 @@ func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionMan
 // the crawl moves on to the next URL; a failed refresh aborts the
 // crawl for this identity.
 func (c *Crawler) Record(label string, urls []string) ([]models.Exchange, error) {
+	if err := c.guard(); err != nil {
+		return nil, err
+	}
 	id, ok := c.manager.Identity(label)
 	if !ok {
-		return nil, fmt.Errorf("no live session for identity '%s': log in first", label)
+		// The supplied label is untrusted (padding/case
+		// lookalikes land here too): never echo it, it
+		// could be a pasted secret or carry log-injection
+		// newlines. Exact-match lookup fails closed.
+		return nil, fmt.Errorf("no live session for identity: log in first")
 	}
 	rec := c.newRecorder(id)
 	recorded := make([]models.Exchange, 0, len(urls))
 	for _, url := range urls {
 		ex, err := rec.Request(http.MethodGet, url, nil, "")
 		if err != nil {
-			return nil, fmt.Errorf("identity '%s': %w", label, err)
+			return nil, seedError(label, url, err)
 		}
 		recorded = append(recorded, ex)
 		if ex.Status != http.StatusUnauthorized {
@@ -98,16 +208,72 @@ func (c *Crawler) Record(label string, urls []string) ([]models.Exchange, error)
 		}
 		fresh, err := c.manager.Refresh(label)
 		if err != nil {
-			return nil, fmt.Errorf("identity '%s': refresh failed: %w", label, err)
+			return nil, fmt.Errorf("identity '%s': refresh failed: %w", safeLabel(label), err)
 		}
 		rec = c.newRecorder(fresh)
 		retry, err := rec.Request(http.MethodGet, url, nil, "")
 		if err != nil {
-			return nil, fmt.Errorf("identity '%s': %w", label, err)
+			return nil, seedError(label, url, err)
 		}
 		recorded = append(recorded, retry)
 	}
 	return recorded, nil
+}
+
+// parallelSession is the shared live identity for one
+// RecordParallel call. Workers snapshot it per seed; a
+// 401 refresh replaces it and bumps the generation, so
+// seeds started afterwards use the fresh session (as
+// sequential Record does) and simultaneous 401s from
+// the same generation share exactly one refresh instead
+// of each rotating the token past the others' retries.
+// It is per-call state, never stored on the Crawler:
+// RecordAllParallel runs identities concurrently and
+// one identity's fresh session must never serve another.
+type parallelSession struct {
+	mu        sync.Mutex
+	id        models.Identity
+	gen       int
+	failedGen int
+	failedErr error
+}
+
+func (ps *parallelSession) snapshot() (models.Identity, int) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.id, ps.gen
+}
+
+// refreshFor returns a session fresher than gen: the
+// already-refreshed one when another worker beat this
+// 401 to it, a cached failure when this generation's
+// refresh already failed (no login storm against a
+// broken login endpoint), or one new refresh.
+func (c *Crawler) refreshFor(label string, ps *parallelSession, gen int) (models.Identity, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	ps.mu.Lock()
+	if ps.gen != gen {
+		id := ps.id
+		ps.mu.Unlock()
+		return id, nil
+	}
+	if ps.failedErr != nil && ps.failedGen == gen {
+		err := ps.failedErr
+		ps.mu.Unlock()
+		return models.Identity{}, err
+	}
+	ps.mu.Unlock()
+	fresh, err := c.manager.Refresh(label)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if err != nil {
+		ps.failedGen, ps.failedErr = gen, err
+		return models.Identity{}, err
+	}
+	ps.id, ps.gen = fresh, gen+1
+	ps.failedErr = nil
+	return fresh, nil
 }
 
 // RecordParallel visits the seed URLs as label's live session
@@ -121,92 +287,97 @@ func (c *Crawler) Record(label string, urls []string) ([]models.Exchange, error)
 // workers <= 1 is exactly Record, sequential, so the default path
 // is unchanged.
 //
-// Each worker owns its own Recorder bound to the same live
-// identity: the identity's auth material is read-only once loaded,
-// the HTTP client is safe for concurrent use, and a Recorder's
-// exchange slice is never shared between workers. A 401 is handled
-// like Record — refresh once and retry — but the refresh is
-// serialised across workers, so two simultaneous expiries cost one
-// login, not two, and the retry uses the fresh session. A retry's
-// exchange sits directly after its 401 in the returned order, as
-// in Record. A transport or scope failure aborts the crawl for
-// this identity (nil exchanges, the error), matching Record.
+// Each worker owns its own Recorder bound to the shared live
+// identity (parallelSession): the HTTP client is safe for
+// concurrent use, and a Recorder's exchange slice is never shared
+// between workers. A 401 is handled like Record — refresh once and
+// retry — but the refresh is shared across workers, so simultaneous
+// expiries cost one login, not one per worker, and every retry
+// (and every seed started after the refresh) uses the fresh
+// session. A retry's exchange sits directly after its 401 in the
+// returned order, as in Record. A transport or scope failure
+// aborts the crawl for this identity (nil exchanges, the error),
+// matching Record; seeds already in flight finish, seeds not yet
+// started are skipped, and the error returned is deterministically
+// the lowest failing seed index — scheduling must not decide
+// which failure the operator sees.
 func (c *Crawler) RecordParallel(label string, urls []string, workers int) ([]models.Exchange, error) {
 	if workers <= 1 {
 		return c.Record(label, urls)
 	}
+	if err := c.guard(); err != nil {
+		return nil, err
+	}
 	id, ok := c.manager.Identity(label)
 	if !ok {
-		return nil, fmt.Errorf("no live session for identity '%s': log in first", label)
+		return nil, fmt.Errorf("no live session for identity: log in first")
 	}
 	if workers > len(urls) {
 		workers = len(urls)
 	}
-	type job struct{ index int }
+	ps := &parallelSession{id: id, failedGen: -1}
+	// firstErrIndex is the lowest failing seed index seen
+	// so far (MaxInt64 = none). Workers skip a seed only
+	// when a lower-index seed has already failed: every
+	// seed below the first failure was dispatched before
+	// it (jobs are fed in seed order), so those still run
+	// and the lowest-index error is exact, not whichever
+	// worker happened to finish first.
+	var firstErrIndex atomic.Int64
+	firstErrIndex.Store(math.MaxInt64)
 	type outcome struct {
 		index     int
 		exchanges []models.Exchange
 		err       error
 	}
-	jobs := make(chan job)
+	jobs := make(chan int)
 	results := make(chan outcome, len(urls))
-	done := make(chan struct{})
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for {
-				select {
-				case <-done:
-					return
-				case j, ok := <-jobs:
-					if !ok {
-						return
-					}
-					exchanges, err := c.recordOne(label, id, urls[j.index])
-					select {
-					case results <- outcome{index: j.index, exchanges: exchanges, err: err}:
-					// Unreachable by design: the results
-					// channel is buffered to the full job
-					// count, so a send can never block and
-					// this case can never fire. Kept as a
-					// defensive return, not faked with a
-					// test.
-					case <-done:
-						return
-					}
+			for index := range jobs {
+				if int64(index) > firstErrIndex.Load() {
+					continue
 				}
+				exchanges, err := c.recordOne(label, ps, urls[index])
+				// Buffered to the full job count: this
+				// send can never block.
+				results <- outcome{index: index, exchanges: exchanges, err: err}
 			}
 		}()
 	}
 	go func() {
 		for i := range urls {
-			select {
-			case jobs <- job{index: i}:
-			case <-done:
-				close(jobs)
-				return
-			}
+			jobs <- i
 		}
 		close(jobs)
 	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
 	collected := make([][]models.Exchange, len(urls))
-	var firstErr error
-	received := 0
-	for received < len(urls) {
-		r := <-results
-		received++
-		if r.err != nil && firstErr == nil {
-			firstErr = r.err
-			close(done)
-			break
+	errs := make([]error, len(urls))
+	for r := range results {
+		if r.err != nil {
+			errs[r.index] = r.err
+			for {
+				cur := firstErrIndex.Load()
+				if int64(r.index) >= cur ||
+					firstErrIndex.CompareAndSwap(cur, int64(r.index)) {
+					break
+				}
+			}
+			continue
 		}
 		collected[r.index] = r.exchanges
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
 	}
 	ordered := make([]models.Exchange, 0, len(urls)*2)
 	for _, exchanges := range collected {
@@ -215,28 +386,29 @@ func (c *Crawler) RecordParallel(label string, urls []string, workers int) ([]mo
 	return ordered, nil
 }
 
-// recordOne visits a single seed URL as identity id and returns the
-// recorded exchange(s): one normally, two when a 401 triggers a
-// refresh and retry. A transport or scope failure is an error.
-func (c *Crawler) recordOne(label string, id models.Identity, url string) ([]models.Exchange, error) {
+// recordOne visits a single seed URL as the shared
+// parallel session's current identity and returns the
+// recorded exchange(s): one normally, two when a 401
+// triggers a refresh and retry. A transport or scope
+// failure is an error.
+func (c *Crawler) recordOne(label string, ps *parallelSession, url string) ([]models.Exchange, error) {
+	id, gen := ps.snapshot()
 	rec := c.newRecorder(id)
 	ex, err := rec.Request(http.MethodGet, url, nil, "")
 	if err != nil {
-		return nil, fmt.Errorf("identity '%s': %w", label, err)
+		return nil, seedError(label, url, err)
 	}
 	if ex.Status != http.StatusUnauthorized {
 		return []models.Exchange{ex}, nil
 	}
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
-	fresh, err := c.manager.Refresh(label)
+	fresh, err := c.refreshFor(label, ps, gen)
 	if err != nil {
-		return nil, fmt.Errorf("identity '%s': refresh failed: %w", label, err)
+		return nil, fmt.Errorf("identity '%s': refresh failed: %w", safeLabel(label), err)
 	}
 	rec = c.newRecorder(fresh)
 	retry, err := rec.Request(http.MethodGet, url, nil, "")
 	if err != nil {
-		return nil, fmt.Errorf("identity '%s': %w", label, err)
+		return nil, seedError(label, url, err)
 	}
 	return []models.Exchange{ex, retry}, nil
 }
@@ -249,35 +421,9 @@ func (c *Crawler) RecordAllParallel(urls []string, workers int) (map[string][]mo
 	if workers <= 1 {
 		return c.RecordAll(urls)
 	}
-	labels := c.manager.Labels()
-	type result struct {
-		label     string
-		exchanges []models.Exchange
-		err       error
-	}
-	done := make(chan result, len(labels))
-	for _, label := range labels {
-		go func(label string) {
-			exchanges, err := c.RecordParallel(label, urls, workers)
-			done <- result{label: label, exchanges: exchanges, err: err}
-		}(label)
-	}
-	recorded := make(map[string][]models.Exchange, len(labels))
-	errs := make(map[string]error, len(labels))
-	for range labels {
-		r := <-done
-		if r.err != nil {
-			errs[r.label] = r.err
-			continue
-		}
-		recorded[r.label] = r.exchanges
-	}
-	for _, label := range labels {
-		if err, ok := errs[label]; ok {
-			return recorded, err
-		}
-	}
-	return recorded, nil
+	return c.recordAll(func(label string) ([]models.Exchange, error) {
+		return c.RecordParallel(label, urls, workers)
+	})
 }
 
 // RecordAll visits every URL as every logged-in identity and
@@ -287,9 +433,24 @@ func (c *Crawler) RecordAllParallel(urls []string, workers int) (map[string][]mo
 // scope expansion); the requests within one identity stay
 // sequential, because the recording order matters. The first
 // failure in label order is returned; identities recorded before
-// the failure stay in the returned map.
+// the failure stay in the returned map. No registered identities
+// is an error, not a vacuous success: an empty recording must
+// never be mistaken for a complete one.
 func (c *Crawler) RecordAll(urls []string) (map[string][]models.Exchange, error) {
+	return c.recordAll(func(label string) ([]models.Exchange, error) {
+		return c.Record(label, urls)
+	})
+}
+
+func (c *Crawler) recordAll(perIdentity func(string) ([]models.Exchange, error)) (map[string][]models.Exchange, error) {
+	if err := c.guard(); err != nil {
+		return map[string][]models.Exchange{}, err
+	}
 	labels := c.manager.Labels()
+	if len(labels) == 0 {
+		return map[string][]models.Exchange{},
+			fmt.Errorf("no identities registered: log in first")
+	}
 	type result struct {
 		label     string
 		exchanges []models.Exchange
@@ -298,7 +459,7 @@ func (c *Crawler) RecordAll(urls []string) (map[string][]models.Exchange, error)
 	done := make(chan result, len(labels))
 	for _, label := range labels {
 		go func(label string) {
-			exchanges, err := c.Record(label, urls)
+			exchanges, err := perIdentity(label)
 			done <- result{label: label, exchanges: exchanges, err: err}
 		}(label)
 	}

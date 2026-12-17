@@ -149,9 +149,47 @@ var ctorPatterns = []struct {
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `OfflineAudioContext`), VerdictOfflineContext, "new OfflineAudioContext"},
 }
 
+// scanNeedles is the cheap prefilter: every matchable
+// shape carries a needle (or a \u escape / HTML entity
+// spelling one, or a global qualifier for a bracket-
+// concatenated name); bodies without any cannot match,
+// so skip the lex entirely.
+var scanNeedles = []string{
+	"audio", "window", "globalthis", "self", `\u`, "&#",
+}
+
+func mayContain(body string) bool {
+	lower := strings.ToLower(body)
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// Constructor alias shapes: const AC = window.AudioContext;
+// new AC(). Assignments and uses are processed in source
+// order, so a use before the assignment, or after the
+// alias is reassigned, does not count.
+var (
+	aliasAssignRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?|\|\||&&)?=`)
+	aliasUseRe = regexp.MustCompile(
+		`(?:new\s*(?:\(\s*)*|Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*)` +
+			`([A-Za-z_$][A-Za-z0-9_$]*)`)
+	aliasRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*` + globalQualifier +
+		`((?:webkit)?AudioContext|OfflineAudioContext)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	aliasCopyRHSRe = regexp.MustCompile(
+		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+)
+
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	if !mayContain(body) {
+		return
+	}
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
 	emit := func(verdict, shape string) {
@@ -170,7 +208,79 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 			}
 		}
+		scanAliases(code, emit)
 	}
+}
+
+func scanAliases(code string, emit func(verdict, shape string)) {
+	type alias struct{ verdict, shape string }
+	type event struct {
+		at     int
+		assign bool
+		name   string
+		rhs    string
+		logic  bool
+	}
+	var events []event
+	for _, m := range aliasAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || isCompareOrArrow(code, m[1]) {
+			continue
+		}
+		events = append(events, event{
+			at: m[0], assign: true, name: code[m[2]:m[3]],
+			rhs: code[m[1]:], logic: m[4] >= 0,
+		})
+	}
+	for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
+			continue
+		}
+		switch code[m[2]:m[3]] {
+		case "AudioContext", "webkitAudioContext", "OfflineAudioContext":
+			continue // direct shape, already counted
+		}
+		events = append(events, event{
+			at: m[0], name: code[m[2]:m[3]],
+		})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].at != events[j].at {
+			return events[i].at < events[j].at
+		}
+		return events[i].assign && !events[j].assign
+	})
+	tracked := map[string]alias{}
+	for _, e := range events {
+		if !e.assign {
+			if a, ok := tracked[e.name]; ok {
+				emit(a.verdict, a.shape)
+			}
+			continue
+		}
+		if m := aliasRHSRe.FindStringSubmatch(e.rhs); m != nil {
+			if m[1] == "OfflineAudioContext" {
+				tracked[e.name] = alias{VerdictOfflineContext, "new OfflineAudioContext"}
+			} else {
+				tracked[e.name] = alias{VerdictContext, "new AudioContext"}
+			}
+			continue
+		}
+		if m := aliasCopyRHSRe.FindStringSubmatch(e.rhs); m != nil {
+			if a, ok := tracked[m[1]]; ok {
+				tracked[e.name] = a
+				continue
+			}
+		}
+		if !e.logic {
+			delete(tracked, e.name)
+		}
+	}
+}
+
+// isCompareOrArrow reports whether the = ending at i
+// is really ==, === or =>, not an assignment.
+func isCompareOrArrow(code string, i int) bool {
+	return i < len(code) && (code[i] == '=' || code[i] == '>')
 }
 
 // globalQualifier is an optional global-object qualifier

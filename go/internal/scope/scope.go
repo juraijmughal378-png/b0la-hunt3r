@@ -41,11 +41,29 @@ type Scope struct {
 	AllowedHosts map[string]bool
 }
 
+// normalizeEntry folds one allowlist entry to the form
+// Check compares against: trimmed, lower-cased, and a
+// bracketed IPv6 literal ("[::1]") unbracketed, since
+// Hostname() never returns brackets. An empty entry
+// normalises to "" and is dropped by the constructors:
+// an empty allowlist entry must never match a hostless
+// target (wave 29 — NewScope("") approved "http:///x").
+func normalizeEntry(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") &&
+		strings.Contains(h, ":") {
+		h = h[1 : len(h)-1]
+	}
+	return h
+}
+
 // DefaultScope returns a Scope with the default local-lab allowlist.
 func DefaultScope() *Scope {
 	s := &Scope{AllowedHosts: make(map[string]bool, len(DefaultAllowedHosts))}
 	for _, h := range DefaultAllowedHosts {
-		s.AllowedHosts[strings.ToLower(strings.TrimSpace(h))] = true
+		if h = normalizeEntry(h); h != "" {
+			s.AllowedHosts[h] = true
+		}
 	}
 	return s
 }
@@ -54,7 +72,9 @@ func DefaultScope() *Scope {
 func NewScope(hosts ...string) *Scope {
 	s := &Scope{AllowedHosts: make(map[string]bool, len(hosts))}
 	for _, h := range hosts {
-		s.AllowedHosts[strings.ToLower(strings.TrimSpace(h))] = true
+		if h = normalizeEntry(h); h != "" {
+			s.AllowedHosts[h] = true
+		}
 	}
 	return s
 }
@@ -91,7 +111,10 @@ func (s *Scope) Check(target string) (string, error) {
 		}
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if !s.AllowedHosts[host] {
+	// A hostless target is never in scope, even if a
+	// caller hand-built AllowedHosts with an empty key,
+	// and a nil Scope refuses rather than panicking.
+	if host == "" || s == nil || !s.AllowedHosts[host] {
 		return "", &OutOfScopeError{Host: host}
 	}
 	return target, nil

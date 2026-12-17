@@ -117,7 +117,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -130,7 +130,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -148,7 +150,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !strings.Contains(strings.ToLower(body), "<form") {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(browserURLSpelling(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -159,15 +161,88 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// attribute names match exactly (data-type is not
 		// type), quoted or unquoted, first duplicate wins.
 		type formState struct {
+			id     string
 			action string
 			text   strings.Builder
-			inputs []map[string]string
 		}
+		type inputState struct {
+			attrs    map[string]string
+			owner    *formState // containing form, if any
+			disabled bool
+		}
+		var forms []*formState
+		var inputs []inputState
 		var open *formState
-		process := func(f *formState) {
+		// Disabled fieldsets disable their descendants,
+		// except those in the first legend child.
+		type fieldsetState struct {
+			disabled      bool
+			legendSeen    bool
+			inFirstLegend bool
+		}
+		var fieldsets []*fieldsetState
+		scanTags(body, func(tag htmlTag) {
+			switch {
+			case tag.text != "":
+				if open != nil {
+					open.text.WriteString(tag.text)
+					open.text.WriteByte(' ')
+				}
+			case tag.name == "fieldset" && !tag.closing:
+				_, disabled := tag.attrs["disabled"]
+				fieldsets = append(fieldsets, &fieldsetState{disabled: disabled})
+			case tag.name == "fieldset" && tag.closing:
+				if len(fieldsets) > 0 {
+					fieldsets = fieldsets[:len(fieldsets)-1]
+				}
+			case tag.name == "legend" && !tag.closing:
+				if n := len(fieldsets); n > 0 && !fieldsets[n-1].legendSeen {
+					fieldsets[n-1].legendSeen = true
+					fieldsets[n-1].inFirstLegend = true
+				}
+			case tag.name == "legend" && tag.closing:
+				if n := len(fieldsets); n > 0 {
+					fieldsets[n-1].inFirstLegend = false
+				}
+			case tag.name == "form" && !tag.closing:
+				if open == nil { // nested form start is ignored, as in HTML
+					open = &formState{id: tag.attrs["id"], action: tag.attrs["action"]}
+					forms = append(forms, open)
+				}
+			case tag.name == "form" && tag.closing:
+				open = nil
+			case tag.name == "input" && !tag.closing:
+				_, disabled := tag.attrs["disabled"]
+				for _, fs := range fieldsets {
+					if fs.disabled && !fs.inFirstLegend {
+						disabled = true
+					}
+				}
+				inputs = append(inputs, inputState{
+					attrs: tag.attrs, owner: open, disabled: disabled,
+				})
+			}
+		})
+		// Form ownership: an input belongs to its containing
+		// form, unless a form= attribute reassigns it to the
+		// form with that id (or to no form, if none matches).
+		for _, f := range forms {
 			kind := formKind(page.Path, f.action, f.text.String())
-			for _, attrs := range f.inputs {
-				if !strings.EqualFold(strings.TrimSpace(attrs["type"]), "password") {
+			for _, in := range inputs {
+				attrs := in.attrs
+				if formAttr, reassigned := attrs["form"]; reassigned {
+					if f.id == "" || formAttr != f.id {
+						continue
+					}
+				} else if in.owner != f {
+					continue
+				}
+				if in.disabled {
+					continue
+				}
+				// Enumerated values are not trimmed:
+				// type="password " is a text input.
+				if !strings.EqualFold(attrs["type"], "password") {
 					continue
 				}
 				// autocomplete is a token list:
@@ -189,12 +264,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					formKindForInput = "new-password"
 				}
 				if formKindForInput == "" {
+					// A new-password cue in the field's own
+					// placeholder/aria-label names the flow.
+					formKindForInput = formKind("", "",
+						attrs["placeholder"]+" "+attrs["aria-label"])
+				}
+				if formKindForInput == "" {
 					continue // plain login: loginform owns it
 				}
 				minlength, hasMinlength := parseMinlength(attrs["minlength"])
-				_, hasPatternAttr := attrs["pattern"]
-				hasPattern := hasPatternAttr &&
-					strings.TrimSpace(attrs["pattern"]) != ""
+				hasPattern := validPattern(attrs["pattern"])
 				shape := shapeOf(formKindForInput, minlength, hasMinlength, hasPattern)
 				switch {
 				case !hasMinlength && !hasPattern:
@@ -209,29 +288,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					add(ex, template, VerdictStrongShape, false, shape)
 				}
 			}
-		}
-		scanTags(body, func(tag htmlTag) {
-			switch {
-			case tag.text != "":
-				if open != nil {
-					open.text.WriteString(tag.text)
-					open.text.WriteByte(' ')
-				}
-			case tag.name == "form" && !tag.closing:
-				if open == nil { // nested form start is ignored, as in HTML
-					open = &formState{action: tag.attrs["action"]}
-				}
-			case tag.name == "form" && tag.closing:
-				if open != nil {
-					process(open)
-					open = nil
-				}
-			case tag.name == "input" && !tag.closing && open != nil:
-				open.inputs = append(open.inputs, tag.attrs)
-			}
-		})
-		if open != nil {
-			process(open) // unclosed form still renders
 		}
 	}
 
@@ -262,6 +318,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // huge value is capped, not discarded as absent.
 func parseMinlength(v string) (int, bool) {
 	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "+") // valid HTML integer spelling
 	if v == "" {
 		return 0, false
 	}
@@ -334,7 +391,7 @@ func formKind(pagePath, action, innerHTML string) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(browserURLSpelling(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -346,6 +403,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -387,6 +450,106 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return s != ""
+}
+
+// validPattern reports whether a pattern attribute is a
+// real constraint: empty is none, and a pattern that does
+// not compile is ignored by browsers. JS-only constructs
+// RE2 rejects (lookahead, backreferences) still count.
+func validPattern(pattern string) bool {
+	if strings.TrimSpace(pattern) == "" {
+		return false
+	}
+	if _, err := regexp.Compile(pattern); err == nil {
+		return true
+	}
+	for _, jsOnly := range []string{"(?=", "(?!", "(?<", `\1`, `\2`, `\k<`} {
+		if strings.Contains(pattern, jsOnly) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line (sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace (unicode included) and control characters.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == 0x00a0 {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it before Go parses it: tab/newline
+// characters are stripped, backslashes are path
+// separators for http(s), and a percent-encoded host is
+// decoded (Go's parser rejects escapes there outright).
+func browserURLSpelling(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+	}
+	return decodePercentHost(raw)
+}
+
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
 }
 
 func sortedKeys(m map[string]bool) []string {

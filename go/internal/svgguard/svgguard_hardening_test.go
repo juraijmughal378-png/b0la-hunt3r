@@ -204,12 +204,16 @@ func TestHardeningScannerEdges(t *testing.T) {
 	if _, ok := verdicts(entries)[VerdictEventHandler]; !ok {
 		t.Fatalf("namespaced entries = %+v, want handler", entries)
 	}
+	// Wave 61 pin change: an unknown on* attribute is not
+	// a handler a browser compiles (only known event
+	// names are), so oncustomthing= is inert lookalike
+	// markup and the block is clean — the wave-8
+	// "event-handler:other" expectation was a false loud.
 	entries = Analyze([]models.Exchange{
 		page("https://app.example.test/page",
 			`<svg oncustomthing="x()"></svg>`),
 	})
-	if e, ok := verdicts(entries)[VerdictEventHandler]; !ok ||
-		e.Shapes[0] != "inline:event-handler:other" {
-		t.Fatalf("unknown-handler entries = %+v, want other", entries)
+	if len(entries) != 1 || entries[0].Verdict != VerdictCleanSVG {
+		t.Fatalf("unknown-handler entries = %+v, want clean", entries)
 	}
 }

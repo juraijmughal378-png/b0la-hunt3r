@@ -27,13 +27,28 @@ type htmlTag struct {
 var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
-	"noembed": true, "noframes": true,
+	"noembed": true, "noframes": true, "noscript": true,
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets: strings.ToLower rewrites some non-ASCII
+// runes to a different byte length (Kelvin sign) and
+// invalid UTF-8 to U+FFFD, which would shift every
+// index taken from the original body.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 // scanTags calls fn for every start tag outside comments
 // and template content, in document order.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -48,7 +63,23 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			// Abrupt closings <!--> and <!---> are complete
+			// comments; --!> also closes one.
+			rest := body[i+4:]
+			if strings.HasPrefix(rest, ">") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(rest, "->") {
+				i += 6
+				continue
+			}
+			end := strings.Index(rest, "-->")
+			if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+				(end < 0 || bang < end) {
+				i += 4 + bang + 4
+				continue
+			}
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
@@ -164,7 +195,7 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 			s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := asciiLower(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}

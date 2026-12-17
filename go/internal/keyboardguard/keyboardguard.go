@@ -1,5 +1,5 @@
 // Package keyboardguard inventories Keyboard Lock shapes in recorded
-// HTML/JS bodies: navigator.keyboard.lock.
+// HTML/JS bodies: navigator.keyboard.lock/unlock/getLayoutMap.
 //
 // Why it matters: Keyboard lock captures system shortcuts like Escape and
 // Alt-Tab inside fullscreen — a phishing and trap vector
@@ -13,6 +13,7 @@
 //     contexts). The category shape is preserved.
 //   - keyboardguard_lock (quiet): keyboard.lock shape.
 //   - keyboardguard_unlock (quiet): keyboard.unlock shape.
+//   - keyboardguard_layout_map (quiet): keyboard.getLayoutMap shape.
 //
 // Category shapes are recorded; argument values, URLs
 // and every other detail never are. Signals, not
@@ -22,9 +23,11 @@ package keyboardguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -34,6 +37,7 @@ const (
 	VerdictInsecureContext = "keyboardguard_insecure_context"
 	VerdictLock            = "keyboardguard_lock"
 	VerdictUnlock          = "keyboardguard_unlock"
+	VerdictLayoutMap       = "keyboardguard_layout_map"
 )
 
 // maxBodyScan bounds the body scanned per response.
@@ -82,19 +86,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		lower := strings.ToLower(body)
-		if !(strings.Contains(lower, "keyboard")) {
-			continue
-		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-		insecure := strings.EqualFold(page.Scheme, "http") &&
-			!isLoopbackHost(page.Hostname())
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -107,21 +105,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
 			}
 		}
-		for _, p := range patterns {
-			for range p.re.FindAllStringIndex(body, -1) {
-				if insecure {
-					add(VerdictInsecureContext, true, p.shape)
-				} else {
-					add(p.verdict, p.loud, p.shape)
-				}
-			}
-		}
+		scan(body, page, add)
 	}
 	out := []Entry{}
 	for _, g := range groups {
@@ -145,26 +135,265 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-type pattern struct {
-	re      *regexp.Regexp
-	verdict string
-	shape   string
-	loud    bool
+var (
+	keyboardDirectRe = regexp.MustCompile(
+		`((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*keyboard\s*\.\s*(lock|unlock|getLayoutMap)\s*\(`)
+	// keyboardAliasRe tracks `const kb = navigator.keyboard`
+	// so a later `kb.lock()` still inventories, while an
+	// untracked `kb.lock()` stays inert.
+	keyboardAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*keyboard\b`)
+	keyboardDestructureRe = regexp.MustCompile(
+		`\{\s*keyboard(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:,[^}]*)?\}\s*=\s*((?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+	keyboardRealAssignRe = regexp.MustCompile(
+		`^(?:var|let|const)\s+navigator\s*=\s*(?:window|globalThis|self)\s*\.\s*navigator\b`)
+)
+
+// scan inventories one body: executable snippets only,
+// lexed so quoted or commented code is inert.
+func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	insecure := strings.EqualFold(page.Scheme, "http") &&
+		!isLoopbackHost(page.Hostname())
+	emit := func(verdict, shape string) {
+		if insecure {
+			add(VerdictInsecureContext, true, shape)
+		} else {
+			add(verdict, false, shape)
+		}
+	}
+	emitMethod := func(method string) {
+		switch method {
+		case "lock":
+			emit(VerdictLock, "keyboard.lock")
+		case "unlock":
+			emit(VerdictUnlock, "keyboard.unlock")
+		case "getLayoutMap":
+			emit(VerdictLayoutMap, "keyboard.getLayoutMap")
+		}
+	}
+	for _, snippet := range extractJS(body) {
+		code, _ := lexJS(snippet)
+		// A locally declared navigator shadows the global:
+		// only global-qualified shapes count.
+		shadowed := shadowedName(code, "navigator", keyboardRealAssignRe)
+		for _, m := range keyboardDirectRe.FindAllStringSubmatchIndex(code, -1) {
+			if shadowed && m[2] < 0 {
+				continue
+			}
+			if boundaryBefore(code, m[0]) {
+				emitMethod(code[m[4]:m[5]])
+			}
+		}
+		// Aliases count only after their definition and
+		// before any reassignment; a member assignment
+		// (foo.kb = ...) binds no local.
+		aliasDefs := map[string][]int{}
+		for _, m := range keyboardAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[2]) || shadowed && m[4] < 0 {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			alias := code[m[2]:m[3]]
+			aliasDefs[alias] = append(aliasDefs[alias], m[1])
+		}
+		for _, m := range keyboardDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if shadowed && m[4] < 0 {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			alias := "keyboard"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			aliasDefs[alias] = append(aliasDefs[alias], m[1])
+		}
+		for alias, defEnds := range aliasDefs {
+			aliasRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+				`\s*\.\s*(lock|unlock|getLayoutMap)\s*\(`)
+			for _, m := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) {
+					continue
+				}
+				for _, defEnd := range defEnds {
+					if aliasUseValid(code, alias, defEnd, m[0]) {
+						emitMethod(code[m[2]:m[3]])
+						break
+					}
+				}
+			}
+		}
+	}
 }
 
-var patterns = []pattern{
-	{regexp.MustCompile(`\bnavigator\s*(?:\?\.|\.)\s*keyboard\s*(?:\?\.|\.)\s*lock\s*\(`), VerdictLock, "keyboard.lock", false},
-	{regexp.MustCompile(`\bnavigator\s*(?:\?\.|\.)\s*keyboard\s*(?:\?\.|\.)\s*unlock\s*\(`), VerdictUnlock, "keyboard.unlock", false},
+// navigatorQualifier is navigator, optionally qualified
+// by the global object (window., globalThis. or self.);
+// bracket access is normalised to dot form by lexJS.
+const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
+
+// globalQualifier is an optional global-object qualifier
+// (window., globalThis. or self.); bracket access is
+// normalised to dot form by lexJS before matching.
+const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+
+// boundaryBefore reports whether a match at i is not glued
+// to a preceding identifier character or dot, so lookalike
+// identifiers and member expressions (foo.Name) stay inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
+// boundaryAfter reports whether a match ending at i is not
+// glued to a following identifier character or dot, so
+// Name2 and Name.member stay inert while a bare
+// construction without parentheses still counts.
+func boundaryAfter(code string, i int) bool {
+	if i >= len(code) {
+		return true
+	}
+	c := code[i]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		c >= '0' && c <= '9' ||
+		c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z'
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel trims an identity label and drops
+// control characters, so padded spellings of one
+// identity aggregate together and a label cannot
+// inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost reports whether the host is one
+// browsers treat as a secure context even over http:
+// localhost and *.localhost (trailing dot included),
+// any loopback IP (the whole 127/8 range, ::1 in any
+// spelling), and inet_aton spellings of 127/8
+// (127.1, 0x7f000001, 2130706433) with browser
+// bounds on each part. A public name that merely
+// resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	return host == "localhost" || host == "127.0.0.1" ||
-		host == "::1" || strings.HasSuffix(host, ".localhost")
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return isAtonLoopback(host)
+}
+
+func isAtonLoopback(host string) bool {
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		// Non-final parts are single bytes; the final
+		// part fills the remaining bytes.
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return false
+		}
+		values[i] = n
+	}
+	if len(parts) == 1 {
+		return values[0]>>24 == 127
+	}
+	return values[0] == 127
 }
 
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -176,6 +405,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -235,4 +470,85 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// shadowedName reports whether name is locally declared in
+// the snippet (class/function/var/let/const, parameter,
+// catch binding or destructuring binding), so a bare use
+// is the local value, not the browser global. A
+// declaration initialised from the real global (matched
+// by realAssign, anchored at the declaration) is not a
+// shadow. Snippet-level: a parameter shadow suppresses
+// bare uses snippet-wide, preferring a missed quiet
+// signal over a loud false positive.
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	q := regexp.QuoteMeta(name)
+	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+		return true
+	}
+	paramRe := regexp.MustCompile(
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
+			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
+	if paramRe.MatchString(code) {
+		return true
+	}
+	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	for _, m := range declRe.FindAllStringIndex(code, -1) {
+		if realAssign != nil {
+			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
+				rest := strings.TrimSpace(code[m[0]+loc[1]:])
+				if !strings.HasPrefix(rest, ".") {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	destRe := regexp.MustCompile(
+		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
+	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	for _, m := range destRe.FindAllStringIndex(code, -1) {
+		rest := strings.TrimSpace(code[m[1]:])
+		if exactRe.MatchString(code[m[0]:]) {
+			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// aliasUseValid reports whether an alias use at useStart
+// can still hold the value bound at defEnd: the use must
+// follow the definition and no reassignment of the alias
+// may intervene.
+func aliasUseValid(code, alias string, defEnd, useStart int) bool {
+	if useStart < defEnd {
+		return false
+	}
+	q := regexp.QuoteMeta(alias)
+	reassignRe := regexp.MustCompile(
+		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
+			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
+	segment := code[defEnd:useStart]
+	for _, m := range reassignRe.FindAllStringSubmatchIndex(segment, -1) {
+		if m[0] > 0 && segment[m[0]-1] == '.' {
+			continue // member assignment, not the local alias
+		}
+		if m[2] >= 0 && segment[m[2]:m[3]] == "=" && m[1] < len(segment) &&
+			(segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue // comparison or arrow parameter
+		}
+		return false
+	}
+	return true
 }
