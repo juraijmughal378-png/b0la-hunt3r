@@ -52,8 +52,8 @@ func TestWalkArrayOfStringsUnderNamedField(t *testing.T) {
 }
 
 func TestValueShapeIBAN(t *testing.T) {
-	// GB IBAN shape (valid format; the module checks
-	// shape only, not the mod-97 checksum).
+	// GB IBAN with a valid mod-97 checksum (wave 48:
+	// shape-only IBANs with a bad checksum stay quiet).
 	entries := Analyze([]models.Exchange{
 		ex("alice", "GET", "https://api.example.test/v1/payments/1", 200,
 			`{"ref": "GB29NWBK60161331926819"}`),

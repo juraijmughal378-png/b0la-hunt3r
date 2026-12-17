@@ -16,7 +16,7 @@
 //
 // This module inventories every recorded request that
 // carries a tenant-shaped identifier from the client:
-// query parameters and JSON body fields named tenant_id,
+// query parameters and JSON or form body fields named tenant_id,
 // org_id, organisation_id, organization_id, account_id,
 // workspace_id, company_id or customer_id (and their
 // camelCase forms). Per (template, field, location) it
@@ -119,20 +119,108 @@ func isIDShaped(segment string) bool {
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/"
+		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
+		if err != nil {
+			return "/"
+		}
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
+	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
-		if isIDShaped(seg) {
+		switch {
+		case hasControlOrInvalid(seg):
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
 			segments = append(segments, "{id}")
-		} else {
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+func hasControlOrInvalid(seg string) bool {
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f || r == '�' {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins), so the
+// per-identity distinct count cannot be dodged by
+// padding and a label cannot inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// parsePairs splits a query string or form body on both
+// '&' and ';' separators (url.Values drops a pair beside
+// a semicolon) and percent-decodes names and values.
+// A pair that does not decode is dropped, never recorded
+// under a mangled value.
+func parsePairs(raw string) [][2]string {
+	var out [][2]string
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		name, err1 := url.QueryUnescape(name)
+		value, err2 := url.QueryUnescape(value)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		out = append(out, [2]string{name, value})
+	}
+	return out
+}
+
+// formTenantFields returns tenant-shaped fields in a
+// form-encoded request body. The whole body must be
+// form-shaped (name=value pairs); prose or markup that
+// merely mentions a field is not form data.
+func formTenantFields(body string) map[string][]string {
+	out := map[string][]string{}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || len(trimmed) > 1<<20 {
+		return out
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
+		return out
+	}
+	for _, pair := range parsePairs(trimmed) {
+		if isTenantField(pair[0]) {
+			out[pair[0]] = append(out[pair[0]], pair[1])
+		}
+	}
+	return out
 }
 
 // valueString renders a JSON scalar as a comparable string;
@@ -144,6 +232,12 @@ func valueString(value any) (string, bool) {
 	case json.Number:
 		if n, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
 			return strconv.FormatInt(n, 10), true
+		}
+		// 1.0, 1e2 and 100 are one numeric tenant, not
+		// three; canonicalise integral spellings.
+		if f, err := strconv.ParseFloat(v.String(), 64); err == nil &&
+			f == float64(int64(f)) && f < 1e15 && f > -1e15 {
+			return strconv.FormatInt(int64(f), 10), true
 		}
 		return v.String(), true
 	case bool:
@@ -163,7 +257,9 @@ func bodyTenantFields(body string) map[string][]string {
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return out
+		// Not JSON: a form-encoded body carries the
+		// tenant from the client exactly the same way.
+		return formTenantFields(body)
 	}
 	var walk func(value any, depth int)
 	walk = func(value any, depth int) {
@@ -226,6 +322,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	entries := map[string]*entryAgg{}
 	record := func(template, field, location, identity, value string, status int) {
+		// An empty or whitespace-only value is no tenant
+		// at all, and padding around a value does not
+		// mint a second tenant.
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		identity = normalizeLabel(identity)
 		key := template + "\x00" + field + "\x00" + location
 		agg, ok := entries[key]
 		if !ok {
@@ -237,7 +341,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entries[key] = agg
 		}
 		agg.entry.Hits++
-		agg.identity[identity] = true
+		if identity != "" {
+			agg.identity[identity] = true
+		}
 		if agg.values[identity] == nil {
 			agg.values[identity] = map[string]bool{}
 		}
@@ -252,12 +358,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
 		if parsed, err := url.Parse(ex.URL); err == nil {
-			for name, values := range parsed.Query() {
-				if !isTenantField(name) {
-					continue
-				}
-				for _, value := range values {
-					record(template, name, LocationQuery, ex.IdentityLabel, value, ex.Status)
+			for _, pair := range parsePairs(parsed.RawQuery) {
+				if isTenantField(pair[0]) {
+					record(template, pair[0], LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
 				}
 			}
 		}

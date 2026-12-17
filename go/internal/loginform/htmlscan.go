@@ -27,7 +27,7 @@ type htmlTag struct {
 var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
-	"noembed": true, "noframes": true,
+	"noembed": true, "noframes": true, "noscript": true,
 }
 
 // scanTags calls fn for every start tag outside comments

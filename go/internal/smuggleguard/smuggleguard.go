@@ -58,6 +58,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -89,23 +90,30 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
+	// Rendered fields are inert even for a hand-built
+	// Entry: Analyze normalises its inputs, and Detail
+	// strips controls again so no field can inject a
+	// line (or terminal escape) into a report.
+	e.Method = stripControls(e.Method)
+	e.Template = stripControls(e.Template)
+	ids := stripControls(strings.Join(e.Identities, ", "))
+	headers := stripControls(strings.Join(e.Headers, ", "))
 	switch e.Verdict {
 	case VerdictCLTEBothServed:
 		return fmt.Sprintf("%s %s was served with both Content-Length and Transfer-Encoding on the request — ambiguous framing a chained parser pair could split differently (CL.TE/TE.CL desync shape); %d hit(s), identities %s, statuses %v — signal only: one consistent parser is safe, desync needs a disagreeing chain; fix: reject requests carrying both headers at the edge",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	case VerdictTEObfuscatedName:
 		return fmt.Sprintf("%s %s was served with an obfuscated Transfer-Encoding name (%s) — some parsers honour the variant, others ignore it, and that disagreement is the desync primitive; %d hit(s), identities %s, statuses %v — signal only: confirm what each hop in the chain does with the variant; fix: reject non-canonical Transfer-Encoding spellings at the edge",
-			e.Method, e.Template, strings.Join(e.Headers, ", "), e.Hits, ids, e.Statuses)
+			e.Method, e.Template, headers, e.Hits, ids, e.Statuses)
 	case VerdictResponseCLTE:
 		return fmt.Sprintf("%s %s responded with both Content-Length and Transfer-Encoding — ambiguous response framing (response-splitting / cache desync shape); %d hit(s), identities %s, statuses %v — signal only: confirm which header each hop honours; fix: emit exactly one framing header on responses",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	case VerdictCLObfuscatedName:
 		return fmt.Sprintf("%s %s was served with an obfuscated Content-Length name (%s) — some parsers honour the variant, others ignore it, and that disagreement is the desync primitive; %d hit(s), identities %s, statuses %v — signal only: confirm what each hop in the chain does with the variant; fix: reject non-canonical Content-Length spellings at the edge",
-			e.Method, e.Template, strings.Join(e.Headers, ", "), e.Hits, ids, e.Statuses)
+			e.Method, e.Template, headers, e.Hits, ids, e.Statuses)
 	case VerdictDuplicateFraming:
 		return fmt.Sprintf("%s %s carried duplicate framing headers (%s) and was served — hops that read different copies disagree on where the message ends (CL.CL/TE.TE desync shape); %d hit(s), identities %s, statuses %v — signal only: identical duplicates may be coalesced safely; fix: reject duplicate Content-Length/Transfer-Encoding at the edge",
-			e.Method, e.Template, strings.Join(e.Headers, ", "), e.Hits, ids, e.Statuses)
+			e.Method, e.Template, headers, e.Hits, ids, e.Statuses)
 	case VerdictCLTEBothRefused:
 		return fmt.Sprintf("%s %s carried both Content-Length and Transfer-Encoding and was refused — the good rejection; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
@@ -129,7 +137,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, header string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -142,7 +150,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if header != "" {
 			g.headers[header] = true
@@ -283,51 +293,155 @@ func obfuscatedCLVariants(headers []models.HeaderRecord) []string {
 // parsers disagree on: underscore, x- prefix, internal
 // space, trailing colon (double-colon wire shape), and
 // whitespace/control padding (hardening 2026-12-16
-// widened the original three-shape list).
+// widened the original three-shape list). Wave 50:
+// stacking two tricks does not slip past — padding
+// around a variant, DEL/format/unicode-space padding,
+// whitespace where the hyphen belongs, a colon-glued
+// value recorded inside the name, and obs-fold lines
+// are the same shape. Every recognised name is an
+// invalid header name or a known variant spelling, so
+// valid distinct names (transfer.encoding,
+// x-transfer-encoding-foo, unicode homoglyphs) stay
+// quiet. Labels are fixed strings; the raw recorded
+// name never reaches output.
 func obfuscatedVariants(headers []models.HeaderRecord, canonical string) []string {
 	seen := map[string]bool{}
-	underscore := strings.Replace(canonical, "-", "_", 1)
-	spaced := strings.Replace(canonical, "-", " ", 1)
 	for _, h := range headers {
 		if !h.Present {
 			continue
 		}
 		name := strings.ToLower(h.Name)
-		switch {
-		case name == underscore:
-			seen[underscore] = true
-		case name == "x-"+canonical:
-			seen["x-"+canonical] = true
-		case name == spaced:
-			seen[spaced] = true
-		case name == canonical+":":
-			seen[canonical+":"] = true
-		case name != canonical && trimNamePadding(name) == canonical:
-			seen[canonical+" (whitespace-padded name)"] = true
+		// Judge the whole name plus, for an obs-fold
+		// shape, each folded line on its own: a parser
+		// that unfolds (or splits) sees the tail line
+		// as its own header.
+		candidates := []string{name}
+		folded := strings.ContainsAny(name, "\r\n")
+		if folded {
+			candidates = append(candidates,
+				strings.FieldsFunc(name, func(r rune) bool {
+					return r == '\r' || r == '\n'
+				})...)
+		}
+		for _, candidate := range candidates {
+			if label, ok := variantLabel(candidate, canonical, folded); ok {
+				seen[label] = true
+			}
 		}
 	}
 	return sortedKeys(seen)
 }
 
-// trimNamePadding strips ASCII whitespace, C0 controls
-// and unicode spaces from both ends of a header name.
+// variantLabel maps one recorded name to its fixed
+// variant label, if it is an obfuscated spelling of
+// canonical. folded marks a line lifted out of an
+// obs-fold shape, where even the exact canonical
+// spelling is obfuscated by its placement.
+func variantLabel(name, canonical string, folded bool) (string, bool) {
+	underscore := strings.Replace(canonical, "-", "_", 1)
+	spaced := strings.Replace(canonical, "-", " ", 1)
+	trimmed := trimNamePadding(name)
+
+	// A colon inside the recorded name is the
+	// double-colon wire shape, with or without the
+	// value glued on ("transfer-encoding:chunked").
+	// No valid header name contains a colon.
+	if i := strings.Index(trimmed, ":"); i >= 0 {
+		head := trimNamePadding(trimmed[:i])
+		switch head {
+		case canonical, underscore, spaced, "x-" + canonical:
+			return head + ":", true
+		}
+		if normalizeInternalPadding(head) == canonical {
+			return canonical + ":", true
+		}
+		return "", false
+	}
+
+	switch trimmed {
+	case underscore:
+		return underscore, true
+	case "x-" + canonical:
+		return "x-" + canonical, true
+	case spaced:
+		return spaced, true
+	case canonical:
+		if folded || trimmed != name {
+			return canonical + " (whitespace-padded name)", true
+		}
+		return "", false
+	}
+
+	// Whitespace/control where the hyphen belongs, or
+	// padding around it ("transfer\tencoding",
+	// "transfer - encoding"): still an invalid name
+	// that only differs from canonical by padding.
+	switch normalizeInternalPadding(trimmed) {
+	case canonical:
+		return canonical + " (whitespace-obfuscated name)", true
+	case "x-" + canonical:
+		return "x-" + canonical, true
+	}
+	return "", false
+}
+
+// normalizeInternalPadding folds padding runs inside a
+// name to the hyphen they replace, dropping padding
+// that merely surrounds a real hyphen. Existing
+// hyphens are never collapsed, so the pinned
+// near-miss "transfer--encoding" stays quiet.
+func normalizeInternalPadding(name string) string {
+	runes := []rune(name)
+	var b strings.Builder
+	for i := 0; i < len(runes); {
+		if !isNamePadding(runes[i]) {
+			b.WriteRune(runes[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(runes) && isNamePadding(runes[j]) {
+			j++
+		}
+		prevHyphen := i > 0 && runes[i-1] == '-'
+		nextHyphen := j < len(runes) && runes[j] == '-'
+		if i > 0 && j < len(runes) && !prevHyphen && !nextHyphen {
+			b.WriteByte('-')
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// isNamePadding reports the characters parsers variously
+// trim or choke on around a header name: C0 controls,
+// space, DEL, unicode spaces and format characters
+// (zero-width space, BOM, bidi controls, soft hyphen).
+func isNamePadding(r rune) bool {
+	return r <= ' ' || r == '\u007f' || unicode.IsSpace(r) ||
+		unicode.Is(unicode.Cf, r)
+}
+
+// trimNamePadding strips name padding from both ends.
 func trimNamePadding(name string) string {
-	return strings.TrimFunc(name, func(r rune) bool {
-		return r <= ' ' || r == '\u00a0' || r == '\u2003' || r == '\u202f'
-	})
+	return strings.TrimFunc(name, isNamePadding)
 }
 
 // duplicateFraming returns labels for canonical framing
-// headers recorded more than once.
+// headers recorded more than once. Matching is exact
+// ASCII case-folding, like canonicalHeader: a padded
+// second copy is the obfuscated-name shape, not also a
+// duplicate.
 func duplicateFraming(headers []models.HeaderRecord) []string {
 	counts := map[string]int{}
 	for _, h := range headers {
 		if !h.Present {
 			continue
 		}
-		name := strings.ToLower(h.Name)
-		if name == "content-length" || name == "transfer-encoding" {
-			counts[name]++
+		for _, name := range []string{"content-length", "transfer-encoding"} {
+			if asciiEqualFold(h.Name, name) {
+				counts[name]++
+			}
 		}
 	}
 	seen := map[string]bool{}
@@ -337,6 +451,51 @@ func duplicateFraming(headers []models.HeaderRecord) []string {
 		}
 	}
 	return sortedKeys(seen)
+}
+
+// normalizeMethod folds a recorded method so padded or
+// control-split spellings of one method aggregate
+// together and cannot inject into Detail.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// normalizeLabel folds an identity label so padded
+// spellings of one identity aggregate together and a
+// label cannot inject lines into Detail: controls and
+// format characters drop, unicode spaces fold to one
+// ASCII space. An all-padding label normalises to ""
+// and lists no identity.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// stripControls removes control and format characters
+// (newlines, terminal escapes, zero-width/bidi marks)
+// from a rendered field.
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // templateOf collapses ID-like path segments so the same
@@ -354,6 +513,11 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		// Percent-encoded controls (%0a, %1b) decode into
+		// the path: strip them so a segment cannot inject
+		// Detail lines, and trim padding so padded
+		// spellings of one route aggregate together.
+		seg = strings.TrimSpace(stripControls(seg))
 		if seg == "" {
 			continue
 		}

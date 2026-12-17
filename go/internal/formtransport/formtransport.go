@@ -29,6 +29,10 @@
 //   - formtransport_https_post (quiet): same-origin
 //     https POST — the good shape.
 //
+// Only real form elements judge: raw-text, template and
+// quoted-attribute shapes are inert, form ownership and
+// <base href> resolution follow the browser (wave 39).
+//
 // Shapes carry field classes only; field names, values,
 // action URLs and query strings are never recorded.
 // Signals, not findings: a payment form may
@@ -58,12 +62,10 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	formOpenRe  = regexp.MustCompile(`(?is)<form\b((?:[^>"']|"[^"]*"|'[^']*')*)>`)
-	formCloseRe = regexp.MustCompile(`(?is)</form\s*>`)
-	inputRe     = regexp.MustCompile(`(?is)<(?:input|textarea|select)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
-	controlRe   = regexp.MustCompile(`(?is)<(input|button)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
-)
+// inputRe extracts field tags from inner HTML for the
+// direct fieldClass helper; Analyze scans real elements
+// with scanTags instead.
+var inputRe = regexp.MustCompile(`(?is)<(?:input|textarea|select)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
 
 // Entry is one aggregated formtransport signal. Shapes
 // carries "method:scheme:origin:field-class" only.
@@ -116,7 +118,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -129,7 +131,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -148,49 +150,29 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "<form") {
+		if !strings.Contains(asciiLower(body), "<form") {
 			continue
 		}
 		template := templateOf(ex.URL)
-		body = stripHTMLComments(body)
-		for _, form := range scanForms(body) {
-			attrs := parseAttrs(form.attrs)
-			method := formMethod(attrs["method"])
+		forms, baseHref := collectForms(body)
+		for _, form := range forms {
+			method := formMethod(form.attrs["method"])
 			if method == "dialog" {
 				continue // dialog forms do not submit
 			}
-			class := fieldClass(form.inner)
+			class := fieldClassOf(form.fields)
 			// The form's own submission, plus one per enabled
 			// submit control carrying formaction/formmethod
 			// overrides (hardening 2026-12-16): a safe form
 			// with a formaction to http is not a safe form.
 			type submission struct{ method, action string }
-			subs := []submission{{method, attrs["action"]}}
-			for _, m := range controlRe.FindAllStringSubmatch(form.inner, -1) {
-				cattrs := parseAttrs(m[0])
-				if _, disabled := cattrs["disabled"]; disabled {
-					continue
-				}
-				typ := strings.ToLower(trimASCII(cattrs["type"]))
-				isSubmit := false
-				if strings.EqualFold(m[1], "button") {
-					isSubmit = typ == "" || typ == "submit"
-				} else {
-					isSubmit = typ == "submit" || typ == "image"
-				}
-				if !isSubmit {
-					continue
-				}
-				action, hasAction := cattrs["formaction"]
-				fmethod, hasMethod := cattrs["formmethod"]
-				if !hasAction && !hasMethod {
-					continue
-				}
-				sub := submission{method, attrs["action"]}
-				if hasAction {
+			subs := []submission{{method, form.attrs["action"]}}
+			for _, cattrs := range form.overrides {
+				sub := submission{method, form.attrs["action"]}
+				if action, ok := cattrs["formaction"]; ok {
 					sub.action = action
 				}
-				if hasMethod {
+				if fmethod, ok := cattrs["formmethod"]; ok {
 					sub.method = formMethod(fmethod)
 				}
 				if sub.method == "dialog" {
@@ -199,7 +181,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				subs = append(subs, sub)
 			}
 			for _, sub := range subs {
-				judgeSubmission(ex, template, page, sub.method, sub.action, class, add)
+				judgeSubmission(ex, template, page, baseHref,
+					sub.method, sub.action, class, add)
 			}
 		}
 	}
@@ -226,11 +209,142 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// formInfo is one real form element with its owned fields
+// and submit-override controls.
+type formInfo struct {
+	attrs     map[string]string
+	fields    []map[string]string
+	overrides []map[string]string
+}
+
+// collectForms scans real elements only (comments, raw
+// text, template content and quoted attribute shapes are
+// inert, wave 39) and resolves form ownership the way a
+// browser does: a nested <form> start is ignored, a
+// control's form= attribute reassigns it to the first form
+// with that id (or to no form), controls inside a disabled
+// fieldset are not submitted (first-legend content
+// excepted), and the first <base href> is returned for
+// action resolution.
+func collectForms(body string) ([]*formInfo, string) {
+	var forms []*formInfo
+	var open *formInfo
+	baseHref := ""
+	baseSeen := false
+	type control struct {
+		tag              string
+		attrs            map[string]string
+		ancestor         *formInfo
+		fieldsetDisabled bool
+	}
+	var controls []control
+	type fieldsetFrame struct {
+		disabled, legendSeen, inLegend bool
+	}
+	var fieldsets []fieldsetFrame
+	fieldsetDisabled := func() bool {
+		for _, f := range fieldsets {
+			if f.disabled && !f.inLegend {
+				return true
+			}
+		}
+		return false
+	}
+	scanTags(body, func(tag htmlTag) {
+		if tag.closing {
+			switch tag.name {
+			case "form":
+				open = nil
+			case "fieldset":
+				if len(fieldsets) > 0 {
+					fieldsets = fieldsets[:len(fieldsets)-1]
+				}
+			case "legend":
+				if len(fieldsets) > 0 {
+					fieldsets[len(fieldsets)-1].inLegend = false
+				}
+			}
+			return
+		}
+		switch tag.name {
+		case "base":
+			if !baseSeen {
+				if href, ok := tag.attrs["href"]; ok {
+					baseHref, baseSeen = href, true
+				}
+			}
+		case "form":
+			if open == nil {
+				open = &formInfo{attrs: tag.attrs}
+				forms = append(forms, open)
+			}
+		case "fieldset":
+			_, disabled := tag.attrs["disabled"]
+			fieldsets = append(fieldsets, fieldsetFrame{disabled: disabled})
+		case "legend":
+			if len(fieldsets) > 0 {
+				top := &fieldsets[len(fieldsets)-1]
+				if !top.legendSeen {
+					top.legendSeen, top.inLegend = true, true
+				}
+			}
+		case "input", "textarea", "select", "button":
+			controls = append(controls, control{
+				tag: tag.name, attrs: tag.attrs, ancestor: open,
+				fieldsetDisabled: fieldsetDisabled(),
+			})
+		}
+	})
+	byID := map[string]*formInfo{}
+	for _, form := range forms {
+		if id := form.attrs["id"]; id != "" {
+			if _, dup := byID[id]; !dup {
+				byID[id] = form
+			}
+		}
+	}
+	for _, c := range controls {
+		owner := c.ancestor
+		if formAttr, ok := c.attrs["form"]; ok {
+			owner = byID[formAttr] // nil when unmatched
+		}
+		if owner == nil || c.fieldsetDisabled {
+			continue
+		}
+		if _, disabled := c.attrs["disabled"]; disabled {
+			continue
+		}
+		if c.tag != "button" {
+			owner.fields = append(owner.fields, c.attrs)
+		}
+		if isSubmitControl(c.tag, c.attrs) {
+			if _, ok := c.attrs["formaction"]; ok {
+				owner.overrides = append(owner.overrides, c.attrs)
+			} else if _, ok := c.attrs["formmethod"]; ok {
+				owner.overrides = append(owner.overrides, c.attrs)
+			}
+		}
+	}
+	return forms, baseHref
+}
+
+// isSubmitControl judges submit-ness with enumerated type
+// values untrimmed: a <button> with a missing or invalid
+// type submits; an <input> only as submit/image.
+func isSubmitControl(tag string, attrs map[string]string) bool {
+	typ := strings.ToLower(attrs["type"])
+	if tag == "button" {
+		return typ != "button" && typ != "reset" && typ != "menu"
+	}
+	return typ == "submit" || typ == "image"
+}
+
 // formMethod normalises an enumerated method value:
-// ASCII-whitespace-trimmed, case-insensitive; missing or
-// invalid (NBSP padding included) defaults to GET.
+// case-insensitive but NOT trimmed (" post " is invalid
+// and submits as GET, wave 39); missing or invalid
+// defaults to GET.
 func formMethod(v string) string {
-	switch strings.ToLower(trimASCII(v)) {
+	switch strings.ToLower(v) {
 	case "post":
 		return "post"
 	case "dialog":
@@ -240,13 +354,65 @@ func formMethod(v string) string {
 	}
 }
 
+// specialSchemeRef applies WHATWG handling of opaque
+// special-scheme references: https:host/path from an http
+// page names an authority, while https:path from an https
+// page is a relative path. Returns nil when unparseable.
+func specialSchemeRef(page, u *url.URL) *url.URL {
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host != "" {
+		return u
+	}
+	rest := u.Opaque
+	if rest == "" {
+		rest = u.Path
+		if rest == "" || strings.HasPrefix(rest, "//") {
+			return u
+		}
+		if strings.EqualFold(scheme, page.Scheme) {
+			return u
+		}
+		rest = strings.TrimPrefix(rest, "/")
+	} else if strings.EqualFold(scheme, page.Scheme) {
+		return &url.URL{Path: rest, RawQuery: u.RawQuery, Fragment: u.Fragment}
+	}
+	authority := scheme + "://" + rest
+	if u.RawQuery != "" {
+		authority += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		authority += "#" + u.Fragment
+	}
+	parsed, err := url.Parse(authority)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
 type addFunc func(ex models.Exchange, template, verdict string, loud bool, shape string)
 
 func judgeSubmission(ex models.Exchange, template string, page *url.URL,
-	method, action, class string, add addFunc) {
+	baseHref, method, action, class string, add addFunc) {
 	ref, err := url.Parse(normalizeRef(action))
 	if err != nil {
 		return
+	}
+	ref = specialSchemeRef(page, ref)
+	if ref == nil {
+		return
+	}
+	// A relative action resolves against the document base;
+	// an empty action posts to the page itself.
+	if ref.Scheme == "" && ref.Host == "" && baseHref != "" &&
+		normalizeRef(action) != "" {
+		if b, err := url.Parse(normalizeRef(baseHref)); err == nil {
+			if base := page.ResolveReference(b); base.Host != "" &&
+				(base.Scheme == "http" || base.Scheme == "https") {
+				resolved := base.ResolveReference(ref)
+				ref = resolved
+			}
+		}
 	}
 	scheme := strings.ToLower(ref.Scheme)
 	if scheme != "" && scheme != "http" && scheme != "https" {
@@ -293,19 +459,30 @@ func judgeSubmission(ex models.Exchange, template string, page *url.URL,
 }
 
 // fieldClass classifies the most sensitive field in a
-// form: password, payment, otp, secret, or plain. Field
-// names are inspected but never recorded.
+// form's inner HTML (kept for direct callers/tests).
 func fieldClass(inner string) string {
+	var fields []map[string]string
+	for _, input := range inputRe.FindAllString(inner, -1) {
+		fields = append(fields, parseAttrs(input))
+	}
+	return fieldClassOf(fields)
+}
+
+// fieldClassOf classifies the most sensitive owned field:
+// password, payment, otp, secret, or plain. Field names
+// are inspected but never recorded. Enumerated type values
+// are not trimmed (" password " is a text field, wave 39);
+// a CSRF-token field is not a secret.
+func fieldClassOf(fields []map[string]string) string {
 	best := "plain"
 	rank := map[string]int{"plain": 0, "secret": 1, "otp": 2,
 		"payment": 3, "password": 4}
-	for _, input := range inputRe.FindAllString(inner, -1) {
-		attrs := parseAttrs(input)
+	for _, attrs := range fields {
 		if _, disabled := attrs["disabled"]; disabled {
 			continue // not submitted
 		}
 		class := "plain"
-		typ := strings.ToLower(trimASCII(attrs["type"]))
+		typ := strings.ToLower(attrs["type"])
 		token := autocompleteToken(attrs["autocomplete"])
 		segments := hintSegments(attrs["name"] + " " + attrs["id"])
 		joined := map[string]bool{}
@@ -324,8 +501,15 @@ func fieldClass(inner string) string {
 			}
 			return false
 		}
+		csrf := false
+		for _, seg := range segments {
+			if strings.HasPrefix(seg, "csrf") || seg == "authenticity" {
+				csrf = true
+			}
+		}
 		switch {
-		case typ == "password":
+		case typ == "password" || token == "current-password" ||
+			token == "new-password":
 			class = "password"
 		case strings.HasPrefix(token, "cc-"):
 			class = "payment"
@@ -337,7 +521,7 @@ func fieldClass(inner string) string {
 		case has("otp", "otpcode", "totp", "totpcode", "2fa", "mfa",
 			"onetimecode", "verificationcode"):
 			class = "otp"
-		case has("secret", "token", "apikey", "privatekey",
+		case !csrf && has("secret", "token", "apikey", "privatekey",
 			"password", "passwd"):
 			class = "secret"
 		}
@@ -518,33 +702,12 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
-		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
-		}
-		body = body[:start] + body[start+4+end+3:]
-	}
-}
-
 // asciiFields splits on HTML ASCII whitespace only; NBSP
 // and other unicode spaces do not separate tokens.
 func asciiFields(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool {
 		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
 	})
-}
-
-func trimASCII(s string) string {
-	return strings.Trim(s, " \t\n\f\r")
 }
 
 // normalizeRef applies the URL cleanups browsers perform
@@ -571,50 +734,17 @@ func normalizeRef(ref string) string {
 	return ref
 }
 
-type formSpan struct {
-	start, end   int
-	attrs, inner string
-}
-
-// scanForms returns form elements with browser ownership:
-// a nested <form> start tag is ignored while a form is
-// open, the first </form> closes it, and an unclosed form
-// extends to the end of the body.
-func scanForms(body string) []formSpan {
-	var out []formSpan
-	pos := 0
-	for pos < len(body) {
-		loc := formOpenRe.FindStringSubmatchIndex(body[pos:])
-		if loc == nil {
-			break
-		}
-		start := pos + loc[0]
-		openEnd := pos + loc[1]
-		attrs := body[pos+loc[2] : pos+loc[3]]
-		end, innerEnd := len(body), len(body)
-		if closeLoc := formCloseRe.FindStringIndex(body[openEnd:]); closeLoc != nil {
-			innerEnd = openEnd + closeLoc[0]
-			end = openEnd + closeLoc[1]
-		}
-		out = append(out, formSpan{start, end, attrs, body[openEnd:innerEnd]})
-		pos = end
-	}
-	return out
-}
-
 // originRelation classifies ref against page: same-origin,
 // cross-origin, or "" when unparseable/opaque.
 func originRelation(page, ref *url.URL) string {
 	if ref.Host == "" {
 		return "same-origin"
 	}
+	// Canonical hostnames fold trailing dots and WHATWG
+	// IPv4/IPv6 spellings; effective ports fold defaults.
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Host, ref.Host) {
-		return "same-origin"
-	}
-	// Default-port equivalence: https://h == https://h:443.
-	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		canonicalHostname(page.Hostname()) ==
+			canonicalHostname(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -636,4 +766,30 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
+}
+
+// normalizeLabel strips control characters (detail-line
+// injection) and surrounding padding from an identity
+// label so padding variants aggregate together.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it, so padded
+// spellings aggregate and cannot inject detail lines.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

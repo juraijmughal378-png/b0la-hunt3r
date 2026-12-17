@@ -24,6 +24,7 @@ func FuzzAnalyze(f *testing.F) {
 		})
 		known := map[string]bool{
 			VerdictHTTPEndpoint:           true,
+			VerdictHTTPLoopbackEndpoint:   true,
 			VerdictCrossOriginEndpoint:    true,
 			VerdictSameOriginEndpoint:     true,
 			VerdictOtherSchemeEndpoint:    true,

@@ -73,8 +73,6 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var linkRe = regexp.MustCompile(`(?is)<(?:a|area)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
-
 // attachmentLikeTypes are content types whose payload is
 // a file to save, not a document to render. PDF and
 // images are deliberately absent: inline rendering is
@@ -148,7 +146,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -161,7 +159,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -172,7 +170,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -204,12 +202,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "download") {
 			continue
 		}
-		for _, tag := range linkRe.FindAllString(body, -1) {
-			attrs := parseAttrs(tag)
+		for _, tag := range scanTags(body) {
+			if tag.name != "a" && tag.name != "area" {
+				continue
+			}
+			attrs := tag.attrs
 			if _, ok := attrs["download"]; !ok {
 				continue
 			}
@@ -247,7 +247,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 func classifyLink(page *url.URL, href string) (verdict string, loud bool, shape string) {
-	ref, err := url.Parse(normalizeRef(href))
+	ref, err := parsePage(normalizeRef(href))
 	if err != nil {
 		return "", false, ""
 	}
@@ -261,11 +261,15 @@ func classifyLink(page *url.URL, href string) (verdict string, loud bool, shape 
 		// attribute are inert noise, not a download.
 		return "", false, ""
 	}
-	resolved := page.ResolveReference(ref)
+	resolved, err := resolveRef(page, href)
+	if err != nil {
+		return "", false, ""
+	}
 	sameOrigin := sameOriginURL(page, resolved)
 	switch {
 	case strings.EqualFold(page.Scheme, "https") &&
-		strings.EqualFold(resolved.Scheme, "http"):
+		strings.EqualFold(resolved.Scheme, "http") &&
+		!isLoopbackHost(resolved.Hostname()):
 		return VerdictDownloadDowngrade, true, "href:http-downgrade"
 	case sameOrigin:
 		return VerdictSameOriginDownload, false, "href:same-origin"
@@ -311,23 +315,6 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
-		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
-		}
-		body = body[:start] + body[start+4+end+3:]
-	}
-}
-
 // normalizeRef applies the URL cleanups browsers perform
 // before parsing: tab/LF/CR removed everywhere, leading
 // and trailing C0 controls/space trimmed, and backslashes
@@ -357,7 +344,7 @@ func normalizeRef(ref string) string {
 // zeros included) are folded away.
 func sameOriginURL(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		canonicalHost(a.Hostname()) == canonicalHost(b.Hostname()) &&
 		normalizedPort(a) == normalizedPort(b)
 }
 
@@ -382,7 +369,7 @@ func normalizedPort(u *url.URL) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -394,6 +381,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

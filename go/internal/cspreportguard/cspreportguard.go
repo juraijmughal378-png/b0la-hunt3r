@@ -29,7 +29,12 @@
 //
 // Verdicts:
 //   - cspreport_http_endpoint (loud): a reporting
-//     endpoint URL with an http scheme.
+//     endpoint URL with an http scheme to a non-loopback
+//     host, including a relative or protocol-relative
+//     endpoint on an http page (plaintext inherited).
+//   - cspreport_http_loopback_endpoint (quiet): an http
+//     endpoint on a loopback host in any spelling
+//     browsers accept; reports stay on the local machine.
 //   - cspreport_cross_origin_endpoint (quiet): https (or
 //     protocol-relative) endpoint on another origin.
 //   - cspreport_same_origin_endpoint (quiet): endpoint
@@ -51,10 +56,12 @@
 package cspreportguard
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -62,6 +69,7 @@ import (
 
 const (
 	VerdictHTTPEndpoint           = "cspreport_http_endpoint"
+	VerdictHTTPLoopbackEndpoint   = "cspreport_http_loopback_endpoint"
 	VerdictCrossOriginEndpoint    = "cspreport_cross_origin_endpoint"
 	VerdictSameOriginEndpoint     = "cspreport_same_origin_endpoint"
 	VerdictOtherSchemeEndpoint    = "cspreport_other_scheme_endpoint"
@@ -70,13 +78,12 @@ const (
 	VerdictUnjudgeable            = "cspreport_unjudgeable"
 )
 
-// maxBodyScan bounds the HTML scanned per response.
-const maxBodyScan = 256 * 1024
-
-var (
-	metaCSPRe  = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']content-security-policy["'][^>]*>`)
-	contentRe  = regexp.MustCompile(`(?is)\bcontent\s*=\s*"([^"]*)"|\bcontent\s*=\s*'([^']*)'`)
-	endpointRe = regexp.MustCompile(`(?i)https?://[^\s"',;]+`)
+// maxBodyScan bounds the HTML scanned per response;
+// maxHeaderScan bounds one recorded header/policy value
+// scanned for reporting shapes.
+const (
+	maxBodyScan   = 256 * 1024
+	maxHeaderScan = 64 * 1024
 )
 
 // Entry is one aggregated cspreportguard signal. Shapes
@@ -101,6 +108,9 @@ func (e Entry) Detail() string {
 	case VerdictHTTPEndpoint:
 		return fmt.Sprintf("%s %s names a CSP reporting endpoint over plaintext http (%s) — violation reports (blocked/page URLs) leak in transit and the channel can be stripped; %d hit(s), identities %s, statuses %v — signal only: a meta-delivered shape is ignored by browsers and may be dead config, a header shape is live; fix if live: https endpoint on an origin you control",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictHTTPLoopbackEndpoint:
+		return fmt.Sprintf("%s %s names a CSP reporting endpoint over http to a loopback host (%s) — reports stay on the local machine, so this is not loud; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictCrossOriginEndpoint:
 		return fmt.Sprintf("%s %s sends CSP violation reports to a cross-origin endpoint (%s) — a third party receives blocked-content telemetry; %d hit(s), identities %s, statuses %v — signal only: confirm the collector is your reporting service",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -114,6 +124,11 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s CSP names a report-to group (%s); the group's endpoint is in a header whose value the recorder redacts, so its scheme/origin are unjudgeable here; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictReportingHeaderPresent:
+		if strings.Contains(shapes, ":present-no-endpoint") &&
+			!strings.Contains(shapes, ":present-redacted") {
+			return fmt.Sprintf("%s %s sends a reporting-endpoints header (%s) whose recorded value names no parseable endpoint — endpoint scheme/origin unjudgeable from this recording; %d hit(s), identities %s, statuses %v",
+				e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		}
 		return fmt.Sprintf("%s %s sends a reporting-endpoints header (%s) whose value the recorder does not store (not on the header allowlist) — endpoint scheme/origin unjudgeable from this recording; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	default:
@@ -133,8 +148,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
+	// curSeen dedupes hits within one exchange: naming
+	// the same verdict in meta and header (or twice in
+	// one directive) is one hit carrying both shapes,
+	// not two. Reset per exchange below.
+	curSeen := map[string]bool{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := cleanMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -146,8 +166,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			groups[key] = g
 		}
-		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if !curSeen[key] {
+			curSeen[key] = true
+			g.entry.Hits++
+		}
+		if id := cleanIdentity(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -169,61 +194,75 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		judged := false // any judgeable/presence shape seen
 		metaSeen := false
+		curSeen = map[string]bool{}
 
 		// Meta-delivered policies: the policy text
-		// survives in the body.
-		for _, tag := range metaCSPRe.FindAllString(body, -1) {
-			metaSeen = true
-			m := contentRe.FindStringSubmatch(tag)
-			if m == nil {
-				continue
-			}
-			content := m[1]
-			if content == "" {
-				content = m[2]
-			}
-			if judgePolicy(ex, template, page, "meta", content, add) {
-				judged = true
-			}
+		// survives in the body. Only real meta elements
+		// count (see htmlscan.go); meta markup served
+		// as a non-HTML type is data, not a policy.
+		// Keyword prefilter before the tag scan.
+		if !explicitNonHTML(ex) && containsFold(body, "<meta") {
+			scanTags(body, func(tag htmlTag) {
+				if tag.name != "meta" ||
+					!strings.EqualFold(strings.TrimSpace(tag.attrs["http-equiv"]),
+						"content-security-policy") {
+					return
+				}
+				metaSeen = true
+				if content := tag.attrs["content"]; strings.TrimSpace(content) != "" &&
+					judgePolicy(ex, template, page, "meta", content, false, add) {
+					judged = true
+				}
+			})
 		}
 
-		cspHeader := false
+		cspHeaderRedacted := false
 		for _, h := range ex.ResponseHeaders {
 			if !h.Present {
 				continue
 			}
-			switch strings.ToLower(strings.TrimSpace(h.Name)) {
+			name := strings.ToLower(strings.TrimSpace(h.Name))
+			switch name {
 			case "content-security-policy",
 				"content-security-policy-report-only":
-				cspHeader = true
 				// Value is redacted in real recordings;
 				// judge it only if present in the input.
-				if h.Value != "" &&
-					judgePolicy(ex, template, page, "header", h.Value, add) {
+				// A present value with no report
+				// directive is known-quiet, not
+				// unjudgeable.
+				if strings.TrimSpace(h.Value) == "" {
+					cspHeaderRedacted = true
+				} else if judgePolicy(ex, template, page, "header", h.Value, true, add) {
 					judged = true
 				}
 			case "reporting-endpoints", "report-to":
-				name := strings.ToLower(strings.TrimSpace(h.Name))
-				if h.Value != "" {
+				var eps []string
+				if strings.TrimSpace(h.Value) != "" {
 					// Unredacted input: judge the
-					// endpoint URLs it carries.
-					for _, ep := range endpointRe.FindAllString(h.Value, -1) {
+					// endpoint URLs it carries,
+					// parsed as its real grammar.
+					eps = reportingHeaderEndpoints(name, h.Value)
+				}
+				if len(eps) == 0 {
+					shape := "header:" + name + ":present-redacted"
+					if strings.TrimSpace(h.Value) != "" {
+						shape = "header:" + name + ":present-no-endpoint"
+					}
+					add(ex, template, VerdictReportingHeaderPresent,
+						false, shape)
+				} else {
+					for _, ep := range eps {
 						judgeEndpoint(ex, template, page,
 							"header:"+name, ep, add)
-						judged = true
 					}
 				}
-				if !judged || h.Value == "" {
-					add(ex, template, VerdictReportingHeaderPresent,
-						false, "header:"+name+":present-redacted")
-					judged = true
-				}
+				judged = true
 			}
 		}
 
 		if !judged {
 			switch {
-			case cspHeader:
+			case cspHeaderRedacted:
 				add(ex, template, VerdictUnjudgeable, false,
 					"header:csp:report-directives-not-recorded")
 			case ex.ResponseHeaders == nil && !metaSeen && isHTML(ex, body):
@@ -258,102 +297,515 @@ func Analyze(exchanges []models.Exchange) []Entry {
 type addFunc func(models.Exchange, string, string, bool, string)
 
 // judgePolicy judges report-uri/report-to directives in
-// one policy text; reports whether any was present.
+// one policy text; reports whether any was present. In a
+// header value a comma separates whole policies (the
+// header-list rule), each with its own first-directive-
+// wins; a meta content is a single policy.
 func judgePolicy(ex models.Exchange, template string, page *url.URL,
-	source, policy string, add addFunc) bool {
-	seen := map[string]bool{}
+	source, policy string, commaPolicies bool, add addFunc) bool {
+	if len(policy) > maxHeaderScan {
+		policy = policy[:maxHeaderScan]
+	}
+	// Keyword prefilter before splitting the policy.
+	if !containsFold(policy, "report-") {
+		return false
+	}
+	policies := []string{policy}
+	if commaPolicies {
+		policies = strings.Split(policy, ",")
+	}
 	judged := false
-	for _, part := range strings.Split(policy, ";") {
-		fields := strings.Fields(strings.TrimSpace(part))
-		if len(fields) == 0 {
-			continue
-		}
-		name := strings.ToLower(fields[0])
-		if seen[name] {
-			continue // CSP: first occurrence wins
-		}
-		seen[name] = true
-		switch name {
-		case "report-uri":
-			for _, ep := range fields[1:] {
-				judgeEndpoint(ex, template, page,
-					source+":report-uri", ep, add)
-				judged = true
+	for _, pol := range policies {
+		seen := map[string]bool{}
+		for _, part := range strings.Split(pol, ";") {
+			fields := strings.Fields(
+				strings.Trim(part, " \t\r\n\f\v\ufeff"))
+			if len(fields) == 0 {
+				continue
 			}
-		case "report-to":
-			if len(fields) > 1 {
-				// Group name is not recorded.
-				add(ex, template, VerdictReportToGroup, false,
-					source+":report-to:group")
-				judged = true
+			name := strings.ToLower(fields[0])
+			if seen[name] {
+				continue // CSP: first occurrence wins
+			}
+			seen[name] = true
+			switch name {
+			case "report-uri":
+				for _, ep := range fields[1:] {
+					judgeEndpoint(ex, template, page,
+						source+":report-uri", ep, add)
+					judged = true
+				}
+			case "report-to":
+				if len(fields) > 1 {
+					// Group name is not recorded.
+					add(ex, template, VerdictReportToGroup, false,
+						source+":report-to:group")
+					judged = true
+				}
 			}
 		}
 	}
 	return judged
 }
 
-// judgeEndpoint classifies one endpoint URL by scheme
-// and origin relation to the page.
+// reportingHeaderEndpoints extracts endpoint URLs from
+// an unredacted Reporting-Endpoints (structured-fields
+// dictionary) or Report-To (JSON) header value. Only
+// member values / endpoints[].url strings count: URLs
+// in parameters or other JSON fields are lookalikes,
+// and relative or protocol-relative endpoints are real
+// endpoints a bare https?:// scan would miss.
+func reportingHeaderEndpoints(name, value string) []string {
+	if len(value) > maxHeaderScan {
+		value = value[:maxHeaderScan]
+	}
+	if name == "report-to" {
+		return reportToEndpoints(value)
+	}
+	return structuredFieldEndpoints(value)
+}
+
+func structuredFieldEndpoints(value string) []string {
+	var out []string
+	i := 0
+	for i < len(value) {
+		// Skip separators between dictionary members.
+		for i < len(value) && (value[i] == ' ' || value[i] == '\t' ||
+			value[i] == ',') {
+			i++
+		}
+		if i >= len(value) {
+			break
+		}
+		start := i
+		for i < len(value) && isSFTokenChar(value[i]) {
+			i++
+		}
+		if start == i {
+			break // not a dictionary; nothing parseable
+		}
+		for i < len(value) && (value[i] == ' ' || value[i] == '\t') {
+			i++
+		}
+		if i < len(value) && value[i] == '=' {
+			i++
+			for i < len(value) && (value[i] == ' ' || value[i] == '\t') {
+				i++
+			}
+			var ep string
+			if i < len(value) && value[i] == '"' {
+				i++
+				var b strings.Builder
+				for i < len(value) && value[i] != '"' {
+					if value[i] == '\\' && i+1 < len(value) {
+						i++ // SF escape: \" and \\
+					}
+					b.WriteByte(value[i])
+					i++
+				}
+				if i < len(value) {
+					i++ // closing quote
+				}
+				ep = b.String()
+			} else {
+				vstart := i
+				for i < len(value) && value[i] != ';' &&
+					value[i] != ',' && value[i] != ' ' &&
+					value[i] != '\t' {
+					i++
+				}
+				ep = value[vstart:i]
+			}
+			if strings.TrimSpace(ep) != "" {
+				out = append(out, ep)
+			}
+		}
+		// Skip parameters / rest of this member: up to
+		// the next top-level comma, honouring quotes.
+		for i < len(value) && value[i] != ',' {
+			if value[i] == '"' {
+				i++
+				for i < len(value) && value[i] != '"' {
+					if value[i] == '\\' {
+						i++
+					}
+					i++
+				}
+			}
+			if i < len(value) {
+				i++
+			}
+		}
+	}
+	return out
+}
+
+func isSFTokenChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' ||
+		strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
+}
+
+func reportToEndpoints(value string) []string {
+	var root any
+	if err := json.Unmarshal([]byte(value), &root); err != nil {
+		return nil
+	}
+	var out []string
+	var walk func(node any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			if eps, ok := n["endpoints"].([]any); ok {
+				for _, item := range eps {
+					if m, ok := item.(map[string]any); ok {
+						if u, ok := m["url"].(string); ok &&
+							strings.TrimSpace(u) != "" {
+							out = append(out, u)
+						}
+					}
+				}
+			}
+			for _, v := range n {
+				walk(v)
+			}
+		case []any:
+			for _, item := range n {
+				walk(item)
+			}
+		}
+	}
+	walk(root)
+	return out
+}
+
+// judgeEndpoint classifies one endpoint URL by resolved
+// scheme and origin relation to the page. Resolution
+// follows the browser URL parser for the spellings that
+// matter here: backslash authority delimiters, surplus
+// slashes after a special scheme, protocol-relative and
+// relative references inheriting the page scheme (so a
+// relative endpoint on an http page is plaintext), and
+// tab/CR/LF bytes stripped from the URL. A quoted token
+// is not a URL a browser would fetch as written, and an
+// http(s) URL with no host or an out-of-range port is
+// invalid: both are quiet unparseable, never loud.
 func judgeEndpoint(ex models.Exchange, template string, page *url.URL,
 	shapePrefix, raw string, add addFunc) {
-	u, err := url.Parse(strings.Trim(raw, `"'`))
-	if err != nil {
+	unparseable := func() {
 		add(ex, template, VerdictOtherSchemeEndpoint, false,
 			shapePrefix+":unparseable")
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw[0] == '\'' || raw[0] == '"' {
+		unparseable()
 		return
 	}
-	scheme := strings.ToLower(u.Scheme)
-	switch {
-	case scheme == "http":
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	pageScheme := strings.ToLower(page.Scheme)
+
+	// Protocol-relative: //host, \\host, \/host, /\host.
+	if len(raw) >= 2 && isSlashByte(raw[0]) && isSlashByte(raw[1]) {
+		rest := strings.ReplaceAll(raw[2:], `\`, "/")
+		u, ok := parseAuthority(pageScheme, rest)
+		if !ok {
+			unparseable()
+			return
+		}
+		classifyEndpoint(ex, template, page, shapePrefix,
+			pageScheme, u.Hostname(), u.Port(), "protocol-relative", add)
+		return
+	}
+
+	if scheme, rest, ok := splitScheme(raw); ok {
+		if scheme != "http" && scheme != "https" {
+			add(ex, template, VerdictOtherSchemeEndpoint, false,
+				shapePrefix+":other-scheme")
+			return
+		}
+		rest = strings.ReplaceAll(rest, `\`, "/")
+		switch {
+		case strings.HasPrefix(rest, "//"):
+			// Surplus slashes are ignored by the
+			// special-scheme authority parser:
+			// https:///host is https://host.
+			u, ok := parseAuthority(scheme, strings.TrimLeft(rest, "/"))
+			if !ok {
+				unparseable()
+				return
+			}
+			classifyEndpoint(ex, template, page, shapePrefix,
+				scheme, u.Hostname(), u.Port(), "explicit", add)
+		case strings.HasPrefix(rest, "/") || rest == "" ||
+			rest[0] == '?' || rest[0] == '#':
+			// Absolute path (or empty) with a named
+			// scheme: the page host under that scheme.
+			classifyEndpoint(ex, template, page, shapePrefix,
+				scheme, page.Hostname(), page.Port(), "explicit", add)
+		case scheme == pageScheme:
+			// Same-scheme bare reference resolves as
+			// a path on the page origin.
+			classifyEndpoint(ex, template, page, shapePrefix,
+				scheme, page.Hostname(), page.Port(), "relative", add)
+		default:
+			u, ok := parseAuthority(scheme, rest)
+			if !ok {
+				unparseable()
+				return
+			}
+			classifyEndpoint(ex, template, page, shapePrefix,
+				scheme, u.Hostname(), u.Port(), "explicit", add)
+		}
+		return
+	}
+
+	// Relative reference: inherits the page scheme/host.
+	if _, err := url.Parse(strings.ReplaceAll(raw, `\`, "/")); err != nil {
+		unparseable()
+		return
+	}
+	classifyEndpoint(ex, template, page, shapePrefix,
+		pageScheme, page.Hostname(), page.Port(), "relative", add)
+}
+
+func isSlashByte(c byte) bool { return c == '/' || c == '\\' }
+
+// splitScheme splits a leading URL scheme, if present.
+func splitScheme(raw string) (scheme, rest string, ok bool) {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == ':':
+			if i == 0 {
+				return "", "", false
+			}
+			return strings.ToLower(raw[:i]), raw[i+1:], true
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' ||
+			c == '-' || c == '.'):
+		default:
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+// parseAuthority parses scheme://authority-and-rest,
+// decoding percent-escapes in the host the way the
+// browser host parser does, and rejecting an empty host
+// or out-of-range port.
+func parseAuthority(scheme, rest string) (*url.URL, bool) {
+	if rest == "" || rest[0] == '?' || rest[0] == '#' {
+		return nil, false
+	}
+	u, err := url.Parse(decodeHostEscapes(scheme + "://" + rest))
+	if err != nil || u.Hostname() == "" {
+		return nil, false
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n > 65535 {
+			return nil, false
+		}
+	}
+	return u, true
+}
+
+// decodeHostEscapes percent-decodes host bytes that
+// decode to host-safe characters (app%2eexample.test is
+// app.example.test to a browser); anything else is left
+// escaped so it cannot smuggle a delimiter.
+func decodeHostEscapes(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	authority := raw[i+3:]
+	end := len(authority)
+	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+		end = j
+	}
+	rest := authority[end:]
+	authority = authority[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest
+}
+
+// classifyEndpoint emits the verdict for a resolved
+// scheme/host/port. spelling is explicit,
+// protocol-relative or relative, for the shape name.
+func classifyEndpoint(ex models.Exchange, template string, page *url.URL,
+	shapePrefix, scheme, host, port, spelling string, add addFunc) {
+	pageScheme := strings.ToLower(page.Scheme)
+	sameHost := canonicalHost(host) == canonicalHost(page.Hostname())
+	sameOrigin := scheme == pageScheme && sameHost &&
+		effectivePortOf(scheme, port) ==
+			effectivePortOf(pageScheme, page.Port())
+	switch scheme {
+	case "http":
+		if isLoopbackHost(host) {
+			add(ex, template, VerdictHTTPLoopbackEndpoint, false,
+				shapePrefix+":http-loopback")
+			return
+		}
 		rel := "cross-origin"
-		if strings.EqualFold(page.Hostname(), u.Hostname()) {
+		if sameHost {
 			rel = "same-host"
 		}
-		add(ex, template, VerdictHTTPEndpoint, true,
-			shapePrefix+":http-"+rel)
-	case scheme == "https":
-		if sameOrigin(page, u) {
-			add(ex, template, VerdictSameOriginEndpoint, false,
-				shapePrefix+":https-same-origin")
-		} else {
-			add(ex, template, VerdictCrossOriginEndpoint, false,
-				shapePrefix+":https-cross-origin")
+		shape := shapePrefix + ":http-" + rel
+		switch spelling {
+		case "protocol-relative":
+			shape = shapePrefix + ":protocol-relative-http-" + rel
+		case "relative":
+			shape = shapePrefix + ":http-relative"
 		}
-	case scheme == "" && u.Host != "":
-		// Protocol-relative: inherits the page scheme,
-		// and its port when none is named.
-		if strings.EqualFold(page.Hostname(), u.Hostname()) &&
-			(u.Port() == "" || u.Port() == effectivePort(page)) {
+		add(ex, template, VerdictHTTPEndpoint, true, shape)
+	case "https":
+		switch {
+		case spelling == "relative":
 			add(ex, template, VerdictSameOriginEndpoint, false,
-				shapePrefix+":protocol-relative-same-origin")
-		} else {
-			add(ex, template, VerdictCrossOriginEndpoint, false,
-				shapePrefix+":protocol-relative-cross-origin")
+				shapePrefix+":relative")
+		case sameOrigin:
+			shape := shapePrefix + ":https-same-origin"
+			if spelling == "protocol-relative" {
+				shape = shapePrefix + ":protocol-relative-same-origin"
+			}
+			add(ex, template, VerdictSameOriginEndpoint, false, shape)
+		default:
+			shape := shapePrefix + ":https-cross-origin"
+			if spelling == "protocol-relative" {
+				shape = shapePrefix + ":protocol-relative-cross-origin"
+			}
+			add(ex, template, VerdictCrossOriginEndpoint, false, shape)
 		}
-	case scheme == "":
-		add(ex, template, VerdictSameOriginEndpoint, false,
-			shapePrefix+":relative")
 	default:
 		add(ex, template, VerdictOtherSchemeEndpoint, false,
 			shapePrefix+":other-scheme")
 	}
 }
 
-func sameOrigin(page, u *url.URL) bool {
-	return strings.EqualFold(page.Scheme, u.Scheme) &&
-		sameHostPort(page, u)
+// canonicalHost folds host spellings of one authority:
+// case, trailing root dot, percent-escapes, IPv6 literal
+// spellings, inet_aton IPv4 spellings, and loopback
+// spellings (rendered localhost; *.localhost keeps its
+// own name, as it is a different origin).
+func canonicalHost(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = strings.TrimSuffix(strings.ToLower(decoded), ".")
+	}
+	if isLoopbackHost(host) && !strings.HasSuffix(host, ".localhost") {
+		return "localhost"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	if addr, ok := parseAton(host); ok {
+		return net.IPv4(byte(addr>>24), byte(addr>>16),
+			byte(addr>>8), byte(addr)).String()
+	}
+	return host
 }
 
-func sameHostPort(page, u *url.URL) bool {
-	return strings.EqualFold(page.Hostname(), u.Hostname()) &&
-		effectivePort(page) == effectivePort(u)
+// isLoopbackHost reports whether a hostname (no port, no
+// brackets) names loopback in any spelling browsers
+// accept: localhost, *.localhost, 127/8 in dotted or
+// inet_aton form, ::1 and IPv4-mapped loopback. A public
+// name that merely resolves to loopback is not loopback
+// here — offline, the name is all the recording proves.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = strings.TrimSuffix(strings.ToLower(decoded), ".")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if addr, ok := parseAton(host); ok {
+		return addr>>24 == 127
+	}
+	return false
+}
+
+// parseAton parses an inet_aton IPv4 spelling (127.1,
+// 2130706433, 0x7f000001, 0177.0.0.1) to its 32-bit
+// value.
+func parseAton(host string) (uint32, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		base := 10
+		digits := part
+		switch {
+		case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base, digits = 8, part[1:]
+		}
+		v, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return 0, false
+		}
+		vals[i] = v
+	}
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+	}
+	last := vals[len(vals)-1]
+	limit := uint64(1) << (8 * (4 - len(vals) + 1))
+	if last >= limit {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(last)
+	return addr, true
 }
 
 func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
+	return effectivePortOf(strings.ToLower(u.Scheme), u.Port())
+}
+
+// effectivePortOf folds a spelled port (leading zeros
+// included) or the scheme default.
+func effectivePortOf(scheme, port string) string {
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			return strconv.Itoa(n)
+		}
+		return port
 	}
-	switch strings.ToLower(u.Scheme) {
+	switch scheme {
 	case "https", "wss":
 		return "443"
 	case "http", "ws":
@@ -362,13 +814,30 @@ func effectivePort(u *url.URL) string {
 	return ""
 }
 
+// explicitNonHTML reports whether a captured content
+// type says this body is not an HTML document. The
+// media-type essence decides: a parameter mentioning
+// text/html, or text/htmlx, is not an HTML page.
+func explicitNonHTML(ex models.Exchange) bool {
+	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
+	if !ok {
+		return false
+	}
+	essence, _, _ := strings.Cut(ct, ";")
+	essence = strings.TrimSpace(essence)
+	return essence != "" &&
+		!strings.EqualFold(essence, "text/html")
+}
+
 func isHTML(ex models.Exchange, body string) bool {
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
-		return strings.Contains(strings.ToLower(ct), "text/html")
+		essence, _, _ := strings.Cut(ct, ";")
+		if essence = strings.TrimSpace(essence); essence != "" {
+			return strings.EqualFold(essence, "text/html")
+		}
 	}
-	lower := strings.ToLower(body)
-	return strings.Contains(lower, "<html") ||
-		strings.Contains(lower, "<!doctype html")
+	return containsFold(body, "<html") ||
+		containsFold(body, "<!doctype html")
 }
 
 // templateOf collapses ID-like path segments so the same
@@ -392,7 +861,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {

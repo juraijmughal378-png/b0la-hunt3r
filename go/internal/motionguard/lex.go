@@ -22,10 +22,11 @@ import (
 // real call, and escape-spelled identifiers still match.
 
 var (
-	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
-	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
-	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	bracketMemberRe   = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
+	optionalBracketRe = regexp.MustCompile(`\?\.\[`)
+	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
+	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
+	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
@@ -37,6 +38,7 @@ func extractJS(body string) []string {
 	lower := strings.ToLower(body)
 	var out []string
 	sawMarkup := false
+	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -87,6 +89,35 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
+		closing := body[i+1] == '/'
+		if templateDepth > 0 {
+			if name == "template" && !closing {
+				templateDepth++
+			} else if name == "template" && closing {
+				templateDepth--
+			}
+			i = end + 1
+			continue
+		}
+		if name == "template" && !closing {
+			templateDepth = 1
+			i = end + 1
+			continue
+		}
+		if name == "plaintext" && !closing {
+			break
+		}
+		if rawTextElements[name] && !closing {
+			close := elementClose(lower, name, end+1)
+			if close < 0 {
+				i = len(body)
+			} else if gt := strings.IndexByte(body[close:], '>'); gt < 0 {
+				i = len(body)
+			} else {
+				i = close + gt + 1
+			}
+			continue
+		}
 		if name == "script" && body[i+1] != '/' {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
@@ -109,7 +140,16 @@ func extractJS(body string) []string {
 			continue
 		}
 		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
+			if len(attr) <= 2 || !strings.HasPrefix(attr, "on") {
+				continue
+			}
+			if windowHandlerAttrs[attr] {
+				if name == "body" || name == "frameset" {
+					out = append(out, attr+" = f")
+				}
+				continue
+			}
+			if handlerAttrs[attr] {
 				out = append(out, value)
 			}
 		}
@@ -223,6 +263,7 @@ func lexJS(src string) (string, []string) {
 	var literals []string
 	lexInto(src, &out, &literals)
 	code := out.String()
+	code = optionalBracketRe.ReplaceAllString(code, "[")
 	code = optionalCallRe.ReplaceAllString(code, "(")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
@@ -238,10 +279,12 @@ func lexJS(src string) (string, []string) {
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	prevWord := ""
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		prevWord = ""
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
@@ -266,10 +309,12 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
-		case c == '/' && regexAllowed(prevSignificant):
+			prevWord = ""
+		case c == '/' && regexAllowed(prevSignificant, prevWord):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
@@ -277,6 +322,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 					len(decoded) == 1 && isASCIIAlnum(decoded[0]) {
 					out.WriteString(decoded)
 					prevSignificant = 'a'
+					prevWord += decoded
 				} else {
 					out.WriteByte(' ')
 				}
@@ -299,12 +345,23 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
 			}
+			if isIdentByte(c) {
+				prevWord += string(c)
+			} else if !isHTMLSpace(c) && c != '\v' {
+				prevWord = ""
+			}
 			i++
 		}
 	}
 }
 
-func regexAllowed(prev byte) bool {
+func regexAllowed(prev byte, prevWord string) bool {
+	switch prevWord {
+	case "return", "typeof", "case", "in", "of", "new",
+		"delete", "void", "instanceof", "yield", "await",
+		"else", "do":
+		return true
+	}
 	switch prev {
 	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
@@ -486,4 +543,58 @@ func literalValue(literals []string, idx string) string {
 		return ""
 	}
 	return literals[n]
+}
+
+// rawTextElements' content is inert text, never markup.
+var rawTextElements = map[string]bool{
+	"style": true, "textarea": true, "title": true,
+	"xmp": true, "iframe": true, "noembed": true,
+	"noframes": true, "noscript": true,
+}
+
+var windowHandlerAttrs = map[string]bool{
+	"ondevicemotion": true, "ondeviceorientation": true,
+	"ondeviceorientationabsolute": true,
+}
+
+var handlerAttrs = map[string]bool{
+	"onclick": true, "ondblclick": true, "onload": true,
+	"onerror": true, "onsubmit": true, "onchange": true,
+	"oninput": true, "onfocus": true, "onblur": true,
+	"onkeydown": true, "onkeyup": true, "onkeypress": true,
+	"onmousedown": true, "onmouseup": true, "onmousemove": true,
+	"onmouseover": true, "onmouseout": true, "onmouseenter": true,
+	"onmouseleave": true, "ontouchstart": true, "ontouchend": true,
+	"ontouchmove": true, "ontouchcancel": true,
+	"onpointerdown": true, "onpointerup": true,
+	"onpointermove": true, "onpointercancel": true,
+	"onscroll": true, "onresize": true, "onbeforeunload": true,
+	"onunload": true, "onmessage": true, "onpopstate": true,
+	"onhashchange": true, "onstorage": true, "ononline": true,
+	"onoffline": true, "oncontextmenu": true, "onwheel": true,
+	"onselect": true, "onreset": true, "oninvalid": true,
+	"onsearch": true, "ontoggle": true, "ondrag": true,
+	"ondragstart": true, "ondragend": true, "ondragover": true,
+	"ondrop": true, "onanimationstart": true,
+	"onanimationend": true, "ontransitionend": true,
+	"onfocusin": true, "onfocusout": true, "onpageshow": true,
+	"onpagehide": true, "onbeforeprint": true, "onafterprint": true,
+}
+
+// elementClose finds a real </name close tag at or after from.
+func elementClose(lower, name string, from int) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
 }

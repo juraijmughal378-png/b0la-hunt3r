@@ -53,6 +53,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -96,7 +97,7 @@ var tokenFields = []string{
 }
 
 var (
-	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*\.\s*(?:render|execute)\b`)
+	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*(?:\.\s*(?:render|execute)|\[\s*'(?:render|execute)'\s*\])\s*\(`)
 	jsonPairRe   = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"`)
 	jsonKeyRe    = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:`)
 	multipartRe  = regexp.MustCompile(`(?i)name\s*=\s*["'](g-recaptcha-response|h-captcha-response|cf-turnstile-response)["'][^\r\n]*(?:\r\n\r\n|\n\n)([^\r\n]*)`)
@@ -143,7 +144,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, fields []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -156,7 +157,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		for _, field := range fields {
 			g.fields[field] = true
@@ -255,14 +258,40 @@ type htmlTag struct {
 	attrs map[string]string
 }
 
-// scanTags parses start tags, skipping comments and the
-// raw-text content of script/style/textarea/title (a tag
-// quoted in a script string is not markup). Script
-// contents are returned for render-call detection.
+// rawTextElements have inert content: markup quoted
+// inside them is not served markup.
+var rawTextElements = map[string]bool{
+	"style": true, "textarea": true, "title": true,
+	"xmp": true, "iframe": true, "noembed": true,
+	"noframes": true, "noscript": true,
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets: strings.ToLower rewrites some non-ASCII
+// runes to a different byte length (Kelvin sign) and
+// invalid UTF-8 to U+FFFD, shifting every index taken
+// from the original body.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// scanTags parses start tags, skipping comments,
+// template content and raw-text content (a tag quoted in
+// a script string, template or noscript is not markup).
+// Executable script contents are returned for render-call
+// detection: a src script's inline body never runs, and
+// a non-JS script type is data, not code.
 func scanTags(body string) ([]htmlTag, []string) {
 	var tags []htmlTag
 	var scripts []string
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
+	templateDepth := 0
 	for i := 0; i < len(body); {
 		lt := strings.IndexByte(body[i:], '<')
 		if lt < 0 {
@@ -270,21 +299,39 @@ func scanTags(body string) ([]htmlTag, []string) {
 		}
 		i += lt
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				break
+			rest := body[i+4:]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i += 5 // abrupt closing <!-->
+			case strings.HasPrefix(rest, "->"):
+				i += 6 // abrupt closing <!--->
+			default:
+				end := strings.Index(rest, "-->")
+				if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+					(end < 0 || bang < end) {
+					i += 4 + bang + 4
+					continue
+				}
+				if end < 0 {
+					return tags, scripts
+				}
+				i += 4 + end + 3
 			}
-			i += 4 + end + 3
 			continue
 		}
 		j := i + 1
+		closing := false
+		if j < len(body) && body[j] == '/' {
+			closing = true
+			j++
+		}
 		if j >= len(body) || !(body[j] >= 'a' && body[j] <= 'z' ||
 			body[j] >= 'A' && body[j] <= 'Z') {
 			i++
 			continue
 		}
 		start := j
-		for j < len(body) && (isTagNameByte(body[j])) {
+		for j < len(body) && isTagNameByte(body[j]) {
 			j++
 		}
 		name := lower[start:j]
@@ -342,30 +389,211 @@ func scanTags(body string) ([]htmlTag, []string) {
 		if j < len(body) && body[j] == '>' {
 			j++
 		}
-		tags = append(tags, htmlTag{name, attrs})
 		i = j
-		switch name {
-		case "script", "style", "textarea", "title":
-			close := strings.Index(lower[i:], "</"+name)
-			if close < 0 {
-				if name == "script" {
-					scripts = append(scripts, body[i:])
+		if closing {
+			if name == "template" && templateDepth > 0 {
+				templateDepth--
+			}
+			continue
+		}
+		if name == "plaintext" {
+			break
+		}
+		if name == "template" {
+			templateDepth++
+			continue
+		}
+		if templateDepth > 0 {
+			continue
+		}
+		tags = append(tags, htmlTag{name, attrs})
+		if name == "script" || rawTextElements[name] {
+			close := rawTextClose(lower, name, i)
+			content := body[i:]
+			if close >= 0 {
+				content = body[i:close]
+				gt := strings.IndexByte(body[close:], '>')
+				if gt < 0 {
+					i = len(body)
+				} else {
+					i = close + gt + 1
 				}
+			} else {
 				i = len(body)
-				continue
 			}
 			if name == "script" {
-				scripts = append(scripts, body[i:i+close])
-			}
-			gt := strings.IndexByte(body[i+close:], '>')
-			if gt < 0 {
-				i = len(body)
-			} else {
-				i += close + gt + 1
+				if _, hasSrc := attrs["src"]; !hasSrc &&
+					executableScriptType(attrs["type"]) {
+					scripts = append(scripts, content)
+				}
 			}
 		}
 	}
 	return tags, scripts
+}
+
+// rawTextClose finds a real </name close tag (name
+// followed by whitespace, / or >) at or after from.
+func rawTextClose(lower, name string, from int) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
+}
+
+func executableScriptType(typ string) bool {
+	typ = strings.ToLower(strings.TrimSpace(typ))
+	if i := strings.Index(typ, ";"); i >= 0 {
+		typ = strings.TrimSpace(typ[:i])
+	}
+	switch typ {
+	case "", "module", "text/javascript", "application/javascript",
+		"text/ecmascript", "application/ecmascript", "text/jscript":
+		return true
+	}
+	return false
+}
+
+// blankJS blanks comments and string/template literal
+// text so a render call quoted in them is inert, while
+// template interpolations (real code) stay. A literal
+// whose value is render/execute is kept verbatim so the
+// bracket spelling grecaptcha['render'] still matches.
+func blankJS(src string) string {
+	var out strings.Builder
+	blankJSInto(src, &out)
+	return out.String()
+}
+
+func blankJSInto(src string, out *strings.Builder) {
+	for i := 0; i < len(src); {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			out.WriteByte(' ')
+		case c == '/' && i+1 < len(src) && src[i+1] == '*':
+			end := strings.Index(src[i+2:], "*/")
+			if end < 0 {
+				i = len(src)
+			} else {
+				i += 2 + end + 2
+			}
+			out.WriteByte(' ')
+		case c == '\'' || c == '"':
+			value, next := scanJSLiteral(src, i)
+			if value == "render" || value == "execute" {
+				out.WriteString("'" + value + "'")
+			} else {
+				out.WriteString("''")
+			}
+			i = next
+		case c == '`':
+			i++
+			for i < len(src) && src[i] != '`' {
+				if src[i] == '\\' && i+1 < len(src) {
+					i += 2
+					continue
+				}
+				if src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
+					end := matchingBrace(src, i+1)
+					out.WriteByte(' ')
+					blankJSInto(src[i+2:end], out)
+					out.WriteByte(' ')
+					i = end + 1
+					continue
+				}
+				i++
+			}
+			if i < len(src) {
+				i++
+			}
+			out.WriteString("''")
+		default:
+			out.WriteByte(c)
+			i++
+		}
+	}
+}
+
+// scanJSLiteral decodes a quoted literal, returning its
+// value and the index just past it.
+func scanJSLiteral(src string, i int) (string, int) {
+	quote := src[i]
+	var value strings.Builder
+	j := i + 1
+	for j < len(src) {
+		c := src[j]
+		if c == quote {
+			return value.String(), j + 1
+		}
+		if c == '\n' {
+			return value.String() + "\x00", j
+		}
+		if c == '\\' && j+1 < len(src) {
+			value.WriteByte(src[j+1])
+			j += 2
+			continue
+		}
+		value.WriteByte(c)
+		j++
+	}
+	return value.String() + "\x00", j
+}
+
+// matchingBrace returns the index of the } matching the {
+// at src[open], honouring nested braces and literals.
+func matchingBrace(src string, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '\'', '"':
+			_, next := scanJSLiteral(src, i)
+			i = next - 1
+		case '`':
+			var discard strings.Builder
+			i = scanTemplateEnd(src, i, &discard) - 1
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return len(src)
+}
+
+func scanTemplateEnd(src string, i int, out *strings.Builder) int {
+	j := i + 1
+	for j < len(src) {
+		if src[j] == '\\' && j+1 < len(src) {
+			j += 2
+			continue
+		}
+		if src[j] == '`' {
+			return j + 1
+		}
+		if src[j] == '$' && j+1 < len(src) && src[j+1] == '{' {
+			j = matchingBrace(src, j+1) + 1
+			continue
+		}
+		j++
+	}
+	return j
 }
 
 func isTagNameByte(c byte) bool {
@@ -417,7 +645,7 @@ var pageExtensions = map[string]bool{
 }
 
 func pathSensitive(raw string) bool {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(browserURLSpelling(raw))
 	if err != nil {
 		return false
 	}
@@ -498,18 +726,13 @@ func hasResponseCaptchaMarker(body string) bool {
 			}
 		}
 		if tag.name == "script" || tag.name == "iframe" {
-			src := strings.ToLower(tag.attrs["src"])
-			for _, marker := range []string{
-				"recaptcha", "hcaptcha", "h-captcha", "turnstile",
-			} {
-				if strings.Contains(src, marker) {
-					return true
-				}
+			if providerSrc(tag.attrs["src"]) {
+				return true
 			}
 		}
 	}
 	for _, script := range scripts {
-		if renderCallRe.MatchString(script) {
+		if renderCallRe.MatchString(blankJS(script)) {
 			return true
 		}
 	}
@@ -524,11 +747,29 @@ func hasRequestCaptchaMarker(body string) bool {
 	return len(tokenFieldValues(body)) > 0
 }
 
+// providerSrc reports whether a script/iframe src
+// carries a captcha provider marker. The marker word in
+// any host's path counts (existing pin: proxied provider
+// scripts are common, so the host is not bound).
+func providerSrc(src string) bool {
+	src = strings.ToLower(strings.TrimSpace(src))
+	for _, word := range []string{
+		"recaptcha", "hcaptcha", "h-captcha", "turnstile",
+	} {
+		if strings.Contains(src, word) {
+			return true
+		}
+	}
+	return false
+}
+
 // tokenFieldValues extracts captcha token field values
 // from a form-encoded, JSON or multipart request body,
-// keyed by field. JSON string escapes are decoded and
-// the last duplicate JSON key wins, as a JSON parser
-// would see it.
+// keyed by field. JSON bodies are parsed properly (a
+// pair quoted inside a string value was never submitted
+// as a field; last duplicate key wins, as a JSON parser
+// would see it); the regex fallback serves malformed
+// JSON-shaped bodies only.
 func tokenFieldValues(body string) map[string][]string {
 	body = bounded(body)
 	out := map[string][]string{}
@@ -540,8 +781,10 @@ func tokenFieldValues(body string) map[string][]string {
 		}
 		return false
 	}
-	// Form-encoded pairs.
-	for _, pair := range strings.Split(body, "&") {
+	// Form-encoded pairs (& and ; separators).
+	for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
 		key, value, _ := strings.Cut(pair, "=")
 		key, err := url.QueryUnescape(key)
 		if err != nil || !isTokenField(key) {
@@ -550,14 +793,48 @@ func tokenFieldValues(body string) map[string][]string {
 		if decoded, err := url.QueryUnescape(value); err == nil {
 			value = decoded
 		}
-		out[key] = append(out[key], value)
+		out[key] = append(out[key], strings.TrimSpace(value))
 	}
 	// Multipart parts.
 	for _, m := range multipartRe.FindAllStringSubmatch(body, -1) {
 		field := strings.ToLower(m[1])
-		out[field] = append(out[field], strings.TrimRight(m[2], "\r"))
+		out[field] = append(out[field],
+			strings.TrimSpace(strings.TrimRight(m[2], "\r")))
 	}
-	// JSON pairs (decoded; last duplicate wins).
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return out
+	}
+	var decoded any
+	if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+		var walk func(v any)
+		walk = func(v any) {
+			switch node := v.(type) {
+			case map[string]any:
+				for key, member := range node {
+					if isTokenField(key) {
+						if value, ok := member.(string); ok {
+							out[key] = []string{strings.TrimSpace(value)}
+						} else if _, seen := out[key]; !seen {
+							// Non-string value: still a
+							// submitted field for marker
+							// purposes.
+							out[key] = []string{""}
+						}
+						continue
+					}
+					walk(member)
+				}
+			case []any:
+				for _, item := range node {
+					walk(item)
+				}
+			}
+		}
+		walk(decoded)
+		return out
+	}
+	// Malformed JSON-shaped body: regex fallback.
 	for _, m := range jsonPairRe.FindAllStringSubmatch(body, -1) {
 		var key, value string
 		if json.Unmarshal([]byte(`"`+m[1]+`"`), &key) != nil ||
@@ -565,11 +842,9 @@ func tokenFieldValues(body string) map[string][]string {
 			continue
 		}
 		if isTokenField(key) {
-			out[key] = []string{value}
+			out[key] = []string{strings.TrimSpace(value)}
 		}
 	}
-	// A JSON token key with a non-string value is still a
-	// submitted field for marker purposes.
 	for _, m := range jsonKeyRe.FindAllStringSubmatch(body, -1) {
 		var key string
 		if json.Unmarshal([]byte(`"`+m[1]+`"`), &key) != nil {
@@ -584,10 +859,91 @@ func tokenFieldValues(body string) map[string][]string {
 	return out
 }
 
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line (sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace (unicode included) and control characters.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it before Go parses it: tab/newline
+// characters are stripped, backslashes are path
+// separators for http(s), and a percent-encoded host is
+// decoded (Go's parser rejects escapes there outright).
+func browserURLSpelling(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+	}
+	return decodePercentHost(raw)
+}
+
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+}
+
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(browserURLSpelling(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -599,6 +955,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

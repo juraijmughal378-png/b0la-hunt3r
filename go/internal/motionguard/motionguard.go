@@ -143,13 +143,13 @@ var (
 	motionRefRe = regexp.MustCompile(globalQualifier +
 		`(DeviceMotionEvent|DeviceOrientationEvent)`)
 	motionPermRe = regexp.MustCompile(globalQualifier +
-		`(DeviceMotionEvent|DeviceOrientationEvent)\s*\.\s*requestPermission\s*\(`)
+		`(DeviceMotionEvent|DeviceOrientationEvent)\s*\.\s*requestPermission`)
 	// motionEventRe is a window-level addEventListener
 	// with a literal (possibly concatenated) event name;
 	// element/document listeners stay inert via the
 	// boundary check, as these events fire at the window.
 	motionEventRe = regexp.MustCompile(globalQualifier +
-		`addEventListener\s*\(\s*` +
+		`addEventListener\s*\(\s*\(?\s*` +
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	motionHandlerRe = regexp.MustCompile(globalQualifier +
 		`on(devicemotion|deviceorientationabsolute|deviceorientation)\s*=`)
@@ -180,8 +180,19 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
+		// Keyword prefilter before lexing: every shape names
+		// a device* identifier/event or an escape spelling.
+		lower := strings.ToLower(snippet)
+		if !strings.Contains(lower, "devic") && !strings.Contains(snippet, `\u`) && !strings.Contains(snippet, `\x`) {
+			continue
+		}
 		code, literals := lexJS(snippet)
 		for _, m := range motionPermRe.FindAllStringIndex(code, -1) {
+			// A feature-check reference counts; a lookalike
+			// member (requestPermission2) does not.
+			if m[1] < len(code) && isIdentByte(code[m[1]]) {
+				continue
+			}
 			if boundaryBefore(code, m[0]) {
 				emit(VerdictPermission, "motion.requestPermission")
 			}

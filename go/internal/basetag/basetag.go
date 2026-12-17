@@ -31,9 +31,11 @@ package basetag
 import (
 	"fmt"
 	"html"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -67,8 +69,13 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// One entry, one line: control characters in a label,
+	// method or template must not inject fake detail
+	// lines (wave 38).
+	ids := cleanLabel(strings.Join(e.Identities, ", "))
+	shapes := cleanLabel(strings.Join(e.Shapes, ", "))
+	method, template := cleanLabel(e.Method), cleanLabel(e.Template)
+	e.Method, e.Template = method, template
 	switch e.Verdict {
 	case VerdictCrossOriginBase:
 		return fmt.Sprintf("%s %s carries a cross-origin <base href> (%s) — every relative link, form action and script on the page resolves to another host; %d hit(s), identities %s, statuses %v — signal only: it may be a deliberate asset root; fix if not: remove the base or point it same-origin, and set CSP base-uri 'self'",
@@ -93,7 +100,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := strings.ToUpper(cleanLabel(ex.Method))
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -106,7 +113,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := cleanLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -121,7 +130,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
+		body = stripNonExecutable(stripHTMLComments(body))
 		if !strings.Contains(strings.ToLower(body), "<base") {
 			continue
 		}
@@ -215,7 +224,8 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, o
 	}
 	cross = !sameHostPort(page, resolved)
 	downgrade = strings.EqualFold(page.Scheme, "https") &&
-		strings.EqualFold(resolved.Scheme, "http")
+		strings.EqualFold(resolved.Scheme, "http") &&
+		!(isLoopbackHost(page.Hostname()) && isLoopbackHost(resolved.Hostname()))
 	return resolved, cross, downgrade, true
 }
 
@@ -228,8 +238,102 @@ func attrValue(tag, name string) string {
 // included) are folded away: https://h and https://h:443
 // are the same origin, not a cross-origin base.
 func sameHostPort(a, b *url.URL) bool {
-	return strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		normalizedPort(a) == normalizedPort(b)
+	if normalizedPort(a) != normalizedPort(b) {
+		return false
+	}
+	// Loopback spellings (localhost, 127.0.0.1, [::1],
+	// integer/hex forms) name the same local machine: a
+	// base that only respells it is not cross-origin
+	// (wave 38). A different port still is.
+	if isLoopbackHost(a.Hostname()) && isLoopbackHost(b.Hostname()) {
+		return true
+	}
+	return normalizeHost(a.Hostname()) == normalizeHost(b.Hostname())
+}
+
+// normalizeHost folds host spellings browsers treat as one
+// host: case, a trailing dot, percent-encoding, IP literal
+// forms (including integer/hex/octal IPv4).
+func normalizeHost(host string) string {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if unescaped, err := url.PathUnescape(h); err == nil {
+		h = strings.TrimSuffix(strings.ToLower(unescaped), ".")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.String()
+	}
+	if ip, ok := parseBrowserIPv4(h); ok {
+		return ip.String()
+	}
+	return h
+}
+
+func isLoopbackHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// parseBrowserIPv4 parses the IPv4 spellings browsers accept
+// beyond dotted decimal: one integer (2130706433), hex
+// (0x7f.0.0.1) and octal (0177.0.0.1) parts, and short
+// forms (127.1). Anything else reports false.
+func parseBrowserIPv4(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		base := 10
+		digits := part
+		switch {
+		case strings.HasPrefix(part, "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base, digits = 8, part[1:]
+		}
+		if digits == "" {
+			digits = "0"
+		}
+		v, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return nil, false
+		}
+		values[i] = v
+	}
+	for _, v := range values[:len(values)-1] {
+		if v > 255 {
+			return nil, false
+		}
+	}
+	last := values[len(values)-1]
+	if last >= uint64(1)<<(8*(5-len(values))) {
+		return nil, false
+	}
+	var addr [4]byte
+	for i, v := range values[:len(values)-1] {
+		addr[i] = byte(v)
+	}
+	remaining := 4 - (len(values) - 1)
+	for i := 0; i < remaining; i++ {
+		addr[3-i] = byte(last >> (8 * i))
+	}
+	return net.IPv4(addr[0], addr[1], addr[2], addr[3]), true
+}
+
+// cleanLabel collapses whitespace/control runs so a label
+// cannot split aggregation by padding or inject lines.
+func cleanLabel(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return r <= ' ' || r == 0x7f
+	}), " ")
 }
 
 func normalizedPort(u *url.URL) string {
@@ -280,6 +384,63 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
+var nonExecutableOpenRe = regexp.MustCompile(`(?is)<(script|style|textarea|title|xmp|iframe|noembed|noframes|template|plaintext)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+
+// stripNonExecutable removes element content a browser does
+// not parse as document markup: script/style/textarea/title
+// text, template contents (nested templates included), and
+// everything after <plaintext>. An unclosed element swallows
+// the rest, as in a browser (wave 38).
+func stripNonExecutable(body string) string {
+	var out strings.Builder
+	pos := 0
+	for pos < len(body) {
+		loc := nonExecutableOpenRe.FindStringSubmatchIndex(body[pos:])
+		if loc == nil {
+			out.WriteString(body[pos:])
+			break
+		}
+		start, openEnd := pos+loc[0], pos+loc[1]
+		name := strings.ToLower(body[pos+loc[2] : pos+loc[3]])
+		out.WriteString(body[pos:start])
+		if name == "plaintext" {
+			return out.String()
+		}
+		closeRe := regexp.MustCompile(`(?is)</` + name + `\s*>`)
+		end := -1
+		if name == "template" {
+			depth := 1
+			scan := openEnd
+			for scan < len(body) {
+				openLoc := nonExecutableOpenRe.FindStringSubmatchIndex(body[scan:])
+				closeLoc := closeRe.FindStringIndex(body[scan:])
+				if closeLoc == nil {
+					break
+				}
+				if openLoc != nil && openLoc[0] < closeLoc[0] &&
+					strings.EqualFold(body[scan+openLoc[2]:scan+openLoc[3]], "template") {
+					depth++
+					scan += openLoc[1]
+					continue
+				}
+				depth--
+				scan += closeLoc[1]
+				if depth == 0 {
+					end = scan
+					break
+				}
+			}
+		} else if closeLoc := closeRe.FindStringIndex(body[openEnd:]); closeLoc != nil {
+			end = openEnd + closeLoc[1]
+		}
+		if end < 0 {
+			return out.String()
+		}
+		pos = end
+	}
+	return out.String()
+}
+
 // stripHTMLComments removes <!-- ... --> spans (an
 // unterminated comment swallows the rest, as in a browser)
 // so commented-out markup is not inventoried as served.
@@ -307,6 +468,17 @@ func normalizeRef(ref string) string {
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
 	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if special {
+		// https:host and https:/host are https://host
+		// to a browser (wave 38). Three or more slashes
+		// keep the pinned unusable reading.
+		colon := strings.Index(ref, ":")
+		rest := ref[colon+1:]
+		slashes := len(rest) - len(strings.TrimLeft(rest, "/\\"))
+		if slashes <= 2 && strings.TrimLeft(rest, "/\\") != "" {
+			ref = ref[:colon+1] + "//" + strings.TrimLeft(rest, "/\\")
+		}
+	}
 	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
 		special = true
 		ref = "//" + ref[2:]
@@ -336,6 +508,10 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		if seg == "" {
+			continue
+		}
+		seg = cleanLabel(seg)
 		if seg == "" {
 			continue
 		}

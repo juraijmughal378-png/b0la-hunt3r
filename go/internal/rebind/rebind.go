@@ -88,8 +88,9 @@ var stateChanging = map[string]bool{
 // wherever they sit in a compound (x_session_id,
 // refresh_token_id), never an object reference.
 var credentialParts = []string{
-	"session", "token", "csrf", "password", "secret",
+	"session", "token", "csrf", "password", "passwd", "secret",
 	"apikey", "accesskey", "privatekey", "credential",
+	"bearer", "jwt", "cookie", "otp",
 }
 
 // nonIDWords end in the letters "id" without naming an
@@ -165,11 +166,11 @@ func isReferenceField(field string) bool {
 	if nonIDWords[n] || isCredentialName(n) {
 		return false
 	}
-	if b := normalise(bracket); (b == "id" || b == "uuid") &&
+	if b := normalise(bracket); (b == "id" || b == "uuid" || b == "guid") &&
 		n != "" && !envelopeNames[n] {
 		return true // project[id]
 	}
-	if n == "id" || n == "uuid" {
+	if n == "id" || n == "uuid" || n == "guid" {
 		return false
 	}
 	return strings.HasSuffix(n, "id") || strings.HasSuffix(n, "ids") || bindingNames[n]
@@ -270,8 +271,15 @@ func collectFieldsUnder(v any, parent string, include func(string) bool, out map
 	}
 }
 
+// maxBodyScan bounds the body scanned per exchange, like
+// the other inventory modules.
+const maxBodyScan = 256 * 1024
+
 func bodyFields(body string, include func(string) bool) map[string][]string {
 	out := map[string][]string{}
+	if len(body) > maxBodyScan {
+		body = body[:maxBodyScan]
+	}
 	if strings.TrimSpace(body) == "" {
 		return out
 	}
@@ -316,10 +324,29 @@ func opaqueIDSegment(seg string) bool {
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/"
+		// Percent-escaped host: keep the path only.
+		rest := rawURL
+		if i := strings.Index(rest, "://"); i >= 0 {
+			rest = rest[i+3:]
+			if j := strings.Index(rest, "/"); j >= 0 {
+				rest = rest[j:]
+			} else {
+				rest = "/"
+			}
+		}
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		parsed = &url.URL{Path: rest}
 	}
 	parts := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -370,7 +397,20 @@ func referencesIn(ex models.Exchange) []reference {
 			refs = append(refs, reference{field, LocationBody, v})
 		}
 	}
-	return refs
+	// The same reference repeated in one exchange (duplicate
+	// query keys, duplicate array entries, spelling variants)
+	// is one hit, not several.
+	seen := map[string]bool{}
+	deduped := refs[:0]
+	for _, ref := range refs {
+		key := ref.location + "\x00" + normalise(ref.field) + "\x00" + ref.value
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		deduped = append(deduped, ref)
+	}
+	return deduped
 }
 
 // Entry is one object-rebinding record. Identifier values are
@@ -427,26 +467,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	entries := map[string]*agg{}
 
 	for _, ex := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
+		identity := normalizeLabel(ex.IdentityLabel)
 		if stateChanging[method] {
 			template := templateOf(ex.URL)
 			for _, ref := range referencesIn(ex) {
 				d, known := disclosed[ref.value]
-				if known && d.seenBy[ex.IdentityLabel] {
+				if known && d.seenBy[identity] {
 					continue
 				}
 				source := ""
 				if known {
 					source = d.firstSource
 				}
-				key := strings.Join([]string{method, template, normalise(ref.field), ref.location, source, ex.IdentityLabel}, "\x00")
+				key := strings.Join([]string{method, template, normalise(ref.field), ref.location, source, identity}, "\x00")
 				a, exists := entries[key]
 				if !exists {
 					a = &agg{
 						entry: Entry{
-							Method: method, Template: template, Field: ref.field,
+							Method: method, Template: template, Field: sanitizeField(ref.field),
 							Location: ref.location, SourceIdentity: source,
-							UsingIdentity: ex.IdentityLabel,
+							UsingIdentity: identity,
 						},
 						values: map[string]bool{},
 					}
@@ -474,10 +515,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				for _, value := range fields[field] {
 					d, exists := disclosed[value]
 					if !exists {
-						d = &disclosure{firstSource: ex.IdentityLabel, seenBy: map[string]bool{}}
+						d = &disclosure{firstSource: identity, seenBy: map[string]bool{}}
 						disclosed[value] = d
 					}
-					d.seenBy[ex.IdentityLabel] = true
+					d.seenBy[identity] = true
 				}
 			}
 		}
@@ -519,7 +560,63 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Field != out[j].Field {
 			return out[i].Field < out[j].Field
 		}
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		if out[i].Location != out[j].Location {
+			return out[i].Location < out[j].Location
+		}
+		if out[i].SourceIdentity != out[j].SourceIdentity {
+			return out[i].SourceIdentity < out[j].SourceIdentity
+		}
 		return out[i].UsingIdentity < out[j].UsingIdentity
 	})
 	return out
+}
+
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// sanitizeField renders a field name for the inventory:
+// control characters drop out and a token/opaque-shaped
+// name (a secret used as a JSON key) folds instead of
+// being printed verbatim.
+func sanitizeField(field string) string {
+	field = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, field)
+	if folded := models.FoldPathSegment(field); folded != field {
+		return folded
+	}
+	// A token-shaped prefix glued to a suffix (…_id) folds too.
+	for _, sep := range []string{"_id", "-id", "_ids"} {
+		if strings.HasSuffix(strings.ToLower(field), sep) {
+			prefix := field[:len(field)-len(sep)]
+			if models.IsTokenPathSegment(prefix) ||
+				models.FoldPathSegment(prefix) != prefix {
+				return "{redacted}" + sep
+			}
+		}
+	}
+	return field
 }

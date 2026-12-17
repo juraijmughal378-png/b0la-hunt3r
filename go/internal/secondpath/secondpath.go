@@ -64,7 +64,6 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -103,12 +102,79 @@ func isIDShaped(segment string) bool {
 		models.IsOpaqueIDSegment(segment)
 }
 
-// normID folds UUID case: one object, two spellings.
+// normID folds ID spellings of one object together:
+// UUID and ObjectId case, numeric leading zeros, and
+// surrounding padding on string-carried IDs.
 func normID(id string) string {
-	if uuidRe.MatchString(id) {
+	id = strings.TrimSpace(id)
+	if uuidRe.MatchString(id) || objectIDRe.MatchString(id) {
 		return strings.ToLower(id)
 	}
+	if numericRe.MatchString(id) {
+		if trimmed := strings.TrimLeft(id, "0"); trimmed != "" {
+			return trimmed
+		}
+		return "0"
+	}
 	return id
+}
+
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200f || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// parsePairs splits a query string on both '&' and ';'
+// separators and percent-decodes names and values; a pair
+// that does not decode is dropped.
+func parsePairs(raw string) [][2]string {
+	var out [][2]string
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		name, err1 := url.QueryUnescape(name)
+		value, err2 := url.QueryUnescape(value)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		out = append(out, [2]string{name, value})
+	}
+	return out
+}
+
+func hasControlOrInvalid(seg string) bool {
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f || r == '�' {
+			return true
+		}
+	}
+	return false
 }
 
 // isIDKey / isIDsKey accept snake_case and camelCase
@@ -126,17 +192,36 @@ func isIDsKey(key string) bool {
 		strings.HasSuffix(key, "Ids") && len(key) > 3
 }
 
-// pathSegments returns the URL path segments of an exchange.
+// pathSegments returns the URL path segments of an
+// exchange, normalised the way a handler sees them:
+// backslash separators split, ;matrix parameters (whose
+// values are session-id shaped) stripped, dot segments
+// resolved.
 func pathSegments(rawURL string) []string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil
+		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
+		if err != nil {
+			return nil
+		}
 	}
 	out := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg != "" {
-			out = append(out, seg)
+	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
 		}
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, seg)
 	}
 	return out
 }
@@ -147,9 +232,12 @@ func pathSegments(rawURL string) []string {
 func pathTemplate(rawURL string) string {
 	segments := pathSegments(rawURL)
 	for i, seg := range segments {
-		if isIDShaped(seg) {
+		switch {
+		case hasControlOrInvalid(seg):
+			segments[i] = "{redacted}"
+		case isIDShaped(seg):
 			segments[i] = "{id}"
-		} else {
+		default:
 			segments[i] = models.FoldPathSegment(seg)
 		}
 	}
@@ -245,7 +333,15 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 		}
 		collection := "/"
 		if i > 0 {
+			// A token/control-shaped collection segment
+			// is a value, not route structure: fold it
+			// so it cannot ride into Family.Collection.
 			collection = segments[i-1]
+			if hasControlOrInvalid(collection) {
+				collection = "{redacted}"
+			} else {
+				collection = models.FoldPathSegment(collection)
+			}
 		}
 		id := normID(seg)
 		key := id + "\x00" + collection
@@ -272,10 +368,11 @@ func templateCollection(template string) string {
 	segments := strings.Split(strings.Trim(template, "/"), "/")
 	for i := len(segments) - 1; i >= 0; i-- {
 		seg := segments[i]
-		if seg == "" || seg == "{id}" || skip[seg] {
+		lowered := strings.ToLower(seg)
+		if seg == "" || seg == "{id}" || skip[lowered] {
 			continue
 		}
-		if strings.Contains(seg, "bulk") || strings.Contains(seg, "batch") {
+		if strings.Contains(lowered, "bulk") || strings.Contains(lowered, "batch") {
 			continue
 		}
 		return seg
@@ -306,18 +403,19 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		out = append(out, objectRef{id: id, collection: collection, hint: hint})
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
-		query := parsed.Query()
-		keys := make([]string, 0, len(query))
-		for key := range query {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			if !isIDKey(key) {
-				continue
-			}
-			for _, v := range query[key] {
-				add(v, hintOf(key))
+		// Manual pair parsing: a semicolon separator must
+		// not drop the ID pair beside it (url.Values does),
+		// and ids/*_ids query keys name objects exactly
+		// like their body counterparts, comma lists too.
+		for _, pair := range parsePairs(parsed.RawQuery) {
+			key, value := pair[0], pair[1]
+			switch {
+			case isIDKey(key):
+				add(value, hintOf(key))
+			case isIDsKey(key):
+				for _, v := range strings.Split(value, ",") {
+					add(v, hintOf(key))
+				}
 			}
 		}
 	}
@@ -341,6 +439,13 @@ func floatingRefs(ex models.Exchange) []objectRef {
 // it ("" for a bare "id"), so Analyze can tell a document_id
 // from a user_id.
 func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[string]bool) {
+	collectBodyIDsDepth(value, collection, out, seen, 64)
+}
+
+func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen map[string]bool, depth int) {
+	if depth <= 0 {
+		return
+	}
 	add := func(id, hint string) {
 		if id == "" {
 			return
@@ -375,14 +480,14 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 					}
 				}
 			}
-			collectBodyIDs(item, collection, out, seen)
+			collectBodyIDsDepth(item, collection, out, seen, depth-1)
 		}
 	case []any:
 		for _, item := range v {
 			if s, ok := idString(item); ok {
 				add(s, "")
 			}
-			collectBodyIDs(item, collection, out, seen)
+			collectBodyIDsDepth(item, collection, out, seen, depth-1)
 		}
 	case string:
 		if uuidRe.MatchString(v) {
@@ -400,6 +505,11 @@ func idString(value any) (string, bool) {
 	case json.Number:
 		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
 			return v.String(), true
+		}
+		// 42.0 is the same object as 42.
+		if f, err := strconv.ParseFloat(v.String(), 64); err == nil &&
+			f == float64(int64(f)) && f < 1e15 && f > -1e15 {
+			return strconv.FormatInt(int64(f), 10), true
 		}
 		return "", false
 	default:
@@ -428,8 +538,11 @@ func batchSize(body string) int {
 			best = n
 		}
 	}
-	var walk func(value any)
-	walk = func(value any) {
+	var walk func(value any, depth int)
+	walk = func(value any, depth int) {
+		if depth <= 0 {
+			return
+		}
 		switch v := value.(type) {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
@@ -439,15 +552,15 @@ func batchSize(body string) int {
 						best = n
 					}
 				}
-				walk(item)
+				walk(item, depth-1)
 			}
 		case []any:
 			for _, item := range v {
-				walk(item)
+				walk(item, depth-1)
 			}
 		}
 	}
-	walk(parsed)
+	walk(parsed, 64)
 	return best
 }
 
@@ -460,8 +573,7 @@ func idArrayLen(arr []any, key string) int {
 	if len(arr) == 0 {
 		return 0
 	}
-	lowered := strings.ToLower(key)
-	if lowered == "ids" || strings.HasSuffix(lowered, "_ids") {
+	if isIDsKey(key) {
 		for _, item := range arr {
 			if _, ok := idString(item); !ok {
 				return 0
@@ -495,7 +607,7 @@ func classifyKind(template, method string, bulk bool, searchQuery bool) string {
 	}
 	segments := strings.Split(strings.TrimPrefix(template, "/"), "/")
 	for _, seg := range segments {
-		switch seg {
+		switch strings.ToLower(seg) {
 		case "export", "download", "report", "pdf", "csv":
 			return KindExport
 		case "search", "query":
@@ -639,13 +751,13 @@ func Analyze(exchanges []models.Exchange) []Family {
 	familyOrder := []string{}
 
 	for i, ex := range exchanges {
-		method := strings.ToUpper(ex.Method)
+		method := normalizeMethod(ex.Method)
 		template := method + " " + pathTemplate(ex.URL)
 		batch := batchSize(ex.RequestBody)
 		searchQuery := false
 		if parsed, err := url.Parse(ex.URL); err == nil {
-			for key := range parsed.Query() {
-				lowered := strings.ToLower(key)
+			for _, pair := range parsePairs(parsed.RawQuery) {
+				lowered := strings.ToLower(pair[0])
 				if lowered == "q" || lowered == "query" || lowered == "search" {
 					searchQuery = true
 				}
@@ -685,7 +797,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 				// in its own template family.
 				routeNamesCollection := false
 				for _, seg := range routeSegments {
-					if singularise(seg) == singularise(anchoredCollection) {
+					if singularise(models.FoldPathSegment(seg)) == singularise(anchoredCollection) {
 						routeNamesCollection = true
 						break
 					}
@@ -726,9 +838,9 @@ func Analyze(exchanges []models.Exchange) []Family {
 				fb.order = append(fb.order, template)
 			}
 			st.exchanges++
-			if !st.identities[ex.IdentityLabel] {
-				st.identities[ex.IdentityLabel] = true
-				st.identityOrder = append(st.identityOrder, ex.IdentityLabel)
+			if label := normalizeLabel(ex.IdentityLabel); label != "" && !st.identities[label] {
+				st.identities[label] = true
+				st.identityOrder = append(st.identityOrder, label)
 			}
 			if batch > st.maxBatch {
 				st.maxBatch = batch

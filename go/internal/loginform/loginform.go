@@ -114,7 +114,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, host string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -127,7 +127,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if host != "" {
 			g.hosts[host] = true
@@ -142,7 +142,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePageURL(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -196,7 +196,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				actionHost := canonicalHostname(action.Hostname())
 				scheme := strings.ToLower(action.Scheme)
-				if httpsPage && scheme == "http" {
+				// Loopback http is a secure context and never
+				// leaves the machine: not cleartext/downgrade
+				// loud (cross-origin below still applies).
+				loopbackHTTP := scheme == "http" && isLoopbackHostname(actionHost)
+				if httpsPage && scheme == "http" && !loopbackHTTP {
 					verdicts[VerdictActionDowngrade] = actionHost
 				}
 				if !hasPassword {
@@ -205,7 +209,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				switch {
 				case scheme == "javascript" || scheme == "data" || scheme == "vbscript":
 					verdicts[VerdictScriptAction] = ""
-				case scheme == "http":
+				case scheme == "http" && !loopbackHTTP:
 					verdicts[VerdictPasswordOverHTTP] = actionHost
 				}
 				if method == "GET" {
@@ -281,7 +285,7 @@ func resolve(page *url.URL, action string) *url.URL {
 	if action == "" {
 		return page
 	}
-	ref, err := url.Parse(action)
+	ref, err := parsePageURL(action)
 	if err != nil {
 		return nil
 	}
@@ -307,7 +311,9 @@ func resolveAction(page *url.URL, base, action string) *url.URL {
 // post/dialog keep their meaning, get and every invalid
 // value submit as GET (the HTML invalid-value default).
 func formMethod(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	// Enumerated attributes are not trimmed: " post " is an
+	// invalid value and submits as GET.
+	switch strings.ToLower(raw) {
 	case "post":
 		return "POST"
 	case "dialog":
@@ -379,6 +385,43 @@ func collectForms(body string) []*collectedForm {
 	byID := map[string]*collectedForm{}
 	var open *collectedForm
 	base := ""
+	baseSet := false
+	// Fieldset/legend stack: a control inside a disabled
+	// fieldset is disabled, except inside its first legend
+	// child (the HTML legend exception).
+	type fieldsetState struct {
+		disabled   bool
+		legendSeen bool
+	}
+	type frame struct {
+		name      string
+		fieldset  *fieldsetState
+		exemptFor *fieldsetState
+	}
+	var stack []*frame
+	voidElements := map[string]bool{
+		"input": true, "base": true, "br": true, "hr": true,
+		"img": true, "meta": true, "link": true, "area": true,
+		"col": true, "embed": true, "source": true,
+		"track": true, "wbr": true,
+	}
+	disabledNow := func() bool {
+		for _, fr := range stack {
+			if fr.fieldset == nil || !fr.fieldset.disabled {
+				continue
+			}
+			exempt := false
+			for _, inner := range stack {
+				if inner.exemptFor == fr.fieldset {
+					exempt = true
+				}
+			}
+			if !exempt {
+				return true
+			}
+		}
+		return false
+	}
 	type orphan struct {
 		tag     htmlTag
 		submit  bool
@@ -400,14 +443,45 @@ func collectForms(body string) []*collectedForm {
 		}
 	}
 	scanTags(body, func(tag htmlTag) {
+		if tag.closing {
+			for i := len(stack) - 1; i >= 0; i-- {
+				if stack[i].name == tag.name {
+					stack = stack[:i]
+					break
+				}
+			}
+		} else if !voidElements[tag.name] {
+			fr := &frame{name: tag.name}
+			if tag.name == "fieldset" {
+				_, disabled := tag.attrs["disabled"]
+				fr.fieldset = &fieldsetState{disabled: disabled}
+			}
+			if tag.name == "legend" && len(stack) > 0 {
+				if parent := stack[len(stack)-1]; parent.fieldset != nil &&
+					!parent.fieldset.legendSeen {
+					parent.fieldset.legendSeen = true
+					fr.exemptFor = parent.fieldset
+				}
+			}
+			stack = append(stack, fr)
+		}
+		if !tag.closing && disabledNow() {
+			// Ancestor fieldset disables this control; the
+			// legend frame itself is exempt via disabledNow.
+			if tag.name == "input" || tag.name == "button" {
+				tag.attrs["disabled"] = ""
+			}
+		}
 		switch {
 		case tag.closing:
 			if tag.name == "form" {
 				open = nil
 			}
 		case tag.name == "base":
-			if base == "" {
-				base = tag.attrs["href"]
+			if !baseSet {
+				if href, ok := tag.attrs["href"]; ok {
+					base, baseSet = href, true
+				}
 			}
 		case tag.name == "form":
 			if open != nil {
@@ -459,7 +533,7 @@ func collectForms(body string) []*collectedForm {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePageURL(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -471,6 +545,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -530,4 +610,82 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel trims an identity label and drops control
+// characters, so padded spellings aggregate together and a
+// label cannot inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops whitespace
+// and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHostname reports whether a canonical hostname is
+// loopback: localhost/*.localhost, ::1, IPv4-mapped loopback,
+// or any 127/8 address (aton spellings already canonicalised
+// to dotted decimal by canonicalHostname).
+func isLoopbackHostname(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if strings.HasPrefix(host, "::ffff:") {
+		host = strings.TrimPrefix(host, "::ffff:")
+	}
+	if host == "::1" {
+		return true
+	}
+	return strings.HasPrefix(host, "127.")
+}
+
+// parsePageURL parses a URL as a browser does for the host:
+// percent-encoded host characters decode before resolution
+// (Go's parser rejects escapes in the host). The decoded
+// host must be plain host characters.
+func parsePageURL(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }

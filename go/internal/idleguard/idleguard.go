@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -143,24 +144,43 @@ var (
 	idleReflectRe = regexp.MustCompile(
 		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `IdleDetector`)
 	idlePermRe = regexp.MustCompile(
-		globalQualifier + `IdleDetector\s*\.\s*requestPermission\s*\(`)
+		globalQualifier + `IdleDetector\s*\.\s*requestPermission\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	idleFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+(?:window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self)\\b")
 	idleTypeofRe = regexp.MustCompile(
 		`typeof\s*(?:\(\s*)?` + globalQualifier + `IdleDetector`)
-	// idleAliasRe tracks `const D = window.IdleDetector`
-	// so a later `new D()` still inventories.
-	idleAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + globalQualifier + `IdleDetector\b`)
-	// idleInstanceRe tracks variables holding a detector,
-	// so their start() counts while a generic .start()
-	// stays inert.
-	idleInstanceRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?new\s*(?:\(\s*)*` + globalQualifier + `IdleDetector\b`)
 	idleStartChainRe = regexp.MustCompile(
-		`new\s*(?:\(\s*)*` + globalQualifier + `IdleDetector\s*(?:\(\s*\))?\s*\)?\s*\.\s*start\s*\(`)
+		`new\s*(?:\(\s*)*` + globalQualifier + `IdleDetector\s*(?:\(\s*\))?\s*\)?\s*\.\s*start\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
+	// Tracked-alias uses (wave 31): receiver captured,
+	// checked against live bindings.
+	idleAliasCtorRe = regexp.MustCompile(
+		`new\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	idleAliasReflectRe = regexp.MustCompile(
+		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	idleAliasPermRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*requestPermission\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
+	idleAliasStartRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*start\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
+	// RHS classifiers for collectBindings.
+	idleCtorRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
+	idleInstanceRHSRe = regexp.MustCompile(
+		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
+	idleAliasInstanceRHSRe = regexp.MustCompile(
+		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
+
+var scanNeedles = []string{"idle", "detector", `\u`}
+
+// qualifiedIdle reports whether a match spells the
+// constructor through the global object, so a shadowed
+// bare IdleDetector does not suppress it.
+func qualifiedIdle(match string) bool {
+	return strings.Contains(match, "window.") ||
+		strings.Contains(match, "globalThis.") ||
+		strings.Contains(match, "self.")
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
@@ -174,32 +194,46 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(verdict, false, shape)
 		}
 	}
+	// Cheap keyword prefilter (wave 31): every matchable
+	// shape carries a needle (or a \u escape spelling
+	// one); bodies without any cannot match, so skip
+	// the lex entirely on large benign bodies.
+	lower := strings.ToLower(body)
+	hit := false
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return
+	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		shadowed := shadowedGlobal(code, "IdleDetector")
+		bare := func(match string) bool {
+			return shadowed && !qualifiedIdle(match)
+		}
 		for _, re := range []*regexp.Regexp{idleCtorRe, idleReflectRe} {
 			for _, m := range re.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
-					emit(VerdictDetector, "new IdleDetector")
-				}
-			}
-		}
-		for _, m := range idleAliasRe.FindAllStringSubmatchIndex(code, -1) {
-			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
-				continue
-			}
-			aliasRe := regexp.MustCompile(`new\s*(?:\(\s*)*` + regexp.QuoteMeta(code[m[2]:m[3]]) + `\b`)
-			for _, am := range aliasRe.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, am[0]) && boundaryAfter(code, am[1]) {
+				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) &&
+					!bare(code[m[0]:m[1]]) {
 					emit(VerdictDetector, "new IdleDetector")
 				}
 			}
 		}
 		for _, m := range idlePermRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
+			if boundaryBefore(code, m[0]) && !bare(code[m[0]:m[1]]) {
 				emit(VerdictPermission, "IdleDetector.requestPermission")
 			}
 		}
 		for _, m := range idleFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") ||
+				strings.HasPrefix(rest, ")") &&
+					strings.HasPrefix(strings.TrimSpace(rest[1:]), ".") {
+				continue // 'IdleDetector' in window.foo
+			}
 			name := ""
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
@@ -209,20 +243,71 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 		}
 		for _, m := range idleTypeofRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+			if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) &&
+				!bare(code[m[0]:m[1]]) {
 				emit(VerdictDetector, "IdleDetector")
 			}
 		}
-		for _, m := range idleInstanceRe.FindAllStringSubmatch(code, -1) {
-			startRe := regexp.MustCompile(regexp.QuoteMeta(m[1]) + `\s*\.\s*start\s*\(`)
-			for _, sm := range startRe.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, sm[0]) {
-					emit(VerdictStart, "IdleDetector.start")
-				}
+		for _, m := range idleStartChainRe.FindAllStringIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && !bare(code[m[0]:m[1]]) {
+				emit(VerdictStart, "IdleDetector.start")
 			}
 		}
-		for _, m := range idleStartChainRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
+		bindings := collectBindings(code,
+			func(rhs string, live map[string]string) string {
+				if m := idleInstanceRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if m[2] < 0 && shadowed {
+						return ""
+					}
+					return "instance"
+				}
+				if m := idleAliasInstanceRHSRe.FindStringSubmatch(rhs); m != nil &&
+					live[m[1]] == "ctor" {
+					return "instance"
+				}
+				if m := idleCtorRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && shadowed {
+						return ""
+					}
+					return "ctor"
+				}
+				return chainKind(rhs, live)
+			},
+			func(rhsName string, entries map[string]string) map[string]string {
+				out := map[string]string{}
+				if rhsName == "window" || rhsName == "globalThis" || rhsName == "self" {
+					if alias, ok := entries["IdleDetector"]; ok {
+						out[alias] = "ctor"
+					}
+				}
+				return out
+			})
+		for _, m := range idleAliasCtorRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if name != "IdleDetector" && boundaryBefore(code, m[0]) &&
+				boundaryAfter(code, m[1]) &&
+				trackedKindAt(bindings, name, m[0]) == "ctor" {
+				emit(VerdictDetector, "new IdleDetector")
+			}
+		}
+		for _, m := range idleAliasReflectRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if name != "IdleDetector" && boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "ctor" {
+				emit(VerdictDetector, "new IdleDetector")
+			}
+		}
+		for _, m := range idleAliasPermRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if name != "IdleDetector" && boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "ctor" {
+				emit(VerdictPermission, "IdleDetector.requestPermission")
+			}
+		}
+		for _, m := range idleAliasStartRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "instance" {
 				emit(VerdictStart, "IdleDetector.start")
 			}
 		}
@@ -233,6 +318,198 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // (window., globalThis. or self.); bracket access is
 // normalised to dot form by lexJS before matching.
 const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+
+// shadowedGlobal reports whether the snippet declares a
+// local binding with the global's name (class/function/
+// var/parameter/import/destructure from a non-global), so
+// bare uses of the name are the local, not the API. A
+// binding taken from the global object itself
+// (const X = window.X, const {X} = window) is not a
+// shadow. Snippet-wide and scope-blind by design: the
+// FP-killer stance prefers quiet over guessing scopes.
+func shadowedGlobal(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	decls := []string{
+		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
+		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bcatch\s*\(\s*` + q + `\b`,
+		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
+		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
+		`\b` + q + `\s*=>`,
+	}
+	for _, pat := range decls {
+		if regexp.MustCompile(pat).MatchString(code) {
+			return true
+		}
+	}
+	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	for _, m := range assignRe.FindAllStringIndex(code, -1) {
+		if !selfRe.MatchString(code[m[1]:]) {
+			return true
+		}
+	}
+	destructureRe := regexp.MustCompile(
+		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
+		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {
+			return true
+		}
+	}
+	return false
+}
+
+// --- tracked-alias machinery (wave 31) ---
+//
+// Aliases and instances are resolved in one pass over
+// assignment events in source order, so a use counts
+// only while its binding is live: use-before-assignment
+// and use-after-reassignment stay inert, alias chains
+// resolve, and the cost stays linear in body size
+// however many aliases a body declares (the previous
+// per-alias regex rescan was quadratic).
+
+type bindingEvent struct {
+	pos  int
+	name string
+	kind string // "" invalidates the binding
+}
+
+var (
+	assignEventRe   = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*=`)
+	compoundEventRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\*\*|<<|>>|>>>|&&|\|\||\?\?|\+|-|\*|/|%|&|\||\^)=`)
+	chainRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*(?:;|,|\)|\]|$)`)
+	destructureRe = regexp.MustCompile(
+		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)`)
+	chainAssignRe = regexp.MustCompile(
+		`^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=`)
+)
+
+// rawBinding is an unresolved assignment: either a fixed
+// kind (destructuring) or an RHS to classify in order.
+type rawBinding struct {
+	pos     int
+	name    string
+	kind    string
+	rhsPos  int
+	hasKind bool
+}
+
+// collectBindings gathers assignment and destructuring
+// events, then resolves them in source order with the
+// package's RHS classifier (which may consult the live
+// binding state for alias chains).
+func collectBindings(code string,
+	classify func(rhs string, live map[string]string) string,
+	destructure func(rhsName string, entries map[string]string) map[string]string,
+) map[string][]bindingEvent {
+	// Destructuring spans first: an `alias = default`
+	// inside the braces is not an assignment event.
+	var destructureSpans [][2]int
+	for _, m := range destructureRe.FindAllStringIndex(code, -1) {
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+	}
+	inDestructure := func(pos int) bool {
+		for _, span := range destructureSpans {
+			if pos >= span[0] && pos < span[1] {
+				return true
+			}
+		}
+		return false
+	}
+	var raw []rawBinding
+	for _, m := range assignEventRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || inDestructure(m[0]) {
+			continue
+		}
+		if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+			continue // == or =>
+		}
+		raw = append(raw, rawBinding{pos: m[0], name: code[m[2]:m[3]], rhsPos: m[1]})
+	}
+	for _, m := range compoundEventRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) && !inDestructure(m[0]) {
+			raw = append(raw, rawBinding{pos: m[0], name: code[m[2]:m[3]], hasKind: true})
+		}
+	}
+	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+		entries := map[string]string{}
+		for _, part := range strings.Split(code[m[2]:m[3]], ",") {
+			part = strings.TrimSpace(part)
+			if part == "" || strings.HasPrefix(part, "...") {
+				continue
+			}
+			key, alias := part, part
+			if i := strings.Index(part, ":"); i >= 0 {
+				key = strings.TrimSpace(part[:i])
+				alias = strings.TrimSpace(part[i+1:])
+			}
+			if i := strings.Index(alias, "="); i >= 0 {
+				alias = strings.TrimSpace(alias[:i])
+			}
+			if identRe.MatchString(key) && identRe.MatchString(alias) {
+				entries[key] = alias
+			}
+		}
+		for alias, kind := range destructure(code[m[4]:m[5]], entries) {
+			raw = append(raw, rawBinding{pos: m[0], name: alias, kind: kind, hasKind: true})
+		}
+	}
+	sort.SliceStable(raw, func(i, j int) bool { return raw[i].pos < raw[j].pos })
+	live := map[string]string{}
+	out := map[string][]bindingEvent{}
+	for _, b := range raw {
+		kind := b.kind
+		if !b.hasKind {
+			rhs := code[b.rhsPos:]
+			// Chained assignment a = b = <rhs>: a takes
+			// the same value as b.
+			for {
+				m := chainAssignRe.FindStringIndex(rhs)
+				if m == nil || m[1] < len(rhs) && rhs[m[1]] == '=' {
+					break
+				}
+				rhs = rhs[m[1]:]
+			}
+			kind = classify(rhs, live)
+		}
+		live[b.name] = kind
+		out[b.name] = append(out[b.name], bindingEvent{pos: b.pos, name: b.name, kind: kind})
+	}
+	return out
+}
+
+// trackedKindAt returns the live binding kind for name
+// just before pos, or "" if unbound/invalidated.
+func trackedKindAt(bindings map[string][]bindingEvent, name string, pos int) string {
+	events := bindings[name]
+	i := sort.Search(len(events), func(i int) bool { return events[i].pos >= pos }) - 1
+	if i < 0 {
+		return ""
+	}
+	return events[i].kind
+}
+
+// rhsMemberAfter reports whether an RHS match ending at
+// end is immediately member-accessed (binding a member,
+// not the tracked object itself).
+func rhsMemberAfter(rhs string, end int) bool {
+	rest := strings.TrimSpace(rhs[end:])
+	rest = strings.TrimSpace(strings.TrimPrefix(rest, ")"))
+	return strings.HasPrefix(rest, ".")
+}
+
+// chainKind resolves a bare-identifier RHS through the
+// live bindings (const E = D where D is tracked).
+func chainKind(rhs string, live map[string]string) string {
+	m := chainRHSRe.FindStringSubmatch(rhs)
+	if m == nil {
+		return ""
+	}
+	return live[m[1]]
+}
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
@@ -269,7 +546,33 @@ func isIdentByte(c byte) bool {
 // parser rejects escapes there, so a host that only
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
+// isDetailBreaker reports runes that must never reach a
+// rendered detail: controls, unicode line/paragraph
+// separators and bidi controls, which would let a label,
+// method or path segment inject or spoof detail lines.
+func isDetailBreaker(r rune) bool {
+	return r < 0x20 || r == 0x7f || r == 0x85 ||
+		r == 0x2028 || r == 0x2029 ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x2069
+}
+
 func parsePage(raw string) (*url.URL, error) {
+	// Browsers strip tabs/newlines anywhere in a URL,
+	// trim leading/trailing C0 controls and space, and
+	// treat backslashes as slashes for special schemes:
+	// a recorded ht<TAB>tp:\\host page is an http page.
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
+	if lower := strings.ToLower(raw); strings.HasPrefix(lower, "http:") ||
+		strings.HasPrefix(lower, "https:") {
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	}
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -307,7 +610,7 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if isDetailBreaker(r) {
 			return -1
 		}
 		return r
@@ -319,7 +622,7 @@ func normalizeLabel(label string) string {
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || isDetailBreaker(r) {
 			return -1
 		}
 		return r
@@ -401,7 +704,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if isDetailBreaker(r) {
 				return -1
 			}
 			return r
