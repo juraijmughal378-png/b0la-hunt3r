@@ -37,6 +37,7 @@
 package fetchguard
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/url"
@@ -117,13 +118,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(decodeAuthorityHost(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -136,13 +137,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
 			}
 		}
-		scan(body, page, add)
+		for _, snippet := range snippetsFor(ex, body) {
+			scan(snippet, page, add)
+		}
 	}
 
 	out := []Entry{}
@@ -172,35 +177,17 @@ var fetchRe = regexp.MustCompile(`(?:(window|globalThis|self)\s*(?:(?:\?\.\s*|\.
 // scan inventories one body over lexed code. add records
 // one hit.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	if !strings.Contains(body, "fet") && !strings.Contains(body, `\u`) {
+		return // keyword prefilter: no fetch spelling possible
+	}
 	code, literals := lexJS(body)
-	for _, m := range fetchRe.FindAllStringSubmatchIndex(code, -1) {
-		if identBefore(code, m[0]) {
-			continue
-		}
-		if m[2] < 0 {
-			// A member call like api.fetch(...) is not
-			// the global fetch.
-			if prev := prevNonSpace(code, m[0]); prev == '.' {
-				continue
-			}
-		} else if prev := prevNonSpace(code, m[0]); prev == '.' {
-			continue // x.window.fetch is a shadow
-		}
-		if m[4] >= 0 {
-			if name, ok := placeholderValue(code, m[4], m[5], literals); !ok || name != "fetch" {
-				continue
-			}
-		}
-		literal, ok := literalArg(code, m[1], literals)
-		if !ok {
-			continue
-		}
+	shadowed := shadowedNames(code)
+	record := func(literal string, options map[string]optValue) {
 		target := targetKind(page, literal)
 		if target == "script-scheme" || target == "data-scheme" ||
 			target == "other-scheme" || target == "unparseable" {
-			continue
+			return
 		}
-		options := parseOptions(callWindow(code, m[1]-1), literals)
 		credentials, mode := "", ""
 		if v, ok := options["credentials"]; ok && v.isStr {
 			switch v.str {
@@ -232,7 +219,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			loud = true
 		}
 		if loud {
-			continue
+			return
 		}
 		switch {
 		case mode == "no-cors":
@@ -243,6 +230,89 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(VerdictSameOrigin, false, shape)
 		}
 	}
+	for _, m := range fetchRe.FindAllStringSubmatchIndex(code, -1) {
+		if identBefore(code, m[0]) {
+			continue
+		}
+		if m[2] < 0 {
+			// A member call like api.fetch(...) is not
+			// the global fetch.
+			if prev := prevNonSpace(code, m[0]); prev == '.' {
+				continue
+			}
+		} else if prev := prevNonSpace(code, m[0]); prev == '.' {
+			continue // x.window.fetch is a shadow
+		}
+		if m[4] >= 0 {
+			if name, ok := placeholderValue(code, m[4], m[5], literals); !ok || name != "fetch" {
+				continue
+			}
+		}
+		if m[2] < 0 && shadowed["fetch"] {
+			continue // locally declared fetch is not the global
+		}
+		if m[2] >= 0 {
+			qualifier := code[m[2]:m[3]]
+			if shadowed[qualifier] {
+				continue
+			}
+		}
+		literal, ok := literalArg(code, m[1], literals)
+		if !ok {
+			continue
+		}
+		record(literal, parseOptions(callWindow(code, m[1]-1), literals))
+	}
+	// fetch.call(window, "url", {...}) spelling.
+	if !shadowed["fetch"] {
+		for _, m := range fetchCallRe.FindAllStringIndex(code, -1) {
+			if identBefore(code, m[0]) {
+				continue
+			}
+			if prev := prevNonSpace(code, m[0]); prev == '.' {
+				continue
+			}
+			args := splitTopLevel(callWindow(code, m[1]-1), ',')
+			if len(args) < 2 {
+				continue
+			}
+			literal, next, ok := literalExpr(args[1], 0, literals)
+			if !ok || skipSpace(args[1], next) != len(args[1]) {
+				continue
+			}
+			var options map[string]optValue
+			if len(args) >= 3 {
+				options = parseObjectLiteral(strings.TrimSpace(args[2]), literals)
+			}
+			record(literal, options)
+		}
+	}
+}
+
+var fetchCallRe = regexp.MustCompile(`fetch\s*(?:\?\.)?\s*\.\s*call\s*\(`)
+
+// shadowedNames reports which of fetch/window/globalThis/
+// self the snippet declares locally (function/class/
+// const/let/var, parameter, catch binding, destructured
+// import shape). Snippet-level and scope-blind by design:
+// a shadowed bare name is quiet, qualified spellings of
+// an unshadowed global still count.
+var shadowDeclRes = map[string]*regexp.Regexp{}
+
+func init() {
+	for _, name := range []string{"fetch", "window", "globalThis", "self"} {
+		shadowDeclRes[name] = regexp.MustCompile(`(?:function|class|const|let|var)\s+` + name + `\b|\(\s*` + name + `\s*[,)]|` + name + `\s*=>|catch\s*\(\s*` + name + `\b|\{\s*` + name + `\s*[,}=:]`)
+	}
+}
+
+func shadowedNames(code string) map[string]bool {
+	out := map[string]bool{}
+	for name, decl := range shadowDeclRes {
+		if strings.Contains(code, name) && decl.MatchString(code) {
+			out[name] = true
+		}
+	}
+	return out
 }
 
 // targetKind classifies a literal target against the
@@ -266,7 +336,7 @@ func targetKind(page *url.URL, literal string) string {
 	if strings.HasPrefix(lower, "data:") {
 		return "data-scheme"
 	}
-	ref, err := url.Parse(cleaned)
+	ref, err := url.Parse(decodeAuthorityHost(cleaned))
 	if err != nil {
 		return "unparseable"
 	}
@@ -276,7 +346,10 @@ func targetKind(page *url.URL, literal string) string {
 	}
 	resolved := page.ResolveReference(ref)
 	if strings.EqualFold(page.Scheme, "https") &&
-		strings.EqualFold(resolved.Scheme, "http") {
+		strings.EqualFold(resolved.Scheme, "http") &&
+		!isLoopbackHost(resolved.Hostname()) {
+		// Loopback is a secure context: https page to
+		// http://127.0.0.1 is not a cleartext downgrade.
 		return "http-downgrade"
 	}
 	if originHost(page) != originHost(resolved) {
@@ -315,6 +388,88 @@ func originHost(u *url.URL) string {
 		return host
 	}
 	return net.JoinHostPort(host, strconv.Itoa(n))
+}
+
+// decodeAuthorityHost percent-decodes the host of an
+// absolute or protocol-relative URL as a browser does
+// (https://%61pi.example.test is api.example.test);
+// url.Parse alone rejects such hosts and the call would
+// be skipped entirely.
+func decodeAuthorityHost(raw string) string {
+	rest := raw
+	prefix := ""
+	if i := strings.Index(rest, "://"); i >= 0 {
+		prefix, rest = rest[:i+3], rest[i+3:]
+	} else if strings.HasPrefix(rest, "//") {
+		prefix, rest = "//", rest[2:]
+	} else {
+		return raw
+	}
+	authority, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	userinfo := ""
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, authority = authority[:i+1], authority[i+1:]
+	}
+	host, port := authority, ""
+	if strings.HasPrefix(authority, "[") {
+		if i := strings.Index(authority, "]"); i >= 0 {
+			host, port = authority[:i+1], authority[i+1:]
+		}
+	} else if i := strings.LastIndex(authority, ":"); i >= 0 {
+		host, port = authority[:i], authority[i:]
+	}
+	if strings.Contains(host, "%") {
+		if decoded, err := url.PathUnescape(host); err == nil {
+			host = decoded
+		}
+	}
+	return prefix + userinfo + host + port + tail
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if canonical, ok := canonicalIPv4(host); ok {
+		if ip := net.ParseIP(canonical); ip != nil {
+			return ip.IsLoopback()
+		}
+	}
+	return false
+}
+
+func normalizeLabel(label string) string {
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, fields[0])
+}
+
+func normalizeMethod(method string) string {
+	fields := strings.Fields(method)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToUpper(strings.Map(func(r rune) rune {
+		if r < 0x21 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, fields[0]))
 }
 
 // canonicalIPv4 parses WHATWG IPv4 spellings (1-4 parts,
@@ -406,34 +561,52 @@ type jsLiteral struct {
 func lexJS(src string) (string, []jsLiteral) {
 	var out strings.Builder
 	var literals []jsLiteral
-	lexJSInto(blankHTMLComments(src), &out, &literals)
+	lexJSInto(blankHTMLComments(src), &out, &literals, 0)
 	return out.String(), literals
 }
 
 func blankHTMLComments(src string) string {
+	// Single pass over one byte copy: searching a fresh
+	// string(b) conversion per comment made a body of
+	// many comments quadratic (20k comments, ~5s).
 	b := []byte(src)
-	for {
-		start := strings.Index(string(b), "<!--")
+	for i := 0; i < len(b); {
+		start := bytes.Index(b[i:], []byte("<!--"))
 		if start < 0 {
-			return string(b)
+			break
 		}
-		end := strings.Index(string(b[start+4:]), "-->")
+		start += i
+		rest := b[start+4:]
 		stop := len(b)
-		if end >= 0 {
-			stop = start + 4 + end + 3
-		}
-		for i := start; i < stop; i++ {
-			if b[i] != '\n' {
-				b[i] = ' '
+		switch {
+		case bytes.HasPrefix(rest, []byte(">")):
+			stop = start + 5
+		case bytes.HasPrefix(rest, []byte("->")):
+			stop = start + 6
+		default:
+			end := bytes.Index(rest, []byte("-->"))
+			if alt := bytes.Index(rest, []byte("--!>")); alt >= 0 && (end < 0 || alt < end) {
+				end = alt
+			}
+			if end >= 0 {
+				stop = start + 4 + end + 3
 			}
 		}
-		if end < 0 {
-			return string(b)
+		for j := start; j < stop; j++ {
+			if b[j] != '\n' {
+				b[j] = ' '
+			}
 		}
+		i = stop
 	}
+	return string(b)
 }
 
-func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral) {
+func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral, depth int) {
+	if depth > 100 {
+		out.WriteByte(' ')
+		return
+	}
 	prevSignificant := byte(0)
 	lastWord := ""
 	for i := 0; i < len(src); {
@@ -453,7 +626,7 @@ func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral) {
 			}
 			out.WriteByte(' ')
 		case c == '\'' || c == '"' || c == '`':
-			value, dynamic, interpolations, next := scanLiteral(src, i)
+			value, dynamic, interpolations, next := scanLiteralDepth(src, i, depth)
 			out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 			*literals = append(*literals, jsLiteral{value, dynamic})
 			i = next
@@ -461,7 +634,7 @@ func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral) {
 			lastWord = ""
 			for _, inner := range interpolations {
 				out.WriteByte(';')
-				lexJSInto(inner, out, literals)
+				lexJSInto(inner, out, literals, depth+1)
 				out.WriteByte(';')
 			}
 		case c == '/' && regexAllowed(prevSignificant, lastWord):
@@ -578,6 +751,16 @@ func scanRegex(src string, i int) int {
 // code snippets; dynamic reports interpolation or an
 // unterminated literal.
 func scanLiteral(src string, i int) (string, bool, []string, int) {
+	return scanLiteralDepth(src, i, 0)
+}
+
+func scanLiteralDepth(src string, i int, depth int) (string, bool, []string, int) {
+	if depth > 100 {
+		// Pathological nesting: consume one character
+		// and report dynamic rather than recursing
+		// until the stack or the clock gives out.
+		return "", true, nil, i + 1
+	}
 	quote := src[i]
 	var value strings.Builder
 	var interpolations []string
@@ -593,7 +776,7 @@ func scanLiteral(src string, i int) (string, bool, []string, int) {
 		}
 		if quote == '`' && c == '$' && j+1 < len(src) && src[j+1] == '{' {
 			dynamic = true
-			inner, next := scanInterpolation(src, j+2)
+			inner, next := scanInterpolationDepth(src, j+2, depth)
 			interpolations = append(interpolations, inner)
 			j = next
 			continue
@@ -613,18 +796,18 @@ func scanLiteral(src string, i int) (string, bool, []string, int) {
 // scanInterpolation returns the code inside a ${...}
 // starting just after the brace, and the index past the
 // matching close brace.
-func scanInterpolation(src string, i int) (string, int) {
-	depth := 1
+func scanInterpolationDepth(src string, i int, depth int) (string, int) {
+	braceDepth := 1
 	for j := i; j < len(src); j++ {
 		switch src[j] {
 		case '\'', '"', '`':
-			_, _, _, next := scanLiteral(src, j)
+			_, _, _, next := scanLiteralDepth(src, j, depth+1)
 			j = next - 1
 		case '{':
-			depth++
+			braceDepth++
 		case '}':
-			depth--
-			if depth == 0 {
+			braceDepth--
+			if braceDepth == 0 {
 				return src[i:j], j + 1
 			}
 		}
@@ -729,7 +912,11 @@ func literalArg(code string, pos int, literals []jsLiteral) (string, bool) {
 }
 
 func literalExpr(code string, pos int, literals []jsLiteral) (string, int, bool) {
-	value, next, ok := literalPrimary(code, pos, literals)
+	return literalExprDepth(code, pos, literals, 0)
+}
+
+func literalExprDepth(code string, pos int, literals []jsLiteral, depth int) (string, int, bool) {
+	value, next, ok := literalPrimaryDepth(code, pos, literals, depth)
 	if !ok {
 		return "", pos, false
 	}
@@ -738,7 +925,7 @@ func literalExpr(code string, pos int, literals []jsLiteral) (string, int, bool)
 		if plus >= len(code) || code[plus] != '+' {
 			return value, next, true
 		}
-		right, after, ok := literalPrimary(code, plus+1, literals)
+		right, after, ok := literalPrimaryDepth(code, plus+1, literals, depth)
 		if !ok {
 			return "", pos, false
 		}
@@ -748,12 +935,19 @@ func literalExpr(code string, pos int, literals []jsLiteral) (string, int, bool)
 }
 
 func literalPrimary(code string, pos int, literals []jsLiteral) (string, int, bool) {
+	return literalPrimaryDepth(code, pos, literals, 0)
+}
+
+func literalPrimaryDepth(code string, pos int, literals []jsLiteral, depth int) (string, int, bool) {
+	if depth > 100 {
+		return "", pos, false
+	}
 	pos = skipSpace(code, pos)
 	if pos >= len(code) {
 		return "", pos, false
 	}
 	if code[pos] == '(' {
-		value, next, ok := literalExpr(code, pos+1, literals)
+		value, next, ok := literalExprDepth(code, pos+1, literals, depth+1)
 		if !ok {
 			return "", pos, false
 		}
@@ -845,6 +1039,13 @@ func parseOptions(window string, literals []jsLiteral) map[string]optValue {
 }
 
 func parseObjectLiteral(s string, literals []jsLiteral) map[string]optValue {
+	return parseObjectLiteralDepth(s, literals, 0)
+}
+
+func parseObjectLiteralDepth(s string, literals []jsLiteral, depth int) map[string]optValue {
+	if depth > 100 {
+		return map[string]optValue{}
+	}
 	out := map[string]optValue{}
 	if !strings.HasPrefix(s, "{") {
 		return out
@@ -861,7 +1062,7 @@ func parseObjectLiteral(s string, literals []jsLiteral) map[string]optValue {
 		if strings.HasPrefix(entry, "...") {
 			rest := strings.TrimSpace(entry[3:])
 			if strings.HasPrefix(rest, "{") {
-				for k, v := range parseObjectLiteral(rest, literals) {
+				for k, v := range parseObjectLiteralDepth(rest, literals, depth+1) {
 					out[k] = v
 				}
 			} else {
@@ -894,6 +1095,14 @@ func parseObjectLiteral(s string, literals []jsLiteral) map[string]optValue {
 func optionKey(key string, literals []jsLiteral) (string, bool) {
 	if isIdent(key) {
 		return key, true
+	}
+	if strings.HasPrefix(key, "[") && strings.HasSuffix(key, "]") {
+		inner := key[1 : len(key)-1]
+		if v, next, ok := literalExpr(inner, 0, literals); ok &&
+			skipSpace(inner, next) == len(inner) {
+			return v, true
+		}
+		return "", false
 	}
 	if strings.HasPrefix(key, "\x01") {
 		if v, next, ok := literalPrimary(key, 0, literals); ok &&
@@ -1036,6 +1245,15 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		if seg == "" {
+			continue
+		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

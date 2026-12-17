@@ -42,7 +42,7 @@ var AuthzClaimNames = map[string]bool{
 	"tenant": true, "tenant_id": true, "tenantId": true,
 	"is_admin": true, "admin": true, "isAdmin": true,
 	"authorities": true, "access_level": true, "org_id": true,
-	"account_type": true,
+	"account_type": true, "user_role": true, "userRole": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -58,9 +58,16 @@ var IDClaimNames = map[string]bool{
 
 var sigRe = regexp.MustCompile(`^[A-Za-z0-9_-]+={0,2}$`)
 
+// maxSegment caps a JWT segment we will decode; a real
+// header/payload is far smaller (wave 43).
+const maxSegment = 256 << 10
+
 // b64URLDecode decodes one base64url JWT segment to a JSON object,
 // or reports false when it is not one.
 func b64URLDecode(segment string) (map[string]any, bool) {
+	if len(segment) > maxSegment {
+		return nil, false
+	}
 	padded := segment + strings.Repeat("=", (4-len(segment)%4)%4)
 	raw, err := base64.URLEncoding.DecodeString(padded)
 	if err != nil {
@@ -70,6 +77,11 @@ func b64URLDecode(segment string) (map[string]any, bool) {
 	dec.UseNumber()
 	var value map[string]any
 	if err := dec.Decode(&value); err != nil {
+		return nil, false
+	}
+	// Exactly one JSON object: trailing garbage or a
+	// second object is not a JWT segment (wave 43).
+	if len(bytes.TrimSpace(raw[dec.InputOffset():])) != 0 {
 		return nil, false
 	}
 	if value == nil {
@@ -131,10 +143,11 @@ func tokenCandidates(identity models.Identity) []string {
 		out = append(out, t)
 	}
 	for _, name := range []string{"token", "access_token", "accessToken", "jwt", "auth_token"} {
-		for cookieName, value := range identity.Cookies {
-			if !strings.EqualFold(cookieName, name) {
-				continue
-			}
+		// Case-variant duplicate names resolve in a
+		// fixed order (exact-case first), never by map
+		// iteration (wave 43).
+		for _, cookieName := range sortedNameVariants(identity.Cookies, name) {
+			value := identity.Cookies[cookieName]
 			value = strings.Trim(strings.TrimSpace(value), `"'`)
 			if fields := strings.Fields(value); len(fields) == 2 &&
 				strings.EqualFold(fields[0], "bearer") {
@@ -149,16 +162,29 @@ func tokenCandidates(identity models.Identity) []string {
 }
 
 func tokenFromHeaders(identity models.Identity) string {
-	for name, header := range identity.AuthHeaders {
-		if !strings.EqualFold(strings.TrimSpace(name), "authorization") {
-			continue
-		}
-		fields := strings.Fields(header)
+	for _, name := range sortedNameVariants(identity.AuthHeaders, "authorization") {
+		fields := strings.Fields(identity.AuthHeaders[name])
 		if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
 			return fields[1]
 		}
 	}
 	return ""
+}
+
+// sortedNameVariants returns the map keys that match name
+// case-insensitively (after trimming) in byte order
+// (capitalised spelling first), so duplicate spellings
+// resolve deterministically, never by map iteration
+// (wave 43).
+func sortedNameVariants(m map[string]string, name string) []string {
+	var out []string
+	for key := range m {
+		if strings.EqualFold(strings.TrimSpace(key), name) {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func TokenForIdentity(identity models.Identity) string {
@@ -187,11 +213,7 @@ func claimEntries(payload map[string]any, prefix string, depth int) []models.Cor
 			case map[string]any:
 				entries = append(entries, claimEntries(nested, dotted+".", depth+1)...)
 			case []any:
-				for _, item := range nested {
-					if obj, ok := item.(map[string]any); ok {
-						entries = append(entries, claimEntries(obj, dotted+".", depth+1)...)
-					}
-				}
+				entries = append(entries, arrayClaimEntries(nested, dotted+".", depth+1)...)
 			}
 		}
 	}
@@ -262,7 +284,7 @@ func InventoryForIdentity(identity models.Identity) *models.JwtClaimInventory {
 		}
 	}
 	return &models.JwtClaimInventory{
-		IdentityLabel: strings.TrimSpace(identity.Label),
+		IdentityLabel: normalizeLabel(identity.Label),
 		Claims:        entries,
 		AuthzClaims:   authz,
 		IDClaims:      ids,
@@ -370,8 +392,8 @@ func CompareInventories(inventories []models.JwtClaimInventory) InventoryCompari
 	sort.Strings(sharedAuthz)
 	noExpiry := []string{}
 	for _, inv := range inventories {
-		label := strings.TrimSpace(inv.IdentityLabel)
-		if !inv.HasExpiry && !containsStr(noExpiry, label) {
+		label := normalizeLabel(inv.IdentityLabel)
+		if label != "" && !inv.HasExpiry && !containsStr(noExpiry, label) {
 			noExpiry = append(noExpiry, label)
 		}
 	}
@@ -425,10 +447,28 @@ func sanitiseClaimName(name string) string {
 	lower := strings.ToLower(name)
 	if !claimNameRe.MatchString(name) || strings.Contains(name, "@") ||
 		len(name) > 32 || strings.Contains(lower, "secret") ||
-		strings.Contains(lower, "password") || strings.Contains(lower, "s3cr3t") {
+		strings.Contains(lower, "password") || strings.Contains(lower, "s3cr3t") ||
+		idShapedClaimName(name) {
 		return "{claim}"
 	}
 	return name
+}
+
+// idShapedClaimName reports whether a claim name is an
+// identifier value wearing a name's clothes: a long
+// all-hex string (ObjectId, dashless UUID) is recorded
+// folded, never verbatim (wave 43).
+func idShapedClaimName(name string) bool {
+	if len(name) < 16 {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' ||
+			r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 var algRe = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,32}$`)
@@ -449,4 +489,43 @@ func normaliseAlg(value any) string {
 		return strings.ToUpper(trimmed)
 	}
 	return "other"
+}
+
+// normalizeLabel folds an identity label to its first
+// field with controls blanked and zero-width characters
+// dropped, so padding spellings aggregate and a label
+// cannot inject report lines (wave 43, sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// arrayClaimEntries expands objects inside an array claim
+// (including array-in-array nesting, wave 43) under the
+// array claim's dotted prefix.
+func arrayClaimEntries(items []any, prefix string, depth int) []models.CoreProjectionPair {
+	entries := []models.CoreProjectionPair{}
+	if depth > 8 {
+		return entries
+	}
+	for _, item := range items {
+		switch typed := item.(type) {
+		case map[string]any:
+			entries = append(entries, claimEntries(typed, prefix, depth)...)
+		case []any:
+			entries = append(entries, arrayClaimEntries(typed, prefix, depth+1)...)
+		}
+	}
+	return entries
 }

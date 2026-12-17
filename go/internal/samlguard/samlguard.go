@@ -59,15 +59,7 @@ const (
 // maxBodyScan bounds bodies and parameter values scanned.
 const maxBodyScan = 256 * 1024
 
-var (
-	assertionRe = regexp.MustCompile(`(?is)<(?:[A-Za-z0-9_-]+:)?Assertion[\s>/]`)
-	// Exact element names only: NotSignature and friends do
-	// not sign anything (hardening 2026-12-16).
-	signatureRe    = regexp.MustCompile(`(?is)<(?:[A-Za-z0-9_-]+:)?Signature[\s>/]`)
-	signedInfoRe   = regexp.MustCompile(`(?is)<(?:[A-Za-z0-9_-]+:)?SignedInfo[\s>/]`)
-	entityDescRe   = regexp.MustCompile(`<(?:[A-Za-z0-9_-]+:)?Entit(?:y|ies)Descriptor[\s>/]`)
-	metadataPathRe = regexp.MustCompile(`(?i)/saml/metadata(?:[./;]|$)`)
-)
+var metadataPathRe = regexp.MustCompile(`(?i)/saml/metadata(?:[./;]|$)`)
 
 // Entry is one aggregated samlguard signal.
 type Entry struct {
@@ -119,7 +111,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, host string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -132,7 +124,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if host != "" {
 			g.hosts[host] = true
@@ -140,13 +132,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(browserURLSpelling(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		params := samlParamValues(page, ex.RequestBody)
-		host := strings.ToLower(page.Hostname())
+		host := canonicalHostPort("", page.Hostname())
 
 		for _, resp := range params["samlresponse"] {
 			if resp == "" {
@@ -157,16 +149,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictUndecodable, false, "")
 				continue
 			}
-			// Comments/CDATA quote markup; they do not carry it.
-			decoded = stripXMLInert(decoded)
-			assertions := len(assertionRe.FindAllString(decoded, -1))
-			signatures := len(signatureRe.FindAllString(decoded, -1))
+			// Comments/CDATA/attribute values/PIs quote
+			// markup; they do not carry it (wave 51).
+			counts := countXMLElements(decoded)
+			assertions := counts["Assertion"]
+			signatures := counts["Signature"]
 			switch {
 			case assertions > 1 && assertions > signatures:
 				// Wrapping shape: extra assertions beyond the
 				// signed count must not hide behind a signature.
 				add(ex, template, VerdictUnsignedAssertionShape, true, "")
-			case signatures > 0 || signedInfoRe.MatchString(decoded):
+			case signatures > 0 || counts["SignedInfo"] > 0:
 				add(ex, template, VerdictSignedAssertionShape, false, "")
 			case assertions > 0:
 				add(ex, template, VerdictUnsignedAssertionShape, true, "")
@@ -195,8 +188,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if len(body) > maxBodyScan {
 				body = body[:maxBodyScan]
 			}
+			counts := countXMLElements(body)
 			if metadataPathRe.MatchString(page.Path) ||
-				entityDescRe.MatchString(stripXMLInert(body)) {
+				counts["EntityDescriptor"]+counts["EntitiesDescriptor"] > 0 {
 				add(ex, template, VerdictMetadataServed, false, host)
 			}
 		}
@@ -278,39 +272,132 @@ func samlParamValues(page *url.URL, requestBody string) map[string][]string {
 			}
 		}
 	}
-	collect(page.Query())
+	// Query strings split on ';' in some stacks; form
+	// bodies do not (pinned behaviour, wave 51).
+	collect(parseParams(page.RawQuery, true))
 	body := requestBody
 	if len(body) > maxBodyScan {
 		body = body[:maxBodyScan]
 	}
-	if values, _ := url.ParseQuery(body); values != nil {
-		collect(values)
+	collect(parseParams(body, false))
+	return out
+}
+
+// parseParams parses a query/form string splitting on both
+// '&' and ';' (url.ParseQuery drops semicolon-separated
+// pairs whole, blinding the inventory to them — wave 51).
+// Malformed escapes keep their raw value.
+func parseParams(raw string, semicolon bool) url.Values {
+	out := url.Values{}
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || semicolon && r == ';'
+	}) {
+		if !semicolon && strings.Contains(pair, ";") {
+			// Not form encoding: the pair is skipped whole
+			// (pinned ParseQuery behaviour).
+			continue
+		}
+		name, value, _ := strings.Cut(pair, "=")
+		if unescaped, err := url.QueryUnescape(name); err == nil {
+			name = unescaped
+		}
+		if unescaped, err := url.QueryUnescape(value); err == nil {
+			value = unescaped
+		}
+		out[name] = append(out[name], value)
 	}
 	return out
 }
 
-// stripXMLInert removes XML comments and CDATA sections
-// (unterminated ones swallow the rest) so quoted markup
-// is not judged as carried markup.
-func stripXMLInert(s string) string {
-	for {
-		comment := strings.Index(s, "<!--")
-		cdata := strings.Index(s, "<![CDATA[")
-		start, open, close := -1, 0, ""
+// countXMLElements counts opening element local names in an
+// XML document, skipping comments, CDATA, processing
+// instructions, declarations and quoted attribute values —
+// markup quoted in any of those is not carried markup.
+func countXMLElements(s string) map[string]int {
+	counts := map[string]int{}
+	for i := 0; i < len(s); {
+		lt := strings.IndexByte(s[i:], '<')
+		if lt < 0 {
+			break
+		}
+		i += lt
+		rest := s[i:]
 		switch {
-		case comment >= 0 && (cdata < 0 || comment < cdata):
-			start, open, close = comment, 4, "-->"
-		case cdata >= 0:
-			start, open, close = cdata, 9, "]]>"
+		case strings.HasPrefix(rest, "<!--"):
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				return counts
+			}
+			i += 4 + end + 3
+		case strings.HasPrefix(rest, "<![CDATA["):
+			end := strings.Index(rest[9:], "]]>")
+			if end < 0 {
+				return counts
+			}
+			i += 9 + end + 3
+		case strings.HasPrefix(rest, "<?"):
+			end := strings.Index(rest[2:], "?>")
+			if end < 0 {
+				return counts
+			}
+			i += 2 + end + 2
+		case strings.HasPrefix(rest, "<!"):
+			end := strings.IndexByte(rest, '>')
+			if end < 0 {
+				return counts
+			}
+			i += end + 1
 		default:
-			return s
+			j := i + 1
+			closing := false
+			if j < len(s) && s[j] == '/' {
+				closing = true
+				j++
+			}
+			start := j
+			for j < len(s) && (s[j] >= 'a' && s[j] <= 'z' || s[j] >= 'A' && s[j] <= 'Z' ||
+				s[j] >= '0' && s[j] <= '9' || s[j] == '_' || s[j] == '-' || s[j] == '.' || s[j] == ':') {
+				j++
+			}
+			if j == start {
+				i++
+				continue
+			}
+			if !closing {
+				name := s[start:j]
+				if k := strings.LastIndexByte(name, ':'); k >= 0 {
+					name = name[k+1:]
+				}
+				// Known SAML names match case-insensitively
+				// (lenient parsers; prior regex behaviour).
+				for _, known := range []string{"Assertion", "Signature", "SignedInfo"} {
+					if strings.EqualFold(name, known) {
+						name = known
+						break
+					}
+				}
+				counts[name]++
+			}
+			// Skip the rest of the tag quote-aware.
+			var quote byte
+			for j < len(s) {
+				c := s[j]
+				if quote != 0 {
+					if c == quote {
+						quote = 0
+					}
+				} else if c == '"' || c == '\'' {
+					quote = c
+				} else if c == '>' {
+					j++
+					break
+				}
+				j++
+			}
+			i = j
 		}
-		end := strings.Index(s[start+open:], close)
-		if end < 0 {
-			return s[:start]
-		}
-		s = s[:start] + s[start+open+end+len(close):]
 	}
+	return counts
 }
 
 // decodeSAML base64-decodes a SAML parameter value,
@@ -376,47 +463,37 @@ func externalHost(relay, targetHost string) string {
 		(ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
 		ref = "//" + strings.ReplaceAll(ref[2:], "\\", "/")
 	}
-	parsed, err := url.Parse(ref)
+	parsed, err := url.Parse(decodePercentHost(ref))
 	if err != nil || parsed.Host == "" {
 		return ""
 	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
-	if strings.EqualFold(host, strings.TrimSuffix(targetHost, ".")) {
+	host := canonicalHostPort("", parsed.Hostname())
+	target := canonicalHostPort("", targetHost)
+	if host == target {
 		return ""
 	}
 	if len(host) > 253 {
 		return "(oversized host)"
 	}
-	return host
+	// A token-shaped label riding in the host is folded,
+	// never recorded verbatim.
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if models.IsTokenPathSegment(label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
 }
 
 func isLocalhost(host string) bool {
-	if host == "localhost" || host == "::1" ||
-		strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	// The whole 127/8 range is loopback.
-	parts := strings.Split(host, ".")
-	if len(parts) == 4 && parts[0] == "127" {
-		for _, part := range parts[1:] {
-			if part == "" || len(part) > 3 {
-				return false
-			}
-			for _, r := range part {
-				if r < '0' || r > '9' {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	return false
+	return isLoopbackHost(host)
 }
 
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(browserURLSpelling(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -425,9 +502,7 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if i := strings.Index(seg, ";"); i >= 0 {
-			seg = seg[:i]
-		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}

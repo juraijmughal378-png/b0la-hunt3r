@@ -109,7 +109,7 @@ func shapeOf(body string) pageShape {
 // template content and raw-text elements (script, style,
 // textarea, title, …), entity-decoded.
 func visibleText(body string) string {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	var out strings.Builder
 	templateDepth := 0
 	for i := 0; i < len(body); {
@@ -184,7 +184,15 @@ func visibleText(body string) string {
 			templateDepth++
 		}
 	}
-	return html.UnescapeString(out.String())
+	text := html.UnescapeString(out.String())
+	// NBSP and friends are word separators in a rendered
+	// listing ("Index\u00a0of", "Last\u00a0modified").
+	return strings.Map(func(r rune) rune {
+		if r == '\u00a0' || r == '\u2007' || r == '\u202f' {
+			return ' '
+		}
+		return r
+	}, text)
 }
 
 // Entry is one aggregated dirlisting signal.
@@ -227,7 +235,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, markers []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -240,7 +248,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		for _, m := range markers {
 			g.markers[m] = true
@@ -248,6 +258,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
+		if isJSONBody(ex) {
+			// A JSON payload quoting listing markup is
+			// data, not a served listing.
+			continue
+		}
 		body := ex.ResponseBody
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
@@ -279,10 +294,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		nginxParent := false
 		parentLink := false
 		for _, a := range shape.anchors {
-			if a.href == "../" && a.text == "../" {
+			href := canonicalHref(a.href)
+			if href == "../" && a.text == "../" {
 				nginxParent = true
 			}
-			if (a.href == "../" || a.href == ".." || a.href == "./" || a.href == ".") &&
+			if (href == "../" || href == ".." || href == "./" || href == ".") &&
 				strings.EqualFold(a.text, "Parent Directory") {
 				parentLink = true
 			}
@@ -324,23 +340,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // templateOf collapses ID-like path segments so the same
-// page groups together; matrix parameters are dropped.
+// page groups together; matrix parameters are dropped and
+// segment spellings canonicalise (percent-decoding,
+// backslash separators, dot segments).
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Path == "" {
+	u, err := parseBrowserURL(raw)
+	if err != nil {
 		return "/"
 	}
 	parts := []string{}
-	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == "" {
-			continue
-		}
-		if i := strings.Index(seg, ";"); i >= 0 {
-			seg = seg[:i]
-		}
-		if seg == "" {
-			continue
-		}
+	for _, seg := range canonicalSegments(u) {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
@@ -351,6 +360,68 @@ func templateOf(raw string) string {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// canonicalSegments splits a URL path the way servers
+// resolve it: percent-decoded, backslash as separator,
+// matrix parameters dropped, dot segments resolved.
+func canonicalSegments(parsed *url.URL) []string {
+	out := []string{}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if seg == "" {
+			continue
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		seg = strings.ReplaceAll(seg, "\\", "/")
+		for _, part := range strings.Split(seg, "/") {
+			if i := strings.Index(part, ";"); i >= 0 {
+				part = part[:i]
+			}
+			part = strings.TrimSpace(part)
+			if part == "" || part == "." {
+				continue
+			}
+			if part == ".." {
+				if len(out) > 0 {
+					out = out[:len(out)-1]
+				}
+				continue
+			}
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// canonicalHref percent-decodes an anchor href and folds
+// backslash separators, so ..%2f names the parent
+// directory it navigates to.
+func canonicalHref(href string) string {
+	href = strings.TrimSpace(href)
+	if decoded, err := url.PathUnescape(href); err == nil {
+		href = decoded
+	}
+	return strings.ReplaceAll(href, "\\", "/")
+}
+
+// isJSONBody reports whether a response is JSON data
+// rather than an HTML page: an explicit JSON content
+// type, or (with no HTML content type recorded) a body
+// that opens as a JSON object/array.
+func isJSONBody(ex models.Exchange) bool {
+	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
+		essence := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+		if essence == "application/json" || strings.HasSuffix(essence, "+json") {
+			return true
+		}
+		if strings.Contains(essence, "html") {
+			return false
+		}
+	}
+	trimmed := strings.TrimSpace(ex.ResponseBody)
+	return strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
 }
 
 func isIDShaped(seg string) bool {
@@ -397,4 +468,96 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and turning
+// controls into field breaks, so padded spellings of one
+// identity aggregate and a label cannot inject lines into
+// a rendered detail (wave-34 sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+			r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod takes the first field of a method,
+// upper-cases it and keeps token characters only. Digits
+// stay: GET2 is a different method from GET, not a padded
+// spelling of it.
+func normalizeMethod(method string) string {
+	fields := strings.Fields(method)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r - ('a' - 'A')
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
+			return r
+		}
+		return -1
+	}, fields[0])
+}
+
+// parseBrowserURL parses a recorded URL the way a browser
+// resolves it for the host: tab/newline bytes are stripped,
+// backslashes are slashes for http(s), and percent-encoded
+// host characters decode before resolution (Go's parser
+// rejects escapes in the host). The decoded host must be
+// plain host characters.
+func parseBrowserURL(raw string) (*url.URL, error) {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if i := strings.Index(clean, ":"); i > 0 {
+		scheme := strings.ToLower(clean[:i])
+		if scheme == "http" || scheme == "https" {
+			clean = scheme + strings.ReplaceAll(clean[i:], "\\", "/")
+		}
+	}
+	parsed, err := url.Parse(clean)
+	if err == nil {
+		return parsed, nil
+	}
+	i := strings.Index(clean, "://")
+	if i < 0 {
+		return nil, err
+	}
+	rest := clean[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return nil, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return nil, err
+		}
+	}
+	return url.Parse(clean[:i+3] + userinfo + decoded + suffix)
 }

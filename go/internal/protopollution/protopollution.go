@@ -173,7 +173,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(keys) == 0 {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := cleanMethod(ex.Method)
 		endpoint := endpointTemplate(ex.URL)
 		for _, key := range keys {
 			groupKey := method + "\x00" + endpoint + "\x00" + key
@@ -187,7 +187,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[groupKey] = agg
 			}
 			agg.entry.Hits++
-			agg.identities[ex.IdentityLabel] = true
+			if id := cleanIdentity(ex.IdentityLabel); id != "" {
+				agg.identities[id] = true
+			}
 			agg.statuses[ex.Status] = true
 			if ex.Status >= 200 && ex.Status < 300 {
 				agg.served = true
@@ -254,6 +256,13 @@ func onlyRefused(statuses []int) bool {
 // in one exchange's URL query string and request body, in
 // fixed order, each at most once however often it appears.
 func detectKeys(ex models.Exchange) []string {
+	// Keyword prefilter (wave 40): a pollution key can
+	// only arrive spelled literally, percent-encoded or
+	// unicode-escaped, so a recording with none of those
+	// shapes is never parsed or split, however huge.
+	if !mayCarryKey(ex.URL) && !mayCarryKey(ex.RequestBody) {
+		return nil
+	}
 	found := map[string]bool{}
 	if query := rawQuery(ex.URL); query != "" {
 		scanQuery(query, found)
@@ -266,6 +275,13 @@ func detectKeys(ex models.Exchange) []string {
 		}
 	}
 	return out
+}
+
+func mayCarryKey(s string) bool {
+	return strings.Contains(s, "proto") ||
+		strings.Contains(s, "constructor") ||
+		strings.Contains(s, "%") ||
+		strings.Contains(s, `\u`)
 }
 
 // rawQuery extracts the query string from a recorded URL,
@@ -471,13 +487,15 @@ func scanSegments(segments []string, parentLast string, found map[string]bool) {
 }
 
 // endpointTemplate renders scheme://host/path with
-// numeric and UUID path segments folded to {id}. The query
-// string, fragment and any userinfo are stripped, so no
-// value can land in an entry; scheme and host are
-// lowercased and a trailing slash is dropped so spellings
-// of one endpoint group together. A recording without a
-// host templates to its path alone, and a malformed URL
-// to "/".
+// numeric and UUID path segments folded to {id}. The
+// query string, fragment, matrix parameters and any
+// userinfo are stripped, so no value can land in an
+// entry; scheme and host are lower-cased, one trailing
+// host dot and a default port fold away so spellings of
+// one endpoint group together, while a non-default port
+// stays distinct (wave 40). A recording without a host
+// templates to its path alone, a scheme-relative one to
+// //host/path, and a malformed URL to "/".
 func endpointTemplate(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -485,19 +503,41 @@ func endpointTemplate(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		seg, _, _ = strings.Cut(seg, ";")
 		if seg == "" {
 			continue
 		}
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments,
+				cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = strings.ToLower(parsed.Scheme) + "://" +
-			strings.ToLower(parsed.Host) + endpoint
+		host := strings.TrimSuffix(
+			strings.ToLower(parsed.Hostname()), ".")
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]" // IPv6 literal
+		}
+		port := strings.TrimLeft(parsed.Port(), "0")
+		if parsed.Port() != "" && port == "" {
+			port = "0"
+		}
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme == "https" && port == "443" ||
+			scheme == "http" && port == "80" {
+			port = ""
+		}
+		if port != "" {
+			host += ":" + port
+		}
+		if scheme != "" {
+			endpoint = scheme + "://" + host + endpoint
+		} else {
+			endpoint = "//" + host + endpoint
+		}
 	}
 	return endpoint
 }
@@ -518,4 +558,42 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// cleanIdentity normalises an identity label for
+// aggregation and Detail: whitespace (including
+// newlines) collapses, so padding cannot split one
+// identity or inject a fake detail line.
+func cleanIdentity(label string) string {
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// cleanMethod normalises a recorded method: control
+// bytes vanish, whitespace collapses, upper case.
+func cleanMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
+}
+
+// cleanSegment percent-encodes control bytes in a path
+// segment so a decoded %0A cannot inject a detail line.
+func cleanSegment(seg string) string {
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c < 0x20 || c == 0x7f {
+			const hex = "0123456789ABCDEF"
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }

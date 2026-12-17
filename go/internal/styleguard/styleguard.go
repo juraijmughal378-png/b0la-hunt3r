@@ -58,13 +58,16 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	styleBlockRe = regexp.MustCompile(`(?is)<style\b[^>]*>(.*?)</style\s*>`)
-	styleAttrRe  = regexp.MustCompile(`(?is)\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	commentRe    = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	importRe     = regexp.MustCompile(
-		`(?is)@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)'|([^\s;)"']+))`)
-	urlRe        = regexp.MustCompile(`(?is)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\)`)
-	expressionRe = regexp.MustCompile(`(?is)\bexpression\s*\(`)
+	// References are string placeholders (\x01N\x02, see
+	// lexCSS) or unquoted text. url(/expression( are
+	// function tokens: the parenthesis must be immediate,
+	// so url ( and expression ( are inert shapes.
+	importRe = regexp.MustCompile(
+		`(?is)@import\s*(?:url\(\s*)?(?:\x01([0-9]+)\x02|([^\s;)"']+))`)
+	urlRe = regexp.MustCompile(
+		`(?is)(?:^|[^a-zA-Z0-9_-])url\(\s*(?:\x01([0-9]+)\x02|([^)]*))\)`)
+	expressionRe = regexp.MustCompile(
+		`(?is)(?:^|[^a-zA-Z0-9_-])expression\(`)
 )
 
 // Entry is one aggregated styleguard signal. Shapes
@@ -116,7 +119,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -129,7 +132,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -144,7 +147,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -155,32 +158,50 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if isServedCSS(ex, page) {
 			chunks = append(chunks, chunk{"served-css", body})
 		} else {
-			for _, m := range styleBlockRe.FindAllStringSubmatch(body, -1) {
-				chunks = append(chunks, chunk{"style-block", m[1]})
-			}
-			for _, m := range styleAttrRe.FindAllStringSubmatch(body, -1) {
-				chunks = append(chunks, chunk{"inline-style", firstGroup(m[1:3])})
+			// Only markup a browser acts on: style blocks
+			// and exact style attributes on real tags.
+			// Commented, templated, raw-text or quoted
+			// lookalikes (data-style, title text) are inert.
+			for _, tag := range scanTags(body) {
+				if tag.name == "style" {
+					chunks = append(chunks, chunk{"style-block", tag.content})
+				}
+				if value, ok := tag.attrs["style"]; ok && value != "" {
+					chunks = append(chunks, chunk{"inline-style", value})
+				}
 			}
 		}
 
 		for _, c := range chunks {
-			css := commentRe.ReplaceAllString(c.css, " ")
+			// Keyword prefilter before lexing: escape-only
+			// spellings still carry a backslash.
+			lower := strings.ToLower(c.css)
+			if !strings.Contains(lower, "import") &&
+				!strings.Contains(lower, "url") &&
+				!strings.Contains(lower, "expression") &&
+				!strings.Contains(c.css, "\\") {
+				continue
+			}
+			css, literals := lexCSS(c.css)
 
 			// @import first; remember its spans so the
 			// url() inside an import is not double-counted
 			// as a plain http url reference.
 			var importSpans [][2]int
 			for _, loc := range importRe.FindAllStringSubmatchIndex(css, -1) {
-				importSpans = append(importSpans, [2]int{loc[0], loc[1]})
-				ref := ""
-				for g := 1; g <= 3; g++ {
-					if loc[2*g] >= 0 {
-						ref = css[loc[2*g]:loc[2*g+1]]
-						break
-					}
+				// @importx is a different at-rule, not an import.
+				if at := loc[0] + len("@import"); at < len(css) &&
+					(css[at] == '-' || css[at] == '_' ||
+						css[at] >= 'a' && css[at] <= 'z' ||
+						css[at] >= 'A' && css[at] <= 'Z' ||
+						css[at] >= '0' && css[at] <= '9') {
+					continue
 				}
+				importSpans = append(importSpans, [2]int{loc[0], loc[1]})
+				ref := cssRef(literals, groupAt(css, loc, 1), groupAt(css, loc, 2))
 				ref = strings.TrimSpace(ref)
-				if ref == "" || strings.HasPrefix(strings.ToLower(ref), "data:") {
+				if ref == "" || strings.Contains(ref, "\x00") ||
+					strings.HasPrefix(strings.ToLower(ref), "data:") {
 					continue
 				}
 				resolved, cross, ok := classify(page, ref)
@@ -210,14 +231,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if insideSpans(loc[0], importSpans) {
 					continue
 				}
-				ref := ""
-				for g := 1; g <= 3; g++ {
-					if loc[2*g] >= 0 {
-						ref = css[loc[2*g]:loc[2*g+1]]
-						break
-					}
-				}
-				ref = strings.TrimSpace(ref)
+				ref := cssRef(literals, groupAt(css, loc, 1), groupAt(css, loc, 2))
+				ref = strings.TrimSpace(strings.NewReplacer(
+					"\t", "", "\r", "", "\n", "").Replace(ref))
 				if strings.HasPrefix(strings.ToLower(ref), "javascript:") {
 					add(ex, template, VerdictDangerousCSS, true,
 						c.context+":javascript-url")
@@ -290,31 +306,56 @@ func firstGroup(groups []string) string {
 // isLoopback reports whether host is a loopback name or
 // address, where browsers treat http as a secure context.
 func isLoopback(host string) bool {
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		host == "127.0.0.1" || host == "::1"
+	return isLoopbackHost(host)
+}
+
+func groupAt(css string, loc []int, group int) string {
+	if loc[2*group] < 0 {
+		return ""
+	}
+	return css[loc[2*group]:loc[2*group+1]]
 }
 
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
-	u, err := url.Parse(strings.TrimSpace(ref))
+	resolved, err := resolveRef(page, strings.TrimSpace(ref))
 	if err != nil {
 		return nil, false, false
 	}
-	resolved = page.ResolveReference(u)
 	if resolved.Scheme != "http" && resolved.Scheme != "https" {
 		return nil, false, false
 	}
 	if resolved.Host == "" {
 		return nil, false, false
 	}
-	cross = !strings.EqualFold(resolved.Host, page.Host)
+	// Cross-origin for presentation control is host/port:
+	// canonical host spellings and default ports fold.
+	cross = canonicalHost(resolved.Hostname()) != canonicalHost(page.Hostname()) ||
+		normalizedPortOf(resolved) != normalizedPortOf(page)
 	return resolved, cross, true
+}
+
+func normalizedPortOf(u *url.URL) string {
+	port := strings.TrimLeft(u.Port(), "0")
+	if u.Port() != "" && port == "" {
+		port = "0"
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		if port == "" || port == "443" {
+			return ""
+		}
+	case "http":
+		if port == "" || port == "80" {
+			return ""
+		}
+	}
+	return port
 }
 
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -326,6 +367,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

@@ -45,10 +45,13 @@ package historyguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -129,9 +132,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		lower := strings.ToLower(body)
-		if !strings.Contains(lower, "history") ||
-			!(strings.Contains(lower, "pushstate") ||
-				strings.Contains(lower, "replacestate")) {
+		// Keyword prefilter before lexing: fragments so
+		// escape/concat spellings still pass.
+		if !(strings.Contains(lower, "push") ||
+			strings.Contains(lower, "replace") ||
+			strings.Contains(lower, `\u`)) {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -140,7 +145,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -153,7 +158,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -185,37 +192,149 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 var (
-	historyCallRe = regexp.MustCompile(`(?:\bwindow\s*\.\s*)?\bhistory\s*\.\s*(pushState|replaceState)\s*\(`)
-	stateKeyRe    = regexp.MustCompile(`(?:["']([A-Za-z_$][\w$-]*)["']|\b([A-Za-z_$][\w$]*))\s*:`)
+	historyCallRe = regexp.MustCompile(
+		`(?:\b(window|self|globalThis|top|parent)\s*\.\s*history|\bhistory)` +
+			`\s*\.\s*(pushState|replaceState)\s*\(`)
+	stateKeyRe = regexp.MustCompile(
+		`(?:\x01([0-9]+)\x02|\[\s*\x01([0-9]+)\x02\s*\]|\b([A-Za-z_$][\w$]*))\s*:`)
+	shorthandKeyRe = regexp.MustCompile(
+		`[{,]\s*([A-Za-z_$][\w$]*)\s*[,}]`)
 	schemeRe      = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):`)
+	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	shadowRe      = regexp.MustCompile(
+		`\b(?:const|let|var|function|class)\s+history\b` +
+			`|\bimport\s+history\b|[(,]\s*history\s*[,)=]`)
+	aliasRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*` +
+			`(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?history\b`)
 )
 
-// scan inventories one body. add records one hit.
+// scan inventories one body: only executable JS (script
+// elements with a JS type and no src, inline handlers; a
+// non-HTML body is one script), comments/strings/prose
+// inert, literals as placeholders. add records one hit.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	for _, m := range historyCallRe.FindAllStringSubmatchIndex(body, -1) {
-		method := body[m[2]:m[3]]
-		args := splitTopLevel(callArgs(body, m[1]))
+	for _, snippet := range extractJS(body) {
+		lower := strings.ToLower(snippet)
+		if !(strings.Contains(lower, "push") ||
+			strings.Contains(lower, "replace") ||
+			strings.Contains(lower, `\u`)) {
+			continue
+		}
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, page, add)
+	}
+}
+
+func scanCode(code string, literals []string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	shadowed := shadowRe.MatchString(code)
+	type call struct {
+		start  int
+		method string
+		argsAt int
+	}
+	var calls []call
+	for _, m := range historyCallRe.FindAllStringSubmatchIndex(code, -1) {
+		if precededByMember(code, m[0]) {
+			continue
+		}
+		if shadowed && m[2] < 0 {
+			continue
+		}
+		calls = append(calls, call{m[0], code[m[4]:m[5]], m[1]})
+	}
+	// Aliases: const h = history; h.pushState(...) — only
+	// between declaration and any reassignment.
+	for _, am := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
+		name := code[am[2]:am[3]]
+		if name == "history" || (shadowed &&
+			!strings.Contains(code[am[0]:am[1]], ".")) {
+			continue
+		}
+		end := len(code)
+		if re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*=(?:[^=>]|$)`); true {
+			if loc := re.FindStringIndex(code[am[1]:]); loc != nil {
+				end = am[1] + loc[0]
+			}
+		}
+		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*\.\s*(pushState|replaceState)\s*\(`)
+		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
+			if m[0] < am[1] || m[0] >= end ||
+				precededByMember(code, m[0]) {
+				continue
+			}
+			calls = append(calls, call{m[0], code[m[2]:m[3]], m[1]})
+		}
+	}
+	sort.Slice(calls, func(i, j int) bool { return calls[i].start < calls[j].start })
+	for _, c := range calls {
+		args := splitTopLevel(callArgs(code, c.argsAt))
 		if len(args) > 0 {
 			seen := map[string]bool{}
-			for _, km := range stateKeyRe.FindAllStringSubmatch(args[0], -1) {
-				key := km[1]
-				if key == "" {
-					key = km[2]
-				}
+			note := func(key string) {
 				if cat := categorizeKey(key); cat != "" && !seen[cat] {
 					seen[cat] = true
 					add(VerdictSensitiveStateKey, false,
-						method+":state-key:"+cat)
+						c.method+":state-key:"+cat)
 				}
 			}
+			for _, km := range stateKeyRe.FindAllStringSubmatch(args[0], -1) {
+				switch {
+				case km[1] != "":
+					note(literalValue(literals, km[1]))
+				case km[2] != "":
+					note(literalValue(literals, km[2]))
+				default:
+					note(km[3])
+				}
+			}
+			for _, km := range shorthandKeyRe.FindAllStringSubmatch(args[0], -1) {
+				note(km[1])
+			}
 		}
-		verdict, loud, suffix := classifyCall(args, page)
-		add(verdict, loud, method+":"+suffix)
+		verdict, loud, suffix := classifyCallLexed(args, literals, page)
+		add(verdict, loud, c.method+":"+suffix)
 	}
+}
+
+// precededByMember reports whether the match at start is
+// a member of some other object (foo.history,
+// $history) rather than the global it spells.
+func precededByMember(code string, start int) bool {
+	for start > 0 && (code[start-1] == ' ' || code[start-1] == '\t') {
+		start--
+	}
+	if start == 0 {
+		return false
+	}
+	c := code[start-1]
+	return c == '.' || c == '$' || c == '_' ||
+		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+		('0' <= c && c <= '9') || c >= 0x80
 }
 
 // classifyCall judges the URL argument (third) of one
 // history call. The returned suffix completes the shape.
+func classifyCallLexed(args []string, literals []string, page *url.URL) (string, bool, string) {
+	if len(args) < 3 {
+		return VerdictNoURL, false, "no-url"
+	}
+	raw := strings.TrimSpace(args[2])
+	if raw == "null" || raw == "undefined" {
+		return VerdictNoURL, false, "no-url"
+	}
+	literal, ok := literalConcat(raw, literals)
+	if !ok {
+		return VerdictDynamicURL, false, "dynamic-url"
+	}
+	return classifyURL(literal, page)
+}
+
+// classifyCall is the unlexed direct form (quoted
+// literal third argument), kept for coverage callers.
 func classifyCall(args []string, page *url.URL) (string, bool, string) {
 	if len(args) < 3 {
 		return VerdictNoURL, false, "no-url"
@@ -231,21 +350,64 @@ func classifyCall(args []string, page *url.URL) (string, bool, string) {
 	return classifyURL(literal, page)
 }
 
+// literalConcat resolves a placeholder literal or a
+// concatenation of literals (parentheses allowed); any
+// other expression is dynamic. Unterminated literals
+// (marked with a trailing NUL by the lexer) never pose
+// as a valid argument.
+func literalConcat(raw string, literals []string) (string, bool) {
+	rest := placeholderRe.ReplaceAllString(raw, "\x03")
+	rest = strings.Map(func(r rune) rune {
+		if r == '+' || r == '(' || r == ')' || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, rest)
+	if rest != strings.Repeat("\x03", len(placeholderRe.FindAllString(raw, -1))) ||
+		rest == "" {
+		return "", false
+	}
+	var b strings.Builder
+	for _, m := range placeholderRe.FindAllStringSubmatch(raw, -1) {
+		v := literalValue(literals, m[1])
+		if strings.HasSuffix(v, "\x00") {
+			return "", false
+		}
+		b.WriteString(v)
+	}
+	return b.String(), true
+}
+
 // classifyURL judges one literal URL argument against
-// the page origin.
+// the page origin, WHATWG-style: tabs/newlines vanish,
+// backslashes read as slashes on special schemes, and a
+// special scheme spelled without slashes resolves
+// against the page scheme (same scheme = relative path,
+// different special scheme = that host).
 func classifyURL(literal string, page *url.URL) (string, bool, string) {
-	trimmed := strings.TrimLeft(literal, " \t\r\n\x00")
+	trimmed := strings.Trim(literal, " \t\r\n\x00")
+	trimmed = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(trimmed)
 	if trimmed == "" {
-		// Empty string keeps the current URL.
 		return VerdictSameOriginURL, false, "same-origin:empty"
 	}
 	if m := schemeRe.FindStringSubmatch(trimmed); m != nil {
 		scheme := strings.ToLower(m[1])
+		rest := trimmed[len(m[0]):]
 		switch scheme {
 		case "javascript":
 			return VerdictJavascriptURL, true, "javascript-url"
 		case "http", "https":
-			u, err := url.Parse(trimmed)
+			rest = strings.ReplaceAll(rest, `\`, "/")
+			if !strings.HasPrefix(rest, "//") {
+				if strings.EqualFold(scheme, page.Scheme) {
+					// https:path on an https page is a
+					// relative path, not a host.
+					return VerdictSameOriginURL, false, "same-origin:relative"
+				}
+				// http:host on an https page names the host.
+				rest = "//" + strings.TrimLeft(rest, "/")
+			}
+			u, err := url.Parse(scheme + ":" + rest)
 			if err != nil || u.Host == "" {
 				return VerdictDynamicURL, false, "dynamic-url"
 			}
@@ -257,8 +419,6 @@ func classifyURL(literal string, page *url.URL) (string, bool, string) {
 			return VerdictForeignSchemeURL, true, "foreign-scheme-url"
 		}
 	}
-	// Protocol-relative, including the backslash forms
-	// browsers normalise to "//" on special schemes.
 	normalized := strings.ReplaceAll(trimmed, `\`, "/")
 	if strings.HasPrefix(normalized, "//") {
 		u, err := url.Parse(normalized)
@@ -274,15 +434,94 @@ func classifyURL(literal string, page *url.URL) (string, bool, string) {
 	return VerdictSameOriginURL, false, "same-origin:relative"
 }
 
-// sameOrigin compares scheme, host and effective port.
+// sameOrigin compares scheme, canonical host and
+// effective port. Loopback spellings (localhost, 127/8
+// in any WHATWG form, ::1) are one origin family for
+// this judgement, as browsers treat them alike here.
 func sameOrigin(u, page *url.URL) bool {
 	return strings.EqualFold(u.Scheme, page.Scheme) &&
-		strings.EqualFold(u.Hostname(), page.Hostname()) &&
+		canonicalHost(u.Hostname()) == canonicalHost(page.Hostname()) &&
 		effectivePort(u) == effectivePort(page)
+}
+
+func canonicalHost(host string) string {
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return "localhost"
+		}
+		return ip.String()
+	}
+	if v4, ok := whatwgIPv4(host); ok {
+		if strings.HasPrefix(v4, "127.") {
+			return "localhost"
+		}
+		return v4
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "localhost"
+	}
+	return host
+}
+
+func whatwgIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		v, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = v
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	addr := last
+	for i := 0; i < len(nums)-1; i++ {
+		addr += nums[i] << (8 * (3 - i))
+	}
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base := 10
+	digits := part
+	if len(part) >= 2 && (part[:2] == "0x" || part[:2] == "0X") {
+		base, digits = 16, part[2:]
+	} else if len(part) >= 2 && part[0] == '0' {
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			return strconv.Itoa(n)
+		}
 		return p
 	}
 	if strings.EqualFold(u.Scheme, "https") {
@@ -292,46 +531,94 @@ func effectivePort(u *url.URL) string {
 }
 
 // categorizeKey maps a state-object key to a sensitive
-// category, or "" for ordinary keys. Only the category
-// is ever recorded, never the key or its value.
+// category by whole word parts (camel/snake/kebab), so
+// secretary/tokenizer/passwordless stay quiet while
+// sessionId/access_token count. Only the category is
+// ever recorded, never the key or its value.
 func categorizeKey(key string) string {
-	lower := strings.ToLower(key)
-	compact := strings.NewReplacer("-", "", "_", "").Replace(lower)
+	parts := keyParts(key)
+	has := func(words ...string) bool {
+		for _, p := range parts {
+			for _, w := range words {
+				if p == w {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	switch {
-	case strings.Contains(lower, "password") ||
-		strings.Contains(lower, "passwd"):
+	case has("password", "passwd", "pwd"):
 		return "password"
-	case strings.Contains(compact, "apikey"):
+	case has("apikey") || hasAdjacent(parts, "api", "key"):
 		return "api-key"
-	case strings.Contains(lower, "credential"):
+	case has("credential", "credentials"):
 		return "credential"
-	case strings.Contains(lower, "token"):
+	case has("token"):
 		return "token"
-	case strings.Contains(lower, "secret"):
+	case has("secret"):
 		return "secret"
-	case strings.Contains(lower, "session"):
+	case has("session"):
 		return "session"
-	case strings.Contains(lower, "csrf"):
+	case has("csrf"):
 		return "csrf"
-	case strings.Contains(lower, "authorization") ||
-		lower == "auth" || strings.HasPrefix(lower, "auth_") ||
-		strings.HasPrefix(lower, "auth-"):
+	case has("authorization", "auth"):
 		return "auth"
-	case lower == "otp" || strings.HasPrefix(lower, "otp_") ||
-		strings.HasSuffix(lower, "_otp"):
+	case has("otp"):
 		return "otp"
 	}
 	return ""
 }
 
+func hasAdjacent(parts []string, a, b string) bool {
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == a && parts[i+1] == b {
+			return true
+		}
+	}
+	return false
+}
+
+// keyParts splits a key on separators and camel humps,
+// lower-cased, digit suffixes dropped (token2 -> token).
+func keyParts(key string) []string {
+	var parts []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			parts = append(parts, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	runes := []rune(key)
+	for i, r := range runes {
+		switch {
+		case r == '_' || r == '-' || r == ' ' || r == '.':
+			flush()
+		case unicode.IsDigit(r):
+			flush()
+		case unicode.IsUpper(r) && len(cur) > 0 &&
+			(unicode.IsLower(runes[i-1]) ||
+				(i+1 < len(runes) && unicode.IsLower(runes[i+1]))):
+			flush()
+			cur = append(cur, r)
+		default:
+			cur = append(cur, r)
+		}
+	}
+	flush()
+	return parts
+}
+
 // callArgs returns the argument text of a call whose
-// opening parenthesis ends at start, honouring quotes
-// and nesting; unterminated calls run to the body end.
-func callArgs(body string, start int) string {
+// opening parenthesis ends at start (lexed code:
+// literals are placeholders, so nesting is all that
+// matters); unterminated calls run to the end.
+func callArgs(code string, start int) string {
 	depth := 1
 	var quote byte
-	for i := start; i < len(body); i++ {
-		c := body[i]
+	for i := start; i < len(code); i++ {
+		c := code[i]
 		if quote != 0 {
 			if c == '\\' {
 				i++
@@ -350,15 +637,15 @@ func callArgs(body string, start int) string {
 		case ')', ']', '}':
 			depth--
 			if depth == 0 {
-				return body[start:i]
+				return code[start:i]
 			}
 		}
 	}
-	return body[start:]
+	return code[start:]
 }
 
 // splitTopLevel splits an argument list on commas that
-// are not nested or quoted.
+// are not nested (lexed code has no quoted commas).
 func splitTopLevel(args string) []string {
 	if strings.TrimSpace(args) == "" {
 		return nil
@@ -396,8 +683,8 @@ func splitTopLevel(args string) []string {
 	return append(parts, args[start:])
 }
 
-// stringLiteral extracts a plain quoted literal; a
-// template literal with an interpolation is dynamic.
+// stringLiteral is kept for direct-call coverage: a
+// plain quoted literal, template interpolation dynamic.
 func stringLiteral(raw string) (string, bool) {
 	if len(raw) < 2 {
 		return "", false
@@ -416,8 +703,38 @@ func stringLiteral(raw string) (string, bool) {
 	return inner, true
 }
 
-// templateOf collapses ID-like path segments so the same
-// page groups together; matrix parameters are dropped.
+// normalizeLabel folds an identity label for aggregation:
+// controls break fields (first field wins), zero-width
+// and bidi format characters drop, empty stays empty.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 func templateOf(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Path == "" {
@@ -431,6 +748,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

@@ -31,7 +31,7 @@ var rawTextElements = map[string]bool{
 // scanTags calls fn for every start tag outside comments
 // and template content, in document order.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -163,7 +163,7 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 			s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := asciiLower(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -208,4 +208,20 @@ func isHTMLSpace(c byte) bool {
 func isASCIIAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 		c >= '0' && c <= '9'
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices into the original stay valid on
+// unicode input (strings.ToLower can change byte length:
+// the Kelvin sign shrinks, dotted capital I grows, and
+// offsets taken from the lowered copy then slice the
+// original out of range).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

@@ -84,6 +84,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -151,8 +152,13 @@ var providerPatterns = []patternDef{
 // opaque value, in JSON, form or query spelling. The
 // value is captured only to hash and placeholder-check
 // it; it is never retained.
+// A version suffix (api_key_v2) or array index
+// (api_key[0]=) still names the secret; an identifier
+// suffix (api_key_id, access_token_expiry) does not and
+// stays quiet. Values may carry symbols — real secrets
+// do — but not quotes, whitespace or form delimiters.
 var labelledRe = regexp.MustCompile(
-	`(?i)(?:api[_-]?keys?|apikey|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|refresh[_-]?token|webhook[_-]?secret|signing[_-]?key|shared[_-]?secret)["']?\s*[:=]\s*(?:\[\s*)?["']?([A-Za-z0-9][A-Za-z0-9._\-+/=]{15,})`)
+	`(?i)(?:api[_-]?keys?|apikey|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|refresh[_-]?token|webhook[_-]?secret|signing[_-]?key|shared[_-]?secret)(?:[_-]?v\d+)?(?:\[\d*\])?["']?\s*[:=]\s*(?:\[\s*)?["']?([A-Za-z0-9!#$%^*~][A-Za-z0-9._\-+/=!#$%^*~@]{15,})`)
 
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -251,6 +257,11 @@ type occurrence struct {
 	pattern  string
 	location string
 	hash     [sha256.Size]byte
+	// comparable is false when the match carries no
+	// value material to compare ownership by (a PEM
+	// header with no key body): such occurrences are
+	// inventoried but never prove who sent what.
+	comparable bool
 }
 
 // Analyze inventories key-shaped values in recorded
@@ -266,12 +277,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, occ := range scan(ex.URL, LocationRequestURL) {
 			occ.exchange = i
 			occs = append(occs, occ)
-			addIdentity(senders, occ.hash, normaliseIdentity(ex.IdentityLabel))
+			if occ.comparable {
+				addIdentity(senders, occ.hash, normaliseIdentity(ex.IdentityLabel))
+			}
 		}
 		for _, occ := range scan(ex.RequestBody, LocationRequestBody) {
 			occ.exchange = i
 			occs = append(occs, occ)
-			addIdentity(senders, occ.hash, normaliseIdentity(ex.IdentityLabel))
+			if occ.comparable {
+				addIdentity(senders, occ.hash, normaliseIdentity(ex.IdentityLabel))
+			}
 		}
 		location := LocationResponseBody
 		if ex.Status >= 400 {
@@ -280,7 +295,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, occ := range scan(ex.ResponseBody, location) {
 			occ.exchange = i
 			occs = append(occs, occ)
-			if ex.Status >= 200 && ex.Status < 300 {
+			if occ.comparable && ex.Status >= 200 && ex.Status < 300 {
 				addIdentity(servedTo, occ.hash, normaliseIdentity(ex.IdentityLabel))
 			}
 		}
@@ -296,16 +311,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, occ := range occs {
 		ex := exchanges[occ.exchange]
 		verdict := classify(ex, occ, senders[occ.hash], servedTo[occ.hash])
-		method := ""
-		if fields := strings.Fields(ex.Method); len(fields) > 0 {
-			method = strings.ToUpper(fields[0])
-		}
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		method := normaliseMethod(ex.Method)
 		endpoint := endpointTemplate(ex.URL)
 		key := strings.Join([]string{method, endpoint, verdict, occ.pattern, occ.location}, "\x00")
 		agg, ok := groups[key]
@@ -323,7 +329,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.seenIn[occ.exchange] = true
 			agg.entry.Hits++
 		}
-		if label := normaliseIdentity(ex.IdentityLabel); label != "" && len(scan(label, LocationRequestBody)) == 0 {
+		if label := normaliseIdentity(ex.IdentityLabel); label != "" && !carriesKeyShape(label) {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
@@ -459,7 +465,26 @@ func scan(text, location string) []occurrence {
 			return
 		}
 		seen[key] = true
-		out = append(out, occurrence{pattern: pattern, location: location, hash: hash})
+		comparable := true
+		if pattern == PatternPrivateKeyPEM {
+			// Ownership compares key material, not the
+			// header line every private key shares.
+			material := value
+			if i := strings.Index(material, "-----"); i >= 0 {
+				if j := strings.Index(material[i+5:], "-----"); j >= 0 {
+					material = material[i+5+j+5:]
+				}
+			}
+			alnum := 0
+			for _, r := range material {
+				if unicode.IsLetter(r) || unicode.IsDigit(r) {
+					alnum++
+				}
+			}
+			comparable = alnum >= 16
+		}
+		out = append(out, occurrence{pattern: pattern, location: location,
+			hash: hash, comparable: comparable})
 	}
 	providerHashes := map[[sha256.Size]byte]bool{}
 	for _, def := range providerPatterns {
@@ -487,7 +512,7 @@ func scan(text, location string) []occurrence {
 		return out
 	}
 	for _, m := range labelledRe.FindAllStringSubmatch(text, -1) {
-		value := strings.TrimRight(m[1], ".,;")
+		value := strings.TrimRight(m[1], ".,;!")
 		if isPlaceholder(value) || isJWTShaped(value) {
 			continue
 		}
@@ -515,11 +540,39 @@ func isPlaceholder(value string) bool {
 			}
 			continue
 		}
-		if strings.Contains(lowered, fragment) {
+		// A fragment buried inside an otherwise random
+		// value (alphanumerics on both sides) is part of
+		// the credential, not documentation: only a
+		// prefix, suffix or delimiter-bounded fragment
+		// marks a placeholder.
+		if strings.HasPrefix(lowered, fragment) ||
+			strings.HasSuffix(lowered, fragment) {
 			return true
+		}
+		for start := 0; ; {
+			i := strings.Index(lowered[start:], fragment)
+			if i < 0 {
+				break
+			}
+			i += start
+			before := i == 0 || !isAlnumByte(lowered[i-1])
+			// A delimiter-terminated fragment (your-,
+			// your_) is a whole word wherever it starts
+			// at a delimiter: insert-your-key-here.
+			after := !isAlnumByte(fragment[len(fragment)-1]) ||
+				i+len(fragment) >= len(lowered) ||
+				!isAlnumByte(lowered[i+len(fragment)])
+			if before && after {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
+}
+
+func isAlnumByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 // isJWTShaped keeps labelled JWTs out: token shape is
@@ -554,9 +607,16 @@ func endpointTemplate(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range canonicalSegments(parsed) {
-		if segmentCarriesKey(seg) || gluedKey(seg) {
+		if len(segments) >= 24 {
+			// Bound the template: a path with thousands
+			// of segments must not print unbounded.
+			segments = append(segments, "{id}")
+			break
+		}
+		if segmentCarriesKey(seg) {
 			segments = append(segments, "{redacted}")
-		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg) {
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			shortIDSegment(seg) || len(seg) > 48 || longAlphaSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -569,7 +629,8 @@ func endpointTemplate(rawURL string) string {
 			scheme = "https"
 		}
 		host := strings.ToLower(parsed.Host)
-		if len(scan(host, LocationRequestURL)) > 0 || gluedKey(host) || strings.HasPrefix(host, "akia") || strings.HasPrefix(host, "asia") {
+		if len(host) > 253 || carriesKeyShape(host) ||
+			strings.HasPrefix(host, "akia") || strings.HasPrefix(host, "asia") {
 			host = "{redacted}"
 		} else {
 			if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
@@ -585,16 +646,54 @@ func endpointTemplate(rawURL string) string {
 }
 
 // segmentCarriesKey reports whether one path segment
-// contains a key-shaped value, as recorded or after one
-// percent-decoding pass.
+// contains a key-shaped value. Segments arrive
+// lowercased by canonicalisation, so the check is
+// case-insensitive shape matching, not the
+// case-sensitive provider patterns: an exact AWS or
+// Google key as a whole segment lowercases to a shape
+// the provider regexes miss, and must still redact.
 func segmentCarriesKey(seg string) bool {
-	if len(scan(seg, LocationRequestURL)) > 0 {
+	return carriesKeyShape(seg)
+}
+
+// loweredKeyShapeRe matches provider shapes in
+// lowercased text with no word boundaries, so glued
+// and exact-segment spellings both count. It is a
+// redaction check only, never a detection pattern.
+var loweredKeyShapeRe = regexp.MustCompile(
+	`(?:akia|asia)[0-9a-z]{16}` +
+		`|gh[pousr]_[a-z0-9]{36,}` +
+		`|github_pat_[a-z0-9_]{22,}` +
+		`|(?:glpat|glrt)-[a-z0-9_-]{20,}` +
+		`|(?:xox[baprs]|xapp|xoxe)-[a-z0-9-]{10,}` +
+		`|(?:[rs]k_live|whsec)_[a-z0-9]{16,}` +
+		`|aiza[0-9a-z_-]{35}` +
+		`|sk-(?:proj-)?[a-z0-9_-]{20,}` +
+		`|private[-_ ]key`)
+
+// carriesKeyShape reports whether text contains a
+// key-shaped value in any case, glued or standalone,
+// as recorded or after escape decoding. Used wherever
+// a recorded string might be printed (endpoint
+// segment, host, identity label).
+func carriesKeyShape(text string) bool {
+	if len(scan(text, LocationRequestBody)) > 0 {
 		return true
 	}
-	if decoded, err := url.PathUnescape(seg); err == nil && decoded != seg {
-		return len(scan(decoded, LocationRequestURL)) > 0
+	lowered := strings.ToLower(decodeVariants(text))
+	return loweredKeyShapeRe.MatchString(lowered)
+}
+
+func longAlphaSegment(seg string) bool {
+	if len(seg) < 24 {
+		return false
 	}
-	return false
+	for _, r := range seg {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -615,24 +714,171 @@ func sortedStatuses(set map[int]bool) []int {
 	return out
 }
 
+// normaliseIdentity folds an identity label to its
+// first token, lowercased, cut at the first character
+// that cannot appear in a label (control, comma,
+// brackets, bidi marks) and capped, so case/padding/
+// junk variants aggregate as one identity and nothing
+// injects into a detail line. Labels print lowercased.
 func normaliseIdentity(label string) string {
 	fields := strings.Fields(label)
 	if len(fields) == 0 {
 		return ""
 	}
-	return fields[0]
+	token := fields[0]
+	cut := len(token)
+	for i, r := range token {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			r == '.' || r == '_' || r == '-' || r == '@' || r == '+') {
+			cut = i
+			break
+		}
+	}
+	token = strings.ToLower(token[:cut])
+	if len(token) > 64 {
+		token = token[:64]
+	}
+	return token
 }
 
+// normaliseMethod folds a method to the leading
+// letter/hyphen run of its first token, uppercased and
+// capped: padded/case variants aggregate, and control
+// junk after the verb neither splits the group nor
+// injects into a detail line.
+func normaliseMethod(method string) string {
+	fields := strings.Fields(method)
+	if len(fields) == 0 {
+		return ""
+	}
+	token := fields[0]
+	cut := len(token)
+	for i, r := range token {
+		if !(unicode.IsLetter(r) || r == '-') {
+			cut = i
+			break
+		}
+	}
+	token = strings.ToUpper(token[:cut])
+	if len(token) > 32 {
+		token = token[:32]
+	}
+	return token
+}
+
+var (
+	htmlNumericRe = regexp.MustCompile(`&#(x[0-9a-fA-F]+|[0-9]+);`)
+	concatRe      = regexp.MustCompile("[\"'`]\\s*\\+\\s*[\"'`]")
+)
+
+// decodeVariants decodes the escape spellings a JSON,
+// URL or HTML parser decodes before use — percent,
+// unicode and hex escapes, HTML entities, simple backslash
+// escapes — for any character, not only underscore,
+// plus split/concatenated string joins and zero-width
+// insertions. Scan-time only; decoded text is never
+// printed. Two rounds catch double encoding.
 func decodeVariants(text string) string {
 	out := text
-	for _, pair := range [][2]string{
-		{`\u005f`, "_"}, {`\u005F`, "_"},
-		{"&quot;", `"`}, {"&#34;", `"`}, {"&apos;", "'"},
-		{"%5f", "_"}, {"%5F", "_"},
-	} {
-		out = strings.ReplaceAll(out, pair[0], pair[1])
+	for round := 0; round < 2; round++ {
+		out = percentDecodeASCII(out)
+		out = htmlNumericRe.ReplaceAllStringFunc(out, func(m string) string {
+			body := m[2 : len(m)-1]
+			n, err := strconv.ParseInt(strings.TrimPrefix(body, "x"), 16, 32)
+			if !strings.HasPrefix(body, "x") {
+				n, err = strconv.ParseInt(body, 10, 32)
+			}
+			if err != nil || n < 0x20 || n > 0x7e {
+				return m
+			}
+			return string(rune(n))
+		})
+		for _, pair := range [][2]string{
+			{"&quot;", `"`}, {"&apos;", "'"},
+			{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"},
+		} {
+			out = strings.ReplaceAll(out, pair[0], pair[1])
+		}
+		out = backslashDecode(out)
 	}
+	out = concatRe.ReplaceAllString(out, "")
+	out = strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\ufeff', '\u00ad':
+			return -1
+		}
+		return r
+	}, out)
 	return out
+}
+
+func percentDecodeASCII(text string) string {
+	if !strings.Contains(text, "%") {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] == '%' && i+2 < len(text) {
+			if n, err := strconv.ParseUint(text[i+1:i+3], 16, 8); err == nil &&
+				(n == '\t' || n == '\n' || n == '\r' || (n >= 0x20 && n <= 0x7e)) {
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(text[i])
+	}
+	return b.String()
+}
+
+func backslashDecode(text string) string {
+	if !strings.Contains(text, "\\") {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] != 0x5c || i+1 >= len(text) {
+			b.WriteByte(text[i])
+			i++
+			continue
+		}
+		rest := text[i+1:]
+		switch {
+		case rest[0] == 'u' && len(rest) >= 5:
+			if n, err := strconv.ParseUint(rest[1:5], 16, 32); err == nil && n <= 0x7e {
+				b.WriteByte(byte(n))
+				i += 6
+				continue
+			}
+		case rest[0] == 'x' && len(rest) >= 3:
+			if n, err := strconv.ParseUint(rest[1:3], 16, 8); err == nil && n <= 0x7e {
+				b.WriteByte(byte(n))
+				i += 4
+				continue
+			}
+		case rest[0] == 'n':
+			b.WriteByte('\n')
+			i += 2
+			continue
+		case rest[0] == 'r':
+			b.WriteByte('\r')
+			i += 2
+			continue
+		case rest[0] == 't':
+			b.WriteByte('\t')
+			i += 2
+			continue
+		case rest[0] == '/' || rest[0] == '"' || rest[0] == 0x27 || rest[0] == 0x5c:
+			b.WriteByte(rest[0])
+			i += 2
+			continue
+		}
+		b.WriteByte(text[i])
+		i++
+	}
+	return b.String()
 }
 
 func canonicalSegments(parsed *url.URL) []string {
@@ -647,6 +893,12 @@ func canonicalSegments(parsed *url.URL) []string {
 		for _, part := range strings.Split(seg, "/") {
 			if i := strings.Index(part, ";"); i >= 0 {
 				part = part[:i]
+			}
+			if cut := strings.IndexFunc(part, func(r rune) bool {
+				return unicode.IsControl(r) || unicode.IsSpace(r) ||
+					unicode.Is(unicode.Cf, r)
+			}); cut >= 0 {
+				part = part[:cut]
 			}
 			part = strings.ToLower(strings.TrimSpace(part))
 			if part == "" || part == "." {
@@ -687,14 +939,4 @@ func shortIDSegment(seg string) bool {
 		}
 	}
 	return hex || (hasLetter && len(seg) >= 5)
-}
-
-func gluedKey(seg string) bool {
-	lower := strings.ToLower(seg)
-	for _, prefix := range []string{"akia", "asia", "ghp_", "github_pat_", "glpat-", "xox", "sk_live_", "rk_live_", "aiza", "sk-"} {
-		if i := strings.Index(lower, prefix); i > 0 && len(seg)-i >= 16 {
-			return true
-		}
-	}
-	return false
 }

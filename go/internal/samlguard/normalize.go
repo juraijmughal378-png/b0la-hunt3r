@@ -1,0 +1,217 @@
+package samlguard
+
+// Shared normalisation helpers (wave 51, sibling pattern):
+// identity/method padding must not split aggregation or
+// inject detail lines, browser URL spellings must not drop
+// an exchange, and host spellings of one authority must
+// group together.
+
+import (
+	"net"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// normalizeLabel folds identity padding: controls become
+// field breaks, zero-width characters drop, first field
+// wins.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod drops whitespace/control/zero-width
+// characters anywhere in the method and upper-cases it, so
+// "P OST" aggregates with "POST" while "GET2" stays itself.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it before Go parses it: tab/newline
+// characters are stripped, backslashes are separators for
+// http(s), and a percent-encoded host is decoded (Go's
+// parser rejects escapes there outright, which would drop
+// the exchange entirely).
+func browserURLSpelling(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "http:\\\\") || strings.HasPrefix(lower, "https:\\\\") {
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	}
+	return decodePercentHost(raw)
+}
+
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+}
+
+// parseAton parses an inet_aton IPv4 spelling (127.1,
+// 2130706433, 0x7f000001, 0177.0.0.1) to its 32-bit value.
+func parseAton(host string) (uint32, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		base := 10
+		digits := part
+		switch {
+		case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base, digits = 8, part[1:]
+		}
+		v, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return 0, false
+		}
+		vals[i] = v
+	}
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+	}
+	last := vals[len(vals)-1]
+	limit := uint64(1) << (8 * (4 - len(vals) + 1))
+	if last >= limit {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(last)
+	return addr, true
+}
+
+// isLoopbackHost reports whether a hostname (no port, no
+// brackets) names loopback in any spelling browsers accept:
+// localhost, *.localhost, 127/8 in dotted or inet_aton form,
+// ::1 and IPv4-mapped loopback.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if addr, ok := parseAton(host); ok {
+		return addr>>24 == 127
+	}
+	return false
+}
+
+// canonicalHostPort folds host spellings of one authority:
+// case, trailing root dot, the scheme's own default port
+// (only that scheme's), IPv6 literal spellings and loopback
+// spellings (rendered localhost; *.localhost keeps its name).
+func canonicalHostPort(scheme, host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	name, port := host, ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		name, port = h, p
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
+	}
+	name = strings.TrimSuffix(name, ".")
+	switch {
+	case isLoopbackHost(name) && !strings.HasSuffix(name, ".localhost"):
+		name = "localhost"
+	default:
+		if ip := net.ParseIP(name); ip != nil {
+			name = ip.String()
+		} else if addr, ok := parseAton(name); ok && strings.Contains(name, ".") {
+			name = net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)).String()
+		}
+	}
+	if strings.Contains(name, ":") {
+		name = "[" + name + "]"
+	}
+	if port != "" {
+		if code, err := strconv.Atoi(port); err == nil {
+			if strings.EqualFold(scheme, "https") && code == 443 ||
+				strings.EqualFold(scheme, "http") && code == 80 {
+				port = ""
+			} else {
+				port = strconv.Itoa(code)
+			}
+		}
+	}
+	if port == "" {
+		return name
+	}
+	return name + ":" + port
+}
+
+// cleanSegment strips matrix parameters and control
+// characters from one decoded path segment, so a session id
+// or a decoded newline never reaches a template.
+func cleanSegment(seg string) string {
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = seg[:i]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, seg)
+}

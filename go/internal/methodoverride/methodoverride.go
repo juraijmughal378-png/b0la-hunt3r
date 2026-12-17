@@ -151,7 +151,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, verdict string, loud bool, carriers, targets []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		template := templateOf(ex.URL)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
@@ -166,7 +166,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		for _, c := range carriers {
 			g.carriers[c] = true
@@ -177,7 +177,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		served := ex.Status >= 200 && ex.Status < 300
 		refused := ex.Status >= 400 && ex.Status < 500
 		targets := methodParamTargets(ex)
@@ -189,7 +189,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			switch {
 			case mutatingVerbs[t]:
 				mutating = append(mutating, t)
-			case t == "POST" && (method == "GET" || method == "HEAD"):
+			case t == "POST" && (method == "GET" || method == "HEAD" || method == "OPTIONS"):
 				// POST is not a safe verb: tunnelling it
 				// through GET/HEAD rides past the same
 				// safe-verb controls DELETE does.
@@ -200,7 +200,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 
 		switch {
-		case served && len(mutating) > 0 && (method == "GET" || method == "POST" || method == "HEAD"):
+		case served && len(mutating) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS"):
 			add(ex, VerdictMutatingTunnel, true, []string{"_method"}, mutating)
 		case served && len(headers) > 0 && (method == "GET" || method == "HEAD"):
 			add(ex, VerdictHeaderOnSafe, true, headers, targets)
@@ -234,6 +234,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		return out[i].Verdict < out[j].Verdict
 	})
 	return out
+}
+
+// normalizeLabel trims an identity label and drops
+// control characters, so a label cannot inject lines
+// into a rendered Detail (wave 29; pushguard already
+// normalised, this package did not).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }
 
 func carriersOf(headers, targets []string) []string {
@@ -273,7 +299,11 @@ var (
 func methodParamTargets(ex models.Exchange) []string {
 	found := map[string]bool{}
 	add := func(v string) {
-		if verb := strings.ToUpper(strings.TrimSpace(v)); isVerb(verb) {
+		// ASCII whitespace only: a NBSP-padded verb
+		// ("\u00a0DELETE") is not a verb any framework
+		// honours, and TrimSpace would invent one
+		// (wave 29).
+		if verb := strings.ToUpper(strings.Trim(v, " \t\r\n\f\v")); isVerb(verb) {
 			found[verb] = true
 		}
 	}
@@ -293,7 +323,12 @@ func methodParamTargets(ex models.Exchange) []string {
 		}
 	}
 	body := ex.RequestBody
-	trimmed := strings.TrimSpace(body)
+	// A UTF-8 BOM before a JSON body is accepted by
+	// several stacks; without stripping it the body
+	// fell through to form parsing and the _method
+	// field was missed (wave 29).
+	trimmed := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(body), "\ufeff"))
 	switch {
 	case strings.HasPrefix(trimmed, "{"):
 		for _, v := range jsonMethodTargets(trimmed) {

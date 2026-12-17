@@ -89,6 +89,7 @@ package cachepoison
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -217,8 +218,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for host := range foreign {
 			a.foreign[host] = true
 		}
-		if !contains(a.entry.Identities, e.IdentityLabel) {
-			a.entry.Identities = append(a.entry.Identities, e.IdentityLabel)
+		if label := normalizeLabel(e.IdentityLabel); label != "" &&
+			!contains(a.entry.Identities, label) {
+			a.entry.Identities = append(a.entry.Identities, label)
 		}
 		if !containsInt(a.entry.Statuses, e.Status) {
 			a.entry.Statuses = append(a.entry.Statuses, e.Status)
@@ -226,7 +228,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, e := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		method := normalizeMethod(e.Method)
 		if method != "GET" && method != "HEAD" {
 			continue
 		}
@@ -327,7 +329,7 @@ func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered
 	}
 	names := map[string]bool{}
 	for _, part := range strings.Split(strings.Join(varyValues, ","), ",") {
-		names[strings.ToLower(strings.TrimSpace(part))] = true
+		names[strings.ToLower(strings.Trim(strings.TrimSpace(part), `"`))] = true
 	}
 	for _, h := range unkeyed {
 		if names["*"] || names[h] {
@@ -364,43 +366,107 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 	if models.HasHeader(headers, "age") {
 		return true
 	}
-	if v, ok := models.HeaderValue(headers, "x-cache"); ok &&
-		strings.Contains(strings.ToUpper(v), "HIT") {
+	if v, ok := models.HeaderValue(headers, "x-cache"); ok && xCacheHit(v) {
 		return true
 	}
 	ccValues := models.HeaderValues(headers, "cache-control")
 	if len(ccValues) == 0 {
 		return false
 	}
-	directives := map[string]string{}
-	for _, part := range strings.Split(strings.Join(ccValues, ","), ",") {
-		name, value, _ := strings.Cut(strings.TrimSpace(part), "=")
-		directives[strings.ToLower(strings.TrimSpace(name))] =
-			strings.Trim(strings.TrimSpace(value), `"`)
+	// Duplicate numeric directives: the smallest value
+	// governs (a cache may honour the first occurrence,
+	// so a lone 0 must not be overridden by a later 60).
+	// Field-scoped private/no-cache (with a field list)
+	// does not block shared storage of the rest.
+	var sMaxAge, maxAge *int
+	public, privateBare, noCacheBare := false, false, false
+	for _, part := range splitDirectives(strings.Join(ccValues, ",")) {
+		name, value, hasValue := strings.Cut(strings.TrimSpace(part), "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		value = strings.Trim(strings.TrimSpace(value), `"`)
+		switch name {
+		case "no-store":
+			return false
+		case "s-maxage", "max-age":
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				n = 0
+			}
+			target := &maxAge
+			if name == "s-maxage" {
+				target = &sMaxAge
+			}
+			if *target == nil || n < **target {
+				v := n
+				*target = &v
+			}
+		case "public":
+			public = true
+		case "private":
+			if !hasValue || value == "" {
+				privateBare = true
+			}
+		case "no-cache":
+			if !hasValue || value == "" {
+				noCacheBare = true
+			}
+		}
 	}
-	if _, noStore := directives["no-store"]; noStore {
-		return false
-	}
-	if raw, has := directives["s-maxage"]; has {
+	if sMaxAge != nil {
 		// s-maxage governs shared caches and overrides
 		// max-age for them, in both directions.
-		n, err := strconv.Atoi(raw)
-		return err == nil && n > 0
+		return *sMaxAge > 0
 	}
-	if _, public := directives["public"]; public {
+	if privateBare {
+		return false
+	}
+	if public {
 		return true
 	}
-	if _, private := directives["private"]; private {
+	if noCacheBare {
 		return false
 	}
-	if _, noCache := directives["no-cache"]; noCache {
-		return false
-	}
-	if raw, has := directives["max-age"]; has {
-		n, err := strconv.Atoi(raw)
-		return err == nil && n > 0
+	return maxAge != nil && *maxAge > 0
+}
+
+// xCacheHit reports whether an X-Cache value carries HIT
+// as a token ("HIT", "Hit from cloudfront", "TCP_HIT"),
+// not as a substring ("HITACHI", "WHIT").
+func xCacheHit(value string) bool {
+	for _, token := range strings.FieldsFunc(strings.ToUpper(value),
+		func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+		}) {
+		if token == "HIT" || strings.HasSuffix(token, "_HIT") ||
+			strings.HasPrefix(token, "HIT_") {
+			return true
+		}
 	}
 	return false
+}
+
+// splitDirectives splits a Cache-Control value on commas
+// outside quoted strings (private="Set-Cookie, X-Foo").
+func splitDirectives(value string) []string {
+	var parts []string
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			if inQuotes {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				parts = append(parts, value[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, value[start:])
 }
 
 // absoluteURLRe finds absolute http(s) URLs and captures
@@ -408,7 +474,7 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]+)?`)
+	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:]+\]|[a-z0-9%_](?:[a-z0-9%_.-]*[a-z0-9%_])?)(?::[0-9]+)?`)
 
 // foreignHosts returns the set of hosts in absolute URLs
 // in the response body (and a Location value, if one was
@@ -417,7 +483,7 @@ var absoluteURLRe = regexp.MustCompile(
 // not foreign. The request host itself is compared
 // case-insensitively, port ignored.
 func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
-	own := strings.TrimSuffix(strings.ToLower(req.Hostname()), ".")
+	own := canonicalHostname(req.Hostname())
 	out := map[string]bool{}
 	scan := func(text string) {
 		if !strings.Contains(text, "//") {
@@ -427,7 +493,7 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 			text = text[:maxBodyScan]
 		}
 		for _, m := range absoluteURLRe.FindAllStringSubmatch(text, -1) {
-			host := strings.ToLower(strings.TrimSuffix(m[1], "."))
+			host := canonicalHostname(m[1])
 			if host != "" && host != own {
 				out[host] = true
 			}
@@ -467,6 +533,10 @@ func templateOf(u *url.URL) string {
 		if seg == "" {
 			continue
 		}
+		seg = stripControls(seg)
+		if seg == "" {
+			continue
+		}
 		if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
@@ -502,4 +572,140 @@ func containsInt(list []int, want int) bool {
 		}
 	}
 	return false
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters cannot split aggregation or
+// inject detail lines; only the first field is kept.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace/control characters inside it ("G ET" = GET).
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == 0xa0 {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// canonicalHostname folds host spellings a browser treats
+// as one host: case, trailing dot, percent-encoding,
+// fullwidth/ideographic-dot forms, inet_aton IPv4 forms
+// (127.1, 2130706433, 0x7f000001, 0177.0.0.1) and IPv6
+// spellings. Loopback spellings fold to "localhost" so
+// 127.0.0.1, [::1] and localhost compare equal.
+func canonicalHostname(host string) string {
+	host = strings.TrimSpace(host)
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			return 'A' + (r - 'Ａ')
+		case r == '。' || r == '．':
+			return '.'
+		}
+		return r
+	}, host)
+	if decoded, err := url.PathUnescape(host); err == nil &&
+		!strings.ContainsAny(decoded, "/@:?#[]") {
+		host = decoded
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if strings.HasPrefix(host, "[") {
+		if i := strings.Index(host, "]"); i >= 0 {
+			host = host[1:i]
+		}
+	} else if strings.Count(host, ":") == 1 {
+		if name, port, ok := strings.Cut(host, ":"); ok {
+			if _, err := strconv.Atoi(port); err == nil {
+				host = name
+			}
+		}
+	}
+	if host == "localhost" {
+		return host
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return "localhost"
+		}
+		return ip.String()
+	}
+	if ip, ok := parseAton(host); ok {
+		if ip.IsLoopback() {
+			return "localhost"
+		}
+		return ip.String()
+	}
+	return host
+}
+
+// parseAton parses inet_aton IPv4 spellings: 1-4 parts,
+// each decimal, octal (leading 0) or hex (0x).
+func parseAton(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		v, err := strconv.ParseUint(part, 0, 64)
+		if err != nil {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	// A bare number with no dot is only an address when
+	// it is not a plain small integer label... browsers
+	// do treat 2130706433 as 127.0.0.1, and a single
+	// numeric label is never a DNS name in practice.
+	last := vals[len(vals)-1]
+	limit := uint64(1) << (8 * (4 - len(vals) + 1))
+	if last >= limit {
+		return nil, false
+	}
+	for _, v := range vals[:len(vals)-1] {
+		if v > 255 {
+			return nil, false
+		}
+	}
+	addr := last
+	for i, v := range vals[:len(vals)-1] {
+		addr += v << (8 * (3 - i))
+	}
+	return net.IPv4(byte(addr>>24), byte(addr>>16),
+		byte(addr>>8), byte(addr)), true
 }

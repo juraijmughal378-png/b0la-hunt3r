@@ -27,7 +27,11 @@
 //     json-array are excluded — a filter accepting one
 //     value or many is a common deliberate contract
 //     (panel review 2026-12-12); they stay quiet
-//     inventory. A scalar value that is itself serialized
+//     inventory. Families are only compared within one
+//     transport (query/form vs JSON body): the same name
+//     as a scalar query parameter and a numeric JSON
+//     field is two parsers, not type juggling (wave 34).
+//     A scalar value that is itself serialized
 //     JSON (embedded-json family) counts as its own
 //     family: JSON-in-query parsing is a juggling shape.
 //   - paramtype_array_param (quiet): array-syntax
@@ -114,6 +118,7 @@ type observation struct {
 	family   string // scalar, array, object, operator, json-string, ...
 	identity string
 	status   int
+	source   string // "query" (query/form) or "json"
 }
 
 // Analyze inventories type-juggling shapes, loud first,
@@ -122,15 +127,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	var obs []observation
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
+		identity := normalizeLabel(ex.IdentityLabel)
 		for _, o := range queryObservations(ex) {
-			o.template, o.method = template, method
-			o.identity, o.status = ex.IdentityLabel, ex.Status
+			o.template, o.method, o.source = template, method, "query"
+			o.identity, o.status = identity, ex.Status
 			obs = append(obs, o)
 		}
 		for _, o := range jsonObservations(ex) {
-			o.template, o.method = template, method
-			o.identity, o.status = ex.IdentityLabel, ex.Status
+			o.template, o.method, o.source = template, method, "json"
+			o.identity, o.status = identity, ex.Status
 			obs = append(obs, o)
 		}
 	}
@@ -161,12 +167,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		g.families[o.family] = true
 	}
 
-	// Multi-type: served observations grouped by parameter,
-	// two or more distinct families.
+	// Multi-type: served observations grouped by parameter
+	// within one transport, two or more distinct families.
+	// Query/form families and JSON families come from
+	// different parsers, so a scalar query parameter beside
+	// a numeric JSON field of the same name is not one
+	// parameter juggling types (wave 34).
 	servedByParam := map[string][]observation{}
 	for _, o := range obs {
 		if o.status >= 200 && o.status < 300 {
-			key := strings.Join([]string{o.method, o.template, o.param}, "\x00")
+			key := strings.Join([]string{o.method, o.template, o.param, o.source}, "\x00")
 			servedByParam[key] = append(servedByParam[key], o)
 		}
 	}
@@ -183,7 +193,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		if len(fams) >= 2 {
-			multiType[key] = true
+			// key carries the source; the quiet-inventory
+			// suppression below is per parameter.
+			multiType[strings.Join(strings.Split(key, "\x00")[:3], "\x00")] = true
 			for _, o := range list {
 				if o.family != "operator" {
 					add(o, VerdictMultiType, true)
@@ -245,6 +257,7 @@ func queryObservations(ex models.Exchange) []observation {
 			if base == "" {
 				continue
 			}
+			base = foldParam(base)
 			if family == "scalar" {
 				for _, v := range vals {
 					if isEmbeddedJSON(v) {
@@ -262,8 +275,12 @@ func queryObservations(ex models.Exchange) []observation {
 			collect(values)
 		}
 	}
+	formBody := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(ex.RequestBody), "\ufeff"))
 	if strings.Contains(ex.RequestBody, "=") &&
-		!strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff")), "{") {
+		!strings.HasPrefix(formBody, "{") &&
+		!strings.HasPrefix(formBody, "[") &&
+		!strings.HasPrefix(formBody, "<") {
 		if values, err := url.ParseQuery(strings.ReplaceAll(ex.RequestBody, ";", "&")); err == nil {
 			collect(values)
 		}
@@ -337,7 +354,10 @@ func jsonObservations(ex models.Exchange) []observation {
 		if err := dec.Decode(&raw); err != nil {
 			return nil
 		}
-		out = append(out, observation{param: name, family: jsonFamily(raw)})
+		if name == "" {
+			continue
+		}
+		out = append(out, observation{param: foldParam(name), family: jsonFamily(raw)})
 	}
 	if _, err := dec.Token(); err != nil {
 		return nil
@@ -393,6 +413,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = stripControls(seg)
 		if seg == "" {
 			continue
 		}
@@ -464,4 +485,62 @@ func isEmbeddedJSON(v string) bool {
 	}
 	var decoded any
 	return json.Unmarshal([]byte(v), &decoded) == nil
+}
+
+// normalizeLabel trims an identity label and drops
+// control and zero-width characters, so padded
+// spellings of one identity aggregate together and a
+// label cannot inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// foldParam renders a parameter name safe to print:
+// controls stripped, ID/token-shaped names folded, and
+// overlong names folded rather than echoed whole.
+func foldParam(name string) string {
+	name = stripControls(name)
+	if isIDShaped(name) {
+		return "{id}"
+	}
+	if folded := models.FoldPathSegment(name); folded != name {
+		return folded
+	}
+	if len(name) > 64 {
+		return "{param}"
+	}
+	return name
 }

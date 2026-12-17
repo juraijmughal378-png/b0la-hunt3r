@@ -17,23 +17,38 @@
 // with the labs and the Recorder; nothing here does network I/O.
 //
 // Matching rules (deterministic): an exchange matches an operation
-// when the method is equal (case-insensitive) and the URL's path
-// matches the template segment-for-segment, a `{param}` segment
-// accepting any single non-empty segment. When several templates
-// match, the winner is the one with the fewest parameters, then
-// the longest path — literal routes beat parameterised ones.
+// when the method is equal (case-insensitive, surrounding padding
+// ignored) and the URL's path matches the template
+// segment-for-segment, a `{param}` segment accepting any single
+// non-empty segment. Segments are compared after one round of
+// percent-decoding per segment, so an encoded literal spelling
+// matches but an encoded slash (%2F) stays inside its segment and
+// never fabricates a segment boundary; dot segments, malformed or
+// empty URLs, and empty methods match nothing. When several
+// templates match, the winner is the one with the fewest
+// parameters, then the longest path — literal routes beat
+// parameterised ones — with remaining ties broken lexicographically
+// so input order never changes the verdict.
 //
-// Mirrors b0la_hunt3r/coverage.py.
+// Identity labels are aggregated after padding/control-byte
+// normalisation (single-line, length-bounded), and an empty label
+// is unknown rather than an identity named "": its hit counts, but
+// no label is invented for it.
+//
+// Mirrors b0la_hunt3r/coverage.py, with the hardening above.
 package coverage
 
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -46,23 +61,42 @@ var Methods = []string{"get", "post", "put", "patch", "delete", "head", "options
 
 var paramRe = regexp.MustCompile(`^\{[^/{}]+\}$`)
 
+const (
+	// maxSpecBytes bounds LoadSpec so an untrusted spec file
+	// cannot be read unbounded into memory.
+	maxSpecBytes = 32 << 20
+	// maxLabelRunes bounds identity labels and operationIds
+	// copied into reports.
+	maxLabelRunes = 256
+)
+
 // LoadSpec reads an OpenAPI specification file (JSON or YAML).
 //
 // It returns an error when the file does not parse to a mapping
 // with a `paths` object — the only part of a spec this module
-// consumes.
+// consumes. Errors never echo file contents.
 func LoadSpec(path string) (map[string]any, error) {
-	text, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer file.Close()
+	text, err := io.ReadAll(io.LimitReader(file, maxSpecBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(text) > maxSpecBytes {
+		return nil, fmt.Errorf("%s exceeds the %d-byte spec size limit.", path, maxSpecBytes)
 	}
 	var spec map[string]any
 	if err := json.Unmarshal(text, &spec); err != nil {
 		// Not JSON — try YAML (JSON is valid YAML, so the JSON
-		// attempt runs first, as in the Python module).
+		// attempt runs first, as in the Python module). The
+		// parser's own error is not returned: it can quote the
+		// offending content, and a spec may carry secrets.
 		var yamlSpec map[string]any
 		if yamlErr := yaml.Unmarshal(text, &yamlSpec); yamlErr != nil {
-			return nil, yamlErr
+			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
 		}
 		spec = yamlSpec
 	}
@@ -77,11 +111,19 @@ func LoadSpec(path string) (map[string]any, error) {
 
 // SpecOperations returns every operation declared in a parsed
 // spec, sorted by (path, method) so inventories are stable and
-// diffable.
+// diffable. Path keys are trimmed of surrounding padding; a path
+// that is empty or carries control bytes is not a route and is
+// skipped rather than copied into a report. Duplicate
+// (path, method) rows left by padding variants collapse to one,
+// chosen deterministically.
 func SpecOperations(spec map[string]any) []models.Operation {
 	operations := []models.Operation{}
 	paths, _ := spec["paths"].(map[string]any)
-	for path, item := range paths {
+	for rawPath, item := range paths {
+		path := strings.TrimSpace(rawPath)
+		if path == "" || strings.ContainsFunc(path, unicode.IsControl) {
+			continue
+		}
 		itemMap, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -94,7 +136,7 @@ func SpecOperations(spec map[string]any) []models.Operation {
 			operations = append(operations, models.Operation{
 				Method:      strings.ToUpper(method),
 				Path:        path,
-				OperationID: pythonStr(details["operationId"], ""),
+				OperationID: sanitizeLabel(pythonStr(details["operationId"], "")),
 			})
 		}
 	}
@@ -102,14 +144,28 @@ func SpecOperations(spec map[string]any) []models.Operation {
 		if operations[i].Path != operations[j].Path {
 			return operations[i].Path < operations[j].Path
 		}
-		return operations[i].Method < operations[j].Method
+		if operations[i].Method != operations[j].Method {
+			return operations[i].Method < operations[j].Method
+		}
+		return operations[i].OperationID < operations[j].OperationID
 	})
-	return operations
+	deduped := operations[:0]
+	for _, operation := range operations {
+		if n := len(deduped); n > 0 &&
+			deduped[n-1].Path == operation.Path &&
+			deduped[n-1].Method == operation.Method {
+			continue
+		}
+		deduped = append(deduped, operation)
+	}
+	return deduped
 }
 
 // pythonStr renders a spec value the way Python's str() does for
 // the scalar shapes a spec carries (operationId); missing means
-// the default.
+// the default. Non-scalar values (maps, lists) render as the
+// default rather than a %v dump of their contents, which could
+// leak spec material into a report.
 func pythonStr(value any, def string) string {
 	if value == nil {
 		// Missing key and explicit null both fall back: Python's
@@ -128,74 +184,208 @@ func pythonStr(value any, def string) string {
 			return "True"
 		}
 		return "False"
-	default:
+	case int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
 		return fmt.Sprintf("%v", v)
+	default:
+		return def
 	}
 }
 
-func segments(path string) []string {
+// sanitizeLabel normalises a label copied into a report: padding
+// is trimmed, runs of whitespace/control bytes collapse to one
+// space (so a label cannot inject extra lines or terminal
+// escapes into a line-oriented report), format characters are
+// dropped, and the result is bounded in length. Scanning stops
+// once the bound is reached, so a huge label costs bounded work.
+func sanitizeLabel(s string) string {
+	out := make([]rune, 0, maxLabelRunes)
+	pendingSpace := false
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) && !unicode.IsControl(r) {
+			continue
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if len(out) > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		if pendingSpace {
+			out = append(out, ' ')
+			pendingSpace = false
+			if len(out) >= maxLabelRunes {
+				break
+			}
+		}
+		out = append(out, r)
+		if len(out) >= maxLabelRunes {
+			break
+		}
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// normalizeMethod canonicalises a method for comparison: padding
+// ignored, case folded. An empty result matches nothing.
+func normalizeMethod(method string) string {
+	return strings.ToUpper(strings.TrimSpace(method))
+}
+
+// templateSegments splits a path template into segments, decoding
+// one round of percent-encoding per segment so an encoded literal
+// (or encoded braces) describes the same route. A segment that is
+// not valid percent-encoding is kept verbatim.
+func templateSegments(path string) []string {
 	out := []string{}
 	for _, segment := range strings.Split(path, "/") {
-		if segment != "" {
-			out = append(out, segment)
+		if segment == "" {
+			continue
 		}
+		if decoded, err := url.PathUnescape(segment); err == nil {
+			segment = decoded
+		}
+		out = append(out, segment)
 	}
 	return out
 }
 
-// matchRank ranks how well a template matches a concrete path, or
-// reports no match. Lower is better: fewer parameters first, then
-// longer (more specific) paths.
-func matchRank(operation models.Operation, urlPath string) (int, int, bool) {
-	template := segments(operation.Path)
-	concrete := segments(urlPath)
-	if len(template) != len(concrete) {
-		return 0, 0, false
+// concreteSegments parses a recorded URL into its path segments,
+// or reports that it has no matchable path. Splitting happens on
+// the escaped path and each segment is decoded afterwards, so
+// %2F stays inside its segment. Malformed, empty, opaque, and
+// query/fragment-only URLs match nothing — in particular they do
+// not fall through to a zero-segment root operation — and neither
+// do dot segments, which servers normalise away.
+func concreteSegments(rawURL string) ([]string, bool) {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return nil, false
 	}
-	params := 0
-	for i, want := range template {
-		if paramRe.MatchString(want) {
-			params++
-		} else if want != concrete[i] {
-			return 0, 0, false
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" {
+		return nil, false
+	}
+	if parsed.Path == "" && parsed.Host == "" {
+		// Query- or fragment-only reference: no path was hit.
+		// (An absolute URL with a host and no path is a genuine
+		// root request.)
+		return nil, false
+	}
+	out := []string{}
+	for _, segment := range strings.Split(parsed.EscapedPath(), "/") {
+		if segment == "" {
+			continue
+		}
+		decoded, err := url.PathUnescape(segment)
+		if err != nil || decoded == "." || decoded == ".." {
+			return nil, false
+		}
+		out = append(out, decoded)
+	}
+	return out, true
+}
+
+// compiledOperation is an operation with its template pre-split,
+// so a report over many exchanges does not re-split and re-scan
+// every template for every exchange.
+type compiledOperation struct {
+	operation  models.Operation
+	method     string // normalised
+	path       string // trimmed
+	segments   []string
+	params     []bool
+	paramCount int
+	valid      bool
+}
+
+func compileOperations(operations []models.Operation) []compiledOperation {
+	compiled := make([]compiledOperation, len(operations))
+	for i, operation := range operations {
+		path := strings.TrimSpace(operation.Path)
+		entry := compiledOperation{
+			operation: operation,
+			method:    normalizeMethod(operation.Method),
+			path:      path,
+			valid:     path != "" && !strings.ContainsFunc(path, unicode.IsControl),
+		}
+		if entry.valid {
+			entry.segments = templateSegments(path)
+			entry.params = make([]bool, len(entry.segments))
+			for j, segment := range entry.segments {
+				if paramRe.MatchString(segment) {
+					entry.params[j] = true
+					entry.paramCount++
+				}
+			}
+		}
+		compiled[i] = entry
+	}
+	return compiled
+}
+
+// matches reports whether the compiled template matches the
+// concrete segments (method already checked by the caller).
+func (c *compiledOperation) matches(concrete []string) bool {
+	if !c.valid || len(c.segments) != len(concrete) {
+		return false
+	}
+	for i, want := range c.segments {
+		if !c.params[i] && want != concrete[i] {
+			return false
 		}
 	}
-	return params, -len(operation.Path), true
+	return true
 }
 
-// OperationForURL returns the spec operation a concrete request
-// belongs to, or nil when no template matches — traffic the spec
-// does not declare (or a spec that has drifted from the app).
-func OperationForURL(operations []models.Operation, method, rawURL string) *models.Operation {
-	index, ok := operationIndexForURL(operations, method, rawURL)
-	if !ok {
-		return nil
+// betterThan ranks two matching templates: fewer parameters
+// first, then longer (more specific) paths, then lexicographic
+// tie-breaks so the winner never depends on input order.
+func (c *compiledOperation) betterThan(other *compiledOperation) bool {
+	if c.paramCount != other.paramCount {
+		return c.paramCount < other.paramCount
 	}
-	return &operations[index]
+	if len(c.path) != len(other.path) {
+		return len(c.path) > len(other.path)
+	}
+	if c.path != other.path {
+		return c.path < other.path
+	}
+	if c.method != other.method {
+		return c.method < other.method
+	}
+	if c.operation.OperationID != other.operation.OperationID {
+		return c.operation.OperationID < other.operation.OperationID
+	}
+	return c.operation.Method < other.operation.Method
 }
 
-// operationIndexForURL is OperationForURL returning the operation's
-// index in the slice.
-func operationIndexForURL(operations []models.Operation, method, rawURL string) (int, bool) {
-	parsed, err := url.Parse(rawURL)
-	urlPath := ""
-	if err == nil {
-		urlPath = parsed.Path
+// bestMatch returns the index of the winning operation for a
+// method and concrete segments, or false when none matches.
+// candidates, when non-nil, restricts the scan to operation
+// indexes already grouped by (method, segment count).
+func bestMatch(compiled []compiledOperation, candidates []int, method string, concrete []string) (int, bool) {
+	if method == "" {
+		return 0, false
 	}
 	best := -1
-	var bestParams, bestLen int
-	for i := range operations {
-		operation := &operations[i]
-		if operation.Method != strings.ToUpper(method) {
-			continue
+	consider := func(i int) {
+		entry := &compiled[i]
+		if entry.method != method || !entry.matches(concrete) {
+			return
 		}
-		params, negLen, ok := matchRank(*operation, urlPath)
-		if !ok {
-			continue
-		}
-		if best < 0 || params < bestParams || (params == bestParams && negLen < bestLen) {
+		if best < 0 || entry.betterThan(&compiled[best]) {
 			best = i
-			bestParams, bestLen = params, negLen
+		}
+	}
+	if candidates != nil {
+		for _, i := range candidates {
+			consider(i)
+		}
+	} else {
+		for i := range compiled {
+			consider(i)
 		}
 	}
 	if best < 0 {
@@ -204,24 +394,65 @@ func operationIndexForURL(operations []models.Operation, method, rawURL string) 
 	return best, true
 }
 
+// OperationForURL returns the spec operation a concrete request
+// belongs to, or nil when no template matches — traffic the spec
+// does not declare (or a spec that has drifted from the app).
+func OperationForURL(operations []models.Operation, method, rawURL string) *models.Operation {
+	concrete, ok := concreteSegments(rawURL)
+	if !ok {
+		return nil
+	}
+	index, ok := bestMatch(compileOperations(operations), nil, normalizeMethod(method), concrete)
+	if !ok {
+		return nil
+	}
+	return &operations[index]
+}
+
 // CoverageReport returns per-operation coverage for a set of
 // recordings: which identities exercised each operation and how
 // many exchanges matched it, in spec (path, method) order.
 // Operations nobody hit appear with empty CoveredBy and zero
 // hits.
 func CoverageReport(operations []models.Operation, exchanges []models.Exchange) []models.OperationCoverage {
+	compiled := compileOperations(operations)
+	// Group candidate operations by (method, segment count) so
+	// each exchange only scans templates that could match it.
+	groups := make(map[string][]int, len(compiled))
+	for i := range compiled {
+		entry := &compiled[i]
+		if !entry.valid || entry.method == "" {
+			continue
+		}
+		key := entry.method + "\x00" + strconv.Itoa(len(entry.segments))
+		groups[key] = append(groups[key], i)
+	}
 	hits := make([]int, len(operations))
 	coveredBy := make([]map[string]bool, len(operations))
 	for i := range coveredBy {
 		coveredBy[i] = make(map[string]bool)
 	}
 	for _, exchange := range exchanges {
-		index, ok := operationIndexForURL(operations, exchange.Method, exchange.URL)
+		concrete, ok := concreteSegments(exchange.URL)
+		if !ok {
+			continue
+		}
+		method := normalizeMethod(exchange.Method)
+		key := method + "\x00" + strconv.Itoa(len(concrete))
+		candidates, ok := groups[key]
+		if !ok {
+			continue
+		}
+		index, ok := bestMatch(compiled, candidates, method, concrete)
 		if !ok {
 			continue
 		}
 		hits[index]++
-		coveredBy[index][exchange.IdentityLabel] = true
+		// An empty (or padding/control-only) label is an unknown
+		// identity: the hit counts, but no label is invented.
+		if label := sanitizeLabel(exchange.IdentityLabel); label != "" {
+			coveredBy[index][label] = true
+		}
 	}
 	report := make([]models.OperationCoverage, 0, len(operations))
 	for i, operation := range operations {

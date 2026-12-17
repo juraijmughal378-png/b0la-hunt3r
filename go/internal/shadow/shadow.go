@@ -65,6 +65,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -73,7 +75,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^-?\d+$`)
+	numericRe  = regexp.MustCompile(`^[+-]?\d+$`)
 )
 
 // Shadow-route verdicts, in reporting (severity) order.
@@ -86,32 +88,243 @@ const (
 // VerdictZombie is the single zombie-operation verdict.
 const VerdictZombie = "zombie_operation"
 
+// isIDShaped reports whether a path segment is an
+// identifier value rather than route structure. The
+// opaque rule is models.IsOpaqueIDSegment, shared with
+// the other inventories: a route word carrying a single
+// digit (version2, html5video) is structure, while
+// separator/digit-weight shapes (wallet-abcdef-123,
+// a1b2c3d4e5) are values. Around that core sit the other
+// spellings a recorded ID arrives in: digit groups
+// (SSN/card/date/phone/IP/time), colon groups (MAC,
+// urn:uuid:…), bracket-wrapped, 0x-hex, filename-suffixed
+// (123456.json), name=value, ~user and short separator
+// IDs (usr_123). Lookalikes stay structure: v2, oauth2,
+// sha256, utf-8, step-1, report.json, 1.2.3.
 func isIDShaped(segment string) bool {
-	if numericRe.MatchString(segment) ||
-		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment) {
-		return true
-	}
-	// Opaque/separator-bearing IDs (a1b2c3d4e5,
-	// wallet-abcdef-123): 8+ chars, letters+digits,
-	// separators allowed — printing one verbatim would
-	// leak the identifier value.
-	if len(segment) < 8 {
+	return isIDShapedDepth(segment, 0)
+}
+
+func isIDShapedDepth(segment string, depth int) bool {
+	if segment == "" || depth > 3 || isDottedVersion(segment) {
 		return false
 	}
-	hasLetter, hasDigit := false, false
-	for _, r := range segment {
-		switch {
-		case r >= '0' && r <= '9':
-			hasDigit = true
-		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
-			hasLetter = true
-		case r == '-' || r == '_' || r == '.':
+	if numericRe.MatchString(segment) ||
+		uuidRe.MatchString(segment) ||
+		objectIDRe.MatchString(segment) ||
+		models.IsOpaqueIDSegment(segment) {
+		return true
+	}
+	// Bracket-wrapped spellings: {uuid}, [123456].
+	if len(segment) >= 3 {
+		pairs := map[byte]byte{'{': '}', '[': ']', '(': ')', '<': '>'}
+		if close, ok := pairs[segment[0]]; ok &&
+			segment[len(segment)-1] == close &&
+			isIDShapedDepth(segment[1:len(segment)-1], depth+1) {
+			return true
+		}
+	}
+	// 0x-hex.
+	if len(segment) >= 6 && segment[0] == '0' &&
+		(segment[1] == 'x' || segment[1] == 'X') && isHexString(segment[2:]) {
+		return true
+	}
+	// ~user account segments.
+	if len(segment) >= 3 && segment[0] == '~' &&
+		strings.IndexFunc(segment[1:], func(r rune) bool {
+			return !isAlnumByte(byte(r)) && r != '.' && r != '-' && r != '_'
+		}) < 0 {
+		return true
+	}
+	// name=value: the value half is the identifier.
+	if name, value, ok := strings.Cut(segment, "="); ok &&
+		name != "" && value != "" &&
+		(isIDShapedDepth(value, depth+1) ||
+			models.IsTokenPathSegment(value)) &&
+		(isIDName(name) || len(value) >= 4) {
+		return true
+	}
+	// Filename-suffixed ID: 123456.json, <uuid>.json.
+	if dot := strings.LastIndex(segment, "."); dot > 0 {
+		ext := segment[dot+1:]
+		if len(ext) >= 1 && len(ext) <= 5 && isAlnumString(ext) &&
+			isIDShapedDepth(segment[:dot], depth+1) {
+			return true
+		}
+	}
+	if isDigitGroupID(segment) || isColonGroupID(segment) {
+		return true
+	}
+	// Short separator ID below the opaque length floor:
+	// usr_123, id-1234. A digit run of 3+ is required, so
+	// utf-8 and step-1 stay route words. (sha-256 folds;
+	// shape alone cannot tell it from usr-123, and the
+	// inventory errs toward not printing a value.)
+	if len(segment) >= 6 {
+		hasLetter, hasSep := false, false
+		run, maxRun := 0, 0
+		for i := 0; i < len(segment); i++ {
+			switch c := segment[i]; {
+			case c >= '0' && c <= '9':
+				run++
+				if run > maxRun {
+					maxRun = run
+				}
+			case isAlphaByte(c):
+				hasLetter, run = true, 0
+			case c == '-' || c == '_':
+				hasSep, run = true, 0
+			default:
+				return false
+			}
+		}
+		if hasLetter && hasSep && maxRun >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlphaByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+func isAlnumByte(c byte) bool {
+	return isAlphaByte(c) || c >= '0' && c <= '9'
+}
+
+func isAlnumString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isAlnumByte(s[i]) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+			c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isIDName reports whether a name=value name names an ID:
+// id, *_id, *-id, camelCase *Id/*ID. "valid" is not one.
+func isIDName(name string) bool {
+	lowered := strings.ToLower(name)
+	return lowered == "id" || strings.HasSuffix(lowered, "_id") ||
+		strings.HasSuffix(lowered, "-id") ||
+		strings.HasSuffix(name, "Id") && len(name) > 2 ||
+		strings.HasSuffix(name, "ID") && len(name) > 2
+}
+
+// isDigitGroupID: digit groups joined by separators —
+// 123-45-6789, 4111-1111-1111-1111, 2026-12-17,
+// +1-555-123-4567, 1,234,567, 12:30:45, 192.168.1.1.
+// A purely dotted short form is a version (1.2.3,
+// 10.20), not a value: dotted folds only as an IPv4
+// shape (4 groups) or with a 4+-digit group (a date).
+func isDigitGroupID(segment string) bool {
+	s := strings.TrimPrefix(segment, "+")
+	digits, seps := 0, 0
+	dottedOnly := true
+	groups := []int{}
+	group := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			digits++
+			group++
+		case c == '-' || c == '_' || c == ',' || c == ':' || c == '.':
+			if group == 0 {
+				return false // leading or doubled separator
+			}
+			groups = append(groups, group)
+			group = 0
+			seps++
+			if c != '.' {
+				dottedOnly = false
+			}
 		default:
 			return false
 		}
 	}
-	return hasLetter && hasDigit
+	if group == 0 || seps == 0 || digits < 4 {
+		return false
+	}
+	groups = append(groups, group)
+	if dottedOnly {
+		if len(groups) >= 4 {
+			return true
+		}
+		for _, g := range groups {
+			if g >= 4 {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// isColonGroupID: colon-joined identifier groups — a MAC
+// (aa:bb:cc:dd:ee:ff), urn:uuid:<uuid>, isbn:978….
+// Plain word pairs (en:us) stay structure.
+func isColonGroupID(segment string) bool {
+	if !strings.Contains(segment, ":") {
+		return false
+	}
+	parts := strings.Split(segment, ":")
+	digits := 0
+	allHexPairs := len(parts) >= 3
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if c >= '0' && c <= '9' {
+				digits++
+			} else if !isAlphaByte(c) && c != '-' {
+				return false
+			}
+		}
+		if len(part) > 4 || !isHexString(part) {
+			allHexPairs = false
+		}
+	}
+	return digits >= 4 || allHexPairs
+}
+
+// isDottedVersion reports whether a segment is a version
+// spelling (1.2.3, v1.2) rather than a value. The shared
+// opaque rule folds dotted digit weight, so the version
+// shape is carved out before it — and before
+// models.FoldPathSegment, which applies the same rule.
+// Four groups stay an IPv4-shaped value, and a 4+-digit
+// group stays a date-shaped one.
+func isDottedVersion(segment string) bool {
+	s := strings.TrimPrefix(strings.TrimPrefix(segment, "v"), "V")
+	groups := strings.Split(s, ".")
+	if len(groups) < 2 || len(groups) > 3 {
+		return false
+	}
+	for _, group := range groups {
+		if len(group) == 0 || len(group) > 3 {
+			return false
+		}
+		for i := 0; i < len(group); i++ {
+			if group[i] < '0' || group[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isRefusal(status int) bool {
@@ -122,29 +335,334 @@ func isSuccess(status int) bool {
 	return status >= 200 && status < 300
 }
 
+// normalizeMethod canonicalises a recorded method so
+// padded or control/format-split spellings (" get ",
+// "GE\nT", "G\u200bET") aggregate with — and match the
+// spec as — the plain form. Lookalikes stay distinct:
+// GET2 and GETS are not GET.
+func normalizeMethod(method string) string {
+	var b strings.Builder
+	for len(method) > 0 {
+		r, size := utf8.DecodeRuneInString(method)
+		method = method[size:]
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if unicode.IsSpace(r) || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.ToUpper(b.String())
+}
+
+// normalizeLabel canonicalises an identity label the
+// same way: padding and internal whitespace runs
+// (including line breaks, which would otherwise inject
+// report lines) collapse and format characters drop, so
+// " alice ", "al\u200bice" and "alice" are one identity.
+func normalizeLabel(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			return -1
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled. The bare-letter
+// prefixes (AKIA/ASIA/AIza key IDs) only count at key
+// length, so asia-pacific stays a route word.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func hasSecretPrefix(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	if len(s) >= 16 {
+		for _, prefix := range []string{"akia", "asia", "aiza"} {
+			if strings.HasPrefix(lowered, prefix) &&
+				isAlnumString(strings.Map(func(r rune) rune {
+					if r == '-' || r == '_' {
+						return 'a'
+					}
+					return r
+				}, s)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func capRunes(s string, cap int) string {
+	if utf8.RuneCountInString(s) <= cap {
+		return s
+	}
+	return string([]rune(s)[:cap]) + "…"
+}
+
+// displayMethod renders a normalised method for output:
+// a secret-shaped or over-long method is bounded, never
+// echoed whole. Aggregation uses the full form.
+func displayMethod(method string) string {
+	if hasSecretPrefix(method) {
+		return "{redacted}"
+	}
+	return capRunes(method, 32)
+}
+
+// displayLabel renders an identity key for output: a
+// token/email/secret-shaped label is redacted and the
+// length is bounded. Aggregation uses the full key.
+func displayLabel(key string) string {
+	if strings.Contains(key, "@") || hasSecretPrefix(key) ||
+		models.IsTokenPathSegment(key) {
+		return "{redacted}"
+	}
+	return capRunes(key, 128)
+}
+
+// canonicalSegments returns the path segments of a
+// recorded URL the way a handler sees them: surrounding
+// padding and embedded tab/CR/LF (which browsers strip)
+// go, backslashes are separators, matrix parameters
+// (;jsessionid=…) are stripped before unescaping so an
+// encoded %3B does not become a separator, exactly one
+// percent-decoding pass applies per segment, and dot
+// segments resolve. ok is false for an unparseable URL,
+// whose value is never carried anywhere.
+func canonicalSegments(rawURL string) (segments []string, ok bool) {
+	clean := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		Replace(rawURL)
+	clean = strings.ReplaceAll(strings.TrimSpace(clean), `\`, "/")
+	parsed, err := url.Parse(clean)
+	if err != nil {
+		return nil, false
+	}
+	if parsed.Opaque != "" {
+		return nil, true
+	}
+	out := []string{}
+	for _, raw := range strings.Split(parsed.EscapedPath(), "/") {
+		if i := strings.Index(raw, ";"); i >= 0 {
+			raw = raw[:i]
+		}
+		if raw == "" {
+			continue
+		}
+		seg, err := url.PathUnescape(raw)
+		if err != nil {
+			seg = raw
+		}
+		// A decoded separator (%2F, %5C) is a separator:
+		// coverage matching splits it too, and the two
+		// inventories must agree on what matched.
+		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			switch part {
+			case ".":
+			case "..":
+				if len(out) > 0 {
+					out = out[:len(out)-1]
+				}
+			default:
+				out = append(out, part)
+			}
+		}
+	}
+	return out, true
+}
+
+// canonicalPath renders canonical segments as the path
+// handed to coverage matching, re-escaped so a decoded
+// ';', '?' or '#' inside a segment stays inside it.
+func canonicalPath(segments []string) string {
+	escaped := make([]string, len(segments))
+	for i, seg := range segments {
+		escaped[i] = url.PathEscape(seg)
+	}
+	return "/" + strings.Join(escaped, "/")
+}
+
+// displaySegment renders one segment for a template:
+// ID-shaped folds to {id}; token/secret-shaped,
+// parameter-bearing, whitespace/control/format-bearing,
+// invalid-UTF-8 or over-long segments fold to
+// {redacted} rather than echoing a value; ordinary
+// route words render unchanged. exact reports that the
+// rendering lost distinction only through the length
+// bound, so the aggregation key must keep the raw
+// segment and distinct long routes stay distinct.
+func displaySegment(seg string) (display string, hasID, exact bool) {
+	if strings.ContainsAny(seg, `/\`) {
+		parts := strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '/' || r == '\\'
+		})
+		displays := make([]string, len(parts))
+		for i, part := range parts {
+			d, id, ex := displaySegment(part)
+			displays[i] = d
+			hasID = hasID || id
+			exact = exact || ex
+		}
+		return strings.Join(displays, "/"), hasID, exact
+	}
+	if isDottedVersion(seg) {
+		return seg, false, false
+	}
+	if hasSecretPrefix(seg) || !utf8.ValidString(seg) {
+		return "{redacted}", false, false
+	}
+	for _, r := range seg {
+		if unicode.IsSpace(r) || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return "{redacted}", false, false
+		}
+	}
+	if models.IsTokenPathSegment(seg) {
+		return "{redacted}", false, false
+	}
+	if isIDShaped(seg) {
+		return "{id}", true, false
+	}
+	if folded := models.FoldPathSegment(seg); folded != seg {
+		return folded, folded == "{id}", false
+	}
+	if len(seg) > 64 {
+		return "{redacted}", false, true
+	}
+	if strings.ContainsAny(seg, "=;@") {
+		return "{redacted}", false, false
+	}
+	return seg, false, false
+}
+
+// renderSegments renders segments as an aggregation key
+// (exact, never printed) and a bounded display template
+// (segment count and length capped), plus whether any
+// segment was an ID. With preserveParams, a declared
+// {param} segment renders as itself (spec paths).
+func renderSegments(segments []string, preserveParams bool) (key, display string, hasID bool) {
+	keyParts := make([]string, len(segments))
+	shown := segments
+	if len(shown) > 32 {
+		shown = shown[:32]
+	}
+	displayParts := make([]string, len(shown))
+	for i, seg := range segments {
+		var disp string
+		var id, exact bool
+		if preserveParams && isParamSegment(seg) {
+			disp = seg
+		} else {
+			disp, id, exact = displaySegment(seg)
+		}
+		hasID = hasID || id
+		keyParts[i] = disp
+		if exact {
+			keyParts[i] = disp + "\x00" + seg
+		}
+		if i < len(displayParts) {
+			displayParts[i] = disp
+		}
+	}
+	key = "/" + strings.Join(keyParts, "/")
+	display = "/" + strings.Join(displayParts, "/")
+	if len(segments) > 32 {
+		display += "/…"
+	}
+	return key, capRunes(display, 512), hasID
+}
+
+// isParamSegment reports whether a spec path segment is
+// a declared {param} placeholder safe to print as-is.
+func isParamSegment(seg string) bool {
+	if len(seg) < 3 || len(seg) > 66 ||
+		seg[0] != '{' || seg[len(seg)-1] != '}' {
+		return false
+	}
+	inner := seg[1 : len(seg)-1]
+	return !strings.ContainsAny(inner, " \t\r\n@=;{}") &&
+		utf8.ValidString(inner)
+}
+
 // pathTemplate renders a URL path with ID-shaped segments
 // collapsed, and reports whether any segment was an ID.
 func pathTemplate(rawURL string) (string, bool) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
+	segments, ok := canonicalSegments(rawURL)
+	if !ok {
 		return "/", false
 	}
+	_, display, hasID := renderSegments(segments, false)
+	return display, hasID
+}
+
+// sanitizeOperation renders a declared operation safe to
+// print: token/secret/control/over-long path segments
+// fold away (declared {param} placeholders survive) and
+// a hostile operationId cannot inject report lines or
+// echo a credential. Normal operations render unchanged.
+func sanitizeOperation(op models.Operation) models.Operation {
 	segments := []string{}
-	hasID := false
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
-			continue
-		}
-		if models.IsTokenPathSegment(seg) {
-			segments = append(segments, "{redacted}")
-		} else if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-			hasID = true
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+	for _, seg := range strings.Split(op.Path, "/") {
+		if seg != "" {
+			segments = append(segments, seg)
 		}
 	}
-	return "/" + strings.Join(segments, "/"), hasID
+	_, display, _ := renderSegments(segments, true)
+	op.Path = display
+	op.OperationID = displayLabel(normalizeLabel(op.OperationID))
+	return op
+}
+
+// cleanDetailField renders a method/template safe for a
+// one-line Detail sentence even when the route was
+// hand-built with hostile values: controls and format
+// characters escape visibly, length is bounded.
+func cleanDetailField(s string, cap int) string {
+	var b strings.Builder
+	runes := 0
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		s = s[size:]
+		runes++
+		if runes > cap {
+			b.WriteString("…")
+			break
+		}
+		switch {
+		case r == utf8.RuneError && size == 1:
+			b.WriteString("�")
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // ShadowRoute is one recorded route the spec does not
@@ -162,13 +680,15 @@ type ShadowRoute struct {
 
 // Detail explains the shadow route in one sentence.
 func (s ShadowRoute) Detail() string {
+	method := cleanDetailField(s.Method, 64)
+	template := cleanDetailField(s.Template, 512)
 	switch s.Verdict {
 	case VerdictShadowOpen:
-		return fmt.Sprintf("%s %s is not declared in the spec and served %d success(es) with no refusal ever observed — undocumented and serving; whatever review the declared operations went through, this route was not in it", s.Method, s.Template, s.Successes)
+		return fmt.Sprintf("%s %s is not declared in the spec and served %d success(es) with no refusal ever observed — undocumented and serving; whatever review the declared operations went through, this route was not in it", method, template, s.Successes)
 	case VerdictShadowRefused:
-		return fmt.Sprintf("%s %s is not declared in the spec and refused %d time(s) — some check exists, or the route is dead; either way it pushed back", s.Method, s.Template, s.Refusals)
+		return fmt.Sprintf("%s %s is not declared in the spec and refused %d time(s) — some check exists, or the route is dead; either way it pushed back", method, template, s.Refusals)
 	default:
-		return fmt.Sprintf("%s %s is not declared in the spec and showed neither success nor refusal — the recordings say nothing about its checks", s.Method, s.Template)
+		return fmt.Sprintf("%s %s is not declared in the spec and showed neither success nor refusal — the recordings say nothing about its checks", method, template)
 	}
 }
 
@@ -192,6 +712,16 @@ type Report struct {
 // Analyze inventories spec↔runtime drift: recorded routes
 // matching no declared operation (shadow), and declared
 // operations no recording exercised (zombie).
+//
+// Recordings are normalised before matching — method,
+// identity and URL spellings a handler would treat as
+// the plain form (padding, control/format splits,
+// backslashes, dot segments, matrix parameters) match
+// and aggregate as that form — and matching itself is
+// still coverage's, over the normalised exchanges, so
+// the two inventories cannot disagree. Matching runs
+// once per distinct (method, path), not once per
+// recording, and only against operations of that method.
 func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 	operations := coverage.SpecOperations(spec)
 	report := Report{
@@ -200,49 +730,159 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 		Shadow:         []ShadowRoute{},
 		Zombie:         []ZombieOp{},
 	}
-	for _, entry := range coverage.CoverageReport(operations, exchanges) {
-		if entry.Hits > 0 {
-			report.ExercisedOps++
-		} else {
-			report.Zombie = append(report.Zombie, ZombieOp{Operation: entry.Operation, Verdict: VerdictZombie})
+
+	type normalized struct {
+		method, identity, path string
+		templateKey, template  string
+		hasID, matched         bool
+		status                 int
+	}
+	// Caches keyed by the raw recorded strings: a hostile
+	// recording repeated 20k times is normalised once.
+	methodCache := map[string]string{}
+	identityCache := map[string]string{}
+	type urlInfo struct {
+		path, key, display string
+		hasID              bool
+	}
+	urlCache := map[string]urlInfo{}
+	norm := make([]normalized, len(exchanges))
+	distinct := map[string]*normalized{}
+	distinctList := []*normalized{}
+	for i, ex := range exchanges {
+		method, ok := methodCache[ex.Method]
+		if !ok {
+			method = normalizeMethod(ex.Method)
+			methodCache[ex.Method] = method
+		}
+		identity, ok := identityCache[ex.IdentityLabel]
+		if !ok {
+			identity = normalizeLabel(ex.IdentityLabel)
+			identityCache[ex.IdentityLabel] = identity
+		}
+		info, ok := urlCache[ex.URL]
+		if !ok {
+			segments, parsed := canonicalSegments(ex.URL)
+			if parsed {
+				key, display, hasID := renderSegments(segments, false)
+				info = urlInfo{path: canonicalPath(segments),
+					key: key, display: display, hasID: hasID}
+			} else {
+				// Unparseable: templates to "/" and matches
+				// nothing — a malformed recording exercises
+				// no declared operation.
+				info = urlInfo{path: "/\x00unparseable",
+					key: "/", display: "/"}
+			}
+			urlCache[ex.URL] = info
+		}
+		norm[i] = normalized{
+			method: method, identity: identity, path: info.path,
+			templateKey: info.key, template: info.display,
+			hasID: info.hasID, status: ex.Status,
+		}
+		distinctKey := method + "\x00" + info.path
+		if _, seen := distinct[distinctKey]; !seen {
+			distinct[distinctKey] = &norm[i]
+			distinctList = append(distinctList, &norm[i])
 		}
 	}
+
+	// Exercised operations, via coverage over the
+	// distinct normalised exchanges and only the
+	// operations whose method was recorded at all.
+	opsByMethod := map[string][]models.Operation{}
+	for _, op := range operations {
+		opsByMethod[op.Method] = append(opsByMethod[op.Method], op)
+	}
+	exercised := make([]bool, len(operations))
+	if len(distinctList) > 0 && len(operations) > 0 {
+		methodsPresent := map[string]bool{}
+		distinctExchanges := make([]models.Exchange, len(distinctList))
+		for i, d := range distinctList {
+			methodsPresent[d.method] = true
+			distinctExchanges[i] = models.Exchange{
+				Method: d.method, URL: d.path,
+			}
+		}
+		subset := []models.Operation{}
+		subsetIndex := []int{}
+		for i, op := range operations {
+			if methodsPresent[op.Method] {
+				subset = append(subset, op)
+				subsetIndex = append(subsetIndex, i)
+			}
+		}
+		for j, entry := range coverage.CoverageReport(subset, distinctExchanges) {
+			if entry.Hits > 0 {
+				exercised[subsetIndex[j]] = true
+			}
+		}
+		// Matched-ness per distinct (method, path), also
+		// coverage's call, against that method's operations.
+		for _, d := range distinctList {
+			d.matched = coverage.OperationForURL(
+				opsByMethod[d.method], d.method, d.path) != nil
+		}
+	}
+	for i, op := range operations {
+		if exercised[i] {
+			report.ExercisedOps++
+		} else {
+			report.Zombie = append(report.Zombie, ZombieOp{
+				Operation: sanitizeOperation(op),
+				Verdict:   VerdictZombie,
+			})
+		}
+	}
+
 	type routeAgg struct {
+		key        string
 		route      ShadowRoute
 		identities map[string]bool
 	}
 	routes := map[string]*routeAgg{}
-	for _, ex := range exchanges {
-		if coverage.OperationForURL(operations, ex.Method, ex.URL) != nil {
+	for i := range norm {
+		ex := &norm[i]
+		if distinct[ex.method+"\x00"+ex.path].matched {
 			report.MatchedExchanges++
 			continue
 		}
-		method := strings.ToUpper(ex.Method)
-		template, hasID := pathTemplate(ex.URL)
-		key := method + " " + template
+		key := ex.method + "\x00" + ex.templateKey
 		agg, ok := routes[key]
 		if !ok {
 			agg = &routeAgg{
-				route:      ShadowRoute{Method: method, Template: template, HasObjectID: hasID},
+				key: key,
+				route: ShadowRoute{
+					Method:   displayMethod(ex.method),
+					Template: ex.template,
+				},
 				identities: map[string]bool{},
 			}
 			routes[key] = agg
 		}
-		if hasID {
+		if ex.hasID {
 			agg.route.HasObjectID = true
 		}
 		agg.route.Hits++
-		agg.identities[ex.IdentityLabel] = true
-		if isSuccess(ex.Status) {
+		if ex.identity != "" {
+			agg.identities[ex.identity] = true
+		}
+		if isSuccess(ex.status) {
 			agg.route.Successes++
 		}
-		if isRefusal(ex.Status) {
+		if isRefusal(ex.status) {
 			agg.route.Refusals++
 		}
 	}
+	aggs := make([]*routeAgg, 0, len(routes))
 	for _, agg := range routes {
-		route := agg.route
-		route.Identities = sortedKeys(agg.identities)
+		route := &agg.route
+		shown := map[string]bool{}
+		for identity := range agg.identities {
+			shown[displayLabel(identity)] = true
+		}
+		route.Identities = sortedKeys(shown)
 		switch {
 		case route.Successes > 0 && route.Refusals == 0:
 			route.Verdict = VerdictShadowOpen
@@ -251,23 +891,33 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 		default:
 			route.Verdict = VerdictShadowInconclusive
 		}
-		report.Shadow = append(report.Shadow, route)
+		aggs = append(aggs, agg)
 	}
 	severity := map[string]int{
 		VerdictShadowOpen:         0,
 		VerdictShadowInconclusive: 1,
 		VerdictShadowRefused:      2,
 	}
-	sort.Slice(report.Shadow, func(i, j int) bool {
-		a, b := report.Shadow[i], report.Shadow[j]
+	// The exact aggregation key is the final tiebreak, so
+	// routes whose bounded display collides (distinct
+	// over-long segments) still order deterministically
+	// regardless of input order.
+	sort.Slice(aggs, func(i, j int) bool {
+		a, b := aggs[i].route, aggs[j].route
 		if severity[a.Verdict] != severity[b.Verdict] {
 			return severity[a.Verdict] < severity[b.Verdict]
 		}
 		if a.Template != b.Template {
 			return a.Template < b.Template
 		}
-		return a.Method < b.Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
+		}
+		return aggs[i].key < aggs[j].key
 	})
+	for _, agg := range aggs {
+		report.Shadow = append(report.Shadow, agg.route)
+	}
 	return report
 }
 
