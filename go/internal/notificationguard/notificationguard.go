@@ -43,6 +43,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -107,13 +108,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -126,7 +127,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -157,61 +160,183 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-// apiPatterns maps each Notification call shape to its
-// quiet verdict and category shape. Identifiers are
-// case-sensitive; the Notification object may be bare or on
-// a global object (window/self/globalThis/top/parent), in
-// dot, bracket or optional-chain notation. A bare
-// Notification.permission read is not a prompt or a show
-// and is not inventoried. Matches preceded by a member dot
-// or $ (foo.Notification, $Notification) are other objects
-// and are filtered in scan.
-const globalObject = `(?:window|self|globalThis|top|parent)`
+// Call shapes on lexed code (bracket/optional-chain
+// spellings already normalised to dot form, literals as
+// placeholders): the Notification object bare or on a
+// global object, aliases and destructured
+// requestPermission, and any receiver's
+// showNotification. A bare Notification.permission read
+// is not a prompt or a show and is not inventoried.
+var (
+	requestRe = regexp.MustCompile(
+		`(?:\b(window|self|globalThis|top|parent)\s*\.\s*Notification|\bNotification)` +
+			`\s*\.\s*requestPermission\s*\(`)
+	constructRe = regexp.MustCompile(
+		`\bnew\s+(?:(window|self|globalThis|top|parent)\s*\.\s*Notification|\bNotification)\s*\(`)
+	showRe   = regexp.MustCompile(`\.\s*showNotification\s*\(`)
+	shadowRe = regexp.MustCompile(
+		`\b(?:const|let|var|function|class)\s+Notification\b` +
+			`|\bimport\s+Notification\b|[(,]\s*Notification\s*[,)=]`)
+	aliasRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*` +
+			`(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?Notification\b`)
+	destructureRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{[^}]*\brequestPermission\s*(?::\s*([A-Za-z_$][\w$]*))?[^}]*\}\s*=\s*` +
+			`(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?Notification\b`)
+)
 
-func memberOf(name string) string {
-	return `(?:\s*(?:\?\.|\.)\s*` + name +
-		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
-}
-
-var apiPatterns = []struct {
-	re      *regexp.Regexp
-	verdict string
-	shape   string
-	// anyReceiver: showNotification's receiver is whatever
-	// registration object the page holds, so the member
-	// filter does not apply to it.
-	anyReceiver bool
-}{
-	{regexp.MustCompile(`(?:\b` + globalObject + memberOf("Notification") +
-		`|\bNotification)` + memberOf("requestPermission") +
-		`\s*(?:\?\.\s*)?\(`),
-		VerdictRequestPermission, "Notification:requestPermission", false},
-	{regexp.MustCompile(`\bnew\s+(?:` + globalObject + memberOf("Notification") +
-		`|\bNotification)\s*\(`),
-		VerdictShow, "Notification:construct", false},
-	{regexp.MustCompile(memberOf("showNotification") + `\s*(?:\?\.\s*)?\(`),
-		VerdictShow, "service-worker:showNotification", true},
-}
-
-// scan inventories one body. add records one hit. On an
+// scan inventories one body: only executable JS counts
+// (comments/strings/prose/template content inert). On an
 // insecure page every shape is loud instead of quiet —
 // one judgement per call, shape preserved.
 func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	body := codeView(rawBody)
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
-	for _, pattern := range apiPatterns {
-		for _, m := range pattern.re.FindAllStringIndex(body, -1) {
-			if !pattern.anyReceiver && precededByMember(body, m[0]) {
-				continue
+	emit := func(verdict, shape string) {
+		if insecure {
+			add(VerdictInsecureContext, true, shape)
+		} else {
+			add(verdict, false, shape)
+		}
+	}
+	for _, snippet := range extractJS(rawBody) {
+		lower := strings.ToLower(snippet)
+		if !(strings.Contains(lower, "notification") ||
+			strings.Contains(lower, `\u`)) {
+			continue
+		}
+		code, _ := lexJS(snippet)
+		scanCode(code, emit)
+	}
+}
+
+func scanCode(code string, emit func(verdict, shape string)) {
+	shadowed := shadowRe.MatchString(code)
+	for _, m := range requestRe.FindAllStringSubmatchIndex(code, -1) {
+		if precededByMember(code, m[0]) || (shadowed && m[2] < 0) {
+			continue
+		}
+		emit(VerdictRequestPermission, "Notification:requestPermission")
+	}
+	for _, m := range constructRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && m[2] < 0 {
+			continue
+		}
+		emit(VerdictShow, "Notification:construct")
+	}
+	for range showRe.FindAllStringIndex(code, -1) {
+		emit(VerdictShow, "service-worker:showNotification")
+	}
+	// Aliases: const N = Notification; N.requestPermission()
+	// / new N(...) — only until any reassignment.
+	for _, am := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
+		name := code[am[2]:am[3]]
+		if name == "Notification" {
+			continue
+		}
+		end := reassignmentAt(code, name, am[1])
+		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*\.\s*requestPermission\s*\(`)
+		for _, m := range useRe.FindAllStringIndex(code, -1) {
+			if m[0] >= am[1] && m[0] < end &&
+				!precededByMember(code, m[0]) {
+				emit(VerdictRequestPermission, "Notification:requestPermission")
 			}
-			if insecure {
-				add(VerdictInsecureContext, true, pattern.shape)
-			} else {
-				add(pattern.verdict, false, pattern.shape)
+		}
+		newRe := regexp.MustCompile(`\bnew\s+` + regexp.QuoteMeta(name) + `\s*\(`)
+		for _, m := range newRe.FindAllStringIndex(code, -1) {
+			if m[0] >= am[1] && m[0] < end {
+				emit(VerdictShow, "Notification:construct")
 			}
 		}
 	}
+	// Destructured requestPermission.
+	for _, dm := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+		name := "requestPermission"
+		if dm[2] >= 0 {
+			name = code[dm[2]:dm[3]]
+		}
+		end := reassignmentAt(code, name, dm[1])
+		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
+		for _, m := range useRe.FindAllStringIndex(code, -1) {
+			if m[0] >= dm[1] && m[0] < end &&
+				!precededByMember(code, m[0]) {
+				emit(VerdictRequestPermission, "Notification:requestPermission")
+			}
+		}
+	}
+}
+
+func reassignmentAt(code, name string, from int) int {
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*=(?:[^=>]|$)`)
+	if loc := re.FindStringIndex(code[from:]); loc != nil {
+		return from + loc[0]
+	}
+	return len(code)
+}
+
+// parsePage parses a page URL, decoding a percent-encoded
+// host the way browsers do instead of dropping the page.
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel folds an identity label for aggregation.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -237,6 +362,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

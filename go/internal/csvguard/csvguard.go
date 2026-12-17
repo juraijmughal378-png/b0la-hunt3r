@@ -93,7 +93,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, leading string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -106,7 +106,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if leading != "" {
 			g.leading[leading] = true
@@ -175,12 +175,21 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 		essence, _, _ := strings.Cut(ct, ";")
 		switch strings.ToLower(strings.TrimSpace(essence)) {
 		case "text/csv", "application/csv",
+			"text/x-csv", "application/x-csv",
 			"application/vnd.ms-excel",
-			"text/comma-separated-values":
+			"text/comma-separated-values",
+			"text/tab-separated-values":
 			return true
 		}
 	}
-	if strings.HasSuffix(strings.ToLower(page.Path), ".csv") {
+	// .csv path spellings: trailing slash and matrix
+	// parameters still name the export (wave 39).
+	path := strings.ToLower(page.Path)
+	path = strings.TrimSuffix(path, "/")
+	if i := strings.Index(path, ";"); i >= 0 {
+		path = path[:i]
+	}
+	if strings.HasSuffix(path, ".csv") {
 		return true
 	}
 	trimmed := strings.TrimSpace(body)
@@ -194,11 +203,24 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 			lines = append(lines, strings.TrimRight(line, "\r"))
 		}
 	}
-	if len(lines) < 2 || !strings.Contains(lines[0], ",") {
+	if len(lines) < 2 {
+		return false
+	}
+	// Delimiter by header shape: comma, semicolon
+	// (European Excel) or tab (TSV) exports all count
+	// (wave 39).
+	delim := byte(0)
+	for _, cand := range []byte{',', ';', '\t'} {
+		if strings.ContainsRune(lines[0], rune(cand)) {
+			delim = cand
+			break
+		}
+	}
+	if delim == 0 {
 		return false
 	}
 	// Header-ish first line: mostly letters, digits,
-	// underscores, spaces and commas.
+	// underscores, spaces and the delimiter.
 	header := lines[0]
 	letters := 0
 	for _, r := range header {
@@ -206,7 +228,7 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
 			letters++
 		case r >= '0' && r <= '9' || r == '_' || r == ' ' ||
-			r == ',' || r == '"' || r == '-' || r == '.':
+			r == rune(delim) || r == '"' || r == '-' || r == '.':
 		default:
 			return false
 		}
@@ -214,13 +236,13 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 	if letters == 0 {
 		return false
 	}
-	commaLines := 0
+	delimLines := 0
 	for _, line := range lines {
-		if strings.Contains(line, ",") {
-			commaLines++
+		if strings.ContainsRune(line, rune(delim)) {
+			delimLines++
 		}
 	}
-	return commaLines*2 > len(lines)
+	return delimLines*2 > len(lines)
 }
 
 // csvRows parses CSV rows, tolerating ragged and lazily
@@ -234,6 +256,9 @@ func csvRows(body string) [][]string {
 	if first, _, _ := strings.Cut(body, "\n"); strings.Contains(first, ";") &&
 		!strings.Contains(first, ",") {
 		reader.Comma = ';'
+	} else if first, _, _ := strings.Cut(body, "\n"); strings.Contains(first, "\t") &&
+		!strings.Contains(first, ",") && !strings.Contains(first, ";") {
+		reader.Comma = '\t'
 	}
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
@@ -307,8 +332,21 @@ func formulaCore(rest string) (string, bool) {
 	case '=':
 		// Spreadsheets accept "= 2+5" (space after the
 		// equals) as a formula too (coverage review
-		// 2026-12-13).
+		// 2026-12-13), and a sign chain behind the equals
+		// ("=+2+5", "=-A1", "=@SUM(A1)", wave 39). A bare
+		// signed number or name ("=+5", "=+alice") is not
+		// flagged, matching the +/- rules below.
 		body := strings.TrimLeft(rest[1:], " \t")
+		if body != "" && (body[0] == '+' || body[0] == '-' ||
+			body[0] == '@') {
+			inner := strings.TrimLeft(body[1:], " \t")
+			if inner != "" && (isAlphaNum(inner[0]) || inner[0] == '(') &&
+				(strings.ContainsAny(inner, "+-*/^&(),") ||
+					isCellRef(inner)) {
+				return "equals", true
+			}
+			return "", false
+		}
 		if body != "" && (isAlphaNum(body[0]) || body[0] == '(') &&
 			(strings.ContainsAny(body, "+-*/^&(),") || isLetter(body[0])) {
 			return "equals", true
@@ -323,7 +361,7 @@ func formulaCore(rest string) (string, bool) {
 			return "", false
 		}
 		if (isAlphaNum(body[0]) || body[0] == '(') &&
-			strings.ContainsAny(body, "+-*/^(),") {
+			(strings.ContainsAny(body, "+-*/^(),") || isCellRef(body)) {
 			return class, true
 		}
 	case '@':
@@ -334,6 +372,25 @@ func formulaCore(rest string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// isCellRef reports whether body is a bare spreadsheet
+// cell reference (A1, AA100): "+A1" and "-B2" evaluate as
+// formulas, while "+alice" is a name (wave 39).
+func isCellRef(body string) bool {
+	i := 0
+	for i < len(body) && isLetter(body[i]) {
+		i++
+	}
+	if i == 0 || i > 3 || i == len(body) {
+		return false
+	}
+	for j := i; j < len(body); j++ {
+		if body[j] < '0' || body[j] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isLetter(b byte) bool {
@@ -418,4 +475,30 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel strips control characters (detail-line
+// injection) and surrounding padding from an identity
+// label so padding variants aggregate together.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it, so padded
+// spellings aggregate and cannot inject detail lines.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

@@ -28,7 +28,7 @@
     {
       "module": "recovery",
       "verdict": "recovery_enumeration_split",
-      "subject": "POST 127.0.0.1:4100/harbor/api/account-recovery/request",
+      "subject": "POST localhost:4100/harbor/api/account-recovery/request",
       "loud": true
     },
     {
@@ -48,6 +48,18 @@
       "verdict": "webhook_metadata_callback_referenced",
       "subject": "POST http://127.0.0.1:4100/harbor/api/integrations/webhooks",
       "loud": true
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET export /harbor/api/exports/quarterly-link",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET export /harbor/api/exports/receipt-link",
+      "loud": false
     },
     {
       "module": "bizflow",

@@ -116,6 +116,30 @@ var executableExtensions = map[string]bool{
 	"cfm": true, "cfc": true, "pl": true, "py": true, "rb": true,
 	"html": true, "htm": true, "xhtml": true, "shtml": true,
 	"svgz": true, "cgi": true, "dll": true, "so": true,
+	// Server config/credential files: uploading one into a
+	// web root reconfigures the server or exposes hashes.
+	"htaccess": true, "htpasswd": true,
+}
+
+// knownBenignExtensions are final extensions a server
+// recognises as a non-executable type. An executable
+// component before one of these (shell.php.png) is judged
+// by the final extension; before anything else
+// (shell.php.zzzunknown, shell.php.123) Apache-style
+// handler fallback can still route it to the executable
+// handler (wave 41).
+var knownBenignExtensions = map[string]bool{
+	"png": true, "jpg": true, "jpeg": true, "gif": true,
+	"webp": true, "bmp": true, "ico": true, "tif": true,
+	"tiff": true, "svg": true, "txt": true, "md": true,
+	"pdf": true, "zip": true, "gz": true, "tar": true,
+	"bz2": true, "xz": true, "7z": true, "rar": true,
+	"mp4": true, "mp3": true, "wav": true, "ogg": true,
+	"webm": true, "mov": true, "avi": true, "doc": true,
+	"docx": true, "xls": true, "xlsx": true, "ppt": true,
+	"pptx": true, "csv": true, "json": true, "xml": true,
+	"log": true, "bin": true, "dat": true, "bak": true,
+	"tmp": true,
 }
 
 // uploadSegments are the path-segment tokens that suggest
@@ -212,6 +236,10 @@ func joinStatuses(statuses []int) string {
 type candidate struct {
 	extension string
 	traversal bool
+	// executable marks a handler-fallback shape: an
+	// executable component before an unrecognised final
+	// extension (shell.php.zzzunknown).
+	executable bool
 }
 
 // Analyze inventories upload-shaped traffic in the
@@ -224,6 +252,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		statuses        map[int]bool
 		served          bool // any 2xx
 		traversalServed bool // traversal filename answered 2xx
+		execServed      bool // handler-fallback shape answered 2xx
 	}
 	groups := map[string]*entryAgg{}
 	for _, ex := range exchanges {
@@ -245,7 +274,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = agg
 			}
 			agg.entry.Hits++
-			if label := strings.TrimSpace(ex.IdentityLabel); label != "" {
+			if label := cleanIdentity(ex.IdentityLabel); label != "" {
 				agg.identities[label] = true
 			}
 			agg.statuses[ex.Status] = true
@@ -253,6 +282,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				agg.served = true
 				if cand.traversal {
 					agg.traversalServed = true
+				}
+				if cand.executable {
+					agg.execServed = true
 				}
 			}
 		}
@@ -263,7 +295,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		entry.Identities = sortedKeys(agg.identities)
 		entry.Statuses = sortedStatuses(agg.statuses)
 		switch {
-		case agg.served && executableExtensions[entry.Extension]:
+		case agg.served && (executableExtensions[entry.Extension] || agg.execServed):
 			entry.Verdict = VerdictExecutableUploadServed
 		case agg.served && entry.Extension == "svg":
 			entry.Verdict = VerdictSVGUploadServed
@@ -351,19 +383,41 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 	// one exchange carrying the same file twice is one hit,
 	// while two different files in one multipart body are
 	// one hit on each extension's entry.
-	byExtension := map[string]bool{} // extension -> traversal seen
-	for _, name := range multipartFilenames(ex.RequestBody) {
+	byExtension := map[string]*candidate{}
+	addName := func(name string) {
 		ext := extensionOf(name)
-		byExtension[ext] = byExtension[ext] || isTraversalFilename(name)
+		cand, ok := byExtension[ext]
+		if !ok {
+			cand = &candidate{extension: ext}
+			byExtension[ext] = cand
+		}
+		cand.traversal = cand.traversal || isTraversalFilename(name)
+		cand.executable = cand.executable || hasExecutableComponent(name)
+	}
+	for _, name := range multipartFilenames(ex.RequestBody) {
+		addName(name)
 	}
 	for _, name := range jsonFilenames(ex.RequestBody) {
-		ext := extensionOf(name)
-		byExtension[ext] = byExtension[ext] || isTraversalFilename(name)
+		addName(name)
+	}
+	// A filename carried in the query string
+	// (POST /upload?filename=shell.php) is the same shape.
+	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
+		for key, list := range values {
+			if !jsonFilenameFields[normaliseField(key)] {
+				continue
+			}
+			for _, value := range list {
+				if extensionOf(value) != "" || isTraversalFilename(value) {
+					addName(value)
+				}
+			}
+		}
 	}
 	if len(byExtension) > 0 {
 		candidates := make([]candidate, 0, len(byExtension))
-		for ext, traversal := range byExtension {
-			candidates = append(candidates, candidate{extension: ext, traversal: traversal})
+		for _, cand := range byExtension {
+			candidates = append(candidates, *cand)
 		}
 		sort.Slice(candidates, func(i, j int) bool {
 			return candidates[i].extension < candidates[j].extension
@@ -375,7 +429,11 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 	// still surface. The extension, if any, comes from a
 	// file-like final segment (PUT /media/shell.php).
 	if pathSuggestsUpload(parsed.Path) {
-		return parsed, []candidate{{extension: extensionOf(lastSegment(parsed.Path))}}, true
+		last := lastSegment(parsed.Path)
+		return parsed, []candidate{{
+			extension:  extensionOf(last),
+			executable: hasExecutableComponent(last),
+		}}, true
 	}
 	return nil, nil, false
 }
@@ -387,7 +445,24 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 // shape; they are never stored on an entry.
 func multipartFilenames(body string) []string {
 	var names []string
-	for _, match := range multipartFilenameRe.FindAllStringSubmatch(body, -1) {
+	for _, loc := range multipartFilenameRe.FindAllStringSubmatchIndex(body, -1) {
+		// A field whose name merely ends in "filename"
+		// (xfilename=, data-filename=) is not a multipart
+		// filename part (wave 41).
+		if loc[0] > 0 {
+			prev := body[loc[0]-1]
+			if prev == '_' || prev == '-' ||
+				(prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+				(prev >= '0' && prev <= '9') {
+				continue
+			}
+		}
+		match := make([]string, 4)
+		for i := 0; i < 4; i++ {
+			if loc[2*i] >= 0 {
+				match[i] = body[loc[2*i]:loc[2*i+1]]
+			}
+		}
 		name := match[1]
 		if name == "" {
 			name = match[2]
@@ -452,6 +527,35 @@ func jsonFilenames(body string) []string {
 	return names
 }
 
+// hasExecutableComponent reports the Apache handler-
+// fallback shape: an executable extension component before
+// a final component that is neither executable itself nor
+// a known benign type (shell.php.zzzunknown, shell.php.123).
+func hasExecutableComponent(name string) bool {
+	base := strings.TrimSpace(decodeRepeatedly(name))
+	if idx := strings.IndexByte(base, 0); idx >= 0 {
+		base = base[:idx]
+	}
+	base = strings.TrimRight(base, `/\. `)
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	parts := strings.Split(strings.ToLower(base), ".")
+	if len(parts) < 3 {
+		return false
+	}
+	final := parts[len(parts)-1]
+	if executableExtensions[final] || knownBenignExtensions[final] {
+		return false
+	}
+	for _, part := range parts[1 : len(parts)-1] {
+		if executableExtensions[part] {
+			return true
+		}
+	}
+	return false
+}
+
 // extensionOf returns the lowercased extension (no dot) of
 // a filename or file-like path segment, or "" when there is
 // none. Query and fragment suffixes, percent-encoding and
@@ -463,8 +567,11 @@ func extensionOf(name string) string {
 	if idx := strings.IndexByte(name, 0); idx >= 0 {
 		name = name[:idx]
 	}
-	if idx := strings.Index(name, "::$DATA"); idx >= 0 {
-		name = name[:idx]
+	// NTFS alternate data stream spellings, any case:
+	// shell.php::$data and shell.php:$DATA both name the
+	// shell.php stream (wave 41).
+	if idx := strings.Index(strings.ToLower(name), ":$"); idx >= 0 {
+		name = strings.TrimRight(name[:idx], ":")
 	}
 	if idx := strings.Index(name, ";"); idx >= 0 {
 		name = name[:idx]
@@ -472,6 +579,9 @@ func extensionOf(name string) string {
 	if idx := strings.IndexAny(name, "?#"); idx >= 0 {
 		name = name[:idx]
 	}
+	// Trailing separators (shell.php/, shell.php//) do not
+	// change the file the name denotes (wave 41).
+	name = strings.TrimRight(name, `/\`)
 	if idx := strings.LastIndexAny(name, `/\`); idx >= 0 {
 		base := name[idx+1:]
 		if strings.HasPrefix(base, ".") && idx > 0 {
@@ -621,6 +731,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = stripControl(seg)
 		if seg == "" {
 			continue
 		}
@@ -636,17 +747,41 @@ func endpointTemplate(parsed *url.URL) string {
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +
-		normaliseHost(parsed.Host) + "/" + strings.Join(segments, "/")
+		normaliseHost(parsed.Scheme, parsed.Host) + "/" + strings.Join(segments, "/")
 }
 
-func normaliseHost(host string) string {
+// normaliseHost lowercases the host, drops a trailing dot
+// and drops the port only when it is the scheme's default:
+// https://host:80 is a distinct origin from https://host
+// (wave 41).
+func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
+		port := host[i+1:]
+		if (strings.EqualFold(scheme, "http") && port == "80") ||
+			(strings.EqualFold(scheme, "https") && port == "443") {
 			host = host[:i]
 		}
 	}
 	return strings.TrimSuffix(host, ".")
+}
+
+// stripControl removes control characters so a smuggled
+// %0a cannot forge report lines via an endpoint segment.
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// cleanIdentity normalises an identity label for grouping
+// and display: padding and control characters never split
+// one identity or forge report lines (wave 41).
+func cleanIdentity(label string) string {
+	return strings.TrimSpace(stripControl(label))
 }
 
 func shortIDSegment(seg string) bool {

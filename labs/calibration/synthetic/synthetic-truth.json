@@ -35,7 +35,7 @@
             "id": "synthetic-recovery-enumeration-split",
             "module": "recovery",
             "note": "Construction intent, labelled before running signals: account-recovery request answered 200 for mara and 404 for jonas on the same template, an account-existence oracle shape.",
-            "subject": "POST 127.0.0.1:4100/harbor/api/account-recovery/request"
+            "subject": "POST localhost:4100/harbor/api/account-recovery/request"
         },
         {
             "expected": "signal",

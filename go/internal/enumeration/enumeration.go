@@ -58,7 +58,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^-?\d+$`)
+	numericRe  = regexp.MustCompile(`^[+-]?\d+$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -79,7 +79,7 @@ const (
 // collapsed) and that ID's value. ok is false when the path
 // carries no numeric ID.
 func familyOf(rawURL string) (family string, id int64, ok bool) {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := parsePage(rawURL)
 	if err != nil {
 		return "", 0, false
 	}
@@ -97,6 +97,12 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg != "" {
 			segments = append(segments, strings.ToLower(seg))
 		}
@@ -116,7 +122,7 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 	}
 	if lastNumeric < 0 {
 		// Query-carried ID walk (?id=1..6).
-		for _, name := range []string{"id", "user_id", "userid", "object_id"} {
+		for _, name := range []string{"id", "user_id", "userid", "userId", "object_id", "objectId"} {
 			if raw := parsed.Query().Get(name); numericRe.MatchString(raw) {
 				if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
 					parts := []string{}
@@ -134,14 +140,6 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 		parts = append(parts, foldSegment(seg))
 	}
 	return "/" + strings.Join(parts, "/") + "/{id}", value, true
-}
-
-func hostPrefix(parsed *url.URL) string {
-	if parsed.Host == "" {
-		return ""
-	}
-	host := strings.ToLower(parsed.Hostname())
-	return strings.ToLower(parsed.Scheme) + "://" + host
 }
 
 func foldSegment(seg string) string {
@@ -182,6 +180,11 @@ type Entry struct {
 	Successes      int
 	Refusals       int
 	Verdict        string
+	// host is the origin the family was seen on, kept
+	// unexported so output never prints it; it makes
+	// ordering deterministic when two hosts produce
+	// otherwise identical entries.
+	host string
 }
 
 // Detail explains the entry in one sentence.
@@ -212,6 +215,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		label := strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
+				return ' '
+			}
+			if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 				return -1
 			}
 			return r
@@ -223,14 +229,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		host := ""
-		if parsed, err := url.Parse(ex.URL); err == nil {
-			host = strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Hostname())
+		if parsed, err := parsePage(ex.URL); err == nil {
+			host = originOf(parsed)
 		}
 		key := label + "\x00" + host + "\x00" + family
 		agg, exists := entries[key]
 		if !exists {
 			agg = &entryAgg{
-				entry: Entry{Identity: label, Family: family},
+				entry: Entry{Identity: label, Family: family, host: host},
 				seen:  map[int64]bool{},
 			}
 			entries[key] = agg
@@ -272,7 +278,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 		for i := 1; i < len(agg.sequence); i++ {
-			if agg.sequence[i] == agg.sequence[i-1]+1 {
+			if agg.sequence[i-1] != 1<<63-1 && agg.sequence[i] == agg.sequence[i-1]+1 {
 				entry.MonotonicSteps++
 			}
 		}
@@ -291,7 +297,63 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Family != out[j].Family {
 			return out[i].Family < out[j].Family
 		}
-		return out[i].Identity < out[j].Identity
+		if out[i].Identity != out[j].Identity {
+			return out[i].Identity < out[j].Identity
+		}
+		return out[i].host < out[j].host
 	})
 	return out
+}
+
+// originOf renders scheme://host with the effective
+// port, so a non-default port is a different origin
+// while the default port spelled out merges.
+func originOf(parsed *url.URL) string {
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
+		port = trimmed
+	} else if port != "" {
+		port = "0"
+	}
+	if port == "" || scheme == "http" && port == "80" ||
+		scheme == "https" && port == "443" {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
+}
+
+// parsePage parses a recorded URL, percent-decoding a
+// host Go's parser rejects the way browsers do.
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }

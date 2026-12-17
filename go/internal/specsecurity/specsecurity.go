@@ -27,6 +27,7 @@ package specsecurity
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -44,37 +45,120 @@ func SecuritySchemes(spec map[string]any) map[string]string {
 	if schemes == nil {
 		return map[string]string{}
 	}
+	// Sorted iteration: sanitised names can collide (two
+	// token-shaped names both render "{redacted}"), and
+	// which description survives must not depend on map
+	// iteration order.
+	names := make([]string, 0, len(schemes))
+	for name := range schemes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	described := make(map[string]string, len(schemes))
-	for name, definition := range schemes {
-		def, ok := definition.(map[string]any)
-		if !ok {
-			described[name] = "undeclared type"
+	for _, name := range names {
+		if !validSchemeName(name) {
 			continue
 		}
-		kind := pythonStrPresent(def, "type", "unknown")
+		safe := safeSchemeName(name)
+		if _, taken := described[safe]; taken {
+			continue
+		}
+		def, ok := schemes[name].(map[string]any)
+		if !ok {
+			described[safe] = "undeclared type"
+			continue
+		}
+		kind := safeField(def, "type", "unknown")
 		switch kind {
 		case "http":
-			detail := pythonStrPresent(def, "scheme", "")
+			detail := safeField(def, "scheme", "")
 			if bearerFormat, ok := def["bearerFormat"]; ok && truthy(bearerFormat) {
-				detail += fmt.Sprintf(" (%v)", bearerFormat)
+				if rendered, ok := safeScalar(bearerFormat); ok {
+					detail += fmt.Sprintf(" (%s)", rendered)
+				}
 			}
-			described[name] = strings.TrimRight("http/"+detail, "/")
+			described[safe] = strings.TrimRight("http/"+detail, "/")
 		case "apiKey":
-			described[name] = fmt.Sprintf("apiKey %s %s",
-				pythonStrPresent(def, "in", "?"), pythonStrPresent(def, "name", "?"))
+			described[safe] = fmt.Sprintf("apiKey %s %s",
+				safeField(def, "in", "?"), safeField(def, "name", "?"))
 		default:
-			described[name] = kind
+			described[safe] = kind
 		}
 	}
 	return described
 }
 
-// pythonStr renders a spec value the way Python's str() does for
-// the scalar shapes a spec carries; missing (or nil) means the
-// default.
-// pythonStrPresent distinguishes a missing key (default)
-// from a present null (Python str(None) == "None").
-func pythonStrPresent(def map[string]any, key, fallback string) string {
+// validSchemeName reports whether a scheme name is a
+// usable identifier at all: empty and whitespace-only
+// names declare nothing.
+func validSchemeName(name string) bool {
+	return strings.TrimSpace(name) != ""
+}
+
+// safeSchemeName renders a scheme name for output. Names
+// are identifiers, but a token-shaped, over-long or
+// control-bearing name is treated as credential material
+// (or log injection) and never printed verbatim. Padding
+// and case are preserved: identity stays exact, so
+// lookalikes remain distinguishable.
+func safeSchemeName(name string) string {
+	if len(name) > 128 || models.IsTokenPathSegment(name) {
+		return "{redacted}"
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, name)
+}
+
+// safeStructural reports whether a description field
+// value looks like the short structural token the field
+// is defined to carry (a type, scheme, location, header
+// name or format hint). Anything with whitespace,
+// controls, punctuation outside the token set, token
+// shape or excessive length is not rendered: a spec that
+// mistakenly carries a credential in one of these fields
+// must not leak it into a report.
+func safeStructural(value string) bool {
+	if value == "" || len(value) > 64 || models.IsTokenPathSegment(value) {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.' || r == '_' || r == '-' || r == '+' || r == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// safeScalar renders a scalar field value, refusing
+// containers outright: dumping a map/slice with %v both
+// leaks whatever is nested inside and recurses without
+// bound on cyclic or deeply nested values.
+func safeScalar(value any) (string, bool) {
+	switch v := value.(type) {
+	case string:
+		if safeStructural(v) {
+			return v, true
+		}
+		return "", false
+	case bool, json.Number:
+		return pythonStr(value, ""), true
+	default:
+		return "", false
+	}
+}
+
+// safeField renders a description field with a leak guard:
+// missing means the fallback, present null renders
+// "None" (Python mirror), and a non-structural or
+// container value falls back instead of being dumped.
+func safeField(def map[string]any, key, fallback string) string {
 	value, present := def[key]
 	if !present {
 		return fallback
@@ -82,9 +166,15 @@ func pythonStrPresent(def map[string]any, key, fallback string) string {
 	if value == nil {
 		return "None"
 	}
-	return pythonStr(value, fallback)
+	if rendered, ok := safeScalar(value); ok {
+		return rendered
+	}
+	return fallback
 }
 
+// pythonStr renders a spec value the way Python's str() does for
+// the scalar shapes a spec carries; missing (or nil) means the
+// default.
 func pythonStr(value any, def string) string {
 	if value == nil {
 		return def
@@ -129,6 +219,8 @@ func truthy(value any) bool {
 // requirementSchemes returns scheme names from the first
 // alternative of a `security` requirement list (`[{schemeA: []},
 // {schemeB: []}]` -> the first alternative's names).
+// Blank names are dropped and names are rendered through
+// safeSchemeName, de-duplicated after sanitising.
 func requirementSchemes(requirement any) []string {
 	req, ok := requirement.([]any)
 	if !ok || len(req) == 0 {
@@ -138,12 +230,138 @@ func requirementSchemes(requirement any) []string {
 	if !ok {
 		return []string{}
 	}
+	seen := make(map[string]bool, len(first))
 	names := make([]string, 0, len(first))
 	for name := range first {
-		names = append(names, name)
+		if !validSchemeName(name) {
+			continue
+		}
+		safe := safeSchemeName(name)
+		if !seen[safe] {
+			seen[safe] = true
+			names = append(names, safe)
+		}
 	}
 	sort.Strings(names)
 	return names
+}
+
+// analyzeRequirement classifies a non-empty `security`
+// requirement list. Only an empty requirement object {}
+// is OpenAPI optional authentication, and it makes auth
+// optional wherever it sits among the alternatives. A
+// list whose first alternative is malformed (null, a
+// string, a map naming only blank schemes) declares
+// nothing readable: "undeclared", never "optional" or
+// "secured". Otherwise the first alternative's schemes
+// are the declared requirement ("secured"; the caller
+// relabels a global requirement "global").
+func analyzeRequirement(requirement any) (string, []string) {
+	req, ok := requirement.([]any)
+	if !ok || len(req) == 0 {
+		return "undeclared", []string{}
+	}
+	for _, alternative := range req {
+		if alt, ok := alternative.(map[string]any); ok && len(alt) == 0 {
+			return "optional", requirementSchemes(requirement)
+		}
+	}
+	if schemes := requirementSchemes(requirement); len(schemes) > 0 {
+		return "secured", schemes
+	}
+	return "undeclared", []string{}
+}
+
+// safePath renders a spec path key for output: query and
+// fragment material is dropped, control characters are
+// neutralised, and concrete ID/token segments fold to
+// {id}/{redacted} while ordinary route words and
+// {template} segments stay verbatim.
+func safePath(path string) string {
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		parts[i] = safePathSegment(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func safePathSegment(segment string) string {
+	segment = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, segment)
+	if len(segment) > 256 {
+		return "{redacted}"
+	}
+	probe := segment
+	if decoded, err := url.PathUnescape(segment); err == nil {
+		probe = decoded
+	}
+	if strings.HasPrefix(probe, "{") && strings.HasSuffix(probe, "}") && len(probe) > 2 {
+		inner := probe[1 : len(probe)-1]
+		if models.IsTokenPathSegment(inner) {
+			return "{redacted}"
+		}
+		if isConcreteID(inner) {
+			return "{id}"
+		}
+		return segment
+	}
+	if isConcreteID(probe) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(segment)
+}
+
+// isConcreteID reports whether a segment is a concrete
+// identifier value (numeric, UUID or 24-hex ObjectId)
+// rather than route structure.
+func isConcreteID(segment string) bool {
+	if segment == "" {
+		return false
+	}
+	digits := true
+	for i := 0; i < len(segment); i++ {
+		if segment[i] < '0' || segment[i] > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits {
+		return true
+	}
+	if len(segment) == 24 {
+		hex := true
+		for i := 0; i < len(segment); i++ {
+			c := segment[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				hex = false
+				break
+			}
+		}
+		if hex {
+			return true
+		}
+	}
+	if len(segment) == 36 {
+		for i := 0; i < len(segment); i++ {
+			c := segment[i]
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				if c != '-' {
+					return false
+				}
+			} else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // SpecSecurityInventory returns every operation's
@@ -151,7 +369,16 @@ func requirementSchemes(requirement any) []string {
 // coverage.SpecOperations.
 func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 	globalRequirement, _ := spec["security"].([]any)
-	hasGlobal := len(globalRequirement) > 0
+	globalState, globalSchemes := "undeclared", []string{}
+	if len(globalRequirement) > 0 {
+		// A malformed or optional global requirement is
+		// not "global" protection: analyzeRequirement
+		// keeps those states honest.
+		globalState, globalSchemes = analyzeRequirement(globalRequirement)
+		if globalState == "secured" {
+			globalState = "global"
+		}
+	}
 	inventory := []models.OperationSecurity{}
 	paths, _ := spec["paths"].(map[string]any)
 	for path, item := range paths {
@@ -170,39 +397,40 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 				if reqList, isList := requirement.([]any); isList && len(reqList) == 0 {
 					state, schemes = "public", []string{}
 				} else if isList {
-					schemes = requirementSchemes(requirement)
-					if len(schemes) == 0 {
-						// [{}] is OpenAPI optional auth;
-						// a list naming no scheme is not
-						// plain secured.
-						state = "optional"
-					} else {
-						state = "secured"
-					}
+					state, schemes = analyzeRequirement(requirement)
 				} else {
 					// Malformed security (null, string,
 					// map, number) declares nothing.
 					state, schemes = "undeclared", []string{}
 				}
-			} else if hasGlobal {
-				state = "global"
-				schemes = requirementSchemes(globalRequirement)
 			} else {
-				state, schemes = "undeclared", []string{}
+				// Copy: entries must not share a schemes
+				// slice a caller could mutate across rows.
+				state, schemes = globalState, append([]string{}, globalSchemes...)
 			}
 			inventory = append(inventory, models.OperationSecurity{
 				Method:  strings.ToUpper(method),
-				Path:    path,
+				Path:    safePath(path),
 				State:   state,
 				Schemes: schemes,
 			})
 		}
 	}
+	// Tie-break past (path, method): distinct raw paths
+	// can fold to one template, and their relative order
+	// must not depend on map iteration.
 	sort.Slice(inventory, func(i, j int) bool {
-		if inventory[i].Path != inventory[j].Path {
-			return inventory[i].Path < inventory[j].Path
+		a, b := inventory[i], inventory[j]
+		if a.Path != b.Path {
+			return a.Path < b.Path
 		}
-		return inventory[i].Method < inventory[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
+		}
+		if a.State != b.State {
+			return a.State < b.State
+		}
+		return strings.Join(a.Schemes, "\x00") < strings.Join(b.Schemes, "\x00")
 	})
 	return inventory
 }
@@ -213,7 +441,12 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 // leaves the declared protection meaningless. Sorted,
 // de-duplicated.
 func DanglingSchemeReferences(spec map[string]any) []string {
-	defined := SecuritySchemes(spec)
+	// Defined names are compared raw and exact (padding
+	// and case matter); only the rendered output is
+	// sanitised, so a token-shaped name is never printed
+	// whether it is defined or dangling.
+	components, _ := spec["components"].(map[string]any)
+	definedSchemes, _ := components["securitySchemes"].(map[string]any)
 	referenced := make(map[string]bool)
 	collect := func(requirement any) {
 		req, ok := requirement.([]any)
@@ -226,7 +459,9 @@ func DanglingSchemeReferences(spec map[string]any) []string {
 				continue
 			}
 			for name := range alt {
-				referenced[name] = true
+				if validSchemeName(name) {
+					referenced[name] = true
+				}
 			}
 		}
 	}
@@ -245,10 +480,14 @@ func DanglingSchemeReferences(spec map[string]any) []string {
 			collect(details["security"])
 		}
 	}
+	seen := make(map[string]bool)
 	out := []string{}
 	for name := range referenced {
-		if _, ok := defined[name]; !ok {
-			out = append(out, name)
+		if _, ok := definedSchemes[name]; !ok {
+			if safe := safeSchemeName(name); !seen[safe] {
+				seen[safe] = true
+				out = append(out, safe)
+			}
 		}
 	}
 	sort.Strings(out)

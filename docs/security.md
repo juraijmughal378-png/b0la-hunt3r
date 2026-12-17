@@ -364,7 +364,12 @@ bodies were actually supplied and contain the value —
 `replay` takes them from as-labelled exchanges /
 `--baseline-export` (capped at 1024 bodies, with a
 warning when capped), matrix read checks and
-`verify-action` have no baseline bodies at all.
+`verify-action` have no baseline bodies at all. Since
+2026-12-17 a `replay` run with zero baseline bodies
+warns loudly on stderr, and its evidence packs record
+the baseline-body count with the same caveat in
+Markdown when it is zero — the missing control is
+visible in the deliverable, not only in the terminal.
 
 Operator duties that follow: plant canaries only in
 objects whose intended audience is the owner alone;

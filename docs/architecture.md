@@ -15,9 +15,13 @@ evidence packs and a client-report aggregator (built
 2026-12-14–16; first live-lab CONFIRMED proofs
 2026-12-16 — crAPI read BOLA and Juice Shop write
 BOLA, see
-[`../labs/verification/live-proof-2026-12-16.md`](../labs/verification/live-proof-2026-12-16.md).
-Live delete, BFLA and GraphQL confirmation and the
-live Autorize benchmark are still pending).
+[`../labs/verification/live-proof-2026-12-16.md`](../labs/verification/live-proof-2026-12-16.md);
+live BFLA CONFIRMED 2026-12-17 — Juice Shop
+`GET /api/Users` as a regular user against the
+seeded-admin baseline, see
+[`../labs/verification/live-proof-2026-12-17.md`](../labs/verification/live-proof-2026-12-17.md).
+Live delete and GraphQL confirmation and the live
+Autorize benchmark are still pending).
 
 The Go tree has **197 internal packages**
 (`go/internal/<package>`, counted 2026-12-16) plus the

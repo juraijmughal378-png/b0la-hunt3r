@@ -57,7 +57,12 @@ and quickstart, then:
   — confirmed read BOLA (crAPI) and write BOLA (Juice
   Shop), defended read/delete, the shared-content canary
   downgrade, and the verify-action refusal without a lab
-  admin; delete/BFLA live proof still outstanding.
+  admin.
+- [Live-lab proof 2026-12-17](../labs/verification/live-proof-2026-12-17.md)
+  — labs restored after a VM wipe, accounts
+  re-provisioned, first live BFLA confirmation (Juice
+  Shop user list as a regular user), write BOLA
+  re-confirmed; delete still defended everywhere tried.
 - [Similarity-baseline benchmark 2026-12-16](../labs/verification/similarity-bench-2026-12-16.md)
   — offline oracle-vs-similarity calibration; live
   Autorize itself not run.

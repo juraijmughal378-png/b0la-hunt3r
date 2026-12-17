@@ -95,7 +95,10 @@ func DefaultProbes(runMarker string) []models.PropertyProbe {
 	if i := strings.LastIndex(runMarker, "-"); i >= 0 {
 		suffix = runMarker[i+1:]
 	}
-	hexValue, err := strconv.ParseInt(suffix, 16, 64)
+	// Unsigned: a 16-hex-digit marker suffix overflows a
+	// signed parse for half of all markers, which used to
+	// collapse the numeric plant to a constant (wave 41).
+	hexValue, err := strconv.ParseUint(suffix, 16, 64)
 	if err != nil {
 		hexValue = 0
 	}
@@ -114,6 +117,10 @@ func DefaultProbes(runMarker string) []models.PropertyProbe {
 // numerically (JSON may return either for the same stored number);
 // everything else uses plain equality.
 func ValuesEqual(planted, found any) bool {
+	return valuesEqualDepth(planted, found, 32)
+}
+
+func valuesEqualDepth(planted, found any, depth int) bool {
 	plantedBool, plantedIsBool := planted.(bool)
 	foundBool, foundIsBool := found.(bool)
 	if plantedIsBool || foundIsBool {
@@ -122,7 +129,50 @@ func ValuesEqual(planted, found any) bool {
 	if isNumber(planted) && isNumber(found) {
 		return numbersEqual(planted, found)
 	}
+	if depth <= 0 {
+		return reflect.DeepEqual(planted, found)
+	}
+	// Composite planted values compare element-wise, so a
+	// numeric element matches its json.Number re-read form
+	// (wave 41).
+	if plantedSlice, ok := planted.([]any); ok {
+		foundSlice, ok := found.([]any)
+		if !ok || len(plantedSlice) != len(foundSlice) {
+			return false
+		}
+		for i := range plantedSlice {
+			if !valuesEqualDepth(plantedSlice[i], foundSlice[i], depth-1) {
+				return false
+			}
+		}
+		return true
+	}
+	plantedMap, plantedIsMap := asStringMap(planted)
+	foundMap, foundIsMap := asStringMap(found)
+	if plantedIsMap || foundIsMap {
+		if !plantedIsMap || !foundIsMap || len(plantedMap) != len(foundMap) {
+			return false
+		}
+		for key, value := range plantedMap {
+			other, ok := foundMap[key]
+			if !ok || !valuesEqualDepth(value, other, depth-1) {
+				return false
+			}
+		}
+		return true
+	}
 	return reflect.DeepEqual(planted, found)
+}
+
+func asStringMap(value any) (map[string]any, bool) {
+	switch v := value.(type) {
+	case map[string]any:
+		return v, true
+	case *jsonx.Object:
+		return v.Values, true
+	default:
+		return nil, false
+	}
 }
 
 func isNumber(v any) bool {
@@ -186,6 +236,15 @@ func lookup(value any, field string, depth int) (bool, any) {
 	case *jsonx.Object:
 		if item, ok := v.Values[field]; ok {
 			return true, item
+		}
+		// Case-variant spelling of the same property
+		// (Role vs role): many binders fold case, so the
+		// re-read proof must too (wave 41). Exact match
+		// above wins; Keys order keeps this deterministic.
+		for _, key := range v.Keys {
+			if strings.EqualFold(key, field) {
+				return true, v.Values[key]
+			}
 		}
 		// One wrapper level only ({"data": {...}}): a
 		// deeper echo (audit.last_request.role) is a log
@@ -305,6 +364,13 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	if probes == nil {
 		probes = DefaultProbes(NewRunMarker())
 	}
+	// Baseline first: an out-of-scope re-read must raise
+	// *OutOfScopeError from the Recorder before any
+	// traffic (pinned), and the Recorder exposes no scope
+	// pre-check this package could call instead. The
+	// origin check below still runs before any update
+	// traffic, so a cross-origin object can never confirm
+	// a verdict (wave 41 note).
 	baseline, err := p.reread(rereadURL)
 	if err != nil {
 		return nil, err
@@ -315,8 +381,9 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	results := make([]models.PropertyProbeResult, 0, len(probes))
 	seenProbes := map[string]bool{}
 	for _, probe := range probes {
-		probeKey := probe.Field + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
-		if strings.TrimSpace(probe.Field) == "" || seenProbes[probeKey] {
+		probe.Field = strings.TrimSpace(probe.Field)
+		probeKey := strings.ToLower(probe.Field) + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
+		if probe.Field == "" || seenProbes[probeKey] {
 			results = append(results, models.PropertyProbeResult{
 				Field: probe.Field, PlantedValue: probe.PlantedValue,
 				Verdict: "inconclusive",
@@ -325,9 +392,16 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 			continue
 		}
 		seenProbes[probeKey] = true
-		result, err := p.probeOne(update, baseBody, rereadURL, baseline, probe)
+		result, after, err := p.probeOne(update, baseBody, rereadURL, baseline, probe)
 		if err != nil {
 			return nil, err
+		}
+		// Refresh the baseline from the post-probe re-read:
+		// a value mirrored server-side by an earlier probe
+		// must not be claimed as stored by a later one
+		// (wave 41).
+		if after != nil {
+			baseline = after
 		}
 		results = append(results, result)
 	}
@@ -353,13 +427,21 @@ func (p *MassAssignProber) reread(rereadURL string) (*jsonx.Object, error) {
 	return parsed, nil
 }
 
-func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, probe models.PropertyProbe) (models.PropertyProbeResult, error) {
-	if _, legit := baseBody.Values[probe.Field]; legit {
+func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, probe models.PropertyProbe) (models.PropertyProbeResult, *jsonx.Object, error) {
+	// Case-variant spelling in the legitimate body is the
+	// same writable property (wave 41).
+	legit := false
+	for _, key := range baseBody.Keys {
+		if strings.EqualFold(key, probe.Field) {
+			legit = true
+		}
+	}
+	if legit {
 		return models.PropertyProbeResult{
 			Field: probe.Field, PlantedValue: probe.PlantedValue,
 			Verdict: "inconclusive",
 			Detail:  "Field is already in the legitimate update body; the client may write it, so storage proves nothing.",
-		}, nil
+		}, nil, nil
 	}
 	if foundAtBaseline, baselineValue := lookup(baseline, probe.Field, 0); foundAtBaseline && ValuesEqual(probe.PlantedValue, baselineValue) {
 		return models.PropertyProbeResult{
@@ -368,7 +450,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: 0,
 			Verdict:      "inconclusive",
 			Detail:       "Field already held the planted value at baseline.",
-		}, nil
+		}, nil, nil
 	}
 	body := &jsonx.Object{Keys: append([]string{}, baseBody.Keys...), Values: make(map[string]any, len(baseBody.Values)+1)}
 	for _, key := range baseBody.Keys {
@@ -381,7 +463,19 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 	sent, err := p.recorder.Request(update.Method, update.URL,
 		map[string]string{"Content-Type": "application/json"}, jsonx.Dumps(body))
 	if err != nil {
-		return models.PropertyProbeResult{}, err
+		return models.PropertyProbeResult{}, nil, err
+	}
+	if sent.Status >= 500 {
+		// A 5xx update may or may not have stored before
+		// failing: inconclusive, never a clean rejection
+		// (wave 41).
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "inconclusive",
+			Detail:       fmt.Sprintf("Update returned status %d; storage cannot be judged.", sent.Status),
+		}, nil, nil
 	}
 	if sent.Status >= 400 {
 		return models.PropertyProbeResult{
@@ -390,7 +484,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "rejected",
 			Detail:       fmt.Sprintf("Update refused with status %d.", sent.Status),
-		}, nil
+		}, nil, nil
 	}
 	after, err := p.reread(rereadURL)
 	if err != nil {
@@ -400,7 +494,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "inconclusive",
 			Detail:       err.Error(),
-		}, nil
+		}, nil, nil
 	}
 	if found, value := lookup(after, probe.Field, 0); found && ValuesEqual(probe.PlantedValue, value) {
 		return models.PropertyProbeResult{
@@ -409,7 +503,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "stored",
 			Detail:       "Planted value present on re-read.",
-		}, nil
+		}, after, nil
 	} else {
 		detail := "Planted value absent on re-read."
 		if found {
@@ -422,7 +516,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "not_stored",
 			Detail:       detail,
-		}, nil
+		}, after, nil
 	}
 }
 
@@ -432,8 +526,23 @@ func sameOrigin(a, b string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	return strings.EqualFold(pa.Scheme, pb.Scheme) &&
-		strings.EqualFold(pa.Host, pb.Host)
+	// Default-port and trailing-dot spellings name the
+	// same origin; a non-default port does not (wave 41).
+	origin := func(u *url.URL) string {
+		scheme := strings.ToLower(u.Scheme)
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		port := u.Port()
+		if port == "" {
+			switch scheme {
+			case "http":
+				port = "80"
+			case "https":
+				port = "443"
+			}
+		}
+		return scheme + "://" + host + ":" + port
+	}
+	return origin(pa) == origin(pb)
 }
 
 var wrapperKeys = map[string]bool{

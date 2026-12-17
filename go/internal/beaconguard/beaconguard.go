@@ -82,6 +82,38 @@ func (e Entry) Detail() string {
 	}
 }
 
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and
+// blanking controls, so padded spellings aggregate and
+// no label can inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 // Analyze inventories navigator.sendBeacon in served HTML/JS
 // responses, loud first, then method, template and
 // verdict.
@@ -107,7 +139,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -120,7 +152,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			if identity := normalizeLabel(ex.IdentityLabel); identity != "" {
+				g.identities[identity] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -153,23 +187,71 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 var beaconRe = regexp.MustCompile(`navigator\s*(?:(?:\?\.\s*|\.\s*)sendBeacon|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])\s*(?:\?\.)?\s*\(`)
 
-// scan inventories one body over lexed code. add records
-// one hit.
+// scan inventories one body over its executable JS
+// snippets only (script elements and handler attributes;
+// inert markup and prose never scan). add records one hit.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	code, literals := lexJS(body)
-	for _, m := range beaconRe.FindAllStringSubmatchIndex(code, -1) {
-		if identBefore(code, m[0]) {
-			continue
-		}
-		if m[2] >= 0 {
-			if name, ok := placeholderValue(code, m[2], m[3], literals); !ok || name != "sendBeacon" {
-				continue
-			}
-		}
-		literal, ok := literalArg(code, m[1], literals)
-		if !ok {
-			continue
-		}
+	for _, snippet := range extractJS(body) {
+		scanSnippet(snippet, page, add)
+	}
+}
+
+var (
+	beaconCallRe  = regexp.MustCompile(`navigator\s*(?:(?:\?\.\s*|\.\s*)sendBeacon|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`)
+	shadowDeclRe  = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*navigator\b|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\bnavigator\b|\bimport\s*\{[^}]*\bnavigator\b`)
+	declGlobalRe  = regexp.MustCompile(`\b(?:const|let|var)\s+navigator\s*=\s*(?:window|self|globalThis)\s*\.\s*navigator\b`)
+	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b(\s*\.\s*sendBeacon|\s*\[\s*\x01([0-9]+)\x02\s*\])?`)
+	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{\s*sendBeacon\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*\}\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b`)
+)
+
+// navigatorShadowed reports whether the snippet declares
+// its own navigator (a local binding shadows the platform
+// object snippet-wide; qualified window.navigator still
+// counts, and a declaration from the global does not
+// shadow).
+func navigatorShadowed(code string) bool {
+	if declGlobalRe.MatchString(code) && len(shadowDeclRe.FindAllString(code, -1)) == 1 {
+		return false
+	}
+	return shadowDeclRe.MatchString(code)
+}
+
+// qualifierOK reports whether a navigator match at pos is
+// the platform object: bare, or qualified by a global
+// object spelling. foo.navigator is somebody else's
+// property.
+func qualifierOK(code string, pos int, shadowed bool) bool {
+	p := pos - 1
+	for p >= 0 && (code[p] == ' ' || code[p] == '\t' || code[p] == '\n' || code[p] == '\r') {
+		p--
+	}
+	if p < 0 || code[p] != '.' {
+		return !shadowed
+	}
+	// Word before the dot (skipping a ?. spelling).
+	q := p - 1
+	if q >= 0 && code[q] == '?' {
+		q--
+	}
+	for q >= 0 && (code[q] == ' ' || code[q] == '\t' || code[q] == '\n' || code[q] == '\r') {
+		q--
+	}
+	end := q + 1
+	for q >= 0 && isIdentByte(code[q]) {
+		q--
+	}
+	switch code[q+1 : end] {
+	case "window", "self", "globalThis", "top", "parent",
+		"frames", "opener", "contentWindow":
+		return true
+	}
+	return false
+}
+
+func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	code, literals := lexJS(snippet)
+	shadowed := navigatorShadowed(code)
+	record := func(literal string) {
 		target := targetKind(page, literal)
 		shape := "sendBeacon:" + target
 		switch target {
@@ -183,6 +265,130 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// Script/data/other schemes and unparseable
 		// literals are not beacon shapes.
 	}
+	for _, m := range beaconRe.FindAllStringSubmatchIndex(code, -1) {
+		if identBefore(code, m[0]) || !qualifierOK(code, m[0], shadowed) {
+			continue
+		}
+		if m[2] >= 0 {
+			if name, ok := placeholderValue(code, m[2], m[3], literals); !ok || name != "sendBeacon" {
+				continue
+			}
+		}
+		if literal, ok := literalArg(code, m[1], literals); ok {
+			record(literal)
+		}
+	}
+	// navigator.sendBeacon.call(navigator, 'url') and the
+	// apply array spelling.
+	for _, m := range beaconCallRe.FindAllStringSubmatchIndex(code, -1) {
+		if identBefore(code, m[0]) || !qualifierOK(code, m[0], shadowed) {
+			continue
+		}
+		if m[2] >= 0 {
+			if name, ok := placeholderValue(code, m[2], m[3], literals); !ok || name != "sendBeacon" {
+				continue
+			}
+		}
+		if literal, ok := literalAfterFirstArg(code, m[1], code[m[4]:m[5]] == "apply", literals); ok {
+			record(literal)
+		}
+	}
+	// Aliases: const n = navigator; n.sendBeacon(...)
+	// const sb = navigator.sendBeacon; sb(...)
+	// const {sendBeacon: sb} = navigator; sb(...)
+	type alias struct {
+		name string
+		fn   bool // bound to the function itself
+		def  int  // index just past the definition
+	}
+	var aliases []alias
+	for _, m := range aliasRecvRe.FindAllStringSubmatchIndex(code, -1) {
+		qualified := m[4] >= 0
+		if shadowed && !qualified {
+			continue
+		}
+		name := code[m[2]:m[3]]
+		if name == "navigator" {
+			continue
+		}
+		fn := m[6] >= 0
+		if fn && m[8] >= 0 {
+			if member, ok := placeholderValue(code, m[8], m[9], literals); !ok || member != "sendBeacon" {
+				continue
+			}
+		}
+		aliases = append(aliases, alias{name, fn, m[1]})
+	}
+	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+		qualified := m[4] >= 0
+		if shadowed && !qualified {
+			continue
+		}
+		name := "sendBeacon"
+		if m[2] >= 0 {
+			name = code[m[2]:m[3]]
+		}
+		aliases = append(aliases, alias{name, true, m[1]})
+	}
+	for _, a := range aliases {
+		var useRe *regexp.Regexp
+		if a.fn {
+			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\s*(?:\?\.)?\s*\(`)
+		} else {
+			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`)
+		}
+		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\s*=`)
+		for _, m := range useRe.FindAllStringIndex(code, -1) {
+			if m[0] < a.def {
+				continue // use before definition
+			}
+			reassigned := false
+			for _, loc := range reassignRe.FindAllStringIndex(code[a.def:m[0]], -1) {
+				after := a.def + loc[1]
+				if after < len(code) && (code[after] == '=' || code[after] == '>') {
+					continue // comparison or arrow, not assignment
+				}
+				reassigned = true
+				break
+			}
+			if reassigned {
+				continue
+			}
+			if literal, ok := literalArg(code, m[1], literals); ok {
+				record(literal)
+			}
+		}
+	}
+}
+
+// literalAfterFirstArg reads the literal URL argument of
+// a .call/.apply invocation: the second argument, or the
+// first element of the apply array.
+func literalAfterFirstArg(code string, pos int, apply bool, literals []jsLiteral) (string, bool) {
+	depth := 0
+	for i := pos; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				return "", false
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				next := skipSpace(code, i+1)
+				if apply {
+					if next >= len(code) || code[next] != '[' {
+						return "", false
+					}
+					next++
+				}
+				return literalArg(code, next, literals)
+			}
+		}
+	}
+	return "", false
 }
 
 // targetKind classifies a literal target against the
@@ -206,7 +412,7 @@ func targetKind(page *url.URL, literal string) string {
 	if strings.HasPrefix(lower, "data:") {
 		return "data-scheme"
 	}
-	ref, err := url.Parse(cleaned)
+	ref, err := url.Parse(decodePercentHost(cleaned))
 	if err != nil {
 		return "unparseable"
 	}
@@ -232,8 +438,55 @@ func targetKind(page *url.URL, literal string) string {
 // spellings folded (127.1, 0x7f000001 and 2130706433 are
 // 127.0.0.1 to a browser), default port stripped even
 // with leading zeros (:0443), other ports normalised.
+// decodePercentHost percent-decodes the host part of an
+// authority (browsers do; net/url rejects it), leaving
+// userinfo and port untouched.
+func decodePercentHost(raw string) string {
+	schemeEnd := strings.Index(raw, "://")
+	rest := raw
+	prefix := ""
+	if schemeEnd >= 0 {
+		prefix, rest = raw[:schemeEnd+3], raw[schemeEnd+3:]
+	} else if strings.HasPrefix(raw, "//") {
+		prefix, rest = "//", raw[2:]
+	} else {
+		return raw
+	}
+	authority := rest
+	tail := ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	userinfo := ""
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, authority = authority[:i+1], authority[i+1:]
+	}
+	host, port := authority, ""
+	if i := strings.LastIndex(authority, ":"); i >= 0 &&
+		!strings.Contains(authority[i:], "]") {
+		host, port = authority[:i], authority[i:]
+	}
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	return prefix + userinfo + host + port + tail
+}
+
 func originHost(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61:
+			return '.'
+		}
+		return r
+	}, host)
+	host = strings.TrimSuffix(host, ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
 	if i := strings.Index(host, "%"); i >= 0 {
 		host = host[:i] // IPv6 zone is not part of the origin
 	}
@@ -241,6 +494,12 @@ func originHost(u *url.URL) string {
 		host = ip.String()
 	} else if canonical, ok := canonicalIPv4(host); ok {
 		host = canonical
+	}
+	// Loopback spellings are one origin for inventory:
+	// localhost, *.localhost, 127/8 and ::1.
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "::1" || strings.HasPrefix(host, "127.") {
+		host = "localhost"
 	}
 	port := u.Port()
 	if port == "" {
@@ -346,34 +605,43 @@ type jsLiteral struct {
 func lexJS(src string) (string, []jsLiteral) {
 	var out strings.Builder
 	var literals []jsLiteral
-	lexJSInto(blankHTMLComments(src), &out, &literals)
+	lexJSIntoDepth(blankHTMLComments(src), &out, &literals, 0)
 	return out.String(), literals
 }
 
 func blankHTMLComments(src string) string {
 	b := []byte(src)
-	for {
-		start := strings.Index(string(b), "<!--")
+	for i := 0; i+4 <= len(b); {
+		start := strings.Index(string(b[i:]), "<!--")
 		if start < 0 {
-			return string(b)
+			break
 		}
-		end := strings.Index(string(b[start+4:]), "-->")
+		start += i
 		stop := len(b)
-		if end >= 0 {
-			stop = start + 4 + end + 3
-		}
-		for i := start; i < stop; i++ {
-			if b[i] != '\n' {
-				b[i] = ' '
+		rest := string(b[start+4:])
+		switch {
+		case strings.HasPrefix(rest, ">"): // <!-->
+			stop = start + 5
+		case strings.HasPrefix(rest, "->"): // <!-- ->
+			stop = start + 6
+		default:
+			if end := strings.Index(rest, "-->"); end >= 0 {
+				stop = start + 4 + end + 3
+			} else if end := strings.Index(rest, "--!>"); end >= 0 {
+				stop = start + 4 + end + 4
 			}
 		}
-		if end < 0 {
-			return string(b)
+		for j := start; j < stop; j++ {
+			if b[j] != '\n' {
+				b[j] = ' '
+			}
 		}
+		i = stop
 	}
+	return string(b)
 }
 
-func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral) {
+func lexJSIntoDepth(src string, out *strings.Builder, literals *[]jsLiteral, depth int) {
 	prevSignificant := byte(0)
 	lastWord := ""
 	for i := 0; i < len(src); {
@@ -399,10 +667,12 @@ func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral) {
 			i = next
 			prevSignificant = '"'
 			lastWord = ""
-			for _, inner := range interpolations {
-				out.WriteByte(';')
-				lexJSInto(inner, out, literals)
-				out.WriteByte(';')
+			if depth <= 64 {
+				for _, inner := range interpolations {
+					out.WriteByte(';')
+					lexJSIntoDepth(inner, out, literals, depth+1)
+					out.WriteByte(';')
+				}
 			}
 		case c == '/' && regexAllowed(prevSignificant, lastWord):
 			i = scanRegex(src, i)
@@ -518,6 +788,14 @@ func scanRegex(src string, i int) int {
 // code snippets; dynamic reports interpolation or an
 // unterminated literal.
 func scanLiteral(src string, i int) (string, bool, []string, int) {
+	return scanLiteralDepth(src, i, 0)
+}
+
+// scanLiteralDepth bounds template-interpolation
+// recursion: past the cap the literal is dynamic and
+// scanned shallowly, so deeply nested templates in a
+// recorded body cannot make lexing quadratic.
+func scanLiteralDepth(src string, i, depth int) (string, bool, []string, int) {
 	quote := src[i]
 	var value strings.Builder
 	var interpolations []string
@@ -533,7 +811,7 @@ func scanLiteral(src string, i int) (string, bool, []string, int) {
 		}
 		if quote == '`' && c == '$' && j+1 < len(src) && src[j+1] == '{' {
 			dynamic = true
-			inner, next := scanInterpolation(src, j+2)
+			inner, next := scanInterpolationDepth(src, j+2, depth)
 			interpolations = append(interpolations, inner)
 			j = next
 			continue
@@ -553,12 +831,15 @@ func scanLiteral(src string, i int) (string, bool, []string, int) {
 // scanInterpolation returns the code inside a ${...}
 // starting just after the brace, and the index past the
 // matching close brace.
-func scanInterpolation(src string, i int) (string, int) {
+func scanInterpolationDepth(src string, i, nest int) (string, int) {
 	depth := 1
 	for j := i; j < len(src); j++ {
 		switch src[j] {
 		case '\'', '"', '`':
-			_, _, _, next := scanLiteral(src, j)
+			if nest > 64 {
+				continue // shallow past the cap
+			}
+			_, _, _, next := scanLiteralDepth(src, j, nest+1)
 			j = next - 1
 		case '{':
 			depth++
@@ -662,7 +943,7 @@ func literalArg(code string, pos int, literals []jsLiteral) (string, bool) {
 		return "", false
 	}
 	next = skipSpace(code, next)
-	if next < len(code) && code[next] != ',' && code[next] != ')' {
+	if next < len(code) && code[next] != ',' && code[next] != ')' && code[next] != ']' {
 		return "", false
 	}
 	return value, true

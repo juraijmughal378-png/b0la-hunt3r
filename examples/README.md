@@ -13,6 +13,11 @@ bob's thing 43.
   cookies, no auth material — and this file is no exception.
 - `sample-spec.json` — the shop's OpenAPI spec (3 operations; the
   recordings never touch `GET /api/admin/users`).
+- `collection-leak-sample-export.json` — alice's thing 42 learned
+  from its detail endpoint leaks through bob's collection list
+  (`GET /api/things`): `b0la-hunt3r analyze examples/collection-leak-sample-export.json`
+  gives 4 as_expected, 1 policy_violation (bob -> object 42 via
+  the list), 0 inconclusive.
 - `identities.example.yaml` — the config shape, with placeholder
   tokens. Never commit a filled copy with real credentials.
 - `bulk-sample-spec.json` + `bulk-sample-export.json` — the `bulk`

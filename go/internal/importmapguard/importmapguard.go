@@ -43,11 +43,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -110,6 +112,34 @@ type importMap struct {
 	Integrity map[string]json.RawMessage            `json:"integrity"`
 }
 
+// parseImportMap decodes one import map with exact JSON
+// keys: browsers ignore "Imports"/"Scopes" case variants,
+// so Go's case-insensitive struct decoding must not
+// invent a map from them. ok=false is malformed JSON or
+// a wrong-typed exact section.
+func parseImportMap(content string) (importMap, bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &top); err != nil {
+		return importMap{}, false
+	}
+	var im importMap
+	for key, raw := range top {
+		var err error
+		switch key {
+		case "imports":
+			err = json.Unmarshal(raw, &im.Imports)
+		case "scopes":
+			err = json.Unmarshal(raw, &im.Scopes)
+		case "integrity":
+			err = json.Unmarshal(raw, &im.Integrity)
+		}
+		if err != nil {
+			return importMap{}, false
+		}
+	}
+	return im, true
+}
+
 // Analyze inventories import-map target shapes in served
 // HTML responses, loud first, then method, template and
 // verdict.
@@ -122,7 +152,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -135,7 +165,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if id := normalizeLabel(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -157,8 +189,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 
 		for _, content := range importMapScripts(body) {
-			var im importMap
-			if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &im); err != nil {
+			im, ok := parseImportMap(content)
+			if !ok {
 				add(ex, template, VerdictMalformed, false, "importmap:malformed-json")
 				continue
 			}
@@ -189,8 +221,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					add(ex, template, VerdictOpaqueTarget, true, shape)
 				case t.Form == "other-scheme" || t.Form == "malformed":
 					add(ex, template, VerdictMalformed, false, shape)
-				case t.Scheme == "http":
+				case t.Scheme == "http" && !t.Loopback:
 					add(ex, template, VerdictHTTPTarget, true, shape+":"+t.Relation)
+				case t.Scheme == "http" && t.Relation == "cross-origin":
+					// Loopback http is a secure context:
+					// quiet cross-origin inventory, not loud.
+					cover := "no-integrity"
+					if integrityCovers(page, im.Integrity, value) {
+						cover = "integrity"
+					}
+					add(ex, template, VerdictCrossOriginTarget, false,
+						shape+":"+t.Relation+":"+cover)
 				case t.Relation == "cross-origin":
 					cover := "no-integrity"
 					if integrityCovers(page, im.Integrity, value) {
@@ -246,6 +287,7 @@ type target struct {
 	Scheme   string // resolved scheme for http/https forms, else the literal scheme
 	Relation string // same-origin, cross-origin, opaque, malformed
 	Host     string
+	Loopback bool // host is a loopback secure context
 }
 
 var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
@@ -309,7 +351,8 @@ func classifyTarget(page *url.URL, raw string) target {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
 		return target{Form: scheme, Scheme: scheme,
-			Relation: originRelation(page, ref), Host: normalizedHost(ref)}
+			Relation: originRelation(page, ref), Host: normalizedHost(ref),
+			Loopback: isLoopbackHost(ref.Hostname())}
 	}
 	// No scheme: relative to a special-scheme page, where
 	// backslashes are slashes (\\host is protocol-relative).
@@ -322,11 +365,13 @@ func classifyTarget(page *url.URL, raw string) target {
 		resolved.Scheme = strings.ToLower(page.Scheme)
 		return target{Form: "protocol-relative",
 			Scheme:   strings.ToLower(page.Scheme),
-			Relation: originRelation(page, &resolved), Host: normalizedHost(&resolved)}
+			Relation: originRelation(page, &resolved), Host: normalizedHost(&resolved),
+			Loopback: isLoopbackHost(resolved.Hostname())}
 	}
 	return target{Form: "relative",
 		Scheme:   strings.ToLower(page.Scheme),
-		Relation: "same-origin", Host: normalizedHost(page)}
+		Relation: "same-origin", Host: normalizedHost(page),
+		Loopback: isLoopbackHost(page.Hostname())}
 }
 
 // originRelation classifies ref against page. A scheme
@@ -452,6 +497,17 @@ func hasAttr(tag, name string) bool {
 // (title lookalikes inert, quoted > honoured, entities
 // decoded, first duplicate type wins, solidus before an
 // attribute parses).
+// inertContainers hold markup a browser does not act
+// on as page script: raw-text/RCDATA elements, template
+// content and foreign (svg/math) content. An import map
+// quoted inside one is not served.
+var inertContainers = map[string]bool{
+	"textarea": true, "title": true, "style": true,
+	"xmp": true, "iframe": true, "noembed": true,
+	"noframes": true, "noscript": true,
+	"svg": true, "math": true,
+}
+
 func importMapScripts(body string) []string {
 	lower := strings.ToLower(body)
 	var out []string
@@ -462,7 +518,21 @@ func importMapScripts(body string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			rest := body[i+4:]
+			// Abrupt comment closes: <!--> and <!--->.
+			if strings.HasPrefix(rest, ">") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(rest, "->") {
+				i += 6
+				continue
+			}
+			end := strings.Index(rest, "-->")
+			if bang := strings.Index(rest, "--!>"); bang >= 0 && (end < 0 || bang < end) {
+				i += 4 + bang + 4
+				continue
+			}
 			if end < 0 {
 				break
 			}
@@ -470,6 +540,11 @@ func importMapScripts(body string) []string {
 			continue
 		}
 		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
 		start := k
 		for k < len(body) && (body[k] >= 'a' && body[k] <= 'z' ||
 			body[k] >= 'A' && body[k] <= 'Z' ||
@@ -494,7 +569,54 @@ func importMapScripts(body string) []string {
 		if end >= len(body) {
 			break
 		}
-		if start < k && lower[start:k] == "script" {
+		name := ""
+		if start < k {
+			name = lower[start:k]
+		}
+		if !closing && name == "plaintext" {
+			break
+		}
+		if !closing && (name == "template" || inertContainers[name]) &&
+			!strings.HasSuffix(strings.TrimSpace(body[i:end]), "/") {
+			// Skip the whole inert container. Nesting
+			// counts only for template/svg/math; raw-text
+			// elements end at their first close tag.
+			nests := name == "template" || name == "svg" || name == "math"
+			depth := 1
+			pos := end + 1
+			for pos < len(body) && depth > 0 {
+				open := -1
+				if nests {
+					open = strings.Index(lower[pos:], "<"+name)
+				}
+				closeIdx := strings.Index(lower[pos:], "</"+name)
+				switch {
+				case closeIdx < 0:
+					pos = len(body)
+				case open >= 0 && open < closeIdx &&
+					tagNameBoundary(lower, pos+open+1+len(name)):
+					depth++
+					pos += open + 1 + len(name)
+				case tagNameBoundary(lower, pos+closeIdx+2+len(name)):
+					depth--
+					pos += closeIdx + 2 + len(name)
+				default:
+					// Lookalike (</textareax>): step past.
+					if open >= 0 && (closeIdx < 0 || open < closeIdx) {
+						pos += open + 1
+					} else {
+						pos += closeIdx + 2
+					}
+				}
+			}
+			if gt := strings.IndexByte(body[pos:], '>'); gt >= 0 && depth == 0 {
+				i = pos + gt + 1
+			} else {
+				i = len(body)
+			}
+			continue
+		}
+		if !closing && name == "script" {
 			tag := body[i : end+1]
 			contentStart := end + 1
 			close := -1
@@ -534,6 +656,11 @@ func importMapScripts(body string) []string {
 		i = end + 1
 	}
 	return out
+}
+
+func tagNameBoundary(lower string, i int) bool {
+	return i >= len(lower) ||
+		strings.ContainsRune(" \t\n\f\r/>", rune(lower[i]))
 }
 
 // urlLikeAddress reports whether an import-map address is
@@ -602,6 +729,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -643,6 +776,85 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return s != ""
+}
+
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// isLoopbackHost reports whether the host is a loopback
+// secure context: localhost/*.localhost, loopback IPs,
+// and inet_aton spellings of 127/8.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	parsePart := func(s string) (uint64, bool) {
+		base := 10
+		if strings.HasPrefix(s, "0x") {
+			base, s = 16, s[2:]
+		} else if len(s) > 1 && s[0] == '0' {
+			base = 8
+		}
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(s, base, 64)
+		return n, err == nil
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return false
+		}
+		values[i] = n
+	}
+	if len(parts) == 1 {
+		return values[0]>>24 == 127
+	}
+	return values[0] == 127
 }
 
 func sortedKeys(m map[string]bool) []string {

@@ -131,11 +131,17 @@ var sensitiveParams = map[string]bool{
 }
 
 func normaliseParam(name string) string {
-	lowered := strings.ToLower(name)
-	lowered = strings.ReplaceAll(lowered, "_", "")
-	lowered = strings.ReplaceAll(lowered, "-", "")
-	lowered = strings.ReplaceAll(lowered, ".", "")
-	return lowered
+	// access_token, accessToken, "access token",
+	// token[] and auth[token] all land on one name.
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			return r
+		}
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return -1
+	}, name)
 }
 
 // Entry is one endpoint-template inventory row: who hit
@@ -223,7 +229,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[endpoint] = agg
 		}
 		agg.entry.Hits++
-		label := strings.TrimSpace(ex.IdentityLabel)
+		label := normalizeLabel(ex.IdentityLabel)
 		if label != "" {
 			agg.identities[label] = true
 		}
@@ -235,7 +241,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.plaintext = true
 		}
 		query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
-		if values, err := url.ParseQuery(query); err == nil {
+		// ParseQuery returns parseable pairs even when
+		// one pair is malformed; keep them.
+		if values, _ := url.ParseQuery(query); values != nil {
 			for name, list := range values {
 				if !sensitiveParams[normaliseParam(name)] {
 					continue
@@ -317,7 +325,7 @@ func onlyRefused(statuses []int) bool {
 // other schemes, relative or malformed URLs, ordinary
 // REST traffic — is ignored.
 func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
-	parsed, err := url.Parse(ex.URL)
+	parsed, err := url.Parse(decodePercentHost(ex.URL))
 	if err != nil || parsed.Host == "" {
 		return nil, false
 	}
@@ -355,7 +363,14 @@ func pathSuggestsSocket(path string) bool {
 		return false
 	}
 	for _, seg := range segments {
-		if socketSegments[strings.ToLower(seg)] {
+		seg = strings.ToLower(seg)
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		if socketSegments[seg] {
 			return true
 		}
 	}
@@ -400,13 +415,26 @@ func endpointTemplate(parsed *url.URL) string {
 	} else if scheme == "http" {
 		scheme = "ws"
 	}
-	return scheme + "://" + normaliseHost(parsed.Host) + "/" + strings.Join(segments, "/")
+	return scheme + "://" + normaliseHost(scheme, parsed.Host) + "/" + strings.Join(segments, "/")
 }
 
-func normaliseHost(host string) string {
+// normaliseHost lowercases the host and drops the
+// scheme's default port (only that scheme's), including
+// bracketed IPv6 spellings.
+func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
+	defaultPort := ""
+	switch scheme {
+	case "ws":
+		defaultPort = "80"
+	case "wss":
+		defaultPort = "443"
+	}
+	if defaultPort != "" {
+		if strings.HasSuffix(host, "]:"+defaultPort) {
+			host = host[:len(host)-len(defaultPort)-1]
+		} else if i := strings.LastIndex(host, ":"); i >= 0 &&
+			!strings.Contains(host[i:], "]") && host[i+1:] == defaultPort {
 			host = host[:i]
 		}
 	}
@@ -504,4 +532,63 @@ func hasHeaderTrimmed(headers []models.HeaderRecord, name string) bool {
 		}
 	}
 	return false
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// decodePercentHost percent-decodes plain host
+// characters in the authority of a raw URL, as browsers
+// do; Go's url.Parse rejects percent-encoded hosts
+// outright, which would drop the exchange entirely.
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
 }

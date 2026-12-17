@@ -1,15 +1,15 @@
 # Release-readiness checklist (local, honest)
 
-State as of 2026-12-16 (demo wave, local-only). This is a
+State as of 2026-12-17 (daily build, local-only). This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
 not findings; the proof core below is the product, and
-live read + write proof now exists (below); the live
-benchmark against Autorize and the licensing decision
-are the remaining v1.0 blockers.
+live read + write + BFLA proof now exists (below); the
+live benchmark against Autorize and the licensing
+decision are the remaining v1.0 blockers.
 
-## Proof core — built, live read + write proof done
+## Proof core — built, live read + write + BFLA proof done
 
 - [x] Canary objects provisioned per identity
       (`plant-canary`, read-back verified, marker 0600).
@@ -32,22 +32,26 @@ are the remaining v1.0 blockers.
       CONFIRMED on Juice Shop address PUT (two clean
       runs, cleanup verified). Juice address read and
       DELETE were defended (NOT_CONFIRMED).
-- [ ] Live delete BOLA confirmation (Juice DELETE
-      defended; needs a lab target whose delete is
-      actually broken, or a re-plant candidate flow
-      proven live).
-- [ ] Live BFLA confirmation (`verify-action` built;
-      refused correctly on 2026-12-16 — no admin
-      identity in either lab file. Unblock: provision
-      a lab admin, then re-run. No live BFLA claim.)
+- [ ] Live delete BOLA confirmation (Juice address
+      DELETE defended 2026-12-16 and 2026-12-17; crAPI
+      community-post PUT/DELETE as bob also refused/
+      no-op 2026-12-17. Needs a lab target whose delete
+      is actually broken.)
+- [x] Live BFLA confirmation (2026-12-17,
+      `labs/verification/live-proof-2026-12-17.md`):
+      Juice Shop seeded admin as baseline, bob's
+      `GET /api/Users` CONFIRMED `function_level`
+      (unauthenticated 401, reflection clean, second
+      clean run, evidence pack written). Write BOLA
+      re-confirmed the same day on the fresh lab DB.
 - [ ] Live GraphQL confirmation (Relay global-ID
       support is fixture/unit verified only; no live
       GraphQL lab proof).
 
-Live claims may cover exactly the two confirmed proofs
-above, labelled as local-lab results. Nothing else —
-delete, BFLA, GraphQL, benchmark — may be claimed live
-until its own proof exists.
+Live claims may cover exactly the confirmed proofs
+above (read, write, BFLA), labelled as local-lab
+results. Nothing else — delete, GraphQL, benchmark —
+may be claimed live until its own proof exists.
 
 ## Benchmark proof — similarity baseline built, live Autorize pending
 
@@ -55,10 +59,11 @@ until its own proof exists.
       (2026-12-16, `similarity-bench`, 182nd CLI): the
       Autorize-equivalent status + body-similarity
       baseline (reimplementation — not Autorize, not
-      Burp) vs the deterministic oracle over 27
-      synthetic + recorded-shape cases. Baseline
-      precision 0.375 / recall 0.667; oracle precision
-      1.000 / recall 0.778 (corpus adversarially
+      Burp) vs the deterministic oracle over 30
+      synthetic + recorded-shape cases (corpus extended
+      2026-12-17). Baseline precision 0.353 / recall
+      0.600; oracle precision 1.000 / recall 0.800
+      (corpus adversarially
       weighted; corpus precision is not field
       precision). Record:
       `labs/verification/similarity-bench-2026-12-16.md`.
@@ -232,7 +237,8 @@ README). Every package ≥ 97.0%.
 ## Release gate
 
 v1.0 ships when the proof core (live read + write done
-2026-12-16; delete/BFLA/GraphQL live proof still open),
+2026-12-16, live BFLA done 2026-12-17; delete/GraphQL
+live proof still open),
 the live Autorize benchmark (similarity baseline built;
 Autorize itself not run) and the licensing decision
 (pending the user) are done — in that order of honesty,

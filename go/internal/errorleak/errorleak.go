@@ -51,6 +51,7 @@ package errorleak
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -101,18 +102,20 @@ var categoryPatterns = []struct {
 		regexp.MustCompile(`(?i)\bORA-\d{5}\b`),
 		regexp.MustCompile(`(?i)\bER_(PARSE_ERROR|NO_SUCH_TABLE|BAD_FIELD_ERROR)\b`),
 		regexp.MustCompile(`(?i)sqlstate\[\w+\]`),
-		regexp.MustCompile(`(?i)relation "[\w.]+" does not exist`),
-		regexp.MustCompile(`(?i)column "[\w.]+" does not exist`),
+		regexp.MustCompile(`(?i)relation "[^"]+" does not exist`),
+		regexp.MustCompile(`(?i)column "[^"]+" does not exist`),
 		regexp.MustCompile(`(?i)sqlite3?\.(operational|integrity)error`),
 	}},
 	{CategoryFilePath, []*regexp.Regexp{
 		regexp.MustCompile(`(?i)/(var/www|opt|home|srv|usr/local)/[\w./-]+:\d+`),
 		regexp.MustCompile(`(?i)[a-z]:\\(inetpub|www|users|program files)\\`),
 		regexp.MustCompile(`(?i)in /[\w./-]+\.(php|py|rb|js|java) on line \d+`),
+		regexp.MustCompile(`(?i)\\\\[\w.-]+\\[\w\\.-]+`),
 	}},
 	{CategoryInternalHost, []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED)[^\n]{0,60}\b(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)\b`),
-		regexp.MustCompile(`(?i)\b[\w-]+\.(internal|local|corp|lan)\b:\d+`),
+		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED)[^\n]{0,60}\b(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|169\.254\.\d+\.\d+)\b`),
+		regexp.MustCompile(`(?i)\b[\w-]+\.(internal|local|corp|lan|intranet|home\.arpa)\b:\d+`),
+		regexp.MustCompile(`(?i)\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*\]:\d+`),
 	}},
 	{CategoryFrameworkDebug, []*regexp.Regexp{
 		regexp.MustCompile(`(?i)django.*debug|you're seeing this error because you have debug = true`),
@@ -122,7 +125,7 @@ var categoryPatterns = []struct {
 		regexp.MustCompile(`(?i)whitelabel error page`),
 	}},
 	{CategoryVersionBanner, []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\b(apache|nginx|tomcat|jetty|iis|php|openssl)/\d+\.\d+`),
+		regexp.MustCompile(`(?i)\b(apache|nginx|tomcat|jetty|iis|php|python|node(\.js)?|openssl)[/ ]\d+\.\d+`),
 		regexp.MustCompile(`(?i)powered by (php|asp\.net|express)[ /]\d`),
 		regexp.MustCompile(`(?i)server at [\w.-]+ port \d+`),
 	}},
@@ -137,10 +140,30 @@ func isIDShaped(segment string) bool {
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/"
+		// Percent-escaped host: keep the path only, so
+		// userinfo/query secrets never reach the template.
+		rest := rawURL
+		if i := strings.Index(rest, "://"); i >= 0 {
+			rest = rest[i+3:]
+			if j := strings.Index(rest, "/"); j >= 0 {
+				rest = rest[j:]
+			} else {
+				rest = "/"
+			}
+		}
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		parsed = &url.URL{Path: rest}
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -153,9 +176,29 @@ func templateOf(rawURL string) string {
 	return "/" + strings.Join(segments, "/")
 }
 
+// maxBodyScan bounds the error body scanned per exchange.
+const maxBodyScan = 1 << 20
+
+var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
 // categoriesIn returns the leak categories matched by one
-// error body.
+// error body. The scan is bounded and HTML entities /
+// JSON unicode escapes decode first, as a client reading
+// the body sees the decoded text. Category names only are
+// returned — body text and secret values never are.
 func categoriesIn(body string) []string {
+	if len(body) > maxBodyScan {
+		body = body[:maxBodyScan]
+	}
+	body = jsonUnicodeEscapeRe.ReplaceAllStringFunc(body, func(m string) string {
+		var code int
+		fmt.Sscanf(m[2:], "%04x", &code)
+		if code == 0 {
+			return m
+		}
+		return string(rune(code))
+	})
+	body = html.UnescapeString(body)
 	matched := []string{}
 	for _, cp := range categoryPatterns {
 		for _, pattern := range cp.patterns {
@@ -201,7 +244,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	entries := map[string]*entryAgg{}
 	for _, ex := range exchanges {
-		if ex.Status < 400 {
+		if ex.Status < 400 || ex.Status >= 600 {
 			continue
 		}
 		template := templateOf(ex.URL)

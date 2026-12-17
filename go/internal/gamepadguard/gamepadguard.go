@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -142,7 +143,7 @@ var (
 	// qualified); foo.navigator stays inert via the
 	// boundary check, a bare reference is not a use.
 	getGamepadsRe = regexp.MustCompile(
-		`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*getGamepads\s*\(`)
+		`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*getGamepads\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	// gamepadEventRe is a window-level addEventListener
 	// whose first argument is a string literal (possibly
 	// concatenated from literals). Element/document
@@ -211,6 +212,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
 				continue
 			}
+			// let/var/const ongamepadconnected = f
+			// declares a local, it sets no handler.
+			if fields := strings.Fields(code[:m[0]]); len(fields) > 0 {
+				switch fields[len(fields)-1] {
+				case "let", "var", "const":
+					continue
+				}
+			}
 			if boundaryBefore(code, m[0]) {
 				emitEvent(code[m[2]:m[3]])
 			}
@@ -259,6 +268,17 @@ func isIdentByte(c byte) bool {
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
 func parsePage(raw string) (*url.URL, error) {
+	// Browsers strip tab/CR/LF anywhere in a URL and
+	// trim leading/trailing C0 controls and space
+	// before parsing (WHATWG URL), so a recorded
+	// "ht\ttp://…" is still an http page.
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -296,19 +316,31 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// isFormatRune reports zero-width / bidi format
+// characters that pad a label or method invisibly.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200f || r == 0x2060 ||
+		r == 0xfeff || r == 0x00ad ||
+		r >= 0x202a && r <= 0x202e
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			isFormatRune(r) {
 			return -1
 		}
 		return r

@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -139,9 +140,18 @@ var (
 	batteryDirectRe = regexp.MustCompile(
 		navigatorQualifier + `\s*\.\s*getBattery\s*\(`)
 	batteryFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+` + navigatorQualifier + `\b`)
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*` + navigatorQualifier + `\b`)
 	managerFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+(?:window|globalThis|self)\b`)
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:window|globalThis|self)\b`)
+	// batteryFnAliasRe tracks `const gb = navigator.getBattery`
+	// (no call) and batteryDestructureRe the destructured
+	// spelling, so a later gb() still inventories.
+	batteryFnAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*getBattery\b`)
+	batteryDestructureRe = regexp.MustCompile(
+		`\{\s*getBattery(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
+	managerShadowRe = regexp.MustCompile(
+		`\b(?:class|function|const|let|var)\s+BatteryManager\b`)
 	managerTypeofRe = regexp.MustCompile(
 		`typeof\s*(?:\(\s*)?` + globalQualifier + `BatteryManager`)
 	managerInstanceofRe = regexp.MustCompile(
@@ -157,7 +167,7 @@ var (
 			navigatorQualifier + `\s*\.\s*getBattery\s*\(`)
 	batteryThenRe = regexp.MustCompile(
 		navigatorQualifier +
-			`\s*\.\s*getBattery\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)?=>`)
+			`\s*\.\s*getBattery\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)?(?:=>|\{)`)
 	batteryChainedEventRe = regexp.MustCompile(
 		`\(\s*await\s+` + navigatorQualifier +
 			`\s*\.\s*getBattery\s*\(\s*\)\s*\)\s*\.\s*addEventListener\s*\(\s*` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
@@ -185,6 +195,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet, "attery", "ttery") {
+			continue
+		}
 		code, literals := lexJS(snippet)
 		for _, m := range batteryDirectRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
@@ -193,18 +206,26 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		for _, m := range batteryFeatureRe.FindAllStringSubmatchIndex(code, -1) {
 			if literalName(literals, code[m[2]:m[3]]) == "getBattery" &&
-				boundaryBefore(code, m[0]) {
+				boundaryBefore(code, m[0]) && receiverEndsHere(code, m[1]) {
 				emit(VerdictGetBattery, "navigator.getBattery")
 			}
 		}
 		for _, m := range managerFeatureRe.FindAllStringSubmatchIndex(code, -1) {
-			if literalName(literals, code[m[2]:m[3]]) == "BatteryManager" {
+			if literalName(literals, code[m[2]:m[3]]) == "BatteryManager" &&
+				boundaryBefore(code, m[0]) && receiverEndsHere(code, m[1]) {
 				emit(VerdictManager, "BatteryManager")
 			}
 		}
+		// A locally declared BatteryManager shadows the
+		// platform interface for bare references; the
+		// window-qualified and feature shapes below are
+		// still the platform's.
+		managerShadowed := managerShadowRe.MatchString(code)
 		for _, re := range []*regexp.Regexp{managerTypeofRe, managerInstanceofRe} {
 			for _, m := range re.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+				qualified := strings.Contains(code[m[0]:m[1]], ".")
+				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) &&
+					(qualified || !managerShadowed) {
 					emit(VerdictManager, "BatteryManager")
 				}
 			}
@@ -221,10 +242,60 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 		}
 		aliases := map[string]bool{}
-		for _, re := range []*regexp.Regexp{batteryAliasRe, batteryThenRe} {
-			for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+		for _, m := range batteryAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			// const b = await navigator.getBattery().foo
+			// binds a member, not the BatteryManager.
+			if boundaryBefore(code, m[0]) && !memberAfterCall(code, m[1]-1) {
+				aliases[code[m[2]:m[3]]] = true
+			}
+		}
+		for _, m := range batteryThenRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				aliases[code[m[2]:m[3]]] = true
+			}
+		}
+		// Function aliases: const gb = navigator.getBattery
+		// (or destructured), later gb() is the same call.
+		fnAliases := map[string]bool{}
+		for _, m := range batteryFnAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "(") ||
+				strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") {
+				continue
+			}
+			fnAliases[code[m[2]:m[3]]] = true
+		}
+		for _, m := range batteryDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !receiverEndsHere(code, m[1]) {
+				continue
+			}
+			nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
+			if nav < 0 {
+				continue
+			}
+			start := m[0] + nav
+			prefix := strings.TrimSpace(code[:start])
+			for _, q := range []string{"window.", "globalThis.", "self."} {
+				if strings.HasSuffix(prefix, q) {
+					start = strings.LastIndex(code[:start], strings.TrimSuffix(q, "."))
+				}
+			}
+			if !boundaryBefore(code, start) {
+				continue
+			}
+			alias := "getBattery"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			fnAliases[alias] = true
+		}
+		for alias := range fnAliases {
+			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			for _, m := range callRe.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {
-					aliases[code[m[2]:m[3]]] = true
+					emit(VerdictGetBattery, "navigator.getBattery")
 				}
 			}
 		}
@@ -363,30 +434,105 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings of one
-// identity aggregate together and a label cannot
-// inject lines into a rendered detail.
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines into a
+// rendered detail: control/format characters drop,
+// every unicode space folds to one ASCII space.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it, so
+// padded spellings aggregate together.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
 	}, method)
 	return strings.ToUpper(method)
+}
+
+// foldHost maps fullwidth ASCII and ideographic /
+// fullwidth dots to ASCII, as browser host parsing
+// (UTS-46) does before resolving: ｌocalhost and
+// app。localhost are loopback spellings.
+func foldHost(host string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3002' || r == '\uff61':
+			return '.'
+		}
+		return r
+	}, host)
+}
+
+// receiverEndsHere reports whether a feature-test
+// receiver ending at i really ends there: a following
+// member access ('x' in navigator.foo) tests a
+// different object and stays inert.
+func receiverEndsHere(code string, i int) bool {
+	rest := strings.TrimSpace(code[i:])
+	return !strings.HasPrefix(rest, ".") &&
+		!strings.HasPrefix(rest, "[")
+}
+
+// memberAfterCall reports whether the call whose
+// opening paren is at open is followed by a member
+// access or index, so the assigned value is a member
+// of the result, not the result itself.
+func memberAfterCall(code string, open int) bool {
+	depth := 0
+	for i := open; i < len(code); i++ {
+		switch code[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				rest := strings.TrimSpace(code[i+1:])
+				return strings.HasPrefix(rest, ".") ||
+					strings.HasPrefix(rest, "[")
+			}
+		}
+	}
+	return false
+}
+
+// snippetMayMatch is the keyword prefilter: a snippet
+// with no keyword fragment and no unicode escape
+// cannot contain a listed shape (every escape-spelled
+// keyword carries a \u), so large benign bodies skip
+// the lexer entirely.
+func snippetMayMatch(snippet string, fragments ...string) bool {
+	if strings.Contains(snippet, `\u`) ||
+		strings.Contains(snippet, "'+") || strings.Contains(snippet, "+'") ||
+		strings.Contains(snippet, `"+`) || strings.Contains(snippet, `+"`) {
+		// Escape-spelled and literal-concatenated
+		// keywords carry no plain fragment.
+		return true
+	}
+	for _, fragment := range fragments {
+		if strings.Contains(snippet, fragment) {
+			return true
+		}
+	}
+	return false
 }
 
 // isLoopbackHost reports whether the host is one
@@ -398,6 +544,7 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
+	host = foldHost(host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true

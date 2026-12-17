@@ -105,24 +105,28 @@ what is *not* proven: Juice DELETE was defended
 (NOT_CONFIRMED), so live delete confirmation is still
 outstanding — do not claim it.
 
-## 3:15–3:45 — The refusal is a feature (verify-action, no admin)
+## 3:15–3:45 — BFLA, proven live (verify-action)
 
 ```sh
 b0la verify-action \
   --identities labs/identities.juice.lab.yaml \
   --admin admin --as bob \
-  --url http://127.0.0.1:3000/api/Users
+  --url http://127.0.0.1:3000/api/Users \
+  --expect-contains admin@juice-sh.op
 echo "exit: $?"
 ```
 
-Expected: refused before any traffic, exit 2 —
-`identity "admin" not in labs/identities.juice.lab.yaml`.
-Say: there is no admin identity in the lab file, so no
-privileged baseline exists; the tool will not invent
-credentials or mislabel alice as admin, and a bob-only
-result must never be promoted to BFLA. Live BFLA proof
-is pending a provisioned lab admin — that is the honest
-state, shown rather than hidden.
+Expected, per the 2026-12-17 live proof: **CONFIRMED**
+`function_level`, exit 1 — bob, a regular user, receives
+the admin-only user list (proof value present on both
+clean runs; unauthenticated 401; reflection control
+clean). Say the history honestly: on 2026-12-16 this
+exact command refused before traffic (exit 2, no admin
+identity in the lab file) because the tool will not
+invent credentials or mislabel alice as admin; the
+proof landed only once Juice Shop's seeded admin was
+provisioned as the baseline identity. A bob-only result
+must never be promoted to BFLA.
 
 ## 3:45–4:30 — Evidence pack tour
 
@@ -159,8 +163,8 @@ Expected: `client report written to
 matrix check(s))`. Show the executive summary: only
 CONFIRMED, contract-valid packs count as findings;
 matrix rows are coverage, never added to the count.
-Close with the honesty line: read BOLA (crAPI) and
-write BOLA (Juice Shop) are proven live; delete, BFLA
-and GraphQL live proof, the Autorize benchmark, and
-the licensing decision are still open — see
+Close with the honesty line: read BOLA (crAPI), write
+BOLA and BFLA (Juice Shop) are proven live; delete and
+GraphQL live proof, the Autorize benchmark, and the
+licensing decision are still open — see
 `docs/release-checklist.md`.

@@ -259,7 +259,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := hostTemplateKey(e.URL)
 		for _, h := range e.ResponseHeaders {
-			if !h.Present || !strings.EqualFold(strings.TrimSpace(h.Name), "set-cookie") {
+			if !h.Present || !validHeaderName(h.Name) ||
+				!strings.EqualFold(strings.TrimSpace(h.Name), "set-cookie") {
 				continue
 			}
 			for _, c := range h.Cookies {
@@ -310,7 +311,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				en.WeakShapes = append(en.WeakShapes, w)
 			}
 		}
-		if label := strings.TrimSpace(e.IdentityLabel); label != "" && !contains(en.Identities, label) {
+		if label := cleanIdentity(e.IdentityLabel); label != "" && !contains(en.Identities, label) {
 			en.Identities = append(en.Identities, label)
 		}
 		if !containsInt(en.Statuses, e.Status) {
@@ -320,7 +321,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	// Pass 2: judge each served state-changing request.
 	for _, e := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		method := cleanMethod(e.Method)
 		if !isStateChanging(method) {
 			continue
 		}
@@ -406,7 +407,7 @@ func isStateChanging(method string) bool {
 func requestDefences(headers []models.HeaderRecord) []string {
 	seen := map[string]bool{}
 	for _, h := range headers {
-		if !h.Present {
+		if !h.Present || !validHeaderName(h.Name) {
 			continue
 		}
 		name := strings.ToLower(strings.TrimSpace(h.Name))
@@ -438,6 +439,9 @@ func templateOf(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		// Matrix parameters are not route structure and
+		// may carry a session id: drop them (wave 40).
+		seg, _, _ = strings.Cut(seg, ";")
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -452,7 +456,7 @@ func templateOf(rawURL string) string {
 		} else if isIDShaped(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -560,11 +564,37 @@ func isInfraHeader(name string) bool {
 	return strings.HasPrefix(name, "x-forwarded-")
 }
 
+// hostOf is the origin key for posture and aggregation:
+// hostname lower-cased with one trailing dot dropped and
+// a default port (https :443, http :80, leading zeros
+// included) folded away, so spellings of one origin group
+// together — while a non-default port stays a different
+// origin whose cookie posture must not leak across
+// (wave 40).
 func hostOf(rawURL string) string {
-	if parsed, err := url.Parse(rawURL); err == nil {
-		return strings.ToLower(parsed.Hostname())
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
 	}
-	return ""
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	port := strings.TrimLeft(parsed.Port(), "0")
+	if parsed.Port() != "" && port == "" {
+		port = "0"
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		if port == "443" {
+			port = ""
+		}
+	case "http":
+		if port == "80" {
+			port = ""
+		}
+	}
+	if port != "" {
+		host += "|" + port
+	}
+	return host
 }
 
 func hostTemplateKey(rawURL string) string {
@@ -592,9 +622,71 @@ func shortIDSegment(seg string) bool {
 
 func hasCookieHeader(headers []models.HeaderRecord) bool {
 	for _, h := range headers {
-		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), "cookie") {
+		if h.Present && validHeaderName(h.Name) &&
+			strings.EqualFold(strings.TrimSpace(h.Name), "cookie") {
 			return true
 		}
 	}
 	return false
+}
+
+// validHeaderName reports whether a recorded header name
+// is a legal field name (RFC 9110 token, surrounding
+// whitespace tolerated). A name with a space, colon or
+// control byte is not a header a browser sent, so it is
+// neither a defence nor a cookie (wave 40).
+func validHeaderName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// cleanIdentity normalises an identity label for
+// aggregation and Detail: whitespace (including
+// newlines) collapses, so padding cannot split one
+// identity or inject a fake detail line.
+func cleanIdentity(label string) string {
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// cleanMethod normalises a recorded method: control
+// bytes vanish, whitespace collapses, upper case.
+func cleanMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
+}
+
+// cleanSegment percent-encodes control bytes in a path
+// segment so a decoded %0A cannot inject a detail line.
+func cleanSegment(seg string) string {
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c < 0x20 || c == 0x7f {
+			const hex = "0123456789ABCDEF"
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }

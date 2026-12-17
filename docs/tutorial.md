@@ -811,8 +811,8 @@ line is machine-local and will differ):
 ```text
 Verdict benchmark: similarity baseline vs deterministic oracle (offline, synthetic + recorded-shape cases)
   cases: 27 (9 ground-truth vulnerable, 18 not reportable BOLA)
-  similarity baseline: TP 6, FP 10, FN 3, TN 8, indeterminate 2, precision 0.375, recall 0.667, F1 0.480, flags/TP 2.667
-  deterministic oracle: TP 7, FP 0, FN 2, TN 9, indeterminate 9, precision 1.000, recall 0.778, F1 0.875, flags/TP 1.000
+  similarity baseline: TP 6, FP 11, FN 4, TN 9, indeterminate 2, precision 0.353, recall 0.600, F1 0.444, flags/TP 2.833
+  deterministic oracle: TP 8, FP 0, FN 2, TN 10, indeterminate 10, precision 1.000, recall 0.800, F1 0.889, flags/TP 1.000
 ```
 
 Read the per-case rows, not just the totals: the
@@ -873,12 +873,16 @@ rows as findings.
 What this walkthrough does **not** establish, stated
 plainly so nobody over-claims from it:
 
-- **Proven live (2026-12-16):** read BOLA on crAPI
-  (private-value, §16.1) and write BOLA on Juice Shop
-  (PUT, §17). **Not proven live:** delete confirmation
-  (Juice DELETE defended), BFLA (no lab admin, §19),
-  GraphQL confirmation, and the live Autorize benchmark
-  (§21 is an offline reimplementation baseline).
+- **Proven live:** read BOLA on crAPI (private-value,
+  §16.1, 2026-12-16), write BOLA on Juice Shop (PUT,
+  §17, 2026-12-16 and re-confirmed 2026-12-17), and
+  BFLA on Juice Shop (`GET /api/Users` as a regular
+  user against the seeded-admin baseline, §19,
+  2026-12-17). **Not proven live:** delete confirmation
+  (Juice address DELETE and crAPI community-post
+  PUT/DELETE all defended), GraphQL confirmation, and
+  the live Autorize benchmark (§21 is an offline
+  reimplementation baseline).
 - **The oracle is mechanical.** It cannot know an
   object's intended audience (§16.2 shared forum post),
   so a CONFIRMED verdict still needs the operator's

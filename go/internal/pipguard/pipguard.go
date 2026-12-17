@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -138,17 +139,19 @@ var (
 	// pipRequestRe requires a video-element receiver: a
 	// bare requestPictureInPicture() has none and throws.
 	pipRequestRe = regexp.MustCompile(
-		`\.\s*requestPictureInPicture\s*\(`)
+		`\.\s*requestPictureInPicture\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	// pipExitRe requires the document: exitPictureInPicture
 	// exists only there, so v.exitPictureInPicture() is inert.
 	pipExitRe = regexp.MustCompile(
-		documentQualifier + `\s*\.\s*exitPictureInPicture\s*\(`)
+		documentQualifier + `\s*\.\s*exitPictureInPicture\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	pipEventRe = regexp.MustCompile(
 		`\.\s*addEventListener\s*\(\s*` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	pipHandlerRe = regexp.MustCompile(
 		`\.\s*on(enterpictureinpicture|leavepictureinpicture)\s*=`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
+
+var scanNeedles = []string{"picture", "pictur", `\u`}
 
 // documentQualifier is document, optionally qualified by
 // the global object (window., globalThis. or self.).
@@ -166,13 +169,30 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(verdict, false, shape)
 		}
 	}
+	// Cheap keyword prefilter (wave 31): every matchable
+	// shape carries a needle (or a \u escape spelling
+	// one); bodies without any cannot match, so skip
+	// the lex entirely on large benign bodies.
+	lower := strings.ToLower(body)
+	hit := false
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return
+	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
 		for range pipRequestRe.FindAllStringIndex(code, -1) {
 			emit(VerdictRequest, "requestPictureInPicture")
 		}
+		docShadowed := shadowedGlobal(code, "document")
 		for _, m := range pipExitRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
+			if boundaryBefore(code, m[0]) &&
+				!(docShadowed && strings.HasPrefix(code[m[0]:m[1]], "document")) {
 				emit(VerdictExit, "exitPictureInPicture")
 			}
 		}
@@ -219,6 +239,46 @@ const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
 // normalised to dot form by lexJS before matching.
 const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
 
+// shadowedGlobal reports whether the snippet declares a
+// local binding with the global's name (class/function/
+// var/parameter/import/destructure from a non-global), so
+// bare uses of the name are the local, not the API. A
+// binding taken from the global object itself
+// (const X = window.X, const {X} = window) is not a
+// shadow. Snippet-wide and scope-blind by design: the
+// FP-killer stance prefers quiet over guessing scopes.
+func shadowedGlobal(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	decls := []string{
+		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
+		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bcatch\s*\(\s*` + q + `\b`,
+		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
+		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
+		`\b` + q + `\s*=>`,
+	}
+	for _, pat := range decls {
+		if regexp.MustCompile(pat).MatchString(code) {
+			return true
+		}
+	}
+	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	for _, m := range assignRe.FindAllStringIndex(code, -1) {
+		if !selfRe.MatchString(code[m[1]:]) {
+			return true
+		}
+	}
+	destructureRe := regexp.MustCompile(
+		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
+		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {
+			return true
+		}
+	}
+	return false
+}
+
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
 // identifiers and member expressions (foo.Name) stay inert.
@@ -254,7 +314,33 @@ func isIdentByte(c byte) bool {
 // parser rejects escapes there, so a host that only
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
+// isDetailBreaker reports runes that must never reach a
+// rendered detail: controls, unicode line/paragraph
+// separators and bidi controls, which would let a label,
+// method or path segment inject or spoof detail lines.
+func isDetailBreaker(r rune) bool {
+	return r < 0x20 || r == 0x7f || r == 0x85 ||
+		r == 0x2028 || r == 0x2029 ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x2069
+}
+
 func parsePage(raw string) (*url.URL, error) {
+	// Browsers strip tabs/newlines anywhere in a URL,
+	// trim leading/trailing C0 controls and space, and
+	// treat backslashes as slashes for special schemes:
+	// a recorded ht<TAB>tp:\\host page is an http page.
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
+	if lower := strings.ToLower(raw); strings.HasPrefix(lower, "http:") ||
+		strings.HasPrefix(lower, "https:") {
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	}
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -292,7 +378,7 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if isDetailBreaker(r) {
 			return -1
 		}
 		return r
@@ -304,7 +390,7 @@ func normalizeLabel(label string) string {
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || isDetailBreaker(r) {
 			return -1
 		}
 		return r
@@ -386,7 +472,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if isDetailBreaker(r) {
 				return -1
 			}
 			return r

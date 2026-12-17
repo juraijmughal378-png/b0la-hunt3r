@@ -3014,3 +3014,41 @@ error-response cross-identity, PEM hashed over body
 not header only, Slack xapp/xoxe, Stripe whsec,
 GitLab glrt, labelled-field variants and arrays,
 encoded spellings, glued/host key redaction).
+
+Daily build 2026-12-17 (Week 3, canary + replay; core
+already ahead of plan): the 2026-12-15 known gap —
+access-matrix collection/list-endpoint leak for
+detail-learned objects classifying inconclusive — is
+closed by conservative family bridging in
+`accessmatrix.ResponseContainsObject`: an object learned
+from a detail endpoint (family api/things/{id}) counts as
+contained when its ID appears as an element identity
+(id, or <envelope>.id for items/data/results/records/
+entries/list/rows/content) in the parent collection
+response, and vice versa for list-learned objects
+returned by the detail endpoint. Sibling collections
+reusing a bare ID, nested owner.id and foreign-key
+fields never bridge. `VerdictsForExchange` prefers the
+candidate whose family explains the ref (exact,
+per-field, or bridged) over a bare-ID namesake. Fuzz
+targets pin: contained implies the ID is in the body,
+canary containment is exactly marker presence, and a
+policy_violation never fires for the owner or without a
+denied expectation.
+
+Same day: `replay` with zero accessed-as baseline
+bodies now warns loudly on stderr that shared-object
+access cannot be ruled out (the 2026-12-16 crAPI
+community-post shape: mechanically CONFIRMED,
+analyst-downgraded because bob legitimately received
+the marker via the authenticated feed). Verdicts are
+unchanged; the missing control is no longer silent.
+The verdict-benchmark corpus grew 27 -> 30 cases
+(collection private-value leak, shared-feed post,
+defended own-list): oracle TP8/FP0/FN2/TN10 +
+10 indeterminate, F1 0.889; similarity baseline
+TP6/FP11/FN4/TN9, F1 0.444 (offline corpus, not
+Autorize, not field numbers). The labplan crAPI
+community recipe now points at the live-verified
+/community/api/v2/community/posts path and carries the
+shared-by-design warning.

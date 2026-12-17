@@ -154,11 +154,13 @@ func TestHardeningJSViewAndHostEdges(t *testing.T) {
 	if got := codeView(`a / b; Notification.requestPermission()`); !strings.Contains(got, "requestPermission") {
 		t.Fatalf("division hid code: %q", got)
 	}
-	if got := codeView("const s = `a // not comment`; x();"); !strings.Contains(got, "not comment") {
-		t.Fatalf("template mangled: %q", got)
+	// Wave 57: literals are placeholders now, so template
+	// text is inert rather than copied through.
+	if got := codeView("const s = `a // not comment`; x();"); strings.Contains(got, "not comment") || !strings.Contains(got, "x()") {
+		t.Fatalf("template not inert: %q", got)
 	}
-	if got := codeView(`a\u{110000}b \uzzzz c`); !strings.Contains(got, `\u`) {
-		t.Fatalf("invalid escape dropped: %q", got)
+	if got := codeView(`a\u{110000}b \uzzzz c`); strings.Contains(got, "requestPermission") {
+		t.Fatalf("invalid escape invented code: %q", got)
 	}
 	if got := codeView("a\u2003b\ufeffc"); got != "a b c" {
 		t.Fatalf("unicode whitespace = %q", got)

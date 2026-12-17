@@ -150,13 +150,17 @@ and the 250 ms replay rate limiter are. Matrix checks
 report per-check `duration_ms`; `--workers` parallelises
 across separate canary objects. Machine-local.
 
-## Verdict benchmark: similarity baseline vs oracle (2026-12-16)
+## Verdict benchmark: similarity baseline vs oracle (2026-12-16, corpus extended 2026-12-17)
 
 `similarity-bench` (182nd CLI) runs both verdict styles
-over the same built-in corpus — 27 synthetic +
-recorded-shape cases (9 ground-truth vulnerable, 18 not
+over the same built-in corpus — 30 synthetic +
+recorded-shape cases (10 ground-truth vulnerable, 20 not
 reportable BOLA), modelled on the 2026-12-16 live-proof
-shapes with synthetic values. The baseline is the
+shapes with synthetic values. The 2026-12-17 extension
+added a collection-endpoint private-value leak, a
+shared-feed post (the crAPI community shape: marker in
+the attacker's own feed baseline) and a defended
+own-list case. The baseline is the
 **Autorize-equivalent similarity baseline
 (reimplementation — not Autorize, not Burp)**: status +
 normalised-body token-Jaccard similarity, frozen
@@ -170,12 +174,12 @@ precision.
 
 | Tool | TP | FP | FN | TN | Indeterminate | Precision | Recall | F1 | Flags/TP |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Similarity baseline (primary: "Is enforced??" = triage flag) | 6 | 10 | 3 | 8 | 2 | 0.375 | 0.667 | 0.480 | 2.667 |
-| Deterministic oracle (reportable only, confirmed twice) | 7 | 0 | 2 | 9 | 9 | 1.000 | 0.778 | 0.875 | 1.000 |
+| Similarity baseline (primary: "Is enforced??" = triage flag) | 6 | 11 | 4 | 9 | 2 | 0.353 | 0.600 | 0.444 | 2.833 |
+| Deterministic oracle (reportable only, confirmed twice) | 8 | 0 | 2 | 10 | 10 | 1.000 | 0.800 | 0.889 | 1.000 |
 
 Sensitivity: indeterminate excluded → similarity
-P 0.357 / R 0.625; indeterminate as negative →
-P 0.357 / R 0.556. Bypass threshold 0.75 and 0.95 give
+P 0.333 / R 0.556; indeterminate as negative →
+P 0.333 / R 0.500. Bypass threshold 0.75 and 0.95 give
 identical primary metrics — the false positives are
 identical public/reflected bodies at similarity 1.000,
 which no threshold below 1.0 separates from a real
@@ -185,11 +189,11 @@ Where each tool misses, honestly: the baseline
 false-positives on identical public, reflected,
 cache-leak and public-access bodies and misses leaks
 in a 403 error body, a small private-value body and a
-list leak. The oracle misses two vulnerable cases with
+list/collection leaks. The oracle misses two vulnerable cases with
 no usable proof token (none planted/extracted; marker
-returned base64-encoded) and stays indeterminate on 9
+returned base64-encoded) and stays indeterminate on 10
 negative shapes (reflected, field-stripped, cache,
-public-access, shared-baseline, empty, redirect, 500)
+public-access, shared-baseline/feed, empty, redirect, 500)
 rather than calling them findings or clean negatives.
 
 Judging time only (200 iterations, this VM,

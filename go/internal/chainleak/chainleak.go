@@ -49,10 +49,13 @@ package chainleak
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -62,6 +65,7 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^-?\d+$`)
+	dateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}([t ].*)?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -71,10 +75,51 @@ const (
 	VerdictRefused      = "chained_disclosure_refused"
 )
 
+// placeholderValue reports whether a value is a shared
+// sentinel rather than an identifier: nil/all-same UUIDs,
+// repeated or sequential runs, common sentinel words and
+// ISO dates are disclosed to everyone and must stay quiet
+// (wave 48).
+func placeholderValue(v string) bool {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	switch lower {
+	case "undefined", "null", "none", "nil", "true", "false",
+		"anonymous", "guest", "unknown", "missing", "deleted",
+		"default", "password", "changeme", "notset", "not-set",
+		"not_set", "n/a":
+		return true
+	}
+	if dateRe.MatchString(lower) {
+		return true
+	}
+	stripped := strings.NewReplacer("-", "", "_", "", ".", "").Replace(lower)
+	if len(stripped) < 8 {
+		return false
+	}
+	same, ascending, descending := true, true, true
+	for i := 1; i < len(stripped); i++ {
+		if stripped[i] != stripped[0] {
+			same = false
+		}
+		if stripped[i] != stripped[i-1]+1 {
+			ascending = false
+		}
+		if stripped[i] != stripped[i-1]-1 {
+			descending = false
+		}
+	}
+	return same || ascending || descending
+}
+
 // strongValue reports whether an identifier value is distinctive
 // enough to track: a UUID, a 24-hex ObjectId, a string of at
 // least 8 characters, or a number of at least 4 digits.
+// Placeholder/sentinel shapes never qualify.
 func strongValue(v string) bool {
+	v = strings.TrimSpace(v)
+	if placeholderValue(v) {
+		return false
+	}
 	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
 		return true
 	}
@@ -84,38 +129,204 @@ func strongValue(v string) bool {
 	return len(v) >= 8
 }
 
+// canonicalValue folds spelling variants of the same
+// identifier: surrounding padding, hex-ID case (UUID and
+// ObjectId are case-insensitive) and numeric leading zeros.
+// Opaque IDs stay case-sensitive — folding those would
+// manufacture chains between distinct values.
+func canonicalValue(v string) string {
+	v = strings.TrimSpace(v)
+	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
+		return strings.ToLower(v)
+	}
+	if numericRe.MatchString(v) {
+		sign := ""
+		digits := v
+		if strings.HasPrefix(digits, "-") {
+			sign, digits = "-", digits[1:]
+		}
+		digits = strings.TrimLeft(digits, "0")
+		if digits == "" {
+			return "0"
+		}
+		return sign + digits
+	}
+	return v
+}
+
 func normalise(name string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
+}
+
+// cleanFieldName drops control/format characters and
+// padding from a recorded field name so an obfuscated
+// spelling (" user_id ", zero-width joins) is judged — and
+// rendered — as the name it spells, never as raw bytes.
+func cleanFieldName(field string) string {
+	field = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			return -1
+		}
+		return r
+	}, field)
+	return strings.TrimSpace(field)
 }
 
 func isIDLike(field string) bool {
 	// "valid", "hybrid", "android", "grid", "paid" end in
 	// "id" but are not identifier fields. Require a real
-	// boundary: exact id/uuid, a separator before id
-	// (order_id, order-id), or a camelCase hump (orderId).
+	// boundary: exact id/uuid (incl. $id/@id), a separator
+	// before id (order_id, order-id, user.id), or a
+	// camelCase hump (orderId).
+	field = cleanFieldName(field)
 	lower := strings.ToLower(field)
-	if lower == "id" || lower == "uuid" {
+	if lower == "id" || lower == "uuid" || lower == "$id" || lower == "@id" {
 		return true
 	}
-	if strings.HasSuffix(lower, "_id") || strings.HasSuffix(lower, "-id") ||
-		strings.HasSuffix(lower, "_uuid") || strings.HasSuffix(lower, "-uuid") {
-		return true
+	for _, suffix := range []string{"_id", "-id", ".id", "_uuid", "-uuid", ".uuid"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
 	}
 	return strings.HasSuffix(field, "Id") || strings.HasSuffix(field, "ID") ||
 		strings.HasSuffix(field, "Uuid") || strings.HasSuffix(field, "UUID")
 }
 
+// isPluralIDLike matches ids/uuids spellings. It only ever
+// applies to array values (see idFields), so the scalar
+// isIDLike pin for "ids"/"uuids" stands.
+func isPluralIDLike(field string) bool {
+	field = cleanFieldName(field)
+	lower := strings.ToLower(field)
+	if lower == "ids" || lower == "uuids" {
+		return true
+	}
+	for _, suffix := range []string{"_ids", "-ids", ".ids", "_uuids", "-uuids", ".uuids"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(field, "Ids") || strings.HasSuffix(field, "IDs") ||
+		strings.HasSuffix(field, "Uuids") || strings.HasSuffix(field, "UUIDs")
+}
+
+// idSuffix renders the id-shaped tail kept when a field
+// name folds, so the report still says what kind of field
+// it was without printing the name itself.
+func idSuffix(field string) string {
+	lower := strings.ToLower(field)
+	for _, suffix := range []string{"_uuids", "_uuid", "_ids", "_id", "-uuid", "-id", ".uuid", ".id"} {
+		if strings.HasSuffix(lower, suffix) {
+			return suffix
+		}
+	}
+	return ""
+}
+
+// sanitizeField renders a disclosure field name for the
+// inventory: control/format characters drop out, a
+// secret-shaped or over-long name (a token used as a JSON
+// key) folds, and a name embedding the disclosed value
+// itself never prints it.
+func sanitizeField(field, value string) string {
+	field = cleanFieldName(field)
+	if value != "" && strings.Contains(field, value) {
+		return "{redacted}" + idSuffix(field)
+	}
+	if len(field) > 64 {
+		return "{redacted}" + idSuffix(field)
+	}
+	if folded := models.FoldPathSegment(field); folded != field {
+		return folded
+	}
+	// A token-shaped prefix glued to an id suffix folds too.
+	if suffix := idSuffix(field); suffix != "" {
+		prefix := field[:len(field)-len(suffix)]
+		if models.IsTokenPathSegment(prefix) || models.FoldPathSegment(prefix) != prefix {
+			return "{redacted}" + suffix
+		}
+	}
+	return field
+}
+
+// normalizeLabel folds identity padding: control/format
+// characters and whitespace runs cannot split aggregation
+// or inject Detail lines, an over-long or token/email-
+// shaped label folds, and an empty label renders as
+// "(unlabeled)" so every entry names its identities.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, label)
+	label = strings.Join(strings.Fields(label), " ")
+	if label == "" {
+		return "(unlabeled)"
+	}
+	if models.FoldPathSegment(label) != label {
+		return "{redacted}"
+	}
+	if runes := []rune(label); len(runes) > 64 {
+		return string(runes[:64]) + "…"
+	}
+	return label
+}
+
+// cleanDisplay is Detail's last line of defence for an
+// Entry built outside Analyze: single-line, valid UTF-8,
+// bounded.
+func cleanDisplay(s string, maxRunes int) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if runes := []rune(s); len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return s
+}
+
+// collectIDValues appends the strong scalars held directly
+// by an id-like field, including inside (nested) arrays:
+// {"ids":[123456]} discloses just as {"id":123456} does.
+func collectIDValues(v any, field string, out map[string][]string) {
+	switch t := v.(type) {
+	case []any:
+		for _, item := range t {
+			collectIDValues(item, field, out)
+		}
+	default:
+		if s, ok := scalarString(v); ok && strongValue(s) {
+			out[field] = append(out[field], canonicalValue(s))
+		}
+	}
+}
+
 // idFields walks a parsed JSON value and returns field -> values
-// for every id-like field holding a strong scalar.
+// for every id-like field holding a strong scalar. Plural
+// ids/uuids spellings count only when array-valued, so a
+// scalar under "ids" stays quiet (existing pin).
 func idFields(v any, out map[string][]string) {
 	switch t := v.(type) {
 	case *jsonx.Object:
 		for _, k := range t.Keys {
 			val := t.Values[k]
-			if isIDLike(k) {
-				if s, ok := scalarString(val); ok && strongValue(s) {
-					out[k] = append(out[k], s)
-				}
+			field := cleanFieldName(k)
+			if isIDLike(field) {
+				collectIDValues(val, field, out)
+			} else if _, isArray := val.([]any); isArray && isPluralIDLike(field) {
+				collectIDValues(val, field, out)
 			}
 			idFields(val, out)
 		}
@@ -180,10 +391,69 @@ func opaqueIDSegment(seg string) bool {
 	return hasLetter && hasDigit
 }
 
+func idShapedSegment(seg string) bool {
+	return uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) ||
+		numericRe.MatchString(seg) || opaqueIDSegment(seg)
+}
+
+// foldSegment renders one path segment for a template. A
+// segment carrying the disclosed value — whole, embedded
+// or as a structural part — folds to {id} whatever its
+// shape: a letters-only ID has no digit for the opaque
+// rule, and printing it would leak the very value this
+// inventory never lists (wave 48).
+func foldSegment(seg, value string) string {
+	if value != "" && strings.Contains(seg, value) {
+		return "{id}"
+	}
+	for _, candidate := range candidateValues(seg) {
+		if value != "" && canonicalValue(candidate) == value {
+			return "{id}"
+		}
+	}
+	if models.IsTokenPathSegment(seg) {
+		return "{redacted}"
+	}
+	if idShapedSegment(seg) || net.ParseIP(seg) != nil {
+		return "{id}"
+	}
+	if len(seg) > 64 || !utf8.ValidString(seg) {
+		return "{redacted}"
+	}
+	for _, r := range seg {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) || r == '\\' {
+			return "{redacted}"
+		}
+	}
+	// Embedded name=value / name:value / matrix segments:
+	// the value half is not route structure. A matrix head
+	// that is itself ID-shaped stays {id}.
+	if head, _, found := strings.Cut(seg, ";"); found {
+		if idShapedSegment(head) {
+			return "{id}"
+		}
+		return "{redacted}"
+	}
+	if strings.ContainsAny(seg, "=:") {
+		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '=' || r == ':'
+		}) {
+			if strongValue(part) {
+				return "{redacted}"
+			}
+		}
+	}
+	return models.FoldPathSegment(seg)
+}
+
 // templateOf collapses ID-shaped path segments to {id}
 // and token-shaped segments to {redacted} (wave 9). An
 // unparseable URL templates to "/" — never verbatim.
 func templateOf(rawURL string) string {
+	return templateOfValue(rawURL, "")
+}
+
+func templateOfValue(rawURL, value string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/"
@@ -193,33 +463,91 @@ func templateOf(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if models.IsTokenPathSegment(seg) {
-			parts = append(parts, "{redacted}")
-		} else if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || opaqueIDSegment(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, foldSegment(seg, value))
 	}
 	return "/" + strings.Join(parts, "/")
 }
 
+var knownExtensions = map[string]bool{
+	"json": true, "xml": true, "html": true, "htm": true,
+	"pdf": true, "csv": true, "txt": true, "png": true,
+	"jpg": true, "jpeg": true, "gif": true, "svg": true,
+	"zip": true, "md": true, "ics": true,
+}
+
+// candidateValues expands one raw path/query token into
+// the identifier values it may carry: the token itself,
+// structural parts (comma lists, matrix ;params,
+// name=value / name:value halves) and a known-extension
+// stem (123456.json). Hyphen/underscore are not split —
+// they are part of opaque IDs, and splitting them would
+// manufacture matches against unrelated namespaces.
+func candidateValues(raw string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(v string) {
+		v = strings.Trim(strings.TrimSpace(v), "[]\"'")
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	add(raw)
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';'
+	}) {
+		add(part)
+		// name=value / name:value: the value half may carry
+		// the identifier; the name half is a parameter name
+		// and must not match a disclosed word. An ID-shaped
+		// head (123456:foo) still counts.
+		if i := strings.IndexAny(part, "=:"); i > 0 {
+			if head := part[:i]; idShapedSegment(head) {
+				add(head)
+			}
+			add(part[i+1:])
+		}
+	}
+	for _, v := range append([]string{}, out...) {
+		if stem, ext, found := strings.Cut(v, "."); found && knownExtensions[strings.ToLower(ext)] {
+			add(stem)
+		}
+		if i := strings.LastIndex(v, "."); i > 0 && knownExtensions[strings.ToLower(v[i+1:])] {
+			add(v[:i])
+		}
+	}
+	return out
+}
+
 // usedValues returns the strong identifier values an exchange
-// sends: path segments, query values and id-like request-body
-// fields (the last keyed by field name; path/query use "").
+// sends: path segments, query keys/values and id-like
+// request-body fields — JSON or form-encoded (the last
+// keyed by field name; path/query use ""). Values are
+// canonicalised so spelling variants match disclosures.
 func usedValues(ex models.Exchange) map[string]string {
 	used := map[string]string{} // value -> field ("" for path/query)
-	if parsed, err := url.Parse(ex.URL); err == nil {
-		for _, seg := range strings.Split(parsed.Path, "/") {
-			if seg != "" && strongValue(seg) {
-				used[seg] = ""
+	add := func(raw, field string) {
+		for _, candidate := range candidateValues(raw) {
+			if strongValue(candidate) {
+				used[canonicalValue(candidate)] = field
 			}
 		}
-		for _, vals := range parsed.Query() {
+	}
+	if parsed, err := url.Parse(ex.URL); err == nil {
+		for _, seg := range strings.Split(parsed.Path, "/") {
+			if seg != "" {
+				add(seg, "")
+			}
+		}
+		for key, vals := range parsed.Query() {
+			// A bare query key (?123456) can carry the value,
+			// but a plain word key is a parameter name, not a
+			// use of a disclosed word of the same spelling.
+			if idShapedSegment(key) || strings.ContainsAny(key, "0123456789") {
+				add(key, "")
+			}
 			for _, v := range vals {
-				if strongValue(v) {
-					used[v] = ""
-				}
+				add(v, "")
 			}
 		}
 	}
@@ -227,6 +555,21 @@ func usedValues(ex models.Exchange) map[string]string {
 		for field, vals := range fields {
 			for _, v := range vals {
 				used[v] = field
+			}
+		}
+	} else if body := strings.TrimSpace(ex.RequestBody); strings.Contains(body, "=") &&
+		!strings.HasPrefix(body, "{") && !strings.HasPrefix(body, "[") {
+		// Form-encoded request body: id-like fields only,
+		// so a non-id field carrying the value is no use.
+		if form, err := url.ParseQuery(body); err == nil || len(form) > 0 {
+			for key, vals := range form {
+				field := cleanFieldName(strings.TrimSuffix(key, "[]"))
+				if !isIDLike(field) {
+					continue
+				}
+				for _, v := range vals {
+					add(v, field)
+				}
 			}
 		}
 	}
@@ -249,7 +592,9 @@ type Entry struct {
 // value itself is never included.
 func (e Entry) Detail() string {
 	return fmt.Sprintf("%s used a %s value first disclosed to %s (never in its own responses) on %s: %d use(s), %d served, %d refused — public objects disclose IDs legitimately, so ownership decides",
-		e.UsingIdentity, e.Field, e.SourceIdentity, e.Template, e.Uses, e.Served, e.Refused)
+		cleanDisplay(e.UsingIdentity, 64), cleanDisplay(e.Field, 64),
+		cleanDisplay(e.SourceIdentity, 64), cleanDisplay(e.Template, 256),
+		e.Uses, e.Served, e.Refused)
 }
 
 // Analyze inventories chained disclosures in recording order.
@@ -263,19 +608,29 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	entries := map[string]*Entry{}
 
 	for _, ex := range exchanges {
+		identity := normalizeLabel(ex.IdentityLabel)
 		// Uses are checked against disclosures from earlier
 		// exchanges only, so an identity is never chained to
 		// its own response in the same exchange.
-		for value, _ := range usedValues(ex) {
+		for value := range usedValues(ex) {
 			d, ok := disclosed[value]
-			if !ok || d.seenBy[ex.IdentityLabel] {
+			if !ok || d.seenBy[identity] {
 				continue
 			}
-			template := templateOf(ex.URL)
-			key := strings.Join([]string{d.firstSource, ex.IdentityLabel, template, d.field}, "\x00")
+			template := templateOfValue(ex.URL, value)
+			// An identity label embedding the value itself
+			// must not print it.
+			source, using := d.firstSource, identity
+			if strings.Contains(source, value) {
+				source = "{redacted}"
+			}
+			if strings.Contains(using, value) {
+				using = "{redacted}"
+			}
+			key := strings.Join([]string{source, using, template, d.field}, "\x00")
 			entry, exists := entries[key]
 			if !exists {
-				entry = &Entry{SourceIdentity: d.firstSource, UsingIdentity: ex.IdentityLabel, Template: template, Field: d.field}
+				entry = &Entry{SourceIdentity: source, UsingIdentity: using, Template: template, Field: d.field}
 				entries[key] = entry
 			}
 			entry.Uses++
@@ -298,10 +653,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					for _, value := range fields[field] {
 						d, exists := disclosed[value]
 						if !exists {
-							d = &disclosure{firstSource: ex.IdentityLabel, field: field, seenBy: map[string]bool{}}
+							d = &disclosure{firstSource: identity, field: sanitizeField(field, value), seenBy: map[string]bool{}}
 							disclosed[value] = d
 						}
-						d.seenBy[ex.IdentityLabel] = true
+						d.seenBy[identity] = true
 					}
 				}
 			}

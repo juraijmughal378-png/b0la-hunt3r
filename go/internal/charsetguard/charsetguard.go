@@ -72,13 +72,6 @@ const maxBodyScan = 256 * 1024
 // which a meta charset declaration must start.
 const prescanWindow = 1024
 
-var (
-	metaRe    = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
-	charsetRe = regexp.MustCompile(`(?is)(?:^|[\s/])charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	contentRe = regexp.MustCompile(`(?is)(?:^|[\s/])content\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	httpEquiv = regexp.MustCompile(`(?is)(?:^|[\s/])http-equiv\s*=\s*(?:"content-type"|'content-type'|content-type)`)
-)
-
 // Entry is one aggregated charsetguard signal. Shapes
 // carries "source:category" only.
 type Entry struct {
@@ -130,7 +123,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -143,7 +136,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -190,18 +185,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		headerCat := charsetCategory(headerCharset)
 		metaCat := charsetCategory(metaCharset)
 
+		// A meta starting outside the prescan window is
+		// ignored by browsers: it cannot be the dangerous
+		// declaration, conflict with the header, or cover
+		// a missing header.
+		earlyMeta := metaCharset
+		if metaAt >= prescanWindow {
+			earlyMeta = ""
+		}
+		earlyMetaCat := charsetCategory(earlyMeta)
 		switch {
-		case headerCat == "dangerous" || metaCat == "dangerous":
+		case headerCat == "dangerous" || earlyMetaCat == "dangerous":
 			source := "meta"
 			if headerCat == "dangerous" {
 				source = "header"
 			}
 			add(ex, template, VerdictDangerousCharset, true,
 				source+":dangerous")
-		case headerCharset != "" && metaCharset != "" &&
-			normalizeCharset(headerCharset) != normalizeCharset(metaCharset):
+		case headerCharset != "" && earlyMeta != "" &&
+			normalizeCharset(headerCharset) != normalizeCharset(earlyMeta):
 			add(ex, template, VerdictCharsetConflict, false,
-				"header:"+headerCat+"+meta:"+metaCat)
+				"header:"+headerCat+"+meta:"+earlyMetaCat)
 		case headerCharset != "":
 			if headerCat == "utf-8" {
 				add(ex, template, VerdictUTF8Early, false, "header:utf-8")
@@ -250,15 +254,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+var htmlEvidenceRe = regexp.MustCompile(
+	`(?i)<(!doctype\s+html|(html|head)([\s/>]|$))`)
+
 func isHTMLBody(body string) bool {
 	head := body
 	if len(head) > 2048 {
 		head = head[:2048]
 	}
-	lower := strings.ToLower(head)
-	return strings.Contains(lower, "<html") ||
-		strings.Contains(lower, "<!doctype html") ||
-		strings.Contains(lower, "<head")
+	trimmed := strings.TrimSpace(strings.TrimPrefix(head, "\ufeff"))
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return false // JSON quoting markup is not HTML
+	}
+	// Commented markup is not evidence.
+	for {
+		start := strings.Index(head, "<!--")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(head[start+4:], "-->")
+		if end < 0 {
+			head = head[:start]
+			break
+		}
+		head = head[:start] + head[start+4+end+3:]
+	}
+	return htmlEvidenceRe.MatchString(head)
 }
 
 func mediaTypeOf(contentType string) string {
@@ -270,7 +291,7 @@ func mediaTypeOf(contentType string) string {
 // a content type, or "".
 func charsetParam(contentType string) string {
 	_, params, _ := strings.Cut(contentType, ";")
-	for _, p := range strings.Split(params, ";") {
+	for _, p := range splitParams(params) {
 		name, value, ok := strings.Cut(p, "=")
 		if ok && strings.EqualFold(strings.TrimSpace(name), "charset") {
 			return strings.Trim(strings.TrimSpace(value), `"`)
@@ -279,29 +300,235 @@ func charsetParam(contentType string) string {
 	return ""
 }
 
-// metaCharsetOf returns the first meta-declared charset
-// and the byte offset its tag starts at, or ("", -1).
-func metaCharsetOf(body string) (string, int) {
-	for _, loc := range metaRe.FindAllStringIndex(body, -1) {
-		tag := body[loc[0]:loc[1]]
-		if m := charsetRe.FindStringSubmatch(tag); m != nil {
-			for _, v := range m[1:] {
-				if v != "" {
-					return v, loc[0]
-				}
-			}
-		}
-		if httpEquiv.MatchString(tag) {
-			if m := contentRe.FindStringSubmatch(tag); m != nil {
-				for _, v := range m[1:] {
-					if cs := charsetParam(v); cs != "" {
-						return cs, loc[0]
-					}
-				}
+// splitParams splits a parameter list on semicolons
+// outside quoted strings.
+func splitParams(params string) []string {
+	var out []string
+	inQuote := false
+	start := 0
+	for i := 0; i < len(params); i++ {
+		switch params[i] {
+		case '"':
+			inQuote = !inQuote
+		case ';':
+			if !inQuote {
+				out = append(out, params[start:i])
+				start = i + 1
 			}
 		}
 	}
-	return "", -1
+	return append(out, params[start:])
+}
+
+// metaCharsetOf returns the first meta-declared charset
+// and the byte offset its tag starts at, or ("", -1).
+// Only real meta elements count: declarations quoted in
+// comments, script/style/textarea/title raw text or
+// template content are inert, and a charset= string
+// inside another attribute's value is not a declaration.
+func metaCharsetOf(body string) (string, int) {
+	result, at := "", -1
+	scanMetaTags(body, func(attrs map[string]string, offset int) bool {
+		if cs, ok := attrs["charset"]; ok && strings.TrimSpace(cs) != "" {
+			result, at = cs, offset
+			return false
+		}
+		if strings.EqualFold(strings.TrimSpace(attrs["http-equiv"]), "content-type") {
+			if cs := charsetParam(attrs["content"]); cs != "" {
+				result, at = cs, offset
+				return false
+			}
+		}
+		return true
+	})
+	return result, at
+}
+
+var rawTextElements = map[string]bool{
+	"script": true, "style": true, "textarea": true,
+	"title": true, "xmp": true, "iframe": true,
+	"noembed": true, "noframes": true,
+}
+
+// scanMetaTags calls fn for every real <meta> start tag
+// outside comments/template/raw text, with its byte
+// offset; fn returning false stops the scan.
+func scanMetaTags(body string, fn func(attrs map[string]string, offset int) bool) {
+	lower := strings.ToLower(body)
+	templateDepth := 0
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			// Abrupt comment closes are complete comments.
+			if strings.HasPrefix(body[i:], "<!-->") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(body[i:], "<!--->") {
+				i += 6
+				continue
+			}
+			end := strings.Index(body[i+4:], "-->")
+			if bang := strings.Index(body[i+4:], "--!>"); bang >= 0 &&
+				(end < 0 || bang < end) {
+				end = bang
+				i += 4 + end + 4
+				continue
+			}
+			if end < 0 {
+				return
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
+				i += gt + 1
+			} else {
+				return
+			}
+			continue
+		}
+		name := lower[start:k]
+		offset := i
+		attrs, end := parseTagAttrs(body, k)
+		if end < 0 {
+			return
+		}
+		i = end
+		if closing {
+			if name == "template" && templateDepth > 0 {
+				templateDepth--
+			}
+			continue
+		}
+		if name == "plaintext" {
+			return
+		}
+		if rawTextElements[name] {
+			close := rawTextClose(lower, name, i)
+			if close < 0 {
+				return
+			}
+			gt := strings.IndexByte(body[close:], '>')
+			if gt < 0 {
+				return
+			}
+			i = close + gt + 1
+			continue
+		}
+		if templateDepth > 0 {
+			if name == "template" {
+				templateDepth++
+			}
+			continue
+		}
+		if name == "template" {
+			templateDepth = 1
+			continue
+		}
+		if name == "meta" && !fn(attrs, offset) {
+			return
+		}
+	}
+}
+
+func rawTextClose(lower, name string, from int) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
+}
+
+// parseTagAttrs parses attributes to the closing ">":
+// exact lower-cased names, first duplicate wins, quoted
+// values consumed whole.
+func parseTagAttrs(s string, i int) (map[string]string, int) {
+	attrs := map[string]string{}
+	for i < len(s) {
+		for i < len(s) && (isHTMLSpace(s[i]) || s[i] == '/') {
+			i++
+		}
+		if i >= len(s) {
+			return nil, -1
+		}
+		if s[i] == '>' {
+			return attrs, i + 1
+		}
+		start := i
+		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' &&
+			s[i] != '/' && s[i] != '>' {
+			i++
+		}
+		name := strings.ToLower(s[start:i])
+		for i < len(s) && isHTMLSpace(s[i]) {
+			i++
+		}
+		value := ""
+		if i < len(s) && s[i] == '=' {
+			i++
+			for i < len(s) && isHTMLSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+				q := s[i]
+				i++
+				vstart := i
+				for i < len(s) && s[i] != q {
+					i++
+				}
+				value = s[vstart:i]
+				if i < len(s) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '>' {
+					i++
+				}
+				value = s[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = value
+			}
+		}
+	}
+	return nil, -1
+}
+
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
 }
 
 func normalizeCharset(cs string) string {
@@ -337,7 +564,9 @@ func charsetCategory(cs string) string {
 	case n == "utf-8":
 		return "utf-8"
 	case n == "utf-7" || n == "utf7" || strings.HasPrefix(n, "x-utf-7") ||
-		n == "x-user-defined" || n == "csunicode11utf7":
+		n == "x-user-defined" || n == "csunicode11utf7" ||
+		n == "unicode-1-1-utf-7" || n == "unicode-2-0-utf-7" ||
+		n == "x-unicode-2-0-utf-7":
 		return "dangerous"
 	case knownNonUTF8[n]:
 		return n
@@ -361,6 +590,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -420,4 +655,31 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel folds identity padding (see domsink).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

@@ -277,12 +277,12 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 		case shortIDSegment(seg):
 			segments = append(segments, "{id}")
 		default:
-			segments = append(segments, models.FoldPathSegment(lowered))
+			segments = append(segments, models.FoldPathSegment(cleanSegment(lowered)))
 		}
 	}
 	endpoint = "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = normaliseHost(parsed.Host) + endpoint
+		endpoint = normaliseHostScheme(parsed.Host, strings.ToLower(parsed.Scheme)) + endpoint
 	}
 	return endpoint, isRecovery, sortedKeys(params)
 }
@@ -291,19 +291,25 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 // names present in the query string. Values are never read.
 func queryTokenParams(parsed *url.URL) []string {
 	params := map[string]bool{}
-	raw := strings.ReplaceAll(parsed.RawQuery, ";", "&")
+	raw := parsed.RawQuery
 	if parsed.Fragment != "" {
-		raw += "&" + strings.ReplaceAll(parsed.Fragment, ";", "&")
+		raw += "&" + parsed.Fragment
 	}
-	if values, err := url.ParseQuery(raw); err == nil {
-		for name, list := range values {
-			if canonical := tokenParamNames[normaliseName(name)]; canonical != "" {
-				for _, value := range list {
-					if strings.TrimSpace(value) != "" {
-						params[canonical] = true
-					}
-				}
-			}
+	// Manual pair parsing: a malformed pair beside the
+	// token must not drop it, ";" separates pairs, and
+	// bracket spellings (token[]=) name the same token.
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		name, _ = url.QueryUnescape(strings.ReplaceAll(name, "+", " "))
+		value, _ = url.QueryUnescape(strings.ReplaceAll(value, "+", " "))
+		if i := strings.Index(name, "["); i >= 0 {
+			name = name[:i]
+		}
+		if canonical := tokenParamNames[normaliseName(name)]; canonical != "" &&
+			strings.TrimSpace(value) != "" {
+			params[canonical] = true
 		}
 	}
 	return sortedKeys(params)
@@ -317,6 +323,9 @@ func responseTokenFields(body string) []string {
 	fields := map[string]bool{}
 	if body == "" {
 		return nil
+	}
+	if len(body) > 4<<20 {
+		body = body[:4<<20]
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
@@ -351,7 +360,12 @@ func responseTokenFields(body string) []string {
 						fields[canonical] = true
 					case []any:
 						for _, item := range field {
-							if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+							switch item := item.(type) {
+							case string:
+								if strings.TrimSpace(item) != "" {
+									fields[canonical] = true
+								}
+							case json.Number:
 								fields[canonical] = true
 							}
 						}
@@ -454,7 +468,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	entries := map[string]*entryAgg{}
 	for _, ex := range exchanges {
-		parsed, err := url.Parse(ex.URL)
+		parsed, err := url.Parse(decodePercentHost(ex.URL))
 		if err != nil {
 			continue
 		}
@@ -462,13 +476,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !isRecovery {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		method := normalizeMethod(ex.Method)
 		if method == "" {
 			continue
 		}
@@ -487,7 +495,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entries[key] = agg
 		}
 		agg.entry.Hits++
-		label := strings.TrimSpace(ex.IdentityLabel)
+		label := normalizeLabel(ex.IdentityLabel)
 		if label != "" {
 			agg.identities[label] = true
 		}
@@ -576,14 +584,60 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
+// normaliseHost folds host spellings for grouping:
+// case, trailing dot, the scheme's own default port
+// only, WHATWG IPv4 spellings, and loopback names and
+// addresses to "localhost" (one lab origin, many
+// spellings). A non-default port stays distinct.
 func normaliseHost(host string) string {
+	return normaliseHostScheme(host, "")
+}
+
+func normaliseHostScheme(host, scheme string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
-			host = host[:i]
+	port := ""
+	if strings.HasPrefix(host, "[") {
+		if end := strings.Index(host, "]"); end >= 0 {
+			if rest := host[end+1:]; strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			}
+			host = host[1:end]
+		}
+	} else if i := strings.LastIndex(host, ":"); i >= 0 {
+		if p := host[i+1:]; p != "" && isAllDigits(p) {
+			host, port = host[:i], p
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	host = strings.TrimSuffix(host, ".")
+	if isLoopbackHost(host) {
+		host = "localhost"
+	} else if ip, ok := parseWHATWGIPv4(host); ok {
+		host = ip
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+		}
+		def := (scheme == "https" && port == "443") ||
+			(scheme == "http" && port == "80") ||
+			(scheme == "" && (port == "80" || port == "443"))
+		if def {
+			port = ""
+		}
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+func isAllDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func shortIDSegment(seg string) bool {
