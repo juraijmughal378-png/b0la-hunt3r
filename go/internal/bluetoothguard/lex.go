@@ -23,8 +23,9 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
+	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
 	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
+	optionalIndexRe = regexp.MustCompile(`\?\.\s*\[`)
 	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
@@ -87,6 +88,15 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
+		for attr, value := range attrs {
+			// once/online are plain attributes, not
+			// event handlers; every other on* value
+			// (a script tag's onerror included) is code.
+			if len(attr) > 2 && strings.HasPrefix(attr, "on") &&
+				attr != "once" && attr != "online" {
+				out = append(out, value)
+			}
+		}
 		if name == "script" && body[i+1] != '/' {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
@@ -108,17 +118,79 @@ func extractJS(body string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
-				out = append(out, value)
-			}
-		}
+		opening := body[i+1] != '/'
 		i = end + 1
+		// Raw-text, RCDATA and template content is
+		// inert text, never markup: a <script> spelled
+		// inside <textarea>/<title>/<style>/<template>
+		// does not run, and scanning it false-positives
+		// (wave 36). The element's own on* handler
+		// above is real and stays collected.
+		if opening && isInertContent(name) {
+			i = skipInertContent(body, lower, i, name)
+		}
 	}
 	if !sawMarkup {
 		return []string{body}
 	}
 	return out
+}
+
+// isInertContent names elements whose content a browser
+// never parses as markup (raw text / RCDATA), plus
+// template and noscript (scripting enabled) content.
+func isInertContent(name string) bool {
+	switch name {
+	case "style", "textarea", "title", "xmp", "noembed",
+		"noframes", "iframe", "template", "noscript",
+		"plaintext":
+		return true
+	}
+	return false
+}
+
+// skipInertContent returns the index just past the
+// matching close tag for inert content starting at i
+// (template nesting counted; plaintext runs to EOF).
+func skipInertContent(body, lower string, i int, name string) int {
+	if name == "plaintext" {
+		return len(body)
+	}
+	depth := 1
+	for i < len(body) {
+		close := strings.Index(lower[i:], "</"+name)
+		if close < 0 {
+			return len(body)
+		}
+		close += i
+		after := close + 2 + len(name)
+		if after < len(lower) &&
+			!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			i = after // e.g. </textareax> is not a close
+			continue
+		}
+		if name == "template" {
+			if open := strings.Index(lower[i:], "<template"); open >= 0 && i+open < close {
+				openAfter := i + open + len("<template")
+				if openAfter >= len(lower) ||
+					strings.ContainsRune(" \t\n\f\r/>", rune(lower[openAfter])) {
+					depth++
+					i = openAfter
+					continue
+				}
+			}
+		}
+		gt := strings.IndexByte(body[close:], '>')
+		if gt < 0 {
+			return len(body)
+		}
+		i = close + gt + 1
+		depth--
+		if depth == 0 {
+			return i
+		}
+	}
+	return i
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -224,6 +296,7 @@ func lexJS(src string) (string, []string) {
 	lexInto(src, &out, &literals)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
+	code = optionalIndexRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
@@ -233,6 +306,9 @@ func lexJS(src string) (string, []string) {
 		}
 		return "." + literals[n]
 	})
+	// ?.['name'] becomes ?.name above; fold that too.
+	code = optionalCallRe.ReplaceAllString(code, "(")
+	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	return code, literals
 }
 

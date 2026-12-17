@@ -29,9 +29,14 @@
 //
 // Worker-kind and origin-category shapes are recorded;
 // script URLs, hosts and inline code never are. Only
-// literal string arguments (and createObjectURL calls)
-// are inventoried — a variable argument's value is
-// unknowable offline and is skipped, never guessed.
+// literal string arguments (including a literal new URL(...)
+// argument and createObjectURL calls) are inventoried — a
+// variable argument's value is unknowable offline and is
+// skipped, never guessed. Only executable JS is scanned:
+// script elements with a JS type and no src, inline event
+// handlers, javascript: URLs and srcdoc documents (see
+// htmlscan.go); worker text in prose, templates, raw-text
+// elements, comments or string literals never counts.
 // Signals, not findings: construction may be guarded by
 // runtime checks the recording does not show.
 package workerguard
@@ -57,27 +62,17 @@ const (
 const maxBodyScan = 256 * 1024
 
 // Worker identifiers are case-sensitive in JavaScript, so
-// these patterns deliberately are too: new worker(...) is
-// some other constructor, not a Web Worker. The constructor
-// may be bare or on a global object, in dot, bracket or
-// optional-chain notation; matches preceded by a member dot
-// or $ (new foo.Worker is not matched, new $Worker neither)
-// are filtered in scan.
-const globalObject = `(?:window|self|globalThis|top|parent)`
-
-func memberOf(name string) string {
-	return `(?:\s*(?:\?\.|\.)\s*` + name +
-		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
+// the constructor parser is too: new worker(...) is some
+// other constructor, not a Web Worker. The constructor may
+// be bare, on a global object in dot, bracket (including
+// literal-concat bracket) or optional-chain notation,
+// parenthesised, or a tracked alias of one of those
+// (const W = Worker; new W(...)); a locally declared
+// Worker/window/... shadows the global and is quiet.
+var globalObjects = map[string]bool{
+	"window": true, "self": true, "globalThis": true,
+	"top": true, "parent": true,
 }
-
-var (
-	workerRe = regexp.MustCompile(
-		`\bnew\s+(?:` + globalObject + memberOf(`(SharedWorker|Worker)`) +
-			`|(SharedWorker|Worker))\s*\(`)
-	createObjectURLRe = regexp.MustCompile(
-		`^(?:` + globalObject + memberOf("URL") + `|URL)` +
-			memberOf("createObjectURL") + `\s*\(`)
-)
 
 // Entry is one aggregated workerguard signal. Shapes
 // carries "worker:http"/"sharedworker:blob" style shapes
@@ -95,22 +90,67 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// One line, whatever the recorded labels carried.
+	ids := oneLine(strings.Join(e.Identities, ", "))
+	shapes := oneLine(strings.Join(e.Shapes, ", "))
+	method, template := oneLine(e.Method), oneLine(e.Template)
 	switch e.Verdict {
 	case VerdictHTTPScript:
 		return fmt.Sprintf("%s %s constructs a Web Worker (%s) from an http script URL — worker code over a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the construction is intended; fix if confirmed: serve and construct the worker over https same-origin",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictCrossOriginScript:
 		return fmt.Sprintf("%s %s constructs a Web Worker (%s) from a cross-origin script URL — browsers refuse cross-origin workers, so this signals a broken or hijacked construction path; %d hit(s), identities %s, statuses %v — signal only: confirm the script origin is intended; fix if confirmed: host the worker same-origin over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictInlineScript:
 		return fmt.Sprintf("%s %s constructs a Web Worker (%s) from inline blob:/data: code assembled at runtime — the executed code is not a fetchable file; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s constructs a same-origin Web Worker (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	}
+}
+
+// oneLine strips control characters so a recorded label
+// or path segment cannot inject extra Detail lines.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// normalizeLabel folds an identity label to its first
+// field with control/bidi characters stripped, so padding
+// variants aggregate and an empty label is not listed.
+func normalizeLabel(label string) string {
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, fields[0])
+}
+
+// normalizeMethod folds a method to its first field,
+// upper-cased, so padding variants aggregate.
+func normalizeMethod(method string) string {
+	fields := strings.Fields(method)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToUpper(strings.Map(func(r rune) rune {
+		if r < 0x21 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, fields[0]))
 }
 
 // Analyze inventories Web Worker construction shapes in
@@ -125,7 +165,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -138,7 +178,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -153,14 +195,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		if !mayContainWorker(body) {
+			continue // keyword prefilter: no spelling possible
+		}
+		page, err := url.Parse(decodeAuthorityHost(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-		scan(body, page, func(verdict string, loud bool, shape string) {
-			add(ex, template, verdict, loud, shape)
-		})
+		for _, snippet := range snippetsFor(ex, body) {
+			scan(snippet, page, func(verdict string, loud bool, shape string) {
+				add(ex, template, verdict, loud, shape)
+			})
+		}
 	}
 
 	out := []Entry{}
@@ -185,29 +232,76 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-// scan inventories one body. add records one hit.
+// mayContainWorker is the keyword prefilter run before
+// any HTML extraction or lexing: every Worker spelling
+// (bare, qualified, bracket/concat-bracket, unicode-escaped,
+// alias assignment, entity/percent-encoded in markup)
+// carries one of these fragments.
+func mayContainWorker(body string) bool {
+	return strings.Contains(body, "orker") ||
+		strings.Contains(body, "Work") ||
+		strings.Contains(body, `\u`) ||
+		strings.Contains(body, `["`) ||
+		strings.Contains(body, "['") ||
+		strings.Contains(body, "[`")
+}
+
+// scanState is the alias/shadow state at one point in a
+// snippet: tracked constructor aliases by name (kind, or
+// "" once reassigned to something else) and global-object
+// names reassigned away from the global.
+type scanState struct {
+	aliases    map[string]string
+	badGlobals map[string]bool
+	shadowed   map[string]bool
+}
+
+// scan inventories one executable JS snippet. add records
+// one hit.
 func scan(rawBody string, page *url.URL,
 	add func(verdict string, loud bool, shape string)) {
-	body := codeView(rawBody)
-	for _, m := range workerRe.FindAllStringSubmatchIndex(body, -1) {
-		if precededByMember(body, m[0]) {
+	if !mayContainWorker(rawBody) {
+		return
+	}
+	body, spans := codeViewSpans(rawBody)
+	state := &scanState{
+		aliases:    map[string]string{},
+		badGlobals: map[string]bool{},
+		shadowed:   shadowedNames(body, spans),
+	}
+	events := aliasEvents(body, spans)
+	// Construction sites and alias events in source order,
+	// so a use before its alias assignment, or after the
+	// alias is reassigned, does not count.
+	ei := 0
+	for i := 0; i < len(body); {
+		j := strings.Index(body[i:], "new")
+		if j < 0 {
+			break
+		}
+		at := i + j
+		i = at + 3
+		for ei < len(events) && events[ei].at < at {
+			applyAliasEvent(body, state, events[ei])
+			ei++
+		}
+		if inSpans(spans, at) || precededByMember(body, at) {
 			continue
 		}
-		kind := "worker"
-		if strings.Contains(body[m[0]:m[1]], "SharedWorker") {
-			kind = "sharedworker"
+		if i < len(body) && isIdentByte(body[i]) {
+			continue // newWorker and friends
 		}
-		arg := body[m[1]:]
-		trimmed := strings.TrimLeft(arg, " \t\n\r\f\v")
-		if createObjectURLRe.MatchString(trimmed) {
-			// new Worker(URL.createObjectURL(...)):
-			// a blob worker by construction.
+		kind, argPos, ok := parseConstruction(body, i, state)
+		if !ok {
+			continue
+		}
+		script, base, blob, ok := parseWorkerArg(body, argPos, state)
+		if !ok {
+			continue // variable/dynamic argument: never guessed
+		}
+		if blob {
 			add(VerdictInlineScript, false, kind+":blob")
 			continue
-		}
-		script, end, ok := parseLiteralConcat(body, m[1])
-		if !ok || !literalArgEnds(body, end) {
-			continue // variable/dynamic argument: never guessed
 		}
 		script = strings.Trim(script, " \x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 			"\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19"+
@@ -226,7 +320,7 @@ func scan(rawBody string, page *url.URL,
 			add(VerdictInlineScript, false, kind+":data")
 			continue
 		}
-		resolved, cross, ok := classify(page, script)
+		resolved, cross, ok := classify(page, script, base)
 		if !ok {
 			continue // non-http(s) script: not inventoried
 		}
@@ -253,6 +347,461 @@ func scan(rawBody string, page *url.URL,
 			add(VerdictSameOriginScript, false, shape)
 		}
 	}
+}
+
+// skipSpace returns the first non-whitespace index at/after i.
+func skipSpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
+		s[i] == '\r' || s[i] == '\f' || s[i] == '\v') {
+		i++
+	}
+	return i
+}
+
+// readIdent reads an identifier at i, or "" if none.
+func readIdent(s string, i int) (string, int) {
+	if i >= len(s) || !(isIdentByte(s[i]) && !(s[i] >= '0' && s[i] <= '9') ||
+		s[i] >= 0x80) {
+		return "", i
+	}
+	j := i + 1
+	for j < len(s) && (isIdentByte(s[j]) || s[j] >= 0x80) {
+		j++
+	}
+	return s[i:j], j
+}
+
+// parseMemberName reads .name, ?.name, ["name"], [`name`]
+// or a literal-concat bracket (["Work"+"er"]) at i.
+func parseMemberName(s string, i int) (string, int, bool) {
+	i = skipSpace(s, i)
+	if i+1 < len(s) && s[i] == '?' && s[i+1] == '.' &&
+		!(i+2 < len(s) && s[i+2] >= '0' && s[i+2] <= '9') {
+		i += 2
+		i = skipSpace(s, i)
+		if i < len(s) && s[i] == '[' {
+			return parseBracketName(s, i)
+		}
+		name, end := readIdent(s, i)
+		return name, end, name != ""
+	}
+	if i < len(s) && s[i] == '.' {
+		name, end := readIdent(s, skipSpace(s, i+1))
+		return name, end, name != ""
+	}
+	if i < len(s) && s[i] == '[' {
+		return parseBracketName(s, i)
+	}
+	return "", i, false
+}
+
+func parseBracketName(s string, i int) (string, int, bool) {
+	value, end, ok := parseLiteralConcat(s, i+1)
+	if !ok {
+		return "", i, false
+	}
+	end = skipSpace(s, end)
+	if end >= len(s) || s[end] != ']' {
+		return "", i, false
+	}
+	return value, end + 1, true
+}
+
+// parseCtorExpr reads a Worker/SharedWorker constructor
+// expression at i: bare, global-qualified, parenthesised
+// or a tracked alias. Returns the kind and the index just
+// past the expression.
+func parseCtorExpr(s string, i int, state *scanState) (string, int, bool) {
+	i = skipSpace(s, i)
+	parens := 0
+	for i < len(s) && s[i] == '(' {
+		parens++
+		i = skipSpace(s, i+1)
+	}
+	name, end := readIdent(s, i)
+	if name == "" {
+		return "", i, false
+	}
+	kind := ""
+	switch {
+	case globalObjects[name]:
+		if state.shadowed[name] || state.badGlobals[name] {
+			return "", i, false
+		}
+		member, mend, ok := parseMemberName(s, end)
+		if !ok || (member != "Worker" && member != "SharedWorker") {
+			return "", i, false
+		}
+		kind, end = strings.ToLower(member), mend
+	case name == "Worker" || name == "SharedWorker":
+		if tracked, seen := state.aliases[name]; seen {
+			if tracked == "" {
+				return "", i, false // reassigned away
+			}
+			kind = tracked
+		} else if state.shadowed[name] {
+			return "", i, false
+		} else {
+			kind = strings.ToLower(name)
+		}
+	default:
+		tracked, seen := state.aliases[name]
+		if !seen || tracked == "" {
+			return "", i, false
+		}
+		kind = tracked
+	}
+	for ; parens > 0; parens-- {
+		end = skipSpace(s, end)
+		if end >= len(s) || s[end] != ')' {
+			return "", i, false
+		}
+		end++
+	}
+	return kind, end, true
+}
+
+// parseConstruction reads the constructor expression and
+// opening parenthesis after a `new` keyword ending at i,
+// returning the kind and the argument start.
+func parseConstruction(s string, i int, state *scanState) (string, int, bool) {
+	kind, end, ok := parseCtorExpr(s, i, state)
+	if !ok {
+		return "", i, false
+	}
+	end = skipSpace(s, end)
+	if end >= len(s) || s[end] != '(' {
+		return "", i, false
+	}
+	return kind, end + 1, true
+}
+
+// parseWorkerArg reads the first constructor argument at i:
+// a literal (optionally parenthesised/concatenated), a
+// URL.createObjectURL(...) call (blob), or a literal
+// new URL(...) with an optional literal or page base.
+// Anything dynamic is rejected, never guessed.
+func parseWorkerArg(s string, i int, state *scanState) (script, base string, blob, ok bool) {
+	i = skipSpace(s, i)
+	if parseCreateObjectURL(s, i, state) {
+		return "", "", true, true
+	}
+	if script, base, ok := parseNewURLArg(s, i, state); ok {
+		return script, base, false, true
+	}
+	parens := 0
+	for i < len(s) && s[i] == '(' {
+		parens++
+		i = skipSpace(s, i+1)
+	}
+	value, end, ok := parseLiteralConcat(s, i)
+	if !ok {
+		return "", "", false, false
+	}
+	for ; parens > 0; parens-- {
+		end = skipSpace(s, end)
+		if end >= len(s) || s[end] != ')' {
+			return "", "", false, false
+		}
+		end++
+	}
+	if !literalArgEnds(s, end) {
+		return "", "", false, false
+	}
+	return value, "", false, true
+}
+
+// parseCreateObjectURL reports whether s[i:] is a
+// URL.createObjectURL( call on the global URL object, in
+// dot, bracket or qualified spelling.
+func parseCreateObjectURL(s string, i int, state *scanState) bool {
+	name, end := readIdent(s, i)
+	switch {
+	case name == "URL":
+		if state.shadowed[name] || state.badGlobals[name] {
+			return false
+		}
+	case globalObjects[name]:
+		if state.shadowed[name] || state.badGlobals[name] {
+			return false
+		}
+		member, mend, ok := parseMemberName(s, end)
+		if !ok || member != "URL" {
+			return false
+		}
+		end = mend
+	default:
+		return false
+	}
+	member, mend, ok := parseMemberName(s, end)
+	if !ok || member != "createObjectURL" {
+		return false
+	}
+	mend = skipSpace(s, mend)
+	return mend < len(s) && s[mend] == '('
+}
+
+// parseNewURLArg reads new URL("literal"[, base]) as the
+// whole worker argument. A literal base is returned for
+// resolution; a page base (location, import.meta.url,
+// document.URL/baseURI, or no base) resolves against the
+// page; any other base is dynamic and rejected.
+func parseNewURLArg(s string, i int, state *scanState) (script, base string, ok bool) {
+	if !strings.HasPrefix(s[i:], "new") ||
+		(i+3 < len(s) && isIdentByte(s[i+3])) {
+		return "", "", false
+	}
+	j := skipSpace(s, i+3)
+	name, end := readIdent(s, j)
+	switch {
+	case name == "URL":
+		if state.shadowed[name] || state.badGlobals[name] {
+			return "", "", false
+		}
+	case globalObjects[name]:
+		if state.shadowed[name] || state.badGlobals[name] {
+			return "", "", false
+		}
+		member, mend, mok := parseMemberName(s, end)
+		if !mok || member != "URL" {
+			return "", "", false
+		}
+		end = mend
+	default:
+		return "", "", false
+	}
+	end = skipSpace(s, end)
+	if end >= len(s) || s[end] != '(' {
+		return "", "", false
+	}
+	script, end, ok = parseLiteralConcat(s, end+1)
+	if !ok {
+		return "", "", false
+	}
+	end = skipSpace(s, end)
+	if end < len(s) && s[end] == ',' {
+		rest := skipSpace(s, end+1)
+		if value, vend, vok := parseLiteralConcat(s, rest); vok {
+			base, end = value, skipSpace(s, vend)
+		} else if bend, bok := parsePageBase(s, rest); bok {
+			end = skipSpace(s, bend)
+		} else {
+			return "", "", false
+		}
+	}
+	if end >= len(s) || s[end] != ')' || !literalArgEnds(s, end+1) {
+		return "", "", false
+	}
+	return script, base, true
+}
+
+// parsePageBase reads a base expression that names the
+// page itself: location[.href], window/self/globalThis
+// .location[.href], import.meta.url, document.URL or
+// document.baseURI.
+func parsePageBase(s string, i int) (int, bool) {
+	name, end := readIdent(s, i)
+	switch name {
+	case "location":
+		if member, mend, ok := parseMemberName(s, end); ok &&
+			member == "href" {
+			return mend, true
+		}
+		return end, true
+	case "import":
+		meta, mend, ok := parseMemberName(s, end)
+		if !ok || meta != "meta" {
+			return i, false
+		}
+		urlName, uend, ok := parseMemberName(s, mend)
+		return uend, ok && urlName == "url"
+	case "document":
+		member, mend, ok := parseMemberName(s, end)
+		return mend, ok && (member == "URL" || member == "baseURI")
+	default:
+		if !globalObjects[name] {
+			return i, false
+		}
+		member, mend, ok := parseMemberName(s, end)
+		if !ok || member != "location" {
+			return i, false
+		}
+		if href, hend, ok := parseMemberName(s, mend); ok &&
+			href == "href" {
+			return hend, true
+		}
+		return mend, true
+	}
+}
+
+// aliasEvent is one assignment-shaped site in a snippet:
+// name = <rhs at rhs>, a destructuring from a global
+// object, or a compound assignment/declaration that
+// invalidates any tracked alias of name.
+type aliasEvent struct {
+	at      int
+	name    string
+	rhs     int // -1: invalidate
+	kind    string
+	destrct bool
+}
+
+var (
+	assignRe = regexp.MustCompile(
+		`(?:\b(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=`)
+	compoundAssignRe = regexp.MustCompile(
+		`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+=|-=|\*=|/=|%=|\+\+|--)`)
+	declNoInitRe = regexp.MustCompile(
+		`\b(?:let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*[;,]`)
+	destructureRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{\s*(Worker|SharedWorker)` +
+			`(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*\}\s*=`)
+)
+
+// aliasEvents collects assignment sites outside literal
+// spans, in source order.
+func aliasEvents(body string, spans []litSpan) []aliasEvent {
+	var events []aliasEvent
+	for _, m := range destructureRe.FindAllStringSubmatchIndex(body, -1) {
+		if inSpans(spans, m[0]) || isCompareOrArrow(body, m[1]) {
+			continue
+		}
+		name := body[m[2]:m[3]]
+		if m[4] >= 0 {
+			name = body[m[4]:m[5]]
+		}
+		events = append(events, aliasEvent{
+			at: m[0], name: name, rhs: m[1],
+			kind: strings.ToLower(body[m[2]:m[3]]), destrct: true,
+		})
+	}
+	for _, m := range assignRe.FindAllStringSubmatchIndex(body, -1) {
+		if inSpans(spans, m[0]) || precededByMember(body, m[2]) ||
+			isCompareOrArrow(body, m[1]) {
+			continue // quoted, or a property assignment x.W =
+		}
+		events = append(events, aliasEvent{
+			at: m[0], name: body[m[2]:m[3]], rhs: m[1],
+		})
+	}
+	for _, re := range []*regexp.Regexp{compoundAssignRe, declNoInitRe} {
+		for _, m := range re.FindAllStringSubmatchIndex(body, -1) {
+			if inSpans(spans, m[0]) || precededByMember(body, m[2]) {
+				continue
+			}
+			events = append(events, aliasEvent{
+				at: m[0], name: body[m[2]:m[3]], rhs: -1,
+			})
+		}
+	}
+	sort.Slice(events, func(i, j int) bool {
+		return events[i].at < events[j].at
+	})
+	return events
+}
+
+// isCompareOrArrow reports whether the = ending at i is
+// really == or => (RE2 has no lookahead).
+func isCompareOrArrow(s string, i int) bool {
+	return i < len(s) && (s[i] == '=' || s[i] == '>')
+}
+
+// applyAliasEvent folds one assignment into the state: a
+// pure constructor-expression RHS tracks the alias, any
+// other RHS invalidates it. Reassigning a global-object
+// name to a non-global invalidates that qualifier.
+func applyAliasEvent(body string, state *scanState, ev aliasEvent) {
+	if ev.rhs < 0 {
+		state.aliases[ev.name] = ""
+		if globalObjects[ev.name] || ev.name == "URL" {
+			state.badGlobals[ev.name] = true
+		}
+		return
+	}
+	if ev.destrct {
+		// const {Worker: W} = window — only a global
+		// object RHS makes W the real constructor.
+		rhs, _ := readIdent(body, skipSpace(body, ev.rhs))
+		if globalObjects[rhs] && !state.shadowed[rhs] &&
+			!state.badGlobals[rhs] {
+			state.aliases[ev.name] = ev.kind
+		} else {
+			state.aliases[ev.name] = ""
+		}
+		return
+	}
+	if kind, end, ok := parseCtorExpr(body, ev.rhs, state); ok &&
+		assignmentEnds(body, end) {
+		state.aliases[ev.name] = kind
+		return
+	}
+	state.aliases[ev.name] = ""
+	if globalObjects[ev.name] || ev.name == "URL" {
+		rhs, _ := readIdent(body, skipSpace(body, ev.rhs))
+		state.badGlobals[ev.name] = !globalObjects[rhs]
+	}
+}
+
+// assignmentEnds reports whether the expression ending at
+// end is the whole assignment RHS: the next token ends the
+// statement/declaration rather than continuing the
+// expression (Worker || foo, Worker() are not aliases).
+func assignmentEnds(s string, end int) bool {
+	for end < len(s) && (s[end] == ' ' || s[end] == '\t') {
+		end++
+	}
+	if end >= len(s) {
+		return true
+	}
+	switch s[end] {
+	case ';', ',', ')', ']', '}':
+		return true
+	case '\n', '\r':
+		// ASI: the assignment ends unless the next
+		// line continues the expression with an
+		// operator/member/call token.
+		next := skipSpace(s, end)
+		if next >= len(s) {
+			return true
+		}
+		return !strings.ContainsRune(".[(`+-*/%&|^?:<>=!", rune(s[next]))
+	}
+	return false
+}
+
+// shadowedNames reports which global names the snippet
+// declares locally (function/class/const/let/var, arrow
+// parameter, catch binding) outside literal spans.
+// Snippet-level and scope-blind by design: a shadowed bare
+// name is quiet, qualified spellings of an unshadowed
+// global still count.
+var shadowDeclRes = map[string]*regexp.Regexp{}
+
+func init() {
+	for _, name := range []string{
+		"Worker", "SharedWorker", "window", "self",
+		"globalThis", "top", "parent", "URL",
+	} {
+		shadowDeclRes[name] = regexp.MustCompile(
+			`(?:function|class|const|let|var)\s+` + name + `\b|` +
+				`\b` + name + `\s*=>|catch\s*\(\s*` + name + `\b`)
+	}
+}
+
+func shadowedNames(body string, spans []litSpan) map[string]bool {
+	out := map[string]bool{}
+	for name, decl := range shadowDeclRes {
+		if !strings.Contains(body, name) {
+			continue
+		}
+		for _, m := range decl.FindAllStringIndex(body, -1) {
+			if !inSpans(spans, m[0]) {
+				out[name] = true
+				break
+			}
+		}
+	}
+	return out
 }
 
 // literalArgEnds reports whether a parsed literal is the
@@ -284,16 +833,26 @@ func isLoopback(host string) bool {
 	return isLoopbackCanonical(host)
 }
 
-// classify resolves a literal script reference against the
-// page with browser URL cleanup, and judges cross-origin
-// by canonical host:port (default ports and trailing dots
-// fold, a non-default port is a different origin).
-func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
-	u, err := url.Parse(cleanURLRef(ref))
+// classify resolves a literal script reference against
+// the page (or a literal new URL base) with browser URL
+// cleanup, and judges cross-origin by canonical host:port
+// (default ports and trailing dots fold, a non-default
+// port is a different origin).
+func classify(page *url.URL, ref, base string) (resolved *url.URL, cross, ok bool) {
+	u, err := url.Parse(decodeAuthorityHost(cleanURLRef(ref)))
 	if err != nil {
 		return nil, false, false
 	}
-	resolved = page.ResolveReference(u)
+	against := page
+	if base != "" {
+		b, err := url.Parse(decodeAuthorityHost(cleanURLRef(base)))
+		if err != nil || b.Host == "" ||
+			(b.Scheme != "http" && b.Scheme != "https") {
+			return nil, false, false
+		}
+		against = b
+	}
+	resolved = against.ResolveReference(u)
 	if resolved.Scheme != "http" && resolved.Scheme != "https" {
 		return nil, false, false
 	}
@@ -307,7 +866,7 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(decodeAuthorityHost(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -317,6 +876,15 @@ func templateOf(raw string) string {
 			continue
 		}
 		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		// A percent-encoded control in a segment
+		// (%0a) must not ride into the template:
+		// strip controls, and drop a segment that
+		// was only controls or a fake line after one.
+		if i := strings.IndexFunc(seg, func(r rune) bool {
+			return r < 0x20 || r == 0x7f
+		}); i >= 0 {
 			seg = seg[:i]
 		}
 		if seg == "" {

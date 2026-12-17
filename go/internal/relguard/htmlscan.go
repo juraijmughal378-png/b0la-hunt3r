@@ -32,7 +32,7 @@ var rawTextElements = map[string]bool{
 // scanTags calls fn for every start tag outside comments
 // and template content, in document order.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -306,4 +306,16 @@ func parseIPv4Part(part string) (uint64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices align with the original.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

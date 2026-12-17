@@ -117,7 +117,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -130,7 +130,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -476,29 +478,46 @@ func decodeUTF16(body string) (string, bool) {
 // stepping over comments, processing instructions and
 // doctypes to the root/fragment tag.
 func sniffMarkup(s string) (string, bool) {
+	// Prefix checks fold case on the head only: lowering
+	// the whole remaining body per comment made a body
+	// of many comments quadratic (wave 44).
 	for {
 		s = trimBOMSpace(s)
-		lower := strings.ToLower(s)
 		switch {
-		case strings.HasPrefix(lower, "<!--"):
-			end := strings.Index(s[4:], "-->")
-			if end < 0 {
-				return "text", true
+		case hasPrefixFold(s, "<!--"):
+			rest := s[4:]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				s = rest[1:] // abrupt close <!-->
+			case strings.HasPrefix(rest, "->"):
+				s = rest[2:] // abrupt close <!--->
+			default:
+				end, width := -1, 3
+				if i := strings.Index(rest, "-->"); i >= 0 {
+					end = i
+				}
+				if i := strings.Index(rest, "--!>"); i >= 0 &&
+					(end < 0 || i < end) {
+					end, width = i, 4
+				}
+				if end < 0 {
+					return "text", true
+				}
+				s = rest[end+width:]
 			}
-			s = s[4+end+3:]
-		case strings.HasPrefix(lower, "<?"):
+		case hasPrefixFold(s, "<?"):
 			end := strings.Index(s[2:], "?>")
 			if end < 0 {
 				return "xml", true
 			}
 			s = s[2+end+2:]
-		case strings.HasPrefix(lower, "<!doctype") &&
+		case hasPrefixFold(s, "<!doctype") &&
 			len(s) > 9 && isMarkupSpace(s[9]):
 			end := strings.IndexByte(s, '>')
 			if end < 0 {
 				return "xml", true
 			}
-			fields := strings.Fields(lower[:end])
+			fields := strings.Fields(strings.ToLower(s[:end]))
 			if len(fields) >= 2 && fields[1] == "html" {
 				return "html", true
 			}
@@ -530,6 +549,27 @@ root:
 		return "html", true
 	}
 	return "xml", true
+}
+
+// hasPrefixFold is ASCII case-insensitive HasPrefix
+// without lowering the whole string.
+func hasPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		a, b := s[i], prefix[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
 }
 
 func isMarkupSpace(c byte) bool {
@@ -645,6 +685,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = stripControls(seg)
 		if seg == "" {
 			continue
 		}
@@ -704,4 +745,45 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters cannot split aggregation or
+// inject detail lines; only the first field is kept.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace/control characters inside it ("G ET" = GET).
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == 0xa0 {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
 }

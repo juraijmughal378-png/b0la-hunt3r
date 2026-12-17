@@ -111,26 +111,100 @@ func isValidationFailure(status int) bool {
 
 // routeOf derives the template (ID-shaped segments
 // collapsed) and the privileged segment it carries, if any.
+// Spellings that reach the same handler aggregate together:
+// backslash separators, dot segments and ;matrix parameters
+// (whose values are session-id shaped and never recorded)
+// are normalised away before judging, and a segment carrying
+// control characters folds to {redacted} so it cannot forge
+// report lines.
 func routeOf(rawURL string) (template, segment string) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/", ""
+		// A backslash authority (http://lab\admin\users)
+		// is rejected by net/url but resolved by browsers;
+		// retry with slash separators.
+		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
+		if err != nil {
+			return "/", ""
+		}
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
+	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
-		if segment == "" && privilegedSegments[strings.ToLower(seg)] {
-			segment = strings.ToLower(seg)
-		}
-		if isIDShaped(seg) {
+		switch {
+		case hasControlOrInvalid(seg):
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
 			segments = append(segments, "{id}")
-		} else {
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
+	// A privileged segment popped by a later ".." never
+	// reached the handler; only surviving segments count,
+	// and the first surviving one is recorded.
+	for _, seg := range segments {
+		if privilegedSegments[strings.ToLower(seg)] {
+			segment = strings.ToLower(seg)
+			break
+		}
+	}
 	return "/" + strings.Join(segments, "/"), segment
+}
+
+func hasControlOrInvalid(seg string) bool {
+	for _, r := range seg {
+		if r < 0x20 || r == 0x7f || r == '�' {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins), so aggregation
+// cannot be split by padding and a label cannot inject
+// Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it, so " post "
+// and "P OST" are the write method they spell.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200f || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }
 
 // Route is one privileged route's record in the recordings.
@@ -182,9 +256,11 @@ func Analyze(exchanges []models.Exchange) []Route {
 			}
 			routes[template] = agg
 		}
-		method := strings.ToUpper(ex.Method)
+		method := normalizeMethod(ex.Method)
 		agg.route.Hits++
-		agg.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			agg.identities[label] = true
+		}
 		agg.methods[method] = true
 		if isSuccess(ex.Status) {
 			agg.route.Successes++

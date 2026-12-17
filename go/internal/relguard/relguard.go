@@ -151,7 +151,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -164,7 +164,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -179,31 +181,48 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "<link") {
+		if !strings.Contains(asciiLower(body), "<link") {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(decodePercentHost(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 
-		scanTags(body, func(tag htmlTag) {
+		var tags []htmlTag
+		scanTags(body, func(tag htmlTag) { tags = append(tags, tag) })
+		// The first <base href> retargets relative
+		// references; relation is still judged against
+		// the page origin.
+		base := page
+		for _, tag := range tags {
+			if tag.name != "base" {
+				continue
+			}
+			if href, ok := tag.attrs["href"]; ok {
+				if ref, err := url.Parse(decodePercentHost(cleanURLRef(href))); err == nil {
+					base = page.ResolveReference(ref)
+				}
+				break // first base with href wins, even empty
+			}
+		}
+		for _, tag := range tags {
 			if tag.name != "link" {
-				return
+				continue
 			}
 			rel, ok := tag.attrs["rel"]
 			if !ok {
-				return
+				continue
 			}
 			href, ok := tag.attrs["href"]
 			if !ok || strings.TrimSpace(href) == "" ||
 				strings.HasPrefix(strings.TrimSpace(href), "#") {
-				return
+				continue
 			}
-			t := classifyTarget(page, href)
+			t := classifyTargetBase(page, base, href)
 			if t.Relation == "opaque" || t.Relation == "malformed" {
-				return // data:/blob: hrefs load nothing here
+				continue // data:/blob: hrefs load nothing here
 			}
 			_, crossorigin := tag.attrs["crossorigin"]
 			seen := map[string]bool{}
@@ -233,7 +252,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					codeLike := token == "modulepreload" ||
 						as == "script" || as == "style" || as == "worker"
 					switch {
-					case t.Scheme == "http" && codeLike:
+					case t.Scheme == "http" && codeLike && !isLoopbackHost(t.Host):
 						add(ex, template, VerdictHTTPCodePreload, true, shape)
 					case t.Relation == "cross-origin" && !crossorigin:
 						add(ex, template, VerdictPreloadNoCrossorigin, false, shape)
@@ -252,13 +271,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					}
 				case "alternate":
 					if hreflang, has := tag.attrs["hreflang"]; has &&
-						strings.TrimSpace(hreflang) != "" && t.Scheme == "http" {
+						strings.TrimSpace(hreflang) != "" && t.Scheme == "http" &&
+						!isLoopbackHost(t.Host) {
 						add(ex, template, VerdictAlternateHreflangHTTP, false,
 							"alternate:hreflang:"+t.Form+":"+t.Relation)
 					}
 				}
 			}
-		})
+		}
 	}
 
 	out := []Entry{}
@@ -299,7 +319,13 @@ var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
-	raw = cleanURLRef(raw)
+	return classifyTargetBase(page, page, raw)
+}
+
+// classifyTargetBase resolves raw against base (the
+// document base URL) but judges relation against page.
+func classifyTargetBase(page, base *url.URL, raw string) target {
+	raw = decodePercentHost(cleanURLRef(raw))
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -312,7 +338,32 @@ func classifyTarget(page *url.URL, raw string) target {
 			}
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
-		ref, err := url.Parse(raw)
+		rest := raw[len(m[0]):]
+		if !strings.HasPrefix(rest, "//") || strings.HasPrefix(rest, "///") {
+			// WHATWG special-scheme slash recovery:
+			// http:/host and http:///host name that host;
+			// http:host names it too when the scheme
+			// differs from the base, and is a relative
+			// path when it matches.
+			trimmed := strings.TrimLeft(rest, "/")
+			slashes := len(rest) - len(trimmed)
+			authority := trimmed
+			if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+				authority = authority[:j]
+			}
+			hostlike := strings.Contains(authority, ".") ||
+				strings.Contains(authority, ":") ||
+				isLoopbackHost(authority)
+			if slashes == 1 || slashes >= 3 && hostlike ||
+				slashes == 0 && !strings.EqualFold(scheme, base.Scheme) && hostlike {
+				raw = scheme + "://" + trimmed
+			} else if slashes == 0 {
+				// Same-scheme opaque spelling: relative.
+				return target{Form: "relative", Scheme: scheme,
+					Relation: originRelation(page, base), Host: base.Host}
+			}
+		}
+		ref, err := url.Parse(decodePercentHost(raw))
 		if err != nil || ref.Host == "" {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
@@ -324,16 +375,17 @@ func classifyTarget(page *url.URL, raw string) target {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
 	if ref.Host != "" {
-		// Protocol-relative inherits the page scheme.
+		// Protocol-relative inherits the base scheme.
 		resolved := *ref
-		resolved.Scheme = strings.ToLower(page.Scheme)
+		resolved.Scheme = strings.ToLower(base.Scheme)
 		return target{Form: "protocol-relative",
-			Scheme:   strings.ToLower(page.Scheme),
+			Scheme:   strings.ToLower(base.Scheme),
 			Relation: originRelation(page, &resolved), Host: ref.Host}
 	}
+	resolved := base.ResolveReference(ref)
 	return target{Form: "relative",
-		Scheme:   strings.ToLower(page.Scheme),
-		Relation: "same-origin", Host: page.Host}
+		Scheme:   strings.ToLower(resolved.Scheme),
+		Relation: originRelation(page, resolved), Host: resolved.Host}
 }
 
 // originRelation classifies ref against page. A scheme
@@ -417,6 +469,10 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		if seg == "" {
+			continue
+		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}

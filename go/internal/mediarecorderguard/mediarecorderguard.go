@@ -141,14 +141,26 @@ var (
 		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `MediaRecorder`)
 	recorderSupportedRe = regexp.MustCompile(
 		globalQualifier + `MediaRecorder\s*\.\s*isTypeSupported\s*\(`)
+	recorderCtorQualifiedRe = regexp.MustCompile(
+		`new\s*(?:\(\s*)*(?:window|globalThis|self)\s*\.\s*MediaRecorder`)
+	recorderReflectQualifiedRe = regexp.MustCompile(
+		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:window|globalThis|self)\s*\.\s*MediaRecorder`)
+	recorderSupportedQualifiedRe = regexp.MustCompile(
+		`(?:window|globalThis|self)\s*\.\s*MediaRecorder\s*\.\s*isTypeSupported\s*\(`)
+	recorderTypeofQualifiedRe = regexp.MustCompile(
+		`typeof\s*(?:\(\s*)?(?:window|globalThis|self)\s*\.\s*MediaRecorder`)
+	recorderRealAssignRe = regexp.MustCompile(
+		`^(?:var|let|const)\s+MediaRecorder\s*=\s*(?:window|globalThis|self)\s*\.\s*MediaRecorder\b`)
+	recorderDestructureRe = regexp.MustCompile(
+		`\{\s*MediaRecorder\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
 	recorderFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+(?:window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s*\\(?\\s*(?:window|globalThis|self)\\b")
 	recorderTypeofRe = regexp.MustCompile(
 		`typeof\s*(?:\(\s*)?` + globalQualifier + `MediaRecorder`)
 	// recorderAliasRe tracks `const MR = window.MediaRecorder`
 	// so a later `new MR()` still inventories.
 	recorderAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + globalQualifier + `MediaRecorder\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|globalThis|self)\s*\.\s*)?MediaRecorder\b`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -166,30 +178,82 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
-		for _, re := range []*regexp.Regexp{recorderCtorRe, recorderReflectRe} {
+		// A locally declared MediaRecorder shadows the
+		// global: only global-qualified shapes count.
+		shadowed := shadowedName(code, "MediaRecorder", recorderRealAssignRe)
+		ctorRes := []*regexp.Regexp{recorderCtorRe, recorderReflectRe}
+		supportedRe, typeofRe := recorderSupportedRe, recorderTypeofRe
+		if shadowed {
+			ctorRes = []*regexp.Regexp{recorderCtorQualifiedRe, recorderReflectQualifiedRe}
+			supportedRe, typeofRe = recorderSupportedQualifiedRe, recorderTypeofQualifiedRe
+		}
+		for _, re := range ctorRes {
 			for _, m := range re.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
 					emit(VerdictRecorder, "new MediaRecorder")
 				}
 			}
 		}
+		// Aliases: `const MR = window.MediaRecorder` or
+		// destructured from the global. A use counts only
+		// after its definition and before any reassignment;
+		// a member assignment (foo.MR = ...) binds no local.
+		aliasDefs := map[string][]int{}
 		for _, m := range recorderAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			alias := code[m[2]:m[3]]
+			if alias == "MediaRecorder" || !boundaryBefore(code, m[2]) {
+				continue
+			}
+			if shadowed && m[4] < 0 {
+				continue // bare RHS is the local shadow
+			}
 			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
 				continue
 			}
-			aliasRe := regexp.MustCompile(`new\s*(?:\(\s*)*` + regexp.QuoteMeta(code[m[2]:m[3]]) + `\b`)
-			for _, am := range aliasRe.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, am[0]) && boundaryAfter(code, am[1]) {
-					emit(VerdictRecorder, "new MediaRecorder")
+			aliasDefs[alias] = append(aliasDefs[alias], m[1])
+		}
+		for _, m := range recorderDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			alias := code[m[2]:m[3]]
+			aliasDefs[alias] = append(aliasDefs[alias], m[1])
+		}
+		for alias, defEnds := range aliasDefs {
+			q := regexp.QuoteMeta(alias)
+			useRes := []struct {
+				re      *regexp.Regexp
+				verdict string
+				shape   string
+			}{
+				{regexp.MustCompile(`new\s*(?:\(\s*)*` + q + `\b`),
+					VerdictRecorder, "new MediaRecorder"},
+				{regexp.MustCompile(q + `\s*\.\s*isTypeSupported\s*\(`),
+					VerdictIsTypeSupported, "MediaRecorder.isTypeSupported"},
+			}
+			for _, use := range useRes {
+				for _, am := range use.re.FindAllStringIndex(code, -1) {
+					if !boundaryBefore(code, am[0]) {
+						continue
+					}
+					for _, defEnd := range defEnds {
+						if aliasUseValid(code, alias, defEnd, am[0]) {
+							emit(use.verdict, use.shape)
+							break
+						}
+					}
 				}
 			}
 		}
-		for _, m := range recorderSupportedRe.FindAllStringIndex(code, -1) {
+		for _, m := range supportedRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emit(VerdictIsTypeSupported, "MediaRecorder.isTypeSupported")
 			}
 		}
 		for _, m := range recorderFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue // 'x' in window.foo tests the member
+			}
 			name := ""
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
@@ -198,7 +262,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				emit(VerdictRecorder, "MediaRecorder")
 			}
 		}
-		for _, m := range recorderTypeofRe.FindAllStringIndex(code, -1) {
+		for _, m := range typeofRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
 				emit(VerdictRecorder, "MediaRecorder")
 			}
@@ -442,4 +506,85 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// shadowedName reports whether name is locally declared in
+// the snippet (class/function/var/let/const, parameter,
+// catch binding or destructuring binding), so a bare use
+// is the local value, not the browser global. A
+// declaration initialised from the real global (matched
+// by realAssign, anchored at the declaration) is not a
+// shadow. Snippet-level: a parameter shadow suppresses
+// bare uses snippet-wide, preferring a missed quiet
+// signal over a loud false positive.
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	q := regexp.QuoteMeta(name)
+	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+		return true
+	}
+	paramRe := regexp.MustCompile(
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
+			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
+	if paramRe.MatchString(code) {
+		return true
+	}
+	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	for _, m := range declRe.FindAllStringIndex(code, -1) {
+		if realAssign != nil {
+			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
+				rest := strings.TrimSpace(code[m[0]+loc[1]:])
+				if !strings.HasPrefix(rest, ".") {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	destRe := regexp.MustCompile(
+		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
+	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	for _, m := range destRe.FindAllStringIndex(code, -1) {
+		rest := strings.TrimSpace(code[m[1]:])
+		if exactRe.MatchString(code[m[0]:]) {
+			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// aliasUseValid reports whether an alias use at useStart
+// can still hold the value bound at defEnd: the use must
+// follow the definition and no reassignment of the alias
+// may intervene.
+func aliasUseValid(code, alias string, defEnd, useStart int) bool {
+	if useStart < defEnd {
+		return false
+	}
+	q := regexp.QuoteMeta(alias)
+	reassignRe := regexp.MustCompile(
+		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
+			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
+	segment := code[defEnd:useStart]
+	for _, m := range reassignRe.FindAllStringSubmatchIndex(segment, -1) {
+		if m[0] > 0 && segment[m[0]-1] == '.' {
+			continue // member assignment, not the local alias
+		}
+		if m[2] >= 0 && segment[m[2]:m[3]] == "=" && m[1] < len(segment) &&
+			(segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue // comparison or arrow parameter
+		}
+		return false
+	}
+	return true
 }

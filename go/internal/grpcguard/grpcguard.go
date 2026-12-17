@@ -195,7 +195,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	byKey := map[key]*Entry{}
 	add := func(e models.Exchange, template, service, rpcMethod, verdict, keyword string, loud bool) {
-		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		method := normalizeMethod(e.Method)
 		k := key{method, template, verdict}
 		en, ok := byKey[k]
 		if !ok {
@@ -207,8 +207,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			byKey[k] = en
 		}
 		en.Hits++
-		if !contains(en.Identities, e.IdentityLabel) {
-			en.Identities = append(en.Identities, e.IdentityLabel)
+		if label := normalizeLabel(e.IdentityLabel); !contains(en.Identities, label) {
+			en.Identities = append(en.Identities, label)
 		}
 		if !containsInt(en.Statuses, e.Status) {
 			en.Statuses = append(en.Statuses, e.Status)
@@ -216,7 +216,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, e := range exchanges {
-		parsed, err := url.Parse(e.URL)
+		parsed, err := url.Parse(browserURLSpelling(e.URL))
 		if err != nil {
 			continue
 		}
@@ -244,7 +244,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if keyword := sensitiveKeyword(rawMethod); keyword != "" {
 			add(e, template, service, rpcMethod, VerdictSensitive, keyword, true)
 		}
-		if strings.EqualFold(parsed.Scheme, "http") {
+		if strings.EqualFold(parsed.Scheme, "http") && !isLoopbackHost(parsed.Hostname()) {
 			add(e, template, service, rpcMethod, VerdictPlaintext, "", true)
 		}
 	}
@@ -277,7 +277,7 @@ func isGRPC(e models.Exchange, segments []string) bool {
 	if hasGRPCContentType(e.RequestHeaders) || hasGRPCContentType(e.ResponseHeaders) {
 		return true
 	}
-	if !strings.EqualFold(strings.TrimSpace(e.Method), "POST") || len(segments) != 2 {
+	if normalizeMethod(e.Method) != "POST" || len(segments) != 2 {
 		return false
 	}
 	return isDottedService(segments[0]) && isCamelCaseMethod(segments[1])
@@ -460,7 +460,9 @@ func isLowerOrDigit(r rune) bool { return isLower(r) || isDigit(r) }
 func pathSegments(path string) []string {
 	segments := []string{}
 	for _, seg := range strings.Split(path, "/") {
-		if seg != "" {
+		// Matrix parameters and decoded controls never
+		// reach the template or the method name.
+		if seg = cleanSegment(seg); seg != "" {
 			segments = append(segments, seg)
 		}
 	}

@@ -36,9 +36,11 @@ package otpguard
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -111,6 +113,7 @@ func (e Entry) Detail() string {
 type submission struct {
 	template   string
 	method     string
+	host       string
 	count      int
 	throttled  bool
 	identities map[string]bool
@@ -124,18 +127,20 @@ type submission struct {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		host       string
 		identities map[string]bool
 		statuses   map[int]bool
 		params     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, param string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+	add := func(ex models.Exchange, host, template, verdict string, loud bool, param string) {
+		method := normalizeMethod(ex.Method)
+		key := strings.Join([]string{host, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				host:       host,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				params:     map[string]bool{},
@@ -143,7 +148,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if param != "" {
 			g.params[param] = true
@@ -153,37 +160,41 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	throttledTemplates := map[string]bool{}
 
 	for _, ex := range exchanges {
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(browserURLSpelling(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
+		host := canonicalHost(page.Scheme, page.Host)
 		template := templateOf(ex.URL)
 		endpoint := isOTPEndpoint(page.Path)
 		queryCodes := parseFormCodes(page.RawQuery)
 		bodyCodes := bodyCodeParams(ex.RequestBody)
+		if pc, ok := pathCode(page.Path); ok {
+			queryCodes = append(queryCodes, pc)
+		}
 
 		for _, c := range queryCodes {
 			if endpoint || isSpecificCodeParam(c.name) {
-				add(ex, template, VerdictCodeInURL, true, c.shape())
+				add(ex, host, template, VerdictCodeInURL, true, c.shape())
 			}
 		}
 		submitted := append(append([]codeParam{}, queryCodes...), bodyCodes...)
 		if endpoint && ex.Status == 429 {
-			add(ex, template, VerdictThrottled, false, "")
+			add(ex, host, template, VerdictThrottled, false, "")
 			// Throttling evidence counts even when the
 			// throttled request carries no recorded code.
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
-			throttledTemplates[method+"\x00"+template] = true
+			method := normalizeMethod(ex.Method)
+			throttledTemplates[host+"\x00"+method+"\x00"+template] = true
 		}
 		if !endpoint && len(bodyCodes) == 0 && len(queryCodes) == 0 {
 			continue
 		}
 		if len(submitted) > 0 && (endpoint || anySpecific(submitted)) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
-			key := method + "\x00" + template
+			method := normalizeMethod(ex.Method)
+			key := host + "\x00" + method + "\x00" + template
 			s, ok := submissions[key]
 			if !ok {
-				s = &submission{template: template, method: method,
+				s = &submission{template: template, method: method, host: host,
 					identities: map[string]bool{}, statuses: map[int]bool{},
 					params: map[string]bool{}}
 				submissions[key] = s
@@ -192,7 +203,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if ex.Status == 429 {
 				s.throttled = true
 			}
-			s.identities[ex.IdentityLabel] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				s.identities[label] = true
+			}
 			s.statuses[ex.Status] = true
 			for _, c := range submitted {
 				s.params[c.shape()] = true
@@ -205,9 +218,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				switch {
 				case c.digits && c.length <= 4:
-					add(ex, template, VerdictShortCodeAccepted, true, c.shape())
+					add(ex, host, template, VerdictShortCodeAccepted, true, c.shape())
 				case c.digits && c.length >= 6:
-					add(ex, template, VerdictCodeAccepted, false, c.shape())
+					add(ex, host, template, VerdictCodeAccepted, false, c.shape())
 				}
 			}
 		}
@@ -218,33 +231,45 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			throttledTemplates[key] {
 			continue
 		}
-		key := strings.Join([]string{s.method, s.template, VerdictAttemptVolume}, "\x00")
+		key := strings.Join([]string{s.host, s.method, s.template, VerdictAttemptVolume}, "\x00")
 		groups[key] = &agg{
 			entry: Entry{Template: s.template, Method: s.method,
 				Verdict: VerdictAttemptVolume, Loud: true, Hits: s.count},
+			host:       s.host,
 			identities: s.identities, statuses: s.statuses, params: s.params,
 		}
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry Entry
+		host  string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Params = sortedKeys(g.params)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.host})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].entry.Loud != rows[j].entry.Loud {
+			return rows[i].entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if rows[i].entry.Method != rows[j].entry.Method {
+			return rows[i].entry.Method < rows[j].entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if rows[i].entry.Template != rows[j].entry.Template {
+			return rows[i].entry.Template < rows[j].entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if rows[i].entry.Verdict != rows[j].entry.Verdict {
+			return rows[i].entry.Verdict < rows[j].entry.Verdict
+		}
+		return rows[i].host < rows[j].host
 	})
+	out := []Entry{}
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -282,6 +307,9 @@ func anySpecific(codes []codeParam) bool {
 // (verificationCode, verification-code, one_time_code,
 // otp_code) to one canonical parameter name.
 func normalizeCodeName(name string) (string, bool) {
+	if i := strings.Index(name, "["); i >= 0 {
+		name = name[:i] // otp[] / otp[code] bracket spellings
+	}
 	compact := strings.NewReplacer("-", "", "_", "", " ", "").
 		Replace(strings.ToLower(strings.TrimSpace(name)))
 	switch compact {
@@ -304,6 +332,19 @@ func normalizeCodeName(name string) (string, bool) {
 // (non-ASCII decimal digits count as digits).
 func shapeOf(name, value string) codeParam {
 	v := strings.TrimSpace(value)
+	// Space-grouped digits as users type them
+	// ("123 456") are one code of the digit count.
+	// Hyphenated values keep full length and are not
+	// digits (existing pin: backup-code shape).
+	if groupedDigits(v) {
+		n := 0
+		for _, r := range v {
+			if unicode.IsDigit(r) {
+				n++
+			}
+		}
+		return codeParam{name: name, length: n, digits: true}
+	}
 	digits := v != ""
 	for _, r := range v {
 		if !unicode.IsDigit(r) {
@@ -421,30 +462,221 @@ func jsonCodeParams(body string) ([]codeParam, bool) {
 }
 
 // isOTPEndpoint reports whether a path segment names a
-// one-time-code endpoint (otp/2fa/mfa/totp/verify-code/
-// one-time, as a segment or a -/_ separated token).
+// one-time-code endpoint: otp/2fa/mfa/totp as a segment
+// token (extension, matrix parameter, hyphen/underscore
+// and camelCase spellings included), or the compound
+// verify-code / one-time / verification-code shapes.
 func isOTPEndpoint(path string) bool {
-	for _, seg := range strings.Split(strings.ToLower(path), "/") {
-		for _, tok := range strings.FieldsFunc(seg, func(r rune) bool {
-			return r == '-' || r == '_'
-		}) {
-			switch tok {
-			case "otp", "2fa", "mfa", "totp":
-				return true
-			}
-		}
-		switch seg {
-		case "verify-code", "one-time", "verify_code", "one_time":
+	for _, seg := range strings.Split(path, "/") {
+		if otpSegment(seg) {
 			return true
 		}
 	}
 	return false
 }
 
+func otpSegment(seg string) bool {
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = seg[:i]
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 {
+		seg = seg[:i]
+	}
+	tokens := segmentTokens(seg)
+	joined := strings.Join(tokens, "")
+	switch joined {
+	case "verifycode", "onetime", "onetimecode",
+		"verificationcode", "verifyotp":
+		return true
+	}
+	for _, tok := range tokens {
+		switch tok {
+		case "otp", "2fa", "mfa", "totp":
+			return true
+		}
+	}
+	return false
+}
+
+// segmentTokens splits a path segment on -/_ and
+// camelCase humps, lower-cased.
+func segmentTokens(seg string) []string {
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	runes := []rune(seg)
+	for i, r := range runes {
+		if r == '-' || r == '_' {
+			flush()
+			continue
+		}
+		if unicode.IsUpper(r) && len(cur) > 0 &&
+			(unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1]) ||
+				(i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+// pathCode returns a code carried as the path segment
+// immediately after an OTP segment (/auth/otp/1234):
+// the same exposure as a query code. A numeric segment
+// elsewhere (a user id before /otp) is not a code.
+func pathCode(path string) (codeParam, bool) {
+	segments := strings.Split(path, "/")
+	for i, seg := range segments {
+		if !otpSegment(seg) || i+1 >= len(segments) {
+			continue
+		}
+		next := segments[i+1]
+		if j := strings.Index(next, ";"); j >= 0 {
+			next = next[:j]
+		}
+		if isAllDigits(next) {
+			return shapeOf("path", next), true
+		}
+	}
+	return codeParam{}, false
+}
+
+// groupedDigits reports whether v is digit groups joined
+// by single spaces.
+func groupedDigits(v string) bool {
+	if !strings.Contains(v, " ") {
+		return false
+	}
+	prevDigit := false
+	for _, r := range v {
+		switch {
+		case unicode.IsDigit(r):
+			prevDigit = true
+		case r == ' ' && prevDigit:
+			prevDigit = false
+		default:
+			return false
+		}
+	}
+	return prevDigit
+}
+
+// canonicalHost folds host spellings of one endpoint:
+// case, trailing dot, the scheme's own default port and
+// IPv6 literal spellings.
+func canonicalHost(scheme, host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	name, port := host, ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		name, port = h, p
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
+	}
+	name = strings.TrimSuffix(name, ".")
+	if ip := net.ParseIP(name); ip != nil {
+		name = ip.String()
+	}
+	if strings.Contains(name, ":") {
+		name = "[" + name + "]"
+	}
+	defaultPort := map[string]string{"http": "80", "https": "443"}[strings.ToLower(scheme)]
+	if port == "" || port == defaultPort {
+		return name
+	}
+	return name + ":" + port
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line (sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace (unicode included) and control characters.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it before Go parses it: tab/newline
+// characters are stripped, backslashes are path
+// separators for http(s), and a percent-encoded host is
+// decoded (Go's parser rejects escapes there outright).
+func browserURLSpelling(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+	}
+	return decodePercentHost(raw)
+}
+
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+}
+
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(browserURLSpelling(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -456,6 +688,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

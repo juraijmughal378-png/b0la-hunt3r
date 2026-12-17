@@ -238,7 +238,9 @@ func TestIsOTPEndpointVariants(t *testing.T) {
 		"/auth/otp", "/auth/2fa/setup", "/auth/mfa", "/auth/totp",
 		"/auth/otp-verify", "/auth/verify_otp", "/auth/verify-code",
 		"/auth/verify_code", "/auth/one-time", "/auth/one_time",
-		"/AUTH/OTP", "/otp",
+		// Wave 47: one-time-code is an OTP endpoint shape;
+		// the earlier false pin documented the old gap.
+		"/auth/one-time-code", "/AUTH/OTP", "/otp",
 	} {
 		if !isOTPEndpoint(path) {
 			t.Errorf("isOTPEndpoint(%q) = false, want true", path)
@@ -246,7 +248,7 @@ func TestIsOTPEndpointVariants(t *testing.T) {
 	}
 	for _, path := range []string{
 		"", "/", "/auth/verify", "/auth/nototp", "/auth/otps",
-		"/auth/one-time-code", "/auth/code", "/profile",
+		"/auth/code", "/profile",
 	} {
 		if isOTPEndpoint(path) {
 			t.Errorf("isOTPEndpoint(%q) = true, want false", path)

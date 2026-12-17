@@ -23,9 +23,13 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
-	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
-	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	bracketConcatRe = regexp.MustCompile(
+		"\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	optionalBracketRe = regexp.MustCompile(`\?\.\[`)
+	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
+	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
+	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
@@ -109,11 +113,27 @@ func extractJS(body string) []string {
 			continue
 		}
 		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
+			if isEventHandlerAttr(attr) {
 				out = append(out, value)
 			}
 		}
+		opening := body[i+1] != '/'
 		i = end + 1
+		if opening {
+			// Content of raw-text/RCDATA elements, template
+			// (inert until cloned), noscript (scripting on)
+			// and iframe fallback is not executable markup:
+			// a script quoted there never runs.
+			switch name {
+			case "plaintext":
+				i = len(body)
+			case "template":
+				i = skipTemplate(body, lower, i)
+			case "textarea", "title", "style", "xmp", "iframe",
+				"noembed", "noframes", "noscript":
+				i = skipRawText(body, lower, i, name)
+			}
+		}
 	}
 	if !sawMarkup {
 		return []string{body}
@@ -136,6 +156,149 @@ func scriptClose(lower string, from int) int {
 		}
 		from = after
 	}
+}
+
+// tagBoundary reports whether the byte at i ends a tag
+// name (whitespace, solidus, > or end of input).
+func tagBoundary(lower string, i int) bool {
+	return i >= len(lower) ||
+		strings.ContainsRune(" \t\n\f\r/>", rune(lower[i]))
+}
+
+// skipRawText returns the index just past the matching
+// </name> close tag, or the end of the body.
+func skipRawText(body, lower string, from int, name string) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return len(body)
+		}
+		i += from
+		if tagBoundary(lower, i+len(needle)) {
+			gt := strings.IndexByte(body[i:], '>')
+			if gt < 0 {
+				return len(body)
+			}
+			return i + gt + 1
+		}
+		from = i + len(needle)
+	}
+}
+
+// skipTemplate returns the index just past the </template>
+// matching the template whose content starts at from,
+// honouring nested templates, comments and raw-text
+// elements quoted inside.
+func skipTemplate(body, lower string, from int) int {
+	depth := 1
+	for i := from; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return len(body)
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				return len(body)
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		closing := k < len(body) && body[k] == '/'
+		if closing {
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		name := lower[start:k]
+		// Opening tag end, quote-aware.
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			return len(body)
+		}
+		i = end + 1
+		switch {
+		case name == "template" && !closing:
+			depth++
+		case name == "template" && closing:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		case !closing && (name == "script" || name == "style" ||
+			name == "textarea" || name == "title" || name == "xmp" ||
+			name == "iframe" || name == "noscript"):
+			i = skipRawText(body, lower, i, name)
+		}
+	}
+	return len(body)
+}
+
+// eventHandlerAttrs is the set of standard event-handler
+// content attributes; other on* attributes (once, only, a
+// framework's custom attribute) hold no executable code.
+var eventHandlerAttrs = map[string]bool{}
+
+func init() {
+	for _, name := range strings.Fields(
+		"abort afterprint animationcancel animationend " +
+			"animationiteration animationstart auxclick beforeinput " +
+			"beforematch beforeprint beforetoggle beforeunload blur " +
+			"cancel canplay canplaythrough change click close " +
+			"contextlost contextmenu contextrestored copy cuechange " +
+			"cut dblclick devicemotion deviceorientation drag dragend " +
+			"dragenter dragleave dragover dragstart drop " +
+			"durationchange emptied ended error focus focusin " +
+			"focusout formdata fullscreenchange gamepadconnected " +
+			"gamepaddisconnected gotpointercapture hashchange input " +
+			"invalid keydown keypress keyup languagechange load " +
+			"loadeddata loadedmetadata loadstart lostpointercapture " +
+			"message messageerror mousedown mouseenter mouseleave " +
+			"mousemove mouseout mouseover mouseup offline online " +
+			"orientationchange pagehide pageshow paste pause play " +
+			"playing pointercancel pointerdown pointerenter " +
+			"pointerleave pointerlockchange pointerlockerror " +
+			"pointermove pointerout pointerover pointerup popstate " +
+			"progress ratechange readystatechange rejectionhandled " +
+			"reset resize scroll scrollend search " +
+			"securitypolicyviolation seeked seeking select slotchange " +
+			"stalled storage submit suspend timeupdate toggle " +
+			"touchcancel touchend touchmove touchstart " +
+			"transitioncancel transitionend transitionrun " +
+			"transitionstart unhandledrejection unload " +
+			"visibilitychange volumechange waiting webkitfullscreenchange " +
+			"mozfullscreenchange msfullscreenchange wheel " +
+			"pointerrawupdate beforexrselect prerenderingchange " +
+			"contentvisibilityautostatechange") {
+		eventHandlerAttrs["on"+name] = true
+	}
+}
+
+func isEventHandlerAttr(attr string) bool {
+	return eventHandlerAttrs[attr]
 }
 
 func executableScriptType(typ string) bool {
@@ -219,12 +382,31 @@ func isASCIIAlnum(c byte) bool {
 // unicode-escaped identifier characters, and normalises
 // bracket member access and optional chaining to dot form.
 func lexJS(src string) (string, []string) {
+	if strings.HasPrefix(src, "#!") {
+		// Hashbang line in a standalone script body.
+		if nl := strings.IndexByte(src, '\n'); nl >= 0 {
+			src = src[nl:]
+		} else {
+			src = ""
+		}
+	}
 	var out strings.Builder
 	var literals []string
 	lexInto(src, &out, &literals)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
+	code = optionalBracketRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
+		name := ""
+		for _, p := range placeholderScanRe.FindAllStringSubmatch(m, -1) {
+			name += literalValue(literals, p[1])
+		}
+		if !identRe.MatchString(name) {
+			return m
+		}
+		return "." + name
+	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])
@@ -238,14 +420,26 @@ func lexJS(src string) (string, []string) {
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	// lineStart tracks "only whitespace since the last line
+	// terminator" for the Annex B HTML-like comments:
+	// <!-- opens a line comment anywhere, --> only at the
+	// start of a line (a-->b stays decrement-compare).
+	lineStart := true
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		lineStart = false
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--") ||
+			lineStart && strings.HasPrefix(src[i:], "-->"):
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			out.WriteByte(' ')
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -256,6 +450,9 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			if end < 0 {
 				i = len(src)
 			} else {
+				if strings.Contains(src[i:i+2+end], "\n") {
+					lineStart = true
+				}
 				i += 2 + end + 2
 			}
 			out.WriteByte(' ')
@@ -266,11 +463,14 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			lineStart = false
 		case c == '/' && regexAllowed(prevSignificant):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
+			lineStart = false
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
 				if decoded == "_" || decoded == "$" ||
@@ -289,15 +489,22 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			r, size := utf8.DecodeRuneInString(src[i:])
 			if unicode.IsSpace(r) || r == '\ufeff' {
 				out.WriteByte(' ')
+				if r == '\u2028' || r == '\u2029' {
+					lineStart = true
+				}
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				lineStart = false
 			}
 			i += size
 		default:
 			out.WriteByte(c)
-			if !isHTMLSpace(c) && c != '\v' {
+			if c == '\n' || c == '\r' {
+				lineStart = true
+			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				lineStart = false
 			}
 			i++
 		}

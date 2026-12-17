@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -104,16 +105,80 @@ func (f LoginFlow) Validate() error {
 	if strings.TrimSpace(f.Label) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty label"}
 	}
+	if f.Label != strings.TrimSpace(f.Label) ||
+		strings.ContainsAny(f.Label, "\r\n\x00") {
+		return &LoginError{Label: f.Label, Reason: "login flow label has padding or control characters"}
+	}
 	if strings.TrimSpace(f.LoginURL) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty login URL"}
 	}
 	if strings.TrimSpace(f.TokenJSONPath) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty token JSON path"}
 	}
+	for _, part := range strings.Split(f.TokenJSONPath, ".") {
+		if part == "" || part != strings.TrimSpace(part) ||
+			strings.ContainsAny(part, " \t\r\n\x00") {
+			return &LoginError{Label: f.Label, Reason: "login flow token JSON path has an empty or padded part"}
+		}
+	}
 	if f.HeaderName == "" && len(f.CookieNames) == 0 {
 		return &LoginError{Label: f.Label, Reason: "login flow sets neither a header nor a cookie for the token"}
 	}
+	if f.HeaderName != "" && !isToken(f.HeaderName) {
+		return &LoginError{Label: f.Label, Reason: "login flow header name is not a valid header name"}
+	}
+	seenCookies := map[string]bool{}
+	for _, name := range f.CookieNames {
+		if !isToken(name) {
+			return &LoginError{Label: f.Label, Reason: "login flow cookie name is not a valid cookie name"}
+		}
+		if seenCookies[name] {
+			return &LoginError{Label: f.Label, Reason: "login flow lists a cookie name twice"}
+		}
+		seenCookies[name] = true
+	}
 	return nil
+}
+
+// isToken reports whether s is an RFC 9110 token (valid
+// header/cookie name): no separators, spaces or controls.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-',
+			'.', '^', '_', '`', '|', '~':
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// maxLoginBody bounds a login response: a token reply is
+// small; an unbounded read is a memory sink.
+const maxLoginBody = 1 << 20
+
+// defaultClient is the nil-client login client: direct
+// (no proxy), bounded time, and redirects are NOT
+// followed — a 307 would carry the credential body to
+// whatever origin the login endpoint named, outside the
+// scope check that approved the original URL.
+func defaultClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // Login logs in as flow.Label and returns the live Identity.
@@ -134,7 +199,7 @@ func Login(client *http.Client, flow LoginFlow, creds Credentials, s *scope.Scop
 		return models.Identity{}, err
 	}
 	if client == nil {
-		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
+		client = defaultClient()
 	}
 	payload, err := json.Marshal(map[string]string{"email": creds.Email, "password": creds.Password})
 	if err != nil {
@@ -150,9 +215,12 @@ func Login(client *http.Client, flow LoginFlow, creds Credentials, s *scope.Scop
 		return models.Identity{}, &LoginError{Label: flow.Label, Reason: "login request failed"}
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLoginBody+1))
 	if err != nil {
 		return models.Identity{}, &LoginError{Label: flow.Label, Status: resp.StatusCode, Reason: "could not read login response"}
+	}
+	if len(body) > maxLoginBody {
+		return models.Identity{}, &LoginError{Label: flow.Label, Status: resp.StatusCode, Reason: "login response too large"}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return models.Identity{}, &LoginError{Label: flow.Label, Status: resp.StatusCode, Reason: "unexpected status"}
@@ -186,6 +254,12 @@ func extractToken(body []byte, path string) (string, error) {
 	token, ok := current.(string)
 	if !ok || strings.TrimSpace(token) == "" {
 		return "", fmt.Errorf("token missing at JSON path '%s'", path)
+	}
+	token = strings.TrimSpace(token)
+	if strings.ContainsAny(token, " \t\r\n\x00;,") {
+		// A token with internal whitespace/separators
+		// cannot travel in a header or cookie safely.
+		return "", fmt.Errorf("token at JSON path '%s' has an unsafe shape", path)
 	}
 	return token, nil
 }
@@ -230,7 +304,7 @@ type SessionManager struct {
 // default direct (no-proxy) client.
 func NewSessionManager(client *http.Client, s *scope.Scope) *SessionManager {
 	if client == nil {
-		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
+		client = defaultClient()
 	}
 	return &SessionManager{
 		client:  client,
@@ -247,6 +321,11 @@ func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
 	if err := flow.Validate(); err != nil {
 		return err
 	}
+	if strings.TrimSpace(creds.Email) == "" ||
+		strings.TrimSpace(creds.Password) == "" {
+		return &LoginError{Label: flow.Label, Reason: "credentials have an empty email or password"}
+	}
+	flow.CookieNames = append([]string(nil), flow.CookieNames...)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.flows[flow.Label]; exists {
@@ -269,7 +348,7 @@ func (m *SessionManager) Login(label string) (models.Identity, error) {
 		return models.Identity{}, err
 	}
 	m.mu.Lock()
-	m.current[label] = id
+	m.current[label] = copyIdentity(id)
 	m.mu.Unlock()
 	return id, nil
 }
@@ -304,7 +383,10 @@ func (m *SessionManager) Identity(label string) (models.Identity, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id, ok := m.current[label]
-	return id, ok
+	if !ok {
+		return models.Identity{}, false
+	}
+	return copyIdentity(id), true
 }
 
 // Labels returns the registered labels in sorted order.
@@ -323,6 +405,9 @@ func (m *SessionManager) Refresh(label string) (models.Identity, error) {
 // status returns the current Identity with refreshed=false. An unknown
 // label, a missing session, or a probe error is an error.
 func (m *SessionManager) EnsureFresh(label string, probe func(models.Identity) (int, error)) (models.Identity, bool, error) {
+	if probe == nil {
+		return models.Identity{}, false, &LoginError{Label: label, Reason: "no probe supplied"}
+	}
 	current, ok := m.Identity(label)
 	if !ok {
 		return models.Identity{}, false, &LoginError{Label: label, Reason: "no live session for label"}
@@ -370,7 +455,7 @@ func (m *SessionManager) labels() []string {
 //
 // It performs no network I/O.
 func LoadLoginFlows(path string) ([]LoginFlow, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readConfigFile(path)
 	if err != nil {
 		return nil, &LoginError{Reason: fmt.Sprintf("cannot read login flows file %s", path)}
 	}
@@ -417,16 +502,47 @@ func ParseLoginFlows(data any) ([]LoginFlow, error) {
 
 func parseFlowEntry(em map[string]any, where string) (LoginFlow, error) {
 	flow := LoginFlow{}
-	label, _ := em["label"].(string)
-	flow.Label = label
-	loginURL, _ := em["login_url"].(string)
-	flow.LoginURL = loginURL
-	tokenPath, _ := em["token_json_path"].(string)
-	flow.TokenJSONPath = tokenPath
-	header, _ := em["header_name"].(string)
-	flow.HeaderName = header
-	bearer, _ := em["bearer_prefix"].(bool)
-	flow.BearerPrefix = bearer
+	known := map[string]bool{
+		"label": true, "login_url": true, "token_json_path": true,
+		"header_name": true, "bearer_prefix": true,
+		"cookie_names": true,
+	}
+	for key := range em {
+		if !known[key] {
+			return LoginFlow{}, &LoginError{Reason: fmt.Sprintf("%s has unknown field '%s'", where, key)}
+		}
+	}
+	stringField := func(key string) (string, error) {
+		raw, present := em[key]
+		if !present || raw == nil {
+			return "", nil
+		}
+		value, ok := raw.(string)
+		if !ok {
+			return "", &LoginError{Reason: fmt.Sprintf("%s.%s must be a string", where, key)}
+		}
+		return value, nil
+	}
+	var err error
+	if flow.Label, err = stringField("label"); err != nil {
+		return LoginFlow{}, err
+	}
+	if flow.LoginURL, err = stringField("login_url"); err != nil {
+		return LoginFlow{}, err
+	}
+	if flow.TokenJSONPath, err = stringField("token_json_path"); err != nil {
+		return LoginFlow{}, err
+	}
+	if flow.HeaderName, err = stringField("header_name"); err != nil {
+		return LoginFlow{}, err
+	}
+	if raw, present := em["bearer_prefix"]; present && raw != nil {
+		bearer, ok := raw.(bool)
+		if !ok {
+			return LoginFlow{}, &LoginError{Label: flow.Label, Reason: fmt.Sprintf("%s.bearer_prefix must be a boolean", where)}
+		}
+		flow.BearerPrefix = bearer
+	}
 	if raw, ok := em["cookie_names"].([]any); ok {
 		for _, item := range raw {
 			name, ok := item.(string)
@@ -457,7 +573,7 @@ func parseFlowEntry(em map[string]any, where string) (LoginFlow, error) {
 // The file holds live passwords: keep it gitignored, never commit
 // it, and never print it. This function performs no network I/O.
 func LoadCredentials(path string) (map[string]Credentials, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readConfigFile(path)
 	if err != nil {
 		return nil, &LoginError{Reason: fmt.Sprintf("cannot read credentials file %s", path)}
 	}
@@ -486,6 +602,11 @@ func ParseCredentials(data any) (map[string]Credentials, error) {
 		if !ok {
 			return nil, &LoginError{Label: label, Reason: fmt.Sprintf("credentials['%s'] must be a mapping with 'email' and 'password'", label)}
 		}
+		for key := range em {
+			if key != "email" && key != "password" {
+				return nil, &LoginError{Label: label, Reason: fmt.Sprintf("credentials['%s'] has unknown field '%s'", label, key)}
+			}
+		}
 		email, _ := em["email"].(string)
 		password, _ := em["password"].(string)
 		if strings.TrimSpace(email) == "" || strings.TrimSpace(password) == "" {
@@ -494,4 +615,42 @@ func ParseCredentials(data any) (map[string]Credentials, error) {
 		creds[label] = Credentials{Email: email, Password: password}
 	}
 	return creds, nil
+}
+
+// copyIdentity deep-copies the header/cookie maps so a
+// caller mutating a returned Identity cannot poison the
+// manager's stored session (or vice versa).
+func copyIdentity(id models.Identity) models.Identity {
+	out := id
+	if id.AuthHeaders != nil {
+		out.AuthHeaders = make(map[string]string, len(id.AuthHeaders))
+		for k, v := range id.AuthHeaders {
+			out.AuthHeaders[k] = v
+		}
+	}
+	if id.Cookies != nil {
+		out.Cookies = make(map[string]string, len(id.Cookies))
+		for k, v := range id.Cookies {
+			out.Cookies[k] = v
+		}
+	}
+	return out
+}
+
+// readConfigFile reads a login/credentials config with a
+// size bound: these files are small by construction.
+func readConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxLoginBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxLoginBody {
+		return nil, fmt.Errorf("config file too large")
+	}
+	return raw, nil
 }

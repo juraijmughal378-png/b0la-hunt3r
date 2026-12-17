@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -130,31 +131,120 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // vibrateRe matches a call on the global navigator
-// (bare or window/globalThis/self-qualified). A member
-// lookalike such as foo.navigator stays inert via the
-// boundary check, and a bare reference without a call
-// is not a use.
+// (bare or window/globalThis/self-qualified, including
+// .call/.apply invocation). A member lookalike such as
+// foo.navigator stays inert via the boundary check, and
+// a bare reference without a call is not a use.
 var vibrateRe = regexp.MustCompile(
-	`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*vibrate\s*\(`)
+	`(?:(window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*vibrate\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+
+var (
+	// navigatorDeclRe finds a local binding of the name
+	// navigator (declaration, parameter, import), which
+	// shadows the global for bare spellings.
+	navigatorDeclRe = regexp.MustCompile(
+		`\b(?:const|let|var|class|function)\s+navigator\b|\bfunction\s*[A-Za-z_$]*\s*\([^)]*\bnavigator\b|\bnavigator\s*=>|\bimport\s+navigator\b`)
+	navigatorFromGlobalRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+navigator\s*=\s*(?:window|globalThis|self)\s*\.\s*navigator\b`)
+	aliasBindRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*(?:\.\s*vibrate)?\s*(?:;|,|$)`)
+	destructureRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{\s*vibrate(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+)
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
+	emit := func() {
+		if insecure {
+			add(VerdictInsecureContext, true, "navigator.vibrate")
+		} else {
+			add(VerdictVibrate, false, "navigator.vibrate")
+		}
+	}
 	for _, snippet := range extractJS(body) {
+		// Keyword prefilter: no fragment, no lexing.
+		lower := strings.ToLower(snippet)
+		if !strings.Contains(lower, "vib") && !strings.Contains(snippet, `\u`) {
+			continue
+		}
 		code, _ := lexJS(snippet)
-		for _, m := range vibrateRe.FindAllStringIndex(code, -1) {
+		shadowed := navigatorDeclRe.MatchString(code) &&
+			!navigatorFromGlobalRe.MatchString(code)
+		for _, m := range vibrateRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
 			}
-			if insecure {
-				add(VerdictInsecureContext, true, "navigator.vibrate")
-			} else {
-				add(VerdictVibrate, false, "navigator.vibrate")
+			if shadowed && m[2] < 0 {
+				continue
+			}
+			emit()
+		}
+		if shadowed {
+			continue
+		}
+		// Aliases: const n = navigator; n.vibrate() and
+		// const v = navigator.vibrate; v(), order- and
+		// reassignment-checked.
+		for _, m := range aliasBindRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if name == "navigator" {
+				continue
+			}
+			fnAlias := strings.Contains(code[m[0]:m[1]], "vibrate")
+			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+				`\s*\.\s*vibrate\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+			if fnAlias {
+				useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
+			}
+			for _, u := range useRe.FindAllStringIndex(code, -1) {
+				if u[0] < m[1] || reassignedBetween(code, name, m[1], u[0]) {
+					continue
+				}
+				if boundaryBefore(code, u[0]) {
+					emit()
+				}
+			}
+		}
+		// Destructured: const {vibrate} = navigator.
+		for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+			name := "vibrate"
+			if m[2] >= 0 {
+				name = code[m[2]:m[3]]
+			}
+			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
+			for _, u := range useRe.FindAllStringIndex(code, -1) {
+				if u[0] < m[1] || reassignedBetween(code, name, m[1], u[0]) {
+					continue
+				}
+				if boundaryBefore(code, u[0]) {
+					emit()
+				}
 			}
 		}
 	}
+}
+
+// reassignedBetween reports whether name is plainly
+// reassigned in code[from:to] (compound assignment
+// counts; comparison and declaration do not).
+func reassignedBetween(code, name string, from, to int) bool {
+	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+		`\s*(?:[+\-*/%&|^]|\*\*|<<|>>)?=`)
+	segment := code[from:to]
+	for _, m := range re.FindAllStringIndex(segment, -1) {
+		if m[0] == 0 {
+			continue
+		}
+		// ==, === and => are not reassignment.
+		if m[1] < len(segment) && (segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // globalQualifier is an optional global-object qualifier
@@ -235,19 +325,25 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r

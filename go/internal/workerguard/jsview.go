@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -13,20 +14,66 @@ import (
 // with the other JS guards: comments are blanked, identifier
 // unicode escapes are decoded and unicode whitespace is
 // folded, so the scan sees the code a JS engine runs.
-// String literals are copied verbatim (literal parsers decode
-// their escapes); code quoted inside a string is therefore
-// still counted, as in earlier waves.
+// Wave 62: string/template literal spans are recorded so
+// code quoted inside a literal is inert, while template
+// interpolations (${...}) stay live code.
+
+// litSpan is a [start, end) range of the code view that is
+// literal text (a string, or a template literal's text
+// segments), never executable code.
+type litSpan struct{ start, end int }
 
 // codeView returns the body with JS/HTML comments and regex
 // literals replaced by a space, identifier unicode escapes
 // decoded and unicode whitespace folded to a plain space.
 func codeView(body string) string {
+	view, _ := codeViewSpans(body)
+	return view
+}
+
+// codeViewSpans is codeView plus the literal spans. The
+// template/interpolation nesting is an explicit stack, so
+// deeply nested template literals cannot recurse or blow
+// up: the pass is linear in the body.
+func codeViewSpans(body string) (string, []litSpan) {
 	var b strings.Builder
 	b.Grow(len(body))
+	var spans []litSpan
+	type frame struct {
+		template  bool
+		brace     int // interpolation brace depth; -1 base code
+		spanStart int
+	}
+	frames := []frame{{brace: -1}}
 	prev := byte(0) // last significant byte emitted
+	lastWord := ""  // last identifier, for regex disambiguation
 	i := 0
 	for i < len(body) {
+		top := frames[len(frames)-1]
 		c := body[i]
+		if top.template {
+			switch {
+			case c == '\\' && i+1 < len(body):
+				b.WriteString(body[i : i+2])
+				i += 2
+			case c == '`':
+				b.WriteByte(c)
+				i++
+				spans = append(spans, litSpan{top.spanStart, b.Len()})
+				frames = frames[:len(frames)-1]
+				prev, lastWord = '"', ""
+			case c == '$' && i+1 < len(body) && body[i+1] == '{':
+				spans = append(spans, litSpan{top.spanStart, b.Len()})
+				b.WriteString("${")
+				i += 2
+				frames = append(frames, frame{brace: 1})
+				prev, lastWord = '{', ""
+			default:
+				b.WriteByte(c)
+				i++
+			}
+			continue
+		}
 		switch {
 		case c == '/' && i+1 < len(body) && body[i+1] == '/':
 			for i < len(body) && body[i] != '\n' {
@@ -42,15 +89,28 @@ func codeView(body string) string {
 			}
 			b.WriteByte(' ')
 		case c == '<' && strings.HasPrefix(body[i:], "<!--"):
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				i = len(body)
-			} else {
-				i += 4 + end + 3
+			rest := body[i+4:]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i += 5
+			case strings.HasPrefix(rest, "->"):
+				i += 6
+			default:
+				end := strings.Index(rest, "-->")
+				if alt := strings.Index(rest, "--!>"); alt >= 0 &&
+					(end < 0 || alt < end) {
+					end = alt
+				}
+				if end < 0 {
+					i = len(body)
+				} else {
+					i += 4 + end + 3
+				}
 			}
 			b.WriteByte(' ')
-		case c == '\'' || c == '"' || c == '`':
+		case c == '\'' || c == '"':
 			quote := c
+			start := b.Len()
 			b.WriteByte(c)
 			i++
 			for i < len(body) {
@@ -60,21 +120,22 @@ func codeView(body string) string {
 					i += 2
 					continue
 				}
-				if body[i] == quote {
-					i++
-					break
-				}
-				if quote != '`' && body[i] == '\n' {
-					i++
-					break
-				}
 				i++
+				if body[i-1] == quote || body[i-1] == '\n' {
+					break
+				}
 			}
-			prev = '"'
-		case c == '/' && regexAllowed(prev):
+			spans = append(spans, litSpan{start, b.Len()})
+			prev, lastWord = '"', ""
+		case c == '`':
+			frames = append(frames,
+				frame{template: true, spanStart: b.Len()})
+			b.WriteByte(c)
+			i++
+		case c == '/' && regexAllowed(prev, lastWord):
 			i = scanRegex(body, i)
 			b.WriteByte('0')
-			prev = '0'
+			prev, lastWord = '0', ""
 		case c == '\\' && i+1 < len(body) && body[i+1] == 'u':
 			if r, n, ok := decodeUnicodeEscape(body[i:]); ok &&
 				(r == '$' || r == '_' || r >= 0x80 ||
@@ -83,10 +144,11 @@ func codeView(body string) string {
 				b.WriteRune(r)
 				i += n
 				prev = 'a'
+				lastWord = appendWord(lastWord, string(r))
 			} else {
 				b.WriteByte(c)
 				i++
-				prev = c
+				prev, lastWord = c, ""
 			}
 		case c >= 0x80:
 			r, size := utf8.DecodeRuneInString(body[i:])
@@ -95,18 +157,69 @@ func codeView(body string) string {
 			} else {
 				b.WriteString(body[i : i+size])
 				prev = 'a'
+				lastWord = appendWord(lastWord, body[i:i+size])
 			}
 			i += size
 		default:
 			b.WriteByte(c)
-			if c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
-				c != '\f' && c != '\v' {
-				prev = c
-			}
 			i++
+			if top.brace >= 1 {
+				if c == '{' {
+					frames[len(frames)-1].brace++
+				} else if c == '}' {
+					frames[len(frames)-1].brace--
+					if frames[len(frames)-1].brace == 0 {
+						frames = frames[:len(frames)-1]
+						// Resume the template; its
+						// next text segment starts
+						// at this closing brace.
+						frames[len(frames)-1].spanStart = b.Len() - 1
+						prev, lastWord = '"', ""
+						continue
+					}
+				}
+			}
+			switch {
+			case c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+				c == '\f' || c == '\v':
+			case isIdentByte(c):
+				prev = 'a'
+				lastWord = appendWord(lastWord, string(c))
+			default:
+				prev, lastWord = c, ""
+			}
 		}
 	}
-	return b.String()
+	if top := frames[len(frames)-1]; top.template {
+		spans = append(spans, litSpan{top.spanStart, b.Len()})
+	}
+	return b.String(), spans
+}
+
+// inSpans reports whether pos lies inside a literal span.
+// Spans are disjoint literal-text regions in source order,
+// so a binary search suffices however many literals the
+// snippet carries.
+func inSpans(spans []litSpan, pos int) bool {
+	i := sort.Search(len(spans), func(i int) bool {
+		return spans[i].start > pos
+	}) - 1
+	return i >= 0 && pos < spans[i].end
+}
+
+// appendWord tracks the current identifier for regex
+// disambiguation, capped so a huge identifier run cannot
+// make lexing quadratic.
+func appendWord(word, add string) string {
+	if len(word) > 16 {
+		return word
+	}
+	return word + add
+}
+
+func isIdentByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '$' || c == '_'
 }
 
 func isJSWhitespace(r rune) bool {
@@ -120,8 +233,15 @@ func isJSWhitespace(r rune) bool {
 
 // regexAllowed reports whether a / at this point can start a
 // regex literal rather than division, by the previous
-// significant byte.
-func regexAllowed(prev byte) bool {
+// significant byte and identifier (return /re/ is a regex,
+// x / y is division).
+func regexAllowed(prev byte, lastWord string) bool {
+	switch lastWord {
+	case "return", "typeof", "case", "delete", "void", "in",
+		"of", "instanceof", "new", "throw", "yield", "await",
+		"else", "do":
+		return true
+	}
 	switch prev {
 	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
@@ -198,13 +318,12 @@ func hexDigit(c byte) (int, bool) {
 	return 0, false
 }
 
-// precededByMember reports whether the match at start is a
-// member of some other object (foo.X, $X, foo?.X) rather than
-// the global name it spells.
+// precededByMember reports whether the match at start is
+// glued to a member/identifier (foo.new, $new, xnew) rather
+// than a standalone keyword. Only immediate adjacency
+// counts: a preceding word separated by space (return new
+// Worker(...)) is a separate token, not a member.
 func precededByMember(body string, start int) bool {
-	for start > 0 && (body[start-1] == ' ' || body[start-1] == '\t') {
-		start--
-	}
 	if start == 0 {
 		return false
 	}
@@ -264,10 +383,12 @@ func parseJSString(s string, i int) (string, int, bool) {
 // part can change the meaning (an @authority, a path), so
 // the prefix alone is never guessed.
 func parseLiteralConcat(s string, i int) (string, int, bool) {
-	value, end, ok := parseJSString(s, i)
+	first, end, ok := parseJSString(s, i)
 	if !ok {
 		return "", end, false
 	}
+	var value strings.Builder
+	value.WriteString(first)
 	for {
 		j := end
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' ||
@@ -275,13 +396,13 @@ func parseLiteralConcat(s string, i int) (string, int, bool) {
 			j++
 		}
 		if j >= len(s) || s[j] != '+' {
-			return value, end, true
+			return value.String(), end, true
 		}
 		next, nextEnd, ok := parseJSString(s, j+1)
 		if !ok {
 			return "", end, false
 		}
-		value += next
+		value.WriteString(next)
 		end = nextEnd
 	}
 }
@@ -339,8 +460,16 @@ func decodeJSEscape(s string, i int) (string, int) {
 // WHATWG IPv4 spellings (127.1, 0x7f000001, 0177.0.0.1).
 func canonicalHost(host string) string {
 	host = strings.ToLower(strings.Trim(host, "[]"))
+	if strings.Contains(host, "%") {
+		if decoded, err := url.PathUnescape(host); err == nil {
+			host = strings.ToLower(decoded)
+		}
+	}
 	host = strings.TrimSuffix(host, ".")
 	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String()
+		}
 		return ip.String()
 	}
 	if v4, ok := whatwgIPv4(host); ok {
@@ -463,6 +592,12 @@ func cleanURLRef(ref string) string {
 			if strings.HasPrefix(rest, "/") {
 				return scheme + "//" + strings.TrimLeft(rest, "/")
 			}
+			if rest != "" && rest[0] != '?' && rest[0] != '#' {
+				// https:cdn.example.test/w.js also
+				// names cdn.example.test as the
+				// authority in a browser.
+				return scheme + "//" + rest
+			}
 			return ref
 		}
 	}
@@ -470,4 +605,54 @@ func cleanURLRef(ref string) string {
 		return "//" + strings.TrimLeft(ref, "/")
 	}
 	return ref
+}
+
+// decodeAuthorityHost percent-decodes the host of an
+// absolute or protocol-relative reference the way a
+// browser's URL parser does before DNS/IPv4 parsing
+// (http://%31%32%37.0.0.1 is 127.0.0.1), so Go's url.Parse
+// — which rejects % in a host — can read it. A decoded
+// host carrying structural characters (/, @, :, ...) is a
+// forbidden host in a browser, so the raw reference is
+// returned and parsing fails instead of the decoded text
+// re-splitting the authority.
+func decodeAuthorityHost(raw string) string {
+	rest, prefix := raw, ""
+	if i := strings.Index(rest, "://"); i >= 0 {
+		prefix, rest = rest[:i+3], rest[i+3:]
+	} else if strings.HasPrefix(rest, "//") {
+		prefix, rest = "//", rest[2:]
+	} else {
+		return raw
+	}
+	authority, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	userinfo := ""
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, authority = authority[:i+1], authority[i+1:]
+	}
+	host, port := authority, ""
+	if strings.HasPrefix(authority, "[") {
+		if i := strings.Index(authority, "]"); i >= 0 {
+			host, port = authority[:i+1], authority[i+1:]
+		}
+	} else if i := strings.LastIndex(authority, ":"); i >= 0 {
+		host, port = authority[:i], authority[i:]
+	}
+	if !strings.Contains(host, "%") {
+		return raw
+	}
+	decoded, err := url.PathUnescape(host)
+	if err != nil {
+		return raw
+	}
+	for _, r := range decoded {
+		if r <= ' ' || r == 0x7f ||
+			strings.ContainsRune("/?#@:[]\\^|<>\"`{}", r) {
+			return raw
+		}
+	}
+	return prefix + userinfo + decoded + port + tail
 }

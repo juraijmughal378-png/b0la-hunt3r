@@ -47,7 +47,10 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -132,7 +135,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, param string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := cleanMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -145,7 +148,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if id := cleanIdentity(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if param != "" {
 			g.params[param] = true
@@ -252,7 +257,23 @@ func callbackParamsOf(u *url.URL) []callbackParam {
 	// the reflected verdict could flip run to run. The
 	// exact lower-case spelling wins; other spellings
 	// follow in sorted order.
-	query := u.Query()
+	// Semicolon is a parameter separator to many
+	// servers; url.Values drops such pairs, so the raw
+	// query is split by hand (wave 40).
+	query := map[string][]string{}
+	for _, pair := range strings.FieldsFunc(u.RawQuery,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		rawName, rawValue, _ := strings.Cut(pair, "=")
+		name, err := url.QueryUnescape(rawName)
+		if err != nil {
+			name = rawName
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			value = rawValue
+		}
+		query[name] = append(query[name], value)
+	}
 	keys := make([]string, 0, len(query))
 	for key := range query {
 		keys = append(keys, key)
@@ -282,37 +303,133 @@ func callbackParamsOf(u *url.URL) []callbackParam {
 	return out
 }
 
-// reflectsCallback reports whether the body starts with
-// a call to the callback value, allowing the guard shapes
-// servers actually emit: repeated /**/ comments, leading
-// semicolons, a BOM, whitespace, and a comment between the
-// name and the opening parenthesis (hardening 2026-12-16).
+// reflectsCallback reports whether the body starts with a
+// call to the callback value, allowing the guard shapes
+// servers actually emit: block/line comments, leading
+// semicolons, a BOM, whitespace, a comment between the
+// name and the opening parenthesis, and unicode-escaped
+// identifier spellings (\u0063b1 is cb1 to a JS engine).
+// A semicolon after the name ends the statement —
+// cb1;({}) is not a call (wave 40).
 func reflectsCallback(body, value string) bool {
 	if !callbackNameRe.MatchString(value) {
 		return false
 	}
-	trimmed := stripCallGuards(body)
-	if !strings.HasPrefix(trimmed, value) {
+	rest := stripJSGuards(body, true)
+	name, rest, ok := parseJSIdentifier(rest)
+	if !ok {
 		return false
 	}
-	rest := stripCallGuards(trimmed[len(value):])
-	return strings.HasPrefix(rest, "(")
+	for {
+		rest = stripJSGuards(rest, false)
+		if !strings.HasPrefix(rest, ".") {
+			break
+		}
+		seg, after, ok := parseJSIdentifier(
+			stripJSGuards(rest[1:], false))
+		if !ok {
+			return false
+		}
+		name += "." + seg
+		rest = after
+	}
+	if name != value {
+		return false
+	}
+	return strings.HasPrefix(stripJSGuards(rest, false), "(")
 }
 
-// stripCallGuards removes leading whitespace, BOMs, guard
-// comments and semicolons in any mixture.
-func stripCallGuards(s string) string {
+// stripJSGuards removes leading whitespace, BOMs and
+// block/line comments in any mixture, plus semicolons
+// when allowSemicolon (only before the call, never
+// between the name and its parenthesis). An unterminated
+// comment swallows the rest, as in a JS engine.
+func stripJSGuards(s string, allowSemicolon bool) string {
 	for {
 		s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
 		switch {
-		case strings.HasPrefix(s, "/**/"):
-			s = s[len("/**/"):]
-		case strings.HasPrefix(s, ";"):
+		case strings.HasPrefix(s, "/*"):
+			end := strings.Index(s[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			s = s[2+end+2:]
+		case strings.HasPrefix(s, "//"):
+			end := strings.IndexByte(s, '\n')
+			if end < 0 {
+				return ""
+			}
+			s = s[end+1:]
+		case allowSemicolon && strings.HasPrefix(s, ";"):
 			s = s[1:]
 		default:
 			return s
 		}
 	}
+}
+
+// parseJSIdentifier reads one JS identifier at the start
+// of s, decoding \uXXXX and \u{...} escapes, and returns
+// the decoded name and the remainder.
+func parseJSIdentifier(s string) (string, string, bool) {
+	var name strings.Builder
+	rest := s
+	first := true
+	for len(rest) > 0 {
+		r, size := decodeJSIdentRune(rest)
+		if r < 0 {
+			break
+		}
+		if first {
+			if !unicode.IsLetter(r) && r != '_' && r != '$' {
+				return "", s, false
+			}
+			first = false
+		} else if !unicode.IsLetter(r) && !unicode.IsDigit(r) &&
+			r != '_' && r != '$' && r != '\u200c' && r != '\u200d' {
+			break
+		}
+		name.WriteRune(r)
+		rest = rest[size:]
+	}
+	if first {
+		return "", s, false
+	}
+	return name.String(), rest, true
+}
+
+// decodeJSIdentRune decodes the first rune of s, where a
+// \u escape counts as the rune it spells. It returns
+// -1 when s starts with neither a rune nor a valid
+// escape.
+func decodeJSIdentRune(s string) (rune, int) {
+	if strings.HasPrefix(s, `\u`) {
+		rest := s[2:]
+		if strings.HasPrefix(rest, "{") {
+			end := strings.IndexByte(rest, '}')
+			if end < 0 || end > 8 {
+				return -1, 0
+			}
+			n, err := strconv.ParseInt(rest[1:end], 16, 32)
+			if err != nil || n > 0x10FFFF {
+				return -1, 0
+			}
+			return rune(n), 2 + end + 1
+		}
+		if len(rest) < 4 {
+			return -1, 0
+		}
+		n, err := strconv.ParseInt(rest[:4], 16, 32)
+		if err != nil {
+			return -1, 0
+		}
+		return rune(n), 6
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && size <= 1 {
+		return -1, 0
+	}
+	return r, size
 }
 
 // looksJSON reports whether the body starts as a JSON
@@ -332,7 +449,8 @@ func looksJSON(body string) bool {
 // account;jsessionid=... are still the account resource
 // (hardening 2026-12-16).
 func pathSensitive(path string) bool {
-	for _, seg := range strings.Split(path, "/") {
+	for _, seg := range strings.FieldsFunc(path,
+		func(r rune) bool { return r == '/' || r == '\\' }) {
 		seg = strings.ToLower(seg)
 		seg, _, _ = strings.Cut(seg, ";")
 		parts := strings.Split(seg, ".")
@@ -363,7 +481,8 @@ func templateOf(raw string) string {
 		return "/"
 	}
 	parts := []string{}
-	for _, seg := range strings.Split(u.Path, "/") {
+	for _, seg := range strings.FieldsFunc(u.Path,
+		func(r rune) bool { return r == '/' || r == '\\' }) {
 		if seg == "" {
 			continue
 		}
@@ -376,7 +495,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {
@@ -429,4 +548,42 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// cleanIdentity normalises an identity label for
+// aggregation and Detail: whitespace (including
+// newlines) collapses, so padding cannot split one
+// identity or inject a fake detail line.
+func cleanIdentity(label string) string {
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// cleanMethod normalises a recorded method: control
+// bytes vanish, whitespace collapses, upper case.
+func cleanMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
+}
+
+// cleanSegment percent-encodes control bytes in a path
+// segment so a decoded %0A cannot inject a detail line.
+func cleanSegment(seg string) string {
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c < 0x20 || c == 0x7f {
+			const hex = "0123456789ABCDEF"
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }

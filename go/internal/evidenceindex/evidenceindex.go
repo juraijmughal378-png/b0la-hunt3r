@@ -28,18 +28,37 @@
 // the pack claims to be and why it does not meet the bar.
 //
 // Guardrails: read-only and offline, no network I/O,
-// deterministic output (entries sorted by directory,
-// problems as returned by proofcontract, already sorted).
+// deterministic output (entries sorted by directory with
+// full-field tie-breaking, problems sorted and
+// deduplicated). The index must never become the leak:
+// raw canary markers — including uppercase, separator,
+// percent-encoded, HTML-entity, base64 and hex spellings —
+// and ordinary secrets/tokens (bearer/basic credentials,
+// credential assignments, URL userinfo and sensitive
+// query parameters, JWTs, known token shapes) are
+// redacted from every stored field, problem, rendered
+// cell and Scan error. A summary field that needed such
+// redaction also marks its entry invalid. Fields,
+// problem lists and the entry count are bounded, with
+// truncation reported rather than silent.
 package evidenceindex
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"html"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
@@ -51,6 +70,21 @@ const PackFile = "evidence-pack.json"
 // small JSON document, and an unbounded read of a hostile
 // or corrupt file must not exhaust memory.
 const maxPackBytes = 8 << 20
+
+// Bounds for what the index stores and renders. A summary
+// field, a problem line or a directory path longer than
+// its cap is truncated with a visible marker; the problem
+// list and the entry count are capped the same way, so a
+// hostile pack or root cannot bloat the index without
+// bound, and nothing is dropped silently.
+const (
+	maxFieldBytes  = 1024
+	maxDirBytes    = 4096
+	maxProblems    = 64
+	maxEntries     = 10000
+	maxJSONDepth   = 64
+	maxRedactBytes = 256 << 10
+)
 
 // Entry is one indexed pack directory.
 type Entry struct {
@@ -70,17 +104,24 @@ type Entry struct {
 
 // Scan indexes root and its immediate subdirectories as
 // described in the package documentation. Entries are
-// sorted by Dir. An error is returned only when root
-// itself cannot be read or is not a directory; problems
-// with individual packs are reported in their entries,
-// never as a Scan error.
+// sorted by Dir, with the remaining fields as tie-breakers
+// so even entries whose directories collide after
+// redaction have a canonical order. An error is returned
+// only when root itself cannot be read or is not a
+// directory; problems with individual packs are reported
+// in their entries, never as a Scan error. Error text is
+// redacted like any other index output, so a
+// secret-bearing path is not echoed back.
 func Scan(root string) ([]Entry, error) {
 	info, err := os.Stat(root)
 	if err != nil {
-		return nil, fmt.Errorf("evidence index: %w", err)
+		return nil, scanError(err)
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("evidence index: %s is not a directory", root)
+		cleaned, _ := cleanField(root, maxDirBytes, true, false)
+		return nil, &redactedError{
+			msg: fmt.Sprintf("evidence index: %s is not a directory", cleaned),
+		}
 	}
 	root = filepath.Clean(root)
 
@@ -91,8 +132,9 @@ func Scan(root string) ([]Entry, error) {
 
 	dirEntries, err := os.ReadDir(root)
 	if err != nil {
-		return nil, fmt.Errorf("evidence index: %w", err)
+		return nil, scanError(err)
 	}
+	truncated := false
 	for _, de := range dirEntries {
 		if strings.HasPrefix(de.Name(), ".") {
 			continue // .git and friends are not packs
@@ -102,13 +144,65 @@ func Scan(root string) ([]Entry, error) {
 			// symlinks to directories), are not packs.
 			continue
 		}
+		if len(entries) >= maxEntries {
+			// Fail closed and visibly: the remaining
+			// packs are not indexed, and the index
+			// says so instead of looking complete.
+			truncated = true
+			break
+		}
 		entries = append(entries, scanDir(filepath.Join(root, de.Name())))
 	}
+	if truncated {
+		entries = append(entries, redactEntry(Entry{
+			Dir: root,
+			Problems: []string{fmt.Sprintf(
+				"index truncated: more than %d pack directories; remaining packs not indexed",
+				maxEntries)},
+		}))
+	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Dir < entries[j].Dir
+	sort.SliceStable(entries, func(i, j int) bool {
+		return lessEntry(entries[i], entries[j])
 	})
 	return entries, nil
+}
+
+// lessEntry is the canonical entry order: Dir first, then
+// every remaining field, so ordering is total and
+// deterministic even when redaction makes two directories
+// collide.
+func lessEntry(a, b Entry) bool {
+	pairs := [][2]string{
+		{a.Dir, b.Dir}, {a.Title, b.Title},
+		{a.Severity, b.Severity}, {a.OWASP, b.OWASP},
+		{a.CWE, b.CWE}, {a.Owner, b.Owner},
+		{a.AccessedAs, b.AccessedAs},
+		{a.MarkerSHA256, b.MarkerSHA256},
+		{a.Verdict, b.Verdict}, {a.Rule, b.Rule},
+		{strings.Join(a.Problems, "\x00"), strings.Join(b.Problems, "\x00")},
+	}
+	for _, pair := range pairs {
+		if pair[0] != pair[1] {
+			return pair[0] < pair[1]
+		}
+	}
+	return !a.Valid && b.Valid
+}
+
+// redactedError carries a redacted message while keeping
+// the underlying error reachable via errors.Is/As.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func scanError(err error) error {
+	cleaned, _ := cleanField(err.Error(), maxDirBytes, true, false)
+	return &redactedError{msg: "evidence index: " + cleaned, err: err}
 }
 
 // scanDir indexes a single pack directory. It never
@@ -126,7 +220,7 @@ func scanDir(dir string) Entry {
 			entry.Problems = append(entry.Problems,
 				fmt.Sprintf("cannot read %s: %v", PackFile, err))
 		}
-		return entry
+		return redactEntry(entry)
 	}
 	// Never follow a symlinked pack file out of the tree,
 	// and never block on a FIFO/device: only a regular
@@ -134,37 +228,55 @@ func scanDir(dir string) Entry {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("%s is not a regular file", PackFile))
-		return entry
+		return redactEntry(entry)
 	}
 	if info.Size() > maxPackBytes {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("%s too large: %d bytes exceeds %d byte cap", PackFile, info.Size(), maxPackBytes))
-		return entry
+		return redactEntry(entry)
 	}
 	f, err := os.Open(packPath)
 	if err != nil {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("cannot read %s: %v", PackFile, err))
-		return entry
+		return redactEntry(entry)
+	}
+	// The pack file could have been swapped between Lstat
+	// and Open (e.g. replaced by a symlink out of the tree):
+	// only read the exact file that was checked.
+	if opened, err := f.Stat(); err != nil || !opened.Mode().IsRegular() ||
+		!os.SameFile(info, opened) {
+		f.Close()
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("%s changed while opening; not read", PackFile))
+		return redactEntry(entry)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxPackBytes+1))
 	f.Close()
 	if err != nil {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("cannot read %s: %v", PackFile, err))
-		return entry
+		return redactEntry(entry)
 	}
 	if int64(len(data)) > maxPackBytes {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("%s too large: exceeds %d byte cap", PackFile, maxPackBytes))
-		return entry
+		return redactEntry(entry)
+	}
+	// Bound JSON nesting before the strict parser recurses
+	// over it: a pack is a shallow document, and a hostile
+	// file must not drive unbounded recursion.
+	if jsonDepthExceeded(data, maxJSONDepth) {
+		entry.Problems = append(entry.Problems,
+			fmt.Sprintf("cannot parse %s: JSON nesting exceeds %d levels", PackFile, maxJSONDepth))
+		return redactEntry(entry)
 	}
 
 	pack, err := proofcontract.Parse(data)
 	if err != nil {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("cannot parse %s: %v", PackFile, err))
-		return entry
+		return redactEntry(entry)
 	}
 
 	entry.Title = pack.Finding.Title
@@ -180,17 +292,482 @@ func scanDir(dir string) Entry {
 	result := proofcontract.Validate(pack)
 	entry.Valid = result.Valid
 	entry.Problems = append(entry.Problems, result.Problems...)
+	return redactEntry(entry)
+}
+
+// jsonDepthExceeded reports whether data nests objects or
+// arrays deeper than max, ignoring brackets inside strings.
+func jsonDepthExceeded(data []byte, max int) bool {
+	depth := 0
+	inString := false
+	escaped := false
+	for _, c := range data {
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > max {
+				return true
+			}
+		case '}', ']':
+			depth--
+		}
+	}
+	return false
+}
+
+// redactEntry makes an entry safe to store and render:
+// every text field is cleaned (invalid UTF-8, controls
+// and format characters removed, padding normalised),
+// secrets and raw canary markers in any spelling are
+// redacted, and lengths are bounded. A marker_sha256 that
+// is not a lowercase SHA-256 hash is dropped entirely
+// rather than copied through. A summary field that needed
+// secret redaction marks the entry invalid with a problem
+// naming the field (never the value): an evidence pack
+// carrying a live secret in its summary is not valid
+// evidence, however the rest checks out.
+func redactEntry(entry Entry) Entry {
+	entry.Dir, _ = cleanField(entry.Dir, maxDirBytes, false, false)
+
+	fields := []struct {
+		name     string
+		ptr      *string
+		collapse bool
+	}{
+		{"finding.title", &entry.Title, false},
+		{"finding.severity", &entry.Severity, true},
+		{"finding.owasp", &entry.OWASP, true},
+		{"finding.cwe", &entry.CWE, true},
+		{"identities.owner", &entry.Owner, true},
+		{"identities.accessed_as", &entry.AccessedAs, true},
+		{"oracle.verdict", &entry.Verdict, true},
+		{"oracle.rule", &entry.Rule, false},
+	}
+	var secretFields []string
+	for _, f := range fields {
+		cleaned, secret := cleanField(*f.ptr, maxFieldBytes, true, f.collapse)
+		*f.ptr = cleaned
+		if secret {
+			secretFields = append(secretFields, f.name)
+		}
+	}
+	if !isHash(entry.MarkerSHA256) {
+		entry.MarkerSHA256 = ""
+	}
+	if len(secretFields) > 0 {
+		entry.Problems = append(entry.Problems, fmt.Sprintf(
+			"%s contained a raw canary marker or secret; redacted in index",
+			strings.Join(secretFields, ", ")))
+		entry.Valid = false
+	}
+	entry.Problems = normaliseProblems(entry.Problems)
+	if len(entry.Problems) > 0 {
+		entry.Valid = false
+	}
 	return entry
 }
 
+// normaliseProblems cleans, deduplicates, sorts and caps
+// a problem list, so it is deterministic and bounded
+// however many problems a pack produced.
+func normaliseProblems(problems []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, p := range problems {
+		cleaned, _ := cleanField(p, maxFieldBytes, true, false)
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+	}
+	sort.Strings(out)
+	if len(out) > maxProblems {
+		total := len(out)
+		out = append(out[:maxProblems-1], fmt.Sprintf(
+			"problems truncated: %d total, showing first %d", total, maxProblems-1))
+		sort.Strings(out)
+	}
+	return out
+}
+
+func isHash(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(('0' <= c && c <= '9') || ('a' <= c && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanField normalises one text field for storage: the
+// input examined for secrets is bounded, invalid UTF-8
+// is replaced, whitespace becomes single spaces (or is
+// collapsed entirely when collapse is set), control and
+// format characters (zero-width, bidi overrides, BOM)
+// are removed so they can neither spoof the index nor
+// split a marker past the redactor, secrets are redacted,
+// and the result is truncated to maxBytes with a visible
+// marker. The second result reports whether secret
+// redaction changed the text.
+func cleanField(s string, maxBytes int, trim, collapse bool) (string, bool) {
+	truncatedInput := false
+	if len(s) > maxRedactBytes {
+		s = truncateBytes(s, maxRedactBytes)
+		truncatedInput = true
+	}
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	s = unescapeLiteralEscapes(s)
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r):
+			return -1
+		}
+		return r
+	}, s)
+	s, secret := redactSecrets(s, truncatedInput)
+	if collapse {
+		s = strings.Join(strings.Fields(s), " ")
+	} else if trim {
+		s = strings.TrimSpace(s)
+	}
+	if truncatedInput && !strings.HasSuffix(s, "[truncated]") {
+		s += " [truncated]"
+	}
+	return capField(s, maxBytes), secret
+}
+
+// truncateBytes cuts s to at most n bytes without
+// splitting a UTF-8 sequence.
+func truncateBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[:n]
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// capField bounds s to maxBytes, marking truncation
+// visibly instead of cutting silently.
+func capField(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "…[truncated]"
+	return truncateBytes(s, maxBytes-len(suffix)) + suffix
+}
+
+var literalEscapeRe = regexp.MustCompile(
+	`\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})|\\([nrt])`)
+
+// unescapeLiteralEscapes decodes literal escape sequences
+// (\u200b, \x62, \n) of the kind %q-quoted problem text
+// and JSON strings carry. Without this, a marker split by
+// an escaped zero-width character — b0la\\u200b-canary-…
+// in a quoted identity — would sail past the redactor
+// with its hex body readable. Decoded control/format
+// characters are then removed by the caller's cleaning,
+// and a decoded marker is redacted like any other.
+func unescapeLiteralEscapes(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	return literalEscapeRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := literalEscapeRe.FindStringSubmatch(m)
+		for _, hexPart := range parts[1:4] {
+			if hexPart == "" {
+				continue
+			}
+			var n int
+			fmt.Sscanf(hexPart, "%x", &n)
+			if n > unicode.MaxRune || (0xD800 <= n && n <= 0xDFFF) {
+				return "\uFFFD"
+			}
+			return string(rune(n))
+		}
+		switch parts[4] {
+		case "n":
+			return "\n"
+		case "r":
+			return "\r"
+		default:
+			return "\t"
+		}
+	})
+}
+
+// Redaction patterns. All are RE2 (linear time) and are
+// applied to bounded input, so a hostile field cannot
+// make redaction itself the denial of service.
+var (
+	// Raw marker in any case, with separator variants
+	// between the prefix parts and inside the hex body.
+	markerRe = regexp.MustCompile(
+		`(?i)b0la[-_ ]canary[-_ ](?:[0-9a-f][-_ .]?){31}[0-9a-f]`)
+	percentMarkerRe = regexp.MustCompile(percentMarkerPattern())
+	entityMarkerRe  = regexp.MustCompile(entityMarkerPattern())
+
+	cookieRe = regexp.MustCompile(
+		`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s;]+(?:\s*;\s*[^\s;=]+=[^;\s]*)*`)
+	authHeaderRe = regexp.MustCompile(
+		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic)\s+)?[^\s,;]+`)
+	bearerRe = regexp.MustCompile(
+		`(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=-]{4,})`)
+	userinfoRe = regexp.MustCompile(
+		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	encodedUserinfoRe = regexp.MustCompile(
+		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+%40`)
+	schemeRelativeUserinfoRe = regexp.MustCompile(
+		`(//)[^/\s@:]+:[^/\s@]+@`)
+	querySecretRe = regexp.MustCompile(
+		`(?i)([?&#;](?:access_token|refresh_token|id_token|api[_-]?key|apikey|` +
+			`client[_-]?secret|private[_-]?key|authorization|password|passwd|pwd|` +
+			`token|secret|auth|sessionid|session|cookie|signature|sig|key)` +
+			`(?:=|%3d))[^&\s#;]*`)
+	assignRe = regexp.MustCompile(
+		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
+			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
+			`private[_-]?key|secret[_-]?key|session[_-]?id|token|secret|session|cookie)` +
+			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
+	passwordIsRe = regexp.MustCompile(
+		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
+	jwtRe = regexp.MustCompile(
+		`eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){1,2}`)
+	knownTokenRe = regexp.MustCompile(
+		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
+			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
+			`AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
+			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,})\b`)
+	pemRe = regexp.MustCompile(
+		`-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s*[A-Za-z0-9+/=]{20,})?`)
+	tokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]{40,}`)
+
+	// End-of-input fragments, applied only when the input
+	// was cut for bounded redaction: a secret straddling
+	// the cut must not survive as a readable fragment.
+	partialMarkerEndRe = regexp.MustCompile(
+		`(?i)b0la(?:[-_ ]canary(?:[-_ ][0-9a-f]{0,31})?)?$`)
+	partialUserinfoEndRe = regexp.MustCompile(
+		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*:[^/\s@]*$`)
+	partialEncodedEndRe = regexp.MustCompile(
+		`(?:%[0-9a-fA-F]{2}){4,}$|(?:&#\d+;){4,}$`)
+)
+
+// percentMarkerPattern matches the marker with any
+// characters percent-encoded (singly or doubly), e.g.
+// b0la%2dcanary%2d… or fully encoded %62%30%6c….
+func percentMarkerPattern() string {
+	var b strings.Builder
+	b.WriteString("(?i)")
+	for _, c := range canary.MarkerPrefix {
+		fmt.Fprintf(&b, "(?:%s|%%%02x|%%25%02x)",
+			regexp.QuoteMeta(string(c)), c, c)
+	}
+	// One hex character, literal or percent-encoded
+	// ('0'-'9' = %30-%39, 'A'-'F' = %41-%46,
+	// 'a'-'f' = %61-%66), singly or doubly.
+	b.WriteString(`(?:[0-9a-f]|%3[0-9]|%[46][1-6]|%253[0-9]|%25[46][1-6]){32}`)
+	return b.String()
+}
+
+// entityMarkerPattern matches the marker with any
+// characters written as HTML numeric entities, e.g.
+// &#98;&#48;&#108;… or &#x62;&#x30;….
+func entityMarkerPattern() string {
+	var b strings.Builder
+	b.WriteString("(?i)")
+	for _, c := range canary.MarkerPrefix {
+		fmt.Fprintf(&b, "(?:%s|&#0*%d;|&#[xX]0*%x;)",
+			regexp.QuoteMeta(string(c)), c, c)
+	}
+	b.WriteString(`(?:[0-9a-f]|` +
+		`&#0*(?:4[8-9]|5[0-7]|6[5-9]|70|9[7-9]|10[0-2]);|` +
+		`&#[xX]0*(?:3[0-9]|4[1-6]|6[1-6]);){32}`)
+	return b.String()
+}
+
+// markerHashForm renders a recovered raw marker in the
+// only form allowed to travel: its SHA-256 hash.
+func markerHashForm(marker string) string {
+	return "canary-sha256:" + canary.Hash(strings.ToLower(marker))
+}
+
+// redactSecrets replaces raw canary markers (every
+// spelling above, plus base64/hex encodings of the whole
+// marker) and ordinary secrets/tokens with redacted
+// placeholders. It reports whether anything changed.
+func redactSecrets(s string, truncatedInput bool) (string, bool) {
+	orig := s
+
+	s = cookieRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = authHeaderRe.ReplaceAllString(s, "$1$2$3 [redacted]")
+	s = bearerRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := bearerRe.FindStringSubmatch(m)
+		// Prose like "bearer token" or "basic
+		// authentication" names the scheme, not a
+		// credential; leave it readable.
+		switch strings.ToLower(parts[3]) {
+		case "token", "tokens", "auth", "authentication",
+			"authorization", "scheme", "header", "headers",
+			"credential", "credentials":
+			return m
+		}
+		return parts[1] + parts[2] + "[redacted]"
+	})
+	s = userinfoRe.ReplaceAllString(s, "$1[redacted]@")
+	s = encodedUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
+	s = schemeRelativeUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
+	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
+	s = assignRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = passwordIsRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = jwtRe.ReplaceAllString(s, "[redacted]")
+	s = knownTokenRe.ReplaceAllString(s, "[redacted]")
+	s = pemRe.ReplaceAllString(s, "[redacted]")
+
+	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
+		lower := strings.ToLower(m)
+		rest := lower[strings.Index(lower, "canary")+len("canary"):]
+		var hexPart strings.Builder
+		for _, c := range rest {
+			if ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') {
+				hexPart.WriteRune(c)
+			}
+		}
+		return markerHashForm(canary.MarkerPrefix + hexPart.String())
+	})
+	s = percentMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+		decoded := m
+		for i := 0; i < 2 && strings.Contains(decoded, "%"); i++ {
+			next, err := url.PathUnescape(decoded)
+			if err != nil {
+				return "[redacted]"
+			}
+			decoded = next
+		}
+		if canary.Valid(strings.ToLower(decoded)) {
+			return markerHashForm(decoded)
+		}
+		return "[redacted]"
+	})
+	s = entityMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+		decoded := html.UnescapeString(m)
+		if canary.Valid(strings.ToLower(decoded)) {
+			return markerHashForm(decoded)
+		}
+		return "[redacted]"
+	})
+	s = tokenRe.ReplaceAllStringFunc(s, redactEncodedToken)
+
+	if truncatedInput {
+		s = partialMarkerEndRe.ReplaceAllString(s, "[redacted]")
+		s = partialUserinfoEndRe.ReplaceAllString(s, "$1[redacted]")
+		s = partialEncodedEndRe.ReplaceAllString(s, "[redacted]")
+	}
+	return s, s != orig
+}
+
+// redactEncodedToken replaces a long token that is the
+// base64 or hex encoding of text containing a raw marker
+// (or a bearer credential) with the marker's hash form.
+// Ordinary long tokens — hashes, identifiers — decode to
+// no marker and pass through untouched.
+func redactEncodedToken(token string) string {
+	if decoded, ok := decodeHexToken(token); ok {
+		if m := markerRe.FindString(decoded); m != "" {
+			return markerHashForm(m)
+		}
+	}
+	if decoded, ok := decodeBase64Token(token); ok {
+		if m := markerRe.FindString(decoded); m != "" {
+			return markerHashForm(m)
+		}
+		if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
+			return "[redacted]"
+		}
+	}
+	return token
+}
+
+func decodeHexToken(token string) (string, bool) {
+	if len(token) < 88 {
+		return "", false
+	}
+	for _, c := range token {
+		if !(('0' <= c && c <= '9') || ('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F')) {
+			return "", false
+		}
+	}
+	raw, err := hex.DecodeString(token[:len(token)/2*2])
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func decodeBase64Token(token string) (string, bool) {
+	core := strings.TrimRight(token, "=")
+	// A token cut mid-quantum still decodes its whole
+	// quanta, which is where a marker at its head shows.
+	if rem := len(core) % 4; rem == 1 {
+		core = core[:len(core)-1]
+	}
+	normalised := strings.NewReplacer("+", "-", "/", "_").Replace(core)
+	raw, err := base64.RawURLEncoding.DecodeString(normalised)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
 // Markdown renders entries as a Markdown summary: total,
-// valid and invalid counts, then one table row per entry
-// in the order given (Scan returns them sorted by Dir).
-// Cell text is escaped so titles or rules containing
-// pipes or newlines cannot break the table.
+// valid and invalid counts, then one table row per entry.
+// Rows are rendered in the canonical entry order (see
+// lessEntry) regardless of the order given, so the same
+// set of entries always serialises byte-identically;
+// duplicate entries are rendered, not deduplicated. An
+// entry claiming Valid while carrying problems counts as
+// invalid. Cell text is cleaned, redacted, bounded and
+// escaped so titles or rules containing secrets, pipes or
+// newlines cannot leak or break the table, and a
+// marker_sha256 that is not a hash never renders.
 func Markdown(entries []Entry) string {
+	rows := make([]Entry, len(entries))
+	copy(rows, entries)
+	for i := range rows {
+		rows[i].Problems = normaliseProblems(rows[i].Problems)
+		if len(rows[i].Problems) > 0 {
+			rows[i].Valid = false
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		return lessEntry(rows[i], rows[j])
+	})
+
 	valid := 0
-	for _, e := range entries {
+	for _, e := range rows {
 		if e.Valid {
 			valid++
 		}
@@ -198,30 +775,33 @@ func Markdown(entries []Entry) string {
 
 	var b strings.Builder
 	b.WriteString("# Evidence pack index\n\n")
-	fmt.Fprintf(&b, "- Total: %d\n", len(entries))
+	fmt.Fprintf(&b, "- Total: %d\n", len(rows))
 	fmt.Fprintf(&b, "- Valid: %d\n", valid)
-	fmt.Fprintf(&b, "- Invalid: %d\n", len(entries)-valid)
+	fmt.Fprintf(&b, "- Invalid: %d\n", len(rows)-valid)
 
-	if len(entries) == 0 {
+	if len(rows) == 0 {
 		b.WriteString("\nNo evidence packs found.\n")
 		return b.String()
 	}
 
 	b.WriteString("\n| Dir | Title | Severity | OWASP | CWE | Owner | Accessed as | Verdict | Rule | Marker SHA-256 | Valid | Problems |\n")
 	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
-	for _, e := range entries {
+	for _, e := range rows {
 		validCell := "no"
 		if e.Valid {
 			validCell = "yes"
 		}
-		cells := []string{
-			e.Dir, e.Title, e.Severity, e.OWASP, e.CWE,
-			e.Owner, e.AccessedAs, e.Verdict, e.Rule,
-			e.MarkerSHA256, validCell,
-			strings.Join(e.Problems, "; "),
+		markerCell := "-"
+		if isHash(e.MarkerSHA256) {
+			markerCell = e.MarkerSHA256
 		}
-		for i, c := range cells {
-			cells[i] = escapeCell(c)
+		cells := []string{
+			escapeCell(e.Dir), escapeCell(e.Title),
+			escapeCell(e.Severity), escapeCell(e.OWASP),
+			escapeCell(e.CWE), escapeCell(e.Owner),
+			escapeCell(e.AccessedAs), escapeCell(e.Verdict),
+			escapeCell(e.Rule), markerCell, validCell,
+			escapeCellCap(strings.Join(e.Problems, "; "), 4*maxFieldBytes),
 		}
 		fmt.Fprintf(&b, "| %s |\n", strings.Join(cells, " | "))
 	}
@@ -231,24 +811,20 @@ func Markdown(entries []Entry) string {
 // escapeCell makes arbitrary text safe for one Markdown
 // table cell; empty text renders as "-".
 func escapeCell(s string) string {
-	// Controls, tabs and bidi overrides never reach the
-	// table; HTML and link syntax in a title/rule is text,
-	// not markup, in the rendered index.
-	s = strings.Map(func(r rune) rune {
-		switch {
-		case r == '\t':
-			return ' '
-		case r < 0x20 || r == 0x7f ||
-			(r >= 0x202a && r <= 0x202e) ||
-			(r >= 0x2066 && r <= 0x2069):
-			return ' '
-		}
-		return r
-	}, s)
-	s = strings.TrimSpace(s)
+	return escapeCellCap(s, maxFieldBytes)
+}
+
+func escapeCellCap(s string, maxBytes int) string {
+	// Defence in depth for manually built entries: a raw
+	// canary marker or secret never reaches the rendered
+	// index, and controls, tabs and bidi overrides never
+	// reach the table.
+	s, _ = cleanField(s, maxBytes, true, false)
 	if s == "" {
 		return "-"
 	}
+	// HTML and link syntax in a title/rule is text, not
+	// markup, in the rendered index.
 	replacer := strings.NewReplacer(
 		"\\", "\\\\",
 		"&", "&amp;",

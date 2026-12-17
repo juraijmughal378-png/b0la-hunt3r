@@ -77,7 +77,6 @@ package deserial
 import (
 	"encoding/base64"
 	"fmt"
-	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -129,7 +128,7 @@ var (
 	// its /apply and /new forms, plus the expanded
 	// tag:yaml.org spelling. RE2 has no lookahead, so the
 	// following delimiter is consumed.
-	yamlTagRe = regexp.MustCompile(`(?:!!python/(?:object(?:/(?:apply|new))?|name|module)(?:$|[\s:\]\},])|!<tag:yaml\.org,2002:python/(?:object(?:/(?:apply|new))?|name|module)(?::[^>\s]+)?>)`)
+	yamlTagRe = regexp.MustCompile(`(?:!!python/(?:object(?:/(?:apply|new))?|name|module)(?:$|[\s:\]\},\"'])|!<tag:yaml\.org,2002:python/(?:object(?:/(?:apply|new))?|name|module)(?::[^>\s]+)?>)`)
 
 	// Pickle protocol 0 in raw text: only strong opcode
 	// prefixes (dict/list memo, GLOBAL of a module whose
@@ -211,7 +210,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(markers) == 0 {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		endpoint := endpointTemplate(ex.URL)
 		for _, marker := range markers {
 			key := method + "\x00" + endpoint + "\x00" + marker
@@ -225,7 +224,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = agg
 			}
 			agg.entry.Hits++
-			agg.identities[ex.IdentityLabel] = true
+			agg.identities[normalizeLabel(ex.IdentityLabel)] = true
 			agg.statuses[ex.Status] = true
 			if ex.Status >= 200 && ex.Status < 300 {
 				agg.served = true
@@ -501,9 +500,14 @@ func hasBase64Pickle(body string) bool {
 		// (data=<pickle>); the value after each '=' is a
 		// candidate token too.
 		candidates := []string{token}
-		for i := 0; i < len(token); i++ {
+		// Only the first few '=' splits are candidates: a
+		// form value sits after the first '=', and trying
+		// every suffix of a separator-stuffed token would
+		// make decoding quadratic (wave 51).
+		for i, splits := 0, 0; i < len(token) && splits < 3; i++ {
 			if token[i] == '=' && i+1 < len(token) {
 				candidates = append(candidates, token[i+1:])
+				splits++
 			}
 		}
 		for _, candidate := range candidates {
@@ -572,12 +576,16 @@ func isPickleOpcode(op byte) bool {
 // numeric and UUID segments folded to {id}. The query
 // string, fragment and any userinfo are stripped.
 func endpointTemplate(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(browserURLSpelling(rawURL))
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}
@@ -590,7 +598,7 @@ func endpointTemplate(rawURL string) string {
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
 		scheme := strings.ToLower(parsed.Scheme)
-		host := foldHost(scheme, parsed.Host)
+		host := canonicalHostPort(scheme, parsed.Host)
 		if scheme == "" {
 			// Protocol-relative: no scheme was recorded, so
 			// none is forged into the template.
@@ -618,21 +626,4 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
-}
-
-// foldHost lowercases a host and folds the spellings that name
-// the same authority: a trailing root dot and the scheme's
-// default port (with or without leading zeros).
-func foldHost(scheme, host string) string {
-	host = strings.ToLower(host)
-	if hostname, port, err := net.SplitHostPort(host); err == nil {
-		if code, err := strconv.Atoi(port); err == nil &&
-			(scheme == "https" && code == 443 || scheme == "http" && code == 80) {
-			host = hostname
-			if strings.Contains(host, ":") {
-				host = "[" + host + "]"
-			}
-		}
-	}
-	return strings.TrimSuffix(host, ".")
 }
