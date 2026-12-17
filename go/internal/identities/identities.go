@@ -42,9 +42,11 @@ package identities
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -54,6 +56,10 @@ import (
 // MinIdentities is the minimum number of identities cross-identity
 // testing requires.
 const MinIdentities = 2
+
+// maxIdentitiesFile bounds the config read: a real
+// identities file is a few hundred bytes.
+const maxIdentitiesFile = 1 << 20
 
 // IdentityConfigError is returned when an identities file is missing,
 // malformed or invalid (Python: IdentityConfigError).
@@ -74,9 +80,19 @@ func configError(format string, args ...any) *IdentityConfigError {
 // fewer than MinIdentities identities, reuses a label, or gives an
 // identity no auth material.
 func LoadIdentities(path string) ([]models.Identity, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, configError("Cannot read identities file %s: %v", path, err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxIdentitiesFile+1))
+	if err != nil {
+		return nil, configError("Cannot read identities file %s: %v", path, err)
+	}
+	if len(raw) > maxIdentitiesFile {
+		return nil, configError(
+			"Identities file %s is too large (over %d bytes); refusing to parse.",
+			path, maxIdentitiesFile)
 	}
 	var node yaml.Node
 	if err := yaml.Unmarshal(raw, &node); err != nil {
@@ -132,20 +148,26 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 	if label == "" {
 		return models.Identity{}, configError("%s has a missing or empty 'label'.", where)
 	}
-	if seenLabels[label] {
+	for _, r := range label {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return models.Identity{}, configError(
+				"%s label contains control or format characters; refusing a label that would look different in reports than it acts.", where)
+		}
+	}
+	if seenLabels[strings.ToLower(label)] {
 		return models.Identity{}, configError("Duplicate identity label '%s' in %s.", label, where)
 	}
-	seenLabels[label] = true
+	seenLabels[strings.ToLower(label)] = true
 
 	role, err := parseRole(m, where, label)
 	if err != nil {
 		return models.Identity{}, err
 	}
-	authHeaders, err := parseStrMap(m["auth_headers"], where+".auth_headers")
+	authHeaders, err := parseStrMap(m["auth_headers"], where+".auth_headers", true)
 	if err != nil {
 		return models.Identity{}, err
 	}
-	cookies, err := parseStrMap(m["cookies"], where+".cookies")
+	cookies, err := parseStrMap(m["cookies"], where+".cookies", false)
 	if err != nil {
 		return models.Identity{}, err
 	}
@@ -154,6 +176,9 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 			"Identity '%s' has no auth material: set non-empty 'auth_headers' and/or 'cookies'.",
 			label,
 		)
+	}
+	if err := checkTypoFields(m, where); err != nil {
+		return models.Identity{}, err
 	}
 	return models.Identity{Label: label, Role: role, AuthHeaders: authHeaders, Cookies: cookies}, nil
 }
@@ -210,7 +235,7 @@ func CheckFunctionRoles(admin, low models.Identity) error {
 
 // parseStrMap coerces a YAML mapping to map[string]string; absent
 // means empty.
-func parseStrMap(value any, where string) (map[string]string, error) {
+func parseStrMap(value any, where string, headers bool) (map[string]string, error) {
 	result := make(map[string]string)
 	if value == nil {
 		return result, nil
@@ -219,14 +244,32 @@ func parseStrMap(value any, where string) (map[string]string, error) {
 	if !ok {
 		return nil, configError("%s must be a mapping of name to value.", where)
 	}
+	seen := make(map[string]bool, len(m))
 	for key, val := range m {
 		ks, ok := key.(string)
 		if !ok || strings.TrimSpace(ks) == "" {
 			return nil, configError("%s contains an empty or non-string name.", where)
 		}
+		ks = strings.TrimSpace(ks)
+		if !validCredentialName(ks, headers) {
+			return nil, configError(
+				"%s contains an invalid %s name; refusing a name that could smuggle extra material.",
+				where, map[bool]string{true: "header", false: "cookie"}[headers])
+		}
+		if seen[strings.ToLower(ks)] {
+			return nil, configError(
+				"%s contains duplicate name '%s' in different cases; only one would ride, nondeterministically.",
+				where, ks)
+		}
+		seen[strings.ToLower(ks)] = true
 		vs, ok := val.(string)
 		if !ok || strings.TrimSpace(vs) == "" {
 			return nil, configError("%s['%s'] must be a non-empty string.", where, ks)
+		}
+		if strings.ContainsAny(vs, "\r\n\x00") {
+			return nil, configError(
+				"%s['%s'] contains characters that would smuggle extra %s; refusing.",
+				where, ks, map[bool]string{true: "headers", false: "cookies"}[headers])
 		}
 		result[ks] = vs
 	}
@@ -316,6 +359,10 @@ func (w *nodeWalker) walk(n *yaml.Node, depth int) (any, error) {
 			if err != nil {
 				return nil, err
 			}
+			if _, dup := m[k]; dup {
+				return nil, fmt.Errorf(
+					"duplicate YAML key %q; refusing to silently keep only the last value", k)
+			}
 			m[k] = v
 		}
 		return m, nil
@@ -340,4 +387,89 @@ func hashableYAMLKey(k any) bool {
 		return true
 	}
 	return false
+}
+
+// checkTypoFields refuses near-miss spellings of the
+// known entry fields: a typo'd 'rolee' would silently
+// disable the role enforcement the operator asked for,
+// while genuinely unknown fields (team:, notes:) stay
+// ignored as before.
+func checkTypoFields(m map[any]any, where string) error {
+	known := []string{"label", "role", "auth_headers", "cookies"}
+	for key := range m {
+		ks, ok := key.(string)
+		if !ok {
+			continue
+		}
+		lower := strings.ToLower(ks)
+		for _, k := range known {
+			if lower == k {
+				goto next
+			}
+		}
+		for _, k := range known {
+			if editDistance(lower, k) <= 1 ||
+				editDistance(strings.ReplaceAll(lower, "-", "_"), k) <= 1 ||
+				strings.TrimSuffix(lower, "s") == k ||
+				lower == k+"s" {
+				return configError(
+					"%s contains field '%s', which looks like a misspelling of '%s'; refusing to silently ignore it.",
+					where, ks, k)
+			}
+		}
+	next:
+	}
+	return nil
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			cur[j] = min3(cur[j-1]+1, prev[j]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(rb)]
+}
+
+func min3(a, b, c int) int {
+	if a < b {
+		if a < c {
+			return a
+		}
+		return c
+	}
+	if b < c {
+		return b
+	}
+	return c
+}
+
+// validCredentialName: header names are RFC 9110 tokens;
+// cookie names exclude separators and controls.
+func validCredentialName(name string, header bool) bool {
+	for _, r := range name {
+		if r <= ' ' || r >= 0x7f {
+			return false
+		}
+		if header {
+			if strings.ContainsRune(`()<>@,;:\"/[]?={}`, r) {
+				return false
+			}
+		} else if strings.ContainsRune(`()<>@,;:\"/[]?={}`, r) {
+			return false
+		}
+	}
+	return name != ""
 }

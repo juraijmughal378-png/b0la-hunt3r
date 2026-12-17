@@ -276,6 +276,55 @@ func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bo
 		if ref.Family == family && !urlHasID {
 			return true
 		}
+		if collectionBridge(family, ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectionBridge recognises the collection/list shape of
+// the same object (2026-12-17, closing the 2026-12-15
+// known gap): an object learned from a detail endpoint
+// (family api/things/{id}) whose ID appears as an element
+// identity in the parent collection response
+// (GET /api/things -> [{"id":42,...}], ref family
+// api/things#id), and the reverse — an object learned from
+// a list (family api/things) returned by the detail
+// endpoint (ref family api/things/{id}#id). Before this,
+// both classified inconclusive, so a list-endpoint leak of
+// a detail-learned private object was invisible to the
+// matrix.
+//
+// Conservative by construction: the ref family base must be
+// exactly the parent collection of the detail family (or
+// vice versa) — sibling collections reusing a bare ID never
+// bridge — and the ID must sit in an element-identity field
+// (id, or <envelope>.id for the usual list envelopes), so a
+// nested owner.id or a thing_id foreign key naming the same
+// number proves nothing.
+func collectionBridge(family string, ref models.ObjectRef) bool {
+	base, field, hasField := strings.Cut(ref.Family, "#")
+	if !hasField || !isElementIdentityField(field) {
+		return false
+	}
+	return base+"/{id}" == family || family+"/{id}" == base
+}
+
+// isElementIdentityField reports whether a body field path
+// names the identity of a collection element itself: a bare
+// "id", or "id" under one recognised list envelope key.
+func isElementIdentityField(field string) bool {
+	if field == "id" {
+		return true
+	}
+	envelope, leaf, ok := strings.Cut(field, ".")
+	if !ok || leaf != "id" {
+		return false
+	}
+	switch envelope {
+	case "items", "data", "results", "records", "entries", "list", "rows", "content":
+		return true
 	}
 	return false
 }
@@ -395,7 +444,12 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 		obj := candidates[0]
 		for _, candidate := range candidates {
 			family := ownership.EndpointFamily(candidate.SourceEndpoint, candidate.ObjectID)
-			if ref.Family == family || strings.HasPrefix(ref.Family, family+"#") {
+			// Exact family, per-field sub-family, or the
+			// collection/detail bridge: the candidate whose
+			// family actually explains this ref wins over
+			// a bare-ID namesake from another collection.
+			if ref.Family == family || strings.HasPrefix(ref.Family, family+"#") ||
+				collectionBridge(family, ref) {
 				obj = candidate
 				break
 			}
