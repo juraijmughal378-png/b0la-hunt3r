@@ -63,6 +63,14 @@ type Input struct {
 	// access (Gemini review 2026-12-14). Optional.
 	NegativeControl *replay.Result
 	Unauthenticated *replay.Result
+	// BaselineBodyCount is how many accessed-as baseline
+	// response bodies the oracle judged against (nil =
+	// caller did not record it). Zero is recorded in the
+	// pack as a caveat: without the accessed-as baseline
+	// the shared-object downgrade could not fire, so
+	// shared-by-design access was not ruled out by that
+	// control (crAPI community post, 2026-12-16).
+	BaselineBodyCount *int
 	// Write carries state-verification evidence for
 	// write/delete findings. Optional; when set, the
 	// Markdown gains pre/post state hashes, the write
@@ -340,6 +348,13 @@ func markdown(in Input, pack proofcontract.Pack) string {
 	if in.Unauthenticated != nil {
 		fmt.Fprintf(&b, "| Unauthenticated | %s %s | %d | no (not public) |\n",
 			mdText(in.Unauthenticated.Trace.Method), mdText(scrubEvidenceURL(in.Unauthenticated.Trace.URL)), in.Unauthenticated.Exchange.Status)
+	}
+	if in.BaselineBodyCount != nil {
+		if *in.BaselineBodyCount == 0 {
+			fmt.Fprintf(&b, "\n**Caveat: no accessed-as baseline bodies were judged against (0), so shared-by-design access was not ruled out by the baseline control. Record %s's own traffic (feeds/lists included) and re-run with --baseline-export before reporting.**\n", mdText(d.AccessedAs))
+		} else {
+			fmt.Fprintf(&b, "\nAccessed-as baseline bodies judged against: %d (shared-object downgrade armed).\n", *in.BaselineBodyCount)
+		}
 	}
 	b.WriteString("\n## Evidence (redacted)\n\n")
 	b.WriteString("| Role | Identity | Request | Status | Response SHA-256 |\n|---|---|---|---|---|\n")

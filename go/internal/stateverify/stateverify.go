@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -94,11 +95,50 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if in.Owner.Label == "" || in.As.Label == "" || in.Owner.Label == in.As.Label {
 		return Result{}, errors.New("stateverify: owner and accessed-as must be distinct named identities")
 	}
+	for _, label := range []string{in.Owner.Label, in.As.Label} {
+		if strings.TrimSpace(label) != label ||
+			strings.ContainsFunc(label, func(r rune) bool {
+				return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+			}) {
+			return Result{}, fmt.Errorf("stateverify: identity label %q is padded or carries control/format characters", label)
+		}
+	}
+	if sharedCredential(in.Owner, in.As) {
+		return Result{}, errors.New("stateverify: owner and accessed-as carry the same credential; writing as the owner would manufacture proof")
+	}
 	method := strings.ToUpper(strings.TrimSpace(in.Write.Method))
 	switch method {
 	case "PUT", "PATCH", "DELETE", "POST":
 	default:
 		return Result{}, fmt.Errorf("stateverify: write method %q is not a state-changing method", method)
+	}
+	// Snapshot legs must be reads: a destructive recorded
+	// "read" would destroy the canary as the owner
+	// before the write under test is even sent.
+	if rm := strings.ToUpper(strings.TrimSpace(in.Read.Method)); rm != "" && rm != "GET" {
+		return Result{}, fmt.Errorf("stateverify: snapshot read method %q is not GET; refusing a destructive snapshot leg", rm)
+	}
+	if in.Restore != nil {
+		switch strings.ToUpper(strings.TrimSpace(in.Restore.Method)) {
+		case "PUT", "PATCH", "DELETE", "POST":
+		default:
+			return Result{}, fmt.Errorf("stateverify: restore method %q is not state-changing; it cannot restore anything", in.Restore.Method)
+		}
+	}
+	// Recorded auth material must never ride along on
+	// any leg: identities supply auth, and a recorded
+	// owner credential on the write leg would
+	// manufacture proof.
+	legs := []models.Exchange{in.Read, in.Write}
+	if in.Restore != nil {
+		legs = append(legs, *in.Restore)
+	}
+	for _, leg := range legs {
+		for _, h := range leg.RequestHeaders {
+			if h.Present && authShaped(h.Name) {
+				return Result{}, fmt.Errorf("stateverify: recorded header %q carries auth material; identities supply auth, recorded requests must not", h.Name)
+			}
+		}
 	}
 
 	// Pre-state as owner. The read exchange is labelled
@@ -137,12 +177,18 @@ func Run(ctx context.Context, in Input) (Result, error) {
 
 	writeRes, err := in.Engine.Replay(ctx, relabel(in.Write, in.Owner.Label), in.As)
 	if err != nil {
-		return Result{}, fmt.Errorf("write replay: %w", err)
+		return Result{
+			Pre: pre, PreRead: preRead,
+			CleanupDetail: "CLEANUP UNKNOWN: write replay refused/failed; whether state changed is unknown, manual check required",
+		}, fmt.Errorf("write replay: %w", err)
 	}
 
 	postRead, err := in.Engine.Replay(ctx, relabel(in.Read, in.As.Label), in.Owner)
 	if err != nil {
-		return Result{}, fmt.Errorf("post-state snapshot: %w", err)
+		return Result{
+			Pre: pre, Write: writeRes, PreRead: preRead,
+			CleanupDetail: "CLEANUP UNKNOWN: post-state snapshot refused after the write was sent; state may be left altered, manual cleanup required",
+		}, fmt.Errorf("post-state snapshot: %w", err)
 	}
 	post := oracle.SnapshotFrom(postRead, in.Marker)
 
@@ -160,7 +206,15 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		Write: writeRes, PreRead: preRead, PostRead: postRead,
 	}
 
-	altered := decision.Verdict == oracle.Confirmed
+	// Altered means the object demonstrably changed or
+	// its post-state cannot be read — not only a
+	// CONFIRMED verdict. An inconclusive run over an
+	// altered/unreadable object must still restore (or
+	// report cleanup failure), never claim "unchanged".
+	altered := decision.Verdict == oracle.Confirmed ||
+		post.TransportErr != "" || post.Status >= 500 ||
+		!post.Exists || !post.MarkerPresent ||
+		post.ContentHash != pre.ContentHash
 	if altered && in.Restore != nil {
 		res.RestoreAttempted = true
 		restoreRes, rerr := in.Engine.Replay(ctx, relabel(*in.Restore, in.As.Label), in.Owner)
@@ -193,7 +247,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// is verified only when nothing is left behind
 	// (object gone). An altered-but-present object is a
 	// cleanup failure until the operator restores it.
-	if !post.Exists {
+	if !post.Exists && (post.Status == 404 || post.Status == 410) {
 		res.CleanupVerified = true
 		res.CleanupDetail = "canary object deleted by the write under test; nothing left behind (re-plant before any second run)"
 	} else {
@@ -210,4 +264,77 @@ func Run(ctx context.Context, in Input) (Result, error) {
 func relabel(ex models.Exchange, label string) models.Exchange {
 	ex.IdentityLabel = label
 	return ex
+}
+
+// authShaped matches credential-bearing header names by
+// whole segment (mirrors bfla): "author" stays ordinary
+// while x_api_key, x-password and x-credential count.
+func authShaped(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer":
+		return true
+	}
+	segments := strings.FieldsFunc(n, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
+	})
+	for i, seg := range segments {
+		switch seg {
+		case "token", "secret", "session", "auth", "apikey",
+			"password", "passwd", "credential", "credentials",
+			"cookie", "authorization", "bearer":
+			return true
+		case "api":
+			if i+1 < len(segments) && segments[i+1] == "key" {
+				return true
+			}
+		default:
+			if strings.HasPrefix(seg, "session") ||
+				strings.HasSuffix(seg, "token") ||
+				strings.Contains(seg, "apikey") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// credentialValues collects an identity's credential
+// values, normalised (trimmed, Bearer prefix stripped),
+// from auth-shaped headers and cookies.
+func credentialValues(id models.Identity) map[string]bool {
+	out := map[string]bool{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+			v = strings.TrimSpace(v[7:])
+		}
+		if v != "" {
+			out[v] = true
+		}
+	}
+	for name, value := range id.AuthHeaders {
+		if authShaped(name) {
+			add(value)
+		}
+	}
+	for _, value := range id.Cookies {
+		add(value)
+	}
+	return out
+}
+
+// sharedCredential reports whether both identities
+// present the same credential value under any
+// auth-shaped header or cookie name, in any Bearer
+// spelling: the accessed-as replay would really be
+// the owner, manufacturing proof.
+func sharedCredential(a, b models.Identity) bool {
+	bValues := credentialValues(b)
+	for v := range credentialValues(a) {
+		if bValues[v] {
+			return true
+		}
+	}
+	return false
 }

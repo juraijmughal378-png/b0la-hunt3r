@@ -212,11 +212,20 @@ func (e *Engine) Replay(ctx context.Context, recorded models.Exchange, as models
 }
 
 func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models.Identity, extraHeaders map[string]string) (Result, error) {
+	// Padding must not split one identity into two: a
+	// replay as " alice " of alice's own recording
+	// proves nothing and is refused like the exact
+	// spelling.
+	as.Label = normalizeLabel(as.Label)
+	recorded.IdentityLabel = normalizeLabel(recorded.IdentityLabel)
 	if as.Label == "" {
 		return Result{}, errors.New("replaying identity label is required")
 	}
 	if recorded.IdentityLabel != "" && recorded.IdentityLabel == as.Label {
 		return Result{}, fmt.Errorf("%w: %q", ErrSameIdentity, as.Label)
+	}
+	if err := validateIdentityMaterial(as); err != nil {
+		return Result{}, err
 	}
 	method := strings.ToUpper(strings.TrimSpace(recorded.Method))
 	if method == "" {
@@ -245,7 +254,8 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	// into the replay; allowlisted non-auth values such
 	// as Content-Type are carried over.
 	for _, h := range recorded.RequestHeaders {
-		if h.Present && h.Value != "" && !authShaped(h.Name) && !replayUnsafeHeader(h.Name) {
+		if h.Present && h.Value != "" && !authShaped(h.Name) && !replayUnsafeHeader(h.Name) &&
+			validHeaderName(h.Name) && !strings.ContainsAny(h.Value, "\r\n\x00") {
 			req.Header.Set(h.Name, h.Value)
 		}
 	}
@@ -273,9 +283,16 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		return res, nil
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
-		res.TransportErr = err.Error()
+		res.TransportErr = scrubErr(err, recorded.URL)
+	} else if len(respBody) > MaxResponseBytes {
+		// A silently truncated body could be judged as
+		// a complete representation. Report it as a
+		// transport error (oracle: inconclusive) and
+		// keep only the capped prefix for context.
+		respBody = respBody[:MaxResponseBytes]
+		res.TransportErr = fmt.Sprintf("response body exceeds %d bytes; refusing to judge a truncated capture", MaxResponseBytes)
 	}
 	res.Exchange = models.Exchange{
 		IdentityLabel:   as.Label,
@@ -314,10 +331,42 @@ func (e *Engine) throttle() {
 // by whole name segment (split on '-'/'_') so
 // X-Credential, X-Signature and X-Api_Key count while
 // ordinary names stay carryable.
+// nameWords splits a header/parameter name into words on
+// separators and camelCase transitions, lower-cased with
+// trailing digits dropped, so AuthToken, sessionId and
+// cookie2 judge like auth-token / session-id / cookie.
+func nameWords(name string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.TrimRight(string(cur), "0123456789"))
+			cur = nil
+		}
+	}
+	prevLower := false
+	for _, r := range name {
+		switch {
+		case r == '-' || r == '_' || r == '.':
+			flush()
+			prevLower = false
+		case r >= 'A' && r <= 'Z':
+			if prevLower {
+				flush()
+			}
+			cur = append(cur, r-'A'+'a')
+			prevLower = false
+		default:
+			cur = append(cur, r)
+			prevLower = r >= 'a' && r <= 'z'
+		}
+	}
+	flush()
+	return words
+}
+
 func authShaped(name string) bool {
-	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
-		return r == '-' || r == '_'
-	})
+	words := nameWords(name)
 	for _, w := range words {
 		switch w {
 		case "authorization", "cookie", "token", "secret",
@@ -330,15 +379,15 @@ func authShaped(name string) bool {
 	joined := strings.Join(words, "")
 	return strings.Contains(joined, "apikey") ||
 		strings.Contains(joined, "accesstoken") ||
-		strings.Contains(joined, "refreshtoken")
+		strings.Contains(joined, "refreshtoken") ||
+		strings.Contains(joined, "authtoken") ||
+		strings.Contains(joined, "sessionid")
 }
 
 // sensitiveParam reports whether a query/matrix
 // parameter name names credential material.
 func sensitiveParam(name string) bool {
-	for _, w := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
-		return r == '-' || r == '_' || r == '.'
-	}) {
+	for _, w := range nameWords(name) {
 		switch w {
 		case "token", "auth", "password", "passwd", "secret",
 			"session", "cookie", "credential", "credentials",
@@ -347,7 +396,13 @@ func sensitiveParam(name string) bool {
 			return true
 		}
 	}
-	return false
+	joined := strings.Join(nameWords(name), "")
+	return strings.Contains(joined, "apikey") ||
+		strings.Contains(joined, "accesstoken") ||
+		strings.Contains(joined, "refreshtoken") ||
+		strings.Contains(joined, "authtoken") ||
+		strings.Contains(joined, "sessionid") ||
+		strings.Contains(joined, "clientsecret")
 }
 
 // scrubTraceURL makes a recorded URL safe for the trace:
@@ -394,7 +449,14 @@ func scrubTraceURL(raw string) string {
 // scrubErr renders a transport error without the raw
 // recorded URL (which may carry credential query values).
 func scrubErr(err error, recordedURL string) string {
-	return strings.ReplaceAll(err.Error(), recordedURL, scrubTraceURL(recordedURL))
+	msg := strings.ReplaceAll(err.Error(), recordedURL, scrubTraceURL(recordedURL))
+	if i := strings.IndexByte(recordedURL, '#'); i >= 0 {
+		// The transport error carries the URL without
+		// its fragment, so the exact-match replace
+		// above can miss.
+		msg = strings.ReplaceAll(msg, recordedURL[:i], scrubTraceURL(recordedURL))
+	}
+	return MaskCanaries(msg)
 }
 
 // allowlistedResponseHeaders captures only the response
@@ -428,7 +490,14 @@ func replayUnsafeHeader(name string) bool {
 		// honouring it; Range/If-Range would fetch a
 		// partial representation the oracle misreads.
 		"x-http-method-override", "x-method-override",
-		"x-original-method", "range", "if-range",
+		"x-original-method", "x-http-method", "x-method",
+		"range", "if-range",
+		// Routing/identity spoofing headers from the
+		// owner's recording must not steer B's replay
+		// or attribute it to A.
+		"x-original-url", "x-rewrite-url", "x-forwarded-for",
+		"x-forwarded-host", "x-forwarded-proto", "forwarded",
+		"origin", "referer",
 		"host", "content-length", "transfer-encoding":
 		return true
 	}
@@ -456,7 +525,7 @@ func maskedHeaders(h http.Header) map[string]string {
 		if authShaped(name) {
 			out[name] = "<redacted>"
 		} else {
-			out[name] = strings.Join(values, ", ")
+			out[name] = MaskCanaries(strings.Join(values, ", "))
 		}
 	}
 	return out
@@ -479,4 +548,58 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// normalizeLabel folds an identity label to its first
+// field, dropping format characters (sibling pattern).
+func normalizeLabel(label string) string {
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, fields[0])
+}
+
+// validHeaderName reports whether name is an RFC 9110
+// token.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9') ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// validateIdentityMaterial refuses auth headers/cookies
+// that cannot go on the wire safely (CRLF injection, a
+// cookie value that would smuggle a second cookie),
+// before any traffic. Errors name the field only, never
+// the value.
+func validateIdentityMaterial(as models.Identity) error {
+	for name, value := range as.AuthHeaders {
+		if !validHeaderName(name) || strings.ContainsAny(value, "\r\n\x00") {
+			return fmt.Errorf("identity auth header %q is not safe to send", name)
+		}
+	}
+	for name, value := range as.Cookies {
+		if name == "" || strings.ContainsAny(name, "=; \t\r\n\x00") ||
+			strings.ContainsAny(value, ";\r\n\x00") {
+			return fmt.Errorf("identity cookie %q is not safe to send", name)
+		}
+	}
+	return nil
 }

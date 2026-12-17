@@ -97,3 +97,42 @@ func TestBuildRefusesNonReportable(t *testing.T) {
 		t.Fatal("pack without canary hash must be refused")
 	}
 }
+
+// TestBaselineBodyCountCaveat (2026-12-17): a pack built
+// with zero accessed-as baseline bodies must carry the
+// shared-access caveat; a positive count records that
+// the downgrade was armed; an unrecorded count (nil)
+// adds neither line, keeping older packs byte-stable.
+func TestBaselineBodyCountCaveat(t *testing.T) {
+	zero := 0
+	in, _ := confirmedInput(t)
+	in.BaselineBodyCount = &zero
+	pack, err := Build(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pack.Markdown, "Caveat: no accessed-as baseline bodies") ||
+		!strings.Contains(pack.Markdown, "--baseline-export") {
+		t.Fatalf("zero-baseline pack missing caveat:\n%s", pack.Markdown)
+	}
+
+	three := 3
+	in.BaselineBodyCount = &three
+	pack, err = Build(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pack.Markdown, "baseline bodies judged against: 3") ||
+		strings.Contains(pack.Markdown, "Caveat: no accessed-as") {
+		t.Fatalf("positive-baseline pack wrong:\n%s", pack.Markdown)
+	}
+
+	in.BaselineBodyCount = nil
+	pack, err = Build(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(pack.Markdown, "baseline bodies") {
+		t.Fatalf("unrecorded baseline must add no line:\n%s", pack.Markdown)
+	}
+}
