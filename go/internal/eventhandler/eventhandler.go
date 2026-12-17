@@ -16,7 +16,9 @@
 // Verdicts:
 //   - eventhandler_dangerous_handler (loud): inline
 //     handler whose body calls eval(), document.write()
-//     or assigns/navigates location.
+//     or assigns/navigates location to a script-scheme
+//     or dynamic target. Ordinary navigation to a plain
+//     literal (location.href='/home') is not dangerous.
 //   - eventhandler_inline_handlers (quiet): ordinary
 //     inline handlers, inventoried by kind — the CSP
 //     'unsafe-inline' debt. A page with no inline
@@ -25,8 +27,11 @@
 // Handler-name and sink categories are recorded; handler
 // bodies never are. Only known event names count, so
 // lookalike attributes (once=, data-onclick=) are not
-// handlers. Signals, not findings: a first-party handler
-// may legitimately navigate or evaluate its own code.
+// handlers, and handler-shaped text in comments,
+// raw-text/template content or another attribute's
+// value is inert. Signals, not findings: a first-party
+// handler may legitimately navigate or evaluate its
+// own code.
 package eventhandler
 
 import (
@@ -46,49 +51,6 @@ const (
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var (
-	svgBlockRe = regexp.MustCompile(`(?is)<svg\b.*?</svg\s*>`)
-	tagRe      = regexp.MustCompile(`(?is)<[a-z][^>]*>`)
-	// The attribute name must start the attribute (after
-	// whitespace), so data-onclick is not a handler.
-	handlerRe = regexp.MustCompile(
-		`(?is)\s(on[a-z]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	evalRe     = regexp.MustCompile(`(?i)\beval\s*\(`)
-	docWriteRe = regexp.MustCompile(`(?i)\bdocument\s*\.\s*write(?:ln)?\s*\(`)
-	locationRe = regexp.MustCompile(
-		`(?i)(?:\bwindow\s*\.\s*|\bdocument\s*\.\s*)?\blocation(?:\s*\.\s*href)?\s*=(?:[^=]|$)` +
-			`|\blocation\s*\.\s*(?:assign|replace)\s*\(`)
-)
-
-// knownEvents is the set of real HTML event-handler
-// attribute names this inventory recognises; anything
-// else starting with "on" is some other attribute.
-var knownEvents = map[string]bool{
-	"onabort": true, "onanimationend": true, "onbeforeunload": true,
-	"onblur": true, "oncanplay": true, "onchange": true,
-	"onclick": true, "oncontextmenu": true, "oncopy": true,
-	"oncut": true, "ondblclick": true, "ondrag": true,
-	"ondragend": true, "ondragenter": true, "ondragleave": true,
-	"ondragover": true, "ondragstart": true, "ondrop": true,
-	"onended": true, "onerror": true, "onfocus": true,
-	"onhashchange": true, "oninput": true, "oninvalid": true,
-	"onkeydown": true, "onkeypress": true, "onkeyup": true,
-	"onload": true, "onloadeddata": true, "onmessage": true,
-	"onmousedown": true, "onmouseenter": true, "onmouseleave": true,
-	"onmousemove": true, "onmouseout": true, "onmouseover": true,
-	"onmouseup": true, "onoffline": true, "ononline": true,
-	"onpaste": true, "onpause": true, "onplay": true,
-	"onpointerdown": true, "onpointerenter": true,
-	"onpointerleave": true, "onpointermove": true,
-	"onpointerout": true, "onpointerover": true,
-	"onpointerup": true, "onpopstate": true, "onreset": true,
-	"onresize": true, "onscroll": true, "onsearch": true,
-	"onselect": true, "onshow": true, "onstorage": true,
-	"onsubmit": true, "ontoggle": true, "ontouchend": true,
-	"ontouchmove": true, "ontouchstart": true,
-	"ontransitionend": true, "onunload": true, "onwheel": true,
-}
 
 // Entry is one aggregated eventhandler signal. Shapes
 // carries "onclick:inline"/"onsubmit:dangerous:eval"
@@ -128,7 +90,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -141,7 +103,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -156,31 +118,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), " on") {
+		// Keyword prefilter: a handler attribute name
+		// always contains "on".
+		if !strings.Contains(strings.ToLower(body), "on") {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-
-		// Inline SVG handlers belong to svgguard.
-		body = svgBlockRe.ReplaceAllString(body, " ")
-		for _, tag := range tagRe.FindAllString(body, -1) {
-			for _, m := range handlerRe.FindAllStringSubmatch(tag, -1) {
-				name := strings.ToLower(m[1])
-				if !knownEvents[name] {
-					continue
-				}
-				handlerBody := firstGroup(m[2:5])
-				if sink := dangerousSink(handlerBody); sink != "" {
-					add(ex, template, VerdictDangerousHandler, true,
-						name+":dangerous:"+sink)
-				} else {
-					add(ex, template, VerdictInlineHandlers, false,
-						name+":inline")
-				}
+		for _, h := range scanHandlers(body) {
+			if sink := dangerousSink(h.body); sink != "" {
+				add(ex, template, VerdictDangerousHandler, true,
+					h.name+":dangerous:"+sink)
+			} else {
+				add(ex, template, VerdictInlineHandlers, false,
+					h.name+":inline")
 			}
 		}
 	}
@@ -207,42 +161,400 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+type handler struct {
+	name string
+	body string
+}
+
+// scanHandlers returns the real inline handlers in an
+// HTML body: known event attributes on opening tags,
+// first duplicate wins, values entity-decoded.
+// Handler-shaped text in comments, bogus comments,
+// script/raw-text/RCDATA/template/noscript content,
+// another attribute's value, or inline SVG (svgguard's
+// surface, including an unclosed <svg>) is inert. An
+// inert element's or script element's own handler is
+// real and counts.
+func scanHandlers(body string) []handler {
+	lower := strings.ToLower(body)
+	var out []handler
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			continue
+		}
+		if i+2 < len(body) && body[i+1] == '/' &&
+			!isASCIIAlnum(body[i+2]) && body[i+2] != '>' {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			continue
+		}
+		k := i + 1
+		if k < len(body) && body[k] == '/' {
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		name := lower[start:k]
+		end := tagEnd(body, k)
+		if end >= len(body) {
+			break
+		}
+		opening := body[i+1] != '/'
+		attrsText := body[k:end]
+		i = end + 1
+		if !opening {
+			continue
+		}
+		if name == "svg" {
+			if !isSelfClosing(attrsText) {
+				i = skipSVG(body, lower, i)
+			}
+			continue
+		}
+		attrs := parseAttrs(attrsText)
+		// Deterministic handler order within a tag.
+		names := make([]string, 0, len(attrs))
+		for attr := range attrs {
+			if isEventHandlerAttr(attr) {
+				names = append(names, attr)
+			}
+		}
+		sort.Strings(names)
+		for _, attr := range names {
+			out = append(out, handler{name: attr, body: attrs[attr]})
+		}
+		switch {
+		case name == "script":
+			close := scriptClose(lower, i)
+			if close < 0 {
+				i = len(body)
+			} else {
+				gt := strings.IndexByte(body[close:], '>')
+				if gt < 0 {
+					i = len(body)
+				} else {
+					i = close + gt + 1
+				}
+			}
+		case isInertContent(name):
+			i = skipInertContent(body, lower, i, name)
+		}
+	}
+	return out
+}
+
+// tagEnd returns the index of the > ending a tag whose
+// attribute text starts at k, quote-aware.
+func tagEnd(body string, k int) int {
+	var quote byte
+	for end := k; end < len(body); end++ {
+		c := body[end]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '>' {
+			return end
+		}
+	}
+	return len(body)
+}
+
+// isSelfClosing reports whether a foreign-content tag's
+// attribute text ends in a self-closing slash (one
+// glued to an unquoted value, width=10/, is value text
+// in HTML, not a self-closing flag).
+func isSelfClosing(attrsText string) bool {
+	trimmed := strings.TrimRight(attrsText, " \t\n\f\r")
+	if !strings.HasSuffix(trimmed, "/") {
+		return false
+	}
+	if len(trimmed) == 1 {
+		return true
+	}
+	prev := trimmed[len(trimmed)-2]
+	return prev == ' ' || prev == '\t' || prev == '\n' ||
+		prev == '"' || prev == '\''
+}
+
+// skipSVG returns the index just past the matching
+// </svg> for content starting at i, nested <svg>
+// counted; an unclosed svg runs to EOF.
+func skipSVG(body, lower string, i int) int {
+	depth := 1
+	for i < len(body) {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return len(body)
+		}
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				return len(body)
+			}
+			i += 4 + end + 3
+			continue
+		}
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		name := lower[start:k]
+		end := tagEnd(body, k)
+		if end >= len(body) {
+			return len(body)
+		}
+		if name == "svg" {
+			if closing {
+				depth--
+				if depth == 0 {
+					return end + 1
+				}
+			} else if !isSelfClosing(body[k:end]) {
+				depth++
+			}
+		}
+		i = end + 1
+	}
+	return i
+}
+
+// Dangerous-sink patterns, matched on the lexed handler
+// body: comments, strings, template text and regex
+// literals are inert, bracket/optional-chain/concat
+// member access is normalised to dot form, and
+// unicode-escaped identifiers are decoded. Matching is
+// case-sensitive — JavaScript is: EVAL() and
+// DOCUMENT.WRITE() are ordinary calls, not sinks.
+const sinkQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+
+var (
+	evalRe = regexp.MustCompile(sinkQualifier +
+		`eval\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	indirectEvalRe = regexp.MustCompile(
+		`\(\s*(?:0\s*,\s*)?` + sinkQualifier + `eval\s*\)\s*\(`)
+	docWriteRe = regexp.MustCompile(sinkQualifier +
+		`document\s*\.\s*(?:write|writeln)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	locationAssignRe = regexp.MustCompile(
+		`(?:(?:window|globalThis|self|top|parent|document)\s*\.\s*)?` +
+			`location(?:\s*\.\s*href)?\s*(\+?=)`)
+	locationCallRe = regexp.MustCompile(
+		`(?:(?:window|globalThis|self|top|parent|document)\s*\.\s*)?` +
+			`location\s*\.\s*(?:assign|replace)\s*\(`)
+	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
+)
+
 // dangerousSink classifies a handler body by the first
 // dangerous sink it reaches, or "" for an ordinary
 // handler. The body itself is never recorded.
 func dangerousSink(body string) string {
-	switch {
-	case evalRe.MatchString(body):
-		return "eval"
-	case docWriteRe.MatchString(body):
-		return "document-write"
-	case locationRe.MatchString(body) &&
-		(strings.Contains(strings.ToLower(body), "javascript:") ||
-			strings.Contains(strings.ToLower(body), "data:") ||
-			(!strings.Contains(body, "'") && !strings.Contains(body, "\""))):
-		// Ordinary navigation handlers
-		// (location.href='/home') are not dangerous
-		// (audit 2026-12-14); script-scheme or dynamic
-		// targets are.
-		return "location"
-	default:
-		return ""
+	code, literals := lexJS(body)
+	for _, m := range evalRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			return "eval"
+		}
 	}
-}
-
-func firstGroup(groups []string) string {
-	for _, g := range groups {
-		if g != "" {
-			return g
+	for _, m := range indirectEvalRe.FindAllStringIndex(code, -1) {
+		if m[0] == 0 || !isIdentByte(code[m[0]-1]) &&
+			code[m[0]-1] != '.' && code[m[0]-1] != ')' &&
+			code[m[0]-1] != ']' {
+			return "eval"
+		}
+	}
+	for _, m := range docWriteRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			return "document-write"
+		}
+	}
+	for _, m := range locationAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		rest := code[m[1]:]
+		if strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, ">") {
+			continue // ==, === or =>, not assignment
+		}
+		if dangerousTarget(rest, literals, code[m[2]:m[3]] == "+=") {
+			return "location"
+		}
+	}
+	for _, m := range locationCallRe.FindAllStringIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		if dangerousTarget(code[m[1]:], literals, false) {
+			return "location"
 		}
 	}
 	return ""
 }
 
+// dangerousTarget reports whether a location assignment
+// RHS / assign() argument is dangerous: a script-scheme
+// literal, or anything dynamic (identifier, call,
+// concatenation, interpolated template). A plain literal
+// navigation target is ordinary (audit 2026-12-14); a
+// plain literal appended with += is too.
+func dangerousTarget(rest string, literals []string, appendOp bool) bool {
+	rest = strings.TrimSpace(rest)
+	m := placeholderRe.FindStringSubmatchIndex(rest)
+	if m == nil {
+		return true // dynamic target
+	}
+	value := literalValue(literals, rest[m[2]:m[3]])
+	after := strings.TrimSpace(rest[m[1]:])
+	if after == "" || strings.HasPrefix(after, ";") ||
+		strings.HasPrefix(after, ")") ||
+		strings.HasPrefix(after, ",") ||
+		strings.HasPrefix(after, "}") {
+		// Single literal target.
+		return !appendOp && isScriptScheme(value)
+	}
+	// Concatenation or other expression built on a
+	// literal: dynamic, and a script-scheme head is
+	// dangerous however it continues.
+	return true
+}
+
+// isScriptScheme reports whether a literal target is a
+// javascript:/data: URL, with the tab/newline stripping
+// and leading-space trimming browsers apply to schemes.
+func isScriptScheme(value string) bool {
+	value = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, value)
+	value = strings.TrimLeft(value, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+	lower := strings.ToLower(value)
+	return strings.HasPrefix(lower, "javascript:") ||
+		strings.HasPrefix(lower, "data:")
+}
+
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' ||
+		c >= '0' && c <= '9' ||
+		c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z'
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// normalizeLabel trims an identity label and drops
+// control characters, so padded spellings of one
+// identity aggregate together and a label cannot
+// inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 // templateOf collapses ID-like path segments so the same
-// page groups together; matrix parameters are dropped.
+// page groups together; matrix parameters are dropped
+// and control characters never reach the template.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -254,6 +566,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

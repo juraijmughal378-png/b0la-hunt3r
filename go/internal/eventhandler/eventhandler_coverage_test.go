@@ -94,9 +94,12 @@ func TestCoverageQuotingAndCaseVariants(t *testing.T) {
 }
 
 func TestCoverageDangerousSinkDirect(t *testing.T) {
+	// Wave 35 pin change: "EVAL (x)" was "eval"; JavaScript
+	// is case-sensitive, so EVAL is an ordinary call and
+	// must stay quiet.
 	cases := map[string]string{
 		"eval(x)":                    "eval",
-		"EVAL (x)":                   "eval",
+		"EVAL (x)":                   "",
 		"document.write(x)":          "document-write",
 		"document.writeln(x)":        "document-write",
 		"location = x":               "location",
@@ -213,9 +216,5 @@ func TestCoverageDetailVariants(t *testing.T) {
 	if d := (Entry{}).Detail(); !strings.Contains(d, "unsafe-inline") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
-	}
-	if firstGroup([]string{"", ""}) != "" ||
-		firstGroup([]string{"", "x"}) != "x" {
-		t.Fatalf("firstGroup edge mismatch")
 	}
 }

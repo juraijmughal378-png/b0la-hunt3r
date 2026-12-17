@@ -93,7 +93,7 @@ func ParseArgs(argv []string) (Args, error) {
 			args.SpecPath = argv[i]
 		case strings.HasPrefix(arg, "--spec="):
 			path := strings.TrimPrefix(arg, "--spec=")
-			if path == "" {
+			if strings.TrimSpace(path) == "" {
 				return Args{}, errors.New("--spec needs a value")
 			}
 			args.SpecPath = path
@@ -102,7 +102,7 @@ func ParseArgs(argv []string) (Args, error) {
 			// carry a secret value, and errors get logged.
 			return Args{}, errors.New("unknown flag (want --iterations or --spec)")
 		default:
-			if arg == "" {
+			if strings.TrimSpace(arg) == "" {
 				return Args{}, errors.New("export file name is empty")
 			}
 			args.Exports = append(args.Exports, arg)
@@ -120,7 +120,7 @@ func ParseArgs(argv []string) (Args, error) {
 // flag. A spec file genuinely named like a flag can still
 // be given as --spec=<path>.
 func checkSpecPath(path string) error {
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return errors.New("--spec needs a value")
 	}
 	if strings.HasPrefix(path, "-") {
@@ -175,11 +175,23 @@ func (r Result) PerExchangeMs() float64 {
 // Text renders the result as the CLI prints it. Every line
 // except the three timing lines is deterministic.
 func (r Result) Text() string {
+	// A hand-built Result can carry impossible counts;
+	// render the clamped shape Run would have produced.
+	clamp := func(n int) int {
+		if n < 0 {
+			return 0
+		}
+		return n
+	}
+	signals, loud := clamp(r.Signals), clamp(r.Loud)
+	if loud > signals {
+		loud = signals
+	}
 	var b strings.Builder
 	b.WriteString("Signals roll-up benchmark (offline, recorded traffic only)\n")
-	fmt.Fprintf(&b, "  iterations: %d\n", r.Iterations)
-	fmt.Fprintf(&b, "  exchanges per iteration: %d\n", r.Exchanges)
-	fmt.Fprintf(&b, "  signals per iteration: %d (%d loud)\n", r.Signals, r.Loud)
+	fmt.Fprintf(&b, "  iterations: %d\n", clamp(r.Iterations))
+	fmt.Fprintf(&b, "  exchanges per iteration: %d\n", clamp(r.Exchanges))
+	fmt.Fprintf(&b, "  signals per iteration: %d (%d loud)\n", signals, loud)
 	total := r.Total
 	if total < 0 {
 		total = 0

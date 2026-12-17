@@ -190,8 +190,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				en.FaultCategories = append(en.FaultCategories, c)
 			}
 		}
-		if !contains(en.Identities, e.IdentityLabel) {
-			en.Identities = append(en.Identities, e.IdentityLabel)
+		if label := normalizeLabel(e.IdentityLabel); !contains(en.Identities, label) {
+			en.Identities = append(en.Identities, label)
 		}
 		if !containsInt(en.Statuses, e.Status) {
 			en.Statuses = append(en.Statuses, e.Status)
@@ -199,7 +199,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, e := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(e.Method))
+		method := normalizeMethod(e.Method)
 		template := templateOf(e.URL)
 		served := e.Status >= 200 && e.Status <= 299
 
@@ -215,13 +215,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// 2xx. A ?wsdl request answered without one is not
 		// flagged, and a WSDL body counts even without the
 		// query key (e.g. a .wsdl path).
-		if served && wsdlShaped(e.ResponseBody) {
+		if served && !jsonContentType(e.ResponseHeaders) && wsdlShaped(e.ResponseBody) {
 			add(template, method, VerdictWSDLServed, "", nil, e)
 		}
 
 		// Fault detail: judged on the fault shape itself,
 		// any status (SOAP faults commonly ride a 500).
-		if cats := faultCategories(e.ResponseBody); len(cats) > 0 {
+		if cats := faultCategories(e.ResponseBody); len(cats) > 0 && !jsonContentType(e.ResponseHeaders) {
 			add(template, method, VerdictFaultDetail, req.operation, cats, e)
 		}
 
@@ -358,12 +358,37 @@ func responseOperation(operation string) string {
 // the recorder value allowlist, so this is judgeable on
 // real recordings; an absent/redacted value is false.
 func soapContentType(headers []models.HeaderRecord) bool {
-	value, ok := models.HeaderValue(headers, "content-type")
-	if !ok {
-		return false
+	for _, media := range contentTypeEssences(headers) {
+		if media == "application/soap+xml" || media == "text/xml" {
+			return true
+		}
 	}
-	media := strings.ToLower(strings.TrimSpace(strings.SplitN(value, ";", 2)[0]))
-	return media == "application/soap+xml" || media == "text/xml"
+	return false
+}
+
+// jsonContentType reports whether any recorded content-type
+// is a JSON media type: WSDL/Fault markup quoted inside a
+// JSON body is data, not a served SOAP document.
+func jsonContentType(headers []models.HeaderRecord) bool {
+	for _, media := range contentTypeEssences(headers) {
+		if media == "application/json" || strings.HasSuffix(media, "+json") {
+			return true
+		}
+	}
+	return false
+}
+
+// contentTypeEssences returns the lower-cased media essence
+// of every recorded content-type header (duplicates judged,
+// not just the first).
+func contentTypeEssences(headers []models.HeaderRecord) []string {
+	var out []string
+	for _, h := range headers {
+		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), "content-type") && h.Value != "" {
+			out = append(out, strings.ToLower(strings.TrimSpace(strings.SplitN(h.Value, ";", 2)[0])))
+		}
+	}
+	return out
 }
 
 // recordedAction returns the recorded SOAP action value:
@@ -412,6 +437,9 @@ func actionNamesOtherOperation(action, operation string) bool {
 		name = name[i+1:]
 	}
 	name = strings.Trim(strings.TrimSpace(name), `"'`)
+	if i := strings.Index(name, ";"); i >= 0 {
+		name = name[:i]
+	}
 	if unescaped, err := url.PathUnescape(name); err == nil {
 		name = unescaped
 	}
@@ -424,12 +452,20 @@ func actionNamesOtherOperation(action, operation string) bool {
 // hasWSDLQuery reports whether the URL query carries a
 // wsdl key (any value, including the bare ?wsdl form).
 func hasWSDLQuery(rawURL string) bool {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(browserURLSpelling(rawURL))
 	if err != nil {
 		return false
 	}
-	for name := range parsed.Query() {
-		if strings.EqualFold(name, "wsdl") {
+	// url.Values drops semicolon-separated pairs; stacks
+	// that split on ';' still see the wsdl key.
+	for _, pair := range strings.FieldsFunc(parsed.RawQuery, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, _, _ := strings.Cut(pair, "=")
+		if unescaped, err := url.QueryUnescape(name); err == nil {
+			name = unescaped
+		}
+		if strings.EqualFold(strings.TrimSpace(name), "wsdl") {
 			return true
 		}
 	}
@@ -441,12 +477,13 @@ func hasWSDLQuery(rawURL string) bool {
 // covers every object of a service endpoint. Scheme,
 // host, query and userinfo are dropped.
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(browserURLSpelling(rawURL))
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}

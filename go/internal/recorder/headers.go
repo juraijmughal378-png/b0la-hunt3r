@@ -181,7 +181,7 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 		if h.Value != "" && valueAllowlist[name] && !valuePoisoned[name] {
 			v := strings.TrimSpace(h.Value)
 			switch {
-			case len(v) > maxHeaderValueBytes || strings.ContainsAny(v, "\r\n\x00"):
+			case len(v) > maxHeaderValueBytes || hasControlChar(v):
 				// An unstoreable part poisons the join: a
 				// later part alone would read as the whole
 				// policy.
@@ -422,4 +422,18 @@ func harHeaders(v any) []models.HeaderRecord {
 		raw = append(raw, rec)
 	}
 	return SanitizeHeaders(raw)
+}
+
+// hasControlChar reports whether v carries a control
+// character other than tab (ESC/DEL included): such a
+// value printed into a report could drive a terminal,
+// so it is dropped to presence-only like an over-long
+// value.
+func hasControlChar(v string) bool {
+	for i := 0; i < len(v); i++ {
+		if (v[i] < 0x20 && v[i] != '\t') || v[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }

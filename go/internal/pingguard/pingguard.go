@@ -34,10 +34,13 @@ package pingguard
 import (
 	"fmt"
 	"html"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -52,8 +55,6 @@ const (
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var linkRe = regexp.MustCompile(`(?is)<(?:a|area)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 
 // Entry is one aggregated pingguard signal. Shapes
 // carries target relation classes only — never URLs.
@@ -104,7 +105,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -117,7 +118,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -132,18 +133,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "ping") {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 
-		for _, tag := range linkRe.FindAllString(body, -1) {
-			ping, ok := parseAttrs(tag)["ping"]
+		for _, attrs := range linkAttrs(body) {
+			ping, ok := attrs["ping"]
 			if !ok {
 				continue
 			}
@@ -192,7 +192,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // multi-target counting (never recorded); "" for bad
 // schemes and unparseable targets.
 func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape, origin string) {
-	ref, err := url.Parse(normalizeRef(raw))
+	ref, err := parsePage(normalizeRef(raw))
 	if err != nil {
 		return VerdictPingBadScheme, true, "target:unparseable", ""
 	}
@@ -203,14 +203,18 @@ func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape
 	// Normalised origin for multi-target counting: host
 	// case and default ports do not make a new origin.
 	origin = strings.ToLower(resolved.Scheme) + "://" +
-		strings.ToLower(resolved.Hostname())
+		canonicalHost(resolved.Hostname())
 	if port := normalizedPort(resolved); port != "" {
 		origin += ":" + port
 	}
 	sameOrigin := sameOriginURL(page, resolved)
 	switch {
 	case strings.EqualFold(page.Scheme, "https") &&
-		strings.EqualFold(resolved.Scheme, "http"):
+		strings.EqualFold(resolved.Scheme, "http") &&
+		!isLoopbackHost(resolved.Hostname()):
+		// An http ping to a loopback target stays on the
+		// machine (potentially trustworthy), so it is
+		// cross-origin inventory, not a cleartext leak.
 		return VerdictPingDowngrade, true, "target:http-downgrade", origin
 	case sameOrigin:
 		return VerdictSameOriginPing, false, "target:same-origin", origin
@@ -257,21 +261,177 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
+// linkAttrs returns the attribute maps of live <a> and
+// <area> opening tags. Markup quoted inside comments,
+// script/style/textarea/title/template/noscript and
+// other raw-text or inert containers, or inside another
+// tag's quoted attribute value, is not a served link and
+// never inventories.
+func linkAttrs(body string) []map[string]string {
+	lower := strings.ToLower(body)
+	var out []map[string]string
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
 		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
 		}
-		body = body[:start] + body[start+4+end+3:]
+		k := i + 1
+		isClose := false
+		if k < len(body) && body[k] == '/' {
+			isClose = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		name := lower[start:k]
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			break
+		}
+		attrs := parseAttrs(body[k:end])
+		i = end + 1
+		if isClose {
+			continue
+		}
+		if name == "a" || name == "area" {
+			out = append(out, attrs)
+			continue
+		}
+		if name == "plaintext" {
+			break
+		}
+		if inertContainers[name] || name == "script" {
+			i = skipInertContent(body, lower, i, name)
+		}
 	}
+	return out
+}
+
+var inertContainers = map[string]bool{
+	"textarea": true, "title": true, "style": true,
+	"template": true, "noscript": true, "xmp": true,
+	"iframe": true, "noembed": true, "noframes": true,
+}
+
+// skipInertContent returns the index just past the close
+// tag matching the container opened before from, counting
+// nested templates and skipping nested raw-text elements
+// whole so a quoted close tag cannot end it early.
+func skipInertContent(body, lower string, from int, name string) int {
+	if name != "template" {
+		close := elementClose(lower, from, name)
+		if close < 0 {
+			return len(body)
+		}
+		gt := strings.IndexByte(body[close:], '>')
+		if gt < 0 {
+			return len(body)
+		}
+		return close + gt + 1
+	}
+	depth := 1
+	for i := from; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return len(body)
+		}
+		i += j
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		tag := lower[start:k]
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			return len(body)
+		}
+		i = end + 1
+		switch {
+		case tag == "template" && !closing:
+			depth++
+		case tag == "template" && closing:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		case !closing && (inertContainers[tag] || tag == "script"):
+			i = skipInertContent(body, lower, i, tag)
+		}
+	}
+	return len(body)
+}
+
+func elementClose(lower string, from int, name string) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) || strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // normalizeRef applies the URL cleanups browsers perform
@@ -303,7 +463,7 @@ func normalizeRef(ref string) string {
 // zeros included) are folded away.
 func sameOriginURL(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		canonicalHost(a.Hostname()) == canonicalHost(b.Hostname()) &&
 		normalizedPort(a) == normalizedPort(b)
 }
 
@@ -325,10 +485,167 @@ func normalizedPort(u *url.URL) string {
 	return port
 }
 
+// parsePage parses a recorded URL. Browsers percent-decode
+// the host before resolving it; Go's parser rejects escapes
+// there, so a host that only parses after decoding is
+// decoded and re-parsed (plain host characters only).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// foldHost maps fullwidth ASCII and ideographic /
+// fullwidth dots to ASCII, as browser host parsing
+// (UTS-46) does before resolving.
+func foldHost(host string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3002' || r == '\uff61':
+			return '.'
+		}
+		return r
+	}, host)
+}
+
+// canonicalHost folds a hostname to the form browsers
+// compare origins by: case and fullwidth/ideographic
+// spellings fold, and IP literals (including inet_aton
+// spellings like 2130706433 or 127.1) canonicalise to
+// dotted / compressed form.
+func canonicalHost(host string) string {
+	host = strings.ToLower(foldHost(host))
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	if ip, ok := atonIP(host); ok {
+		return ip.String()
+	}
+	return host
+}
+
+// atonIP parses inet_aton IPv4 spellings with browser
+// bounds on each part.
+func atonIP(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		base := 10
+		text := part
+		if strings.HasPrefix(text, "0x") {
+			base, text = 16, text[2:]
+		} else if len(text) > 1 && text[0] == '0' {
+			base = 8
+		}
+		if text == "" {
+			return nil, false
+		}
+		n, err := strconv.ParseUint(text, base, 64)
+		if err != nil {
+			return nil, false
+		}
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
+			return nil, false
+		}
+		values[i] = n
+	}
+	var addr uint32
+	if len(parts) == 1 {
+		addr = uint32(values[0])
+	} else {
+		addr = uint32(values[0]) << 24
+		for i := 1; i < len(parts)-1; i++ {
+			addr |= uint32(values[i]) << (8 * (3 - i))
+		}
+		addr |= uint32(values[len(parts)-1])
+	}
+	return net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)), true
+}
+
+// isLoopbackHost reports whether the host is potentially
+// trustworthy loopback: localhost and *.localhost
+// (trailing dot included), any loopback IP, and
+// inet_aton spellings of 127/8.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(foldHost(host)), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	ip, ok := atonIP(host)
+	return ok && ip.IsLoopback()
+}
+
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings aggregate together and a
+// label cannot inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -340,6 +657,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

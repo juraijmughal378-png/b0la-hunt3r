@@ -54,10 +54,6 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	iframeRe = regexp.MustCompile(`(?is)<iframe\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
-)
-
 // Entry is one aggregated iframesandbox signal. Shapes
 // carries "origin:sandbox-class" only — never src URLs.
 type Entry struct {
@@ -109,7 +105,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -122,7 +118,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -133,7 +129,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -141,17 +137,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
 		if !strings.Contains(strings.ToLower(body), "<iframe") {
 			continue
 		}
 		template := templateOf(ex.URL)
-		for _, tag := range iframeRe.FindAllString(body, -1) {
-			tokens, hasSandbox := sandboxTokens(tag)
+		for _, tag := range scanTags(body) {
+			if tag.name != "iframe" {
+				continue
+			}
+			tokens, hasSandbox := sandboxTokensOf(tag.attrs)
 			escape := hasSandbox && tokens["allow-scripts"] &&
 				tokens["allow-same-origin"]
 			sandboxClass := sandboxClassOf(tokens, hasSandbox)
-			if _, hasSrcdoc := parseAttrs(tag)["srcdoc"]; hasSrcdoc {
+			if _, hasSrcdoc := tag.attrs["srcdoc"]; hasSrcdoc {
 				shape := "srcdoc:" + sandboxClass
 				if escape {
 					add(ex, template, VerdictEscapeCombo, true, shape)
@@ -160,11 +158,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				continue
 			}
-			src, ok := parseAttrs(tag)["src"]
+			src, ok := tag.attrs["src"]
 			if !ok || strings.TrimSpace(src) == "" {
 				continue // about:blank-equivalent, no origin
 			}
-			ref, err := url.Parse(normalizeRef(src))
+			normalized := normalizeRef(src)
+			ref, err := parsePage(normalized)
 			if err != nil {
 				continue
 			}
@@ -186,14 +185,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if scheme != "" && scheme != "http" && scheme != "https" {
 				continue
 			}
-			relation := "same-origin"
-			if ref.Host != "" {
-				effective := *ref
-				if effective.Scheme == "" {
-					effective.Scheme = page.Scheme
-				}
-				relation = originRelation(page, &effective)
+			resolved, err := resolveRef(page, src)
+			if err != nil || resolved.Host == "" {
+				continue
 			}
+			relation := originRelation(page, resolved)
 			shape := relation + ":" + sandboxClass
 			switch {
 			case escape:
@@ -231,7 +227,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 func sandboxTokens(tag string) (map[string]bool, bool) {
-	value, ok := parseAttrs(tag)["sandbox"]
+	return sandboxTokensOf(parseAttrs(tag))
+}
+
+func sandboxTokensOf(attrs map[string]string) (map[string]bool, bool) {
+	value, ok := attrs["sandbox"]
 	if !ok {
 		return nil, false
 	}
@@ -282,7 +282,7 @@ func sandboxClassOf(tokens map[string]bool, hasSandbox bool) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -294,6 +294,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -394,23 +400,6 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
-		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
-		}
-		body = body[:start] + body[start+4+end+3:]
-	}
-}
-
 // asciiFields splits on HTML ASCII whitespace only; NBSP
 // and other unicode spaces do not separate tokens.
 func asciiFields(s string) []string {
@@ -449,13 +438,10 @@ func originRelation(page, ref *url.URL) string {
 	if ref.Host == "" {
 		return "same-origin"
 	}
+	// Canonical host (aton/IPv6/percent spellings fold) and
+	// default-port equivalence: https://h == https://h:443.
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Host, ref.Host) {
-		return "same-origin"
-	}
-	// Default-port equivalence: https://h == https://h:443.
-	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(page.Hostname(), ref.Hostname()) &&
+		canonicalHost(page.Hostname()) == canonicalHost(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}

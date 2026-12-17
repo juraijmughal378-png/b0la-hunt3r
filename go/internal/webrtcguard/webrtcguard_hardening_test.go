@@ -9,8 +9,9 @@ import (
 
 // Hardening wave 8 (2026-12-16): adversarial FP/TP/boundary/
 // unicode/huge shapes, confirmed failing first where noted.
-// (Code quoted inside a string literal is still counted, as in
-// earlier waves; comments are not code and must not count.)
+// (Wave 61 supersedes the earlier string-quoted-code pin:
+// only executable code counts, so code quoted inside a
+// string literal or HTML prose is inert like comments.)
 
 // RTCPeerConnection is a constructor on the global object:
 // bare calls, member lookalikes and $-prefixed names are other
@@ -179,8 +180,10 @@ func TestHardeningSignalingSegmentsAndLiterals(t *testing.T) {
 // Huge input stays bounded: many prose turn: mentions and a
 // long credential-free object invent nothing.
 func TestHardeningHugeInput(t *testing.T) {
+	// Wave 61: the config must be in a script element to
+	// run; bare JS after HTML prose is inert text.
 	body := strings.Repeat(`<p>turn:over stun:gun</p>`, 4000) +
-		`const cfg = {iceServers:[{urls:"turn:turn.example.test"}]};`
+		`<script>const cfg = {iceServers:[{urls:"turn:turn.example.test"}]};</script>`
 	entries := Analyze([]models.Exchange{
 		page("https://app.example.test/call", body),
 	})

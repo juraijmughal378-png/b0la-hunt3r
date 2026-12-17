@@ -72,10 +72,7 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	metaCSPRe = regexp.MustCompile(`(?is)<meta\b[^>]*http-equiv\s*=\s*["']content-security-policy["'][^>]*>`)
-	contentRe = regexp.MustCompile(`(?is)\bcontent\s*=\s*"([^"]*)"|\bcontent\s*=\s*'([^']*)'`)
-)
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)?(?:<!doctype\s+html(?:\s|>)|<html(?:\s|>|$))`)
 
 // Entry is one aggregated trusttypesguard signal. Shapes
 // carries "source:directive:category" only — never
@@ -129,7 +126,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := cleanMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -142,7 +139,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if id := cleanIdentity(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -162,23 +161,29 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		template := templateOf(ex.URL)
-		enforced := false // require-... in enforcing policy
-		anyShape := false // any Trusted Types shape seen
+		var policies []policyResult
 		metaSeen := false
 
-		for _, tag := range metaCSPRe.FindAllString(body, -1) {
-			m := contentRe.FindStringSubmatch(tag)
-			if m == nil {
-				continue
-			}
-			content := m[1]
-			if content == "" {
-				content = m[2]
-			}
-			metaSeen = true
-			req, shaped := judgePolicyText(ex, template, "meta", content, add)
-			enforced = enforced || req
-			anyShape = anyShape || shaped
+		// Meta markup in a body served as a non-HTML type
+		// is data, not a delivered policy (wave 40). Only
+		// real meta elements count (htmlscan.go).
+		if !explicitNonHTML(ex) && strings.Contains(asciiLower(body), "<meta") {
+			scanTags(body, func(tag htmlTag) {
+				if tag.name != "meta" {
+					return
+				}
+				if !strings.EqualFold(strings.TrimSpace(tag.attrs["http-equiv"]),
+					"content-security-policy") {
+					return
+				}
+				content := tag.attrs["content"]
+				if strings.TrimSpace(content) == "" {
+					return
+				}
+				metaSeen = true
+				policies = append(policies,
+					parsePolicyText("meta", content))
+			})
 		}
 
 		for _, h := range ex.ResponseHeaders {
@@ -190,32 +195,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				name != "content-security-policy-report-only" {
 				continue
 			}
-			ro := name == "content-security-policy-report-only"
 			source := "header"
-			if ro {
+			if name == "content-security-policy-report-only" {
 				source = "header-report-only"
 			}
 			if h.Value != "" {
 				// Unredacted input: full text judgeable.
-				req, shaped := judgePolicyText(ex, template, source, h.Value, add)
-				anyShape = anyShape || shaped
-				if req && !ro {
-					enforced = true
-				}
+				policies = append(policies,
+					parsePolicyText(source, h.Value))
 				continue
 			}
 			if h.CSP != nil && h.CSP.TrustedTypes {
-				anyShape = true
-				if ro {
-					add(ex, template, VerdictReportOnly, false,
-						"header-report-only:require-trusted-types-for")
-				} else {
-					enforced = true
-					add(ex, template, VerdictEnforced, false,
-						"header:require-trusted-types-for")
-				}
+				policies = append(policies, policyResult{
+					source: source, require: true, shaped: true})
 			}
 		}
+		enforced, anyShape := judgePolicies(ex, template, policies, add)
 
 		if enforced || anyShape {
 			continue
@@ -257,17 +252,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 type addFunc func(models.Exchange, string, string, bool, string)
 
-// judgePolicyText judges the two Trusted Types
-// directives in one policy text, emitting wildcard /
-// enforced / policy-only entries. It returns whether
-// require-trusted-types-for 'script' was present and
-// whether any Trusted Types shape was present. A
-// report-only source downgrades enforced to the
-// report-only verdict.
-func judgePolicyText(ex models.Exchange, template, source, policy string,
-	add addFunc) (requireScript, shaped bool) {
+// policyResult is one delivered policy's Trusted Types
+// shape: source, whether require-trusted-types-for
+// 'script' was present, and the trusted-types list
+// category ("", "wildcard", "none", "named", "empty").
+type policyResult struct {
+	source  string
+	require bool
+	list    string
+	shaped  bool
+}
+
+func (p policyResult) reportOnly() bool {
+	return p.source == "header-report-only"
+}
+
+// parsePolicyText reads the two Trusted Types directives
+// from one policy text. First occurrence of a directive
+// wins, as in CSP.
+func parsePolicyText(source, policy string) policyResult {
+	res := policyResult{source: source}
 	seen := map[string]bool{}
-	var listCategory string // "", "wildcard", "none", "named"
 	for _, part := range strings.Split(policy, ";") {
 		fields := strings.Fields(strings.TrimSpace(part))
 		if len(fields) == 0 {
@@ -275,70 +280,132 @@ func judgePolicyText(ex models.Exchange, template, source, policy string,
 		}
 		name := strings.ToLower(fields[0])
 		if seen[name] {
-			continue // CSP: first occurrence wins
+			continue
 		}
 		seen[name] = true
 		switch name {
 		case "require-trusted-types-for":
 			for _, v := range fields[1:] {
 				if strings.EqualFold(v, "'script'") {
-					requireScript = true
+					res.require = true
 				}
 			}
-			if requireScript {
-				shaped = true
+			if res.require {
+				res.shaped = true
 			}
 		case "trusted-types":
-			shaped = true
+			res.shaped = true
 			for _, v := range fields[1:] {
 				switch {
 				case v == "*":
-					listCategory = "wildcard"
+					res.list = "wildcard"
 				case strings.EqualFold(v, "'none'"):
-					if listCategory == "" {
-						listCategory = "none"
+					if res.list == "" {
+						res.list = "none"
 					}
 				case strings.EqualFold(v, "'allow-duplicates'"):
 					// Keyword, not a policy name.
 				default:
-					if listCategory == "" {
-						listCategory = "named"
+					if res.list == "" {
+						res.list = "named"
 					}
 				}
 			}
-			if listCategory == "" {
-				listCategory = "empty"
+			if res.list == "" {
+				res.list = "empty"
 			}
 		}
 	}
-	if listCategory == "wildcard" {
-		add(ex, template, VerdictWildcardPolicy, true,
-			source+":trusted-types:wildcard")
-	}
-	switch {
-	case requireScript && source == "header-report-only":
-		add(ex, template, VerdictReportOnly, false,
-			source+":require-trusted-types-for")
-	case requireScript:
-		shape := source + ":require-trusted-types-for"
-		if listCategory != "" && listCategory != "wildcard" {
-			shape += "+trusted-types:" + listCategory
+	return res
+}
+
+// judgePolicies emits verdicts for one exchange's
+// delivered policies and reports whether enforcement
+// stands and whether any shape was seen. Enforcing
+// policies intersect in the browser (wave 40): a
+// wildcard list beside a named/'none' list in another
+// enforcing policy is neutralised, and a report-only
+// wildcard enforces nothing, so neither is loud.
+func judgePolicies(ex models.Exchange, template string,
+	policies []policyResult, add addFunc) (enforced, anyShape bool) {
+	restrictive := false
+	for _, p := range policies {
+		if p.shaped {
+			anyShape = true
 		}
-		add(ex, template, VerdictEnforced, false, shape)
-	case listCategory != "" && listCategory != "wildcard":
-		add(ex, template, VerdictPolicyOnly, false,
-			source+":trusted-types:"+listCategory)
+		if p.reportOnly() {
+			continue
+		}
+		if p.require {
+			enforced = true
+		}
+		switch p.list {
+		case "none", "named", "empty":
+			restrictive = true
+		}
 	}
-	return requireScript, shaped
+	for _, p := range policies {
+		if p.reportOnly() {
+			// Report-only: enforcement is a trial, a
+			// wildcard list blocks nothing. Neither is
+			// loud; an enforcing require beside it makes
+			// the trial verdict redundant.
+			switch {
+			case p.require && !enforced:
+				add(ex, template, VerdictReportOnly, false,
+					p.source+":require-trusted-types-for")
+			case p.list != "":
+				add(ex, template, VerdictPolicyOnly, false,
+					p.source+":trusted-types:"+p.list)
+			}
+			continue
+		}
+		if p.list == "wildcard" && !restrictive {
+			add(ex, template, VerdictWildcardPolicy, true,
+				p.source+":trusted-types:wildcard")
+		}
+		switch {
+		case p.require:
+			shape := p.source + ":require-trusted-types-for"
+			if p.list != "" && p.list != "wildcard" {
+				shape += "+trusted-types:" + p.list
+			}
+			add(ex, template, VerdictEnforced, false, shape)
+		case !enforced && p.list != "" &&
+			(p.list != "wildcard" || restrictive):
+			// A lone wildcard is the loud verdict alone;
+			// a neutralised wildcard still names a list
+			// with no enforcement beside it.
+			add(ex, template, VerdictPolicyOnly, false,
+				p.source+":trusted-types:"+p.list)
+		}
+	}
+	return enforced, anyShape
+}
+
+// explicitNonHTML reports whether a captured content type
+// says this body is not an HTML document.
+func explicitNonHTML(ex models.Exchange) bool {
+	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
+	if !ok {
+		return false
+	}
+	essence, _, _ := strings.Cut(ct, ";")
+	return !strings.EqualFold(strings.TrimSpace(essence), "text/html")
 }
 
 func isHTML(ex models.Exchange, body string) bool {
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
-		return strings.Contains(strings.ToLower(ct), "text/html")
+		// The media-type essence decides: a parameter
+		// mentioning text/html, or text/htmlx, is not an
+		// HTML page (wave 40, as in cspguard).
+		essence, _, _ := strings.Cut(ct, ";")
+		return strings.EqualFold(strings.TrimSpace(essence), "text/html")
 	}
-	lower := strings.ToLower(body)
-	return strings.Contains(lower, "<html") ||
-		strings.Contains(lower, "<!doctype html")
+	// Sniffing anchors at the document start, as browser
+	// MIME sniffing does: "<html>" inside a JSON string
+	// or prose is not a page.
+	return htmlSniffRe.MatchString(body)
 }
 
 // templateOf collapses ID-like path segments so the same
@@ -362,7 +429,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {

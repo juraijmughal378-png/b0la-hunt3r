@@ -44,6 +44,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -74,24 +75,24 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := detailSafe(strings.Join(e.Identities, ", "))
+	shapes := detailSafe(strings.Join(e.Shapes, ", "))
 	switch e.Verdict {
 	case VerdictTURNCredentials:
 		return fmt.Sprintf("%s %s embeds TURN relay credentials in client script (%s) — every visitor owns them and relay bandwidth can be abused at the owner's expense; signal only: they may be short-lived and scoped; fix if confirmed: issue ephemeral TURN credentials per session from the server; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			detailSafe(e.Method), detailSafe(e.Template), shapes, e.Hits, ids, e.Statuses)
 	case VerdictCleartextSignaling:
 		return fmt.Sprintf("%s %s uses a cleartext signalling URL (%s) — session setup and ICE candidates are exposed and rewritable in transit; signal only: it may be a local/dev endpoint; fix if confirmed: signal over https/wss; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			detailSafe(e.Method), detailSafe(e.Template), shapes, e.Hits, ids, e.Statuses)
 	case VerdictSTUNServer:
 		return fmt.Sprintf("%s %s configures a STUN server (%s) — the operator sees connection metadata; inventoried beside the TURN shapes; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			detailSafe(e.Method), detailSafe(e.Template), shapes, e.Hits, ids, e.Statuses)
 	case VerdictTURNServer:
 		return fmt.Sprintf("%s %s configures a TURN relay (%s) with no credential field beside it in the same script window; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			detailSafe(e.Method), detailSafe(e.Template), shapes, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s constructs an RTCPeerConnection (%s) — WebRTC surface inventoried beside its ICE/signalling shapes; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			detailSafe(e.Method), detailSafe(e.Template), shapes, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -114,13 +115,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -133,7 +134,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -164,69 +165,382 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-const globalObject = `(?:window|self|globalThis|top|parent)`
+// globalQualifier is an optional, repeatable global-object
+// qualifier; bracket access and optional chaining are
+// normalised to dot form by lexJS before matching.
+const globalQualifier = `(?:(?:window|self|globalThis|top|parent)\s*\.\s*)*`
 
-func memberOf(name string) string {
-	return `(?:\s*(?:\?\.|\.)\s*` + name +
-		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
-}
+const ctorName = `((?:webkit|moz)?RTCPeerConnection)`
 
 var (
-	peerConnectionRe = regexp.MustCompile(
-		`\bnew\s+(?:` + globalObject + memberOf("RTCPeerConnection") +
-			`|\b(?:webkit)?RTCPeerConnection)\s*\(`)
+	newCtorRe = regexp.MustCompile(
+		`\bnew\s*(?:\(\s*)*(` + globalQualifier + `)` + ctorName)
+	reflectCtorRe = regexp.MustCompile(
+		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*(` +
+			globalQualifier + `)` + ctorName)
+	callCtorRe = regexp.MustCompile(
+		`(` + globalQualifier + `)` + ctorName +
+			`\s*\.\s*(?:call|apply)\s*\(`)
 	iceServerRe = regexp.MustCompile(
 		`(?i)^(stun|turns|turn):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::([0-9]+))?`)
+	iceUserinfoRe = regexp.MustCompile(
+		`(?i)^(turns?):[^/@\s:]+:[^/@\s]+@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::([0-9]+))?`)
+	aliasAssignRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?|\|\||&&)?=`)
+	aliasUseRe = regexp.MustCompile(
+		`(?:\bnew\s*(?:\(\s*)*|Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*)` +
+			`([A-Za-z_$][A-Za-z0-9_$]*)`)
+	aliasCallUseRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:call|apply)\s*\(`)
+	compoundRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--|\+=|-=|\*=|/=|%=)`)
+	aliasRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*(` + globalQualifier +
+		`)((?:webkit|moz)?RTCPeerConnection)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	aliasCopyRHSRe = regexp.MustCompile(
+		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	destructureRe = regexp.MustCompile(
+		`\{([^{}]*)\}\s*=\s*(?:window|self|globalThis|top|parent)\b(\s*\.)?`)
+	destructureEntryRe = regexp.MustCompile(
+		`^\.?((?:webkit|moz)?RTCPeerConnection)\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=.*)?$`)
 )
 
 // maxCredentialWindow bounds the script context inspected
 // before a cleartext URL for a signalling name.
 const maxCredentialWindow = 256
 
-// scan inventories one body. add records one hit.
-// RTCPeerConnection construction is read from code; ICE and
-// cleartext-signalling shapes are read from string literal
-// values (decoded, concatenations joined), where a browser
-// would take them from.
-func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	body := codeView(rawBody)
-	for _, m := range peerConnectionRe.FindAllStringIndex(body, -1) {
-		if precededByMember(body, m[0]) {
+// scan inventories one body: executable snippets only,
+// lexed so quoted or commented code is inert.
+func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet) {
 			continue
+		}
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, page, add)
+	}
+}
+
+// snippetMayMatch is the keyword prefilter: every shape
+// carries an rtc/turn/stun/http/ws fragment, a \u or \x
+// escape spelling one, or a literal concatenation that
+// could assemble one, so large benign bodies skip the
+// lexer entirely.
+func snippetMayMatch(snippet string) bool {
+	lower := strings.ToLower(snippet)
+	for _, needle := range []string{
+		"rtc", "turn", "stun", "http", "ws:", `\u`, `\x`,
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return strings.Contains(snippet, "+") &&
+		strings.ContainsAny(snippet, "'\"`")
+}
+
+func scanCode(code string, literals []string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	shadowed := map[string]bool{}
+	for _, name := range []string{
+		"RTCPeerConnection", "webkitRTCPeerConnection",
+		"mozRTCPeerConnection",
+	} {
+		shadowed[name] = shadowedGlobal(code, name)
+	}
+	emitCtor := func(qual, name string) {
+		if qual == "" && shadowed[name] {
+			return
 		}
 		add(VerdictPeerConnection, false, "rtc:peer-connection")
 	}
-	spans := objectSpans(body)
-	for _, lit := range stringLiterals(body) {
-		value := strings.TrimSpace(lit.value)
+	for _, re := range []*regexp.Regexp{newCtorRe, reflectCtorRe} {
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
+				emitCtor(code[m[2]:m[3]], code[m[4]:m[5]])
+			}
+		}
+	}
+	// .call/.apply matches end at the call paren, so only
+	// the leading boundary is checked.
+	for _, m := range callCtorRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			emitCtor(code[m[2]:m[3]], code[m[4]:m[5]])
+		}
+	}
+	scanAliases(code, literals, shadowed, add)
+	scanLiterals(code, literals, page, add)
+}
+
+// boundaryBefore reports whether a match at i is not glued
+// to a preceding identifier character or dot, so lookalike
+// identifiers and member expressions (foo.Name) stay inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+// boundaryAfter reports whether a match ending at i is not
+// glued to a following identifier character or dot, so
+// Name2 and Name.member stay inert. For .call/.apply the
+// match already ends at the call paren.
+func boundaryAfter(code string, i int) bool {
+	if i >= len(code) {
+		return true
+	}
+	c := code[i]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+// scanAliases tracks constructor aliases in source order:
+// const PC = RTCPeerConnection, destructuring from the
+// global object, and copies of tracked aliases. A use
+// before the assignment, or after reassignment to an
+// untracked value, does not count.
+func scanAliases(code string, literals []string,
+	shadowed map[string]bool,
+	add func(verdict string, loud bool, shape string)) {
+	type event struct {
+		at    int
+		kind  int // 0 define, 1 assign, 2 use, 3 invalidate
+		name  string
+		rhs   string
+		logic bool
+	}
+	var events []event
+	var destructureSpans [][2]int
+	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+		if m[4] >= 0 {
+			continue // = window.foo: a member, not the global
+		}
+		for _, entry := range strings.Split(code[m[2]:m[3]], ",") {
+			entry = strings.TrimSpace(entry)
+			if em := destructureEntryRe.FindStringSubmatch(entry); em != nil {
+				name := em[2]
+				if name == "" {
+					name = em[1]
+				}
+				events = append(events, event{m[0], 0, name, "", false})
+				continue
+			}
+			// Computed/quoted key: {'RTCPeerConnection': PC}
+			if idx := placeholderIdxRe.FindStringSubmatchIndex(entry); idx != nil &&
+				idx[0] == 0 {
+				key := literalValue(literals, entry[idx[2]:idx[3]])
+				rest := strings.TrimSpace(entry[idx[1]:])
+				if strings.HasPrefix(rest, ":") &&
+					(key == "RTCPeerConnection" ||
+						key == "webkitRTCPeerConnection" ||
+						key == "mozRTCPeerConnection") {
+					name := strings.TrimSpace(rest[1:])
+					if identRe.MatchString(name) {
+						events = append(events,
+							event{m[0], 0, name, "", false})
+					}
+				}
+			}
+		}
+	}
+	inDestructure := func(at int) bool {
+		for _, span := range destructureSpans {
+			if at >= span[0] && at < span[1] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range aliasAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || inDestructure(m[0]) ||
+			(m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>')) {
+			continue
+		}
+		events = append(events, event{
+			m[0], 1, code[m[2]:m[3]], code[m[1]:], m[4] >= 0,
+		})
+	}
+	for _, m := range compoundRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) && !inDestructure(m[0]) {
+			events = append(events, event{m[0], 3, code[m[2]:m[3]], "", false})
+		}
+	}
+	isCtor := func(name string) bool {
+		return name == "RTCPeerConnection" ||
+			name == "webkitRTCPeerConnection" ||
+			name == "mozRTCPeerConnection"
+	}
+	for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
+		name := code[m[2]:m[3]]
+		if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) &&
+			!isCtor(name) {
+			events = append(events, event{m[0], 2, name, "", false})
+		}
+	}
+	for _, m := range aliasCallUseRe.FindAllStringSubmatchIndex(code, -1) {
+		name := code[m[2]:m[3]]
+		if boundaryBefore(code, m[0]) && !isCtor(name) {
+			events = append(events, event{m[0], 2, name, "", false})
+		}
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].at != events[j].at {
+			return events[i].at < events[j].at
+		}
+		return events[i].kind < events[j].kind
+	})
+	tracked := map[string]bool{}
+	for _, e := range events {
+		switch e.kind {
+		case 0:
+			tracked[e.name] = true
+		case 2:
+			if tracked[e.name] {
+				add(VerdictPeerConnection, false, "rtc:peer-connection")
+			}
+		case 3:
+			delete(tracked, e.name)
+		case 1:
+			if m := aliasRHSRe.FindStringSubmatch(e.rhs); m != nil &&
+				(m[1] != "" || !shadowed[m[2]]) {
+				tracked[e.name] = true
+				continue
+			}
+			if m := aliasCopyRHSRe.FindStringSubmatch(e.rhs); m != nil &&
+				tracked[m[1]] {
+				tracked[e.name] = true
+				continue
+			}
+			if !e.logic {
+				delete(tracked, e.name)
+			}
+		}
+	}
+}
+
+// scanLiterals inventories ICE and cleartext-signalling
+// shapes from string literal values (decoded,
+// concatenations joined; a literal glued to a dynamic
+// part yields its known prefix), where a browser would
+// take them from.
+func scanLiterals(code string, literals []string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	spans := objectSpans(code)
+	for _, occ := range literalOccurrences(code, literals) {
+		value := cleanLiteralValue(occ.value)
+		if m := iceUserinfoRe.FindStringSubmatch(value); m != nil &&
+			validICEHost(m[2], m[3]) {
+			// turn:user:pass@host embeds the credential
+			// in the URL itself; the value never leaks.
+			add(VerdictTURNCredentials, true,
+				strings.ToLower(m[1])+":with-credentials")
+			continue
+		}
 		if m := iceServerRe.FindStringSubmatch(value); m != nil &&
 			validICEHost(m[2], m[3]) {
 			kind := strings.ToLower(m[1])
 			host := strings.Trim(m[2], "[]")
+			if decoded, err := url.PathUnescape(host); err == nil {
+				host = decoded
+			}
 			if kind == "stun" {
 				shape := "stun:cross-origin"
 				if canonicalHost(host) == canonicalHost(page.Hostname()) {
 					shape = "stun:same-origin"
 				}
 				add(VerdictSTUNServer, false, shape)
-			} else if turnCredential(body, spans, lit.start) {
+			} else if turnCredential(code, spans, literals, occ.start) {
 				add(VerdictTURNCredentials, true, kind+":with-credentials")
 			} else {
 				add(VerdictTURNServer, false, kind+":no-credentials")
 			}
 			continue
 		}
-		lower := strings.ToLower(value)
+		lower := strings.ReplaceAll(strings.ToLower(value), `\`, "/")
 		for _, scheme := range []string{"http", "ws"} {
 			if !strings.HasPrefix(lower, scheme+"://") {
 				continue
 			}
 			rest := lower[len(scheme)+3:]
-			if signalingShaped(rest) || signalingContext(body, lit.start) {
+			if isLoopbackCanonical(authorityHost(rest)) {
+				continue // local dev signalling is not loud
+			}
+			decoded := rest
+			if d, err := url.PathUnescape(rest); err == nil {
+				decoded = d
+			}
+			if signalingShaped(decoded) || signalingContext(code, occ.start) {
 				add(VerdictCleartextSignaling, true, "signaling:"+scheme+"-url")
 			}
 		}
 	}
+}
+
+// cleanLiteralValue folds a literal the way URL parsing
+// does: tab/LF/CR removed anywhere, leading/trailing C0
+// controls and space trimmed.
+func cleanLiteralValue(value string) string {
+	value = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	return strings.TrimFunc(value, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f
+	})
+}
+
+// authorityHost extracts the host from a URL remainder
+// (authority/path): userinfo and port stripped, so
+// 127.0.0.1@evil.example.test is judged by its real host.
+func authorityHost(rest string) string {
+	authority := rest
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority = authority[:i]
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if strings.HasPrefix(authority, "[") {
+		if end := strings.Index(authority, "]"); end >= 0 {
+			return authority[:end+1]
+		}
+		return authority
+	}
+	if i := strings.Index(authority, ":"); i >= 0 {
+		authority = authority[:i]
+	}
+	return authority
+}
+
+type literalOccurrence struct {
+	value string
+	start int
+}
+
+// literalOccurrences returns each literal or literal
+// concatenation in lexed code once, with its start offset.
+// Unterminated literals (marked \x00 by the lexer) are
+// not values a browser uses and are skipped.
+func literalOccurrences(code string, literals []string) []literalOccurrence {
+	matches := placeholderIdxRe.FindAllStringSubmatchIndex(code, -1)
+	var out []literalOccurrence
+	for i := 0; i < len(matches); i++ {
+		m := matches[i]
+		value := literalValue(literals, code[m[2]:m[3]])
+		end := m[1]
+		for i+1 < len(matches) {
+			next := matches[i+1]
+			if strings.TrimSpace(code[end:next[0]]) != "+" {
+				break
+			}
+			value += literalValue(literals, code[next[2]:next[3]])
+			end = next[1]
+			i++
+		}
+		if strings.Contains(value, "\x00") {
+			continue
+		}
+		out = append(out, literalOccurrence{value, m[0]})
+	}
+	return out
 }
 
 // validICEHost reports whether an ICE host capture is a
@@ -249,48 +563,16 @@ func validICEHost(host, port string) bool {
 	return true
 }
 
-type literalAt struct {
-	value string
-	start int
-}
-
-// stringLiterals returns every string literal value in the
-// body with its start offset. Literal concatenations are
-// joined; a literal glued to a dynamic part yields its
-// known prefix value.
-func stringLiterals(body string) []literalAt {
-	var out []literalAt
-	for i := 0; i < len(body); i++ {
-		c := body[i]
-		if c != '\'' && c != '"' && c != '`' {
-			continue
-		}
-		if value, end, ok := parseLiteralConcat(body, i); ok {
-			out = append(out, literalAt{value, i})
-			i = end - 1
-			continue
-		}
-		if value, end, ok := parseJSString(body, i); ok {
-			out = append(out, literalAt{value, i})
-			i = end - 1
-		}
-	}
-	return out
-}
-
 type objectSpan struct{ start, end int }
 
-// objectSpans returns every {...} span in the body,
-// string-aware.
-func objectSpans(body string) []objectSpan {
+// objectSpans returns every {...} span in lexed code
+// (literals are placeholders, so braces in strings and
+// regexes cannot skew the nesting).
+func objectSpans(code string) []objectSpan {
 	var spans []objectSpan
 	var stack []int
-	for i := 0; i < len(body); i++ {
-		switch body[i] {
-		case '\'', '"', '`':
-			if _, end, ok := parseJSString(body, i); ok {
-				i = end - 1
-			}
+	for i := 0; i < len(code); i++ {
+		switch code[i] {
 		case '{':
 			stack = append(stack, i)
 		case '}':
@@ -310,8 +592,9 @@ func objectSpans(body string) []objectSpan {
 // RTCIceServer member; plural/capitalised keys are ignored
 // by browsers), last duplicate wins, with a non-empty
 // literal value that is not a fetch credentials mode, or a
-// dynamic value.
-func turnCredential(body string, spans []objectSpan, pos int) bool {
+// dynamic value that is not a falsy literal.
+func turnCredential(code string, spans []objectSpan,
+	literals []string, pos int) bool {
 	best := objectSpan{-1, -1}
 	for _, span := range spans {
 		if span.start < pos && pos < span.end &&
@@ -322,41 +605,71 @@ func turnCredential(body string, spans []objectSpan, pos int) bool {
 	if best.start < 0 {
 		return false
 	}
-	inner := body[best.start+1 : best.end]
+	inner := code[best.start+1 : best.end]
 	credential := false
 	for _, entry := range splitTopLevel(inner) {
-		key, rest, ok := entryKey(strings.TrimSpace(entry))
-		if !ok || key != "credential" {
-			continue
-		}
-		value, end, ok := parseLiteralConcat(rest, 0)
-		if !ok {
-			credential = strings.TrimSpace(rest) != ""
-			continue
-		}
-		if strings.TrimSpace(rest[end:]) != "" {
+		if strings.TrimSpace(entry) == "credential" {
+			// Shorthand {credential} is credential: credential.
 			credential = true
 			continue
 		}
-		credential = value != "" && value != "include" &&
-			value != "omit" && value != "same-origin"
+		key, rest, ok := entryKey(strings.TrimSpace(entry), literals)
+		if !ok || key != "credential" {
+			continue
+		}
+		credential = credentialValue(rest, literals)
 	}
 	return credential
 }
 
+func credentialValue(rest string, literals []string) bool {
+	rest = strings.TrimSpace(rest)
+	for strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") &&
+		len(rest) > 1 {
+		rest = strings.TrimSpace(rest[1 : len(rest)-1])
+	}
+	if rest == "" {
+		return false
+	}
+	if idx := placeholderIdxRe.FindStringSubmatchIndex(rest); idx != nil &&
+		idx[0] == 0 {
+		value := literalValue(literals, rest[idx[2]:idx[3]])
+		end := idx[1]
+		for {
+			tail := strings.TrimSpace(rest[end:])
+			if !strings.HasPrefix(tail, "+") {
+				if tail == "" {
+					return value != "" && value != "include" &&
+						value != "omit" && value != "same-origin" &&
+						!strings.Contains(value, "\x00")
+				}
+				return true // glued to a dynamic part
+			}
+			tail = strings.TrimSpace(tail[1:])
+			next := placeholderIdxRe.FindStringSubmatchIndex(tail)
+			if next == nil || next[0] != 0 {
+				return true
+			}
+			value += literalValue(literals, tail[next[2]:next[3]])
+			end = len(rest) - len(tail) + next[1]
+		}
+	}
+	switch rest {
+	case "undefined", "null", "false", "0", "NaN", "void 0":
+		return false
+	}
+	return true
+}
+
 // splitTopLevel splits an object body on commas that are
-// not inside nested braces/brackets or string literals.
+// not inside nested braces/brackets/parens. Literals are
+// placeholders, so no comma hides inside a string.
 func splitTopLevel(s string) []string {
 	var out []string
 	depth := 0
 	start := 0
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
-		case '\'', '"', '`':
-			_, next, ok := parseJSString(s, i)
-			if ok {
-				i = next - 1
-			}
 		case '{', '[', '(':
 			depth++
 		case '}', ']', ')':
@@ -371,23 +684,20 @@ func splitTopLevel(s string) []string {
 	return append(out, s[start:])
 }
 
-// entryKey reads an object entry's key (identifier or
-// quoted) and returns the value text after the colon.
-func entryKey(entry string) (string, string, bool) {
+// entryKey reads an object entry's key (identifier, quoted
+// placeholder, or computed ['credential'] normalised to
+// .credential by the lexer) and returns the value text
+// after the colon.
+func entryKey(entry string, literals []string) (string, string, bool) {
+	entry = strings.TrimPrefix(entry, ".")
 	i := 0
 	var key string
-	if i < len(entry) && (entry[i] == '\'' || entry[i] == '"' ||
-		entry[i] == '`') {
-		value, end, ok := parseJSString(entry, i)
-		if !ok {
-			return "", "", false
-		}
-		key, i = value, end
+	if idx := placeholderIdxRe.FindStringSubmatchIndex(entry); idx != nil &&
+		idx[0] == 0 {
+		key = literalValue(literals, entry[idx[2]:idx[3]])
+		i = idx[1]
 	} else {
-		for i < len(entry) && (entry[i] == '$' || entry[i] == '_' ||
-			('a' <= entry[i] && entry[i] <= 'z') ||
-			('A' <= entry[i] && entry[i] <= 'Z') ||
-			('0' <= entry[i] && entry[i] <= '9')) {
+		for i < len(entry) && isIdentByte(entry[i]) {
 			i++
 		}
 		if i == 0 {
@@ -471,10 +781,140 @@ func camelSegments(ident string) []string {
 	return out
 }
 
+// shadowedGlobal reports whether the snippet declares a
+// local binding with the global's name (class/function/
+// var/parameter/import/destructure from a non-global), so
+// bare uses of the name are the local, not the API. A
+// binding taken from the global object itself
+// (const X = window.X, const {X} = window) is not a
+// shadow. Snippet-wide and scope-blind by design: the
+// FP-killer stance prefers quiet over guessing scopes.
+func shadowedGlobal(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	decls := []string{
+		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
+		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bcatch\s*\(\s*` + q + `\b`,
+		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
+		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
+		`\b` + q + `\s*=>`,
+		`\b(?:const|let|var)\s+` + q + `\s*(?:;|,|$)`,
+	}
+	for _, pat := range decls {
+		if regexp.MustCompile(pat).MatchString(code) {
+			return true
+		}
+	}
+	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexp.MustCompile(
+		`^\s*\(?\s*(?:window|globalThis|self|top|parent)\s*\.\s*` + q + `\b`)
+	for _, m := range assignRe.FindAllStringIndex(code, -1) {
+		if !selfRe.MatchString(code[m[1]:]) {
+			return true
+		}
+	}
+	destructureShadowRe := regexp.MustCompile(
+		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)(\s*\.)?`)
+	for _, m := range destructureShadowRe.FindAllStringSubmatch(code, -1) {
+		if m[2] != "" {
+			return true
+		}
+		switch m[1] {
+		case "window", "globalThis", "self", "top", "parent":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines into a
+// rendered detail: control/format characters drop,
+// every unicode space folds to one ASCII space.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it, so
+// padded spellings aggregate together.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// detailSafe strips control/format characters from a
+// rendered field so it cannot inject extra lines.
+func detailSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -486,6 +926,15 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		// Percent-decoded control/format characters in
+		// a segment must not inject lines into a detail
+		// or split one page into two templates.
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

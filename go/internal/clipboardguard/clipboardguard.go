@@ -18,8 +18,9 @@
 //
 // Verdicts:
 //   - clipboardguard_write_sensitive_source (loud):
-//     clipboard.writeText with document.cookie or a
-//     location source in the same call argument.
+//     clipboard.writeText or clipboard.write with a
+//     document.cookie source in the same call argument
+//     (a location source is quiet copy-link inventory).
 //   - clipboardguard_read (quiet): clipboard.read or
 //     clipboard.readText.
 //   - clipboardguard_write (quiet): clipboard.write or
@@ -41,6 +42,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -107,13 +109,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -126,7 +128,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			g.identities[normalizeLabel(ex.IdentityLabel)] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -158,92 +160,255 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // Member patterns require a real global reference: an
-// optional window. qualifier, and no identifier character
-// or dot before it, so $navigator, x.navigator and
-// mydocument lookalikes stay inert. Bracket access and
-// optional chaining are normalised by lexJS before this.
-const globalPrefix = `(?:^|[^\w$.])(?:window\s*\.\s*)?`
+// optional global-object qualifier (window., globalThis.
+// or self., repeatable as in window.window.), checked
+// with boundaryBefore so no identifier character or dot
+// precedes it — $navigator, x.navigator,
+// x.globalThis.navigator and mydocument lookalikes stay
+// inert. The boundary character is not consumed by the
+// match, so a nested call directly after '(' still
+// counts. Bracket access and optional chaining are
+// normalised by lexJS before this.
+const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)*`
 
 var (
-	clipboardReadRe  = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*clipboard\s*\.\s*(readText|read)\s*\(`)
-	clipboardWriteRe = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*clipboard\s*\.\s*write\s*\(`)
-	writeTextRe      = regexp.MustCompile(globalPrefix + `navigator\s*\.\s*clipboard\s*\.\s*writeText\s*\(`)
-	execCopyRe       = regexp.MustCompile(globalPrefix + `document\s*\.\s*execCommand\s*\(\s*` + "\x01([0-9]+)\x02")
-	cookieSourceRe   = regexp.MustCompile(globalPrefix + `document\s*\.\s*cookie(?:[^\w$]|$)`)
-	locationSourceRe = regexp.MustCompile(globalPrefix + `(?:document\s*\.\s*location(?:[^\w$]|$)|location\s*\.\s*(?:href|origin|search|hash|pathname)(?:[^\w$]|$)|location(?:[^\w$]|$))`)
+	clipboardReadRe  = regexp.MustCompile(globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*(readText|read)\s*\(`)
+	clipboardWriteRe = regexp.MustCompile(globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*write\s*\(`)
+	writeTextRe      = regexp.MustCompile(globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*writeText\s*\(`)
+	execCopyRe       = regexp.MustCompile(globalQualifier + `document\s*\.\s*execCommand\s*\(\s*` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
+	cookieSourceRe   = regexp.MustCompile(globalQualifier + `document\s*\.\s*cookie(?:[^\w$]|$)`)
+	locationSourceRe = regexp.MustCompile(globalQualifier + `(?:document\s*\.\s*location(?:[^\w$]|$)|location\s*\.\s*(?:href|origin|search|hash|pathname)(?:[^\w$]|$)|location(?:[^\w$]|$))`)
 )
+
+// boundaryBefore reports whether a match at i is not
+// glued to a preceding identifier character or dot, so
+// lookalike identifiers and member expressions stay
+// inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted/commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet) {
+			continue
+		}
 		code, literals := lexJS(snippet)
 		scanCode(code, literals, add)
 	}
 }
 
+// snippetMayMatch is the keyword prefilter: a snippet
+// with no clipboard/execCommand fragment, no unicode or
+// hex escape and no literal concatenation cannot contain
+// a listed shape (escape- and concat-spelled keywords
+// carry one of those markers), so large benign bodies
+// skip the lexer entirely.
+func snippetMayMatch(snippet string) bool {
+	if strings.Contains(snippet, "lipboard") ||
+		strings.Contains(snippet, "xecCommand") ||
+		strings.Contains(snippet, `\u`) ||
+		strings.Contains(snippet, `\x`) {
+		return true
+	}
+	return strings.Contains(snippet, "+") &&
+		strings.ContainsAny(snippet, "'\"`")
+}
+
 func scanCode(code string, literals []string, add func(verdict string, loud bool, shape string)) {
-	for _, m := range clipboardReadRe.FindAllStringSubmatch(code, -1) {
-		add(VerdictRead, false, "clipboard:"+m[1])
+	for _, m := range clipboardReadRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			add(VerdictRead, false, "clipboard:"+code[m[2]:m[3]])
+		}
 	}
-	for range clipboardWriteRe.FindAllString(code, -1) {
-		add(VerdictWrite, false, "clipboard:write")
-	}
-	for _, m := range writeTextRe.FindAllStringIndex(code, -1) {
+	// Sensitive-source positions and bracket matching are
+	// computed once over the whole snippet, so checking
+	// each write call's argument list stays linear even
+	// for thousands of nested/unterminated calls (a
+	// per-call rescan of its argument text is quadratic).
+	cookieAt := sourceStarts(cookieSourceRe, code)
+	locationAt := sourceStarts(locationSourceRe, code)
+	closes := matchingCloses(code)
+	classify := func(open int, writeShape string) {
 		// Inspect exactly this call's argument list,
 		// balanced over nesting (literals are
 		// placeholders, so a semicolon or paren inside
 		// a string cannot truncate it), so a cookie
 		// read in the next statement is not blamed on
 		// this write and a long argument cannot hide
-		// the source.
-		args := callArgText(code, m[1]-1)
+		// the source: a source starting after '(' and
+		// before the matching close belongs to this
+		// call; one at or after the close belongs to
+		// the next statement.
+		close := len(code)
+		if c, ok := closes[open]; ok {
+			close = c
+		}
 		switch {
-		case cookieSourceRe.MatchString(args):
+		case sourceWithin(cookieAt, open, close):
 			add(VerdictWriteSensitiveSource, true,
-				"clipboard:writeText:cookie-source")
-		case locationSourceRe.MatchString(args):
+				writeShape+":cookie-source")
+		case sourceWithin(locationAt, open, close):
 			// Copy-link buttons write location.href by
 			// design (audit 2026-12-14): quiet inventory,
 			// cookie source stays loud.
-			add(VerdictWrite, false,
-				"clipboard:writeText:location-source")
+			add(VerdictWrite, false, writeShape+":location-source")
 		default:
-			add(VerdictWrite, false, "clipboard:writeText")
+			add(VerdictWrite, false, writeShape)
 		}
 	}
-	for _, m := range execCopyRe.FindAllStringSubmatch(code, -1) {
+	for _, m := range clipboardWriteRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			classify(m[1]-1, "clipboard:write")
+		}
+	}
+	for _, m := range writeTextRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			classify(m[1]-1, "clipboard:writeText")
+		}
+	}
+	for _, m := range execCopyRe.FindAllStringSubmatchIndex(code, -1) {
 		// execCommand command names are ASCII
 		// case-insensitive; the argument must be the
-		// literal itself, in any quote form.
-		if strings.EqualFold(literalValue(literals, m[1]), "copy") {
+		// literal itself (or a literal concatenation),
+		// in any quote form.
+		if boundaryBefore(code, m[0]) &&
+			strings.EqualFold(literalConcat(literals, code[m[2]:m[3]]), "copy") {
 			add(VerdictExecCommandCopy, false, "execCommand:copy")
 		}
 	}
 }
 
-// callArgText returns the argument text of the call whose
-// '(' is at code[open]; unterminated calls run to the end.
-func callArgText(code string, open int) string {
-	depth := 0
-	for i := open; i < len(code); i++ {
+// sourceStarts returns the sorted start offsets of every
+// boundary-clean match of re in code.
+func sourceStarts(re *regexp.Regexp, code string) []int {
+	var starts []int
+	for _, m := range re.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			starts = append(starts, m[0])
+		}
+	}
+	return starts
+}
+
+// sourceWithin reports whether a source match starts in
+// (open, close).
+func sourceWithin(starts []int, open, close int) bool {
+	i := sort.Search(len(starts), func(i int) bool { return starts[i] > open })
+	return i < len(starts) && starts[i] < close
+}
+
+// matchingCloses maps each opening bracket offset to its
+// matching closing bracket offset in one stack pass;
+// unterminated openers are absent (their argument list
+// runs to the end). Bracket types are not distinguished,
+// matching the previous depth-counting semantics.
+func matchingCloses(code string) map[int]int {
+	closes := map[int]int{}
+	var stack []int
+	for i := 0; i < len(code); i++ {
 		switch code[i] {
 		case '(', '[', '{':
-			depth++
+			stack = append(stack, i)
 		case ')', ']', '}':
-			depth--
-			if depth == 0 {
-				return code[open+1 : i]
+			if len(stack) > 0 {
+				closes[stack[len(stack)-1]] = i
+				stack = stack[:len(stack)-1]
 			}
 		}
 	}
-	return code[open+1:]
+	return closes
+}
+
+// literalConcat decodes a placeholder or placeholder
+// concatenation capture to its literal value.
+func literalConcat(literals []string, capture string) string {
+	var value strings.Builder
+	for _, idx := range placeholderIdxRe.FindAllStringSubmatch(capture, -1) {
+		value.WriteString(literalValue(literals, idx[1]))
+	}
+	return value.String()
+}
+
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines into a
+// rendered detail: control/format characters drop,
+// every unicode space folds to one ASCII space.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it, so
+// padded spellings aggregate together.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -255,6 +420,15 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		// Percent-decoded control/format characters in
+		// a segment must not inject lines into a detail
+		// or split one page into two templates.
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

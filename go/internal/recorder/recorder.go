@@ -121,8 +121,30 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 		if _, err := s.Check(req.URL.String()); err != nil {
 			return http.ErrUseLastResponse
 		}
+		// Auth material must not ride a redirect to a
+		// different host (a different port is a different
+		// origin) or down from https to http. Go strips
+		// only its own sensitive-header list, and only
+		// across domains — a custom X-Api-Key, and even
+		// Authorization/Cookie across ports on one host,
+		// would otherwise be forwarded to whatever the
+		// in-scope seed URL bounces to. Keep only safe
+		// negotiation headers on such hops.
+		first := via[0].URL
+		if !strings.EqualFold(req.URL.Host, first.Host) ||
+			(strings.EqualFold(first.Scheme, "https") &&
+				strings.EqualFold(req.URL.Scheme, "http")) {
+			for name := range req.Header {
+				switch http.CanonicalHeaderKey(name) {
+				case "Accept", "Accept-Language", "User-Agent", "Content-Type":
+				default:
+					delete(req.Header, name)
+				}
+			}
+		}
 		return nil
 	}
+	identity.Label = normalizeLabel(identity.Label)
 	return &Recorder{identity: identity, scope: s, client: &clone}
 }
 
@@ -136,6 +158,10 @@ func (r *Recorder) IdentityLabel() string { return r.identity.Label }
 // recorded. Per-request headers are merged over the session headers.
 // Exactly one Exchange is appended to the recording and returned.
 func (r *Recorder) Request(method, url string, headers map[string]string, body string) (models.Exchange, error) {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = http.MethodGet
+	}
 	if _, err := r.scope.Check(url); err != nil {
 		return models.Exchange{}, err
 	}
@@ -169,10 +195,17 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		return models.Exchange{}, fmt.Errorf(
 			"response body exceeds %d bytes; refusing to record", MaxResponseBytes)
 	}
+	// The fragment is never sent to the server and can
+	// carry tokens (OAuth implicit flow); it must not
+	// reach the recording or the export.
+	recordedURL := url
+	if i := strings.IndexByte(recordedURL, '#'); i >= 0 {
+		recordedURL = recordedURL[:i]
+	}
 	exchange := models.Exchange{
 		IdentityLabel: r.identity.Label,
 		Method:        method,
-		URL:           url,
+		URL:           recordedURL,
 		Status:        resp.StatusCode,
 		RequestBody:   body,
 		ResponseBody:  string(respBody),
@@ -359,7 +392,23 @@ func DumpExchanges(exchanges []models.Exchange, path string) error {
 	if err := enc.Encode(records); err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
+	// A recording carries private response bodies and
+	// canary markers: owner-only, like a marker file.
+	// Chmod after open so a pre-existing world-readable
+	// file does not keep its mode through truncation.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // LoadExchanges reads a file written by Recorder.Export back into
@@ -367,8 +416,29 @@ func DumpExchanges(exchanges []models.Exchange, path string) error {
 //
 // Returns an error if the file is not a list of exchange objects
 // with the exported fields.
+// maxRecordingFileBytes bounds LoadExchanges/LoadHar so a
+// hostile or corrupt capture cannot exhaust memory. It is
+// a var so tests can lower it.
+var maxRecordingFileBytes int64 = 512 << 20
+
+func readRecordingFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxRecordingFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxRecordingFileBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes; refusing to load it.", path, maxRecordingFileBytes)
+	}
+	return raw, nil
+}
+
 func LoadExchanges(path string) ([]models.Exchange, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readRecordingFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +701,7 @@ func LoadHar(path, identityLabel string) ([]models.Exchange, error) {
 // from the capture; secret values are dropped by
 // SanitizeHeaders and never reach the Exchange.
 func LoadHarWithHeaders(path, identityLabel string, captureHeaders bool) ([]models.Exchange, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readRecordingFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -687,10 +757,18 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 	if !ok {
 		return models.Exchange{}, false, nil
 	}
-	method, _ := request["method"].(string)
-	reqURL, _ := request["url"].(string)
+	methodRaw, _ := request["method"].(string)
+	method := strings.ToUpper(strings.TrimSpace(methodRaw))
+	urlRaw, _ := request["url"].(string)
+	reqURL := strings.TrimSpace(urlRaw)
+	if i := strings.IndexByte(reqURL, '#'); i >= 0 {
+		reqURL = reqURL[:i] // fragments can carry tokens; never sent, never stored
+	}
 	status, ok := numberToInt(response["status"])
-	if method == "" || reqURL == "" || !ok {
+	if method == "" || reqURL == "" || !ok || status < 100 || status > 599 {
+		// Status 0 (failed request) and other non-HTTP
+		// statuses are not exchanges; importing them
+		// would fabricate judgeable traffic.
 		return models.Exchange{}, false, nil
 	}
 	requestBody := ""
@@ -731,7 +809,7 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 		}
 	}
 	exchange := models.Exchange{
-		IdentityLabel: identityLabel,
+		IdentityLabel: normalizeLabel(identityLabel),
 		Method:        method,
 		URL:           reqURL,
 		Status:        status,
@@ -773,4 +851,22 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// normalizeLabel folds an identity label to its first
+// field, dropping format characters, so padding cannot
+// split one identity into two and a newline cannot
+// inject lines into reports that print the label.
+func normalizeLabel(label string) string {
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, fields[0])
 }

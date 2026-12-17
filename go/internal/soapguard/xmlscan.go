@@ -399,19 +399,7 @@ func faultCategories(body string) []string {
 		// Element text up to the next '<', or a CDATA
 		// section's content. Entities are decoded before
 		// categorising; the text is never retained.
-		text := ""
-		if strings.HasPrefix(body[pos:], "<![CDATA[") {
-			if end := strings.Index(body[pos+9:], "]]>"); end >= 0 {
-				text = body[pos+9 : pos+9+end]
-			}
-		} else {
-			end := strings.IndexByte(body[pos:], '<')
-			text = body[pos:]
-			if end >= 0 {
-				text = body[pos : pos+end]
-			}
-			text = html.UnescapeString(text)
-		}
+		text := faultText(body, pos, t.local)
 		if cats := categoriseFaultText(text); len(cats) > 0 {
 			return cats
 		}
@@ -419,6 +407,49 @@ func faultCategories(body string) []string {
 		// faultstring/Text (another language) may carry
 		// the detail.
 	}
+}
+
+// faultText gathers the text of a faultstring/Text element
+// starting at pos, including text nested in child elements
+// and CDATA sections, up to its closing tag. The text is
+// categorised transiently and never retained.
+func faultText(body string, pos int, local string) string {
+	var b strings.Builder
+	depth := 1
+	for pos < len(body) && depth > 0 {
+		if strings.HasPrefix(body[pos:], "<![CDATA[") {
+			end := strings.Index(body[pos+9:], "]]>")
+			if end < 0 {
+				break
+			}
+			b.WriteString(body[pos+9 : pos+9+end])
+			pos += 9 + end + 3
+			continue
+		}
+		if body[pos] == '<' {
+			t, ok := nextTag(body, pos)
+			if !ok {
+				break
+			}
+			if t.local == local {
+				if t.closing {
+					depth--
+				} else if !t.selfClosing {
+					depth++
+				}
+			}
+			pos = t.end
+			continue
+		}
+		end := strings.IndexByte(body[pos:], '<')
+		if end < 0 {
+			b.WriteString(html.UnescapeString(body[pos:]))
+			break
+		}
+		b.WriteString(html.UnescapeString(body[pos : pos+end]))
+		pos += end
+	}
+	return b.String()
 }
 
 // categoriseFaultText maps fault text to detail

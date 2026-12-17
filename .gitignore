@@ -21,3 +21,4 @@ labs/native/extract-*
 labs/native/*.log
 labs/native/*.tgz
 labs/native/mongo/mongodb-linux-*/
+*-marker.txt

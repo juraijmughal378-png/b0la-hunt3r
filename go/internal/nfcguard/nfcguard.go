@@ -149,9 +149,50 @@ var ctorPatterns = []struct {
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `NDEFReader`), VerdictReader, "new NDEFReader"},
 }
 
+// scanNeedles is the cheap prefilter: every matchable
+// shape carries a needle (or a \u escape / HTML entity
+// spelling one, or a global qualifier for a bracket-
+// concatenated name); bodies without any cannot match,
+// so skip the lex entirely.
+var scanNeedles = []string{
+	"ndef", "window", "globalthis", "self", `\u`, "&#",
+}
+
+func mayContain(body string) bool {
+	lower := strings.ToLower(body)
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// Receiver and constructor-alias tracking, processed in
+// source order: scan/write count only on a receiver
+// with NFC evidence at that point — a variable (or
+// property path) assigned a new NDEFReader earlier in
+// the snippet and not since reassigned, a copy of one,
+// an ndef-named receiver, or a directly chained
+// construction. A generic .scan()/.write() (barcode
+// scanner, stream, undefined.write) is not Web NFC.
+var (
+	nfcPath      = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*`
+	nfcAssignRe  = regexp.MustCompile(`(` + nfcPath + `)\s*(\?\?|\|\||&&)?=`)
+	nfcMethodRe  = regexp.MustCompile(`(` + nfcPath + `)\s*\.\s*(scan|write)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	nfcCtorUseRe = regexp.MustCompile(`(?:new\s*(?:\(\s*)*` + globalQualifier + `|Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `)([A-Za-z_$][A-Za-z0-9_$]*)`)
+	nfcChainRe   = regexp.MustCompile(`^\s*(?:\)\s*)*(?:\([^()]*\)\s*)?(?:\)\s*)*\.\s*(scan|write)\s*\(`)
+	nfcNewRHSRe  = regexp.MustCompile(`^\s*(?:\(\s*)*new\s*(?:\(\s*)*` + globalQualifier + `([A-Za-z_$][A-Za-z0-9_$]*)`)
+	nfcCtorRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*` + globalQualifier + `NDEFReader\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	nfcCopyRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*(` + nfcPath + `)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+)
+
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	if !mayContain(body) {
+		return
+	}
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
 	emit := func(verdict, shape string) {
@@ -170,50 +211,148 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 			}
 		}
-		// scan/write count only on a receiver with NFC
-		// evidence: a variable assigned a new
-		// NDEFReader in this snippet, an ndef-named
-		// receiver, or a directly chained construction.
-		// A generic .scan()/.write() (barcode scanner,
-		// stream) is not Web NFC.
-		tracked := map[string]bool{}
-		for _, m := range nfcAssignRe.FindAllStringSubmatch(code, -1) {
-			tracked[m[1]] = true
+		scanTracked(code, emit)
+	}
+}
+
+func scanTracked(code string, emit func(verdict, shape string)) {
+	emitMethod := func(method string) {
+		if method == "scan" {
+			emit(VerdictScan, "ndef.scan")
+		} else {
+			emit(VerdictWrite, "ndef.write")
 		}
-		for _, m := range nfcDirectRe.FindAllStringSubmatch(code, -1) {
-			if m[1] == "scan" {
-				emit(VerdictScan, "ndef.scan")
-			} else {
-				emit(VerdictWrite, "ndef.write")
+	}
+	type event struct {
+		at     int
+		kind   int // 0 assign, 1 method call, 2 ctor use
+		path   string
+		rhs    string
+		rest   string
+		logic  bool
+		method string
+	}
+	var events []event
+	for _, m := range nfcAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || isCompareOrArrow(code, m[1]) {
+			continue
+		}
+		events = append(events, event{
+			at: m[0], kind: 0, path: normalizePath(code[m[2]:m[3]]),
+			rhs: code[m[1]:], logic: m[4] >= 0,
+		})
+	}
+	for _, m := range nfcMethodRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		events = append(events, event{
+			at: m[0], kind: 1, path: normalizePath(code[m[2]:m[3]]),
+			method: code[m[4]:m[5]],
+		})
+	}
+	for _, m := range nfcCtorUseRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
+			continue
+		}
+		events = append(events, event{
+			at: m[0], kind: 2, path: code[m[2]:m[3]],
+			rest: code[m[1]:],
+		})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].at != events[j].at {
+			return events[i].at < events[j].at
+		}
+		return events[i].kind < events[j].kind
+	})
+	receivers := map[string]bool{}
+	ctorAliases := map[string]bool{}
+	for _, e := range events {
+		switch e.kind {
+		case 1:
+			if receivers[e.path] || isNDEFNamed(e.path) {
+				emitMethod(e.method)
 			}
-		}
-		for _, m := range nfcMethodRe.FindAllStringSubmatchIndex(code, -1) {
-			receiver := code[m[2]:m[3]]
-			method := code[m[4]:m[5]]
-			if !tracked[receiver] &&
-				!strings.Contains(strings.ToLower(receiver), "ndef") {
+		case 2:
+			if e.path != "NDEFReader" && !ctorAliases[e.path] {
 				continue
 			}
-			// A directly chained construction was
-			// already counted above; its receiver
-			// here would be the constructor name.
-			if receiver == "NDEFReader" {
+			if e.path != "NDEFReader" {
+				emit(VerdictReader, "new NDEFReader")
+			}
+			if m := nfcChainRe.FindStringSubmatch(e.rest); m != nil {
+				emitMethod(m[1])
+			}
+		case 0:
+			if m := nfcNewRHSRe.FindStringSubmatch(e.rhs); m != nil &&
+				(m[1] == "NDEFReader" || ctorAliases[m[1]]) {
+				receivers[e.path] = true
 				continue
 			}
-			if method == "scan" {
-				emit(VerdictScan, "ndef.scan")
-			} else {
-				emit(VerdictWrite, "ndef.write")
+			if nfcCtorRHSRe.MatchString(e.rhs) &&
+				!strings.Contains(e.path, ".") {
+				ctorAliases[e.path] = true
+				continue
+			}
+			if m := nfcCopyRHSRe.FindStringSubmatch(e.rhs); m != nil {
+				src := normalizePath(m[1])
+				if receivers[src] {
+					receivers[e.path] = true
+					continue
+				}
+				if ctorAliases[src] && !strings.Contains(e.path, ".") {
+					ctorAliases[e.path] = true
+					continue
+				}
+			}
+			if !e.logic {
+				delete(receivers, e.path)
+				delete(ctorAliases, e.path)
 			}
 		}
 	}
 }
 
-var (
-	nfcAssignRe = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*new\s*(?:\(\s*)*` + globalQualifier + `NDEFReader`)
-	nfcDirectRe = regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `NDEFReader\s*\(\s*\)\s*\.\s*(scan|write)\s*\(`)
-	nfcMethodRe = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(scan|write)\s*\(`)
-)
+// isNDEFNamed reports whether the receiver's last path
+// segment carries ndef as a name part (ndef, ndefReader,
+// myNdef, tag_ndef) — not merely as letters inside
+// another word (undefined, indefinitely).
+func isNDEFNamed(path string) bool {
+	seg := path
+	if i := strings.LastIndex(path, "."); i >= 0 {
+		seg = path[i+1:]
+	}
+	if seg == "NDEFReader" {
+		return false
+	}
+	lower := strings.ToLower(seg)
+	if lower == "ndef" || strings.Contains(seg, "Ndef") ||
+		strings.Contains(seg, "NDEF") {
+		return true
+	}
+	if strings.HasPrefix(lower, "ndef") && len(seg) > 4 {
+		c := seg[4]
+		return c == '_' || c == '$' ||
+			c >= '0' && c <= '9' || c >= 'A' && c <= 'Z'
+	}
+	return strings.HasSuffix(lower, "_ndef")
+}
+
+func normalizePath(path string) string {
+	return strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, path)
+}
+
+// isCompareOrArrow reports whether the = ending at i
+// is really ==, === or =>, not an assignment.
+func isCompareOrArrow(code string, i int) bool {
+	return i < len(code) && (code[i] == '=' || code[i] == '>')
+}
 
 // globalQualifier is an optional global-object qualifier
 // (window., globalThis. or self.); bracket access is

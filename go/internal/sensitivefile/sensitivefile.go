@@ -68,6 +68,7 @@ package sensitivefile
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -187,16 +188,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := ""
-		if fields := strings.Fields(ex.Method); len(fields) > 0 {
-			method = strings.ToUpper(fields[0])
-		}
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		method := normalizeMethod(ex.Method)
 		if method == "" {
 			continue
 		}
@@ -212,8 +204,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		if label := strings.Fields(ex.IdentityLabel); len(label) > 0 {
-			agg.identities[label[0]] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
 		if ex.Status >= 200 && ex.Status < 300 {
@@ -288,7 +280,7 @@ func onlyRefused(statuses []int) bool {
 // The query string is never consulted, so a sensitive
 // name riding in a parameter value does not count.
 func parseSensitiveFileExchange(ex models.Exchange) (*url.URL, []string, string, bool) {
-	parsed, err := url.Parse(ex.URL)
+	parsed, err := parseBrowserURL(ex.URL)
 	if err != nil || parsed.Host == "" {
 		return nil, nil, "", false
 	}
@@ -399,7 +391,8 @@ func isShareable(base string) bool {
 		}
 		core = next
 	}
-	if core == "id_rsa.pub" || core == "wp-config-sample.php" {
+	if strings.HasPrefix(core, "id_") && strings.HasSuffix(core, ".pub") ||
+		core == "wp-config-sample.php" {
 		return true
 	}
 	for _, marker := range []string{".example", ".sample", ".template"} {
@@ -446,7 +439,7 @@ func hasBackupSuffix(base string) bool {
 // segment.
 func namedKind(parent, base string) (string, bool) {
 	switch {
-	case parent == ".git" && (base == "config" || base == "head"):
+	case parent == ".git" && (base == "config" || base == "head" || base == "credentials"):
 		return KindGit, true
 	case parent == ".aws" && base == "credentials":
 		return KindAWSCredentials, true
@@ -456,9 +449,12 @@ func namedKind(parent, base string) (string, bool) {
 		return KindSQLDump, true
 	case base == "wp-config.php" || base == "config.php":
 		return KindPHPConfig, true
-	case base == "credentials" || base == "credentials.json" || base == ".htpasswd":
+	case base == "credentials" || base == "credentials.json" || base == ".htpasswd" ||
+		base == ".npmrc" || base == ".pypirc":
 		return KindCredentials, true
-	case base == "private.key" || base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa":
+	case base == "private.key" || base == "id_rsa" || base == "id_ed25519" ||
+		base == "id_ecdsa" || base == "id_dsa" ||
+		base == "id_ed25519_sk" || base == "id_ecdsa_sk":
 		return KindPrivateKey, true
 	case base == "docker-compose.yml" || base == "docker-compose.yaml" ||
 		base == "compose.yml" || base == "compose.yaml" ||
@@ -500,14 +496,9 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 			parts = append(parts, url.PathEscape(models.FoldPathSegment(seg)))
 		}
 	}
-	host := strings.ToLower(parsed.Host)
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
-			host = host[:i]
-		}
-	}
-	host = strings.TrimSuffix(host, ".")
-	return strings.ToLower(parsed.Scheme) + "://" + host + "/" + strings.Join(parts, "/")
+	return strings.ToLower(parsed.Scheme) + "://" +
+		canonicalHostPort(parsed.Scheme, parsed.Host) +
+		"/" + strings.Join(parts, "/")
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -562,4 +553,185 @@ func tokenInName(lower string) bool {
 		}
 	}
 	return false
+}
+
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and turning
+// controls into field breaks, so padded spellings of one
+// identity aggregate and a label cannot inject lines into
+// a rendered detail (wave-34 sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+			r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod takes the first field of a method,
+// upper-cases it and keeps token characters only. Digits
+// stay: GET2 is a different method from GET, not a padded
+// spelling of it.
+func normalizeMethod(method string) string {
+	fields := strings.Fields(method)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z':
+			return r - ('a' - 'A')
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
+			return r
+		}
+		return -1
+	}, fields[0])
+}
+
+// parseBrowserURL parses a recorded URL the way a browser
+// resolves it for the host: tab/newline bytes are stripped,
+// backslashes are slashes for http(s), and percent-encoded
+// host characters decode before resolution (Go's parser
+// rejects escapes in the host). The decoded host must be
+// plain host characters.
+func parseBrowserURL(raw string) (*url.URL, error) {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	if i := strings.Index(clean, ":"); i > 0 {
+		scheme := strings.ToLower(clean[:i])
+		if scheme == "http" || scheme == "https" {
+			clean = scheme + strings.ReplaceAll(clean[i:], "\\", "/")
+		}
+	}
+	parsed, err := url.Parse(clean)
+	if err == nil {
+		return parsed, nil
+	}
+	i := strings.Index(clean, "://")
+	if i < 0 {
+		return nil, err
+	}
+	rest := clean[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return nil, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return nil, err
+		}
+	}
+	return url.Parse(clean[:i+3] + userinfo + decoded + suffix)
+}
+
+// canonicalHostPort renders a host[:port] authority in
+// canonical form: lower case, trailing dot dropped, IP
+// spellings folded (WHATWG IPv4 forms and IPv6), and the
+// port dropped only when it is the scheme's default —
+// http://host:443 is a different service from
+// http://host, and must not merge with it.
+func canonicalHostPort(scheme, hostport string) string {
+	host, port := hostport, ""
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		host, port = h, p
+	} else {
+		host = strings.Trim(hostport, "[]")
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	} else if v4, ok := parseWHATWGIPv4(host); ok {
+		host = v4
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	defaultPort := map[string]string{"http": "80", "https": "443"}[strings.ToLower(scheme)]
+	if port == "" || port == defaultPort {
+		return host
+	}
+	return host + ":" + port
+}
+
+// parseWHATWGIPv4 folds WHATWG IPv4 spellings (127.1,
+// 0x7f000001, 0177.0.0.1, 2130706433) to dotted decimal.
+func parseWHATWGIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	var addr uint32
+	for i := 0; i < len(nums)-1; i++ {
+		addr |= uint32(nums[i]) << (8 * (3 - i))
+	}
+	addr |= uint32(last)
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }

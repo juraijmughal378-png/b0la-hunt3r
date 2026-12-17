@@ -68,6 +68,7 @@ package loginthrottle
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -172,7 +173,11 @@ func (e Entry) failureBreakdown() string {
 	sort.Strings(identities)
 	parts := make([]string, 0, len(identities))
 	for _, identity := range identities {
-		parts = append(parts, fmt.Sprintf("%s=%d", identity, e.Failures[identity]))
+		name := identity
+		if name == "" {
+			name = "(unlabelled)"
+		}
+		parts = append(parts, fmt.Sprintf("%s=%d", name, e.Failures[identity]))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -251,7 +256,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		label := strings.TrimSpace(ex.IdentityLabel)
+		label := normalizeLabel(ex.IdentityLabel)
 		if label != "" {
 			agg.identities[label] = true
 		}
@@ -259,7 +264,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			agg.onlyServed = false
 		}
-		if isFailure(ex) && label != "" {
+		if isFailure(ex) {
+			// Unlabelled failures count under "" so the
+			// threshold sees them; Identities stays clean.
 			agg.entry.Failures[label]++
 		}
 		if isThrottled(ex) {
@@ -315,12 +322,23 @@ func rank(verdict string) int {
 // isThrottled reports whether a response is throttled: a
 // 429 status, or a response body carrying a lockout
 // phrase. The request body is never consulted.
+// maxBodyScan bounds response bodies scanned for
+// failure/lockout phrases.
+const maxBodyScan = 256 * 1024
+
+func boundedBody(body string) string {
+	if len(body) > maxBodyScan {
+		return body[:maxBodyScan]
+	}
+	return body
+}
+
 func isFailure(ex models.Exchange) bool {
 	if ex.Status == 401 || ex.Status == 403 {
 		return true
 	}
 	if ex.Status == 400 {
-		body := strings.ToLower(ex.ResponseBody)
+		body := strings.ToLower(boundedBody(ex.ResponseBody))
 		return strings.Contains(body, "invalid credentials") ||
 			strings.Contains(body, "invalid username") ||
 			strings.Contains(body, "incorrect password")
@@ -329,13 +347,15 @@ func isFailure(ex models.Exchange) bool {
 }
 
 func isThrottled(ex models.Exchange) bool {
-	if ex.Status == 429 || models.HasHeader(ex.ResponseHeaders, "retry-after") {
-		return true
-	}
+	// A served login is not throttled, whatever headers
+	// or incidental body words it carries.
 	if ex.Status >= 200 && ex.Status < 300 {
 		return false
 	}
-	body := strings.ToLower(ex.ResponseBody)
+	if ex.Status == 429 || models.HasHeader(ex.ResponseHeaders, "retry-after") {
+		return true
+	}
+	body := strings.ToLower(boundedBody(ex.ResponseBody))
 	for _, phrase := range lockoutPhrases {
 		if strings.Contains(body, phrase) {
 			return true
@@ -349,7 +369,7 @@ func isThrottled(ex models.Exchange) bool {
 // http(s) URLs and relative paths count; other schemes,
 // malformed URLs and non-auth paths are ignored.
 func parseAuthExchange(ex models.Exchange) (*url.URL, bool) {
-	parsed, err := url.Parse(ex.URL)
+	parsed, err := url.Parse(browserURLSpelling(ex.URL))
 	if err != nil {
 		return nil, false
 	}
@@ -438,7 +458,7 @@ func endpointTemplate(parsed *url.URL) string {
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		endpoint = normaliseHost(parsed.Host) + endpoint
+		endpoint = normaliseHost(parsed.Scheme, parsed.Host) + endpoint
 		if parsed.Scheme != "" {
 			endpoint = strings.ToLower(parsed.Scheme) + "://" + endpoint
 		}
@@ -451,20 +471,111 @@ func authSegmentName(seg string) string {
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
-	if i := strings.LastIndex(seg, "."); i > 0 {
+	// Strip extension suffixes repeatedly: login..php and
+	// login.php.json route as login on common stacks.
+	for {
+		i := strings.LastIndex(seg, ".")
+		if i <= 0 {
+			return seg
+		}
 		seg = seg[:i]
 	}
-	return seg
 }
 
-func normaliseHost(host string) string {
+// normaliseHost folds host spellings of one endpoint:
+// case, trailing dot, the scheme's own default port
+// (only that scheme's — http://h:443 is a different
+// endpoint from http://h) and IPv6 literal spellings.
+func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
-			host = host[:i]
+	name, port := host, ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		name, port = h, p
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
+	}
+	name = strings.TrimSuffix(name, ".")
+	if ip := net.ParseIP(name); ip != nil {
+		name = ip.String()
+	}
+	if strings.Contains(name, ":") {
+		name = "[" + name + "]"
+	}
+	defaultPort := map[string]string{"http": "80", "https": "443"}[strings.ToLower(scheme)]
+	if port == "" || port == defaultPort {
+		return name
+	}
+	return name + ":" + port
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line (sibling pattern).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it before Go parses it: tab/newline
+// characters are stripped, backslashes are path
+// separators for http(s), and a percent-encoded host is
+// decoded (Go's parser rejects escapes there outright,
+// which would drop the exchange entirely).
+func browserURLSpelling(raw string) string {
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	}
+	return decodePercentHost(raw)
+}
+
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
 }
 
 func shortIDSegment(seg string) bool {

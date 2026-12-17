@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -144,7 +145,19 @@ var (
 	geoAliasRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*geolocation\b`)
 	geoDestructureRe = regexp.MustCompile(
-		`\{\s*geolocation(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
+		`\{\s*geolocation(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
+	// geoFeatureRe is a method feature test on the
+	// geolocation object itself.
+	geoFeatureRe = regexp.MustCompile(
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*` + navigatorQualifier + `\s*\.\s*geolocation\b`)
+	// geoMethodAliasRe / geoMethodDestructureRe track a
+	// method taken off the geolocation object, so a later
+	// bare call still inventories.
+	geoMethodAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*geolocation\s*\.\s*(getCurrentPosition|watchPosition|clearWatch)\b`)
+	geoMethodDestructureRe = regexp.MustCompile(
+		`\{\s*(getCurrentPosition|watchPosition|clearWatch)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\s*\.\s*geolocation\b`)
+	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
 // scan inventories one body: executable snippets only,
@@ -170,23 +183,40 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		if !snippetMayMatch(snippet, "olocation", "osition", "learWatch") {
+			continue
+		}
+		code, literals := lexJS(snippet)
 		for _, m := range geoDirectRe.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(code[m[2]:m[3]])
 			}
+		}
+		for _, m := range geoFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) || !receiverEndsHere(code, m[1]) {
+				continue
+			}
+			name := ""
+			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
+				name += literalValue(literals, p[1])
+			}
+			emitMethod(name)
 		}
 		aliases := map[string]bool{}
 		for _, m := range geoAliasRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
 			}
-			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") ||
+				strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
 				continue
 			}
 			aliases[code[m[2]:m[3]]] = true
 		}
 		for _, m := range geoDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !receiverEndsHere(code, m[1]) {
+				continue
+			}
 			nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
 			if nav < 0 {
 				continue
@@ -213,6 +243,49 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			for _, m := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {
 					emitMethod(code[m[2]:m[3]])
+				}
+			}
+		}
+		methodAliases := map[string]string{}
+		for _, m := range geoMethodAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "(") ||
+				strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") {
+				continue
+			}
+			methodAliases[code[m[2]:m[3]]] = code[m[4]:m[5]]
+		}
+		for _, m := range geoMethodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !receiverEndsHere(code, m[1]) {
+				continue
+			}
+			nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
+			if nav < 0 {
+				continue
+			}
+			start := m[0] + nav
+			prefix := strings.TrimSpace(code[:start])
+			for _, q := range []string{"window.", "globalThis.", "self."} {
+				if strings.HasSuffix(prefix, q) {
+					start = strings.LastIndex(code[:start], strings.TrimSuffix(q, "."))
+				}
+			}
+			if !boundaryBefore(code, start) {
+				continue
+			}
+			alias := code[m[2]:m[3]]
+			if m[4] >= 0 {
+				alias = code[m[4]:m[5]]
+			}
+			methodAliases[alias] = code[m[2]:m[3]]
+		}
+		for alias, method := range methodAliases {
+			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			for _, m := range callRe.FindAllStringIndex(code, -1) {
+				if boundaryBefore(code, m[0]) {
+					emitMethod(method)
 				}
 			}
 		}
@@ -296,30 +369,105 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings of one
-// identity aggregate together and a label cannot
-// inject lines into a rendered detail.
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines into a
+// rendered detail: control/format characters drop,
+// every unicode space folds to one ASCII space.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it, so
+// padded spellings aggregate together.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
 	}, method)
 	return strings.ToUpper(method)
+}
+
+// foldHost maps fullwidth ASCII and ideographic /
+// fullwidth dots to ASCII, as browser host parsing
+// (UTS-46) does before resolving: ｌocalhost and
+// app。localhost are loopback spellings.
+func foldHost(host string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3002' || r == '\uff61':
+			return '.'
+		}
+		return r
+	}, host)
+}
+
+// receiverEndsHere reports whether a feature-test
+// receiver ending at i really ends there: a following
+// member access ('x' in navigator.foo) tests a
+// different object and stays inert.
+func receiverEndsHere(code string, i int) bool {
+	rest := strings.TrimSpace(code[i:])
+	return !strings.HasPrefix(rest, ".") &&
+		!strings.HasPrefix(rest, "[")
+}
+
+// memberAfterCall reports whether the call whose
+// opening paren is at open is followed by a member
+// access or index, so the assigned value is a member
+// of the result, not the result itself.
+func memberAfterCall(code string, open int) bool {
+	depth := 0
+	for i := open; i < len(code); i++ {
+		switch code[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				rest := strings.TrimSpace(code[i+1:])
+				return strings.HasPrefix(rest, ".") ||
+					strings.HasPrefix(rest, "[")
+			}
+		}
+	}
+	return false
+}
+
+// snippetMayMatch is the keyword prefilter: a snippet
+// with no keyword fragment and no unicode escape
+// cannot contain a listed shape (every escape-spelled
+// keyword carries a \u), so large benign bodies skip
+// the lexer entirely.
+func snippetMayMatch(snippet string, fragments ...string) bool {
+	if strings.Contains(snippet, `\u`) ||
+		strings.Contains(snippet, "'+") || strings.Contains(snippet, "+'") ||
+		strings.Contains(snippet, `"+`) || strings.Contains(snippet, `+"`) {
+		// Escape-spelled and literal-concatenated
+		// keywords carry no plain fragment.
+		return true
+	}
+	for _, fragment := range fragments {
+		if strings.Contains(snippet, fragment) {
+			return true
+		}
+	}
+	return false
 }
 
 // isLoopbackHost reports whether the host is one
@@ -331,6 +479,7 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
+	host = foldHost(host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
