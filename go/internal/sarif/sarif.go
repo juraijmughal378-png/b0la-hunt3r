@@ -33,13 +33,9 @@
 package sarif
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
-	"sort"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -200,12 +196,7 @@ func BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log 
 	for _, finding := range findings {
 		results = append(results, exposureResult(finding))
 	}
-	sort.SliceStable(results, func(i, j int) bool {
-		if results[i].RuleID != results[j].RuleID {
-			return results[i].RuleID < results[j].RuleID
-		}
-		return fingerprintOf(results[i]) < fingerprintOf(results[j])
-	})
+	results = sortAndDedupeResults(results)
 	return &Log{
 		Version: "2.1.0",
 		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
@@ -223,9 +214,12 @@ func BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log 
 	}
 }
 
-// Marshal renders the log as indented JSON.
+// Marshal renders the log as indented JSON. The log is
+// normalised first (wave 53): even a hand-built or nil Log
+// marshals to a structurally valid, secret-free SARIF
+// document, never "null".
 func (l *Log) Marshal() ([]byte, error) {
-	return json.MarshalIndent(l, "", "  ")
+	return json.MarshalIndent(normalizeLog(l), "", "  ")
 }
 
 // WriteLog builds the log and writes it to path (0644).
@@ -243,38 +237,55 @@ func WriteLog(path string, flagged []FlaggedVerdict, findings []models.ExposureF
 
 func verdictResult(item FlaggedVerdict) Result {
 	verdict := item.Verdict
+	verdictName := cleanEnum(verdict.Verdict, map[string]bool{
+		"policy_violation": true, "inconclusive": true, "as_expected": true,
+	}, "inconclusive")
 	rule, level := RuleInconclusive, "note"
-	if verdict.Verdict == "policy_violation" {
+	if verdictName == "policy_violation" {
 		rule, level = RulePolicyViolation, "error"
 	}
+	identity := cleanLabel(verdict.IdentityLabel, "unknown")
+	objectID := cleanLabel(verdict.ObjectID, "unknown")
+	expected := cleanEnum(verdict.Expected, map[string]bool{
+		"allowed": true, "denied": true, "unknown": true,
+	}, "unknown")
+	detail := cleanFreeText(verdict.Detail, maxDetailLen)
+	if detail == "" {
+		detail = "no detail recorded"
+	}
+	method := cleanMethod(item.Method)
+	uri := artifactURI(item.URL)
 	message := fmt.Sprintf("%s -> object %s (expected %s): %s",
-		verdict.IdentityLabel, verdict.ObjectID, verdict.Expected, verdict.Detail)
+		identity, objectID, expected, detail)
 	return Result{
 		RuleID:  rule,
 		Level:   level,
 		Message: Text{message},
 		Locations: []Location{{
 			PhysicalLocation: PhysicalLocation{
-				ArtifactLocation: ArtifactLocation{URI: artifactURI(item.URL)}},
+				ArtifactLocation: ArtifactLocation{URI: uri}},
 			LogicalLocations: []LogicalLocation{{
-				Name: endpointName(item.Method, item.URL), Kind: "function"}},
+				Name: endpointName(method, item.URL), Kind: "function"}},
 		}},
 		Fingerprints: map[string]string{
-			"b0la/v1": fingerprint(rule, verdict.IdentityLabel, verdict.ObjectID, item.Method, item.URL),
+			"b0la/v1": fingerprint(rule, identity, objectID, method, uri),
 		},
 		Properties: map[string]any{
-			"identity": verdict.IdentityLabel,
-			"objectId": verdict.ObjectID,
-			"expected": verdict.Expected,
-			"verdict":  verdict.Verdict,
-			"status":   item.Status,
+			"identity": identity,
+			"objectId": objectID,
+			"expected": expected,
+			"verdict":  verdictName,
+			"status":   clampStatus(item.Status),
 		},
 	}
 }
 
 func exposureResult(finding models.ExposureFinding) Result {
+	kind := cleanEnum(finding.Kind, map[string]bool{
+		"undeclared_field": true, "sensitive_field": true,
+	}, "undeclared_field")
 	rule := RuleExposureUndeclared
-	if finding.Kind == "sensitive_field" {
+	if kind == "sensitive_field" {
 		rule = RuleExposureSensitive
 	}
 	declared := "no schema to judge by"
@@ -285,58 +296,34 @@ func exposureResult(finding models.ExposureFinding) Result {
 			declared = "not declared by the spec"
 		}
 	}
+	method := cleanMethod(finding.Method)
+	operation := cleanOperation(finding.Operation)
+	fieldPath := cleanLabel(finding.FieldPath, "unknown")
+	identities := cleanIdentities(finding.Identities)
+	occurrences := clampOccurrences(finding.Occurrences)
+	uri := artifactURI(finding.URL)
 	message := fmt.Sprintf("%s %s: field %s (%s), seen for %s, %d occurrence(s)",
-		finding.Method, finding.Operation, finding.FieldPath, declared,
-		strings.Join(finding.Identities, ", "), finding.Occurrences)
+		method, operation, fieldPath, declared,
+		strings.Join(identities, ", "), occurrences)
 	return Result{
 		RuleID:  rule,
 		Level:   "warning",
 		Message: Text{message},
 		Locations: []Location{{
 			PhysicalLocation: PhysicalLocation{
-				ArtifactLocation: ArtifactLocation{URI: artifactURI(finding.URL)}},
+				ArtifactLocation: ArtifactLocation{URI: uri}},
 			LogicalLocations: []LogicalLocation{{
-				Name: endpointName(finding.Method, finding.URL), Kind: "function"}},
+				Name: endpointName(method, finding.URL), Kind: "function"}},
 		}},
 		Fingerprints: map[string]string{
-			"b0la/v1": fingerprint(rule, finding.Operation, finding.FieldPath, finding.Method, finding.URL),
+			"b0la/v1": fingerprint(rule, operation, fieldPath, method, uri),
 		},
 		Properties: map[string]any{
-			"operation":   finding.Operation,
-			"fieldPath":   finding.FieldPath,
-			"kind":        finding.Kind,
-			"identities":  finding.Identities,
-			"occurrences": finding.Occurrences,
+			"operation":   operation,
+			"fieldPath":   fieldPath,
+			"kind":        kind,
+			"identities":  identities,
+			"occurrences": occurrences,
 		},
 	}
-}
-
-// artifactURI renders a request URL as a SARIF artifact
-// location via models.RedactURL (wave 9): token-shaped
-// path segments fold to "{redacted}" and query, fragment
-// and userinfo are dropped.
-func artifactURI(rawURL string) string {
-	return models.RedactURL(rawURL)
-}
-
-// endpointName renders "METHOD /path" for a request URL,
-// with token-shaped path segments folded to "{redacted}"
-// (models.RedactPath, wave 9). An unparseable or pathless
-// URL renders "METHOD /" — never the raw URL, which could
-// carry userinfo or a credential.
-func endpointName(method, rawURL string) string {
-	if parsed, err := url.Parse(rawURL); err == nil && parsed.Path != "" {
-		return method + " " + models.RedactPath(parsed.Path)
-	}
-	return method + " /"
-}
-
-// fingerprint is the stable dedupe key for one result.
-func fingerprint(parts ...string) string {
-	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
-	return hex.EncodeToString(sum[:])
-}
-
-func fingerprintOf(r Result) string {
-	return r.Fingerprints["b0la/v1"]
 }

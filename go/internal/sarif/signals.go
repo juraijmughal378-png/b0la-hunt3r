@@ -1,12 +1,9 @@
 package sarif
 
 import (
-	"net/url"
 	"os"
 	"sort"
 	"strings"
-
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // SignalInput is one unified-roll-up signal, normalised by
@@ -21,13 +18,35 @@ type SignalInput struct {
 	Loud        bool
 }
 
+// signalRulePart normalises one module/verdict spelling to
+// a rule-ID part: upper-case, non-alphanumerics folded to
+// single underscores, bounded, never empty. Spellings that
+// differ only in case or separators ("admin-path",
+// "admin_path", "ADMIN PATH") share one rule.
+func signalRulePart(s string) string {
+	cleaned := strings.ToUpper(cleanSingleLine(s, 64))
+	var b strings.Builder
+	lastUnderscore := true
+	for _, r := range cleaned {
+		if ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') {
+			b.WriteRune(r)
+			lastUnderscore = false
+		} else if !lastUnderscore {
+			b.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "UNKNOWN"
+	}
+	return out
+}
+
 // signalRuleID derives a stable SARIF rule ID from the
 // module and verdict: BOLA_SIGNAL_<MODULE>_<VERDICT>.
 func signalRuleID(module, verdict string) string {
-	normalise := func(s string) string {
-		return strings.ToUpper(strings.NewReplacer("-", "_", " ", "_").Replace(s))
-	}
-	return "BOLA_SIGNAL_" + normalise(module) + "_" + normalise(verdict)
+	return "BOLA_SIGNAL_" + signalRulePart(module) + "_" + signalRulePart(verdict)
 }
 
 // BuildSignalLog builds a SARIF log from roll-up signals.
@@ -36,22 +55,32 @@ func signalRuleID(module, verdict string) string {
 // "error" — signals are not findings, and the rule text
 // says so. Rules are generated per module+verdict pair
 // actually present, sorted; results carry stable
-// fingerprints for Code Scanning deduplication.
+// fingerprints for Code Scanning deduplication. Every
+// input field is scrubbed and canonicalised (wave 53), so
+// secret-shaped material, padding and input ordering
+// cannot reach or change the output.
 func BuildSignalLog(inputs []SignalInput) *Log {
 	ruleByID := map[string]Rule{}
 	results := []Result{}
 	for _, in := range inputs {
-		ruleID := signalRuleID(in.Module, in.Verdict)
+		module := cleanLabel(in.Module, "unknown")
+		verdict := cleanLabel(in.Verdict, "unknown")
+		ruleID := signalRuleID(module, verdict)
 		level := "note"
 		if in.Loud {
 			level = "warning"
 		}
-		if _, ok := ruleByID[ruleID]; !ok {
+		if existing, ok := ruleByID[ruleID]; !ok {
+			// Rule text derives from the normalised parts
+			// only, so colliding spellings and input order
+			// cannot change it.
+			modulePart := strings.ToLower(signalRulePart(module))
+			verdictPart := strings.ToLower(signalRulePart(verdict))
 			ruleByID[ruleID] = Rule{
 				ID:   ruleID,
-				Name: "Signal_" + in.Module,
+				Name: "Signal_" + signalRulePart(module) + "_" + signalRulePart(verdict),
 				ShortDescription: Text{
-					"Access-control signal " + in.Verdict + " from the " + in.Module +
+					"Access-control signal " + verdictPart + " from the " + modulePart +
 						" inventory — a reason to verify, not a finding."},
 				FullDescription: Text{
 					"B0LA-HUNT3R signals are deterministic shapes in recorded traffic that " +
@@ -59,28 +88,39 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 						"oracle confirms it under the second-run reproduction rule."},
 				DefaultConfiguration: Configuration{Level: level},
 			}
+		} else if levelRank(level) > levelRank(existing.DefaultConfiguration.Level) {
+			// A rule shared by loud and quiet signals
+			// defaults to the louder level, whichever
+			// arrived first.
+			existing.DefaultConfiguration.Level = level
+			ruleByID[ruleID] = existing
 		}
-		message := in.Detail
-		if in.Remediation != "" {
-			message += " Fix if confirmed: " + in.Remediation
+		detail := cleanFreeText(in.Detail, maxDetailLen)
+		if detail == "" {
+			detail = "signal recorded; verify before treating as a finding"
 		}
+		message := detail
+		if remediation := cleanFreeText(in.Remediation, maxDetailLen); remediation != "" {
+			message += " Fix if confirmed: " + remediation
+		}
+		artifact, logical := subjectParts(in.Subject)
 		results = append(results, Result{
 			RuleID:  ruleID,
 			Level:   level,
 			Message: Text{message},
 			Locations: []Location{{
 				PhysicalLocation: PhysicalLocation{
-					ArtifactLocation: ArtifactLocation{URI: redactSubject(in.Subject)}},
+					ArtifactLocation: ArtifactLocation{URI: artifact}},
 				LogicalLocations: []LogicalLocation{{
-					Name: redactSubject(in.Subject), Kind: "function"}},
+					Name: logical, Kind: "function"}},
 			}},
 			Fingerprints: map[string]string{
-				"b0la/v1": fingerprint(ruleID, in.Module, in.Verdict, in.Subject),
+				"b0la/v1": fingerprint(ruleID, logical, artifact),
 			},
 			Properties: map[string]any{
-				"module":  in.Module,
-				"verdict": in.Verdict,
-				"subject": redactSubject(in.Subject),
+				"module":  module,
+				"verdict": verdict,
+				"subject": logical,
 				"loud":    in.Loud,
 			},
 		})
@@ -90,12 +130,7 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 		rules = append(rules, rule)
 	}
 	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
-	sort.SliceStable(results, func(i, j int) bool {
-		if results[i].RuleID != results[j].RuleID {
-			return results[i].RuleID < results[j].RuleID
-		}
-		return fingerprintOf(results[i]) < fingerprintOf(results[j])
-	})
+	results = sortAndDedupeResults(results)
 	return &Log{
 		Version: "2.1.0",
 		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
@@ -124,23 +159,4 @@ func WriteSignalLog(path string, inputs []SignalInput) error {
 		return err
 	}
 	return os.WriteFile(path, append(data, '\n'), 0644)
-}
-
-// redactSubject renders a signal subject safe for SARIF:
-// URL subjects go through models.RedactURL (userinfo,
-// query and fragment dropped, token segments folded);
-// "METHOD /path" subjects keep the method and redact
-// the path. Subjects come from recorded traffic and
-// must never carry a credential into a report.
-func redactSubject(subject string) string {
-	if strings.Contains(subject, "://") {
-		return models.RedactURL(subject)
-	}
-	if method, rest, ok := strings.Cut(subject, " "); ok && strings.HasPrefix(rest, "/") {
-		if parsed, err := url.Parse(rest); err == nil {
-			return method + " " + models.RedactPath(parsed.Path)
-		}
-		return method + " /"
-	}
-	return models.RedactPath(subject)
 }

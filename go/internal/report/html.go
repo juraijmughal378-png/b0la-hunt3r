@@ -3,7 +3,6 @@ package report
 import (
 	"fmt"
 	"html"
-	"sort"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
@@ -49,21 +48,13 @@ func HTML(found []signals.Signal, meta Meta) string {
 // section entirely. Signals are rendered in the order
 // given (callers pass them loud-first); the per-module
 // summary table is sorted by module name so the output is
-// deterministic for the same inputs.
+// deterministic for the same inputs. Every dynamic
+// value is secret-scrubbed and bounded first (see
+// scrub.go); summary counts cover the full input even
+// when the rendered lists are capped.
 func HTMLWithCalibration(found []signals.Signal, meta Meta, calibration []Calibration) string {
-	loud := 0
-	byModule := map[string]int{}
-	for _, s := range found {
-		if s.Loud {
-			loud++
-		}
-		byModule[s.Module]++
-	}
-	modules := make([]string, 0, len(byModule))
-	for m := range byModule {
-		modules = append(modules, m)
-	}
-	sort.Strings(modules)
+	clean := prepare(found)
+	calRows, calTruncated := prepareCalibration(calibration)
 
 	var b strings.Builder
 	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
@@ -81,51 +72,62 @@ func HTMLWithCalibration(found []signals.Signal, meta Meta, calibration []Calibr
 	b.WriteString("Fixes are written for the confirmed case.</p>\n</header>\n<main id=\"main\" tabindex=\"-1\">\n")
 
 	b.WriteString("<section aria-labelledby=\"summary-heading\">\n<h2 id=\"summary-heading\">Summary</h2>\n<ul class=\"counts\">\n")
-	fmt.Fprintf(&b, "<li>Exchanges scanned: <strong>%d</strong></li>\n", meta.ExchangesScanned)
-	fmt.Fprintf(&b, "<li>Signals: <strong>%d</strong></li>\n", len(found))
-	fmt.Fprintf(&b, "<li>Loud signals: <strong>%d</strong></li>\n", loud)
+	fmt.Fprintf(&b, "<li>Exchanges scanned: <strong>%d</strong></li>\n", clampCount(meta.ExchangesScanned))
+	fmt.Fprintf(&b, "<li>Signals: <strong>%d</strong></li>\n", clean.total)
+	fmt.Fprintf(&b, "<li>Loud signals: <strong>%d</strong></li>\n", clean.loud)
 	if meta.SpecIncluded {
 		b.WriteString("<li>Spec-side inventories included: shadow, bulk</li>\n")
 	}
 	b.WriteString("</ul>\n")
 
-	if len(modules) > 0 {
+	if len(clean.modules) > 0 {
 		b.WriteString("<table>\n<caption>Signals by module</caption>\n<thead><tr><th scope=\"col\">Module</th><th scope=\"col\">Signals</th></tr></thead>\n<tbody>\n")
-		for _, m := range modules {
+		for _, m := range clean.modules {
 			fmt.Fprintf(&b, "<tr><td>%s</td><td>%d</td></tr>\n",
-				html.EscapeString(m), byModule[m])
+				html.EscapeString(m.name), m.count)
+		}
+		if clean.moreModules > 0 {
+			fmt.Fprintf(&b, "<tr><td>… (%d more modules)</td><td>%d</td></tr>\n",
+				clean.moreModules, clean.moreModuleSignals)
 		}
 		b.WriteString("</tbody>\n</table>\n")
 	}
 	b.WriteString("</section>\n")
 
-	if len(found) == 0 {
+	if clean.total == 0 {
 		b.WriteString("<section aria-labelledby=\"signals-heading\">\n<h2 id=\"signals-heading\">Signals</h2>\n")
 		b.WriteString("<p class=\"empty\">No signals: every inventory was quiet on these recordings. ")
 		b.WriteString("That means no suspicious shape was visible in the recorded traffic — ")
 		b.WriteString("not proof the target is safe.</p>\n</section>\n")
 	} else {
 		b.WriteString("<section aria-labelledby=\"signals-heading\">\n<h2 id=\"signals-heading\">Signals (loudest first)</h2>\n")
-		for i, s := range found {
+		for i, s := range clean.signals {
 			class := "signal"
 			marker := ""
-			if s.Loud {
+			if s.loud {
 				class = "signal loud"
 				marker = " <span class=\"loud-marker\">[loud]</span>"
 			}
 			fmt.Fprintf(&b, "<article class=\"%s\" aria-labelledby=\"signal-%d-heading\">\n", class, i+1)
 			fmt.Fprintf(&b, "<h3 id=\"signal-%d-heading\"><code>%s</code> — %s%s</h3>\n", i+1,
-				html.EscapeString(s.Subject),
-				html.EscapeString(s.Verdict),
+				html.EscapeString(s.subject),
+				html.EscapeString(s.verdict),
 				marker)
 			b.WriteString("<dl>\n")
 			fmt.Fprintf(&b, "<dt>Module</dt><dd><code>%s</code></dd>\n",
-				html.EscapeString(s.Module))
+				html.EscapeString(s.module))
 			fmt.Fprintf(&b, "<dt>Observed</dt><dd>%s</dd>\n",
-				html.EscapeString(s.Detail))
+				html.EscapeString(s.detail))
 			fmt.Fprintf(&b, "<dt>Fix if confirmed</dt><dd>%s</dd>\n",
-				html.EscapeString(signals.Remediation(s.Module, s.Verdict)))
+				html.EscapeString(s.remediation))
 			b.WriteString("</dl>\n</article>\n")
+		}
+		if clean.truncatedSignals > 0 {
+			fmt.Fprintf(&b, "<p class=\"truncated\">… and %d more %s not shown "+
+				"(report truncated at %d signals; summary counts cover all %d).</p>\n",
+				clean.truncatedSignals,
+				plural(clean.truncatedSignals, "signal", "signals"),
+				maxSignalsRendered, clean.total)
 		}
 		b.WriteString("</section>\n")
 	}
@@ -136,14 +138,20 @@ func HTMLWithCalibration(found []signals.Signal, meta Meta, calibration []Calibr
 		b.WriteString("this report; they are not a claim about unlabelled production traffic.</p>\n")
 		b.WriteString("<table>\n<caption>Calibration scorecard</caption>\n<thead><tr><th scope=\"col\">Label</th><th scope=\"col\">Precision</th><th scope=\"col\">Recall</th>")
 		b.WriteString("<th scope=\"col\">F1</th><th scope=\"col\">TP</th><th scope=\"col\">FP</th><th scope=\"col\">FN</th><th scope=\"col\">TN</th></tr></thead>\n<tbody>\n")
-		for _, c := range calibration {
+		for _, c := range calRows {
 			fmt.Fprintf(&b,
 				"<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td>%d</td></tr>\n",
-				html.EscapeString(c.Label),
-				html.EscapeString(c.Precision),
-				html.EscapeString(c.Recall),
-				html.EscapeString(c.F1),
-				c.TP, c.FP, c.FN, c.TN)
+				html.EscapeString(c.label),
+				html.EscapeString(c.precision),
+				html.EscapeString(c.recall),
+				html.EscapeString(c.f1),
+				c.tp, c.fp, c.fn, c.tn)
+		}
+		if calTruncated > 0 {
+			fmt.Fprintf(&b, "<tr><td colspan=\"8\">… and %d more calibration %s not shown "+
+				"(report truncated at %d rows).</td></tr>\n",
+				calTruncated, plural(calTruncated, "row", "rows"),
+				maxCalibrationRows)
 		}
 		b.WriteString("</tbody>\n</table>\n</section>\n")
 	}

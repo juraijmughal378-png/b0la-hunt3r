@@ -111,7 +111,17 @@ func Build(in Input) (Report, error) {
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
 	seen := map[string]bool{}
-	for i, pack := range in.Packs {
+	for i, rawPack := range in.Packs {
+		// Sanitise before validating (2026-12-17): the
+		// proof contract is fail-closed on a raw canary
+		// marker anywhere in a pack, but a hand-edited
+		// pack carrying one in free text is still a real
+		// finding — scrub the copy (marker to its hash,
+		// secrets/emails redacted, URLs made safe) so the
+		// report preserves the finding without ever
+		// emitting the secret. A pack that still fails
+		// after scrubbing is rejected as before.
+		pack := sanitizePack(rawPack)
 		if res := proofcontract.Validate(pack); !res.Valid {
 			return Report{}, fmt.Errorf("evidence pack %d (%q) fails proof contract: %s",
 				i+1, scrub(pack.Finding.Title), strings.Join(res.Problems, "; "))
@@ -235,6 +245,51 @@ func scrub(s string) string {
 	s = labelledRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	return s
+}
+
+// sanitizePack returns a copy of pack with every
+// free-text field scrubbed and exchange URLs made safe,
+// so a raw marker or secret hand-edited into a pack
+// cannot reach validation, the report, or an error
+// string. A raw marker in marker_sha256 is NOT
+// converted: scrubbing makes it a non-hash and the
+// contract rejects the pack (proof binding is never
+// fabricated).
+func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
+	pack.Tool.Name = scrub(pack.Tool.Name)
+	pack.Tool.Version = scrub(pack.Tool.Version)
+	pack.Finding.Title = scrub(pack.Finding.Title)
+	pack.Identities.Owner = scrub(pack.Identities.Owner)
+	pack.Identities.AccessedAs = scrub(pack.Identities.AccessedAs)
+	// marker_sha256 is the proof binding, not free text:
+	// a raw marker there is scrubbed to hash form, which
+	// the contract then rejects as a non-hash — the pack
+	// is refused, never silently re-bound to a proof it
+	// did not carry.
+	pack.Canary.MarkerSHA256 = scrub(pack.Canary.MarkerSHA256)
+	pack.Oracle.Rule = scrub(pack.Oracle.Rule)
+	pack.Oracle.Detail = scrub(pack.Oracle.Detail)
+	pack.Remediation = scrub(pack.Remediation)
+	pack.Exchanges = append([]proofcontract.Exchange(nil), pack.Exchanges...)
+	for i := range pack.Exchanges {
+		pack.Exchanges[i].Identity = scrub(pack.Exchanges[i].Identity)
+		pack.Exchanges[i].URL = safeURL(pack.Exchanges[i].URL)
+	}
+	pack.Safety.ScopeHosts = scrubAll(pack.Safety.ScopeHosts)
+	pack.Safety.Methods = scrubAll(pack.Safety.Methods)
+	pack.Redaction.Fields = scrubAll(pack.Redaction.Fields)
+	return pack
+}
+
+func scrubAll(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = scrub(s)
+	}
+	return out
 }
 
 // safeURL renders an exchange URL for the report:
