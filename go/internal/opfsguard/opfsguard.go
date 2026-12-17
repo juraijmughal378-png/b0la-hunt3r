@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -137,12 +138,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // qualified); member lookalikes stay inert via the
 // boundary check.
 var directoryRe = regexp.MustCompile(
-	`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*storage\s*\.\s*getDirectory\s*\(`)
+	`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*storage\s*\.\s*getDirectory\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 
 // syncHandleRe matches a createSyncAccessHandle call on
 // some receiver (an OPFS file handle in real code); the
 // method name is OPFS-specific.
-var syncHandleRe = regexp.MustCompile(`\.\s*createSyncAccessHandle\s*\(`)
+var syncHandleRe = regexp.MustCompile(`\.\s*createSyncAccessHandle\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
@@ -157,6 +158,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet) {
+			continue
+		}
 		code, _ := lexJS(snippet)
 		for _, m := range directoryRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
@@ -167,6 +171,23 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			emit(VerdictSyncHandle, "createSyncAccessHandle")
 		}
 	}
+}
+
+// snippetMayMatch is the keyword prefilter: a snippet
+// with no navigator/createSyncAccessHandle fragment, no
+// unicode or hex escape and no literal concatenation
+// cannot contain a listed shape (escape- and
+// concat-spelled keywords carry one of those markers),
+// so large benign bodies skip the lexer entirely.
+func snippetMayMatch(snippet string) bool {
+	if strings.Contains(snippet, "avigator") ||
+		strings.Contains(snippet, "yncAccessHandle") ||
+		strings.Contains(snippet, `\u`) ||
+		strings.Contains(snippet, `\x`) {
+		return true
+	}
+	return strings.Contains(snippet, "+") &&
+		strings.ContainsAny(snippet, "'\"`")
 }
 
 // globalQualifier is an optional global-object qualifier
@@ -197,19 +218,23 @@ func boundaryAfter(code string, i int) bool {
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
-func isIdentByte(c byte) bool {
-	return c == '_' || c == '$' ||
-		c >= '0' && c <= '9' ||
-		c >= 'a' && c <= 'z' ||
-		c >= 'A' && c <= 'Z'
-}
-
 // parsePage parses a recorded page URL. Browsers
 // percent-decode the host before resolving it; Go's
 // parser rejects escapes there, so a host that only
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
 func parsePage(raw string) (*url.URL, error) {
+	// Browsers strip tab/CR/LF anywhere in a URL and
+	// trim leading/trailing C0 controls and space
+	// before parsing (WHATWG URL), so a recorded
+	// "ht\ttp://…" is still an http page.
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -247,19 +272,37 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// isFormatRune reports zero-width / bidi format
+// characters that pad a label or method invisibly
+// (wave 58: bidi isolates, arabic letter mark,
+// mongolian vowel separator and variation selectors
+// included, matching report/scrub's set).
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		r >= 0x200b && r <= 0x200f || r == 0x2060 ||
+		r == 0xfeff || r == 0x00ad || r == 0x061c ||
+		r == 0x180e || r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x2069 ||
+		r >= 0xfe00 && r <= 0xfe0f
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -341,7 +384,13 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			// Unicode line/paragraph separators and
+			// format runes (percent-encoded in the
+			// recorded URL, decoded in u.Path) must
+			// not inject lines into the detail.
+			if r < 0x20 || r == 0x7f || r == 0x85 ||
+				r == 0x2028 || r == 0x2029 ||
+				unicode.Is(unicode.Cf, r) || isFormatRune(r) {
 				return -1
 			}
 			return r

@@ -100,9 +100,10 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -190,6 +191,38 @@ var chains = map[string][]string{
 	"password-reset": {"forgot", "reset"},
 }
 
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and
+// blanking controls, so padded spellings aggregate and
+// no label can inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
@@ -200,31 +233,79 @@ func isSuccess(status int) bool {
 	return status >= 200 && status < 300
 }
 
-// tokens splits a path segment into matchable tokens
-// on "-" and "_", lowercased.
+// tokens splits a path segment into matchable tokens:
+// matrix parameters dropped, then split on "-", "_",
+// "." and camelCase humps, lowercased, with a trailing
+// plural "s" and trailing digits folded (coupons,
+// verifyOtp, checkout.json and otp2 all tokenise to
+// their flow word; substring lookalikes still never
+// match).
 func tokens(segment string) []string {
-	return strings.FieldsFunc(strings.ToLower(segment), func(r rune) bool {
-		return r == '-' || r == '_'
+	if i := strings.Index(segment, ";"); i >= 0 {
+		segment = segment[:i]
+	}
+	var spaced strings.Builder
+	runes := []rune(segment)
+	for i, r := range runes {
+		if i > 0 && unicode.IsUpper(r) &&
+			(unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1]) ||
+				(unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1]))) {
+			spaced.WriteByte('-')
+		}
+		spaced.WriteRune(r)
+	}
+	parts := strings.FieldsFunc(strings.ToLower(spaced.String()), func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
 	})
+	out := parts[:0]
+	for _, part := range parts {
+		part = strings.TrimRight(part, "0123456789")
+		if len(part) > 3 && strings.HasSuffix(part, "s") {
+			part = part[:len(part)-1]
+		}
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 // templateOf collapses ID-shaped segments of a URL path
 // to {id} and folds token-shaped segments, so one entry
 // covers every object of a flow endpoint.
 func templateOf(rawURL string) string {
+	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg == "" {
-			continue
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i] // matrix params are never recorded
 		}
-		if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
+		switch seg {
+		case "", ".":
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+		default:
+			if isIDShaped(seg) {
+				segments = append(segments, "{id}")
+			} else {
+				segments = append(segments, models.FoldPathSegment(seg))
+			}
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -240,6 +321,9 @@ func flowTokens(rawURL string) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		// Separator spellings (check-out, sign-up) are
+		// deliberately not flows (pinned): tokens match
+		// exactly, never joined.
 		for _, tok := range tokens(seg) {
 			_, isFlow := flowOf[tok]
 			if (isFlow || tok == "cart" || tok == "confirm") && !seen[tok] {
@@ -251,64 +335,131 @@ func flowTokens(rawURL string) []string {
 	return out
 }
 
-// bodyKeys walks a request body as JSON and returns the
+// bodyKeys walks a request body and returns the
 // price-shaped keys present, the quantity-shaped keys
 // with a non-positive number (field name + shape), and
-// whether the body parsed as JSON at all. Key names
-// only; values are never returned.
+// whether the body parsed at all. JSON is walked
+// duplicate-key-aware (parsers disagree on first vs
+// last, so every occurrence is judged). Key names only;
+// values are never
+// returned. The walk bound is 4 levels (pinned).
 func bodyKeys(body string) (prices []string, quantities map[string]string, ok bool) {
 	quantities = map[string]string{}
-	if body == "" {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if trimmed == "" {
 		return nil, quantities, false
 	}
-	parsed, err := jsonx.Parse([]byte(body))
-	if err != nil {
-		return nil, quantities, false
-	}
-	walkBody(parsed, 0, &prices, quantities)
-	sort.Strings(prices)
-	return prices, quantities, true
-}
-
-func walkBody(value any, depth int, prices *[]string, quantities map[string]string) {
-	if depth > 4 {
-		return
-	}
-	switch v := value.(type) {
-	case *jsonx.Object:
-		walkObject(v.Values, depth, prices, quantities)
-	case []any:
-		for _, child := range v {
-			walkBody(child, depth+1, prices, quantities)
-		}
-	}
-}
-
-func walkObject(obj map[string]any, depth int, prices *[]string, quantities map[string]string) {
-	keys := make([]string, 0, len(obj))
-	for key := range obj {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		child := obj[key]
+	// Price/quantity keys are exact (case-insensitive):
+	// totalPrice and unit_price are lookalikes that stay
+	// quiet, and a quantity must be a JSON number — a
+	// string "-5" is not the negative-quantity shape
+	// (both pinned).
+	record := func(key, scalar string, isNumber bool) {
 		lowered := strings.ToLower(key)
 		if priceKeys[lowered] {
-			*prices = append(*prices, lowered)
+			prices = append(prices, lowered)
 		}
-		if quantityKeys[lowered] {
-			if num, ok := child.(json.Number); ok {
-				if f, err := num.Float64(); err == nil {
-					if f < 0 {
-						quantities[lowered] = "negative"
-					} else if f == 0 && quantities[lowered] != "negative" {
-						quantities[lowered] = "zero"
-					}
+		if isNumber && quantityKeys[lowered] {
+			if f, err := strconv.ParseFloat(strings.TrimSpace(scalar), 64); err == nil {
+				if f < 0 {
+					quantities[lowered] = "negative"
+				} else if f == 0 && quantities[lowered] != "negative" {
+					quantities[lowered] = "zero"
 				}
 			}
 		}
-		walkBody(child, depth+1, prices, quantities)
 	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if err := walkDupValue(dec, 0, record); err != nil {
+			return nil, quantities, false
+		}
+		if dec.More() {
+			return nil, quantities, false
+		}
+		if _, err := dec.Token(); err == nil {
+			return nil, quantities, false
+		}
+		sort.Strings(prices)
+		return prices, quantities, true
+	}
+	// Non-JSON bodies are not priced (pinned scope):
+	// form fields are another inventory's shape.
+	return nil, quantities, false
+}
+
+// walkDupValue consumes one JSON value from dec,
+// recording scalar object fields, duplicate keys
+// included, to the 4-level walk bound.
+func walkDupValue(dec *json.Decoder, depth int, record func(key, scalar string, isNumber bool)) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := keyTok.(string)
+			if depth > 4 {
+				if err := skipDupValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			// Peek the value: scalars record, containers
+			// recurse. Decode into RawMessage to tell.
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return err
+			}
+			trimmed := strings.TrimSpace(string(raw))
+			if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+				sub := json.NewDecoder(strings.NewReader(trimmed))
+				sub.UseNumber()
+				if err := walkDupValue(sub, depth+1, record); err != nil {
+					return err
+				}
+				continue
+			}
+			var str string
+			if json.Unmarshal(raw, &str) == nil {
+				record(key, str, false)
+			} else {
+				record(key, trimmed, true)
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if depth > 4 {
+				if err := skipDupValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := walkDupValue(dec, depth+1, record); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	}
+	return nil
+}
+
+func skipDupValue(dec *json.Decoder) error {
+	var raw json.RawMessage
+	return dec.Decode(&raw)
 }
 
 // IsOneTime reports whether the flow is one-time-shaped
@@ -383,14 +534,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		perIdent   map[string]int
 		prices     map[string]bool
 		quantities map[string]string
-		bodyHashes map[string]bool // distinct request-body hashes (retry shape)
+		bodyHashes map[string]map[string]bool // identity -> distinct request-body hashes (retry shape)
 	}
 	groups := map[string]*agg{}
 	// Per-identity chain steps observed, and per-chain
 	// which identities served a later step.
 	type stepSeen struct {
 		present      map[string]bool // step token -> seen in this identity's trace
+		presentAt    map[string]int  // step token -> first trace index seen
 		served       map[string]bool // step token -> served (2xx) in this identity's trace
+		servedAt     map[string]int  // step token -> first trace index served
 		servedTempl  map[string]string
 		servedMethod map[string]string
 		servedHits   map[string]int
@@ -398,14 +551,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	identSteps := map[string]*stepSeen{}
 	chainHasStep := map[string]map[string]bool{} // chain -> step -> seen by any identity
-	for _, ex := range exchanges {
+	for traceIdx, ex := range exchanges {
 		// Chain steps are tracked for every exchange,
 		// whether or not it is a recognised flow.
 		toks := flowTokens(ex.URL)
-		identity := ex.IdentityLabel
+		identity := normalizeLabel(ex.IdentityLabel)
 		st, ok := identSteps[identity]
 		if !ok {
-			st = &stepSeen{present: map[string]bool{}, served: map[string]bool{},
+			st = &stepSeen{present: map[string]bool{}, presentAt: map[string]int{},
+				served: map[string]bool{}, servedAt: map[string]int{},
 				servedTempl: map[string]string{}, servedMethod: map[string]string{},
 				servedHits: map[string]int{}, servedStatus: map[string]map[int]bool{}}
 			identSteps[identity] = st
@@ -416,9 +570,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					if tok != step {
 						continue
 					}
+					if !st.present[chain+"\x00"+step] {
+						st.presentAt[chain+"\x00"+step] = traceIdx
+					}
 					st.present[chain+"\x00"+step] = true
 					if isSuccess(ex.Status) {
 						key := chain + "\x00" + step
+						if !st.served[key] {
+							st.servedAt[key] = traceIdx
+						}
 						st.served[key] = true
 						st.servedHits[key]++
 						if st.servedStatus[key] == nil {
@@ -427,7 +587,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						st.servedStatus[key][ex.Status] = true
 						if _, seen := st.servedTempl[key]; !seen {
 							st.servedTempl[key] = templateOf(ex.URL)
-							st.servedMethod[key] = strings.ToUpper(strings.TrimSpace(ex.Method))
+							st.servedMethod[key] = normalizeMethod(ex.Method)
 						}
 					}
 					if chainHasStep[chain] == nil {
@@ -444,7 +604,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// (e.g. /checkout/coupon); attribute it to each
 		// flow once — two tokens of the same flow (coupon
 		// + redeem) must not double-count one hit.
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		template := templateOf(ex.URL)
 		prices, quantities, _ := bodyKeys(ex.RequestBody)
 		seenFlows := map[string]bool{}
@@ -463,21 +623,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				a = &agg{class: class, identities: map[string]bool{},
 					statuses: map[int]bool{}, perIdent: map[string]int{},
 					prices: map[string]bool{}, quantities: map[string]string{},
-					bodyHashes: map[string]bool{}}
+					bodyHashes: map[string]map[string]bool{}}
 				groups[key] = a
 			}
 			a.hits++
-			a.identities[identity] = true
+			if identity != "" {
+				a.identities[identity] = true
+			}
 			a.statuses[ex.Status] = true
 			a.perIdent[identity]++
 			sum := sha256.Sum256([]byte(ex.RequestBody))
-			a.bodyHashes[hex.EncodeToString(sum[:])] = true
+			if a.bodyHashes[identity] == nil {
+				a.bodyHashes[identity] = map[string]bool{}
+			}
+			a.bodyHashes[identity][hex.EncodeToString(sum[:])] = true
 			if class == "money" && mutatingMethods[method] {
 				for _, p := range prices {
 					a.prices[p] = true
 				}
 				for field, shape := range quantities {
-					if _, exists := a.quantities[field]; !exists {
+					if shape == "negative" || a.quantities[field] == "" {
 						a.quantities[field] = shape
 					}
 				}
@@ -526,7 +691,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			e.Verdict = VerdictRepeatedUse
 			e.Hits = maxRepeat
 			e.Identities = repeatIdentities
-			if len(a.bodyHashes) <= 1 {
+			// Retry shape is judged on the repeating
+			// identities' bodies only: another identity's
+			// different body does not make a retry loop
+			// varied.
+			distinct := map[string]bool{}
+			for _, ident := range repeatIdentities {
+				for h := range a.bodyHashes[ident] {
+					distinct[h] = true
+				}
+			}
+			if len(distinct) <= 1 {
 				e.RetryShape = "identical"
 			} else {
 				e.RetryShape = "varied"
@@ -549,6 +724,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// that identity's trace, where the earlier step
 	// exists in another identity's trace.
 	for identity, st := range identSteps {
+		if identity == "" {
+			continue // an unlabelled trace proves no skip
+		}
 		for chain, steps := range chains {
 			for j := 1; j < len(steps); j++ {
 				if !st.served[chain+"\x00"+steps[j]] {
@@ -556,7 +734,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				earlier := false
 				for i := 0; i < j; i++ {
-					if st.present[chain+"\x00"+steps[i]] {
+					// The earlier step must precede the
+					// served later step in the trace: a
+					// cart visited after checkout does
+					// not un-skip it.
+					if st.present[chain+"\x00"+steps[i]] &&
+						st.presentAt[chain+"\x00"+steps[i]] < st.servedAt[chain+"\x00"+steps[j]] {
 						earlier = true
 						break
 					}

@@ -32,9 +32,11 @@ package mediaguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -112,7 +114,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := strings.ToUpper(strings.TrimSpace(ex.Method))
+			method := normalizeMethod(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -125,7 +127,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[ex.IdentityLabel] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -177,7 +181,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			return
 		}
 		src = cleanURLRef(src)
-		isHTTP := strings.HasPrefix(strings.ToLower(src), "http://")
+		// WHATWG special-scheme spellings (http:host,
+		// http:/host, http:///host) name that host over
+		// http; a same-scheme spelling on the page is a
+		// relative path. Loopback http is a secure
+		// context, not mixed content.
+		effScheme, effHost := effectiveSchemeHost(src, page)
+		isHTTP := effScheme == "http" && effHost != "" &&
+			!isLoopbackHost(effHost)
 		if kind == "track" {
 			if isHTTP {
 				add(VerdictHTTPTrack, true, "track:http-source")
@@ -187,11 +198,92 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if isHTTP && strings.EqualFold(page.Scheme, "https") {
 			add(VerdictHTTPMediaSource, true, kind+":http-source")
 		}
-		if host := srcHost(src); host != "" &&
-			host != canonicalHostname(page.Hostname()) {
+		if host := effHost; host != "" &&
+			canonicalHostname(host) != canonicalHostname(page.Hostname()) {
 			add(VerdictCrossOriginMedia, false, kind+":cross-origin")
 		}
 	})
+}
+
+// effectiveSchemeHost resolves a src reference the way
+// a browser does against the page: absolute and
+// protocol-relative forms name their host; a special
+// scheme spelled without slashes names its host only
+// when it differs from the page scheme (same scheme is
+// a relative path). Host is canonicalised.
+func effectiveSchemeHost(src string, page *url.URL) (string, string) {
+	scheme := urlSchemeOf(src)
+	if scheme == "" {
+		if strings.HasPrefix(src, "//") {
+			if u, err := url.Parse(src); err == nil {
+				return strings.ToLower(page.Scheme),
+					canonicalHostname(u.Hostname())
+			}
+		}
+		return "", ""
+	}
+	rest := src[len(scheme)+1:]
+	if scheme != "http" && scheme != "https" {
+		return scheme, ""
+	}
+	if strings.HasPrefix(rest, "///") {
+		// Excess authority slashes collapse (WHATWG).
+		rest = "//" + strings.TrimLeft(rest, "/")
+	} else if !strings.HasPrefix(rest, "//") {
+		if strings.EqualFold(scheme, page.Scheme) {
+			return scheme, ""
+		}
+		rest = "//" + strings.TrimLeft(rest, "/")
+	}
+	u, err := url.Parse(scheme + ":" + rest)
+	if err != nil {
+		return scheme, ""
+	}
+	return scheme, canonicalHostname(u.Hostname())
+}
+
+// isLoopbackHost reports whether a canonical host is a
+// loopback secure context: localhost and subdomains,
+// 127/8 in any WHATWG spelling, ::1.
+func isLoopbackHost(host string) bool {
+	host = canonicalHostname(host)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// normalizeLabel folds an identity label for aggregation.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }
 
 // srcValue returns the src attribute value (double,
@@ -247,6 +339,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

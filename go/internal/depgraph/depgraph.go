@@ -57,6 +57,9 @@ var paramRe = regexp.MustCompile(`\{([^{}]+)\}`)
 // normalise lowercases a name and drops `_`/`-`: `vehicleId` ->
 // `vehicleid`, `order_id` -> `orderid`, `uuid` -> `uuid`.
 func normalise(name string) string {
+	// Padding around a spec name ("{ noteId }", " noteId ")
+	// is the same name, not a different one (wave 38).
+	name = strings.TrimSpace(name)
 	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
 }
 
@@ -68,6 +71,12 @@ var nonIDWords = map[string]bool{
 	"rapid": true, "fluid": true, "liquid": true, "solid": true,
 	"candid": true, "florid": true, "placid": true, "limpid": true,
 	"turbid": true, "morbid": true, "sordid": true,
+	// Wave 38: plausible field names ending in "id" that
+	// name no identifier — a bare {id} consumer must not
+	// be fed by a covid/stupid/pyramid field.
+	"covid": true, "stupid": true, "pyramid": true,
+	"plasmid": true, "orchid": true, "squalid": true,
+	"intrepid": true, "lipid": true,
 }
 
 // isIDLike reports whether a field or parameter name is id-like:
@@ -139,6 +148,7 @@ func paramMatches(param, idField string) bool {
 var envelopeSegments = map[string]bool{
 	"data": true, "result": true, "results": true, "item": true,
 	"items": true, "record": true, "records": true, "resource": true,
+	"payload": true,
 }
 
 // producerPathOK reports whether a declared field's containing
@@ -148,8 +158,16 @@ func producerPathOK(path string) bool {
 	if path == "" || path == "[*]" {
 		return true
 	}
-	name := strings.TrimSuffix(path, "[*]")
-	return !strings.Contains(name, ".") && envelopeSegments[strings.ToLower(name)]
+	// An envelope chain (data.items[*].id, result.data.id)
+	// is still the produced object; any non-envelope
+	// segment (data.author.id) is a nested relation.
+	for _, segment := range strings.Split(path, ".") {
+		name := strings.TrimSuffix(segment, "[*]")
+		if !envelopeSegments[strings.ToLower(name)] {
+			return false
+		}
+	}
+	return true
 }
 
 // ProducerIDFields returns the id-like field names an operation's
@@ -165,31 +183,124 @@ func ProducerIDFields(spec map[string]any, operation models.Operation) map[strin
 		}
 	}
 	fields := make(map[string]bool)
-	for _, status := range declared2xxStatuses(spec, operation) {
-		schema := exposure.ResponseSchema(spec, operation, status)
-		if schema == nil {
-			continue
-		}
+	collect := func(schema map[string]any) {
 		for pair := range exposure.DeclaredFieldPairs(schema, components) {
 			if producerPathOK(pair.Path) && isIDLike(pair.Name) {
 				fields[pair.Name] = true
 			}
 		}
 	}
+	for _, status := range declared2xxStatuses(spec, operation) {
+		if schema := exposure.ResponseSchema(spec, operation, status); schema != nil {
+			collect(schema)
+		}
+	}
+	// Wave 38 fallback: spec spellings the strict lookup
+	// drops — a "2XX" response key (valid OpenAPI), a
+	// padded status key, a vendor +json media type, a
+	// charset parameter — still declare the schema.
+	for _, schema := range fallbackResponseSchemas(spec, operation) {
+		collect(schema)
+	}
 	return fields
+}
+
+// operationDetails finds an operation's spec node, tolerating
+// method case/padding on direct calls.
+func operationDetails(spec map[string]any, operation models.Operation) map[string]any {
+	paths, _ := spec["paths"].(map[string]any)
+	item, _ := paths[operation.Path].(map[string]any)
+	want := strings.ToLower(strings.TrimSpace(operation.Method))
+	for key, value := range item {
+		if strings.ToLower(strings.TrimSpace(key)) == want {
+			details, _ := value.(map[string]any)
+			return details
+		}
+	}
+	return nil
+}
+
+// fallbackResponseSchemas returns 2xx response schemas under
+// spellings exposure.ResponseSchema does not read. The
+// "default" response is used only when no 2xx key exists at
+// all, so a default error shape never manufactures a
+// producer beside a real 2xx schema.
+func fallbackResponseSchemas(spec map[string]any, operation models.Operation) []map[string]any {
+	details := operationDetails(spec, operation)
+	responses, _ := details["responses"].(map[string]any)
+	keys := make([]string, 0, len(responses))
+	for key := range responses {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var schemas []map[string]any
+	has2xx := false
+	for _, key := range keys {
+		trimmed := strings.TrimSpace(key)
+		code, err := strconv.Atoi(trimmed)
+		is2xx := strings.EqualFold(trimmed, "2xx") ||
+			(err == nil && code >= 200 && code < 300)
+		if !is2xx {
+			continue
+		}
+		has2xx = true
+		if schema := jsonContentSchema(responses[key]); schema != nil {
+			schemas = append(schemas, schema)
+		}
+	}
+	if !has2xx {
+		for _, key := range keys {
+			if strings.EqualFold(strings.TrimSpace(key), "default") {
+				if schema := jsonContentSchema(responses[key]); schema != nil {
+					schemas = append(schemas, schema)
+				}
+			}
+		}
+	}
+	return schemas
+}
+
+// jsonContentSchema picks the JSON schema from a response
+// node: application/json first, then any +json vendor type,
+// ignoring case and media parameters, deterministically.
+func jsonContentSchema(response any) map[string]any {
+	entry, _ := response.(map[string]any)
+	content, _ := entry["content"].(map[string]any)
+	keys := make([]string, 0, len(content))
+	for key := range content {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var fallback map[string]any
+	for _, key := range keys {
+		media := strings.ToLower(strings.TrimSpace(strings.Split(key, ";")[0]))
+		if media != "application/json" && !strings.HasSuffix(media, "+json") {
+			continue
+		}
+		mediaMap, _ := content[key].(map[string]any)
+		schema, _ := mediaMap["schema"].(map[string]any)
+		if schema == nil {
+			continue
+		}
+		if media == "application/json" {
+			return schema
+		}
+		if fallback == nil {
+			fallback = schema
+		}
+	}
+	return fallback
 }
 
 // declared2xxStatuses lists the numeric 2xx response statuses an
 // operation declares, sorted; with none declared it falls back
 // to 200 so the "2xx"/"default" schema lookup still runs.
 func declared2xxStatuses(spec map[string]any, operation models.Operation) []int {
-	paths, _ := spec["paths"].(map[string]any)
-	item, _ := paths[operation.Path].(map[string]any)
-	details, _ := item[strings.ToLower(operation.Method)].(map[string]any)
+	details := operationDetails(spec, operation)
 	responses, _ := details["responses"].(map[string]any)
 	statuses := []int{}
 	for key := range responses {
-		if code, err := strconv.Atoi(key); err == nil && code >= 200 && code < 300 {
+		if code, err := strconv.Atoi(strings.TrimSpace(key)); err == nil && code >= 200 && code < 300 {
 			statuses = append(statuses, code)
 		}
 	}

@@ -52,10 +52,22 @@ const (
 // maxBodyScan bounds the HTML/JS scanned per response.
 const maxBodyScan = 256 * 1024
 
-var (
-	registerRe = regexp.MustCompile("(?is)serviceWorker\\s*\\.\\s*register\\s*\\(\\s*(?:\"([^\"]*)\"|'([^']*)'|`([^`$]*)`)\\s*(,\\s*\\{[^}]*\\})?")
-	scopeRe    = regexp.MustCompile("(?is)\\bscope\\s*:\\s*(?:\"([^\"]*)\"|'([^']*)'|`([^`$]*)`)")
-)
+// Registration is navigator.serviceWorker.register,
+// case-sensitive: the navigator object may be bare or on a
+// global object, in dot, bracket or optional-chain
+// notation. Matches preceded by a member dot or $
+// (foo.serviceWorker, myserviceWorker) are other objects
+// and are filtered in scan.
+const globalObject = `(?:window|self|globalThis|top|parent)`
+
+func memberOf(name string) string {
+	return `(?:\s*(?:\?\.|\.)\s*` + name +
+		`|\s*(?:\?\.)?\s*\[\s*["']` + name + `["']\s*\])`
+}
+
+var registerRe = regexp.MustCompile(
+	`(?:\b` + globalObject + memberOf("navigator") + `|\bnavigator)` +
+		memberOf("serviceWorker") + memberOf("register") + `\s*\(`)
 
 // Entry is one aggregated serviceworker signal. Shapes
 // carries "register:same-origin:scope-root" style shapes
@@ -103,7 +115,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -116,7 +128,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -131,51 +145,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(body, "serviceWorker") {
-			continue
-		}
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(decodePercentHost(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
-
-		for _, m := range registerRe.FindAllStringSubmatch(body, -1) {
-			script := firstGroup(m[1:4])
-			if strings.TrimSpace(script) == "" {
-				continue
-			}
-			resolved, cross, _, ok := classify(page, script)
-			if !ok {
-				continue // non-http(s) script: not inventoried
-			}
-			scopeKind, broad := scopeShape(page, m[4])
-			plainHTTP := strings.EqualFold(resolved.Scheme, "http") &&
-				!isLoopback(resolved.Hostname())
-			kind := "same-origin"
-			if cross {
-				kind = "cross-origin"
-			}
-			if plainHTTP {
-				kind = "http"
-			}
-			shape := "register:" + kind + ":" + scopeKind
-			loud := false
-			if plainHTTP {
-				add(ex, template, VerdictHTTPScript, true, shape)
-				loud = true
-			}
-			if cross {
-				add(ex, template, VerdictCrossOriginScript, true, shape)
-				loud = true
-			}
-			if !loud {
-				add(ex, template, VerdictSameOriginScript, false, shape)
-			}
-			if broad {
-				add(ex, template, VerdictBroadScope, false, shape)
-			}
-		}
+		scan(body, page, func(verdict string, loud bool, shape string) {
+			add(ex, template, verdict, loud, shape)
+		})
 	}
 
 	out := []Entry{}
@@ -200,20 +177,128 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// scan inventories one body. add records one hit.
+func scan(rawBody string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	body := normalizeBracketConcat(codeView(rawBody))
+	shadowed := navigatorShadowed(body)
+	// Alias uses (const sw = navigator.serviceWorker;
+	// sw.register(...)) are rewritten to the canonical
+	// receiver so one path judges every spelling.
+	body = rewriteAliases(body)
+	for _, m := range registerRe.FindAllStringIndex(body, -1) {
+		if precededByMember(body, m[0]) {
+			continue
+		}
+		if shadowed && strings.HasPrefix(body[m[0]:], "navigator") {
+			continue // locally declared navigator is not the platform API
+		}
+		script, end, ok := parseLiteralConcat(body, m[1])
+		if !ok || strings.TrimSpace(script) == "" {
+			continue // variable/dynamic argument: never guessed
+		}
+		options, ok := optionsObject(body, end)
+		if !ok {
+			continue // literal glued to a dynamic expression
+		}
+		resolved, cross, _, ok := classify(page, script)
+		if !ok {
+			continue // non-http(s) script: not inventoried
+		}
+		scopeKind, broad := scopeShape(page, options)
+		plainHTTP := strings.EqualFold(resolved.Scheme, "http") &&
+			!isLoopback(resolved.Hostname())
+		kind := "same-origin"
+		if cross {
+			kind = "cross-origin"
+		}
+		if plainHTTP {
+			kind = "http"
+		}
+		shape := "register:" + kind + ":" + scopeKind
+		loud := false
+		if plainHTTP {
+			add(VerdictHTTPScript, true, shape)
+			loud = true
+		}
+		if cross {
+			add(VerdictCrossOriginScript, true, shape)
+			loud = true
+		}
+		if !loud {
+			add(VerdictSameOriginScript, false, shape)
+		}
+		if broad {
+			add(VerdictBroadScope, false, shape)
+		}
+	}
+}
+
+// optionsObject returns the options object text after a
+// register() script literal: "" when the call ends or the
+// second argument is not an object literal. ok is false
+// when the literal is glued to a dynamic expression
+// (.method(), an operator), whose value is not the literal.
+func optionsObject(body string, end int) (string, bool) {
+	i := end
+	for i < len(body) && (body[i] == ' ' || body[i] == '\t' ||
+		body[i] == '\n' || body[i] == '\r') {
+		i++
+	}
+	if i >= len(body) {
+		return "", true
+	}
+	if body[i] == ')' {
+		return "", true
+	}
+	if body[i] != ',' {
+		return "", false
+	}
+	i++
+	for i < len(body) && (body[i] == ' ' || body[i] == '\t' ||
+		body[i] == '\n' || body[i] == '\r') {
+		i++
+	}
+	if i >= len(body) || body[i] != '{' {
+		return "", true // non-object options: scope unknown
+	}
+	depth := 0
+	for j := i; j < len(body) && j-i <= maxLiteralScan; j++ {
+		switch body[j] {
+		case '\'', '"', '`':
+			_, next, ok := parseJSString(body, j)
+			if !ok {
+				// Dynamic template or broken string:
+				// step over the quote and keep scanning.
+				continue
+			}
+			j = next - 1
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return body[i : j+1], true
+			}
+		}
+	}
+	return body[i:], true
+}
+
 // scopeShape classifies the options object of a register()
-// call: no scope (browser default, the script's directory),
-// an explicit root scope, or an explicit narrower path.
+// call as JavaScript evaluates it: top-level entries only,
+// the last duplicate scope wins, a spread after scope makes
+// it unknown, and a dynamic scope value is unknown. No
+// scope is the browser default (the script's directory); an
+// explicit scope resolving to the origin root is broad; a
+// cross-origin scope, which a browser refuses, is not.
 func scopeShape(page *url.URL, options string) (kind string, broad bool) {
-	m := scopeRe.FindStringSubmatch(options)
-	if m == nil {
+	scope, known := scopeValue(options)
+	if !known || strings.TrimSpace(scope) == "" {
 		return "scope-default", false
 	}
-	scope := strings.TrimSpace(firstGroup(m[1:4]))
-	if scope == "" {
-		return "scope-default", false
-	}
-	resolved, _, _, ok := classify(page, scope)
-	if !ok {
+	resolved, cross, _, ok := classify(page, scope)
+	if !ok || cross {
 		return "scope-path", false
 	}
 	if resolved.Path == "" || resolved.Path == "/" {
@@ -222,25 +307,152 @@ func scopeShape(page *url.URL, options string) (kind string, broad bool) {
 	return "scope-path", false
 }
 
-func firstGroup(groups []string) string {
-	for _, g := range groups {
-		if g != "" {
-			return g
+// scopeValue extracts the effective literal scope from an
+// options object text, or known=false when there is none or
+// it is dynamic/overridden by a spread.
+func scopeValue(options string) (string, bool) {
+	options = strings.TrimSpace(options)
+	if len(options) < 2 || options[0] != '{' {
+		return "", false
+	}
+	inner := options[1:]
+	if strings.HasSuffix(inner, "}") {
+		inner = inner[:len(inner)-1]
+	}
+	scope, known := "", false
+	for _, entry := range splitTopLevel(inner) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.HasPrefix(entry, "...") {
+			// A spread may carry or override scope.
+			scope, known = "", false
+			continue
+		}
+		key, rest, ok := entryKey(entry)
+		if !ok || key != "scope" {
+			continue
+		}
+		value, end, ok := parseLiteralConcat(rest, 0)
+		if !ok || strings.TrimSpace(rest[end:]) != "" {
+			scope, known = "", false
+			continue
+		}
+		scope, known = value, true
+	}
+	return scope, known
+}
+
+// splitTopLevel splits an object body on commas that are
+// not inside nested braces/brackets or string literals.
+func splitTopLevel(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'', '"', '`':
+			_, next, ok := parseJSString(s, i)
+			if ok {
+				i = next - 1
+			}
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
 		}
 	}
-	return ""
+	return append(out, s[start:])
+}
+
+// entryKey reads an object entry's key (identifier or
+// quoted) and returns the value text after the colon.
+func entryKey(entry string) (string, string, bool) {
+	i := 0
+	var key string
+	if i < len(entry) && entry[i] == '[' {
+		// Computed literal key: ['scope'], ["sco"+"pe"].
+		value, end, ok := parseLiteralConcat(entry, i+1)
+		if !ok {
+			return "", "", false
+		}
+		j := end
+		for j < len(entry) && (entry[j] == ' ' || entry[j] == '\t') {
+			j++
+		}
+		if j >= len(entry) || entry[j] != ']' {
+			return "", "", false
+		}
+		key, i = value, j+1
+	} else if i < len(entry) && (entry[i] == '\'' || entry[i] == '"' ||
+		entry[i] == '`') {
+		value, end, ok := parseJSString(entry, i)
+		if !ok {
+			return "", "", false
+		}
+		key, i = value, end
+	} else {
+		for i < len(entry) && (entry[i] == '$' || entry[i] == '_' ||
+			('a' <= entry[i] && entry[i] <= 'z') ||
+			('A' <= entry[i] && entry[i] <= 'Z') ||
+			('0' <= entry[i] && entry[i] <= '9')) {
+			i++
+		}
+		if i == 0 {
+			return "", "", false
+		}
+		key = entry[:i]
+	}
+	for i < len(entry) && (entry[i] == ' ' || entry[i] == '\t' ||
+		entry[i] == '\n' || entry[i] == '\r') {
+		i++
+	}
+	if i >= len(entry) || entry[i] != ':' {
+		return "", "", false
+	}
+	return key, entry[i+1:], true
 }
 
 // isLoopback reports whether host is a loopback name or
-// address, where browsers treat http as a secure context.
+// address, where browsers treat http as a secure context:
+// localhost and subdomains, the whole 127/8 range in any
+// WHATWG spelling, and ::1.
 func isLoopback(host string) bool {
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		host == "127.0.0.1" || host == "::1"
+	return isLoopbackCanonical(host)
 }
 
+// classify resolves a literal reference against the page
+// with browser URL cleanup, and judges cross-origin by
+// canonical host:port (default ports and trailing dots
+// fold, a non-default port is a different origin).
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
-	u, err := url.Parse(strings.TrimSpace(ref))
+	ref = cleanURLRef(ref)
+	// http:host/path with a scheme differing from the
+	// page names that host (WHATWG special schemes);
+	// same-scheme spelling is a relative path.
+	if i := strings.Index(ref, ":"); i > 0 {
+		scheme := strings.ToLower(ref[:i])
+		rest := ref[i+1:]
+		if (scheme == "http" || scheme == "https") &&
+			!strings.HasPrefix(rest, "/") &&
+			!strings.EqualFold(scheme, page.Scheme) {
+			authority := rest
+			if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+				authority = authority[:j]
+			}
+			if strings.Contains(authority, ".") ||
+				strings.Contains(authority, ":") {
+				ref = scheme + "://" + rest
+			}
+		}
+	}
+	u, err := url.Parse(decodePercentHost(ref))
 	if err != nil {
 		return nil, false, false, false
 	}
@@ -251,7 +463,7 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, o
 	if resolved.Host == "" {
 		return nil, false, false, false
 	}
-	cross = !strings.EqualFold(resolved.Host, page.Host)
+	cross = canonicalHostPort(resolved) != canonicalHostPort(page)
 	downgrade = strings.EqualFold(page.Scheme, "https") &&
 		strings.EqualFold(resolved.Scheme, "http")
 	return resolved, cross, downgrade, true
@@ -272,6 +484,10 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		if seg == "" {
+			continue
+		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}

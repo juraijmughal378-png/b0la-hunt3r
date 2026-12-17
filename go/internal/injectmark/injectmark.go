@@ -157,11 +157,12 @@ var probeShapes = []struct {
 	kind string
 	re   *regexp.Regexp
 }{
-	{"union", regexp.MustCompile(`(?i)\bunion\s+(all\s+)?select\b`)},
+	{"union", regexp.MustCompile(`(?i)\bunion[\s/*()]+(all[\s/*()]+)?select\b`)},
 	{"tautology", regexp.MustCompile(`(?i)('|")\s*(or|and)\s+('|"|\d)`)},
 	{"comment", regexp.MustCompile(`(--\s|/\*|#\s*$)`)},
-	{"quote", regexp.MustCompile(`(?i)'\s*(or|and|union|--|;|=)`)},
-	{"template-braces", regexp.MustCompile(`(\{\{|\$\{)\s*[A-Za-z0-9_]`)},
+	{"quote", regexp.MustCompile(`(?i)'\s*(or|and|union|--|;|=|#)`)},
+	{"stacked", regexp.MustCompile(`(?i)['")\d]\s*;\s*(drop|delete|insert|update|select|union)\b`)},
+	{"template-braces", regexp.MustCompile(`(\{\{|\$\{|#\{)\s*[A-Za-z0-9_]`)},
 }
 
 // operatorKeysSet are NoSQL query operators that count
@@ -192,7 +193,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, verdict string, loud bool, families, probes []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		template := templateOf(ex.URL)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
@@ -207,7 +208,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		for _, f := range families {
 			g.families[f] = true
@@ -221,7 +222,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		probes := probeKinds(ex)
 		families := signatureFamiliesIn(ex.ResponseBody)
 		served := ex.Status >= 200 && ex.Status < 300
-		operators := operatorKeys(ex.RequestBody)
+		operators := operatorKeys(ex)
 
 		loud := false
 		switch {
@@ -273,11 +274,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // probe a second decode exposes still counts, and a
 // form-encoded body is decoded like the query.
 func probeKinds(ex models.Exchange) []string {
-	rawURL := ex.URL
-	if i := strings.Index(rawURL, "#"); i >= 0 {
-		rawURL = rawURL[:i]
-	}
-	text := decodeRepeatedly(rawURL)
+	// Only path and query reach a server as input: probe
+	// shapes in userinfo, host or fragment are not probes,
+	// and "+" is a space only in the query, not the path.
+	path, query := urlPathQuery(ex.URL)
+	text := decodePathRepeatedly(path) + "\n" + decodeRepeatedly(query)
 	body := ex.RequestBody
 	if len(body) > maxBodyScan {
 		body = body[:maxBodyScan]
@@ -297,6 +298,42 @@ func probeKinds(ex models.Exchange) []string {
 	return sortedKeys(found)
 }
 
+func decodePathRepeatedly(s string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
+// urlPathQuery splits a recorded URL into path and query,
+// dropping scheme, userinfo, host and fragment even when
+// the host carries percent-escapes Go's parser rejects.
+func urlPathQuery(raw string) (string, string) {
+	if i := strings.Index(raw, "#"); i >= 0 {
+		raw = raw[:i]
+	}
+	if parsed, err := url.Parse(raw); err == nil {
+		return parsed.Path, parsed.RawQuery
+	}
+	rest := raw
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+		if j := strings.IndexAny(rest, "/?"); j >= 0 {
+			rest = rest[j:]
+		} else {
+			return "", ""
+		}
+	}
+	if i := strings.Index(rest, "?"); i >= 0 {
+		return rest[:i], rest[i+1:]
+	}
+	return rest, ""
+}
+
 func decodeRepeatedly(s string) string {
 	for i := 0; i < 3; i++ {
 		decoded, err := url.QueryUnescape(s)
@@ -311,20 +348,27 @@ func decodeRepeatedly(s string) string {
 // operatorKeys names the NoSQL operator keys present as
 // actual JSON keys in a request body, as a JSON parser
 // reads them (unicode-escaped keys decode; the same text
-// inside a string value or prose is not a key).
-func operatorKeys(body string) []string {
+// inside a string value or prose is not a key), or as
+// bracket keys in the query / a form-encoded body
+// (user[$ne]= is the classic operator-injection shape).
+// Operators are case-sensitive: $NE is not an operator.
+func operatorKeys(ex models.Exchange) []string {
+	found := map[string]bool{}
+	_, query := urlPathQuery(ex.URL)
+	collectFormOperatorKeys(query, found)
+	body := ex.RequestBody
 	if len(body) > maxBodyScan {
 		body = body[:maxBodyScan]
 	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
-		return nil
+		collectFormOperatorKeys(body, found)
+		return sortedKeys(found)
 	}
 	parsed, err := jsonx.Parse([]byte(trimmed))
 	if err != nil {
-		return nil
+		return sortedKeys(found)
 	}
-	found := map[string]bool{}
 	var walk func(value any, depth int)
 	walk = func(value any, depth int) {
 		if depth > 64 {
@@ -333,8 +377,8 @@ func operatorKeys(body string) []string {
 		switch v := value.(type) {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
-				if operatorKeysSet[strings.ToLower(key)] {
-					found[strings.ToLower(key)] = true
+				if operatorKeysSet[key] {
+					found[key] = true
 				}
 				walk(v.Values[key], depth+1)
 			}
@@ -375,7 +419,7 @@ func signatureFamiliesIn(body string) []string {
 	found := map[string]bool{}
 	for _, fam := range signatureFamilies {
 		for _, marker := range fam.markers {
-			if strings.Contains(lowered, marker) {
+			if containsMarker(lowered, marker) {
 				found[fam.family] = true
 				break
 			}
@@ -415,13 +459,21 @@ func isASCIILetter(c byte) bool {
 func templateOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/"
+		// Percent-escaped host: keep the path, drop the rest.
+		path, _ := urlPathQuery(rawURL)
+		parsed = &url.URL{Path: path}
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -460,4 +512,73 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// collectFormOperatorKeys records operator segments of
+// form/query keys: user[$ne], $where. Values never count.
+func collectFormOperatorKeys(form string, found map[string]bool) {
+	if form == "" || len(form) > maxBodyScan {
+		if len(form) > maxBodyScan {
+			form = form[:maxBodyScan]
+		} else {
+			return
+		}
+	}
+	values, err := url.ParseQuery(form)
+	if err != nil {
+		return
+	}
+	for key := range values {
+		for _, segment := range strings.FieldsFunc(key, func(r rune) bool {
+			return r == '[' || r == ']'
+		}) {
+			if operatorKeysSet[segment] {
+				found[segment] = true
+			}
+		}
+	}
+}
+
+// containsMarker reports whether marker occurs without
+// being embedded in a longer identifier/word: a letter,
+// digit or underscore before it, or a letter after it,
+// means a lookalike (notsqlstate, sqlstates,
+// mytemplateerrorhandler). Digits after are allowed so
+// prefix markers like ora-009 still match ORA-00942.
+func containsMarker(s, marker string) bool {
+	for from := 0; ; {
+		i := strings.Index(s[from:], marker)
+		if i < 0 {
+			return false
+		}
+		i += from
+		beforeOK := i == 0 || !(isASCIILetter(s[i-1]) ||
+			s[i-1] >= '0' && s[i-1] <= '9' || s[i-1] == '_')
+		after := i + len(marker)
+		afterOK := after >= len(s) || !isASCIILetter(s[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.TrimSpace(label)
+}
+
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
 }

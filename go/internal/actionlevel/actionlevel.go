@@ -77,6 +77,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -128,15 +129,75 @@ func isSuccess(status int) bool {
 	return status >= 200 && status < 300
 }
 
-// pathSegments returns the URL path segments of an exchange.
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and
+// blanking controls: padded spellings of one identity
+// aggregate instead of fabricating a cross-identity
+// write, and no label can inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// pathSegments returns the URL path segments of an
+// exchange, judged as a browser/server pair would:
+// tab/newline stripped, backslashes read as slashes for
+// http(s), matrix parameters dropped (a ;jsessionid=
+// value is never route structure and never recorded),
+// control characters stripped, and dot segments
+// resolved so spelling variants of one family group.
 func pathSegments(rawURL string) []string {
+	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+	lower := strings.ToLower(rawURL)
+	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil
 	}
 	out := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg != "" {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
+		switch seg {
+		case "":
+		case ".":
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		default:
 			out = append(out, seg)
 		}
 	}
@@ -178,8 +239,17 @@ func familyOf(rawURL string) (template, collection, objectID string, ok bool) {
 		}
 	}
 	objectID = segments[last]
-	if uuidRe.MatchString(objectID) {
+	switch {
+	case uuidRe.MatchString(objectID), objectIDRe.MatchString(objectID):
+		// Hex IDs are case-insensitive spellings of one
+		// object.
 		objectID = strings.ToLower(objectID)
+	case numericRe.MatchString(objectID):
+		// 042 and 42 name the same numeric object.
+		objectID = strings.TrimLeft(objectID, "0")
+		if objectID == "" {
+			objectID = "0"
+		}
 	}
 	return "/" + strings.Join(parts, "/"), collection, objectID, true
 }
@@ -263,7 +333,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 	collections := map[string]string{}
 	objectIdentities := map[string]map[string]bool{}
 	for _, ex := range exchanges {
-		method := strings.ToUpper(ex.Method)
+		method := normalizeMethod(ex.Method)
 		if !isReadVerb(method) && !isWriteVerb(method) {
 			continue
 		}
@@ -272,18 +342,21 @@ func Analyze(exchanges []models.Exchange) []Family {
 			continue
 		}
 		key := template + "\x00" + objectID
+		identity := normalizeLabel(ex.IdentityLabel)
 		touches = append(touches, touch{
 			family:   template,
 			object:   key,
-			identity: ex.IdentityLabel,
+			identity: identity,
 			method:   method,
 			status:   ex.Status,
 		})
 		collections[template] = collection
-		if objectIdentities[key] == nil {
-			objectIdentities[key] = map[string]bool{}
+		if identity != "" {
+			if objectIdentities[key] == nil {
+				objectIdentities[key] = map[string]bool{}
+			}
+			objectIdentities[key][identity] = true
 		}
-		objectIdentities[key][ex.IdentityLabel] = true
 	}
 
 	// Second pass: aggregate per family. A write is
@@ -315,20 +388,26 @@ func Analyze(exchanges []models.Exchange) []Family {
 		}
 		return fa
 	}
-	// Successful cross-identity writes, for the re-read check:
-	// object key → writer identities, in recording order.
-	type crossWrite struct {
-		object string
-		writer string
-		at     int
-	}
-	crossWrites := []crossWrite{}
-	for i, t := range touches {
+	// Successful cross-identity writers per object, in
+	// recording order, for the re-read check: a read by a
+	// different labelled identity after such a write.
+	crossWriters := map[string]map[string]bool{}
+	for _, t := range touches {
 		fa := get(t.family)
 		fa.objects[t.object] = true
-		fa.identities[t.identity] = true
+		if t.identity != "" {
+			fa.identities[t.identity] = true
+		}
 		if isReadVerb(t.method) {
 			fa.family.Reads++
+			if t.identity != "" {
+				for writer := range crossWriters[t.object] {
+					if writer != t.identity {
+						fa.family.RereadAfterCrossWrite = true
+						break
+					}
+				}
+			}
 			continue
 		}
 		fa.family.Writes++
@@ -338,18 +417,24 @@ func Analyze(exchanges []models.Exchange) []Family {
 			fa.verbs[t.method] = va
 		}
 		va.stat.Attempts++
-		va.identities[t.identity] = true
+		if t.identity != "" {
+			va.identities[t.identity] = true
+		}
 		if isSuccess(t.status) {
 			va.stat.Successes++
 		}
 		if isRefusal(t.status) {
 			va.stat.Refusals++
 		}
+		// An unlabelled write cannot be attributed
+		// cross-identity: it may be the owner's own.
 		cross := false
-		for other := range objectIdentities[t.object] {
-			if other != t.identity {
-				cross = true
-				break
+		if t.identity != "" {
+			for other := range objectIdentities[t.object] {
+				if other != t.identity {
+					cross = true
+					break
+				}
 			}
 		}
 		if !cross {
@@ -360,27 +445,16 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if isSuccess(t.status) {
 			fa.family.CrossWriteSuccesses++
 			va.stat.CrossSuccesses++
-			crossWrites = append(crossWrites, crossWrite{object: t.object, writer: t.identity, at: i})
+			if crossWriters[t.object] == nil {
+				crossWriters[t.object] = map[string]bool{}
+			}
+			crossWriters[t.object][t.identity] = true
 		}
 		if isRefusal(t.status) {
 			fa.family.CrossWriteRefusals++
 			va.stat.CrossRefusals++
 		}
 	}
-	// Re-read check: a GET/HEAD on the same object by a
-	// different identity after a successful cross-identity
-	// write.
-	for _, cw := range crossWrites {
-		template := strings.SplitN(cw.object, "\x00", 2)[0]
-		for i := cw.at + 1; i < len(touches); i++ {
-			t := touches[i]
-			if t.object == cw.object && isReadVerb(t.method) && t.identity != cw.writer {
-				families[template].family.RereadAfterCrossWrite = true
-				break
-			}
-		}
-	}
-
 	out := []Family{}
 	for _, template := range order {
 		fa := families[template]

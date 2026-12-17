@@ -82,19 +82,22 @@ func sensitiveParamNames(page *url.URL) []string {
 	for _, pair := range strings.FieldsFunc(page.RawQuery, func(r rune) bool {
 		return r == '&' || r == ';'
 	}) {
-		name, _, _ := strings.Cut(pair, "=")
+		name, value, _ := strings.Cut(pair, "=")
 		if decoded, err := url.QueryUnescape(name); err == nil {
 			name = decoded
 		}
-		if isSensitiveParam(name) {
-			found[strings.ToLower(name)] = true
+		// An empty value carries no credential for a
+		// Referer to leak (?token, ?token=), matching
+		// the matrix-parameter rule below.
+		if value != "" && isSensitiveParam(name) {
+			found[strings.TrimSpace(foldForDetail(strings.ToLower(name)))] = true
 		}
 	}
 	for _, seg := range strings.Split(page.Path, "/") {
 		for _, matrix := range strings.Split(seg, ";")[1:] {
 			name, value, _ := strings.Cut(matrix, "=")
 			if value != "" && isSensitiveParam(name) {
-				found[strings.ToLower(name)] = true
+				found[strings.TrimSpace(foldForDetail(strings.ToLower(name)))] = true
 			}
 		}
 	}
@@ -114,11 +117,36 @@ type Entry struct {
 	Hosts      []string
 }
 
+// foldForDetail replaces control and bidi/zero-width format
+// characters so recorded text cannot forge report lines or
+// visually reorder the sentence.
+func foldForDetail(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f ||
+			(r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func foldJoin(items []string) string {
+	folded := make([]string, len(items))
+	for i, item := range items {
+		folded[i] = foldForDetail(item)
+	}
+	return strings.Join(folded, ", ")
+}
+
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	params := strings.Join(e.Params, ", ")
-	hosts := strings.Join(e.Hosts, ", ")
+	ids := foldJoin(e.Identities)
+	params := foldJoin(e.Params)
+	hosts := foldJoin(e.Hosts)
+	e.Method = foldForDetail(e.Method)
+	e.Template = foldForDetail(e.Template)
 	switch e.Verdict {
 	case VerdictSensitiveCrossOrigin:
 		return fmt.Sprintf("%s %s carries sensitive URL parameters (%s) and loads cross-origin subresources (%s) — Referer leakage shape; %d hit(s), identities %s, statuses %v — signal only: the effective referrer policy decides what leaks; fix if confirmed: keep tokens out of URLs and set Referrer-Policy: strict-origin-when-cross-origin or stricter",
@@ -338,16 +366,38 @@ func linkFetches(rel string) bool {
 	return false
 }
 
-// srcsetRefs extracts candidate URLs from a srcset value.
+// srcsetRefs extracts candidate URLs from a srcset value,
+// following the WHATWG candidate shape: a URL runs to the
+// next whitespace (so a data: URI's comma stays inside it
+// instead of inventing a relative candidate), a trailing
+// comma ends the candidate with no descriptors, otherwise
+// descriptors run to the next comma.
 func srcsetRefs(srcset string) []string {
 	var refs []string
-	for _, candidate := range strings.Split(srcset, ",") {
-		fields := strings.Fields(candidate)
-		if len(fields) > 0 {
-			refs = append(refs, fields[0])
+	rest := srcset
+	for {
+		rest = strings.TrimLeft(rest, " \t\n\f\r,")
+		if rest == "" {
+			return refs
+		}
+		end := strings.IndexAny(rest, " \t\n\f\r")
+		if end < 0 {
+			refs = append(refs, strings.TrimRight(rest, ","))
+			return refs
+		}
+		candidate := rest[:end]
+		rest = rest[end:]
+		if strings.HasSuffix(candidate, ",") {
+			refs = append(refs, strings.TrimRight(candidate, ","))
+			continue
+		}
+		refs = append(refs, candidate)
+		if i := strings.Index(rest, ","); i >= 0 {
+			rest = rest[i+1:]
+		} else {
+			return refs
 		}
 	}
-	return refs
 }
 
 // isCrossOrigin compares canonical host, effective port

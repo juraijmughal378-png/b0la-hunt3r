@@ -38,8 +38,9 @@
 //   - after revocation, was the object still delivered? A
 //     later 2xx exchange by the same identity that still serves
 //     the granted object (path segment, or the ID in the
-//     response body as an id/*_id JSON value — or any substring
-//     for IDs of 8+ characters). This is the offline-measurable
+//     response body as an id/*_id JSON value — or a
+//     boundary-delimited token for IDs of 8+ characters).
+//     This is the offline-measurable
 //     core of CVE-2026-66000.
 //   - was the grant ever re-validated? A later exchange
 //     touching the same object that returns 401/403/404 — the
@@ -64,7 +65,15 @@
 // Guardrails: pure and offline, recorded exchanges only, no
 // network I/O, inputs never mutated. Only the grant kind is
 // recorded for shares and webhooks — never the recipient value
-// or the webhook URL.
+// or the webhook URL. Lifetime traffic must share the grant's
+// normalised identity and a non-contradicting host (another
+// host's traffic fabricates nothing), an object-less DELETE
+// revokes at most one grant, path segments get exactly one
+// percent-decoding pass (%2F cannot fabricate route
+// structure), delivery IDs are parsed JSON values or
+// boundary-delimited tokens (never a regex over prose), and
+// secret-shaped IDs/labels are tracked but rendered redacted
+// (wave 56).
 package grants
 
 import (
@@ -74,6 +83,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -151,10 +161,143 @@ func normalizeWord(s string) string {
 	return s
 }
 
+// normalizeMethod upper-cases a method and drops whitespace,
+// control and format characters, so padded spellings of one
+// method aggregate (" post\n" is POST).
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			(r >= 0x200b && r <= 0x200f) || r == 0xfeff ||
+			(r >= 0x202a && r <= 0x202e) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// normalizeLabel folds an identity label for aggregation:
+// controls become spaces, format characters drop, and
+// whitespace runs collapse, so padded spellings of one
+// identity aggregate and no label can inject Detail lines.
+// The full label is kept — "alice smith" and "alice jones"
+// are different identities. A blank label stays blank and
+// never aggregates (unknown is not one shared person).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if (r >= 0x200b && r <= 0x200f) || r == 0xfeff ||
+			(r >= 0x202a && r <= 0x202e) {
+			return -1
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// displayLabel renders an identity key for output: blank is
+// "(unknown)", a token/email-shaped label is redacted, and
+// the length is bounded. Aggregation always uses the full
+// key, never this rendering, so redaction or truncation
+// cannot merge distinct identities.
+func displayLabel(key string) string {
+	if key == "" {
+		return "(unknown)"
+	}
+	if strings.Contains(key, "@") || models.IsTokenPathSegment(key) {
+		return "{redacted}"
+	}
+	if runes := []rune(key); len(runes) > 128 {
+		return string(runes[:128]) + "…"
+	}
+	return key
+}
+
+// secretPrefixes are credential shapes that must never be
+// printed as an object ID, however they were labelled.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "akia", "asia", "aiza",
+	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// displayObjectID renders an object ID for output. Ordinary
+// IDs print as recorded; a token/email/secret-shaped,
+// whitespace-bearing or over-long ID is tracked internally
+// but rendered "{redacted}" — output never echoes it.
+func displayObjectID(id string) string {
+	if id == "" {
+		return ""
+	}
+	lowered := strings.ToLower(id)
+	for _, prefix := range secretPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return "{redacted}"
+		}
+	}
+	if len(id) > 64 || strings.Contains(id, "@") ||
+		strings.ContainsAny(id, " \t\r\n") ||
+		models.IsTokenPathSegment(id) {
+		return "{redacted}"
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f {
+			return "{redacted}"
+		}
+	}
+	return id
+}
+
+// canonicalID folds hex IDs (UUID, ObjectId) to lower case
+// for comparison: the same object spelled in another case
+// is the same object. Other IDs compare exactly — leading
+// zeros in a numeric ID may be significant.
+func canonicalID(id string) string {
+	if uuidRe.MatchString(id) || objectIDRe.MatchString(id) {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
+func sameID(a, b string) bool {
+	return a == b || canonicalID(a) == canonicalID(b)
+}
+
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
 		objectIDRe.MatchString(segment)
+}
+
+// segmentsFromParsed returns the path segments of a parsed
+// URL. Segments are split on the escaped path and unescaped
+// one by one, so exactly one decoding pass applies (as a
+// server routes): %66ollow is "follow", but %2F stays inside
+// its segment and cannot fabricate route structure.
+// Matrix parameters (;jsessionid=...) are not route
+// structure and are stripped before unescaping, so an
+// encoded %3B does not become a parameter separator.
+func segmentsFromParsed(parsed *url.URL) []string {
+	out := []string{}
+	for _, raw := range strings.Split(parsed.EscapedPath(), "/") {
+		if i := strings.Index(raw, ";"); i >= 0 {
+			raw = raw[:i]
+		}
+		if raw == "" {
+			continue
+		}
+		seg, err := url.PathUnescape(raw)
+		if err != nil {
+			seg = raw
+		}
+		if seg == "" || seg == "." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	return out
 }
 
 // pathSegments returns the URL path segments of an exchange.
@@ -163,54 +306,364 @@ func pathSegments(rawURL string) []string {
 	if err != nil {
 		return nil
 	}
+	return segmentsFromParsed(parsed)
+}
+
+// hostKey identifies the service an exchange belongs to:
+// lower-cased host, trailing dot dropped, the scheme's
+// default port dropped, any other port kept. Userinfo is
+// never part of it. A relative URL has no host ("") and so
+// contradicts no grant's host; two different non-empty
+// hosts are different services whose traffic must not be
+// grouped into one grant lifetime.
+func hostKey(parsed *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if host == "" {
+		return ""
+	}
+	port := parsed.Port()
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "ws":
+		if port == "80" {
+			port = ""
+		}
+	case "https", "wss":
+		if port == "443" {
+			port = ""
+		}
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+func hostsMatch(a, b string) bool {
+	return a == "" || b == "" || a == b
+}
+
+// displaySegment renders one family segment: ID-shaped
+// segments collapse to {id}; token-shaped, parameter-
+// bearing, whitespace/control-bearing or over-long segments
+// fold away rather than echoing a value; ordinary route
+// words render unchanged.
+func displaySegment(seg string) string {
+	if isIDShaped(seg) {
+		return "{id}"
+	}
+	if len(seg) > 64 || strings.ContainsAny(seg, "=;@") {
+		if folded := models.FoldPathSegment(seg); folded == "{id}" {
+			return folded
+		}
+		return "{redacted}"
+	}
+	for _, r := range seg {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return "{redacted}"
+		}
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// familyFromSegments renders a path template with ID-shaped
+// segments collapsed, so /documents/123/follow and
+// /documents/456/follow share one family. The method is
+// deliberately excluded: a DELETE revokes a POST-created
+// grant on the same route. It returns the exact family key
+// used for matching (unbounded, never printed) and the
+// bounded display family (segment count and length capped,
+// values folded), so a hostile path cannot bloat output
+// and truncation cannot merge distinct routes.
+func familyFromSegments(segments []string) (key, display string) {
+	keyParts := make([]string, len(segments))
+	for i, seg := range segments {
+		if isIDShaped(seg) {
+			keyParts[i] = "{id}"
+		} else {
+			keyParts[i] = seg
+		}
+	}
+	key = "/" + strings.Join(keyParts, "/")
+	shown := segments
+	truncated := false
+	if len(shown) > 32 {
+		shown = shown[:32]
+		truncated = true
+	}
+	parts := make([]string, len(shown))
+	for i, seg := range shown {
+		parts[i] = displaySegment(seg)
+	}
+	display = "/" + strings.Join(parts, "/")
+	if truncated {
+		display += "/…"
+	}
+	if runes := []rune(display); len(runes) > 512 {
+		display = string(runes[:512]) + "…"
+	}
+	return key, display
+}
+
+// pathTemplate renders the display family of a URL.
+func pathTemplate(rawURL string) string {
+	_, display := familyFromSegments(pathSegments(rawURL))
+	return display
+}
+
+// principalKeys name the caller/recipient side of a grant,
+// not the granted object. Their IDs are collected last, so
+// {"user_id": 7, "document_id": 123} attributes the grant
+// to 123 — while a lone user_id still names the followed
+// user.
+var principalKeys = map[string]bool{
+	"user_id": true, "recipient_id": true,
+	"follower_id": true, "subscriber_id": true,
+	"actor_id": true, "owner_id": true,
+	"sender_id": true, "author_id": true,
+	"user": true, "recipient": true, "follower": true,
+	"subscriber": true, "actor": true, "owner": true,
+	"sender": true, "author": true,
+}
+
+// collectBodyIDs walks a parsed JSON value in document
+// order and appends ID values found under id/*_id keys
+// (string or integer values), plus bare UUIDs by shape.
+// Principal-side IDs go to the second bucket. A string ID
+// carrying whitespace or controls is not an ID candidate.
+func collectBodyIDs(value any, parentKey string, primary, principal *[]string) {
+	add := func(bucket *[]string, id string) {
+		if id == "" {
+			return
+		}
+		for _, r := range id {
+			if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+				return
+			}
+		}
+		*bucket = append(*bucket, id)
+	}
+	switch v := value.(type) {
+	case *jsonx.Object:
+		for _, key := range v.Keys {
+			item := v.Values[key]
+			lowered := strings.ToLower(key)
+			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+				if s, ok := idString(item); ok {
+					if principalKeys[lowered] || principalKeys[parentKey] {
+						add(principal, s)
+					} else {
+						add(primary, s)
+					}
+				}
+			}
+			collectBodyIDs(item, lowered, primary, principal)
+		}
+	case []any:
+		for _, item := range v {
+			collectBodyIDs(item, parentKey, primary, principal)
+		}
+	case string:
+		if uuidRe.MatchString(v) {
+			if principalKeys[parentKey] {
+				add(principal, v)
+			} else {
+				add(primary, v)
+			}
+		}
+	}
+}
+
+// mergeIDs concatenates ID buckets in order, deduplicated
+// by canonical form, keeping the first spelling seen.
+func mergeIDs(buckets ...[]string) []string {
+	seen := map[string]bool{}
 	out := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		if seg != "" {
-			out = append(out, seg)
+	for _, bucket := range buckets {
+		for _, id := range bucket {
+			if key := canonicalID(id); !seen[key] {
+				seen[key] = true
+				out = append(out, id)
+			}
 		}
 	}
 	return out
 }
 
-// pathTemplate renders a URL path with ID-shaped segments
-// collapsed, so /documents/123/follow and /documents/456/follow
-// share one family. The method is deliberately excluded: a
-// DELETE revokes a POST-created grant on the same route.
-func pathTemplate(rawURL string) string {
-	segments := pathSegments(rawURL)
-	for i, seg := range segments {
-		if isIDShaped(seg) {
-			segments[i] = "{id}"
-		} else {
-			segments[i] = models.FoldPathSegment(seg)
-		}
-	}
-	return "/" + strings.Join(segments, "/")
-}
-
-// bodyAction reads a top-level JSON request-body field `action`
-// (or `type`) and returns its normalised value, or "" when the
-// body is not a JSON object with such a string field.
-func bodyAction(body string) string {
+// parseRequestBody parses a JSON request body once,
+// returning its normalised action/type value and its ID
+// buckets. A non-object or malformed body yields neither.
+func parseRequestBody(body string) (action string, primary, principal []string) {
 	if body == "" {
-		return ""
+		return "", nil, nil
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return ""
+		return "", nil, nil
 	}
-	obj, ok := parsed.(*jsonx.Object)
-	if !ok {
-		return ""
-	}
-	for _, key := range []string{"action", "type"} {
-		if v, ok := obj.Values[key]; ok {
-			if s, ok := v.(string); ok {
-				return normalizeWord(s)
+	if obj, ok := parsed.(*jsonx.Object); ok {
+		// `action` is the precise field, `type` the
+		// fallback; keys bind case-insensitively and the
+		// value tolerates padding, as a framework would.
+		for _, want := range []string{"action", "type"} {
+			for _, key := range obj.Keys {
+				if !strings.EqualFold(key, want) {
+					continue
+				}
+				if s, ok := obj.Values[key].(string); ok {
+					action = normalizeWord(strings.TrimSpace(s))
+				}
+				break
+			}
+			if action != "" {
+				break
 			}
 		}
 	}
-	return ""
+	collectBodyIDs(parsed, "", &primary, &principal)
+	return action, primary, principal
+}
+
+// bodyAction reads a top-level JSON request-body field
+// `action` (or `type`) and returns its normalised value, or
+// "" when the body is not a JSON object with such a string
+// field.
+func bodyAction(body string) string {
+	action, _, _ := parseRequestBody(body)
+	return action
+}
+
+// exchangeInfo is the per-exchange precomputation Analyze
+// shares across every grant: normalised method/identity/
+// host, path segments and family, body action and request
+// IDs are derived once, and response delivery data is
+// loaded lazily once — never re-parsed or re-scanned per
+// grant, which made many grants over large bodies
+// quadratic in body size.
+type exchangeInfo struct {
+	ex          models.Exchange
+	method      string
+	identityKey string
+	host        string
+	segments    []string
+	normSegs    []string // normalizeWord per segment, computed once
+	familyKey   string
+	family      string
+	action      string
+	reqIDs      []string
+	primaryIDs  []string // path + non-principal body IDs
+
+	respLoaded       bool
+	respIDs          map[string]bool // canonical primary ID values in the response
+	respPrincipalIDs map[string]bool // canonical principal-side ID values
+	respTokens       map[string]bool // lower-cased 8+ char tokens in the response
+}
+
+func buildInfo(ex models.Exchange) *exchangeInfo {
+	info := &exchangeInfo{
+		ex:          ex,
+		method:      normalizeMethod(ex.Method),
+		identityKey: normalizeLabel(ex.IdentityLabel),
+	}
+	if parsed, err := url.Parse(ex.URL); err == nil {
+		info.segments = segmentsFromParsed(parsed)
+		info.host = hostKey(parsed)
+	}
+	info.normSegs = make([]string, len(info.segments))
+	for i, seg := range info.segments {
+		info.normSegs[i] = normalizeWord(seg)
+	}
+	info.familyKey, info.family = familyFromSegments(info.segments)
+	action, primary, principal := parseRequestBody(ex.RequestBody)
+	info.action = action
+	pathIDs := []string{}
+	for _, seg := range info.segments {
+		if isIDShaped(seg) {
+			pathIDs = append(pathIDs, seg)
+		}
+	}
+	// Path IDs first, then body IDs with principal-side
+	// IDs last; the response body is never consulted for
+	// attribution: it names the new subscription record,
+	// not the granted object.
+	info.primaryIDs = mergeIDs(pathIDs, primary)
+	info.reqIDs = mergeIDs(pathIDs, primary, principal)
+	return info
+}
+
+// touchesObject reports whether the request names the
+// object. Principal-side IDs count only when the request
+// names no primary object: {"user_id": 123} can unfollow
+// user 123, but {"user_id": 123, "document_id": 999} does
+// not touch document 123.
+func (info *exchangeInfo) touchesObject(objectID string) bool {
+	for _, id := range info.primaryIDs {
+		if sameID(id, objectID) {
+			return true
+		}
+	}
+	if len(info.primaryIDs) > 0 {
+		return false
+	}
+	for _, id := range info.reqIDs {
+		if sameID(id, objectID) {
+			return true
+		}
+	}
+	return false
+}
+
+// loadResponse derives the delivery data of an exchange
+// once: the canonical ID values its JSON response carries
+// under id/*_id keys (or as bare UUIDs), and its
+// boundary-delimited 8+ character tokens. An id field
+// quoted in prose or a log line is not a JSON field and
+// delivers nothing.
+func (info *exchangeInfo) loadResponse() {
+	if info.respLoaded {
+		return
+	}
+	info.respLoaded = true
+	info.respIDs = map[string]bool{}
+	info.respPrincipalIDs = map[string]bool{}
+	info.respTokens = map[string]bool{}
+	body := info.ex.ResponseBody
+	if body == "" {
+		return
+	}
+	if parsed, err := jsonx.Parse([]byte(body)); err == nil {
+		var primary, principal []string
+		collectBodyIDs(parsed, "", &primary, &principal)
+		for _, id := range primary {
+			if len(info.respIDs) < 200000 {
+				info.respIDs[canonicalID(id)] = true
+			}
+		}
+		for _, id := range principal {
+			if len(info.respPrincipalIDs) < 200000 {
+				info.respPrincipalIDs[canonicalID(id)] = true
+			}
+		}
+	}
+	start := -1
+	flush := func(end int) {
+		if start >= 0 && end-start >= 8 && end-start <= 128 &&
+			len(info.respTokens) < 50000 {
+			info.respTokens[strings.ToLower(body[start:end])] = true
+		}
+		start = -1
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '-' || c == '_' {
+			if start < 0 {
+				start = i
+			}
+		} else {
+			flush(i)
+		}
+	}
+	flush(len(body))
 }
 
 // detectKind returns the grant kind a request creates, or "" when
@@ -223,31 +676,28 @@ func bodyAction(body string) string {
 // schedule word; the collection nouns "notifications" and "alerts"
 // count on the path only when the request also names an object,
 // because creating a notification is not a grant.
-func detectKind(ex models.Exchange) string {
-	method := strings.ToUpper(ex.Method)
-	if method != "POST" && method != "PUT" {
+func detectKindInfo(info *exchangeInfo) string {
+	if info.method != "POST" && info.method != "PUT" {
 		return ""
 	}
-	for _, seg := range pathSegments(ex.URL) {
-		if _, ok := revokeWords[normalizeWord(seg)]; ok {
+	for _, word := range info.normSegs {
+		if _, ok := revokeWords[word]; ok {
 			return ""
 		}
 	}
-	if _, ok := revokeWords[bodyAction(ex.RequestBody)]; ok {
+	if _, ok := revokeWords[info.action]; ok {
 		return ""
 	}
-	if kind, ok := grantWords[bodyAction(ex.RequestBody)]; ok {
+	if kind, ok := grantWords[info.action]; ok {
 		return kind
 	}
-	segments := pathSegments(ex.URL)
 	hasSchedule := false
-	for _, seg := range segments {
-		if w := normalizeWord(seg); w == "schedule" || w == "scheduled" || w == "recurring" {
+	for _, w := range info.normSegs {
+		if w == "schedule" || w == "scheduled" || w == "recurring" {
 			hasSchedule = true
 		}
 	}
-	for _, seg := range segments {
-		word := normalizeWord(seg)
+	for _, word := range info.normSegs {
 		if word == "export" {
 			if hasSchedule {
 				return "schedule"
@@ -256,7 +706,7 @@ func detectKind(ex models.Exchange) string {
 		}
 		if kind, ok := grantWords[word]; ok {
 			if kind == "notify" || kind == "alert" {
-				if len(requestObjectIDs(ex)) == 0 {
+				if len(info.reqIDs) == 0 {
 					continue
 				}
 			}
@@ -266,85 +716,43 @@ func detectKind(ex models.Exchange) string {
 	return ""
 }
 
-// detectRevocation returns the grant kind a request revokes, or
-// "" when it revokes none. A DELETE on any path is a candidate
-// revocation (its family is matched against the grant); a
-// POST/PUT needs an explicit un- word.
-func detectRevocation(ex models.Exchange) (kind string, explicit bool) {
-	method := strings.ToUpper(ex.Method)
-	if method == "DELETE" {
+func detectKind(ex models.Exchange) string {
+	return detectKindInfo(buildInfo(ex))
+}
+
+// detectRevocationInfo returns the grant kind a request
+// revokes, or "" when it revokes none. A DELETE on any path
+// is a candidate revocation (its family is matched against
+// the grant); a POST/PUT needs an explicit un- word.
+func detectRevocationInfo(info *exchangeInfo) (kind string, explicit bool) {
+	if info.method == "DELETE" {
 		return "", true // kind resolved by family match in Analyze
 	}
-	if method != "POST" && method != "PUT" {
+	if info.method != "POST" && info.method != "PUT" {
 		return "", false
 	}
-	for _, seg := range pathSegments(ex.URL) {
-		if kind, ok := revokeWords[normalizeWord(seg)]; ok {
+	for _, word := range info.normSegs {
+		if kind, ok := revokeWords[word]; ok {
 			return kind, true
 		}
 	}
-	if kind, ok := revokeWords[bodyAction(ex.RequestBody)]; ok {
+	if kind, ok := revokeWords[info.action]; ok {
 		return kind, true
 	}
 	return "", false
 }
 
-// requestObjectIDs returns the IDs named in a request —
-// ID-shaped path segments first, then JSON request-body IDs
-// under id/*_id keys (the ownership extraction rule). The
-// response body is never consulted: it names the new
-// subscription record, not the granted object.
-func requestObjectIDs(ex models.Exchange) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	add := func(id string) {
-		if id != "" && !seen[id] {
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	for _, seg := range pathSegments(ex.URL) {
-		if isIDShaped(seg) {
-			add(seg)
-		}
-	}
-	if ex.RequestBody != "" {
-		if parsed, err := jsonx.Parse([]byte(ex.RequestBody)); err == nil {
-			collectBodyIDs(parsed, &out, seen)
-		}
-	}
-	return out
+func detectRevocation(ex models.Exchange) (kind string, explicit bool) {
+	return detectRevocationInfo(buildInfo(ex))
 }
 
-// collectBodyIDs walks a parsed JSON value in document order and
-// appends ID-shaped values found under id/*_id keys, mirroring
-// ownership's idsFromJSON rule (string or integer values).
-func collectBodyIDs(value any, out *[]string, seen map[string]bool) {
-	switch v := value.(type) {
-	case *jsonx.Object:
-		for _, key := range v.Keys {
-			item := v.Values[key]
-			lowered := strings.ToLower(key)
-			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
-				if s, ok := idString(item); ok && s != "" {
-					if !seen[s] {
-						seen[s] = true
-						*out = append(*out, s)
-					}
-				}
-			}
-			collectBodyIDs(item, out, seen)
-		}
-	case []any:
-		for _, item := range v {
-			collectBodyIDs(item, out, seen)
-		}
-	case string:
-		if uuidRe.MatchString(v) && !seen[v] {
-			seen[v] = true
-			*out = append(*out, v)
-		}
-	}
+// requestObjectIDs returns the IDs named in a request —
+// ID-shaped path segments first, then JSON request-body IDs
+// under id/*_id keys, principal-side IDs last. The response
+// body is never consulted: it names the new subscription
+// record, not the granted object.
+func requestObjectIDs(ex models.Exchange) []string {
+	return buildInfo(ex).reqIDs
 }
 
 // idString renders a JSON value as an ID candidate when it is a
@@ -363,30 +771,72 @@ func idString(value any) (string, bool) {
 	}
 }
 
-// responseDelivers reports whether a response still serves the
-// granted object: the object ID as a path segment of the request
-// URL, or in the response body — as an id/*_id JSON value, or
-// (for IDs of 8+ characters, where substring collision is
-// negligible) any substring. Short numeric IDs are never matched
-// by bare substring: a body like {"count": 3} must not count as
-// delivery of object "3".
-func responseDelivers(ex models.Exchange, objectID string) bool {
-	for _, seg := range pathSegments(ex.URL) {
-		if seg == objectID {
+// responseDeliversInfo reports whether a response still
+// serves the granted object: the object ID as a path
+// segment of the request URL, or in the response body — as
+// an id/*_id JSON value (parsed, so an id field quoted in
+// prose delivers nothing), or, for IDs of 8+ characters, as
+// a boundary-delimited token. A long ID glued inside a
+// longer token is a different identifier; short IDs are
+// never matched by bare substring: a body like
+// {"count": 3} must not count as delivery of object "3".
+func responseDeliversInfo(info *exchangeInfo, objectID string) bool {
+	for _, seg := range info.segments {
+		if sameID(seg, objectID) {
 			return true
 		}
 	}
-	body := ex.ResponseBody
-	if body == "" {
+	if info.ex.ResponseBody == "" {
 		return false
 	}
-	if len(objectID) >= 8 && strings.Contains(body, objectID) {
+	info.loadResponse()
+	if info.respIDs[canonicalID(objectID)] {
 		return true
 	}
-	// id/*_id JSON value: "id": 3, "document_id": "abc", …
-	pattern := `(?i)"(?:[^"]*_)?id"\s*:\s*"?` + regexp.QuoteMeta(objectID) + `(?:"|[\s,}\]])`
-	matched, err := regexp.MatchString(pattern, body)
-	return err == nil && matched
+	if len(info.respIDs) == 0 && info.respPrincipalIDs[canonicalID(objectID)] {
+		return true
+	}
+	if len(objectID) < 8 {
+		return false
+	}
+	tokenShaped := true
+	for i := 0; i < len(objectID); i++ {
+		c := objectID[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '-' || c == '_') {
+			tokenShaped = false
+			break
+		}
+	}
+	if tokenShaped {
+		return info.respTokens[strings.ToLower(objectID)]
+	}
+	// An ID carrying other characters (a dotted slug, say)
+	// needs a boundary-delimited substring occurrence.
+	body := info.ex.ResponseBody
+	for from := 0; ; {
+		i := strings.Index(body[from:], objectID)
+		if i < 0 {
+			return false
+		}
+		i += from
+		beforeOK := i == 0 || !isTokenByte(body[i-1])
+		after := i + len(objectID)
+		afterOK := after == len(body) || !isTokenByte(body[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		from = i + 1
+	}
+}
+
+func isTokenByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '-' || c == '_'
+}
+
+func responseDelivers(ex models.Exchange, objectID string) bool {
+	return responseDeliversInfo(buildInfo(ex), objectID)
 }
 
 // beneficiaryFor names who receives the grant's future
@@ -410,8 +860,8 @@ type Grant struct {
 	IdentityLabel    string
 	Kind             string
 	Beneficiary      string
-	ObjectID         string // "" when unattributable (unscoped)
-	Family           string // path template of the creating request
+	ObjectID         string // "" when unattributable (unscoped); secret-shaped IDs render "{redacted}"
+	Family           string // display path template of the creating request
 	Endpoint         string // "METHOD /path/{id}/..." of the creating request
 	CreatedIndex     int
 	RevokedIndex     int // -1 when never revoked in the recording
@@ -420,167 +870,277 @@ type Grant struct {
 	Verdict          string
 }
 
-// Detail explains the grant in one sentence.
+// Detail explains the grant in one sentence. Every
+// interpolated value is sanitised here as well as in
+// Analyze, so no field can inject lines or echo a
+// secret-shaped ID into a report.
 func (g Grant) Detail() string {
-	object := g.ObjectID
-	if object == "" {
+	kind := normalizeLabel(g.Kind)
+	if kind == "" {
+		kind = "grant"
+	}
+	if runes := []rune(kind); len(runes) > 64 {
+		kind = string(runes[:64]) + "…"
+	}
+	identity := displayLabel(normalizeLabel(g.IdentityLabel))
+	object := displayObjectID(g.ObjectID)
+	if g.ObjectID == "" {
 		object = "(unscoped — no object ID in the request)"
 	}
 	switch g.Verdict {
 	case VerdictOutlivesRevocation:
-		return fmt.Sprintf("%s grant by %s on object %s was revoked (exchange %d) but a later exchange still delivered the object — the grant outlived its revocation (cf. CVE-2026-66000)", g.Kind, g.IdentityLabel, object, g.RevokedIndex)
+		return fmt.Sprintf("%s grant by %s on object %s was revoked (exchange %d) but a later exchange still delivered the object — the grant outlived its revocation (cf. CVE-2026-66000)", kind, identity, object, g.RevokedIndex)
 	case VerdictRevokedCleanly:
-		return fmt.Sprintf("%s grant by %s on object %s was revoked (exchange %d) and no later exchange delivered the object", g.Kind, g.IdentityLabel, object, g.RevokedIndex)
+		return fmt.Sprintf("%s grant by %s on object %s was revoked (exchange %d) and no later exchange delivered the object", kind, identity, object, g.RevokedIndex)
 	case VerdictRevalidated:
-		return fmt.Sprintf("%s grant by %s on object %s was never revoked in the recording, but a later exchange re-checked permission on the object (401/403/404)", g.Kind, g.IdentityLabel, object)
+		return fmt.Sprintf("%s grant by %s on object %s was never revoked in the recording, but a later exchange re-checked permission on the object (401/403/404)", kind, identity, object)
 	case VerdictUnvalidated:
-		return fmt.Sprintf("%s grant by %s on object %s was created and never revoked or re-checked in the recording — no evidence the grant is ever re-validated", g.Kind, g.IdentityLabel, object)
+		return fmt.Sprintf("%s grant by %s on object %s was created and never revoked or re-checked in the recording — no evidence the grant is ever re-validated", kind, identity, object)
 	default: // VerdictInconclusive
 		if g.ObjectID == "" {
-			return fmt.Sprintf("%s grant by %s names no object ID in its request, so its lifetime cannot be tracked", g.Kind, g.IdentityLabel)
+			return fmt.Sprintf("%s grant by %s names no object ID in its request, so its lifetime cannot be tracked", kind, identity)
 		}
-		return fmt.Sprintf("%s grant by %s on object %s was refused at creation, so no grant took effect", g.Kind, g.IdentityLabel, object)
+		return fmt.Sprintf("%s grant by %s on object %s was refused at creation, so no grant took effect", kind, identity, object)
 	}
 }
+
+func is2xx(status int) bool { return status >= 200 && status < 300 }
 
 // Analyze inventories the standing grants in the recorded
 // exchanges, in first-seen (chronological) order — the order is
 // the lifetime, so it is kept, not sorted.
+//
+// Lifetime traffic must belong to the grant: the same
+// (normalised, non-blank) identity and a non-contradicting
+// host. Another host's unfollow, delivery or re-check is
+// another service's traffic and fabricates nothing here.
+// An ambiguous revocation — a DELETE that names the grant
+// kind or route but no object — revokes at most one grant
+// (the earliest matching, plus its exact duplicates):
+// one subscription-record DELETE cannot revoke every
+// same-kind grant at once.
 func Analyze(exchanges []models.Exchange) []Grant {
-	grants := []Grant{}
+	infos := make([]*exchangeInfo, len(exchanges))
 	for i, ex := range exchanges {
-		kind := detectKind(ex)
+		infos[i] = buildInfo(ex)
+	}
+	grants := []Grant{}
+	// Aggregation keys live beside the grants, never in
+	// them: the full identity key and host (display forms
+	// may be redacted or truncated) and the exact family
+	// key (the display family is bounded) must not ride
+	// into rendered output, %+v included.
+	type grantKeys struct{ identity, host, family string }
+	keys := []grantKeys{}
+	for i, info := range infos {
+		kind := detectKindInfo(info)
 		if kind == "" {
 			continue
 		}
-		objectIDs := requestObjectIDs(ex)
 		objectID := ""
-		if len(objectIDs) > 0 {
-			objectID = objectIDs[0]
+		if len(info.reqIDs) > 0 {
+			objectID = info.reqIDs[0]
 		}
-		grant := Grant{
-			IdentityLabel: ex.IdentityLabel,
+		grants = append(grants, Grant{
+			IdentityLabel: displayLabel(info.identityKey),
 			Kind:          kind,
 			Beneficiary:   beneficiaryFor(kind),
 			ObjectID:      objectID,
-			Family:        pathTemplate(ex.URL),
-			Endpoint:      strings.ToUpper(ex.Method) + " " + pathTemplate(ex.URL),
+			Family:        info.family,
+			Endpoint:      info.method + " " + info.family,
 			CreatedIndex:  i,
 			RevokedIndex:  -1,
-		}
-		grants = append(grants, grant)
+		})
+		keys = append(keys, grantKeys{info.identityKey, info.host, info.familyKey})
 	}
 
-	// Lifetime pass: for each grant, scan the later exchanges of
-	// the same identity for revocation, post-revocation delivery,
-	// and permission re-checks on the granted object. Request
-	// object IDs are extracted once per exchange up front — the
-	// pass is O(grants x exchanges) and must not re-parse JSON
-	// bodies on every pair.
-	reqIDs := make([][]string, len(exchanges))
-	for i := range exchanges {
-		reqIDs[i] = requestObjectIDs(exchanges[i])
+	// trackable reports whether a grant has a lifetime to
+	// follow: an attributed object, a creation that took
+	// effect, and a named identity to aggregate under.
+	trackable := func(gi int) bool {
+		g := &grants[gi]
+		return g.ObjectID != "" && keys[gi].identity != "" &&
+			is2xx(exchanges[g.CreatedIndex].Status)
 	}
+	belongs := func(info *exchangeInfo, gi int) bool {
+		return info.identityKey == keys[gi].identity &&
+			hostsMatch(info.host, keys[gi].host)
+	}
+
+	// First explicit (object-named) revocation per grant,
+	// so an ambiguous DELETE is never claimed for a grant
+	// that was already revoked before it.
+	explicitRevoked := make([]int, len(grants))
+	for gi := range grants {
+		explicitRevoked[gi] = -1
+		g := &grants[gi]
+		if !trackable(gi) {
+			continue
+		}
+		for j := g.CreatedIndex + 1; j < len(infos); j++ {
+			if belongs(infos[j], gi) &&
+				revokesInfo(infos[j], g, keys[gi].family) &&
+				!ambiguousRevocation(infos[j], keys[gi].family) {
+				explicitRevoked[gi] = j
+				break
+			}
+		}
+	}
+	// Claim each ambiguous revocation for the earliest
+	// matching grant (and its exact duplicates: same
+	// identity, host, kind and object) still unrevoked at
+	// that point. One DELETE, one grant.
+	claimed := make([]int, len(grants))
+	for gi := range claimed {
+		claimed[gi] = -1
+	}
+	for j, info := range infos {
+		if info.method != "DELETE" || !is2xx(info.ex.Status) {
+			continue
+		}
+		earliest := -1
+		for gi := range grants {
+			g := &grants[gi]
+			if g.CreatedIndex >= j || !trackable(gi) ||
+				claimed[gi] != -1 ||
+				(explicitRevoked[gi] != -1 && explicitRevoked[gi] < j) ||
+				!belongs(info, gi) ||
+				!revokesInfo(info, g, keys[gi].family) ||
+				!ambiguousRevocation(info, keys[gi].family) {
+				continue
+			}
+			earliest = gi
+			break
+		}
+		if earliest == -1 {
+			continue
+		}
+		first := &grants[earliest]
+		for gi := range grants {
+			g := &grants[gi]
+			if g.CreatedIndex < j && trackable(gi) && claimed[gi] == -1 &&
+				keys[gi].identity == keys[earliest].identity &&
+				keys[gi].host == keys[earliest].host && g.Kind == first.Kind &&
+				sameID(g.ObjectID, first.ObjectID) &&
+				belongs(info, gi) && revokesInfo(info, g, keys[gi].family) &&
+				ambiguousRevocation(info, keys[gi].family) {
+				claimed[gi] = j
+			}
+		}
+	}
+
 	for gi := range grants {
 		g := &grants[gi]
-		if g.ObjectID == "" {
-			g.Verdict = VerdictInconclusive
-			continue
-		}
-		created := exchanges[g.CreatedIndex]
-		if created.Status < 200 || created.Status >= 300 {
-			g.Verdict = VerdictInconclusive
-			continue
-		}
-		for j := g.CreatedIndex + 1; j < len(exchanges); j++ {
-			ex := exchanges[j]
-			if ex.IdentityLabel != g.IdentityLabel {
-				continue
-			}
-			touchesObject := false
-			for _, id := range reqIDs[j] {
-				if id == g.ObjectID {
-					touchesObject = true
-					break
-				}
-			}
-			if g.RevokedIndex == -1 && revokes(ex, g, reqIDs[j]) {
-				g.RevokedIndex = j
-				continue
-			}
-			if g.RevokedIndex != -1 {
-				if ex.Status >= 200 && ex.Status < 300 && responseDelivers(ex, g.ObjectID) {
-					g.DeliveryAfterRev = true
-				}
-				continue
-			}
-			if touchesObject && (ex.Status == 401 || ex.Status == 403 || ex.Status == 404) {
-				g.Revalidated = true
-			}
-		}
 		switch {
-		case g.RevokedIndex != -1 && g.DeliveryAfterRev:
-			g.Verdict = VerdictOutlivesRevocation
-		case g.RevokedIndex != -1:
-			g.Verdict = VerdictRevokedCleanly
-		case g.Revalidated:
-			g.Verdict = VerdictRevalidated
-		default:
+		case g.ObjectID == "" || !is2xx(exchanges[g.CreatedIndex].Status):
+			g.Verdict = VerdictInconclusive
+		case keys[gi].identity == "":
+			// Created, but under no named identity: no
+			// later traffic can be attributed to it.
 			g.Verdict = VerdictUnvalidated
+		default:
+			for j := g.CreatedIndex + 1; j < len(infos); j++ {
+				info := infos[j]
+				if !belongs(info, gi) {
+					continue
+				}
+				if g.RevokedIndex == -1 && revokesInfo(info, g, keys[gi].family) &&
+					(!ambiguousRevocation(info, keys[gi].family) || claimed[gi] == j) {
+					g.RevokedIndex = j
+					continue
+				}
+				if g.RevokedIndex != -1 {
+					if is2xx(info.ex.Status) &&
+						responseDeliversInfo(info, g.ObjectID) {
+						g.DeliveryAfterRev = true
+					}
+					continue
+				}
+				if info.touchesObject(g.ObjectID) && (info.ex.Status == 401 ||
+					info.ex.Status == 403 || info.ex.Status == 404) {
+					g.Revalidated = true
+				}
+			}
+			switch {
+			case g.RevokedIndex != -1 && g.DeliveryAfterRev:
+				g.Verdict = VerdictOutlivesRevocation
+			case g.RevokedIndex != -1:
+				g.Verdict = VerdictRevokedCleanly
+			case g.Revalidated:
+				g.Verdict = VerdictRevalidated
+			default:
+				g.Verdict = VerdictUnvalidated
+			}
 		}
+		// Tracking is done: the rendered object ID is
+		// redacted if it is secret-shaped or over-long.
+		g.ObjectID = displayObjectID(g.ObjectID)
 	}
 	return grants
 }
 
-// revokes reports whether ex revokes grant g. A DELETE matches
-// by endpoint family (the grant's route, IDs collapsed) — or, for
-// the subscription-record form (DELETE /api/follows/{id}, where
-// the path ID names the subscription, not the object), by a path
-// segment naming the same grant kind. An explicit un- action
-// matches by kind and object. ids are ex's pre-extracted request
-// object IDs.
-func revokes(ex models.Exchange, g *Grant, ids []string) bool {
+// ambiguousRevocation reports whether a revoking exchange
+// names no object: a DELETE on the grant route with no ID
+// named, or a subscription-record DELETE naming only the
+// kind. Such a revocation is claimed for one grant, not
+// applied to every match.
+func ambiguousRevocation(info *exchangeInfo, family string) bool {
+	if info.method != "DELETE" {
+		return false
+	}
+	if info.familyKey == family {
+		return len(info.reqIDs) == 0
+	}
+	return true
+}
+
+// revokesInfo reports whether an exchange revokes grant g.
+// A DELETE matches by endpoint family (the grant's route,
+// IDs collapsed) — or, for the subscription-record form
+// (DELETE /api/follows/{id}, where the path ID names the
+// subscription, not the object), by a path segment naming
+// the same grant kind. An explicit un- action matches by
+// kind and object.
+func revokesInfo(info *exchangeInfo, g *Grant, family string) bool {
 	// A refused revocation (403/500) revoked nothing:
 	// only a 2xx revocation counts, mirroring creation
 	// and delivery.
-	if ex.Status < 200 || ex.Status >= 300 {
+	if !is2xx(info.ex.Status) {
 		return false
 	}
-	method := strings.ToUpper(ex.Method)
-	if method == "DELETE" {
-		if pathTemplate(ex.URL) == g.Family {
-			// A DELETE on the grant route for a different object
-			// is not this grant's revocation.
-			if len(ids) == 0 {
+	if info.method == "DELETE" {
+		if info.familyKey == family {
+			// A DELETE on the grant route for a different
+			// object is not this grant's revocation.
+			if len(info.reqIDs) == 0 {
 				return true // DELETE with no object named
 			}
-			for _, id := range ids {
-				if id == g.ObjectID {
-					return true
-				}
-			}
-			return false
+			return info.touchesObject(g.ObjectID)
 		}
-		// Subscription-record form: the DELETE names the kind,
-		// not the object (DELETE /api/follows/{subscription-id}).
-		for _, seg := range pathSegments(ex.URL) {
-			if kind, ok := grantWords[normalizeWord(seg)]; ok && kind == g.Kind {
+		// Subscription-record form: the DELETE names the
+		// kind, not the object
+		// (DELETE /api/follows/{subscription-id}).
+		for _, word := range info.normSegs {
+			if kind, ok := grantWords[word]; ok && kind == g.Kind {
 				return true
 			}
 		}
 		return false
 	}
-	kind, explicit := detectRevocation(ex)
-	if !explicit || kind == "" {
+	kind, explicit := detectRevocationInfo(info)
+	if !explicit || kind == "" || kind != g.Kind {
 		return false
 	}
-	if kind != g.Kind {
-		return false
+	return info.touchesObject(g.ObjectID)
+}
+
+// revokes is revokesInfo over a raw exchange, with ids
+// overriding the exchange's extracted request IDs.
+func revokes(ex models.Exchange, g *Grant, ids []string) bool {
+	info := buildInfo(ex)
+	if ids != nil {
+		info.reqIDs = ids
+		info.primaryIDs = ids
 	}
-	for _, id := range ids {
-		if id == g.ObjectID {
-			return true
-		}
-	}
-	return false
+	return revokesInfo(info, g, g.Family)
 }

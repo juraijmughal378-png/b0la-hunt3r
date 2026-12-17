@@ -32,7 +32,7 @@ var rawTextElements = map[string]bool{
 // scanTags calls fn for every start tag outside comments
 // and template content, in document order.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -41,7 +41,22 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
+			// Abrupt closes <!--> and --!> end the comment
+			// immediately; live markup after them counts.
+			if strings.HasPrefix(body[i:], "<!-->") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(body[i:], "<!--->") {
+				i += 6
+				continue
+			}
 			end := strings.Index(body[i+4:], "-->")
+			bang := strings.Index(body[i+4:], "--!>")
+			if bang >= 0 && (end < 0 || bang < end) {
+				i += 4 + bang + 4
+				continue
+			}
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
@@ -306,4 +321,17 @@ func parseIPv4Part(part string) (uint64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets (strings.ToLower shifts them on Kelvin-sign /
+// dotted-I input, misaligning every index into body).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }

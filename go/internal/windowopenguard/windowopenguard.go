@@ -35,18 +35,25 @@
 //     non-http(s) URL (about:blank included).
 //
 // Shapes carry category only — URLs, hosts and feature
-// values are never recorded. Signals, not findings: a
-// match inside a comment/string is counted, modern
-// browsers imply noopener for _blank, and a dynamic URL
-// may be constant-folded safe at runtime.
+// values are never recorded. Only executable code is
+// scanned (JS script elements, handler attributes,
+// javascript: URLs and script-allowed srcdoc; a non-HTML
+// body is one script), so a call quoted in a comment,
+// string or inert markup does not count. Signals, not
+// findings: modern browsers imply noopener for _blank,
+// and a dynamic URL may be constant-folded safe at
+// runtime.
 package windowopenguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -65,79 +72,81 @@ const (
 const maxBodyScan = 256 * 1024
 
 // JavaScript identifiers are case-sensitive: WINDOW.open
-// and window.Open are not window.open.
-var callRe = regexp.MustCompile(
-	`\b(?:window|self|globalThis|top|parent)\s*(?:\.\s*open|\[\s*["']open["']\s*\])\s*\(`)
+// and window.Open are not window.open. Bracket access,
+// bracket concatenation and optional chaining are
+// normalised to dot form by lexJS before this runs, and
+// unicode-escaped identifier characters are decoded
+// there, so \u0077indow.open scans as the call a JS
+// engine runs.
+const qualifierChain = `(?:window|self|globalThis|top|parent)(?:\s*\.\s*(?:window|self|globalThis|top|parent))*`
 
-// precededByMember reports whether the match at start is
-// a member of some other object (foo.window.open,
-// $window.open) rather than the window object.
-func precededByMember(body string, start int) bool {
-	for start > 0 && (body[start-1] == ' ' || body[start-1] == '\t') {
-		start--
+var (
+	directCallRe  = regexp.MustCompile(qualifierChain + `\s*\.\s*open(?:\s*\.\s*(call|apply))?\s*\(`)
+	aliasFnRe     = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` + qualifierChain + `)\s*\.\s*open\b`)
+	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` + qualifierChain + `)\s*(?:;|,|\)|$)`)
+	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(` + qualifierChain + `)\b`)
+	placeholderRe = regexp.MustCompile("^\x01([0-9]+)\x02$")
+	featureEqRe   = regexp.MustCompile(`\s*=\s*`)
+	schemeRe      = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):`)
+)
+
+// boundaryBefore reports whether a match at i is not
+// glued to a preceding identifier character or dot, so
+// foo.window.open, $window.open and foo?.window.open
+// (normalised to a dot) stay inert.
+func boundaryBefore(code string, i int) bool {
+	if i == 0 {
+		return true
 	}
-	if start == 0 {
-		return false
-	}
-	c := body[start-1]
-	return c == '.' || c == '$' || c == '_' ||
-		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
-		('0' <= c && c <= '9') || c >= 0x80
+	c := code[i-1]
+	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
-// decodeIdentifierEscapes decodes \uXXXX identifier
-// escapes outside string literals, so \u0077indow.open
-// scans as the call a JS engine runs. Comments and
-// strings are otherwise preserved (matches inside them
-// are documented as counted).
-func decodeIdentifierEscapes(body string) string {
-	if !strings.Contains(body, "\\u") {
-		return body
-	}
-	var b strings.Builder
-	b.Grow(len(body))
-	i := 0
-	for i < len(body) {
-		c := body[i]
-		switch {
-		case c == '\'' || c == '"' || c == '`':
-			quote := c
-			b.WriteByte(c)
-			i++
-			for i < len(body) {
-				b.WriteByte(body[i])
-				if body[i] == '\\' && i+1 < len(body) {
-					b.WriteByte(body[i+1])
-					i += 2
-					continue
-				}
-				if body[i] == quote {
-					i++
-					break
-				}
-				if quote != '`' && body[i] == '\n' {
-					i++
-					break
-				}
-				i++
-			}
-		case c == '\\' && i+1 < len(body) && body[i+1] == 'u':
-			if r, n, ok := decodeUnicodeEscape(body[i:]); ok &&
-				(r == '$' || r == '_' || r >= 0x80 ||
-					('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
-					('0' <= r && r <= '9')) {
-				b.WriteRune(r)
-				i += n
-			} else {
-				b.WriteByte(c)
-				i++
-			}
-		default:
-			b.WriteByte(c)
-			i++
+// firstQualifier returns the leading global-object name
+// of a qualifier chain match.
+func firstQualifier(match string) string {
+	for _, name := range []string{"globalThis", "window", "parent", "self", "top"} {
+		if strings.HasPrefix(match, name) {
+			return name
 		}
 	}
-	return b.String()
+	return ""
+}
+
+// shadowedQualifiers returns the global-object names the
+// snippet binds itself (declaration, function/arrow
+// parameter, catch or destructuring): a local window is
+// not the platform window, while a qualified spelling
+// through another global (globalThis.open) still counts.
+// A declaration straight from a global
+// (const window = globalThis.window) does not shadow.
+var shadowDeclRes, shadowFromGlobalRes = func() (map[string]*regexp.Regexp, map[string]*regexp.Regexp) {
+	decl := map[string]*regexp.Regexp{}
+	fromGlobal := map[string]*regexp.Regexp{}
+	for _, name := range []string{"window", "self", "globalThis", "top", "parent"} {
+		decl[name] = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b` +
+			`|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\b` + name + `\b` +
+			`|\([^)]*\b` + name + `\b[^)]*\)\s*=>|\b` + name + `\s*=>` +
+			`|\b(?:const|let|var)\s*\{[^}]*\b` + name + `\b[^}]*\}\s*=`)
+		fromGlobal[name] = regexp.MustCompile(`\b(?:const|let|var)\s+` + name +
+			`\s*=\s*(?:` + qualifierChain + `)(?:\s*\.\s*` + name + `)?\s*(?:;|,|\)|$)`)
+	}
+	return decl, fromGlobal
+}()
+
+func shadowedQualifiers(code string) map[string]bool {
+	out := map[string]bool{}
+	for name, decl := range shadowDeclRes {
+		matches := decl.FindAllStringIndex(code, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		if len(matches) == 1 && shadowFromGlobalRes[name].MatchString(code) {
+			continue
+		}
+		out[name] = true
+	}
+	return out
 }
 
 func decodeUnicodeEscape(s string) (rune, int, bool) {
@@ -204,7 +213,7 @@ func (e Entry) Detail() string {
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
 	case VerdictJavaScriptURL:
-		return fmt.Sprintf("%s %s calls window.open with a javascript: URL (%s) — script execution in the opener context when the target inherits it; %d hit(s), identities %s, statuses %v — signal only: confirm the call is reachable and not a comment/string; fix if confirmed: navigate to a real URL and run code directly, never via a javascript: window",
+		return fmt.Sprintf("%s %s calls window.open with a javascript: URL (%s) — script execution in the opener context when the target inherits it; %d hit(s), identities %s, statuses %v — signal only: confirm the call is reachable; fix if confirmed: navigate to a real URL and run code directly, never via a javascript: window",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictCrossOriginNoNoopener:
 		return fmt.Sprintf("%s %s calls window.open cross-origin without noopener (%s) — reverse-tabnabbing shape, live on older browsers and wherever opener is explicit; %d hit(s), identities %s, statuses %v — signal only: modern browsers imply noopener for _blank; fix if confirmed: add \"noopener,noreferrer\" to the features string",
@@ -238,7 +247,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -251,7 +260,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -262,7 +271,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -270,19 +279,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = decodeIdentifierEscapes(body)
 		template := templateOf(ex.URL)
-		for _, loc := range callRe.FindAllStringIndex(body, -1) {
-			if precededByMember(body, loc[0]) {
-				continue
-			}
-			args, ok := splitArgs(body[loc[1]:])
-			if !ok {
-				continue // unbalanced: not a readable call
-			}
-			verdict, loud, shape := classifyCall(page, args)
+		scan(body, page, func(verdict string, loud bool, shape string) {
 			add(ex, template, verdict, loud, shape)
-		}
+		})
 	}
 
 	out := []Entry{}
@@ -305,6 +305,256 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		return out[i].Verdict < out[j].Verdict
 	})
 	return out
+}
+
+// scan inventories one body over its executable JS
+// snippets only (lex.go), lexed so quoted or commented
+// code is inert.
+func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet) {
+			continue
+		}
+		code, literals := lexJS(snippet)
+		scanCode(code, literals, page, add)
+	}
+}
+
+// snippetMayMatch is the keyword prefilter: a snippet
+// with no "pen" fragment, no unicode/hex escape and no
+// literal concatenation cannot contain a listed shape
+// (escape- and concat-spelled keywords carry one of
+// those markers), so large benign bodies skip the lexer.
+func snippetMayMatch(snippet string) bool {
+	if strings.Contains(snippet, "pen") ||
+		strings.Contains(snippet, `\u`) ||
+		strings.Contains(snippet, `\x`) {
+		return true
+	}
+	return strings.Contains(snippet, "+") &&
+		strings.ContainsAny(snippet, "'\"`")
+}
+
+func scanCode(code string, literals []string, page *url.URL,
+	add func(verdict string, loud bool, shape string)) {
+	shadowed := shadowedQualifiers(code)
+	closes := matchingCloses(code)
+	record := func(open int, callKind string) {
+		close, ok := closes[open]
+		if !ok || close-open > maxArgScan {
+			return // unbalanced or oversize: not a readable call
+		}
+		args, ok := splitArgs(code[open+1 : close+1])
+		if !ok {
+			return
+		}
+		args = shiftCallArgs(args, callKind)
+		verdict, loud, shape := classifyCall(page, args, literals)
+		add(verdict, loud, shape)
+	}
+	for _, m := range directCallRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) ||
+			shadowed[firstQualifier(code[m[0]:m[1]])] {
+			continue
+		}
+		callKind := ""
+		if m[2] >= 0 {
+			callKind = code[m[2]:m[3]]
+		}
+		record(m[1]-1, callKind)
+	}
+	scanAliases(code, shadowed, record)
+}
+
+// shiftCallArgs adapts .call/.apply argument lists to
+// the plain window.open argument list: call drops the
+// thisArg, apply unpacks its array literal (a non-array
+// apply argument is dynamic).
+func shiftCallArgs(args []string, callKind string) []string {
+	switch callKind {
+	case "call":
+		if len(args) == 0 {
+			return args
+		}
+		return args[1:]
+	case "apply":
+		if len(args) < 2 {
+			return nil
+		}
+		inner := strings.TrimSpace(args[1])
+		if len(inner) < 2 || inner[0] != '[' || inner[len(inner)-1] != ']' {
+			return []string{"\x00dynamic"}
+		}
+		elems, ok := splitArgs(inner[1:len(inner)-1] + ")")
+		if !ok {
+			return []string{"\x00dynamic"}
+		}
+		if len(elems) == 1 && strings.TrimSpace(elems[0]) == "" {
+			return nil
+		}
+		return elems
+	}
+	return args
+}
+
+// scanAliases records calls through bindings of the
+// platform open function or window object:
+// const o = window.open; o(url), const w = window;
+// w.open(url), const {open: o} = globalThis; o(url).
+// A use before the definition, or after the binding is
+// reassigned, does not count.
+func scanAliases(code string, shadowed map[string]bool,
+	record func(open int, callKind string)) {
+	type alias struct {
+		name string
+		fn   bool // bound to open itself, not the window
+		def  int  // index just past the definition
+	}
+	var aliases []alias
+	seen := map[string]bool{}
+	addAlias := func(name string, fn bool, def int) {
+		if name == "" || seen[name] || len(aliases) >= 64 {
+			return
+		}
+		switch name {
+		case "window", "self", "globalThis", "top", "parent":
+			return
+		}
+		seen[name] = true
+		aliases = append(aliases, alias{name, fn, def})
+	}
+	for _, m := range aliasFnRe.FindAllStringSubmatchIndex(code, -1) {
+		if !shadowed[firstQualifier(code[m[4]:m[5]])] {
+			addAlias(code[m[2]:m[3]], true, m[1])
+		}
+	}
+	for _, m := range aliasRecvRe.FindAllStringSubmatchIndex(code, -1) {
+		if !shadowed[firstQualifier(code[m[4]:m[5]])] {
+			addAlias(code[m[2]:m[3]], false, m[1])
+		}
+	}
+	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed[firstQualifier(code[m[4]:m[5]])] {
+			continue
+		}
+		for _, prop := range strings.Split(code[m[2]:m[3]], ",") {
+			name, target, found := strings.Cut(prop, ":")
+			name, _, _ = strings.Cut(name, "=")
+			name = strings.TrimSpace(name)
+			if name != "open" {
+				continue
+			}
+			target, _, _ = strings.Cut(target, "=")
+			target = strings.TrimSpace(target)
+			if !found {
+				target = "open"
+			}
+			if identRe.MatchString(target) {
+				addAlias(target, true, m[1])
+			}
+		}
+	}
+	for _, a := range aliases {
+		var useRe *regexp.Regexp
+		if a.fn {
+			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+				`(?:\s*\.\s*(call|apply))?\s*\(`)
+		} else {
+			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+				`\s*\.\s*open(?:\s*\.\s*(call|apply))?\s*\(`)
+		}
+		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+			`\s*(\+\+|--|[-+*/%&|^]=|=)`)
+		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
+			if m[0] < a.def || !boundaryBefore(code, m[0]) {
+				continue
+			}
+			reassigned := false
+			for _, loc := range reassignRe.FindAllStringSubmatchIndex(code[a.def:m[0]], -1) {
+				if code[a.def+loc[2]:a.def+loc[3]] == "=" {
+					after := a.def + loc[1]
+					if after < len(code) &&
+						(code[after] == '=' || code[after] == '>') {
+						continue // comparison or arrow
+					}
+				}
+				reassigned = true
+				break
+			}
+			if reassigned {
+				continue
+			}
+			callKind := ""
+			if m[2] >= 0 {
+				callKind = code[m[2]:m[3]]
+			}
+			record(m[1]-1, callKind)
+		}
+	}
+}
+
+// matchingCloses maps each opening bracket offset to its
+// matching closing bracket offset in one stack pass, so
+// checking thousands of nested/unbalanced calls stays
+// linear. Bracket types are not distinguished.
+func matchingCloses(code string) map[int]int {
+	closes := map[int]int{}
+	var stack []int
+	for i := 0; i < len(code); i++ {
+		switch code[i] {
+		case '(', '[', '{':
+			stack = append(stack, i)
+		case ')', ']', '}':
+			if len(stack) > 0 {
+				closes[stack[len(stack)-1]] = i
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	return closes
+}
+
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings aggregate together and a
+// label cannot inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// parsePage parses a recorded page URL, percent-decoding
+// a host Go's parser would reject (browsers decode it).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	decoded := decodePercentHost(raw)
+	if decoded == raw {
+		return page, err
+	}
+	return url.Parse(decoded)
 }
 
 // splitArgs splits a call argument list starting just
@@ -463,24 +713,46 @@ func parseStringLiteral(s string) (string, string, bool) {
 	return "", s, false
 }
 
+// argLiteral resolves a lexed argument that is exactly
+// one string/template placeholder (optionally
+// parenthesised). Concatenations and interpolated
+// templates are expressions, not literals; an
+// unterminated literal carries a NUL marker and never
+// poses as a value.
+func argLiteral(arg string, literals []string) (string, bool) {
+	arg = strings.TrimSpace(arg)
+	for len(arg) >= 2 && arg[0] == '(' && arg[len(arg)-1] == ')' {
+		arg = strings.TrimSpace(arg[1 : len(arg)-1])
+	}
+	m := placeholderRe.FindStringSubmatch(arg)
+	if m == nil {
+		return "", false
+	}
+	value := literalValue(literals, m[1])
+	if strings.Contains(value, "\x00") {
+		return "", false
+	}
+	return value, true
+}
+
 // classifyCall judges one window.open call's arguments.
-func classifyCall(page *url.URL, args []string) (string, bool, string) {
+func classifyCall(page *url.URL, args []string, literals []string) (string, bool, string) {
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return VerdictOtherScheme, false, "no-url-argument"
 	}
-	rawURL, isLiteral := literalArg(args[0])
+	rawURL, isLiteral := argLiteral(args[0], literals)
 	if !isLiteral {
 		return VerdictDynamicURL, false, "dynamic-url"
 	}
 	features := ""
 	if len(args) > 2 {
-		if f, ok := literalArg(args[2]); ok {
+		if f, ok := argLiteral(args[2], literals); ok {
 			features = strings.ToLower(f)
 		}
 	}
-	protected := hasFeature(features, "noopener") ||
-		hasFeature(features, "noreferrer")
-	explicitOpener := hasFeature(features, "opener") && !protected
+	protected := featureBool(features, "noopener") ||
+		featureBool(features, "noreferrer")
+	explicitOpener := featureBool(features, "opener") && !protected
 
 	trimmed := cleanURLLiteral(rawURL)
 	lower := strings.ToLower(trimmed)
@@ -488,7 +760,7 @@ func classifyCall(page *url.URL, args []string) (string, bool, string) {
 		return VerdictJavaScriptURL, true, "javascript-url"
 	}
 	if len(args) > 1 {
-		if target, ok := literalArg(args[1]); ok {
+		if target, ok := argLiteral(args[1], literals); ok {
 			// Browsing-context keywords match exactly
 			// (case-insensitively): "_self " with a
 			// trailing space is a named context.
@@ -519,52 +791,195 @@ func classifyCall(page *url.URL, args []string) (string, bool, string) {
 	}
 }
 
-// hasFeature reports whether a window-features string
-// carries the named token ("noopener", "width=800", …).
-func hasFeature(features, name string) bool {
+// featureBool reports the boolean value of a named
+// window-features token: comma/semicolon/whitespace
+// separated, case-insensitive (the caller lower-cases),
+// "noopener", "noopener=yes" and "noopener=1" are true,
+// "noopener=false"/"noopener=0" are false, and a later
+// duplicate token wins, as in the tokenized-features map
+// browsers build.
+func featureBool(features, name string) bool {
+	features = featureEqRe.ReplaceAllString(features, "=")
+	value, present := false, false
 	for _, tok := range strings.FieldsFunc(features, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == ';'
+		return r == ',' || r == ';' || r == ' ' || r == '\t' ||
+			r == '\n' || r == '\r' || r == '\f'
 	}) {
-		if tok == name || strings.HasPrefix(tok, name+"=") {
-			return true
+		tokName, tokValue, _ := strings.Cut(tok, "=")
+		if tokName != name {
+			continue
+		}
+		present = true
+		switch tokValue {
+		case "", "yes", "true":
+			value = true
+		default:
+			n, err := strconv.Atoi(tokValue)
+			value = err == nil && n != 0
 		}
 	}
-	return false
+	return present && value
 }
 
 // originRelation classifies a literal URL against the
 // page origin: "same", "cross", "other" (non-http(s))
-// or "blank" (empty/about:blank).
+// or "blank" (empty/about:blank). Browser URL rules
+// apply: a same-scheme "https:host/path" is a relative
+// path on the page origin, a cross-scheme "http:host"
+// names that host, slash/backslash authorities name a
+// host, and loopback spellings (127.1, 0x7f000001,
+// 2130706433, [::1], localhost.) are one host.
 func originRelation(page *url.URL, raw string) string {
 	if raw == "" || strings.EqualFold(raw, "about:blank") {
 		return "blank"
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "other"
-	}
-	scheme := strings.ToLower(u.Scheme)
-	switch {
-	case scheme == "http" || scheme == "https":
-		if strings.EqualFold(page.Scheme, scheme) &&
-			strings.EqualFold(page.Hostname(), u.Hostname()) &&
+	pageScheme := strings.ToLower(page.Scheme)
+	authority := func(scheme, rest string) string {
+		u, err := url.Parse(decodePercentHost(scheme + "://" + rest))
+		if err != nil || u.Host == "" {
+			return "other"
+		}
+		if scheme == pageScheme &&
+			canonicalHost(page) == canonicalHost(u) &&
 			effectivePort(page) == effectivePort(u) {
 			return "same"
 		}
 		return "cross"
-	case scheme == "" && u.Host != "":
-		// Protocol-relative inherits the page scheme,
-		// and its port when none is named.
-		if strings.EqualFold(page.Hostname(), u.Hostname()) &&
-			(u.Port() == "" || effectivePort(u) == effectivePort(page)) {
-			return "same"
-		}
-		return "cross"
-	case scheme == "":
-		return "same" // relative URL
-	default:
-		return "other"
 	}
+	if m := schemeRe.FindStringSubmatch(raw); m != nil {
+		scheme := strings.ToLower(m[1])
+		if scheme != "http" && scheme != "https" {
+			return "other"
+		}
+		rest := raw[len(m[0]):]
+		switch {
+		case strings.HasPrefix(rest, "/"):
+			// https:/host, https://host, https:///host
+			// all name host as the authority.
+			return authority(scheme, strings.TrimLeft(rest, "/"))
+		case scheme == pageScheme:
+			return "same" // https:host/path is relative
+		default:
+			return authority(scheme, rest)
+		}
+	}
+	if strings.HasPrefix(raw, "//") {
+		return authority(pageScheme, raw[2:])
+	}
+	return "same" // relative URL
+}
+
+// decodePercentHost percent-decodes the host part of an
+// authority (browsers do; net/url rejects it), leaving
+// userinfo and port untouched.
+func decodePercentHost(raw string) string {
+	schemeEnd := strings.Index(raw, "://")
+	if schemeEnd < 0 {
+		return raw
+	}
+	prefix, rest := raw[:schemeEnd+3], raw[schemeEnd+3:]
+	authority, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	userinfo := ""
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, authority = authority[:i+1], authority[i+1:]
+	}
+	host, port := authority, ""
+	if i := strings.LastIndex(authority, ":"); i >= 0 &&
+		!strings.Contains(authority[i:], "]") {
+		host, port = authority[:i], authority[i:]
+	}
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	return prefix + userinfo + host + port + tail
+}
+
+// canonicalHost folds host spellings a browser treats as
+// one host: case, fullwidth forms, a trailing dot,
+// percent-encoding, WHATWG IPv4 spellings and loopback
+// names/addresses.
+func canonicalHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61:
+			return '.'
+		}
+		return r
+	}, host)
+	host = strings.TrimSuffix(host, ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = strings.TrimSuffix(host, ".")
+	if i := strings.Index(host, "%"); i >= 0 {
+		host = host[:i] // IPv6 zone is not part of the origin
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	} else if canonical, ok := canonicalIPv4(host); ok {
+		host = canonical
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "::1" || strings.HasPrefix(host, "127.") {
+		host = "localhost"
+	}
+	return host
+}
+
+// canonicalIPv4 parses WHATWG IPv4 spellings (1-4 parts,
+// decimal/octal/hex) to dotted decimal.
+func canonicalIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 1 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		var n uint64
+		var err error
+		switch {
+		case strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X"):
+			n, err = strconv.ParseUint(part[2:], 16, 64)
+			if part[2:] == "" {
+				n, err = 0, nil
+			}
+		case len(part) > 1 && part[0] == '0':
+			n, err = strconv.ParseUint(part, 8, 64)
+		default:
+			n, err = strconv.ParseUint(part, 10, 64)
+		}
+		if err != nil {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for _, n := range nums[:len(nums)-1] {
+		if n > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	addr := last
+	for i, n := range nums[:len(nums)-1] {
+		addr += n << (8 * (3 - i))
+	}
+	return fmt.Sprintf("%d.%d.%d.%d",
+		(addr>>24)&0xff, (addr>>16)&0xff, (addr>>8)&0xff, addr&0xff), true
 }
 
 // cleanURLLiteral applies browser URL cleanup: tab/LF/CR
@@ -608,7 +1023,7 @@ func effectivePort(u *url.URL) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -620,6 +1035,15 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		// Percent-decoded control/format characters in
+		// a segment must not inject lines into a detail
+		// or split one page into two templates.
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
