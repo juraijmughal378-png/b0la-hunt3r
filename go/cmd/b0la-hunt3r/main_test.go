@@ -2369,7 +2369,9 @@ func TestBenchCommand(t *testing.T) {
 		"Signals roll-up benchmark",
 		"iterations: 3",
 		"exchanges per iteration: 4",
-		"signals per iteration: 3 (2 loud)",
+		// 4 since wave 55: bizflow now inventories the
+		// invites registration flow as a quiet signal.
+		"signals per iteration: 4 (2 loud)",
 		"total: ",
 		"per iteration: ",
 		"per exchange: ",

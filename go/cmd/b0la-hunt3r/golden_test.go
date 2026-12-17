@@ -84,10 +84,12 @@ func TestSignalsJSONSchemaVersionField(t *testing.T) {
 	if decoded.SchemaVersion != 1 {
 		t.Fatalf("schema_version = %d, want 1", decoded.SchemaVersion)
 	}
-	if decoded.Signals == nil || len(decoded.Signals) != 3 {
-		t.Fatalf("signals = %+v, want 3 entries", decoded.Signals)
+	// 4 entries since wave 55 added the quiet bizflow
+	// registration-flow inventory signal.
+	if decoded.Signals == nil || len(decoded.Signals) != 4 {
+		t.Fatalf("signals = %+v, want 4 entries", decoded.Signals)
 	}
-	if !decoded.Signals[0].Loud || decoded.Signals[2].Loud {
+	if !decoded.Signals[0].Loud || decoded.Signals[3].Loud {
 		t.Fatalf("loud-first order broken: %+v", decoded.Signals)
 	}
 }

@@ -84,16 +84,25 @@ func TestReplayBaselineExportDowngradesSharedValue(t *testing.T) {
 
 	// Without a baseline both confirm: the shared value
 	// is exactly the false positive the baseline kills.
-	code, out, _ := runReplay(alicePath)
+	// The run must warn loudly that shared-object access
+	// cannot be ruled out (2026-12-17).
+	code, out, errOut := runReplay(alicePath)
 	if code != 1 || !strings.Contains(out, "reportable findings: 2") ||
 		!strings.Contains(out, "baseline bodies: 0") {
 		t.Fatalf("no-baseline replay exit=%d out=%s", code, out)
+	}
+	if !strings.Contains(errOut, "WARNING: no baseline bodies") ||
+		!strings.Contains(errOut, "--baseline-export") {
+		t.Fatalf("no-baseline replay must warn about missing baseline, err=%s", errOut)
 	}
 
 	// With --baseline-export, shared downgrades to
 	// INCONCLUSIVE/shared-baseline; alice's vehicle
 	// still confirms. Raw private values never print.
-	code, out, errOut := runReplay("--baseline-export", bobPath, alicePath)
+	code, out, errOut = runReplay("--baseline-export", bobPath, alicePath)
+	if strings.Contains(errOut, "no baseline bodies") {
+		t.Fatalf("baseline replay must not warn about missing baseline, err=%s", errOut)
+	}
 	if code != 1 || !strings.Contains(out, "reportable findings: 1") ||
 		!strings.Contains(out, "inconclusive: 1") ||
 		!strings.Contains(out, "baseline bodies: 1") ||

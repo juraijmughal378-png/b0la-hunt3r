@@ -13,8 +13,8 @@ func TestSimilarityBenchCommand(t *testing.T) {
 	for _, want := range []string{
 		"Autorize-equivalent similarity baseline (reimplementation — not Autorize, not Burp)",
 		"live-lab Autorize itself was NOT run (no Burp)",
-		"similarity baseline: TP 6, FP 10, FN 3, TN 8",
-		"deterministic oracle: TP 7, FP 0, FN 2, TN 9",
+		"similarity baseline: TP 6, FP 11, FN 4, TN 9",
+		"deterministic oracle: TP 8, FP 0, FN 2, TN 10",
 		"public-identical-post",
 	} {
 		if !strings.Contains(out, want) {

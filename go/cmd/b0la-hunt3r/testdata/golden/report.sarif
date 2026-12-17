@@ -11,7 +11,7 @@
           "rules": [
             {
               "id": "BOLA_SIGNAL_ADMINPATH_PRIVILEGED_ROUTE_OPEN",
-              "name": "Signal_adminpath",
+              "name": "{redacted}",
               "shortDescription": {
                 "text": "Access-control signal privileged_route_open from the adminpath inventory — a reason to verify, not a finding."
               },
@@ -23,8 +23,21 @@
               }
             },
             {
+              "id": "BOLA_SIGNAL_BIZFLOW_BIZFLOW_SENSITIVE_FLOW",
+              "name": "Signal_BIZFLOW_BIZFLOW_SENSITIVE_FLOW",
+              "shortDescription": {
+                "text": "Access-control signal bizflow_sensitive_flow from the bizflow inventory — a reason to verify, not a finding."
+              },
+              "fullDescription": {
+                "text": "B0LA-HUNT3R signals are deterministic shapes in recorded traffic that deserve verification. A signal becomes a finding only when the oracle confirms it under the second-run reproduction rule."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            },
+            {
               "id": "BOLA_SIGNAL_SAFETYPOLICY_UNSAFE_WRITE_NO_IDEMPOTENCY",
-              "name": "Signal_safetypolicy",
+              "name": "{redacted}",
               "shortDescription": {
                 "text": "Access-control signal unsafe_write_no_idempotency from the safetypolicy inventory — a reason to verify, not a finding."
               },
@@ -64,7 +77,7 @@
             }
           ],
           "partialFingerprints": {
-            "b0la/v1": "4466eccea0d85686604480c06fce4543713b0c3afdf248557f37b4eda88b5604"
+            "b0la/v1": "0d746178854d3a2bb67c958136afb1b56d43f892fc0d6b641cedf9ca53a80a23"
           },
           "properties": {
             "loud": true,
@@ -95,13 +108,44 @@
             }
           ],
           "partialFingerprints": {
-            "b0la/v1": "5c0e4a1393ccb6e23e35031e40779ecbfbe14dd6a77ad98779c92632e2ee6703"
+            "b0la/v1": "c1f14868bac50efa5655f9372f59473eba56eadbe8332930c8c13ea4b214e6f7"
           },
           "properties": {
             "loud": true,
             "module": "adminpath",
             "subject": "/api/admin/users",
             "verdict": "privileged_route_open"
+          }
+        },
+        {
+          "ruleId": "BOLA_SIGNAL_BIZFLOW_BIZFLOW_SENSITIVE_FLOW",
+          "level": "note",
+          "message": {
+            "text": "POST /api/admin/invites is a registration flow (1 hit(s), identities bob, statuses 201) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls) Fix if confirmed: cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/"
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "POST registration /api/admin/invites",
+                  "kind": "function"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "b0la/v1": "7bdb8ca03063d66f8cea186c1a3dba32497037824f7c29355df197e3b29f5c10"
+          },
+          "properties": {
+            "loud": false,
+            "module": "bizflow",
+            "subject": "POST registration /api/admin/invites",
+            "verdict": "bizflow_sensitive_flow"
           }
         },
         {
@@ -114,7 +158,7 @@
             {
               "physicalLocation": {
                 "artifactLocation": {
-                  "uri": "POST /api/admin/invites"
+                  "uri": "/api/admin/invites"
                 }
               },
               "logicalLocations": [
@@ -126,7 +170,7 @@
             }
           ],
           "partialFingerprints": {
-            "b0la/v1": "5812bb008208e2299619d483d514e02778346d8abf5f402121d714f7249f2da1"
+            "b0la/v1": "8824461d39cce0d0489f362a32179849ea6134b2bc952172664ee3627cea4b97"
           },
           "properties": {
             "loud": false,

@@ -63,7 +63,7 @@ a{color:#000000;text-decoration:none}
 <h2 id="summary-heading">Summary</h2>
 <ul class="counts">
 <li>Exchanges scanned: <strong>4</strong></li>
-<li>Signals: <strong>3</strong></li>
+<li>Signals: <strong>4</strong></li>
 <li>Loud signals: <strong>2</strong></li>
 </ul>
 <table>
@@ -71,6 +71,7 @@ a{color:#000000;text-decoration:none}
 <thead><tr><th scope="col">Module</th><th scope="col">Signals</th></tr></thead>
 <tbody>
 <tr><td>adminpath</td><td>2</td></tr>
+<tr><td>bizflow</td><td>1</td></tr>
 <tr><td>safetypolicy</td><td>1</td></tr>
 </tbody>
 </table>
@@ -94,7 +95,15 @@ a{color:#000000;text-decoration:none}
 </dl>
 </article>
 <article class="signal" aria-labelledby="signal-3-heading">
-<h3 id="signal-3-heading"><code>POST /api/admin/invites</code> — unsafe_write_no_idempotency</h3>
+<h3 id="signal-3-heading"><code>POST registration /api/admin/invites</code> — bizflow_sensitive_flow</h3>
+<dl>
+<dt>Module</dt><dd><code>bizflow</code></dd>
+<dt>Observed</dt><dd>POST /api/admin/invites is a registration flow (1 hit(s), identities bob, statuses 201) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls)</dd>
+<dt>Fix if confirmed</dt><dd>cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits</dd>
+</dl>
+</article>
+<article class="signal" aria-labelledby="signal-4-heading">
+<h3 id="signal-4-heading"><code>POST /api/admin/invites</code> — unsafe_write_no_idempotency</h3>
 <dl>
 <dt>Module</dt><dd><code>safetypolicy</code></dd>
 <dt>Observed</dt><dd>POST /api/admin/invites succeeded with no idempotency key observed — a replay would look like a second real operation; require idempotency keys or exclude writes from replay</dd>

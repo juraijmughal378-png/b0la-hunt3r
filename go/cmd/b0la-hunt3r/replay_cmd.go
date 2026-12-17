@@ -184,6 +184,18 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Cross-identity replay (Week 3) — oracle verdicts, second clean run required")
 	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  recorded requests: %d  canaries registered: %d  baseline bodies: %d\n",
 		ownerLabel, asLabel, len(ownerExchanges), registry.Len(), len(baselineBodies))
+	if len(baselineBodies) == 0 {
+		// No accessed-as baseline: the shared-object
+		// downgrade cannot fire, so a confirmation here
+		// cannot rule out that the object is shared with
+		// the accessed-as identity by design (live crAPI
+		// community post, 2026-12-16: mechanically
+		// CONFIRMED, analyst-downgraded because bob
+		// legitimately received it via the feed). Warn
+		// loudly; the verdict itself is unchanged.
+		fmt.Fprintf(stderr, "WARNING: no baseline bodies for %q — shared-object access cannot be ruled out; record %s's own traffic (feeds/lists included) and pass --baseline-export before reporting a confirmation\n",
+			asLabel, asLabel)
+	}
 	confirmed, inconclusive, refused, skipped := 0, 0, 0, 0
 	var rows []matrixRow
 	for _, ex := range ownerExchanges {
@@ -278,10 +290,11 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 		case decision.Reportable:
 			confirmed++
 			if outDir != "" {
+				baselineCount := len(baselineBodies)
 				pack, err := evidence.Build(evidence.Input{
 					Decision: decision, Baseline: ex, First: first, Second: second,
 					WritesUsed: allowWrites, NegativeControl: negControl,
-					Unauthenticated: unauth,
+					Unauthenticated: unauth, BaselineBodyCount: &baselineCount,
 				})
 				if err != nil {
 					fmt.Fprintf(stderr, "ERROR: evidence pack: %v\n", err)
