@@ -292,8 +292,10 @@ func (in Input) validate() error {
 	}
 	for _, label := range []string{in.Admin.Label, in.Low.Label} {
 		if strings.TrimSpace(label) != label ||
-			strings.ContainsFunc(label, unicode.IsControl) {
-			return fmt.Errorf("%w: identity label %q is padded or carries control characters", ErrInvalidInput, label)
+			strings.ContainsFunc(label, func(r rune) bool {
+				return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+			}) {
+			return fmt.Errorf("%w: identity label %q is padded or carries control/format characters", ErrInvalidInput, label)
 		}
 	}
 	if sharedCredential(in.Admin, in.Low) {
@@ -436,24 +438,41 @@ func authShaped(name string) bool {
 	return false
 }
 
-// sharedCredential reports whether both identities present
-// the same credential value under an auth-shaped header
-// name or the same cookie: the "low-privilege" replay
-// would really be the admin, manufacturing proof. Shared
-// non-auth headers (a tenant selector) do not count.
-func sharedCredential(a, b models.Identity) bool {
-	for name, value := range a.AuthHeaders {
-		if value == "" || !authShaped(name) {
-			continue
+// credentialValues collects an identity's credential
+// values, normalised (trimmed, Bearer prefix stripped),
+// from auth-shaped headers and cookies.
+func credentialValues(id models.Identity) map[string]bool {
+	out := map[string]bool{}
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+			v = strings.TrimSpace(v[7:])
 		}
-		for otherName, otherValue := range b.AuthHeaders {
-			if strings.EqualFold(name, otherName) && value == otherValue {
-				return true
-			}
+		if v != "" {
+			out[v] = true
 		}
 	}
-	for name, value := range a.Cookies {
-		if value != "" && b.Cookies[name] == value {
+	for name, value := range id.AuthHeaders {
+		if authShaped(name) {
+			add(value)
+		}
+	}
+	for _, value := range id.Cookies {
+		add(value)
+	}
+	return out
+}
+
+// sharedCredential reports whether both identities
+// present the same credential value under any
+// auth-shaped header or cookie name, in any Bearer
+// spelling: the "low-privilege" replay would really
+// be the admin, manufacturing proof. Shared non-auth
+// headers (a tenant selector) do not count.
+func sharedCredential(a, b models.Identity) bool {
+	bValues := credentialValues(b)
+	for v := range credentialValues(a) {
+		if bValues[v] {
 			return true
 		}
 	}
@@ -462,10 +481,12 @@ func sharedCredential(a, b models.Identity) bool {
 
 // proofInRequest reports whether the proof value rides in
 // the recorded request in a form a server could echo back:
-// verbatim in URL/body/header values, percent-encoded in
-// the URL, or JSON-escaped in the body.
+// verbatim in URL/body/header values, percent-encoded
+// (once or twice) in the URL, or JSON-escaped /
+// unicode-escaped in the body.
 func proofInRequest(req models.Exchange, proof string) bool {
-	variants := []string{proof, url.QueryEscape(proof), url.PathEscape(proof)}
+	variants := []string{proof, url.QueryEscape(proof), url.PathEscape(proof),
+		url.QueryEscape(url.QueryEscape(proof))}
 	if raw, err := json.Marshal(proof); err == nil && len(raw) >= 2 {
 		variants = append(variants, string(raw[1:len(raw)-1]))
 	}
@@ -475,12 +496,78 @@ func proofInRequest(req models.Exchange, proof string) bool {
 			return true
 		}
 	}
+	// Decoded forms: percent-decoding (twice) and JSON
+	// unicode-escape decoding must not hide the value.
+	for _, text := range []string{req.URL, req.RequestBody} {
+		decoded := text
+		for i := 0; i < 2; i++ {
+			if un, err := url.PathUnescape(decoded); err == nil {
+				decoded = un
+			}
+			if strings.Contains(decoded, proof) {
+				return true
+			}
+		}
+		if strings.Contains(decodeUnicodeEscapes(text), proof) {
+			return true
+		}
+	}
 	for _, h := range req.RequestHeaders {
 		if h.Present && h.Value != "" && strings.Contains(h.Value, proof) {
 			return true
 		}
 	}
 	return false
+}
+
+// decodeUnicodeEscapes resolves JSON \uXXXX escapes
+// (including surrogate pairs) so an escaped proof
+// value cannot hide in a recorded body.
+func decodeUnicodeEscapes(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+6 <= len(s) && s[i+1] == 'u' {
+			if r, ok := parseHex4(s[i+2 : i+6]); ok {
+				i += 6
+				if r >= 0xd800 && r <= 0xdbff && i+6 <= len(s) &&
+					s[i] == '\\' && s[i+1] == 'u' {
+					if lo, ok := parseHex4(s[i+2 : i+6]); ok &&
+						lo >= 0xdc00 && lo <= 0xdfff {
+						r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
+						i += 6
+					}
+				}
+				b.WriteRune(rune(r))
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func parseHex4(s string) (int, bool) {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		var d int
+		switch {
+		case '0' <= c && c <= '9':
+			d = int(c - '0')
+		case 'a' <= c && c <= 'f':
+			d = int(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			d = int(c-'A') + 10
+		default:
+			return 0, false
+		}
+		n = n*16 + d
+	}
+	return n, true
 }
 
 // probe carries the mutable run state.
@@ -520,7 +607,11 @@ func (p *probe) traceOf(res replay.Result) string {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(&b, "> %s: %s\n", n, p.redact(res.Trace.RequestHeaders[n]))
+		value := res.Trace.RequestHeaders[n]
+		if authShaped(n) {
+			value = "<redacted>"
+		}
+		fmt.Fprintf(&b, "> %s: %s\n", n, p.redact(value))
 	}
 	if res.Trace.RequestBody != "" {
 		fmt.Fprintf(&b, "> body: %s\n", truncate(p.redact(res.Trace.RequestBody), 800))
