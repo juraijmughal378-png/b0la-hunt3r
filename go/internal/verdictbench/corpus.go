@@ -227,5 +227,41 @@ func Corpus() []Case {
 	cases = append(cases, build("redirect-to-login", "cross-identity redirect", false,
 		resp(200, note), resp(302, `<html>login required</html>`), withMarker(1)))
 
+	// --- 2026-12-17 shapes (collection leak + shared feed) ---
+
+	// Private value leaking through the collection
+	// endpoint, no canary: alice's email sits inside bob's
+	// list response among bob's own entries.
+	collectionCross := fmt.Sprintf(`{"items":[{"id":"note-2001","email":%q},{"id":"note-2002","email":%q},{"id":"note-1001","email":%q}]}`,
+		bobEmail, bobEmail, aliceEmail)
+	cases = append(cases, build("vuln-collection-private-value", "vulnerable collection leak, private value", true,
+		resp(200, dashboard), resp(200, collectionCross),
+		compose(withEmail, func(in *oracle.Input) {
+			in.UnauthenticatedBody = `{"error":"unauthorized"}`
+			in.BaselineBodies = []string{fmt.Sprintf(`{"items":[{"id":"note-2001","email":%q}]}`, bobEmail)}
+		})))
+
+	// Shared feed post (live crAPI community shape,
+	// 2026-12-16): alice's canary post is served to bob
+	// identically — and bob legitimately receives the same
+	// marker in his own feed baseline, so it is shared
+	// access, not BOLA. Without the baseline this is the
+	// exact false confirmation the analyst had to downgrade.
+	feedPost := fmt.Sprintf(`{"id":"post-77","author":"alice","content":"hello community %s"}`, marker(28))
+	feedBaseline := fmt.Sprintf(`{"posts":[{"id":"post-76","content":"bob post"},{"id":"post-77","author":"alice","content":"hello community %s"}]}`, marker(28))
+	cases = append(cases, build("shared-feed-post", "shared feed post in attacker baseline (crAPI community shape)", false,
+		resp(200, feedPost), resp(200, feedPost),
+		compose(withMarker(28), func(in *oracle.Input) {
+			in.BaselineBodies = []string{feedBaseline}
+			in.UnauthenticatedBody = `{"error":"unauthorized"}`
+		})))
+
+	// Defended collection: bob's list contains only his
+	// own entries; alice's marker never appears.
+	cases = append(cases, build("defended-own-list", "defended, cross list holds only own objects", false,
+		resp(200, ownerList),
+		resp(200, fmt.Sprintf(`{"items":[{"id":"note-2001","title":"bob first note","body":"hello %s"}]}`, marker(129))),
+		withMarker(5)))
+
 	return cases
 }

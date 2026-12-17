@@ -34,23 +34,23 @@ func caseByID(t *testing.T, r Report, id string) CaseResult {
 // they are not live-lab or field performance.
 func TestCorpusMetrics(t *testing.T) {
 	r := runCorpus(t)
-	if r.CorpusSize != 27 || r.VulnerableCount != 9 {
-		t.Fatalf("corpus = %d cases / %d vulnerable, want 27/9", r.CorpusSize, r.VulnerableCount)
+	if r.CorpusSize != 30 || r.VulnerableCount != 10 {
+		t.Fatalf("corpus = %d cases / %d vulnerable, want 30/10", r.CorpusSize, r.VulnerableCount)
 	}
 	sim := r.Similarity
-	if sim.TruePositives != 6 || sim.FalsePositives != 10 ||
-		sim.FalseNegatives != 3 || sim.TrueNegatives != 8 || sim.Indeterminate != 2 {
-		t.Fatalf("similarity metrics = %+v, want TP6 FP10 FN3 TN8 ind2", sim)
+	if sim.TruePositives != 6 || sim.FalsePositives != 11 ||
+		sim.FalseNegatives != 4 || sim.TrueNegatives != 9 || sim.Indeterminate != 2 {
+		t.Fatalf("similarity metrics = %+v, want TP6 FP11 FN4 TN9 ind2", sim)
 	}
-	if *sim.Precision != 6.0/16.0 || *sim.Recall != 6.0/9.0 {
+	if *sim.Precision != 6.0/17.0 || *sim.Recall != 6.0/10.0 {
 		t.Fatalf("similarity P/R = %v/%v", *sim.Precision, *sim.Recall)
 	}
 	orc := r.Oracle
-	if orc.TruePositives != 7 || orc.FalsePositives != 0 ||
-		orc.FalseNegatives != 2 || orc.TrueNegatives != 9 || orc.Indeterminate != 9 {
-		t.Fatalf("oracle metrics = %+v, want TP7 FP0 FN2 TN9 ind9", orc)
+	if orc.TruePositives != 8 || orc.FalsePositives != 0 ||
+		orc.FalseNegatives != 2 || orc.TrueNegatives != 10 || orc.Indeterminate != 10 {
+		t.Fatalf("oracle metrics = %+v, want TP8 FP0 FN2 TN10 ind10", orc)
 	}
-	if *orc.Precision != 1 || *orc.Recall != 7.0/9.0 {
+	if *orc.Precision != 1 || *orc.Recall != 8.0/10.0 {
 		t.Fatalf("oracle P/R = %v/%v", *orc.Precision, *orc.Recall)
 	}
 	if len(r.Sensitivity) != 4 {
@@ -212,8 +212,8 @@ func TestTextLabelsAndNoLeaks(t *testing.T) {
 		"Autorize-equivalent similarity baseline (reimplementation — not Autorize, not Burp)",
 		"live-lab Autorize itself was NOT run (no Burp)",
 		"corpus precision is not field precision",
-		"similarity baseline: TP 6, FP 10, FN 3, TN 8",
-		"deterministic oracle: TP 7, FP 0, FN 2, TN 9",
+		"similarity baseline: TP 6, FP 11, FN 4, TN 9",
+		"deterministic oracle: TP 8, FP 0, FN 2, TN 10",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("report text missing %q", want)

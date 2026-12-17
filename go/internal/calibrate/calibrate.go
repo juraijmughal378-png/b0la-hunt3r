@@ -28,10 +28,13 @@ package calibrate
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const SchemaVersion = 1
@@ -116,18 +119,111 @@ type key struct {
 	subject string
 }
 
+// sanitiseJSONError strips operator text from decoder
+// errors: unknown-field errors echo the field name and
+// type errors echo the offending number, either of which
+// can carry a planted secret into logs. Only schema
+// field paths and byte offsets survive.
+func sanitiseJSONError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field != "" {
+			return fmt.Errorf("invalid type for field %s", typeErr.Field)
+		}
+		return fmt.Errorf("invalid JSON type")
+	}
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return fmt.Errorf("invalid JSON at offset %d", syntaxErr.Offset)
+	}
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("empty JSON input")
+	}
+	if strings.HasPrefix(err.Error(), "json: unknown field") {
+		return fmt.Errorf("unknown field")
+	}
+	return fmt.Errorf("invalid JSON")
+}
+
+// rejectDuplicateKeys rejects ambiguous objects: Go's
+// decoder silently keeps the last duplicate key, and
+// matches keys case-insensitively, so a file a reviewer
+// reads as expected=quiet (or id=first) could score as
+// signal (or id=second). Exact and case-folded duplicate
+// keys are both rejected, without echoing the key. The
+// decoder's own nesting limit bounds the recursion.
+func rejectDuplicateKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	return scanJSONValue(decoder)
+}
+
+func scanJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return sanitiseJSONError(err)
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]struct{}{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return sanitiseJSONError(err)
+			}
+			key, _ := keyToken.(string)
+			folded := strings.ToLower(key)
+			if _, duplicate := seen[folded]; duplicate {
+				return fmt.Errorf("duplicate JSON object key")
+			}
+			seen[folded] = struct{}{}
+			if err := scanJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return sanitiseJSONError(err)
+	case '[':
+		for decoder.More() {
+			if err := scanJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return sanitiseJSONError(err)
+	default:
+		return fmt.Errorf("invalid JSON")
+	}
+}
+
 func decodeStrict(data []byte, target any) error {
+	// Invalid UTF-8 would be silently rewritten to
+	// U+FFFD by the decoder, collapsing distinct
+	// subjects onto one identity and manufacturing
+	// matches. Reject it before decoding.
+	if !utf8.Valid(data) {
+		return fmt.Errorf("invalid UTF-8")
+	}
+	if err := rejectDuplicateKeys(data); err != nil {
+		return err
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
-		return err
+		return sanitiseJSONError(err)
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
 			return fmt.Errorf("trailing JSON value")
 		}
-		return err
+		return sanitiseJSONError(err)
 	}
 	return nil
 }
@@ -162,6 +258,40 @@ func ParseSignals(data []byte) ([]Signal, error) {
 	return file.Signals, nil
 }
 
+// validIdentity rejects identity text that could forge
+// log lines or spoof a lookalike identity in output:
+// control and format characters (zero-width, bidi
+// overrides), non-space whitespace, invalid UTF-8, and
+// U+FFFD — the replacement character a lone-surrogate
+// escape collapses to, which must not match a literal
+// replacement character on the other side.
+func validIdentity(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r == utf8.RuneError || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) ||
+			(unicode.IsSpace(r) && r != ' ') {
+			return false
+		}
+	}
+	return true
+}
+
+func validNote(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) ||
+			(unicode.IsControl(r) && r != '\t' && r != '\n') {
+			return false
+		}
+	}
+	return true
+}
+
 func normaliseCase(c Case) (Case, error) {
 	c.ID = strings.TrimSpace(c.ID)
 	c.Module = strings.TrimSpace(c.Module)
@@ -171,6 +301,11 @@ func normaliseCase(c Case) (Case, error) {
 	c.Note = strings.TrimSpace(c.Note)
 	if c.ID == "" || c.Module == "" || c.Subject == "" {
 		return Case{}, fmt.Errorf("ground-truth case requires id, module and subject")
+	}
+	if !validIdentity(c.ID) || !validIdentity(c.Module) ||
+		!validIdentity(c.Subject) || !validIdentity(c.ExpectedVerdict) ||
+		!validNote(c.Note) {
+		return Case{}, fmt.Errorf("ground-truth case contains invalid characters")
 	}
 	if c.Expected != ExpectedSignal && c.Expected != ExpectedQuiet {
 		// Name no operator text: ids, subjects and label
@@ -187,19 +322,28 @@ func normaliseSignal(s Signal) (Signal, error) {
 	if s.Module == "" || s.Verdict == "" || s.Subject == "" {
 		return Signal{}, fmt.Errorf("observed signal requires module, verdict and subject")
 	}
+	if !validIdentity(s.Module) || !validIdentity(s.Verdict) ||
+		!validIdentity(s.Subject) {
+		return Signal{}, fmt.Errorf("observed signal contains invalid characters")
+	}
 	if s.Loud == nil {
-		return Signal{}, fmt.Errorf("observed signal in module %s requires loud", s.Module)
+		// Name no operator text: module names can carry
+		// secrets, and errors get logged.
+		return Signal{}, fmt.Errorf("observed signal requires loud")
 	}
 	return s, nil
 }
 
 func finishMetrics(m *Metrics) {
-	if m.TruePositives+m.FalsePositives > 0 {
-		value := float64(m.TruePositives) / float64(m.TruePositives+m.FalsePositives)
+	// Convert before adding: int sums of extreme counts
+	// could overflow and flip a defined score to
+	// undefined (or negative). Float sums cannot.
+	if denominator := float64(m.TruePositives) + float64(m.FalsePositives); denominator > 0 {
+		value := float64(m.TruePositives) / denominator
 		m.Precision = &value
 	}
-	if m.TruePositives+m.FalseNegatives > 0 {
-		value := float64(m.TruePositives) / float64(m.TruePositives+m.FalseNegatives)
+	if denominator := float64(m.TruePositives) + float64(m.FalseNegatives); denominator > 0 {
+		value := float64(m.TruePositives) / denominator
 		m.Recall = &value
 	}
 	if m.Precision != nil && m.Recall != nil {
@@ -258,10 +402,19 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		k := key{c.Module, c.Subject}
 		if previous, ok := truthByKey[k]; ok {
 			if previous.Expected != c.Expected || previous.ExpectedVerdict != c.ExpectedVerdict {
-				return Report{}, fmt.Errorf("conflicting ground truth in module %s", c.Module)
+				// Name no operator text (see above).
+				return Report{}, fmt.Errorf("conflicting ground truth")
 			}
 			report.DuplicateCases++
 			truthByID[c.ID] = c
+			// Canonical representative: the smallest id
+			// wins regardless of input order, so reversed
+			// duplicates report the same CaseID/Detail.
+			// (Same-id duplicates were handled above, so
+			// ids here always differ.)
+			if c.ID < previous.ID {
+				truthByKey[k] = c
+			}
 			continue
 		}
 		truthByID[c.ID] = c
@@ -278,29 +431,37 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 	// hit the old error on a genuine multi-verdict
 	// subject).
 	observedByKey := map[key][]Signal{}
+	// Set-based dedup: a linear scan per subject is
+	// quadratic when one subject carries many verdicts
+	// (30k same-key signals took ~1.7s).
+	type signalKey struct {
+		key
+		verdict string
+		loud    bool
+	}
+	seenSignals := map[signalKey]struct{}{}
 	for _, raw := range signals {
 		s, err := normaliseSignal(raw)
 		if err != nil {
 			return Report{}, err
 		}
 		k := key{s.Module, s.Subject}
-		duplicate := false
-		for _, previous := range observedByKey[k] {
-			if previous.Verdict == s.Verdict && *previous.Loud == *s.Loud {
-				duplicate = true
-				break
-			}
-		}
-		if duplicate {
+		sk := signalKey{k, s.Verdict, *s.Loud}
+		if _, duplicate := seenSignals[sk]; duplicate {
 			report.DuplicateSignals++
 			continue
 		}
+		seenSignals[sk] = struct{}{}
 		observedByKey[k] = append(observedByKey[k], s)
 	}
-	// Deterministic verdict order inside each subject.
+	// Deterministic verdict order inside each subject;
+	// loudness breaks same-verdict ties.
 	for k := range observedByKey {
 		sort.Slice(observedByKey[k], func(i, j int) bool {
-			return observedByKey[k][i].Verdict < observedByKey[k][j].Verdict
+			if observedByKey[k][i].Verdict != observedByKey[k][j].Verdict {
+				return observedByKey[k][i].Verdict < observedByKey[k][j].Verdict
+			}
+			return !*observedByKey[k][i].Loud && *observedByKey[k][j].Loud
 		})
 	}
 

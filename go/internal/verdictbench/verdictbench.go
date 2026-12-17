@@ -41,9 +41,11 @@ package verdictbench
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/similarity"
@@ -263,7 +265,12 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 	seen := map[string]bool{}
 	for _, c := range cases {
 		if c.ID == "" || strings.TrimSpace(c.ID) != c.ID ||
-			strings.ContainsFunc(c.ID, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			strings.ContainsFunc(c.ID, func(r rune) bool {
+				// Controls plus bidi/zero-width format
+				// characters, which can visually forge
+				// or reorder report text.
+				return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r)
+			}) {
 			return Report{}, fmt.Errorf("case ID %q is empty, padded or carries control characters", c.ID)
 		}
 		if seen[c.ID] {
@@ -371,7 +378,7 @@ func clampElapsed(d time.Duration) time.Duration {
 // case ID or label cannot forge report lines or escapes.
 func foldControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r
@@ -379,16 +386,24 @@ func foldControls(s string) string {
 }
 
 func formatMetric(v *float64) string {
-	if v == nil {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return "n/a"
 	}
 	return fmt.Sprintf("%.3f", *v)
 }
 
+func clampCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
 func metricsLine(label string, m Metrics) string {
 	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s, recall %s, F1 %s, flags/TP %s\n",
-		label, m.TruePositives, m.FalsePositives, m.FalseNegatives,
-		m.TrueNegatives, m.Indeterminate, formatMetric(m.Precision),
+		label, clampCount(m.TruePositives), clampCount(m.FalsePositives),
+		clampCount(m.FalseNegatives), clampCount(m.TrueNegatives),
+		clampCount(m.Indeterminate), formatMetric(m.Precision),
 		formatMetric(m.Recall), formatMetric(m.F1), formatMetric(m.FlagsPerTP))
 }
 
@@ -399,8 +414,17 @@ func (r Report) Text() string {
 	b.WriteString("Verdict benchmark: similarity baseline vs deterministic oracle (offline, synthetic + recorded-shape cases)\n")
 	b.WriteString("  baseline label: Autorize-equivalent similarity baseline (reimplementation — not Autorize, not Burp)\n")
 	b.WriteString("  live-lab Autorize itself was NOT run (no Burp); these are not live crAPI/Juice Shop or field numbers\n")
+	// A hand-built Report can carry impossible figures;
+	// render the clamped shape Run would have produced.
+	corpus := clampCount(r.CorpusSize)
+	vulnerable := clampCount(r.VulnerableCount)
+	if vulnerable > corpus {
+		vulnerable = corpus
+	}
+	iterations := clampCount(r.Iterations)
+	simElapsed, oracleElapsed := clampElapsed(r.SimilarityElapsed), clampElapsed(r.OracleElapsed)
 	fmt.Fprintf(&b, "  cases: %d (%d ground-truth vulnerable, %d not reportable BOLA)\n",
-		r.CorpusSize, r.VulnerableCount, r.CorpusSize-r.VulnerableCount)
+		corpus, vulnerable, corpus-vulnerable)
 	b.WriteString("  corpus is adversarially weighted (public/reflected/cache shapes over-represented); corpus precision is not field precision\n")
 	b.WriteString("  similarity primary counts \"Is enforced??\" as a triage flag (indeterminate overlaps TP/FP); oracle positive = reportable only (CONFIRMED twice)\n")
 	b.WriteString(metricsLine("similarity baseline", r.Similarity))
@@ -409,19 +433,19 @@ func (r Report) Text() string {
 		b.WriteString(metricsLine(foldControls(row.Label), row.Metrics))
 	}
 	perCase := func(elapsed time.Duration) float64 {
-		if r.Iterations <= 0 || r.CorpusSize <= 0 {
+		if iterations <= 0 || corpus <= 0 {
 			return 0
 		}
 		return float64(elapsed) / float64(time.Microsecond) /
-			float64(r.Iterations) / float64(r.CorpusSize)
+			float64(iterations) / float64(corpus)
 	}
 	fmt.Fprintf(&b, "  timing (judging only, %d iterations, machine-local): similarity %.3f ms total, %.2f us/case; oracle %.3f ms total, %.2f us/case\n",
-		r.Iterations,
-		float64(r.SimilarityElapsed)/float64(time.Millisecond), perCase(r.SimilarityElapsed),
-		float64(r.OracleElapsed)/float64(time.Millisecond), perCase(r.OracleElapsed))
+		iterations,
+		float64(simElapsed)/float64(time.Millisecond), perCase(simElapsed),
+		float64(oracleElapsed)/float64(time.Millisecond), perCase(oracleElapsed))
 	b.WriteString("  per-case verdicts (GT = ground truth vulnerable):\n")
 	cases := append([]CaseResult(nil), r.Cases...)
-	sort.Slice(cases, func(i, j int) bool { return cases[i].ID < cases[j].ID })
+	sort.SliceStable(cases, func(i, j int) bool { return cases[i].ID < cases[j].ID })
 	for _, c := range cases {
 		gt := "no"
 		if c.Vulnerable {
