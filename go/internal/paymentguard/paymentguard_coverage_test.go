@@ -85,7 +85,11 @@ func TestCoverageSchemeAndLoopbackMatrix(t *testing.T) {
 		{"http://shop.localhost/checkout", false},
 		{"http://127.0.0.1/checkout", false},
 		{"http://[::1]/checkout", false},
-		{"http://127.0.0.2/checkout", true},
+		// Wave 58 pin change: 127.0.0.2 was pinned loud,
+		// but browsers treat the whole 127/8 range as
+		// loopback (a secure context), so the loud
+		// verdict was a false positive.
+		{"http://127.0.0.2/checkout", false},
 	}
 	for _, tc := range cases {
 		entries := Analyze([]models.Exchange{page(tc.rawURL, covBody)})

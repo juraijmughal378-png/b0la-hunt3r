@@ -1,6 +1,7 @@
 package models
 
 import (
+	"html"
 	"math"
 	"net/url"
 	"strings"
@@ -62,6 +63,14 @@ func FoldPathSegment(segment string) string {
 	if IsOpaqueIDSegment(segment) && !uuidLikeSegment(segment) && !objectIDLikeSegment(segment) {
 		return "{id}"
 	}
+	// Punctuation-glued identifier values (matrix params,
+	// urn:/user: prefixes, @handles, braced UUIDs, dotted
+	// mixed-case token parts) fold centrally too: a
+	// caller's bare-segment ID rule misses every one of
+	// these spellings and would print the value verbatim.
+	if gluedIDSegment(segment) {
+		return "{id}"
+	}
 	return segment
 }
 
@@ -69,13 +78,46 @@ func FoldPathSegment(segment string) string {
 // is shaped like an opaque token rather than route
 // structure. See the file comment for the exact rule.
 func IsTokenPathSegment(segment string) bool {
+	return isTokenPathSegment(segment, 0)
+}
+
+func isTokenPathSegment(segment string, depth int) bool {
+	// Encoded spellings recurse one layer at a time
+	// (percent, entity, name=value). Past a few layers
+	// the segment is an encoding onion, not route
+	// structure: fold it rather than recursing
+	// quadratically on a hostile huge segment.
+	if depth > 8 {
+		return true
+	}
 	if segment == "" {
+		return false
+	}
+	// Entity/fullwidth/zero-width/confusable spellings of
+	// a token are still the token once rendered or copied.
+	if normalized := normalizeLookalikes(segment); normalized != segment {
+		if isTokenPathSegment(normalized, depth+1) {
+			return true
+		}
+		segment = normalized
+	}
+	// A separator-bearing segment (backslash or slash glued
+	// into one segment) is judged part by part: a token
+	// after the separator must not ride through verbatim.
+	if strings.ContainsAny(segment, `/\`) {
+		for _, part := range strings.FieldsFunc(segment, func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			if isTokenPathSegment(part, depth+1) {
+				return true
+			}
+		}
 		return false
 	}
 	// One percent-decoding pass: a token does not stop
 	// being a token because it was escaped for transport.
 	if decoded, err := url.PathUnescape(segment); err == nil && decoded != segment {
-		if IsTokenPathSegment(decoded) {
+		if isTokenPathSegment(decoded, depth+1) {
 			return true
 		}
 		// A decoded segment carrying a slash or other
@@ -86,7 +128,7 @@ func IsTokenPathSegment(segment string) bool {
 			for _, part := range strings.FieldsFunc(decoded, func(r rune) bool {
 				return r == '/' || r == '\\'
 			}) {
-				if IsTokenPathSegment(part) {
+				if isTokenPathSegment(part, depth+1) {
 					return true
 				}
 			}
@@ -103,8 +145,24 @@ func IsTokenPathSegment(segment string) bool {
 	// name=value: judge the value half.
 	if i := strings.Index(segment, "="); i > 0 {
 		if value := strings.TrimRight(segment[i+1:], "="); len(value) >= 16 &&
-			IsTokenPathSegment(value) {
+			isTokenPathSegment(value, depth+1) {
 			return true
+		}
+	}
+	// A token glued to punctuation (token:…, a,…,
+	// auth|…) is judged by its maximal token-alphabet
+	// runs; the whole-segment shape checks below would
+	// reject it on the punctuation alone.
+	if strings.ContainsAny(segment, ":;,|~@#()[]{}<>\"'`!?$^* ") {
+		for _, run := range strings.FieldsFunc(segment, func(r rune) bool {
+			return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+				('0' <= r && r <= '9') || r == '-' || r == '_' ||
+				r == '+' || r == '.' || r == '=')
+		}) {
+			if run != segment && len(run) >= 8 &&
+				isTokenPathSegment(run, depth+1) {
+				return true
+			}
 		}
 	}
 	if isNumeric(segment) || isUUID(segment) {
@@ -149,10 +207,11 @@ func RedactURL(rawURL string) string {
 		return path
 	}
 	scheme := strings.ToLower(parsed.Scheme)
+	host := foldHostLabels(parsed.Host)
 	if scheme == "" {
-		return strings.ToLower(parsed.Host) + path
+		return host + path
 	}
-	return scheme + "://" + strings.ToLower(parsed.Host) + path
+	return scheme + "://" + host + path
 }
 
 func isNumeric(s string) bool {
@@ -221,7 +280,14 @@ func isJWTShapedSegment(segment string) bool {
 	if len(parts) != 3 {
 		return false
 	}
-	for _, part := range parts {
+	for i, part := range parts {
+		part = strings.TrimRight(part, "=")
+		parts[i] = part
+		// An unsigned JWT has an empty signature part; with
+		// an eyJ header that is still a credential shape.
+		if part == "" && i == 2 && strings.HasPrefix(parts[0], "eyJ") {
+			continue
+		}
 		if len(part) < 4 || !isBase64URLChars(part) {
 			return false
 		}
@@ -310,7 +376,9 @@ func hasDigit(s string) bool {
 // class, and low distinct-character count.
 func isBase64URLToken(segment string) bool {
 	trimmed := strings.TrimRight(segment, "=")
-	if len(trimmed) < 24 || !isBase64URLChars(trimmed) {
+	// Standard-alphabet base64 carries '+' where base64url
+	// carries '-'; both are opaque-token shapes.
+	if len(trimmed) < 24 || !isBase64TokenChars(trimmed) {
 		return false
 	}
 	upper, lower, digit := hasUpper(trimmed), hasLower(trimmed), hasDigit(trimmed)
@@ -358,6 +426,18 @@ func isBase64URLToken(segment string) bool {
 // isSlugWord reports whether a separator-delimited part
 // reads as a word: letters with at most a short digit
 // tail (reset, confirmation, v2, 2026).
+func isBase64TokenChars(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isBase64URLByte(s[i]) && s[i] != '+' {
+			return false
+		}
+	}
+	return true
+}
+
 func isSlugWord(part string) bool {
 	letters := 0
 	for i := 0; i < len(part); i++ {
@@ -409,6 +489,24 @@ func shannonPerByte(s string) float64 {
 // the identifier value, so inventories collapse it to
 // {id}. Route words (letters only, or short) stay.
 func IsOpaqueIDSegment(segment string) bool {
+	// Phone-number shape: '+' then 10+ digits, separators
+	// allowed. An identifier value, not route structure.
+	if strings.HasPrefix(segment, "+") {
+		digits := 0
+		phone := true
+		for _, r := range segment[1:] {
+			switch {
+			case r >= '0' && r <= '9':
+				digits++
+			case r == '-' || r == '.':
+			default:
+				phone = false
+			}
+		}
+		if phone && digits >= 10 {
+			return true
+		}
+	}
 	if len(segment) < 8 {
 		// Negative numeric IDs of 4+ digits.
 		if strings.HasPrefix(segment, "-") && len(segment) >= 5 {
@@ -476,4 +574,123 @@ func objectIDLikeSegment(s string) bool {
 		}
 	}
 	return true
+}
+
+// normalizeLookalikes maps entity-encoded, fullwidth,
+// zero-width-spliced and common confusable spellings to
+// the plain ASCII text they render as, for detection
+// only: a segment that normalises to a route word is
+// still returned verbatim by FoldPathSegment.
+func normalizeLookalikes(s string) string {
+	if strings.Contains(s, "&") {
+		s = html.UnescapeString(s)
+	}
+	changed := false
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e: // fullwidth ASCII
+			r -= 0xfee0
+			changed = true
+		case r == 0x3000: // ideographic space
+			r = ' '
+			changed = true
+		case r == 0x200b || r == 0x200c || r == 0x200d ||
+			r == 0x200e || r == 0x200f || r == 0x2060 ||
+			r == 0xfeff || r == 0x00ad ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069):
+			changed = true
+			continue // zero-width / bidi / soft hyphen
+		default:
+			if mapped, ok := confusableLatin[r]; ok {
+				r = mapped
+				changed = true
+			}
+		}
+		b.WriteRune(r)
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+// confusableLatin maps Cyrillic/Greek letters that render
+// as Latin letters to the Latin letter they imitate.
+var confusableLatin = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041d': 'H',
+	'\u041a': 'K', '\u041c': 'M', '\u041e': 'O', '\u0420': 'P',
+	'\u0421': 'C', '\u0422': 'T', '\u0425': 'X',
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+	'\u0399': 'I', '\u039a': 'K', '\u039c': 'M', '\u039d': 'N',
+	'\u039f': 'O', '\u03a1': 'P', '\u03a4': 'T', '\u03a7': 'X',
+	'\u03b1': 'a', '\u03b5': 'e', '\u03b9': 'i', '\u03bf': 'o',
+	'\u03c1': 'p', '\u03c4': 't', '\u03c7': 'x',
+}
+
+// gluedIDSegment reports whether a punctuation-bearing
+// segment carries an identifier value as one of its parts:
+// a matrix parameter, a prefixed ID, an @handle, a
+// wrapper-braced UUID/ObjectId, or a dotted sequence of
+// mixed-case token parts.
+func gluedIDSegment(segment string) bool {
+	if trimmed := strings.Trim(segment, "{}[]()<>\"'"); trimmed != segment {
+		if uuidLikeSegment(trimmed) || objectIDLikeSegment(trimmed) ||
+			IsOpaqueIDSegment(trimmed) ||
+			(isNumeric(trimmed) && len(trimmed) >= 6) {
+			return true
+		}
+	}
+	if strings.ContainsAny(segment, ";:,|~@#") {
+		for _, part := range strings.FieldsFunc(segment, func(r rune) bool {
+			return r == ';' || r == ':' || r == ',' || r == '|' ||
+				r == '~' || r == '@' || r == '#'
+		}) {
+			candidate := part
+			if i := strings.LastIndex(candidate, "="); i >= 0 {
+				candidate = candidate[i+1:]
+			}
+			candidate = strings.Trim(candidate, "{}[]()<>\"'")
+			if uuidLikeSegment(candidate) || objectIDLikeSegment(candidate) ||
+				IsOpaqueIDSegment(candidate) ||
+				(isNumeric(candidate) && len(candidate) >= 6) {
+				return true
+			}
+		}
+	}
+	// Dotted token parts: three or more mixed-case parts
+	// of 6+ characters. Filenames and qualified names
+	// have a lowercase or short part and stay.
+	if parts := strings.Split(segment, "."); len(parts) >= 3 && len(segment) >= 24 {
+		dotted := true
+		for _, part := range parts {
+			if len(part) < 6 || !hasUpper(part) || !hasLower(part) {
+				dotted = false
+				break
+			}
+		}
+		if dotted {
+			return true
+		}
+	}
+	return false
+}
+
+// foldHostLabels lowercases a host and folds any
+// token-shaped label (a secret riding in a subdomain)
+// to "{redacted}". Ordinary labels, ports and IP
+// literals pass through lowercased as before.
+func foldHostLabels(host string) string {
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if IsTokenPathSegment(label) {
+			labels[i] = "{redacted}"
+		} else {
+			labels[i] = strings.ToLower(label)
+		}
+	}
+	return strings.Join(labels, ".")
 }

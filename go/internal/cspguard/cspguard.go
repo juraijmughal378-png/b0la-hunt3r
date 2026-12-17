@@ -62,7 +62,6 @@ package cspguard
 
 import (
 	"fmt"
-	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -88,20 +87,7 @@ const (
 
 const maxBodyScan = 256 * 1024
 
-var (
-	// Quote-aware meta tag: a quoted attribute value may
-	// itself contain '>' (hardening 2026-12-16).
-	metaTagRe = regexp.MustCompile(`(?is)<meta\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
-	// One attribute: exact name, then a double-quoted,
-	// single-quoted or unquoted value. Anchoring the name
-	// to start-or-whitespace keeps data-content /
-	// data-http-equiv from posing as the real attributes.
-	metaAttrRe = regexp.MustCompile(`(?is)(?:^|\s)([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	// HTML sniffing anchors at the document start, as
-	// browser MIME sniffing does: '<html>' inside a JSON
-	// string or prose is not a page (hardening 2026-12-16).
-	htmlSniffRe = regexp.MustCompile("(?is)^\ufeff?\\s*(?:<!--.*?-->\\s*)?(?:<!doctype\\s+html(?:\\s|>)|<html(?:\\s|>|$))")
-)
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)?(?:<!doctype\s+html(?:\s|>)|<html(?:\s|>|$))`)
 
 // Entry is one aggregated cspguard signal.
 type Entry struct {
@@ -167,7 +153,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := cleanMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -179,7 +165,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if id := cleanIdentity(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 	}
 
@@ -231,7 +219,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 
-		metaShape, hasMeta := metaPolicy(body)
+		// Meta markup in a body served as a non-HTML type
+		// is data, not a delivered policy (wave 40).
+		var metaShape models.CSPShape
+		hasMeta := false
+		if !explicitNonHTML(ex) {
+			metaShape, hasMeta = metaPolicy(body)
+		}
 
 		switch {
 		case headerShape != nil:
@@ -320,37 +314,28 @@ func judgeShape(ex models.Exchange, template string, shape models.CSPShape,
 // enforce all delivered policies together, so multiple
 // meta policies intersect exactly like duplicate headers;
 // an empty or malformed meta must not hide a later real
-// one, and a commented-out meta enforces nothing
-// (hardening 2026-12-16).
+// one. Only real meta elements count: commented-out,
+// raw-text (script/style/textarea/title/noscript),
+// template, foreign-content and quoted-attribute
+// spellings enforce nothing (hardening 2026-12-16,
+// wave 40).
 func metaPolicy(body string) (models.CSPShape, bool) {
-	body = stripHTMLComments(body)
+	if !strings.Contains(asciiLower(body), "<meta") {
+		return models.CSPShape{}, false
+	}
 	var merged models.CSPShape
 	found := false
-	for _, tag := range metaTagRe.FindAllString(body, -1) {
-		attrs := map[string]string{}
-		for _, m := range metaAttrRe.FindAllStringSubmatch(tag, -1) {
-			name := strings.ToLower(m[1])
-			if _, dup := attrs[name]; dup {
-				continue // HTML: first attribute wins
-			}
-			value := m[2]
-			if value == "" {
-				value = m[3]
-			}
-			if value == "" {
-				value = m[4]
-			}
-			// Browsers entity-decode attribute values
-			// before the CSP parser sees them.
-			attrs[name] = html.UnescapeString(value)
+	scanTags(body, func(tag htmlTag) {
+		if tag.name != "meta" {
+			return
 		}
-		if !strings.EqualFold(strings.TrimSpace(attrs["http-equiv"]),
+		if !strings.EqualFold(strings.TrimSpace(tag.attrs["http-equiv"]),
 			"content-security-policy") {
-			continue
+			return
 		}
-		content := attrs["content"]
+		content := tag.attrs["content"]
 		if strings.TrimSpace(content) == "" {
-			continue
+			return
 		}
 		shape := models.ParseCSPShape(content)
 		// frame-ancestors cannot be expressed in a meta
@@ -363,25 +348,19 @@ func metaPolicy(body string) (models.CSPShape, bool) {
 		} else {
 			merged = models.MergeCSPShapes(merged, shape)
 		}
-	}
+	})
 	return merged, found
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so a commented-out policy is not read as enforced.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
-		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
-		}
-		body = body[:start] + body[start+4+end+3:]
+// explicitNonHTML reports whether a captured content type
+// says this body is not an HTML document.
+func explicitNonHTML(ex models.Exchange) bool {
+	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
+	if !ok {
+		return false
 	}
+	essence, _, _ := strings.Cut(ct, ";")
+	return !strings.EqualFold(strings.TrimSpace(essence), "text/html")
 }
 
 func isHTML(ex models.Exchange, body string) bool {
@@ -414,7 +393,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {

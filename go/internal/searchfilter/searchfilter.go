@@ -65,6 +65,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -168,6 +169,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	byKey := map[key]*Entry{}
 	add := func(method, template, verdict, param string, depth, filters int, e models.Exchange) {
+		param = foldParam(param)
 		k := key{method, template, verdict}
 		en, ok := byKey[k]
 		if !ok {
@@ -185,8 +187,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if param != "" && en.Param == "" {
 			en.Param = param
 		}
-		if !contains(en.Identities, e.IdentityLabel) {
-			en.Identities = append(en.Identities, e.IdentityLabel)
+		if id := normalizeLabel(e.IdentityLabel); id != "" && !contains(en.Identities, id) {
+			en.Identities = append(en.Identities, id)
 		}
 		if !containsInt(en.Statuses, e.Status) {
 			en.Statuses = append(en.Statuses, e.Status)
@@ -197,19 +199,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if e.Status < 200 || e.Status > 299 {
 			continue
 		}
-		if strings.ToUpper(e.Method) != "GET" {
+		method := normalizeMethod(e.Method)
+		if method != "GET" {
 			continue
 		}
 		u, err := url.Parse(e.URL)
 		if err != nil {
 			continue
 		}
-		if !isSearchShaped(u) {
+		q := parseQuery(u.RawQuery)
+		if !isSearchShaped(u, q) {
 			continue
 		}
 		template := templateOf(e.URL)
-		q := u.Query()
-		add(strings.ToUpper(e.Method), template, VerdictEndpoint, "", 0, 0, e)
+		add(method, template, VerdictEndpoint, "", 0, 0, e)
 		depth, param := deepestFilter(q)
 		n := distinctFilterKeys(q)
 		if depth >= deepNesting || n >= manyFilterKeys {
@@ -220,13 +223,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if n < manyFilterKeys {
 				n = 0
 			}
-			add(strings.ToUpper(e.Method), template, VerdictDeepFilter, param, depth, n, e)
+			add(method, template, VerdictDeepFilter, param, depth, n, e)
 		}
 		if param := firstParam(q, sortParams); param != "" {
-			add(strings.ToUpper(e.Method), template, VerdictSort, param, 0, 0, e)
+			add(method, template, VerdictSort, param, 0, 0, e)
 		}
 		if isWildcardSearch(q) {
-			add(strings.ToUpper(e.Method), template, VerdictWildcard, "", 0, 0, e)
+			add(method, template, VerdictWildcard, "", 0, 0, e)
 		}
 	}
 
@@ -248,10 +251,112 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// parseQuery splits a raw query on & and ; (both are
+// separators in the wild; url.Values drops ;-pairs),
+// percent-decoding names and values.
+func parseQuery(raw string) url.Values {
+	out := url.Values{}
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		decodedName, err := url.QueryUnescape(name)
+		if err != nil {
+			continue
+		}
+		decodedValue, err := url.QueryUnescape(value)
+		if err != nil {
+			continue
+		}
+		out[decodedName] = append(out[decodedName], decodedValue)
+	}
+	return out
+}
+
+// paramBase is the parameter name before any bracket or
+// dot suffix: filter[a], sort[] and filter.name all
+// judge by their base.
+func paramBase(name string) string {
+	if i := strings.IndexAny(name, "[."); i >= 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// foldParam renders a parameter name without leaking a
+// token/ID-shaped bracket segment or control characters:
+// filter[spec][gt] stays, filter[<token>][x] folds.
+func foldParam(name string) string {
+	if name == "" {
+		return ""
+	}
+	var b strings.Builder
+	rest := name
+	for {
+		i := strings.Index(rest, "[")
+		if i < 0 {
+			b.WriteString(stripControls(rest))
+			break
+		}
+		b.WriteString(stripControls(rest[:i]))
+		j := strings.Index(rest[i:], "]")
+		if j < 0 {
+			b.WriteString("[{redacted}]")
+			break
+		}
+		inner := stripControls(rest[i+1 : i+j])
+		if inner != "" {
+			inner = models.FoldPathSegment(inner)
+		}
+		b.WriteString("[" + inner + "]")
+		rest = rest[i+j+1:]
+	}
+	return b.String()
+}
+
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // isSearchShaped reports whether the request is a
 // search: a search token in the path, or a search /
 // filter / sort parameter in the query.
-func isSearchShaped(u *url.URL) bool {
+func isSearchShaped(u *url.URL, q url.Values) bool {
 	for _, seg := range strings.Split(u.Path, "/") {
 		for _, tok := range tokens(seg) {
 			if searchTokens[tok] {
@@ -259,14 +364,9 @@ func isSearchShaped(u *url.URL) bool {
 			}
 		}
 	}
-	q := u.Query()
 	for name := range q {
-		lower := strings.ToLower(name)
+		lower := strings.ToLower(paramBase(name))
 		if searchParams[lower] || filterParams[lower] || sortParams[lower] {
-			return true
-		}
-		// filter[...] bracket keys count too.
-		if i := strings.Index(lower, "["); i > 0 && filterParams[lower[:i]] {
 			return true
 		}
 	}
@@ -274,11 +374,39 @@ func isSearchShaped(u *url.URL) bool {
 }
 
 // tokens splits a path segment into matchable tokens on
-// "-" and "_", lowercased.
+// non-alphanumerics and camelCase boundaries, lowercased,
+// so searchUsers and search.json match while research
+// and finder do not.
 func tokens(segment string) []string {
-	return strings.FieldsFunc(strings.ToLower(segment), func(r rune) bool {
-		return r == '-' || r == '_'
-	})
+	var out []string
+	start := -1
+	flush := func(end int) {
+		if start >= 0 {
+			out = append(out, strings.ToLower(segment[start:end]))
+			start = -1
+		}
+	}
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+			continue
+		}
+		prev := segment[i-1]
+		if c >= 'A' && c <= 'Z' &&
+			(prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9' ||
+				prev >= 'A' && prev <= 'Z' && i+1 < len(segment) &&
+					segment[i+1] >= 'a' && segment[i+1] <= 'z') {
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(segment))
+	return out
 }
 
 // deepestFilter returns the deepest bracket nesting
@@ -294,11 +422,7 @@ func deepestFilter(q url.Values) (int, string) {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		base := name
-		if i := strings.Index(name, "["); i > 0 {
-			base = name[:i]
-		}
-		if !filterParams[strings.ToLower(base)] {
+		if !filterParams[strings.ToLower(paramBase(name))] {
 			continue
 		}
 		if d := strings.Count(name, "["); d > best {
@@ -313,11 +437,7 @@ func deepestFilter(q url.Values) (int, string) {
 func distinctFilterKeys(q url.Values) int {
 	seen := map[string]bool{}
 	for name := range q {
-		base := name
-		if i := strings.Index(name, "["); i > 0 {
-			base = name[:i]
-		}
-		if filterParams[strings.ToLower(base)] {
+		if filterParams[strings.ToLower(paramBase(name))] {
 			seen[name] = true
 		}
 	}
@@ -329,7 +449,7 @@ func distinctFilterKeys(q url.Values) int {
 func firstParam(q url.Values, names map[string]bool) string {
 	best := ""
 	for name := range q {
-		if names[strings.ToLower(name)] && (best == "" || name < best) {
+		if names[strings.ToLower(paramBase(name))] && (best == "" || name < best) {
 			best = name
 		}
 	}
@@ -341,7 +461,7 @@ func firstParam(q url.Values, names map[string]bool) string {
 // any other character is a real search.
 func isWildcardSearch(q url.Values) bool {
 	for name := range q {
-		if !searchParams[strings.ToLower(name)] {
+		if !searchParams[strings.ToLower(paramBase(name))] {
 			continue
 		}
 		for _, raw := range q[name] {
@@ -364,6 +484,10 @@ func templateOf(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		seg = stripControls(seg)
 		if seg == "" {
 			continue
 		}

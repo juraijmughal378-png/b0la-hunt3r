@@ -8,8 +8,8 @@ import (
 // This file is the hardening-wave HTML surface shared in
 // shape with the other HTML guards (wave 14 copy): only real elements
 // are scanned. Comments, template content and the raw /
-// RCDATA content of script/style/textarea/title (and
-// friends) are inert, attribute names match exactly with
+// RCDATA content of script/style/textarea/title/
+// noscript (and friends) are inert, attribute names match exactly with
 // quoted values consumed whole and entity-decoded, the
 // first duplicate attribute wins, and a ">" inside a
 // quoted value does not truncate the tag.
@@ -25,13 +25,13 @@ type htmlTag struct {
 var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
-	"noembed": true, "noframes": true,
+	"noembed": true, "noframes": true, "noscript": true,
 }
 
 // scanTags calls fn for every start tag outside comments
 // and template content, in document order.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -40,11 +40,11 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
-			i += 4 + end + 3
+			i = end
 			continue
 		}
 		k := i + 1
@@ -152,7 +152,7 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 			s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := asciiLower(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -197,4 +197,47 @@ func isHTMLSpace(c byte) bool {
 func isASCIIAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 		c >= '0' && c <= '9'
+}
+
+// commentEnd returns the index just past the comment
+// starting at i ("<!--"), or -1 if it never closes.
+// Browsers also end comments abruptly (<!--> and <!--->)
+// and on the incorrectly-closed --!> (wave 61); a single
+// scan for "--" keeps many-comment bodies linear.
+func commentEnd(s string, i int) int {
+	rest := i + 4
+	if rest < len(s) && s[rest] == '>' {
+		return rest + 1
+	}
+	if rest+1 < len(s) && s[rest] == '-' && s[rest+1] == '>' {
+		return rest + 2
+	}
+	for j := rest; ; {
+		k := strings.Index(s[j:], "--")
+		if k < 0 {
+			return -1
+		}
+		k += j
+		if k+2 < len(s) && s[k+2] == '>' {
+			return k + 3
+		}
+		if k+3 < len(s) && s[k+2] == '!' && s[k+3] == '>' {
+			return k + 4
+		}
+		j = k + 1 // overlap: ---> still closes
+	}
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices align with the original
+// (strings.ToLower shrinks e.g. Kelvin signs and would
+// shift every later offset).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

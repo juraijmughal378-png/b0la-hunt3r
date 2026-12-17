@@ -100,6 +100,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -204,6 +205,38 @@ func (e Entry) Detail() string {
 	return fmt.Sprintf("%s: %s", e.subject(), seen)
 }
 
+// normalizeLabel folds padded/control spellings of one
+// identity together (first field wins), so the
+// per-identity threshold cannot be dodged by padding and
+// a label cannot inject Detail lines.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
 func joinStatuses(statuses []int) string {
 	parts := make([]string, len(statuses))
 	for i, s := range statuses {
@@ -239,7 +272,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
+		identity := normalizeLabel(ex.IdentityLabel)
 		template := templateOf(parsed)
 		key := method + "\x00" + template
 		g, ok := groups[key]
@@ -253,13 +287,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.hits++
-		g.identities[ex.IdentityLabel] = true
+		if identity != "" {
+			g.identities[identity] = true
+		}
 		g.statuses[ex.Status] = true
 		if ex.Status >= 200 && ex.Status <= 299 {
 			g.served++
-			g.servedByIdentity[ex.IdentityLabel]++
-			if g.servedByIdentity[ex.IdentityLabel] > g.maxServedOne {
-				g.maxServedOne = g.servedByIdentity[ex.IdentityLabel]
+			g.servedByIdentity[identity]++
+			if g.servedByIdentity[identity] > g.maxServedOne {
+				g.maxServedOne = g.servedByIdentity[identity]
 			}
 		}
 		captured := ex.ResponseHeaders != nil
@@ -468,6 +504,11 @@ func hasBodyPhrase(body string) bool {
 	if body == "" {
 		return false
 	}
+	// Bounded scan, sibling convention: a refusal phrase
+	// past 256 KiB is not searched for.
+	if len(body) > 256*1024 {
+		body = body[:256*1024]
+	}
 	lower := strings.ToLower(body)
 	for _, phrase := range bodyPhrases {
 		if strings.Contains(lower, phrase) {
@@ -494,6 +535,20 @@ func templateOf(parsed *url.URL) string {
 	raw := decoded
 	segments := make([]string, 0, len(raw))
 	for i, seg := range raw {
+		// Matrix parameters (;jsessionid=…) never print,
+		// and control characters cannot inject lines.
+		if j := strings.Index(seg, ";"); j >= 0 {
+			seg = seg[:j]
+		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+				return -1
+			}
+			return r
+		}, seg)
+		if seg == "" {
+			continue
+		}
 		switch {
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg):

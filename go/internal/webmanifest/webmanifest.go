@@ -33,8 +33,11 @@
 // Link/start_url/scope category shapes are recorded;
 // manifest URLs, hosts, app names and icon URLs never are.
 // Manifest JSON is only read when the recorded content
-// type says manifest/JSON and the body carries start_url
-// or scope — an arbitrary JSON body is not a manifest.
+// type says manifest/JSON — an arbitrary JSON body with
+// no start_url/scope fields records nothing. An http
+// target on a loopback host is a browser secure context,
+// not a downgrade. Only the first manifest link counts,
+// resolved against the first <base href> when present.
 // Signals, not findings: a cross-origin start_url may be a
 // deliberate multi-origin app the recording cannot judge.
 package webmanifest
@@ -42,11 +45,12 @@ package webmanifest
 import (
 	"encoding/json"
 	"fmt"
-	"html"
+	"net"
 	"net/url"
-	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -77,43 +81,94 @@ type Entry struct {
 	Shapes     []string
 }
 
-// Detail renders the human sentence for the entry.
-func foldControls(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+// cleanLabel collapses whitespace/control/format runs so
+// a label cannot inject fake Detail lines.
+func cleanLabel(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return r <= ' ' || r == 0x7f || unicode.Is(unicode.Cf, r)
+	}), " ")
+}
+
+// normalizeLabel folds an identity label to its first
+// field, dropping format characters and blanking
+// controls, so padded spellings aggregate together.
+func normalizeLabel(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return ' '
 		}
 		return r
-	}, s)
+	}, label)
+	if fields := strings.Fields(cleaned); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
-func (e Entry) Detail() string {
-	e.Template = foldControls(e.Template)
-	e.Method = foldControls(e.Method)
-	for i := range e.Identities {
-		e.Identities[i] = foldControls(e.Identities[i])
+// normalizeMethod upper-cases a method and drops
+// whitespace/controls anywhere in it; digits and hyphens
+// survive so GET2 never merges into GET.
+func normalizeMethod(method string) string {
+	var b strings.Builder
+	for _, r := range method {
+		switch {
+		case r >= 'a' && r <= 'z':
+			b.WriteRune(r - ('a' - 'A'))
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
+			b.WriteRune(r)
+		}
 	}
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	return b.String()
+}
+
+// cleanSegment strips control/format characters from a
+// decoded path segment so %0A-style spellings cannot
+// inject template or Detail lines.
+func cleanSegment(seg string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, seg)
+}
+
+// Detail renders the human sentence for the entry.
+func (e Entry) Detail() string {
+	e.Template = cleanLabel(e.Template)
+	e.Method = cleanLabel(e.Method)
+	ids := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		ids[i] = cleanLabel(id)
+	}
+	shapes := make([]string, len(e.Shapes))
+	for i, shape := range e.Shapes {
+		shapes[i] = cleanLabel(shape)
+	}
+	idsJoined := strings.Join(ids, ", ")
+	shapesJoined := strings.Join(shapes, ", ")
 	switch e.Verdict {
 	case VerdictHTTPLink:
 		return fmt.Sprintf("%s %s is https but links its web app manifest (%s) over http — the launch/scope trust decision travels a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the manifest URL is intended; fix if confirmed: link the manifest over https same-origin",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictCrossOriginStartURL:
 		return fmt.Sprintf("%s %s serves a manifest (%s) whose start_url is cross-origin — the installed app launches, under its trusted name/icon, on another origin; %d hit(s), identities %s, statuses %v — signal only: it may be a deliberate multi-origin app; fix if not: keep start_url same-origin https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictCrossOriginScope:
 		return fmt.Sprintf("%s %s serves a manifest (%s) whose scope is cross-origin — the installed app claims another origin's URLs as its own; %d hit(s), identities %s, statuses %v — signal only: it may be a deliberate multi-origin app; fix if not: keep scope same-origin https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictHTTPStartURL:
 		return fmt.Sprintf("%s %s serves an https manifest (%s) whose start_url is http — the installed app launches over a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the start_url is intended; fix if confirmed: use the https start_url",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictHTTPScope:
 		return fmt.Sprintf("%s %s serves an https manifest (%s) whose scope is http — claimed app URLs downgrade to a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the scope is intended; fix if confirmed: use the https scope",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s carries a same-origin web app manifest shape (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
 	}
 }
 
@@ -129,7 +184,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -142,7 +197,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -157,42 +214,68 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := url.Parse(decodePercentHost(ex.URL))
 		if err != nil || page.Host == "" {
 			continue
 		}
-		template := templateOf(ex.URL)
+		template := templateOfURL(page)
 
-		if strings.Contains(strings.ToLower(body), "<link") {
+		// A JSON body is data, not markup: a link spelled
+		// inside it is inert. Otherwise the first <base
+		// href> retargets relative references and browsers
+		// use the first manifest link only; later manifest
+		// links are inert (wave 61).
+		if !hasJSONContentType(ex) &&
+			strings.Contains(asciiLower(body), "<link") {
+			var tags []htmlTag
 			scanTags(body, func(tag htmlTag) {
-				if tag.name != "link" || !relHasManifest(tag.attrs["rel"]) {
-					return
-				}
-				href := strings.TrimSpace(tag.attrs["href"])
-				if href == "" {
-					return
-				}
-				_, cross, downgrade, ok := classify(page, href)
-				if !ok {
-					return
-				}
-				kind := "same-origin"
-				if cross {
-					kind = "cross-origin"
-				}
-				if downgrade {
-					kind = "http"
-				}
-				shape := "link:" + kind
-				if downgrade {
-					add(ex, template, VerdictHTTPLink, true, shape)
-				} else {
-					add(ex, template, VerdictSameOrigin, false, shape)
-				}
+				tags = append(tags, tag)
 			})
+			base := page
+			for _, tag := range tags {
+				if tag.name != "base" {
+					continue
+				}
+				if href, present := tag.attrs["href"]; present {
+					if resolved, ok := resolveRef(page, href); ok {
+						base = resolved
+					}
+					break // first base with href wins
+				}
+			}
+			for _, tag := range tags {
+				if tag.name != "link" ||
+					!relHasManifest(tag.attrs["rel"]) {
+					continue
+				}
+				href, present := tag.attrs["href"]
+				if !present {
+					continue
+				}
+				if strings.TrimSpace(href) != "" {
+					_, cross, downgrade, ok :=
+						classifyBase(page, base, href)
+					if ok {
+						kind := "same-origin"
+						if cross {
+							kind = "cross-origin"
+						}
+						if downgrade {
+							kind = "http"
+						}
+						shape := "link:" + kind
+						if downgrade {
+							add(ex, template, VerdictHTTPLink, true, shape)
+						} else {
+							add(ex, template, VerdictSameOrigin, false, shape)
+						}
+					}
+				}
+				break // first manifest link wins, even unusable
+			}
 		}
 
-		if isManifestJSON(ex, body) {
+		if hasJSONContentType(ex) {
 			var fields map[string]json.RawMessage
 			trimmed := strings.TrimPrefix(body, "\ufeff")
 			if json.Unmarshal([]byte(trimmed), &fields) == nil {
@@ -265,110 +348,343 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // relHasManifest reports whether a rel attribute's token
-// list contains "manifest".
+// list contains "manifest". Tokens split on HTML ASCII
+// whitespace only: an NBSP joins tokens instead of
+// separating them.
 func relHasManifest(rel string) bool {
-	for _, tok := range strings.Fields(strings.ToLower(rel)) {
-		if tok == "manifest" {
+	for _, tok := range strings.FieldsFunc(rel, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	}) {
+		if asciiLower(tok) == "manifest" {
 			return true
 		}
 	}
 	return false
 }
 
-// isManifestJSON gates manifest-body parsing: the recorded
-// content type must say manifest or JSON, and the body
-// must actually carry a start_url or scope key.
-func isManifestJSON(ex models.Exchange, body string) bool {
+// hasJSONContentType gates manifest-body parsing: the
+// recorded content type must say manifest or JSON. Field
+// presence is judged after parsing (exact keys, so a
+// case-variant "Start_URL" invents nothing and a fully
+// escaped key still counts), never by substring.
+func hasJSONContentType(ex models.Exchange) bool {
 	ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type")
 	if !ok {
 		return false
 	}
-	media := strings.TrimSpace(strings.ToLower(strings.SplitN(ct, ";", 2)[0]))
-	if media != "application/manifest+json" &&
-		!strings.HasSuffix(media, "/json") &&
-		!strings.HasSuffix(media, "+json") {
-		return false
-	}
-	// Key presence is judged after parsing, so an escaped
-	// "start\u005furl" key still counts.
-	return strings.Contains(body, "start") || strings.Contains(body, "scope")
+	media := strings.TrimSpace(asciiLower(strings.SplitN(ct, ";", 2)[0]))
+	return media == "application/manifest+json" ||
+		strings.HasSuffix(media, "/json") ||
+		strings.HasSuffix(media, "+json")
 }
 
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
-	// Browser URL cleanup: tab/LF/CR vanish; backslashes are
-	// slashes against a special-scheme base (\\evil, https:\\evil).
-	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(ref))
-	ref = strings.ReplaceAll(ref, "\\", "/")
-	u, err := url.Parse(ref)
-	if err != nil {
-		return nil, false, false, false
-	}
-	resolved = page.ResolveReference(u)
-	if resolved.Scheme != "http" && resolved.Scheme != "https" {
-		return nil, false, false, false
-	}
-	if resolved.Host == "" {
+	return classifyBase(page, page, ref)
+}
+
+// classifyBase resolves ref against base (the document
+// base URL for links, the manifest URL for start_url /
+// scope) and judges it against page. An http target on a
+// loopback host is a secure context in browsers, not a
+// downgrade; a public http target still is.
+func classifyBase(page, base *url.URL, ref string) (resolved *url.URL, cross, downgrade, ok bool) {
+	resolved, ok = resolveRef(base, ref)
+	if !ok {
 		return nil, false, false, false
 	}
 	cross = !sameHostPort(page, resolved)
 	downgrade = strings.EqualFold(page.Scheme, "https") &&
-		strings.EqualFold(resolved.Scheme, "http")
+		strings.EqualFold(resolved.Scheme, "http") &&
+		!isLoopbackHost(resolved.Hostname())
 	return resolved, cross, downgrade, true
 }
 
-// sameHostPort compares canonical hostnames (case, trailing
-// dot) and effective ports: a default port spelled out is
-// the same origin, a non-default port is cross-origin, and
-// http:80 vs https:443 on one host is a downgrade, not a
-// different host.
-func sameHostPort(a, b *url.URL) bool {
-	ha := strings.TrimRight(strings.ToLower(a.Hostname()), ".")
-	hb := strings.TrimRight(strings.ToLower(b.Hostname()), ".")
-	if ha != hb {
-		return false
+// resolveRef resolves a reference the WHATWG way against
+// an http(s) base: a same-scheme spelling without an
+// authority (https:host, https:/host on an https base) is
+// a path on the base origin, a different special scheme
+// (http:host on an https base) names that host, and any
+// run of slashes before an authority (https:///host,
+// ///host) is ignored.
+func resolveRef(base *url.URL, ref string) (*url.URL, bool) {
+	ref = cleanURLRef(ref)
+	if scheme := urlSchemeOf(ref); scheme != "" {
+		if scheme != "http" && scheme != "https" {
+			return nil, false
+		}
+		rest := ref[len(scheme)+1:]
+		slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
+		if slashes < 2 && strings.EqualFold(scheme, base.Scheme) {
+			u, err := url.Parse(rest)
+			if err != nil {
+				return nil, false
+			}
+			return validResolved(base.ResolveReference(u))
+		}
+		return parseAuthorityURL(scheme, strings.TrimLeft(rest, "/"))
 	}
-	pa, pb := effectivePort(a), effectivePort(b)
-	if pa == pb {
-		return true
+	if strings.HasPrefix(ref, "//") {
+		scheme := asciiLower(base.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return nil, false
+		}
+		return parseAuthorityURL(scheme, strings.TrimLeft(ref, "/"))
 	}
-	return isDefaultPort(a) && isDefaultPort(b)
+	u, err := url.Parse(ref)
+	if err != nil {
+		return nil, false
+	}
+	return validResolved(base.ResolveReference(u))
 }
 
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
+func parseAuthorityURL(scheme, rest string) (*url.URL, bool) {
+	if rest == "" {
+		return nil, false
 	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
+	u, err := url.Parse(decodePercentHost(scheme + "://" + rest))
+	if err != nil {
+		return nil, false
 	}
-	return "80"
+	return validResolved(u)
 }
 
-func isDefaultPort(u *url.URL) bool {
-	p := u.Port()
-	return p == "" || p == effectivePort(&url.URL{Scheme: u.Scheme})
+func validResolved(u *url.URL) (*url.URL, bool) {
+	scheme := asciiLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, false
+	}
+	if u.Hostname() == "" {
+		return nil, false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n > 65535 {
+			return nil, false
+		}
+	}
+	u.Scheme = scheme
+	return u, true
 }
 
-func attrValue(tag, name string) string {
-	re := regexp.MustCompile(`(?is)(?:^|\s)` + regexp.QuoteMeta(name) +
-		`\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return ""
+// cleanURLRef applies WHATWG URL cleanup: leading and
+// trailing C0 controls/space strip, tab/LF/CR vanish
+// anywhere, and backslashes read as slashes in the
+// scheme/authority/path part for special schemes.
+func cleanURLRef(ref string) string {
+	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
+		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
+		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	ref = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(ref)
+	if scheme := urlSchemeOf(ref); scheme != "" &&
+		scheme != "http" && scheme != "https" {
+		return ref // opaque scheme: backslashes are data
 	}
-	for _, v := range m[1:] {
-		if v != "" {
-			return html.UnescapeString(v)
+	cut := len(ref)
+	if i := strings.IndexAny(ref, "?#"); i >= 0 {
+		cut = i
+	}
+	return strings.ReplaceAll(ref[:cut], `\`, "/") + ref[cut:]
+}
+
+// urlSchemeOf returns the lower-cased scheme of ref, or
+// "" for a relative reference.
+func urlSchemeOf(ref string) string {
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if c == ':' && i > 0 {
+			return asciiLower(ref[:i])
+		}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) {
+			return ""
 		}
 	}
 	return ""
 }
 
+// decodePercentHost percent-decodes the authority host
+// of an absolute or protocol-relative reference the way
+// browsers do; Go's parser rejects escapes there and
+// would drop the reference entirely.
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "//")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+2:]
+	end := len(rest)
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		end = j
+	}
+	authority := rest[:end]
+	hostport := authority
+	prefix := ""
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		prefix, hostport = authority[:at+1], authority[at+1:]
+	}
+	host, port := hostport, ""
+	if !strings.HasPrefix(hostport, "[") {
+		if c := strings.LastIndex(hostport, ":"); c >= 0 {
+			host, port = hostport[:c], hostport[c:]
+		}
+	}
+	decoded, err := url.PathUnescape(host)
+	if err != nil || decoded == host {
+		return raw
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+			return raw
+		}
+	}
+	return raw[:i+2] + prefix + decoded + port + rest[end:]
+}
+
+// sameHostPort compares canonical hostnames and effective
+// ports: a default port spelled out (leading zeros
+// included) is the same origin, a non-default port is
+// cross-origin, http:80 vs https:443 on one host is a
+// downgrade rather than a different host, and loopback
+// spellings (localhost, 127.1, [::1]) name the same local
+// machine. A different port still separates them.
+func sameHostPort(a, b *url.URL) bool {
+	if normalizedPort(a) != normalizedPort(b) {
+		return false
+	}
+	if isLoopbackHost(a.Hostname()) && isLoopbackHost(b.Hostname()) {
+		return true
+	}
+	return canonicalHost(a.Hostname()) == canonicalHost(b.Hostname())
+}
+
+func normalizedPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		return ""
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return port
+	}
+	scheme := asciiLower(u.Scheme)
+	if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+// canonicalHost folds host spellings browsers treat as
+// one host: case, one trailing dot, percent-encoding,
+// IPv6 spelling and WHATWG IPv4 forms (127.1,
+// 0x7f000001, 0177.0.0.1, 2130706433).
+func canonicalHost(host string) string {
+	host = asciiLower(strings.TrimSuffix(host, "."))
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = asciiLower(strings.TrimSuffix(decoded, "."))
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	if v4, ok := parseWHATWGIPv4(host); ok {
+		return v4
+	}
+	return host
+}
+
+// isLoopbackHost reports whether host is a loopback name
+// or address (a secure context in browsers): localhost
+// and its subdomains, 127/8 in any WHATWG spelling, ::1
+// and IPv4-mapped loopback. Lookalikes such as
+// 127.0.0.1.evil.example are not loopback.
+func isLoopbackHost(host string) bool {
+	host = canonicalHost(host)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseWHATWGIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	var addr uint32
+	for i := 0; i < len(nums)-1; i++ {
+		addr |= uint32(nums[i]) << (8 * (3 - i))
+	}
+	addr |= uint32(last)
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base := 10
+	digits := part
+	switch {
+	case len(part) >= 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true // "0x" / "0" spell zero in WHATWG parsing
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func attrValue(tag, name string) string {
+	value := ""
+	scanTags(tag, func(t htmlTag) {
+		if v, ok := t.attrs[asciiLower(name)]; ok && value == "" {
+			value = v
+		}
+	})
+	return value
+}
+
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Path == "" {
+	u, err := url.Parse(decodePercentHost(raw))
+	if err != nil {
+		return "/"
+	}
+	return templateOfURL(u)
+}
+
+func templateOfURL(u *url.URL) string {
+	if u.Path == "" {
 		return "/"
 	}
 	parts := []string{}
@@ -379,6 +695,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}

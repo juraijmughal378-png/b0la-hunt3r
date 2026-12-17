@@ -28,12 +28,17 @@ type CSPShape struct {
 	ScriptNonceOrHash   bool
 	ScriptStrictDynamic bool
 	StyleUnsafeInline   bool
-	ObjectSrcNone       bool
-	BaseURISet          bool
-	FrameAncestorsSet   bool
-	FormActionSet       bool
-	UpgradeInsecure     bool
-	TrustedTypes        bool
+	// StyleSrcSet records that a style directive
+	// (style-src/-elem/-attr) was present, so merging
+	// can tell a strict style policy from a policy
+	// that restricts no styles at all (wave 63).
+	StyleSrcSet       bool
+	ObjectSrcNone     bool
+	BaseURISet        bool
+	FrameAncestorsSet bool
+	FormActionSet     bool
+	UpgradeInsecure   bool
+	TrustedTypes      bool
 }
 
 // ParseCSPShape reduces one raw CSP header value (or a
@@ -42,6 +47,32 @@ type CSPShape struct {
 // host sources, nonces and hashes are recognised only as
 // categories — their text is never retained.
 func ParseCSPShape(raw string) CSPShape {
+	// Duplicate CSP headers combined by an intermediary (or
+	// a hand-joined export) arrive comma-joined: each comma
+	// part is its own policy and browsers intersect them.
+	if strings.Contains(raw, ",") {
+		var merged CSPShape
+		found := false
+		for _, policy := range strings.Split(raw, ",") {
+			if strings.TrimSpace(policy) == "" {
+				continue
+			}
+			shape := parseSingleCSPShape(policy)
+			if !found {
+				merged, found = shape, true
+			} else {
+				merged = MergeCSPShapes(merged, shape)
+			}
+		}
+		if found {
+			return merged
+		}
+		return CSPShape{}
+	}
+	return parseSingleCSPShape(raw)
+}
+
+func parseSingleCSPShape(raw string) CSPShape {
 	directives := map[string][]string{}
 	for _, part := range strings.Split(raw, ";") {
 		fields := strings.Fields(strings.TrimSpace(part))
@@ -86,11 +117,32 @@ func ParseCSPShape(raw string) CSPShape {
 			shape.ScriptDataBlob = true
 		case src == "'strict-dynamic'":
 			shape.ScriptStrictDynamic = true
-		case strings.HasPrefix(src, "'nonce-") ||
-			strings.HasPrefix(src, "'sha256-") ||
-			strings.HasPrefix(src, "'sha384-") ||
-			strings.HasPrefix(src, "'sha512-"):
+		case isNonceOrHashSource(src):
 			shape.ScriptNonceOrHash = true
+		}
+	}
+	// Inline event handlers follow script-src-attr, falling
+	// back to script-src then default-src: an attr-level
+	// 'unsafe-inline' is inline script execution even when
+	// script-src itself is strict.
+	if attr, ok := firstDirective(directives, "script-src-attr", "script-src", "default-src"); ok {
+		for _, src := range attr {
+			if src == "'unsafe-inline'" {
+				shape.ScriptUnsafeInline = true
+			}
+		}
+	}
+	// script-src-elem governs script elements directly:
+	// its 'unsafe-inline'/wildcard/data: grants count
+	// even when script-src itself is strict.
+	for _, src := range directives["script-src-elem"] {
+		switch src {
+		case "'unsafe-inline'":
+			shape.ScriptUnsafeInline = true
+		case "*":
+			shape.ScriptWildcard = true
+		case "data:", "blob:":
+			shape.ScriptDataBlob = true
 		}
 	}
 	style, styleSet := directives["style-src"]
@@ -102,6 +154,19 @@ func ParseCSPShape(raw string) CSPShape {
 			shape.StyleUnsafeInline = true
 		}
 	}
+	// style-src-elem / style-src-attr refine the style policy
+	// the same way; either granting 'unsafe-inline' counts.
+	for _, name := range []string{"style-src-elem", "style-src-attr"} {
+		if _, ok := directives[name]; ok {
+			styleSet = true
+		}
+		for _, src := range directives[name] {
+			if src == "'unsafe-inline'" {
+				shape.StyleUnsafeInline = true
+			}
+		}
+	}
+	shape.StyleSrcSet = styleSet
 	if obj, ok := directives["object-src"]; ok {
 		shape.ObjectSrcNone = onlyNone(obj)
 	} else if defSet {
@@ -113,6 +178,41 @@ func ParseCSPShape(raw string) CSPShape {
 	_, shape.UpgradeInsecure = directives["upgrade-insecure-requests"]
 	_, shape.TrustedTypes = directives["require-trusted-types-for"]
 	return shape
+}
+
+func firstDirective(directives map[string][]string, names ...string) ([]string, bool) {
+	for _, name := range names {
+		if sources, ok := directives[name]; ok {
+			return sources, true
+		}
+	}
+	return nil, false
+}
+
+// isNonceOrHashSource requires a well-formed quoted value:
+// 'nonce-' with no value, a missing closing quote or
+// non-base64 bytes earn no nonce protection in a browser
+// and must not earn the shape here.
+func isNonceOrHashSource(src string) bool {
+	for _, prefix := range []string{"'nonce-", "'sha256-", "'sha384-", "'sha512-"} {
+		if !strings.HasPrefix(src, prefix) {
+			continue
+		}
+		value := strings.TrimSuffix(src[len(prefix):], "'")
+		if value == src[len(prefix):] || value == "" {
+			return false // no closing quote, or empty value
+		}
+		for i := 0; i < len(value); i++ {
+			c := value[i]
+			if !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+				('0' <= c && c <= '9') || c == '+' || c == '/' ||
+				c == '-' || c == '_' || c == '=') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func onlyNone(sources []string) bool {
@@ -135,16 +235,38 @@ func onlyNone(sources []string) bool {
 // directive (object-src 'none', frame-ancestors, …)
 // survives when any policy sets it.
 func MergeCSPShapes(a, b CSPShape) CSPShape {
+	// A policy with no effective script directive restricts
+	// no scripts: it permits whatever the other policy
+	// permits, so permissive shapes survive merging with it.
+	// (Plain AND erased them, hiding unsafe-inline behind an
+	// unrelated img-src policy.) With neither policy setting
+	// a script directive the merged shape stays unset.
+	aSet := a.ScriptSrcSet || a.DefaultSrcSet
+	bSet := b.ScriptSrcSet || b.DefaultSrcSet
+	permit := func(av, bv bool) bool {
+		return (av || !aSet) && (bv || !bSet) && (aSet || bSet)
+	}
+	// Style follows the same rule: a policy with no
+	// style/default directive restricts no styles, so
+	// it cannot erase the other's 'unsafe-inline'.
+	// A legacy shape may carry the flag with no
+	// set-marker; the flag itself then counts as set.
+	aStyleSet := a.StyleSrcSet || a.DefaultSrcSet
+	bStyleSet := b.StyleSrcSet || b.DefaultSrcSet
+	stylePermit := (a.StyleUnsafeInline || !aStyleSet) &&
+		(b.StyleUnsafeInline || !bStyleSet) &&
+		(aStyleSet || bStyleSet || a.StyleUnsafeInline || b.StyleUnsafeInline)
 	return CSPShape{
 		ScriptSrcSet:        a.ScriptSrcSet || b.ScriptSrcSet,
 		DefaultSrcSet:       a.DefaultSrcSet || b.DefaultSrcSet,
-		ScriptUnsafeInline:  a.ScriptUnsafeInline && b.ScriptUnsafeInline,
-		ScriptUnsafeEval:    a.ScriptUnsafeEval && b.ScriptUnsafeEval,
-		ScriptWildcard:      a.ScriptWildcard && b.ScriptWildcard,
-		ScriptDataBlob:      a.ScriptDataBlob && b.ScriptDataBlob,
+		ScriptUnsafeInline:  permit(a.ScriptUnsafeInline, b.ScriptUnsafeInline),
+		ScriptUnsafeEval:    permit(a.ScriptUnsafeEval, b.ScriptUnsafeEval),
+		ScriptWildcard:      permit(a.ScriptWildcard, b.ScriptWildcard),
+		ScriptDataBlob:      permit(a.ScriptDataBlob, b.ScriptDataBlob),
 		ScriptNonceOrHash:   a.ScriptNonceOrHash || b.ScriptNonceOrHash,
 		ScriptStrictDynamic: a.ScriptStrictDynamic || b.ScriptStrictDynamic,
-		StyleUnsafeInline:   a.StyleUnsafeInline && b.StyleUnsafeInline,
+		StyleUnsafeInline:   stylePermit,
+		StyleSrcSet:         a.StyleSrcSet || b.StyleSrcSet,
 		ObjectSrcNone:       a.ObjectSrcNone || b.ObjectSrcNone,
 		BaseURISet:          a.BaseURISet || b.BaseURISet,
 		FrameAncestorsSet:   a.FrameAncestorsSet || b.FrameAncestorsSet,

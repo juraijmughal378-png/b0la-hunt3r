@@ -245,7 +245,11 @@ func TestClassifyDirect(t *testing.T) {
 		{"https://evil.example.test/x", true, false, true},
 		{"http://app.example.test/x", false, true, true},
 		{"javascript:alert(1)", false, false, false},
-		{"https:///no-host", false, false, false},
+		// Wave 61 pin change: browsers ignore the extra
+		// slashes and read "no-host" as the authority, so
+		// this is a cross-origin https reference, not an
+		// unusable one.
+		{"https:///no-host", true, false, true},
 		{"https://exa mple.test/", false, false, false},
 	}
 	for _, tc := range cases {

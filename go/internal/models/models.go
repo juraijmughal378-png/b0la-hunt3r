@@ -3,18 +3,85 @@
 // field for field; the Python implementation remains the reference.
 package models
 
+// Identity roles (2026-12-16). Role is an optional
+// operator declaration in the identities file; it is
+// metadata about the provisioned account, never proof
+// by itself — the target's behaviour still decides
+// every verdict. The empty Role means "not declared":
+// EffectiveRole then reports RoleUser for backward
+// compatibility, but role enforcement (verify-action /
+// matrix function checks) only fires on an explicitly
+// declared role, so pre-role identities files keep
+// working exactly as before.
+const (
+	RoleAdmin     = "admin"
+	RoleUser      = "user"
+	RoleAnonymous = "anonymous"
+)
+
+// ValidRole reports whether role is a declared-role
+// value the identities loader accepts.
+func ValidRole(role string) bool {
+	switch role {
+	case RoleAdmin, RoleUser, RoleAnonymous:
+		return true
+	}
+	return false
+}
+
 // Identity is one provisioned test account. Auth material stays local,
 // never logged.
 type Identity struct {
-	Label       string
+	Label string
+	// Role is the explicitly declared role (RoleAdmin,
+	// RoleUser or RoleAnonymous), or "" when the
+	// operator declared none. Use EffectiveRole for
+	// display/defaulting; compare Role directly when
+	// the distinction between declared and undeclared
+	// matters (enforcement).
+	Role        string
 	AuthHeaders map[string]string
 	Cookies     map[string]string
+}
+
+// EffectiveRole returns the declared role, or RoleUser
+// when none was declared (the pre-role default).
+func (i Identity) EffectiveRole() string {
+	if !ValidRole(i.Role) {
+		// Undeclared (backward compat) or unrecognised:
+		// display/defaulting never invents a privileged role.
+		return RoleUser
+	}
+	return i.Role
+}
+
+// foldControls replaces control characters so a hostile
+// label cannot forge log lines or terminal escapes.
+func foldControls(s string) string {
+	// Rune-wise: C0/C1 controls, DEL, line/paragraph
+	// separators, zero-width marks and bidi overrides
+	// all fold to a space, so a hostile label cannot
+	// forge log lines, terminal escapes or visually
+	// reordered text. Ordinary unicode is preserved.
+	var b []rune
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+			r == 0x2028 || r == 0x2029 ||
+			(r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
+			r = ' '
+		}
+		b = append(b, r)
+	}
+	return string(b)
 }
 
 // String renders an identity without auth material, so
 // logging an identity can never leak a token or cookie.
 func (i Identity) String() string {
-	return "Identity{Label:" + i.Label + ", AuthHeaders:<redacted>, Cookies:<redacted>}"
+	return "Identity{Label:" + foldControls(i.Label) + ", Role:" + i.EffectiveRole() +
+		", AuthHeaders:<redacted>, Cookies:<redacted>}"
 }
 
 // GoString keeps %#v formatting redacted too.
@@ -149,8 +216,9 @@ type Exchange struct {
 // HasHeader reports whether headers contains a present
 // record for name (case-insensitive).
 func HasHeader(headers []HeaderRecord, name string) bool {
+	name = trimSpace(name)
 	for _, h := range headers {
-		if h.Present && equalFoldASCII(h.Name, name) {
+		if h.Present && equalFoldASCII(trimSpace(h.Name), name) {
 			return true
 		}
 	}
@@ -162,8 +230,13 @@ func HasHeader(headers []HeaderRecord, name string) bool {
 // redacted (non-allowlisted) header returns ("", false):
 // presence is known, the value is not, by design.
 func HeaderValue(headers []HeaderRecord, name string) (string, bool) {
+	name = trimSpace(name)
+	if sensitiveHeaderName(name) {
+		return "", false
+	}
 	for _, h := range headers {
-		if h.Present && equalFoldASCII(h.Name, name) && h.Value != "" {
+		if h.Present && equalFoldASCII(trimSpace(h.Name), name) && h.Value != "" &&
+			!sensitiveHeaderName(trimSpace(h.Name)) {
 			return h.Value, true
 		}
 	}
@@ -416,9 +489,14 @@ type OperationSecurity struct {
 // repeated list headers (Cache-Control, Vary) are legal
 // and each record carries part of the list.
 func HeaderValues(headers []HeaderRecord, name string) []string {
+	name = trimSpace(name)
 	out := []string{}
+	if sensitiveHeaderName(name) {
+		return out
+	}
 	for _, h := range headers {
-		if h.Present && equalFoldASCII(h.Name, name) && h.Value != "" {
+		if h.Present && equalFoldASCII(trimSpace(h.Name), name) && h.Value != "" &&
+			!sensitiveHeaderName(trimSpace(h.Name)) {
 			out = append(out, h.Value)
 		}
 	}
@@ -427,11 +505,55 @@ func HeaderValues(headers []HeaderRecord, name string) []string {
 
 func trimSpace(s string) string {
 	start, end := 0, len(s)
-	for start < end && (s[start] == ' ' || s[start] == '\t') {
+	for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n' || s[start] == '\v' || s[start] == '\f') {
 		start++
 	}
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\r' || s[end-1] == '\n' || s[end-1] == '\v' || s[end-1] == '\f') {
 		end--
 	}
 	return s[start:end]
+}
+
+// sensitiveHeaderName reports whether a header name marks
+// its value as credential material. HeaderValue enforces
+// this at read time as defence in depth: the recorder's
+// allowlist already keeps such values out, but a foreign
+// or hand-edited recording that smuggles one in must not
+// hand it back to a report. Matching is by hyphen part,
+// so access-control-allow-credentials (a boolean) and
+// strict-transport-security stay readable.
+func sensitiveHeaderName(name string) bool {
+	lower := make([]byte, len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+	name = string(lower)
+	if name == "access-control-allow-credentials" {
+		return false
+	}
+	prev := ""
+	start := 0
+	for i := 0; i <= len(name); i++ {
+		if i < len(name) && name[i] != '-' {
+			continue
+		}
+		part := name[start:i]
+		start = i + 1
+		switch part {
+		case "authorization", "cookie", "password", "passwd",
+			"secret", "token", "session", "apikey", "auth",
+			"private", "credential", "bearer":
+			return true
+		case "key":
+			if prev == "api" {
+				return true
+			}
+		}
+		prev = part
+	}
+	return false
 }

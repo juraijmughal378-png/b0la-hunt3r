@@ -83,8 +83,11 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// One entry, one line: control characters must not
+	// inject fake detail lines (wave 38).
+	ids := cleanLabel(strings.Join(e.Identities, ", "))
+	shapes := cleanLabel(strings.Join(e.Shapes, ", "))
+	e.Method, e.Template = cleanLabel(e.Method), cleanLabel(e.Template)
 	switch e.Verdict {
 	case VerdictSensitiveViaGet:
 		return fmt.Sprintf("%s %s carries a sensitive field (%s) in a GET form — its value lands in the URL, history and logs; %d hit(s), identities %s, statuses %v — signal only: script may intercept submission; fix if confirmed: submit sensitive fields by POST only",
@@ -113,7 +116,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := strings.ToUpper(cleanLabel(ex.Method))
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -126,7 +129,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := cleanLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -141,7 +146,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
+		body = stripNonExecutable(stripHTMLComments(body))
 		if !strings.Contains(strings.ToLower(body), "<input") {
 			continue
 		}
@@ -157,22 +162,35 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// alone (no submission shape is recorded).
 		type span struct {
 			start, end           int
+			id                   string
 			method, autocomplete string
 		}
 		var spans []span
 		for _, f := range scanForms(body) {
 			attrs := parseAttrs(f.attrs)
-			spans = append(spans, span{f.start, f.end,
+			spans = append(spans, span{f.start, f.end, attrs["id"],
 				strings.ToLower(trimASCII(attrs["method"])),
 				strings.ToLower(trimASCII(attrs["autocomplete"]))})
 		}
 		for _, loc := range inputRe.FindAllStringIndex(body, -1) {
 			input := body[loc[0]:loc[1]]
 			formMethod, formAC, inForm := "", "", false
-			for _, s := range spans {
-				if loc[0] >= s.start && loc[1] <= s.end {
-					formMethod, formAC, inForm = s.method, s.autocomplete, true
-					break
+			// The form attribute names the owner wherever
+			// the input sits; pointing nowhere means no
+			// owner, overriding any ancestor form.
+			if formID, named := parseAttrs(input)["form"]; named {
+				for _, s := range spans {
+					if formID != "" && s.id == formID {
+						formMethod, formAC, inForm = s.method, s.autocomplete, true
+						break
+					}
+				}
+			} else {
+				for _, s := range spans {
+					if loc[0] >= s.start && loc[1] <= s.end {
+						formMethod, formAC, inForm = s.method, s.autocomplete, true
+						break
+					}
 				}
 			}
 			if inForm && formMethod == "dialog" {
@@ -219,7 +237,7 @@ func judge(ex models.Exchange, template, input, formMethod, formAC string,
 	token := fieldToken(acRaw)
 	inputType := strings.ToLower(trimASCII(attrs["type"]))
 	switch inputType {
-	case "button", "checkbox", "file", "image", "radio", "reset", "submit":
+	case "button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit":
 		return // these types take no autocomplete
 	}
 
@@ -375,6 +393,14 @@ func categoryOf(input, token string) string {
 func nameHintCategory(input string) string {
 	attrs := parseAttrs(input)
 	segments := hintSegments(attrs["name"] + " " + attrs["id"])
+	// Trailing digits are spelling variants of the same
+	// field (cvv2, ssn4, otp1), not different fields.
+	for i, segment := range segments {
+		trimmed := strings.TrimRight(segment, "0123456789")
+		if len(trimmed) >= 2 {
+			segments[i] = trimmed
+		}
+	}
 	// A marker must be whole segments joined ("card"+"number",
 	// "verification"+"code", "otp"), never letters glued inside
 	// a longer word ("hotpot" is not an OTP field).
@@ -481,6 +507,71 @@ func parseAttrs(tag string) map[string]string {
 	return attrs
 }
 
+var nonExecutableOpenRe = regexp.MustCompile(`(?is)<(script|style|textarea|title|xmp|iframe|noembed|noframes|template|plaintext)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+
+// stripNonExecutable removes element content a browser does
+// not parse as document markup: script/style/textarea/title
+// text, template contents (nested templates included), and
+// everything after <plaintext>. An unclosed element swallows
+// the rest, as in a browser (wave 38).
+func stripNonExecutable(body string) string {
+	var out strings.Builder
+	pos := 0
+	for pos < len(body) {
+		loc := nonExecutableOpenRe.FindStringSubmatchIndex(body[pos:])
+		if loc == nil {
+			out.WriteString(body[pos:])
+			break
+		}
+		start, openEnd := pos+loc[0], pos+loc[1]
+		name := strings.ToLower(body[pos+loc[2] : pos+loc[3]])
+		out.WriteString(body[pos:start])
+		if name == "plaintext" {
+			return out.String()
+		}
+		closeRe := regexp.MustCompile(`(?is)</` + name + `\s*>`)
+		end := -1
+		if name == "template" {
+			depth := 1
+			scan := openEnd
+			for scan < len(body) {
+				openLoc := nonExecutableOpenRe.FindStringSubmatchIndex(body[scan:])
+				closeLoc := closeRe.FindStringIndex(body[scan:])
+				if closeLoc == nil {
+					break
+				}
+				if openLoc != nil && openLoc[0] < closeLoc[0] &&
+					strings.EqualFold(body[scan+openLoc[2]:scan+openLoc[3]], "template") {
+					depth++
+					scan += openLoc[1]
+					continue
+				}
+				depth--
+				scan += closeLoc[1]
+				if depth == 0 {
+					end = scan
+					break
+				}
+			}
+		} else if closeLoc := closeRe.FindStringIndex(body[openEnd:]); closeLoc != nil {
+			end = openEnd + closeLoc[1]
+		}
+		if end < 0 {
+			return out.String()
+		}
+		pos = end
+	}
+	return out.String()
+}
+
+// cleanLabel collapses whitespace/control runs so a label
+// cannot split aggregation by padding or inject lines.
+func cleanLabel(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return r <= ' ' || r == 0x7f
+	}), " ")
+}
+
 // stripHTMLComments removes <!-- ... --> spans (an
 // unterminated comment swallows the rest, as in a browser)
 // so commented-out markup is not inventoried as served.
@@ -556,6 +647,10 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		if seg == "" {
+			continue
+		}
+		seg = cleanLabel(seg)
 		if seg == "" {
 			continue
 		}

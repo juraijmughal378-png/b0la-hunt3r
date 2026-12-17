@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"html"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -42,8 +41,6 @@ const (
 
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
-
-var anchorRe = regexp.MustCompile(`(?is)<(?:a|area)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>`)
 
 // Entry is one aggregated targetblank signal. Shapes
 // carries "origin:rel-class" only — never hrefs/hosts.
@@ -87,7 +84,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -100,7 +97,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeLabel(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -111,7 +108,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -119,17 +116,39 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripHTMLComments(body)
-		if !strings.Contains(strings.ToLower(body), "<a") {
+		if !strings.Contains(strings.ToLower(body), "<a") &&
+			!strings.Contains(strings.ToLower(body), "<area") {
 			continue
 		}
 		template := templateOf(ex.URL)
-		for _, tag := range anchorRe.FindAllString(body, -1) {
-			target, ok := attrValue(tag, "target")
+		tags := scanTags(body)
+		// The first <base href> in the document decides
+		// what relative hrefs resolve against.
+		base := page
+		for _, tag := range tags {
+			if tag.name != "base" {
+				continue
+			}
+			href, ok := tag.attrs["href"]
+			if !ok {
+				continue
+			}
+			if ref, err := url.Parse(normalizeRef(href)); err == nil &&
+				(ref.Scheme == "" || strings.EqualFold(ref.Scheme, "http") ||
+					strings.EqualFold(ref.Scheme, "https")) {
+				base = page.ResolveReference(ref)
+			}
+			break
+		}
+		for _, tag := range tags {
+			if tag.name != "a" && tag.name != "area" {
+				continue
+			}
+			target, ok := tag.attrs["target"]
 			if !ok || !strings.EqualFold(strings.TrimSpace(target), "_blank") {
 				continue
 			}
-			href, ok := attrValue(tag, "href")
+			href, ok := tag.attrs["href"]
 			if !ok {
 				continue
 			}
@@ -146,15 +165,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue // mailto:, tel:, javascript: etc.
 			}
 			relation := "same-origin"
-			if ref.Host != "" {
+			switch {
+			case ref.Host != "":
 				effective := *ref
 				if effective.Scheme == "" {
-					effective.Scheme = page.Scheme
+					effective.Scheme = base.Scheme
 				}
 				relation = originRelation(page, &effective)
+			case scheme == "":
+				relation = originRelation(page, base.ResolveReference(ref))
 			}
-			rel, _ := attrValue(tag, "rel")
-			relClass := relClassOf(rel)
+			relClass := relClassOf(tag.attrs["rel"])
 			shape := relation + ":" + relClass
 			switch {
 			case relClass != "no-rel":
@@ -166,7 +187,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 	}
-
 	out := []Entry{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
@@ -217,7 +237,7 @@ func relClassOf(rel string) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -229,6 +249,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -297,51 +323,203 @@ func attrValue(tag, name string) (string, bool) {
 	return value, ok
 }
 
-// attrRe matches one attribute: exact name (data-href and
-// friends never pose as href), then a double-quoted,
-// single-quoted or unquoted value, or no value at all.
-// Anchoring to start/whitespace/solidus and consuming
-// quoted values whole keeps attribute lookalikes inside a
-// quoted title inert (hardening 2026-12-16).
-var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
-
-// parseAttrs returns a tag's attributes, first occurrence
-// winning as in HTML parsing, values entity-decoded as
-// browsers decode them before use.
+// parseAttrs tokenises a tag's attributes: exact names
+// (lower-cased, first duplicate wins), quoted values
+// consumed whole and entity-decoded. An attribute glued
+// to the previous quoted value with no separating space
+// is recovered the way browsers recover it.
 func parseAttrs(tag string) map[string]string {
 	attrs := map[string]string{}
-	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
-		name := strings.ToLower(m[1])
-		if _, dup := attrs[name]; dup {
-			continue
+	i := 0
+	if i < len(tag) && tag[i] == '<' {
+		i++
+		if i < len(tag) && tag[i] == '/' {
+			i++
 		}
-		value := m[2]
-		if value == "" {
-			value = m[3]
+		for i < len(tag) && (isASCIIAlnum(tag[i]) || tag[i] == '-') {
+			i++
 		}
-		if value == "" {
-			value = m[4]
+	}
+	for i < len(tag) {
+		for i < len(tag) && (isHTMLSpace(tag[i]) || tag[i] == '/') {
+			i++
 		}
-		attrs[name] = html.UnescapeString(value)
+		if i >= len(tag) || tag[i] == '>' {
+			break
+		}
+		start := i
+		for i < len(tag) && !isHTMLSpace(tag[i]) && tag[i] != '=' &&
+			tag[i] != '/' && tag[i] != '>' {
+			i++
+		}
+		name := strings.ToLower(tag[start:i])
+		for i < len(tag) && isHTMLSpace(tag[i]) {
+			i++
+		}
+		value := ""
+		if i < len(tag) && tag[i] == '=' {
+			i++
+			for i < len(tag) && isHTMLSpace(tag[i]) {
+				i++
+			}
+			if i < len(tag) && (tag[i] == '"' || tag[i] == '\'') {
+				q := tag[i]
+				i++
+				vstart := i
+				for i < len(tag) && tag[i] != q {
+					i++
+				}
+				value = tag[vstart:i]
+				if i < len(tag) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(tag) && !isHTMLSpace(tag[i]) && tag[i] != '>' {
+					i++
+				}
+				value = tag[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = html.UnescapeString(value)
+			}
+		}
 	}
 	return attrs
 }
 
-// stripHTMLComments removes <!-- ... --> spans (an
-// unterminated comment swallows the rest, as in a browser)
-// so commented-out markup is not inventoried as served.
-func stripHTMLComments(body string) string {
-	for {
-		start := strings.Index(body, "<!--")
-		if start < 0 {
-			return body
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+type htmlTag struct {
+	name  string
+	attrs map[string]string
+}
+
+// rawTextElements carry text, not markup: an anchor
+// quoted inside one is not a link. Template content is
+// inert until cloned, and noscript content is text when
+// scripting is enabled.
+var rawTextElements = map[string]bool{
+	"script": true, "style": true, "textarea": true,
+	"title": true, "xmp": true, "noscript": true,
+	"template": true, "iframe": true, "noembed": true,
+	"noframes": true,
+}
+
+// scanTags returns the opening tags in a body in order,
+// skipping comments and raw-text element content, with
+// quoted attribute values consumed whole so markup
+// quoted inside an attribute is never a tag.
+func scanTags(body string) []htmlTag {
+	lower := asciiLower(body)
+	var out []htmlTag
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
 		}
-		end := strings.Index(body[start+4:], "-->")
-		if end < 0 {
-			return body[:start]
+		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			end := strings.Index(body[i+4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
 		}
-		body = body[:start] + body[start+4+end+3:]
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		name := lower[start:k]
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			break
+		}
+		if closing {
+			i = end + 1
+			continue
+		}
+		if name == "plaintext" {
+			break
+		}
+		out = append(out, htmlTag{name: name, attrs: parseAttrs(body[i : end+1])})
+		i = end + 1
+		if rawTextElements[name] {
+			i = skipRawText(lower, i, name)
+		}
 	}
+	return out
+}
+
+// skipRawText returns the index just past the matching
+// close tag for a raw-text element whose content starts
+// at from, honouring nested template elements.
+func skipRawText(lower string, from int, name string) int {
+	depth := 1
+	for from < len(lower) {
+		close := strings.Index(lower[from:], "</"+name)
+		if close < 0 {
+			return len(lower)
+		}
+		close += from
+		after := close + 2 + len(name)
+		if after < len(lower) &&
+			!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			from = after
+			continue
+		}
+		if name == "template" {
+			depth += strings.Count(lower[from:close], "<template")
+			depth--
+			if depth > 0 {
+				gt := strings.IndexByte(lower[close:], '>')
+				if gt < 0 {
+					return len(lower)
+				}
+				from = close + gt + 1
+				continue
+			}
+		}
+		gt := strings.IndexByte(lower[close:], '>')
+		if gt < 0 {
+			return len(lower)
+		}
+		return close + gt + 1
+	}
+	return len(lower)
 }
 
 // normalizeRef applies the URL cleanups browsers perform
@@ -353,17 +531,32 @@ func normalizeRef(ref string) string {
 	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
-	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
-	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
-		special = true
-		ref = "//" + ref[2:]
-	}
-	if special {
-		head, tail := ref, ""
-		if i := strings.IndexAny(ref, "?#"); i >= 0 {
-			head, tail = ref[:i], ref[i:]
+	for _, scheme := range []string{"https:", "http:"} {
+		if strings.HasPrefix(lower, scheme) {
+			// Browsers forgive missing/extra slashes after
+			// a special scheme: https:host, https:/host and
+			// https:///host all name host.
+			rest := strings.TrimLeft(ref[len(scheme):], "/\\")
+			if rest != "" && !strings.HasPrefix(rest, "?") &&
+				!strings.HasPrefix(rest, "#") {
+				ref = scheme + "//" + rest
+			}
+			head, tail := ref, ""
+			if i := strings.IndexAny(ref, "?#"); i >= 0 {
+				head, tail = ref[:i], ref[i:]
+			}
+			return strings.ReplaceAll(head, "\\", "/") + tail
 		}
-		ref = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') &&
+		(ref[1] == '/' || ref[1] == '\\') {
+		// Protocol-relative, extra slashes ignored.
+		rest := strings.TrimLeft(ref, "/\\")
+		head, tail := rest, ""
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			head, tail = rest[:i], rest[i:]
+		}
+		return "//" + strings.ReplaceAll(head, "\\", "/") + tail
 	}
 	return ref
 }
@@ -401,4 +594,82 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
+}
+
+// normalizeLabel trims an identity label and drops
+// control and zero-width characters, so padded
+// spellings of one identity aggregate together and a
+// label cannot inject lines into a rendered detail.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// parsePage parses a recorded page URL, percent-decoding
+// a host Go's parser rejects the way browsers do.
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte offsets in bodies with invalid UTF-8.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }

@@ -270,7 +270,11 @@ func Tokens(normalisedBody string) map[string]bool {
 		// Unicode letters/digits are tokens too: an ASCII-only
 		// rule tokenises two different non-ASCII bodies to two
 		// empty sets and scores them identical (similarity 1).
-		if unicode.IsLetter(c) || unicode.IsDigit(c) {
+		// Combining marks belong to the token they modify, so
+		// an accent-only difference is a difference; an orphan
+		// mark starts no token.
+		if unicode.IsLetter(c) || unicode.IsDigit(c) ||
+			(unicode.IsMark(c) && cur.Len() > 0) {
 			cur.WriteRune(c)
 		} else {
 			flush()
@@ -286,15 +290,26 @@ func Tokens(normalisedBody string) map[string]bool {
 // the shapes the benchmark measures. One empty set
 // against a non-empty set is 0.
 func Jaccard(a, b map[string]bool) float64 {
-	if len(a) == 0 && len(b) == 0 {
+	// A false entry is an absent token, not a member.
+	size := func(set map[string]bool) int {
+		n := 0
+		for _, present := range set {
+			if present {
+				n++
+			}
+		}
+		return n
+	}
+	sizeA, sizeB := size(a), size(b)
+	if sizeA == 0 && sizeB == 0 {
 		return 1
 	}
 	inter := 0
-	for tok := range a {
-		if b[tok] {
+	for tok, present := range a {
+		if present && b[tok] {
 			inter++
 		}
 	}
-	union := len(a) + len(b) - inter
+	union := sizeA + sizeB - inter
 	return float64(inter) / float64(union)
 }

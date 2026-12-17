@@ -176,7 +176,7 @@ func detect(code string) (sinks, evalSinks, sources []string) {
 		}
 	}
 	for _, loc := range locationRe.FindAllStringSubmatchIndex(code, -1) {
-		if receiverOK(code, loc[0]) {
+		if receiverOK(code, loc[0]) || documentPrefixed(code, loc[0]) {
 			addSrc("location." + code[loc[2]:loc[3]])
 		}
 	}
@@ -196,6 +196,16 @@ func detect(code string) (sinks, evalSinks, sources []string) {
 	return sinks, evalSinks, sources
 }
 
+// documentPrefixed reports whether the match at start is
+// document.<name> with a global document.
+func documentPrefixed(code string, start int) bool {
+	const prefix = "document."
+	if start < len(prefix) || code[start-len(prefix):start] != prefix {
+		return false
+	}
+	return receiverOK(code, start-len(prefix))
+}
+
 // isJavaScriptURI applies WHATWG URL cleanup (leading C0/
 // space strip, tab/LF/CR removal; NBSP is not stripped)
 // and reports a javascript: scheme.
@@ -212,6 +222,10 @@ func isJavaScriptURI(raw string) bool {
 // reports a javascript: URI in a real href/src/action/
 // formaction attribute.
 func executableCode(body string) (code string, jsURI bool) {
+	return executableCodeDepth(body, 0)
+}
+
+func executableCodeDepth(body string, depth int) (code string, jsURI bool) {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		lexed, _ := lexJS(body)
@@ -232,8 +246,18 @@ func executableCode(body string) (code string, jsURI bool) {
 			return
 		}
 		for attr, value := range tag.attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
+			if eventHandlerAttrs[attr] {
 				parts = append(parts, value)
+			}
+		}
+		// srcdoc is a nested document the browser runs.
+		if depth < 2 {
+			if srcdoc, ok := tag.attrs["srcdoc"]; ok && srcdoc != "" {
+				inner, innerURI := executableCodeDepth(srcdoc, depth+1)
+				parts = append(parts, inner)
+				if innerURI {
+					jsURI = true
+				}
 			}
 		}
 	})
@@ -287,7 +311,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, sinks, sources []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -301,7 +325,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		for _, s := range sinks {
 			g.sinks[s] = true
@@ -392,6 +418,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -451,4 +483,96 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// normalizeLabel folds identity padding: control and
+// zero-width characters drop, first field wins, so a
+// padded spelling aggregates with the clean one and can
+// never inject a detail line.
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeMethod upper-cases a method and drops
+// whitespace and control characters inside it.
+func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(method)
+}
+
+// eventHandlerAttrs is the standard HTML event-handler
+// content attribute set; other on* attributes are inert.
+var eventHandlerAttrs = map[string]bool{
+	"onabort": true, "onafterprint": true,
+	"onanimationcancel": true, "onanimationend": true,
+	"onanimationiteration": true, "onanimationstart": true,
+	"onauxclick": true, "onbeforeinput": true,
+	"onbeforematch": true, "onbeforeprint": true,
+	"onbeforetoggle": true, "onbeforeunload": true,
+	"onblur": true, "oncancel": true, "oncanplay": true,
+	"oncanplaythrough": true, "onchange": true,
+	"onclick": true, "onclose": true,
+	"oncontentvisibilityautostatechange": true,
+	"oncontextlost":                      true, "oncontextmenu": true,
+	"oncontextrestored": true, "oncopy": true,
+	"oncuechange": true, "oncut": true, "ondblclick": true,
+	"ondrag": true, "ondragend": true, "ondragenter": true,
+	"ondragleave": true, "ondragover": true,
+	"ondragstart": true, "ondrop": true,
+	"ondurationchange": true, "onemptied": true,
+	"onended": true, "onenterpictureinpicture": true,
+	"onerror": true, "onfocus": true, "onfocusin": true,
+	"onfocusout": true, "onformdata": true,
+	"ongotpointercapture": true, "onhashchange": true,
+	"oninput": true, "oninvalid": true, "onkeydown": true,
+	"onkeypress": true, "onkeyup": true,
+	"onlanguagechange": true, "onleavepictureinpicture": true,
+	"onload": true, "onloadeddata": true,
+	"onloadedmetadata": true, "onloadstart": true,
+	"onlostpointercapture": true, "onmessage": true,
+	"onmessageerror": true, "onmousedown": true,
+	"onmouseenter": true, "onmouseleave": true,
+	"onmousemove": true, "onmouseout": true,
+	"onmouseover": true, "onmouseup": true,
+	"onoffline": true, "ononline": true, "onpagehide": true,
+	"onpageshow": true, "onpaste": true, "onpause": true,
+	"onplay": true, "onplaying": true,
+	"onpointercancel": true, "onpointerdown": true,
+	"onpointerenter": true, "onpointerleave": true,
+	"onpointermove": true, "onpointerout": true,
+	"onpointerover": true, "onpointerrawupdate": true,
+	"onpointerup": true, "onpopstate": true,
+	"onprogress": true, "onratechange": true,
+	"onreadystatechange": true, "onrejectionhandled": true,
+	"onreset": true, "onresize": true, "onscroll": true,
+	"onscrollend": true, "onsearch": true,
+	"onsecuritypolicyviolation": true, "onseeked": true,
+	"onseeking": true, "onselect": true, "onshow": true,
+	"onslotchange": true, "onstalled": true,
+	"onstorage": true, "onsubmit": true, "onsuspend": true,
+	"ontimeupdate": true, "ontoggle": true,
+	"ontouchcancel": true, "ontouchend": true,
+	"ontouchmove": true, "ontouchstart": true,
+	"ontransitioncancel": true, "ontransitionend": true,
+	"ontransitionrun": true, "ontransitionstart": true,
+	"onunhandledrejection": true, "onunload": true,
+	"onvolumechange": true, "onwaiting": true,
+	"onwheel": true,
 }

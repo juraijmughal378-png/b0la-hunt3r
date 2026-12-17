@@ -18,6 +18,8 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
+	bracketConcatRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02((?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	literalIndexRe  = regexp.MustCompile("\x01([0-9]+)\x02")
 	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
 	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
 	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
@@ -48,6 +50,17 @@ func lexJS(src string) (string, []string) {
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
+		sub := bracketConcatRe.FindStringSubmatch(m)
+		joined := literalValue(literals, sub[1])
+		for _, idx := range literalIndexRe.FindAllStringSubmatch(sub[2], -1) {
+			joined += literalValue(literals, idx[1])
+		}
+		if !identRe.MatchString(joined) {
+			return m
+		}
+		return "." + joined
+	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])
@@ -59,8 +72,17 @@ func lexJS(src string) (string, []string) {
 	return code, literals
 }
 
+var regexKeywords = map[string]bool{
+	"return": true, "typeof": true, "case": true,
+	"delete": true, "void": true, "in": true,
+	"instanceof": true, "new": true, "throw": true,
+	"else": true, "do": true, "yield": true, "await": true,
+}
+
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	prevWord := ""
+	wordBefore := byte(0) // significant byte before prevWord
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
@@ -89,7 +111,15 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
-		case c == '/' && regexAllowed(prevSignificant):
+		case c == '/' && prevSignificant >= 'a' && prevSignificant <= 'z' &&
+			regexKeywords[prevWord] && wordBefore != '.':
+			i = scanRegex(src, i)
+			out.WriteString("0")
+			prevSignificant = '0'
+			prevWord = ""
+		case c == '/' && regexAllowed(prevSignificant) &&
+			!(i >= 2 && (src[i-1] == '+' && src[i-2] == '+' ||
+				src[i-1] == '-' && src[i-2] == '-')):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
@@ -119,6 +149,14 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			i += size
 		default:
 			out.WriteByte(c)
+			if isASCIIAlnum(c) || c == '_' || c == '$' {
+				if prevWord == "" {
+					wordBefore = prevSignificant
+				}
+				prevWord += string(c)
+			} else if !isHTMLSpace(c) && c != '\v' {
+				prevWord = ""
+			}
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
 			}
@@ -229,9 +267,7 @@ func matchingBrace(src string, open int) int {
 			_, next := scanQuoted(src, i)
 			i = next - 1
 		case '`':
-			var discard strings.Builder
-			var lits []string
-			i = scanTemplate(src, i, &discard, &lits, func(string) {}) - 1
+			i = skipTemplate(src, i) - 1
 		case '{':
 			depth++
 		case '}':
@@ -309,4 +345,56 @@ func literalValue(literals []string, idx string) string {
 		return ""
 	}
 	return literals[n]
+}
+
+// skipTemplate returns the index just past the template
+// literal starting at src[i], iteratively: nested
+// templates/interpolations use an explicit stack, so
+// deeply nested literals cannot blow up lexing time.
+func skipTemplate(src string, i int) int {
+	type frame struct {
+		template bool
+		depth    int
+	}
+	stack := []frame{{template: true}}
+	i++
+	for i < len(src) && len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		c := src[i]
+		if top.template {
+			switch {
+			case c == '\\':
+				i += 2
+			case c == '`':
+				stack = stack[:len(stack)-1]
+				i++
+			case c == '$' && i+1 < len(src) && src[i+1] == '{':
+				stack = append(stack, frame{depth: 1})
+				i += 2
+			default:
+				i++
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			_, next := scanQuoted(src, i)
+			i = next
+		case '`':
+			stack = append(stack, frame{template: true})
+			i++
+		case '{':
+			top.depth++
+			i++
+		case '}':
+			top.depth--
+			i++
+			if top.depth == 0 {
+				stack = stack[:len(stack)-1]
+			}
+		default:
+			i++
+		}
+	}
+	return i
 }

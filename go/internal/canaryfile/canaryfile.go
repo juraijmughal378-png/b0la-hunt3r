@@ -14,7 +14,6 @@
 package canaryfile
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -61,23 +60,41 @@ func Write(path, marker string, force bool) error {
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, DirMode); err != nil {
-		return fmt.Errorf("create canary marker directory: %w", err)
+		return wrapErr("create canary marker directory", err)
+	}
+	// A marker file is only as safe as its directory: in an
+	// other-writable directory without the sticky bit, anyone
+	// can unlink or replace the 0600 file and the next Read
+	// returns an attacker's marker. Sticky directories
+	// (like /tmp) protect the owner's file and are allowed,
+	// as are group-writable ones (a trusted group).
+	if info, err := os.Lstat(dir); err != nil {
+		return wrapErr("stat canary marker directory", err)
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		// A symlinked parent can be repointed at a
+		// directory the caller never chose.
+		return fmt.Errorf("canary marker directory %s is a symlink; refusing to write through it", redactMarkers(dir))
+	} else if !info.IsDir() {
+		return fmt.Errorf("canary marker directory %s is not a directory", redactMarkers(dir))
+	}
+	if err := checkAncestors(dir); err != nil {
+		return err
 	}
 
 	if info, err := os.Lstat(path); err == nil {
 		if info.IsDir() {
-			return fmt.Errorf("canary marker path %s is a directory", path)
+			return fmt.Errorf("canary marker path %s is a directory", redactMarkers(path))
 		}
 		if !force {
-			return fmt.Errorf("%w: %s (pass force to replace it)", ErrExists, path)
+			return fmt.Errorf("%w: %s (pass force to replace it)", ErrExists, redactMarkers(path))
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat canary marker file: %w", err)
+		return wrapErr("stat canary marker file", err)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".canary-marker-*")
 	if err != nil {
-		return fmt.Errorf("create temp canary marker file: %w", err)
+		return wrapErr("create temp canary marker file", err)
 	}
 	tmpName := tmp.Name()
 	// On any failure below, the temp file must not linger
@@ -90,28 +107,28 @@ func Write(path, marker string, force bool) error {
 	// detail or on the process umask.
 	if err := tmp.Chmod(FileMode); err != nil {
 		tmp.Close()
-		return fmt.Errorf("chmod temp canary marker file: %w", err)
+		return wrapErr("chmod temp canary marker file", err)
 	}
 	if _, err := tmp.WriteString(marker + "\n"); err != nil {
 		tmp.Close()
-		return fmt.Errorf("write canary marker file: %w", err)
+		return wrapErr("write canary marker file", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("sync canary marker file: %w", err)
+		return wrapErr("sync canary marker file", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close canary marker file: %w", err)
+		return wrapErr("close canary marker file", err)
 	}
 	if force {
 		if err := os.Rename(tmpName, path); err != nil {
-			return fmt.Errorf("rename canary marker file into place: %w", err)
+			return wrapErr("rename canary marker file into place", err)
 		}
 	} else if err := os.Link(tmpName, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%w: %s (pass force to replace it)", ErrExists, path)
+			return fmt.Errorf("%w: %s (pass force to replace it)", ErrExists, redactMarkers(path))
 		}
-		return fmt.Errorf("link canary marker file into place: %w", err)
+		return wrapErr("link canary marker file into place", err)
 	}
 	syncDir(dir)
 	return nil
@@ -137,28 +154,46 @@ func Read(path string) (string, error) {
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
-		return "", fmt.Errorf("read canary marker file: %w", err)
+		return "", wrapErr("read canary marker file", err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("canary marker path %s is not a regular file (mode %s)", path, info.Mode())
+		return "", fmt.Errorf("canary marker path %s is not a regular file (mode %s)", redactMarkers(path), info.Mode())
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		// A group/other-accessible marker file has
+		// already exposed the secret (or was planted
+		// by someone else); refuse rather than trust
+		// it. CheckPermissions reports the same rule.
+		return "", fmt.Errorf("canary marker file %s has mode %04o; want 0600 or stricter", redactMarkers(path), info.Mode().Perm())
+	}
+	if err := checkAncestors(filepath.Dir(path)); err != nil {
+		return "", err
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("read canary marker file: %w", err)
+		return "", wrapErr("read canary marker file", err)
 	}
 	defer f.Close()
+	// The path could have been swapped between Lstat and
+	// Open (e.g. replaced by a symlink to another file):
+	// only read the exact file that was checked.
+	if opened, err := f.Stat(); err != nil {
+		return "", wrapErr("read canary marker file", err)
+	} else if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return "", fmt.Errorf("canary marker path %s changed while opening; refusing to read it", redactMarkers(path))
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxMarkerFileBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read canary marker file: %w", err)
+		return "", wrapErr("read canary marker file", err)
 	}
 	if len(data) > maxMarkerFileBytes {
 		return "", fmt.Errorf("canary marker file %s is larger than %d bytes; not a marker file",
-			path, maxMarkerFileBytes)
+			redactMarkers(path), maxMarkerFileBytes)
 	}
-	marker := strings.TrimSpace(string(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
+	marker := strings.Trim(string(data), " \t\r\n\v\f\ufeff")
 	if !canary.Valid(marker) {
 		return "", fmt.Errorf("%w in %s: hash %s",
-			canary.ErrInvalidMarker, path, canary.Hash(marker))
+			canary.ErrInvalidMarker, redactMarkers(path), canary.Hash(marker))
 	}
 	return marker, nil
 }
@@ -172,10 +207,10 @@ func Read(path string) (string, error) {
 func CheckPermissions(path string) (bool, string) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return false, fmt.Sprintf("cannot stat %s: %v", path, err)
+		return false, redactMarkers(fmt.Sprintf("cannot stat %s: %v", path, err))
 	}
 	if !info.Mode().IsRegular() {
-		return false, fmt.Sprintf("%s is not a regular file (mode %s)", path, info.Mode())
+		return false, fmt.Sprintf("%s is not a regular file (mode %s)", redactMarkers(path), info.Mode())
 	}
 	mode := info.Mode().Perm()
 	if extra := info.Mode() & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky); extra != 0 {
@@ -202,4 +237,74 @@ func syncDir(dir string) {
 	}
 	defer f.Close()
 	_ = f.Sync()
+}
+
+// redactMarkers replaces any raw canary marker appearing in
+// s (typically inside a caller-supplied path echoed into an
+// error) with its hash form, so diagnostics never leak the
+// secret they are about.
+func redactMarkers(s string) string {
+	for _, m := range canary.FindMarkers(s) {
+		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
+	}
+	return s
+}
+
+// redactedError carries a marker-redacted message while
+// preserving errors.Is/As unwrapping to the underlying
+// (path-bearing) OS error.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func wrapErr(context string, err error) error {
+	// Clone path-bearing errors with redacted paths so
+	// errors.As cannot recover a raw marker embedded in
+	// a caller-supplied path through Unwrap.
+	switch e := err.(type) {
+	case *os.PathError:
+		clone := *e
+		clone.Path = redactMarkers(clone.Path)
+		err = &clone
+	case *os.LinkError:
+		clone := *e
+		clone.Old = redactMarkers(clone.Old)
+		clone.New = redactMarkers(clone.New)
+		err = &clone
+	}
+	return &redactedError{
+		msg: redactMarkers(context + ": " + err.Error()),
+		err: err,
+	}
+}
+
+// checkAncestors refuses a marker directory chain where
+// any ancestor is other-writable without the sticky bit:
+// anyone could rename the directory and substitute a
+// marker file, however locked-down the file itself is.
+// Sticky directories (like /tmp) protect the owner's
+// entries and are allowed, as are group-writable ones.
+func checkAncestors(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = dir
+	}
+	for {
+		info, err := os.Stat(abs)
+		if err != nil {
+			return wrapErr("stat canary marker directory", err)
+		}
+		if info.Mode().Perm()&0o002 != 0 && info.Mode()&os.ModeSticky == 0 {
+			return fmt.Errorf("canary marker directory %s is other-writable without the sticky bit; anyone could replace the marker file", redactMarkers(abs))
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return nil
+		}
+		abs = parent
+	}
 }

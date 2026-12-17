@@ -26,10 +26,11 @@ package idanalysis
 
 import (
 	"math"
+	"math/big"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
@@ -98,7 +99,7 @@ func entropyBits(ids []string) float64 {
 	for _, ch := range pooled {
 		counts[ch]++
 	}
-	total := float64(len(pooled))
+	total := float64(utf8.RuneCountInString(pooled))
 	perChar := 0.0
 	for _, n := range counts {
 		p := float64(n) / total
@@ -106,7 +107,7 @@ func entropyBits(ids []string) float64 {
 	}
 	lengths := make([]int, len(ids))
 	for i, id := range ids {
-		lengths[i] = len(id)
+		lengths[i] = utf8.RuneCountInString(id)
 	}
 	sort.Ints(lengths)
 	median := lengths[len(lengths)/2]
@@ -115,6 +116,34 @@ func entropyBits(ids []string) float64 {
 
 // ProfileFamily profiles one endpoint family's observed object IDs.
 func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
+	// Distinct observations only: blanks are not IDs,
+	// padding is not part of an ID, and duplicate or
+	// leading-zero spellings of one value must not
+	// fabricate density.
+	seen := make(map[string]bool, len(ids))
+	distinct := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			// Blank observations keep their historic
+			// counting (degenerate family, kind other).
+			distinct = append(distinct, id)
+			continue
+		}
+		key := id
+		if digitRe.MatchString(id) {
+			key = "n:" + strings.TrimLeft(id, "0")
+			if key == "n:" {
+				key = "n:0"
+			}
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		distinct = append(distinct, id)
+	}
+	ids = distinct
 	counts := make(map[string]int)
 	firstSeen := []string{}
 	for _, id := range ids {
@@ -150,21 +179,30 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 		Sample:      sample,
 	}
 	if kind == "numeric" {
-		values := []int{}
+		// big.Int span: int64-extreme values cannot
+		// overflow into a fake density. Values past
+		// int64 keep the historic degrade (excluded
+		// from min/max, never predictable).
+		values := []*big.Int{}
 		for _, id := range ids {
 			if digitRe.MatchString(id) {
-				n, err := strconv.Atoi(id)
-				if err == nil {
+				if n, ok := new(big.Int).SetString(id, 10); ok &&
+					n.IsInt64() {
 					values = append(values, n)
 				}
 			}
 		}
-		sort.Ints(values)
+		sort.Slice(values, func(i, j int) bool {
+			return values[i].Cmp(values[j]) < 0
+		})
 		if len(values) > 0 {
-			profile.MinID = strconv.Itoa(values[0])
-			profile.MaxID = strconv.Itoa(values[len(values)-1])
-			span := values[len(values)-1] - values[0] + 1
-			if len(values) >= 3 && float64(len(values))/float64(span) >= 0.5 {
+			profile.MinID = values[0].String()
+			profile.MaxID = values[len(values)-1].String()
+			span := new(big.Int).Sub(values[len(values)-1], values[0])
+			span.Add(span, big.NewInt(1))
+			spanF, _ := new(big.Float).SetInt(span).Float64()
+			if len(values) >= 3 && spanF > 0 &&
+				float64(len(values))/spanF >= 0.5 {
 				profile.Kind = "sequential"
 				profile.Predictable = true
 			}
