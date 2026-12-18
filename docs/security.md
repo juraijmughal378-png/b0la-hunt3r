@@ -135,10 +135,12 @@ error this section exists to prevent:
 |---|---|---|---|---|
 | `plant-canary` | Owner create (POST/PUT) + owner read-back | `--allow-writes` mandatory | Operator-chosen create URL; `{{marker}}` required in body or URL | None — the object is left planted by design |
 | `replay` | Recorded owner requests as the other identity, twice; reflection/unauthenticated/cache controls if reportable | Optional; required for non-GET/HEAD/OPTIONS recordings | **None beyond scope** — recorded writes replay against whatever they recorded | None |
-| `verify-write` | Owner pre-state ×2, cross-identity write, owner post-state, optional owner restore + final read; twice if reportable | `--allow-writes` mandatory | Owner pre-state must contain the marker and be stable (see canary-only limits) | Restore verified by final owner read, or candidate-only |
+| `verify-write` | Owner pre-state ×2, cross-identity write, owner post-state, optional owner restore + final read; twice if reportable | `--allow-writes` mandatory | Owner pre-state must contain the marker, be stable and not already soft-deleted; write/restore URLs must address the same object (or name its ID in a GraphQL body); every leg scope-checked before traffic | Restore verified by final owner read, or candidate-only |
 | `verify-action` | Admin baseline, low-privilege, unauthenticated, reflection, low-privilege again; admin verify reads in state mode | Required if action/restore method is state-changing | **No canary-only constraint** — the privileged action target is operator-chosen | Restore read-back verified in state mode; response-proof mode has nothing to clean |
 | `authz-matrix` | A plan of read / write / function checks (the three rows above) | `--allow-writes` mandatory, even for a read-only plan | Per check kind, as above | Per check kind; reported per row |
 | `client-report` | **None — offline** aggregation of evidence packs + optional matrix JSON | n/a | n/a | n/a |
+| `gql-paths` | **None — offline** GraphQL multi-path probe plan from recordings; mutations planned, never rendered into the read query | n/a | n/a | n/a |
+| `bench-manifest` | **None — offline** benchmark manifest seal/score; stores nothing, verdict labels only | n/a | n/a | n/a |
 
 ### Scope allowlist: what it does and does not decide
 
