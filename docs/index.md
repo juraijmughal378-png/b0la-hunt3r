@@ -13,9 +13,10 @@ and quickstart, then:
 - [Tutorial](tutorial.md) — offline walkthrough on the
   bundled sample (§§1–14), then the worked
   verification-first proof walkthrough on the local labs
-  (§§15–23: plant-canary, replay private-value + canary,
+  (§§15–24: plant-canary, replay private-value + canary,
   verify-write, authz-matrix incl. function checks,
-  verify-action, similarity-bench, client-report), with
+  verify-action, similarity-bench, client-report,
+  gql-paths, bench-manifest), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool
@@ -32,6 +33,9 @@ and quickstart, then:
 - [Benchmarks](benchmarks.md) — roll-up timing over the
   lab recordings, with reproduction commands and the
   machine-local caveat.
+- [Autorize benchmark protocol](autorize-benchmark-protocol.md)
+  — frozen Week 6 protocol + `bench-manifest` seal/score
+  preparation (real Autorize not yet run).
 - [Release checklist](release-checklist.md) — what stands
   between the current tree and v1.0 (proof core,
   benchmark, licensing decision), stated without claims.

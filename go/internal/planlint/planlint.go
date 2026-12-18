@@ -91,6 +91,11 @@ type Check struct {
 	RestoreURL    string `json:"restore_url,omitempty"`
 	RestoreBody   string `json:"restore_body,omitempty"`
 	MarkerFile    string `json:"marker_file,omitempty"`
+	// Settle polling (2026-12-18): extra post-state
+	// reads for async deletes/replica lag. 0 = default
+	// single read; PostReads cap 5, SettleMS cap 10000.
+	PostReads int `json:"post_reads,omitempty"`
+	SettleMS  int `json:"settle_ms,omitempty"`
 
 	// Function-kind fields (2026-12-16): one privileged
 	// request replayed as the low-privilege identity
@@ -355,6 +360,17 @@ func Lint(plan Plan) []Problem {
 				"duplicate check name %q (first used by checks[%d])", label, first)
 		} else {
 			seen[name] = i
+		}
+		if check.PostReads < 0 || check.PostReads > 5 {
+			add(label, SeverityError, "post_reads %d out of range 0-5", check.PostReads)
+		}
+		if check.SettleMS < 0 || check.SettleMS > 10000 {
+			add(label, SeverityError, "settle_ms %d out of range 0-10000", check.SettleMS)
+		}
+		if strings.EqualFold(strings.TrimSpace(check.WriteMethod), "DELETE") &&
+			check.PostReads < 2 {
+			add(label, SeverityWarning,
+				"DELETE check without settle polling (post_reads<2): an eventually-consistent delete can read back present once and judge NOT_CONFIRMED; post_reads 3 with settle_ms is the recommended shape")
 		}
 		if strings.ContainsFunc(check.Name, func(r rune) bool {
 			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
