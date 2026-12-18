@@ -67,6 +67,7 @@ func TestLint(t *testing.T) {
 		})), nil},
 		{"DELETE with POST restore needs no marker warning", plan(mut(validWrite(), func(c *Check) {
 			c.WriteMethod, c.RestoreMethod, c.RestoreBody = "DELETE", "POST", `{"title":"note"}`
+			c.PostReads = 3
 		})), nil},
 		{"names differing only by case are not duplicates", plan(
 			validRead(), mut(validRead(), func(c *Check) { c.Name = "READ-NOTE" })), nil},
@@ -145,6 +146,7 @@ func TestLint(t *testing.T) {
 		})), []want{warnHas("restore_body does not contain")}},
 		{"DELETE with PUT restore without marker", plan(mut(validWrite(), func(c *Check) {
 			c.WriteMethod, c.RestoreBody = "DELETE", `{"title":"note"}`
+			c.PostReads = 3
 		})), []want{warnHas("restore_body does not contain")}},
 		{"PUT write with POST restore without marker", plan(mut(validWrite(), func(c *Check) {
 			c.RestoreMethod, c.RestoreBody = "POST", `{"title":"note"}`
@@ -157,9 +159,11 @@ func TestLint(t *testing.T) {
 		})), []want{warnHas("restore_body does not contain")}},
 		{"DELETE without restore is candidate only", plan(mut(validWrite(), func(c *Check) {
 			c.WriteMethod, c.RestoreMethod, c.RestoreURL, c.RestoreBody = "DELETE", "", "", ""
+			c.PostReads = 3
 		})), []want{warnHas("candidate only")}},
 		{"DELETE with restore has no candidate warning", plan(mut(validWrite(), func(c *Check) {
 			c.WriteMethod = "DELETE"
+			c.PostReads = 3
 		})), nil},
 		{"PUT without restore: no warning per spec", plan(mut(validWrite(), func(c *Check) {
 			c.RestoreMethod, c.RestoreURL, c.RestoreBody = "", "", ""
@@ -184,6 +188,7 @@ func TestLint(t *testing.T) {
 			mut(validRead(), func(c *Check) { c.ReadURL = "" }),
 			mut(validWrite(), func(c *Check) {
 				c.WriteMethod, c.RestoreMethod, c.RestoreURL, c.RestoreBody = "DELETE", "", "", ""
+				c.PostReads = 3
 			}),
 		), []want{errHas("read_url is missing"), warnHas("candidate only")}},
 	}
@@ -311,5 +316,22 @@ func TestParse(t *testing.T) {
 				t.Errorf("Parse(%q) = %+v, nil error; want error", tc.raw, plan)
 			}
 		})
+	}
+}
+
+func TestDeleteWithoutSettlePollingWarns(t *testing.T) {
+	c := validWrite()
+	c.WriteMethod = "DELETE"
+	p := Plan{Checks: []Check{c}}
+	found := false
+	for _, prob := range Lint(p) {
+		if prob.Severity == SeverityWarning &&
+			len(prob.Message) > 0 &&
+			prob.Message[:6] == "DELETE" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no settle warning: %v", Lint(p))
 	}
 }

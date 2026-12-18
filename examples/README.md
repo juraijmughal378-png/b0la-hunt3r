@@ -79,9 +79,16 @@ alice's thing 42 content).
   subcommand: secret in URL, one credential sent to two
   hosts, external redirect, recorded DELETE, writes with
   no idempotency key.
-- `graphql-sample-export.json` — the `graphql` subcommand:
-  the same user ID served to alice and bob, answered
-  introspection, one quiet mutation.
+- `graphql-sample-export.json` — the `graphql` and
+  `gql-paths` subcommands: the same user ID served to
+  alice and bob, answered introspection, one quiet
+  mutation; gql-paths renders the multi-path probe plan.
+- `bench-manifest-sample.json` — the `bench-manifest`
+  subcommand: sealed-shape Week 6 case manifest
+  (sample labels only, no result claimed).
+- `bench-verdicts-sample.json` — illustrative arm
+  verdicts for `bench-manifest ... arm=<file>`
+  scoring shape only; not a benchmark result.
 - `websocket-sample-export.json` — the `websocket`
   subcommand: token in a wss URL served to two identities,
   one plaintext ws endpoint.
