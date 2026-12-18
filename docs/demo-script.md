@@ -163,8 +163,12 @@ Expected: `client report written to
 matrix check(s))`. Show the executive summary: only
 CONFIRMED, contract-valid packs count as findings;
 matrix rows are coverage, never added to the count.
-Close with the honesty line: read BOLA (crAPI), write
-BOLA and BFLA (Juice Shop) are proven live; delete and
-GraphQL live proof, the Autorize benchmark, and the
-licensing decision are still open — see
-`docs/release-checklist.md`.
+Optional 30-second add-on (2026-12-18): `gql-paths`
+on the GraphQL sample (multi-path probe plan, aliased
+read query, planning only) and `bench-manifest` on the
+sample manifest (seal hash + arm scoring; preparation
+only, Autorize not run). Close with the honesty line:
+read BOLA (crAPI), write BOLA and BFLA (Juice Shop)
+are proven live; delete and GraphQL live proof, the
+Autorize benchmark, and the licensing decision are
+still open — see `docs/release-checklist.md`.

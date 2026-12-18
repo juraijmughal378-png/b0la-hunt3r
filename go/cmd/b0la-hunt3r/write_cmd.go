@@ -313,11 +313,11 @@ func findObjectID(v any, depth int) string {
 // safety refusal, 3 confirmed once but not reportable
 // (no second clean run possible, or cleanup failed).
 func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>]"
+	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>] [--post-reads <1-5>] [--settle-ms <0-10000>]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--read-url",
 			"--write-method", "--write-url", "--write-body",
-			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out"},
+			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out", "--post-reads", "--settle-ms"},
 		[]string{"--allow-writes"}, usage, stderr)
 	if !ok {
 		return 2
@@ -363,11 +363,29 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 			strings.ReplaceAll(fs.values["--restore-body"], "{{marker}}", marker))
 		restore = &r
 	}
+	postReads, settleMS := 1, 0
+	if v := fs.values["--post-reads"]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 5 {
+			fmt.Fprintln(stderr, "ERROR: --post-reads must be 1-5")
+			return 2
+		}
+		postReads = n
+	}
+	if v := fs.values["--settle-ms"]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 10000 {
+			fmt.Fprintln(stderr, "ERROR: --settle-ms must be 0-10000")
+			return 2
+		}
+		settleMS = n
+	}
 	engine := fs.engine(true)
 	run := func() (stateverify.Result, error) {
 		return stateverify.Run(context.Background(), stateverify.Input{
 			Engine: engine, Owner: *owner, As: *as, Marker: marker,
 			Read: read, Write: write, Restore: restore,
+			PostReads: postReads, SettleDelay: time.Duration(settleMS) * time.Millisecond,
 		})
 	}
 
@@ -377,7 +395,7 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 	}()
 	fmt.Fprintln(stdout, "Write/delete BOLA state verification — owner read-back is the proof, status codes are not")
 	fmt.Fprintf(stdout, "  owner: %s  accessed-as: %s  write: %s %s  marker sha256: %s\n",
-		ownerLabel, asLabel, writeMethod, fs.values["--write-url"], canary.Hash(marker))
+		ownerLabel, asLabel, writeMethod, models.RedactURL(fs.values["--write-url"]), canary.Hash(marker))
 
 	writeJSON := func(verdict oracle.Verdict, class oracle.Class, reportable, candidate, cleanup bool, detail string) {
 		out := fs.values["--json-out"]
@@ -385,7 +403,7 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 			return
 		}
 		row := matrixRow{
-			Name: writeMethod + " " + fs.values["--write-url"], Method: writeMethod,
+			Name: writeMethod + " " + models.RedactURL(fs.values["--write-url"]), Method: writeMethod,
 			Verdict: string(verdict), Class: string(class), Reportable: reportable,
 			Candidate: candidate, CleanupVerified: cleanup, Detail: detail,
 			DurationMillis: time.Since(start).Milliseconds(),
