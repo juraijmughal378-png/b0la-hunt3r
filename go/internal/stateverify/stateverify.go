@@ -26,7 +26,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
@@ -59,6 +61,14 @@ type Input struct {
 	// after an altered/deleted verdict to put the object
 	// back (e.g. PUT of the original body, or recreate).
 	Restore *models.Exchange
+	// PostReads bounds settle polling of the post-state
+	// (default 1, cap 5): async deletes / replica lag
+	// make a single immediate read lie both ways.
+	// Extra reads must agree with each other or the
+	// verdict is inconclusive (flapping state).
+	PostReads int
+	// SettleDelay is waited between post reads.
+	SettleDelay time.Duration
 	// CleanupRead verifies cleanup; defaults to Read.
 	// Cleanup succeeds when the final owner read shows
 	// the marker present again (restored) — or, when no
@@ -141,6 +151,28 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		}
 	}
 
+	// Target binding + scope pre-check, before any
+	// traffic: the write/restore legs must address the
+	// same object the read leg proves is a canary
+	// (same scheme/host, paths equal or parent/child at
+	// a segment boundary — collection read vs item
+	// write, item read vs /trash suffix). A typo'd
+	// write URL must never send a destructive request
+	// at a non-canary object.
+	for _, leg := range legs {
+		if err := in.Engine.CheckScope(leg.URL); err != nil {
+			return Result{}, fmt.Errorf("stateverify: leg %s %s out of scope before any traffic: %w", leg.Method, leg.URL, err)
+		}
+	}
+	if !sameObjectTarget(in.Read.URL, in.Write.URL) &&
+		!bodyAddressesObject(in.Read.URL, in.Write) {
+		return Result{}, fmt.Errorf("stateverify: write URL does not address the canary object read URL addresses; refusing an unbound write target")
+	}
+	if in.Restore != nil && !sameObjectTarget(in.Read.URL, in.Restore.URL) &&
+		!bodyAddressesObject(in.Read.URL, *in.Restore) {
+		return Result{}, fmt.Errorf("stateverify: restore URL does not address the canary object read URL addresses; refusing")
+	}
+
 	// Pre-state as owner. The read exchange is labelled
 	// with B so the engine's same-identity guard does not
 	// fire; auth material comes from Owner regardless.
@@ -149,6 +181,20 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		return Result{}, fmt.Errorf("pre-state snapshot: %w", err)
 	}
 	pre := oracle.SnapshotFrom(preRead, in.Marker)
+	if pre.SoftDeleted {
+		// Already deleted before B's write: sending the
+		// write could only manufacture a delete verdict.
+		return Result{
+			Decision: oracle.Decision{
+				Verdict: oracle.Inconclusive, Rule: oracle.RuleNoPreState,
+				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				Reason: "canary object is already soft-deleted in the owner pre-state; plant a fresh canary, no write sent",
+			},
+			Pre: pre, Post: pre, PreRead: preRead, PostRead: preRead,
+			CleanupVerified: true,
+			CleanupDetail:   "no write sent; object untouched",
+		}, nil
+	}
 	if !pre.Exists || !pre.MarkerPresent {
 		return Result{}, fmt.Errorf("%w: owner pre-state status %d markerPresent=%v", ErrNotCanaryObject, pre.Status, pre.MarkerPresent)
 	}
@@ -191,6 +237,36 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		}, fmt.Errorf("post-state snapshot: %w", err)
 	}
 	post := oracle.SnapshotFrom(postRead, in.Marker)
+	flapping := false
+	postReads := in.PostReads
+	if postReads > 5 {
+		postReads = 5
+	}
+	for i := 1; i < postReads; i++ {
+		if in.SettleDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return Result{Pre: pre, Write: writeRes, PreRead: preRead,
+					CleanupDetail: "CLEANUP UNKNOWN: settle polling cancelled after the write was sent; manual cleanup required"}, ctx.Err()
+			case <-time.After(in.SettleDelay):
+			}
+		}
+		extraRead, err := in.Engine.Replay(ctx, relabel(in.Read, in.As.Label), in.Owner)
+		if err != nil {
+			flapping = true
+			post.TransportErr = "settle read failed: " + err.Error()
+			break
+		}
+		extra := oracle.SnapshotFrom(extraRead, in.Marker)
+		if extra.Exists != post.Exists || extra.MarkerPresent != post.MarkerPresent ||
+			extra.ContentHash != post.ContentHash || extra.ObjectNull != post.ObjectNull ||
+			extra.SoftDeleted != post.SoftDeleted || extra.Status != post.Status ||
+			extra.GraphQLError != post.GraphQLError || extra.BodyEmpty != post.BodyEmpty ||
+			extra.TransportErr != post.TransportErr {
+			flapping = true
+		}
+		post, postRead = extra, extraRead
+	}
 
 	decision := oracle.JudgeWrite(oracle.WriteInput{
 		OwnerLabel: in.Owner.Label,
@@ -201,6 +277,13 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		Post:       post,
 	})
 
+	if flapping {
+		decision = oracle.Decision{
+			Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
+			OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+			Reason: "post-state flapped between settle reads (eventual consistency/replica lag); no verdict until the state is stable",
+		}
+	}
 	res := Result{
 		Decision: decision, Pre: pre, Post: post,
 		Write: writeRes, PreRead: preRead, PostRead: postRead,
@@ -214,6 +297,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	altered := decision.Verdict == oracle.Confirmed ||
 		post.TransportErr != "" || post.Status >= 500 ||
 		!post.Exists || !post.MarkerPresent ||
+		post.ObjectNull || post.SoftDeleted ||
 		post.ContentHash != pre.ContentHash
 	if altered && in.Restore != nil {
 		res.RestoreAttempted = true
@@ -229,9 +313,12 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			return res, nil
 		}
 		final := oracle.SnapshotFrom(finalRead, in.Marker)
-		if final.Exists && final.MarkerPresent {
+		if final.Exists && final.MarkerPresent && !final.SoftDeleted &&
+			final.ContentHash == pre.ContentHash {
 			res.CleanupVerified = true
-			res.CleanupDetail = "canary object restored and marker verified present in owner read"
+			res.CleanupDetail = "canary object restored and verified identical to pre-state in owner read"
+		} else if final.Exists && final.MarkerPresent {
+			res.CleanupDetail = fmt.Sprintf("CLEANUP FAILED: marker present after restore but object differs from pre-state (softDeleted=%v, hash %s != %s) — canary left altered; manual cleanup required", final.SoftDeleted, final.ContentHash[:min(12, len(final.ContentHash))], pre.ContentHash[:min(12, len(pre.ContentHash))])
 		} else {
 			res.CleanupDetail = fmt.Sprintf("CLEANUP FAILED: after restore, owner read status %d markerPresent=%v — canary object may be left altered/deleted; manual cleanup required", final.Status, final.MarkerPresent)
 		}
@@ -247,7 +334,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// is verified only when nothing is left behind
 	// (object gone). An altered-but-present object is a
 	// cleanup failure until the operator restores it.
-	if !post.Exists && (post.Status == 404 || post.Status == 410) {
+	if post.ObjectNull || (!post.Exists && (post.Status == 404 || post.Status == 410)) {
 		res.CleanupVerified = true
 		res.CleanupDetail = "canary object deleted by the write under test; nothing left behind (re-plant before any second run)"
 	} else {
@@ -272,7 +359,8 @@ func relabel(ex models.Exchange, label string) models.Exchange {
 func authShaped(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	switch n {
-	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer":
+	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer",
+		"x-forwarded-user", "x-remote-user", "x-on-behalf-of", "x-impersonate":
 		return true
 	}
 	segments := strings.FieldsFunc(n, func(r rune) bool {
@@ -337,4 +425,49 @@ func sharedCredential(a, b models.Identity) bool {
 		}
 	}
 	return false
+}
+
+// sameObjectTarget reports whether two URLs address
+// the same object: same scheme+host and paths equal
+// or parent/child at a segment boundary.
+func sameObjectTarget(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) {
+		return false
+	}
+	pa := strings.TrimSuffix(ua.Path, "/")
+	pb := strings.TrimSuffix(ub.Path, "/")
+	if pa == pb {
+		return true
+	}
+	return strings.HasPrefix(pb, pa+"/") || strings.HasPrefix(pa, pb+"/")
+}
+
+// bodyAddressesObject covers the GraphQL shape: REST
+// read /notes/g1, mutation POST /graphql with the
+// object ID in the body. The ID is the read path's
+// last segment and must appear in the write body —
+// an unbound GraphQL mutation naming another object
+// still refuses.
+func bodyAddressesObject(readURL string, leg models.Exchange) bool {
+	ua, errA := url.Parse(readURL)
+	ub, errB := url.Parse(leg.URL)
+	if errA != nil || errB != nil ||
+		!strings.EqualFold(ua.Host, ub.Host) {
+		return false
+	}
+	parts := strings.Split(strings.Trim(ua.Path, "/"), "/")
+	if len(parts) == 0 {
+		return false
+	}
+	id := parts[len(parts)-1]
+	if len(id) < 2 {
+		return false
+	}
+	return strings.Contains(leg.RequestBody, id)
 }
