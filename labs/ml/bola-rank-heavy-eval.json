@@ -1,0 +1,87 @@
+{
+  "field_sessions_3000": {
+    "ranked": {
+      "mean_tests_to_first": 3.16,
+      "median": 1.0,
+      "p90": 1.0
+    },
+    "unranked": {
+      "mean_tests_to_first": 147.47,
+      "median": 113.0,
+      "p90": 340.0999999999999
+    },
+    "heuristic": {
+      "mean_tests_to_first": 78.28,
+      "median": 55.0,
+      "p90": 203.0
+    },
+    "ranked_time_saved_vs_unranked_pct": 97.9
+  },
+  "adversarial": {
+    "clean_auc": 0.9806,
+    "status_other_to_403": {
+      "auc": 0.9692,
+      "precision@1000": 1.0
+    },
+    "key_overlap_low": {
+      "auc": 0.9318,
+      "precision@1000": 1.0
+    },
+    "private_keys_hidden": {
+      "auc": 0.9532,
+      "precision@1000": 1.0
+    },
+    "anon_mimic_public": {
+      "auc": 0.9512,
+      "precision@1000": 1.0
+    },
+    "signal_zero": {
+      "auc": 0.9787,
+      "precision@1000": 1.0
+    },
+    "all_combined": {
+      "auc": 0.8805,
+      "precision@1000": 1.0
+    }
+  },
+  "cv10_v2_100k": {
+    "auc_mean": 0.9805,
+    "auc_std": 0.0009,
+    "p1000_mean": 1.0,
+    "seconds": 45.9
+  },
+  "bootstrap300": {
+    "auc_ci95": [
+      0.9797,
+      0.9818
+    ],
+    "p1000_ci95": [
+      1.0,
+      1.0
+    ]
+  },
+  "permutation_importance": {
+    "length_ratio_anon": 0.1256,
+    "key_overlap_anon": 0.0623,
+    "key_overlap_other": 0.0598,
+    "length_ratio_other": 0.043,
+    "private_keys_other": 0.0352,
+    "status_other_2xx": 0.0343,
+    "status_other_401_403": 0.0144,
+    "id_type": 0.0123,
+    "private_keys_owner": 0.0119,
+    "private_keys_anon": 0.0111,
+    "status_other_404": 0.0058,
+    "signal_count": 0.0039,
+    "status_anon_2xx": 0.0033,
+    "method_write": 0.0027,
+    "path_collection": 0.0011,
+    "method_delete": 0.0008,
+    "graphql": 0.0001,
+    "path_depth": -0.0,
+    "path_user_token": -0.0,
+    "path_admin_token": 0.0,
+    "status_owner_2xx": -0.0,
+    "owner_key_count": -0.0
+  }
+}

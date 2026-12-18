@@ -36,14 +36,16 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **183 named
+The binary's dispatch table has **187 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version` (counted from the built binary's usage
 output 2026-12-16: 184 usage lines including
 `<target-url>`). The three commands added since the
 180-command tree are `verify-action` (181st),
 `similarity-bench` (182nd) and `client-report`
-(183rd), all 2026-12-16. (Historical dev-log ordinals call
+(183rd), all 2026-12-16; `ml-export` (184th) and
+`ml-rank` (185th) joined 2026-12-17, `gql-paths`
+(186th) and `bench-manifest` (187th) on 2026-12-18. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -69,10 +71,11 @@ output and `cli-catalogue.md` by
 | Signals & reports | 1 | `signals` (text / `--json` / `--sarif` / `--md` / `--html`) |
 | Calibration | 1 | `calibrate` |
 | Proof contract | 1 | `proof-contract` |
-| Bench | 2 | `bench`, `similarity-bench` |
+| Bench | 3 | `bench`, `similarity-bench`, `bench-manifest` |
+| ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 5 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix` |
-| Proof-core offline tools | 7 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report` |
-| **Total** | **183** | |
+| Proof-core offline tools | 8 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths` |
+| **Total** | **187** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).
