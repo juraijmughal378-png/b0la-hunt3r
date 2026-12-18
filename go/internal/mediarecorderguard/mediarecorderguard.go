@@ -518,6 +518,9 @@ func sortedStatuses(m map[int]bool) []int {
 // bare uses snippet-wide, preferring a missed quiet
 // signal over a loud false positive.
 func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	if !strings.Contains(code, name) {
+		return false
+	}
 	q := regexp.QuoteMeta(name)
 	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true

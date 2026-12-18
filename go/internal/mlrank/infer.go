@@ -1,0 +1,160 @@
+package mlrank
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+)
+
+// Model is a LightGBM tree ensemble exported as JSON
+// (bola-rank-weights/v1, produced by the Kaggle
+// notebook). Pure-Go inference: no cgo, single binary
+// preserved. Score is a ranking priority in (0,1) —
+// never a verdict. The oracle confirms; this only
+// decides what gets tested first.
+type Model struct {
+	Format   string   `json:"format"`
+	Features []string `json:"features"`
+	Trees    []node   `json:"trees"`
+}
+
+type node struct {
+	SplitFeature *int     `json:"split_feature"`
+	Threshold    *float64 `json:"threshold"`
+	DecisionType string   `json:"decision_type"`
+	Left         *node    `json:"left_child"`
+	Right        *node    `json:"right_child"`
+	LeafValue    *float64 `json:"leaf_value"`
+}
+
+// LoadModel parses and validates exported weights. The
+// feature list must match the frozen schema exactly —
+// a silent mismatch would rank on wrong features.
+func LoadModel(data []byte) (*Model, error) {
+	var m Model
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("mlrank: parse weights: %w", err)
+	}
+	if m.Format != "bola-rank-weights/v1" {
+		return nil, fmt.Errorf("mlrank: unknown weights format %q", m.Format)
+	}
+	if len(m.Features) != len(FeatureNames) {
+		return nil, fmt.Errorf("mlrank: weights have %d features, schema %d",
+			len(m.Features), len(FeatureNames))
+	}
+	for i, f := range m.Features {
+		if f != FeatureNames[i] {
+			return nil, fmt.Errorf(
+				"mlrank: feature %d is %q, schema %q", i, f, FeatureNames[i])
+		}
+	}
+	if len(m.Trees) == 0 {
+		return nil, fmt.Errorf("mlrank: weights contain no trees")
+	}
+	return &m, nil
+}
+
+func (n *node) eval(features []float64) float64 {
+	for n.LeafValue == nil {
+		if n.SplitFeature == nil || n.Threshold == nil ||
+			n.Left == nil || n.Right == nil {
+			return 0
+		}
+		v := features[*n.SplitFeature]
+		goLeft := v <= *n.Threshold
+		if n.DecisionType == ">" {
+			goLeft = !goLeft
+		}
+		if goLeft {
+			n = n.Left
+		} else {
+			n = n.Right
+		}
+	}
+	return *n.LeafValue
+}
+
+// Score returns ranking priority in (0,1): sigmoid of
+// summed leaf values (LightGBM binary objective).
+func (m *Model) Score(features []float64) (float64, error) {
+	if len(features) != len(FeatureNames) {
+		return 0, fmt.Errorf("mlrank: %d features, schema %d",
+			len(features), len(FeatureNames))
+	}
+	sum := 0.0
+	for i := range m.Trees {
+		sum += m.Trees[i].eval(features)
+	}
+	return 1 / (1 + math.Exp(-sum)), nil
+}
+
+// Ranked pairs a row with its priority.
+type Ranked struct {
+	Row   Row
+	Score float64
+}
+
+// Rank orders rows by descending priority. Order only:
+// no row is dropped, filtered or labelled by the model.
+func (m *Model) Rank(rows []Row) ([]Ranked, error) {
+	out := make([]Ranked, len(rows))
+	for i, r := range rows {
+		s, err := m.Score(r.Features)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = Ranked{Row: r, Score: s}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Score > out[j].Score
+	})
+	return out, nil
+}
+
+// PrecisionAtK measures ranking quality on labelled
+// rows: fraction of top-k that are oracle-confirmed.
+func PrecisionAtK(ranked []Ranked, k int) float64 {
+	if k > len(ranked) {
+		k = len(ranked)
+	}
+	if k <= 0 {
+		return 0
+	}
+	hits := 0
+	for _, r := range ranked[:k] {
+		hits += r.Row.Label.Binary()
+	}
+	return float64(hits) / float64(k)
+}
+
+// TestsToFirstConfirmed returns how many candidates must
+// be oracle-tested, in ranked order, to reach the first
+// confirmed row (1-based), or -1 if none. This is the
+// field metric that decides whether ranking ships:
+// ranked vs unranked on live labs.
+func TestsToFirstConfirmed(ranked []Ranked) int {
+	for i, r := range ranked {
+		if r.Row.Label == LabelConfirmed {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+// MeanTestsToFirstKConfirmed averages the position of
+// the first k confirmed rows (testing effort to collect
+// k proofs). Returns -1 if fewer than k exist.
+func MeanTestsToFirstKConfirmed(ranked []Ranked, k int) float64 {
+	sum, found := 0, 0
+	for i, r := range ranked {
+		if r.Row.Label == LabelConfirmed {
+			sum += i + 1
+			found++
+			if found == k {
+				return float64(sum) / float64(k)
+			}
+		}
+	}
+	return -1
+}

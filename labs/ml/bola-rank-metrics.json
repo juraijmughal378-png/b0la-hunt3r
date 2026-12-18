@@ -1,0 +1,42 @@
+{
+  "lightgbm": {
+    "auc": 0.9764,
+    "precision@50": 1.0,
+    "precision@100": 1.0,
+    "precision@500": 1.0,
+    "precision@1000": 1.0,
+    "recall@100": 0.009,
+    "recall@500": 0.0452,
+    "recall@1000": 0.0904
+  },
+  "logreg": {
+    "auc": 0.8554,
+    "precision@50": 1.0,
+    "precision@100": 1.0,
+    "precision@500": 0.998,
+    "precision@1000": 0.97,
+    "recall@100": 0.009,
+    "recall@500": 0.0451,
+    "recall@1000": 0.0876
+  },
+  "heuristic_status_similarity": {
+    "auc": 0.7202,
+    "precision@50": 0.52,
+    "precision@100": 0.48,
+    "precision@500": 0.56,
+    "precision@1000": 0.517,
+    "recall@100": 0.0043,
+    "recall@500": 0.0253,
+    "recall@1000": 0.0467
+  },
+  "random": {
+    "auc": 0.5024,
+    "precision@50": 0.18,
+    "precision@100": 0.16,
+    "precision@500": 0.216,
+    "precision@1000": 0.22,
+    "recall@100": 0.0014,
+    "recall@500": 0.0098,
+    "recall@1000": 0.0199
+  }
+}
