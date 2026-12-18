@@ -307,10 +307,12 @@ func TestCanonicalHashVolatileStripping(t *testing.T) {
 		CanonicalHash(`{"id":"obj-1","created_at":"t2"}`) {
 		t.Fatal("created_at is not volatile; its change must change the hash")
 	}
-	// Case matters: only the listed spellings are stripped.
-	if CanonicalHash(`{"id":"obj-1","Updated_At":"t1"}`) ==
+	// Spelling variants of volatile keys are stripped
+	// too (2026-12-18): a timestamp under Updated_At /
+	// lastModifiedAt must not confirm an alteration.
+	if CanonicalHash(`{"id":"obj-1","Updated_At":"t1"}`) !=
 		CanonicalHash(`{"id":"obj-1","Updated_At":"t2"}`) {
-		t.Fatal("unlisted volatile spelling must not be stripped")
+		t.Fatal("volatile spelling variant must be stripped")
 	}
 }
 
