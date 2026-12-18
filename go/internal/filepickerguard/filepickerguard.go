@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -192,10 +193,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// only its global-qualified shape counts.
 		shadowed := map[string]bool{}
 		for _, name := range pickerNames {
-			realAssign := regexp.MustCompile(
-				`^(?:var|let|const)\s+` + name +
-					`\s*=\s*(?:window|globalThis|self)\s*\.\s*` + name + `\b`)
-			shadowed[name] = shadowedName(code, name, realAssign)
+			shadowed[name] = shadowedName(code, name, shadowResFor(name).realAssign)
 		}
 		for _, m := range pickerRe.FindAllStringSubmatchIndex(code, -1) {
 			name := code[m[4]:m[5]]
@@ -515,25 +513,62 @@ func sortedStatuses(m map[int]bool) []int {
 // shadow. Snippet-level: a parameter shadow suppresses
 // bare uses snippet-wide, preferring a missed quiet
 // signal over a loud false positive.
-func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+type shadowRes struct {
+	realAssign, classFn, catchRe, arrowRe, paramRe, declRe, destRe *regexp.Regexp
+}
+
+var (
+	shadowExactRe  = regexp.MustCompile(`^\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*[,}]`)
+	shadowGlobalRe = regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	shadowCache    sync.Map // name -> *shadowRes
+)
+
+// shadowResFor compiles the per-name shadow patterns
+// once: picker names are a fixed small set, and
+// recompiling seven regexps per snippet per name was
+// the Collect hotspot at 10k-exchange scale
+// (2026-12-18 profile).
+func shadowResFor(name string) *shadowRes {
+	if v, ok := shadowCache.Load(name); ok {
+		return v.(*shadowRes)
+	}
 	q := regexp.QuoteMeta(name)
-	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+	res := &shadowRes{
+		realAssign: regexp.MustCompile(
+			`^(?:var|let|const)\s+` + q +
+				`\s*=\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`),
+		classFn: regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`),
+		catchRe: regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`),
+		arrowRe: regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`),
+		paramRe: regexp.MustCompile(
+			`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
+				`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`),
+		declRe: regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`),
+		destRe: regexp.MustCompile(
+			`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`),
+	}
+	actual, _ := shadowCache.LoadOrStore(name, res)
+	return actual.(*shadowRes)
+}
+
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	if !strings.Contains(code, name) {
+		return false
+	}
+	res := shadowResFor(name)
+	if res.classFn.MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+	if res.catchRe.MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+	if res.arrowRe.MatchString(code) {
 		return true
 	}
-	paramRe := regexp.MustCompile(
-		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
-			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
-	if paramRe.MatchString(code) {
+	if res.paramRe.MatchString(code) {
 		return true
 	}
-	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
-	for _, m := range declRe.FindAllStringIndex(code, -1) {
+	for _, m := range res.declRe.FindAllStringIndex(code, -1) {
 		if realAssign != nil {
 			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
 				rest := strings.TrimSpace(code[m[0]+loc[1]:])
@@ -544,14 +579,10 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		}
 		return true
 	}
-	destRe := regexp.MustCompile(
-		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
-	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
-	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
-	for _, m := range destRe.FindAllStringIndex(code, -1) {
+	for _, m := range res.destRe.FindAllStringIndex(code, -1) {
 		rest := strings.TrimSpace(code[m[1]:])
-		if exactRe.MatchString(code[m[0]:]) {
-			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+		if em := shadowExactRe.FindStringSubmatch(code[m[0]:]); em != nil && em[1] == name {
+			if loc := shadowGlobalRe.FindStringIndex(rest); loc != nil &&
 				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
 				continue
 			}
