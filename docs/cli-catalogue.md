@@ -188,6 +188,10 @@ Usage:
   b0la-hunt3r ping-guard <export.json> [...]
   b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]
   b0la-hunt3r similarity-bench [--iterations N]
+  b0la-hunt3r ml-export [--v2] [--rows N] [--seed S] [--out <dataset.csv>]
+  b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
+  b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]
+  b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```
