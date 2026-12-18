@@ -254,3 +254,81 @@ every function check's admin/as labels, declared
 roles and URL scope are pre-checked as a batch: a
 mislabelled plan refuses whole (exit 2), never
 halfway through.
+
+## Delete-proof hardening (2026-12-18)
+
+Live delete confirmation is still outstanding (Juice
+Shop address DELETE defended again 2026-12-18; crAPI
+community-post DELETE defended 2026-12-17), so the
+judge was hardened against the false-CONFIRMED shapes
+that would make a future live delete untrustworthy:
+
+- **Ambiguous owner post-states never confirm**: 401
+  (owner session expired), 408/429 (throttling), 3xx
+  (login redirect), empty 2xx shell, status 0, and
+  GraphQL `errors[]` without an explicit not-found
+  null are all `INCONCLUSIVE`. These repeat identically
+  on the second clean run, so reproduction cannot
+  rescue them.
+- **Attribution**: state changed but the write itself
+  was answered 4xx/5xx is `INCONCLUSIVE`
+  (unattributed — TTL/background/anti-enumeration
+  cannot be excluded). A 202-accepted write with an
+  unchanged immediate post-state is inconclusive
+  pending settle, and a version/etag-only move after
+  an accepted write is inconclusive, not "refused".
+- **Already-deleted baselines refuse**: a canary that
+  is soft-deleted in the owner pre-state stops the run
+  before any write is sent; plant a fresh canary.
+- **GraphQL delete shape**: HTTP 200 with
+  `{"data":{"node":null}}` (or `data:null` + NOT_FOUND
+  error) is an explicit-gone object — `object_delete`,
+  not mere alteration — and counts as verified-gone
+  cleanup. Generic GraphQL errors stay ambiguous.
+- **Soft-delete envelopes**: `deleted_at`/`is_deleted`/
+  `status:"soft_deleted"` are recognised under
+  `data`/`result`/`object`/`item`/`record` wrappers and
+  in string/number boolean spellings; epoch-0 and
+  zero-time `deleted_at` are not deletions, and a
+  nested child's `deleted_at` does not mark the
+  canary object deleted.
+- **Read side-effects**: view/read counters and
+  last-accessed timestamps are volatile — the owner's
+  own pre/post reads bump them, so they never confirm.
+- **Settle polling**: `stateverify.Input.PostReads`
+  (cap 5, `SettleDelay` between reads) re-reads the
+  post-state for async deletes/replica lag; flapping
+  state is inconclusive.
+- **Strict cleanup**: restore counts as verified only
+  when the final owner read is identical to pre-state
+  (marker present, not soft-deleted, canonical hash
+  equal). Marker-present-but-altered is a cleanup
+  failure, reported loudly.
+
+GraphQL multi-path planning is `b0la-hunt3r gql-paths
+<export.json> [...]` (CLI 186): every recorded path to
+an object (direct field, `node`/`nodes` refetch,
+mutations, delete-like mutations) ordered by
+forgettability, each with its safety class and proof
+requirement, plus one aliased read query for the read
+paths. Planning only — no traffic, mutations never
+rendered into the read query.
+
+Review pass (same day) tightened three more shapes:
+write/restore URLs must address the canary object the
+read URL proves (same host, equal or parent/child
+path, or a GraphQL body naming the object ID) and
+every leg is scope-checked before any traffic;
+DELETE access-loss post-states (400/403/405/409) are
+inconclusive — only 404/410, explicit GraphQL null
+and soft-delete confirm a delete; and a write
+answered 3xx or with GraphQL `errors[]` /
+`{"success":false}` is a refusal shape, so a changed
+state after it is unattributed, never a finding.
+
+Cleanup note: hash-identical cleanup proves the
+owner-visible content is restored. An ACL-only change
+(sharing list altered, content identical) is not
+visible in the owner read and is therefore not
+claimed either way; check sharing state through its
+own endpoint when the target has one.
