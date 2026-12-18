@@ -116,6 +116,12 @@ func NewEngine(opts Options) *Engine {
 		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
 	}
 	clone := *client
+	if clone.Timeout == 0 {
+		// A hung lab target must not hang the audit:
+		// transport failure is an honest inconclusive,
+		// an infinite wait is not.
+		clone.Timeout = 30 * time.Second
+	}
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}

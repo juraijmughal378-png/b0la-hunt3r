@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -119,5 +120,16 @@ func TestHardeningMethodSpellings(t *testing.T) {
 		if NonDestructive(m) {
 			t.Errorf("NonDestructive(%q) = true, want false", m)
 		}
+	}
+}
+
+func TestEngineDefaultTimeout(t *testing.T) {
+	e := NewEngine(Options{})
+	if e.client.Timeout != 30*time.Second {
+		t.Fatalf("timeout = %v, want 30s", e.client.Timeout)
+	}
+	custom := NewEngine(Options{Client: &http.Client{Timeout: 5 * time.Second}})
+	if custom.client.Timeout != 5*time.Second {
+		t.Fatalf("custom timeout overwritten: %v", custom.client.Timeout)
 	}
 }
