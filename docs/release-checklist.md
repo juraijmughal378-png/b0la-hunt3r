@@ -46,7 +46,11 @@ decision are the remaining v1.0 blockers.
       re-confirmed the same day on the fresh lab DB.
 - [ ] Live GraphQL confirmation (Relay global-ID
       support is fixture/unit verified only; no live
-      GraphQL lab proof).
+      GraphQL lab proof). `gql-paths` multi-path
+      planning shipped 2026-12-18 (CLI 186, planning
+      only); delete judging hardened the same day
+      (ambiguous post-states/attribution/GraphQL-null),
+      live delete still defended 2026-12-18.
 
 Live claims may cover exactly the confirmed proofs
 above (read, write, BFLA), labelled as local-lab
@@ -67,6 +71,12 @@ may be claimed live until its own proof exists.
       weighted; corpus precision is not field
       precision). Record:
       `labs/verification/similarity-bench-2026-12-16.md`.
+- [x] Benchmark preparation (2026-12-18): protocol
+      frozen into `docs/autorize-benchmark-protocol.md`;
+      `bench-manifest` (CLI 187) validates/seals the
+      case manifest (unlabelled/duplicate/one-sided
+      refused, seal hash) and scores external labels.
+      Preparation only, no result.
 - [ ] Live crAPI/Juice benchmark against Autorize
       itself (the named comparator) on the same seeded
       cases — not run, no Burp in this environment.
@@ -105,7 +115,7 @@ may be claimed live until its own proof exists.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (183 named
+- [x] README quickstart, CLI catalogue (187 named
       subcommands), architecture and usage docs.
 - [x] Runnable 5-minute demo script
       (`docs/demo-script.md`, updated 2026-12-16 to

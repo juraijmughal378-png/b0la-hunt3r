@@ -1,0 +1,129 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mlrank"
+)
+
+// cmdMLExport is the 184th CLI command: export the ML
+// ranking dataset (internal/mlrank). Synthetic mode
+// (default) generates labelled structural-feature rows
+// for Kaggle training; --export mode extracts structural
+// features from a recorded export instead. Features are
+// structural only — no tokens, values, URLs or emails —
+// so the CSV is safe to publish. The model trained on
+// this data only ranks candidates; the deterministic
+// oracle still confirms every finding.
+//
+// Exit 0 on success, 2 on usage errors.
+func cmdMLExport(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r ml-export [--rows N] [--seed S] " +
+		"[--v2] [--out <dataset.csv>] [--export <export.json> --owner <label> --other <label>]"
+	rows, seed := 20000, int64(20261217)
+	out, exportPath, owner, other := "", "", "", ""
+	v2 := false
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--v2" {
+			v2 = true
+			continue
+		}
+		name, value, hasEq := strings.Cut(arg, "=")
+		if !hasEq {
+			if i+1 >= len(argv) {
+				fmt.Fprintf(stderr, "ERROR: %s needs a value\n", name)
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			i++
+			value = argv[i]
+		}
+		switch name {
+		case "--rows":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 1 || n > 1000000 {
+				fmt.Fprintln(stderr, "ERROR: --rows must be 1..1000000")
+				return 2
+			}
+			rows = n
+		case "--seed":
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				fmt.Fprintln(stderr, "ERROR: --seed must be an integer")
+				return 2
+			}
+			seed = n
+		case "--out":
+			out = value
+		case "--export":
+			exportPath = value
+		case "--owner":
+			owner = value
+		case "--other":
+			other = value
+		default:
+			// Name no operator text: a mistyped flag can
+			// carry a secret value, and errors get logged.
+			fmt.Fprintln(stderr, "ERROR: unknown argument")
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+	}
+
+	var data []mlrank.Row
+	if exportPath != "" {
+		if owner == "" || other == "" {
+			fmt.Fprintln(stderr,
+				"ERROR: --export needs --owner and --other")
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		raw, err := os.ReadFile(exportPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: read export: %v\n", err)
+			return 2
+		}
+		ex, err := mlrank.ParseExport(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		data, err = mlrank.Extract(ex, owner, other)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+	} else {
+		if v2 {
+			data = mlrank.GenerateV2(seed, rows)
+		} else {
+			data = mlrank.Generate(seed, rows)
+		}
+	}
+
+	w := stdout
+	if out != "" {
+		f, err := os.Create(out)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: create out: %v\n", err)
+			return 2
+		}
+		defer f.Close()
+		w = f
+	}
+	if err := mlrank.WriteCSV(w, data); err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	if out != "" {
+		s := mlrank.Summarise(data)
+		fmt.Fprintf(stdout, "ml-export: %d rows (%d confirmed) -> %s\n",
+			s.Rows, s.Positives, out)
+	}
+	return 0
+}

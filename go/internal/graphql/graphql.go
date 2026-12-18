@@ -130,7 +130,7 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s: Relay global ID(s) of type(s) %s served to %s — inventory of the global-ID surface; probe cross-identity before trusting the resolver's ownership check",
 			subject, strings.Join(e.GlobalIDTypes, ", "), strings.Join(e.ServedTo, ", "))
 	case VerdictCrossIDServed:
-		return fmt.Sprintf("%s: %d object-ID value(s) served to multiple identities (%s) — shared/public objects look identical, so this is a Week 3/4 probe target, not a finding; fix if confirmed: enforce ownership inside the resolver/data layer for every root field, not only the REST handler",
+		return fmt.Sprintf("%s: %d object-ID value(s) served to multiple identities (%s) — shared/public objects look identical, so this is a Week 3/4 probe target, not a finding; fix if confirmed: enforce ownership inside the resolver/data layer for every root field (tenant+subject in the lookup predicate, soft-deleted/draft rows filtered), not only the REST handler",
 			subject, e.CrossIDValues, strings.Join(e.ServedTo, ", "))
 	case VerdictIntrospectionServed:
 		return fmt.Sprintf("%s: schema introspection answered with data for %s — disable introspection outside development or gate it behind an admin role",
