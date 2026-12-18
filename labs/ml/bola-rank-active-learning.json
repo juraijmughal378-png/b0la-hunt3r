@@ -1,0 +1,465 @@
+{
+  "learning_curve": [
+    {
+      "n": 1000,
+      "auc": 0.9526,
+      "p@1000": 1.0
+    },
+    {
+      "n": 3000,
+      "auc": 0.968,
+      "p@1000": 1.0
+    },
+    {
+      "n": 10000,
+      "auc": 0.9759,
+      "p@1000": 1.0
+    },
+    {
+      "n": 30000,
+      "auc": 0.9801,
+      "p@1000": 1.0
+    },
+    {
+      "n": 100000,
+      "auc": 0.9818,
+      "p@1000": 1.0
+    },
+    {
+      "n": 200000,
+      "auc": 0.9823,
+      "p@1000": 1.0
+    }
+  ],
+  "bootstrap_train_auc": {
+    "mean": 0.9819,
+    "std": 0.0001,
+    "min": 0.9818
+  },
+  "active_uncertainty": [
+    {
+      "round": 0,
+      "labelled": 700,
+      "auc": 0.929,
+      "p@1000": 1.0,
+      "positives_found": 97
+    },
+    {
+      "round": 1,
+      "labelled": 900,
+      "auc": 0.9485,
+      "p@1000": 1.0,
+      "positives_found": 97
+    },
+    {
+      "round": 2,
+      "labelled": 1100,
+      "auc": 0.9503,
+      "p@1000": 1.0,
+      "positives_found": 104
+    },
+    {
+      "round": 3,
+      "labelled": 1300,
+      "auc": 0.9589,
+      "p@1000": 1.0,
+      "positives_found": 92
+    },
+    {
+      "round": 4,
+      "labelled": 1500,
+      "auc": 0.9635,
+      "p@1000": 1.0,
+      "positives_found": 102
+    },
+    {
+      "round": 5,
+      "labelled": 1700,
+      "auc": 0.965,
+      "p@1000": 1.0,
+      "positives_found": 83
+    },
+    {
+      "round": 6,
+      "labelled": 1900,
+      "auc": 0.9677,
+      "p@1000": 1.0,
+      "positives_found": 96
+    },
+    {
+      "round": 7,
+      "labelled": 2100,
+      "auc": 0.9663,
+      "p@1000": 1.0,
+      "positives_found": 81
+    },
+    {
+      "round": 8,
+      "labelled": 2300,
+      "auc": 0.9679,
+      "p@1000": 1.0,
+      "positives_found": 92
+    },
+    {
+      "round": 9,
+      "labelled": 2500,
+      "auc": 0.9671,
+      "p@1000": 1.0,
+      "positives_found": 94
+    },
+    {
+      "round": 10,
+      "labelled": 2700,
+      "auc": 0.9687,
+      "p@1000": 1.0,
+      "positives_found": 101
+    },
+    {
+      "round": 11,
+      "labelled": 2900,
+      "auc": 0.969,
+      "p@1000": 1.0,
+      "positives_found": 111
+    },
+    {
+      "round": 12,
+      "labelled": 3100,
+      "auc": 0.9714,
+      "p@1000": 1.0,
+      "positives_found": 98
+    },
+    {
+      "round": 13,
+      "labelled": 3300,
+      "auc": 0.9697,
+      "p@1000": 1.0,
+      "positives_found": 84
+    },
+    {
+      "round": 14,
+      "labelled": 3500,
+      "auc": 0.9725,
+      "p@1000": 1.0,
+      "positives_found": 105
+    },
+    {
+      "round": 15,
+      "labelled": 3700,
+      "auc": 0.972,
+      "p@1000": 1.0,
+      "positives_found": 109
+    },
+    {
+      "round": 16,
+      "labelled": 3900,
+      "auc": 0.9725,
+      "p@1000": 1.0,
+      "positives_found": 98
+    },
+    {
+      "round": 17,
+      "labelled": 4100,
+      "auc": 0.9725,
+      "p@1000": 1.0,
+      "positives_found": 93
+    },
+    {
+      "round": 18,
+      "labelled": 4300,
+      "auc": 0.9716,
+      "p@1000": 1.0,
+      "positives_found": 104
+    },
+    {
+      "round": 19,
+      "labelled": 4500,
+      "auc": 0.9724,
+      "p@1000": 1.0,
+      "positives_found": 98
+    }
+  ],
+  "active_random": [
+    {
+      "round": 0,
+      "labelled": 700,
+      "auc": 0.9113,
+      "p@1000": 1.0,
+      "positives_found": 50
+    },
+    {
+      "round": 1,
+      "labelled": 900,
+      "auc": 0.9353,
+      "p@1000": 1.0,
+      "positives_found": 30
+    },
+    {
+      "round": 2,
+      "labelled": 1100,
+      "auc": 0.9472,
+      "p@1000": 1.0,
+      "positives_found": 44
+    },
+    {
+      "round": 3,
+      "labelled": 1300,
+      "auc": 0.9519,
+      "p@1000": 1.0,
+      "positives_found": 47
+    },
+    {
+      "round": 4,
+      "labelled": 1500,
+      "auc": 0.9576,
+      "p@1000": 1.0,
+      "positives_found": 40
+    },
+    {
+      "round": 5,
+      "labelled": 1700,
+      "auc": 0.9575,
+      "p@1000": 1.0,
+      "positives_found": 41
+    },
+    {
+      "round": 6,
+      "labelled": 1900,
+      "auc": 0.959,
+      "p@1000": 1.0,
+      "positives_found": 51
+    },
+    {
+      "round": 7,
+      "labelled": 2100,
+      "auc": 0.9619,
+      "p@1000": 1.0,
+      "positives_found": 34
+    },
+    {
+      "round": 8,
+      "labelled": 2300,
+      "auc": 0.9638,
+      "p@1000": 1.0,
+      "positives_found": 34
+    },
+    {
+      "round": 9,
+      "labelled": 2500,
+      "auc": 0.9645,
+      "p@1000": 1.0,
+      "positives_found": 36
+    },
+    {
+      "round": 10,
+      "labelled": 2700,
+      "auc": 0.9657,
+      "p@1000": 1.0,
+      "positives_found": 37
+    },
+    {
+      "round": 11,
+      "labelled": 2900,
+      "auc": 0.9655,
+      "p@1000": 1.0,
+      "positives_found": 41
+    },
+    {
+      "round": 12,
+      "labelled": 3100,
+      "auc": 0.9662,
+      "p@1000": 1.0,
+      "positives_found": 46
+    },
+    {
+      "round": 13,
+      "labelled": 3300,
+      "auc": 0.9678,
+      "p@1000": 1.0,
+      "positives_found": 41
+    },
+    {
+      "round": 14,
+      "labelled": 3500,
+      "auc": 0.9681,
+      "p@1000": 1.0,
+      "positives_found": 53
+    },
+    {
+      "round": 15,
+      "labelled": 3700,
+      "auc": 0.9693,
+      "p@1000": 1.0,
+      "positives_found": 41
+    },
+    {
+      "round": 16,
+      "labelled": 3900,
+      "auc": 0.9702,
+      "p@1000": 1.0,
+      "positives_found": 37
+    },
+    {
+      "round": 17,
+      "labelled": 4100,
+      "auc": 0.9704,
+      "p@1000": 1.0,
+      "positives_found": 55
+    },
+    {
+      "round": 18,
+      "labelled": 4300,
+      "auc": 0.9712,
+      "p@1000": 1.0,
+      "positives_found": 47
+    },
+    {
+      "round": 19,
+      "labelled": 4500,
+      "auc": 0.9718,
+      "p@1000": 1.0,
+      "positives_found": 44
+    }
+  ],
+  "active_top_score": [
+    {
+      "round": 0,
+      "labelled": 700,
+      "auc": 0.9231,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 1,
+      "labelled": 900,
+      "auc": 0.9207,
+      "p@1000": 0.998,
+      "positives_found": 200
+    },
+    {
+      "round": 2,
+      "labelled": 1100,
+      "auc": 0.9224,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 3,
+      "labelled": 1300,
+      "auc": 0.9243,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 4,
+      "labelled": 1500,
+      "auc": 0.927,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 5,
+      "labelled": 1700,
+      "auc": 0.9222,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 6,
+      "labelled": 1900,
+      "auc": 0.921,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 7,
+      "labelled": 2100,
+      "auc": 0.9163,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 8,
+      "labelled": 2300,
+      "auc": 0.9214,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 9,
+      "labelled": 2500,
+      "auc": 0.9188,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 10,
+      "labelled": 2700,
+      "auc": 0.9189,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 11,
+      "labelled": 2900,
+      "auc": 0.9244,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 12,
+      "labelled": 3100,
+      "auc": 0.9203,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 13,
+      "labelled": 3300,
+      "auc": 0.919,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 14,
+      "labelled": 3500,
+      "auc": 0.9185,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 15,
+      "labelled": 3700,
+      "auc": 0.9212,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 16,
+      "labelled": 3900,
+      "auc": 0.9191,
+      "p@1000": 0.998,
+      "positives_found": 200
+    },
+    {
+      "round": 17,
+      "labelled": 4100,
+      "auc": 0.9192,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 18,
+      "labelled": 4300,
+      "auc": 0.918,
+      "p@1000": 1.0,
+      "positives_found": 200
+    },
+    {
+      "round": 19,
+      "labelled": 4500,
+      "auc": 0.9164,
+      "p@1000": 1.0,
+      "positives_found": 200
+    }
+  ]
+}

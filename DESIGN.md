@@ -3052,3 +3052,59 @@ Autorize, not field numbers). The labplan crAPI
 community recipe now points at the live-verified
 /community/api/v2/community/posts path and carries the
 shared-by-design warning.
+
+Daily build 2026-12-18 (Week 3; live delete, GraphQL
+and Autorize-benchmark gaps): delete judging hardened
+in `oracle.JudgeWrite`/`stateverify` — ambiguous owner
+post-states (401/408/429/3xx/empty-2xx/status-0,
+GraphQL errors without explicit not-found null) are
+INCONCLUSIVE because they repeat on the second clean
+run; state change with the write answered 4xx/5xx is
+unattributed INCONCLUSIVE; 202-unchanged and
+version/etag-only moves are inconclusive; an
+already-soft-deleted baseline refuses before any
+write; GraphQL `data:{field:null}` is explicit-gone
+(object_delete, verified-gone cleanup); soft-delete
+recognised under data/result/object/item/record
+envelopes with type-strict spellings; view/read
+counters volatile; settle polling
+(`PostReads`/`SettleDelay`, CLI `--post-reads/
+--settle-ms`) with flapping = inconclusive; cleanup
+verified only on pre-state-identical final read.
+New `internal/gqlpaths` + CLI 186 `gql-paths`:
+multi-path GraphQL probe plan from recordings
+(direct/node/mutation/delete-like, safety class +
+proof requirement per path, aliased read query,
+coverage/partial-fix naming; planning only).
+New `internal/benchmanifest` + CLI 187
+`bench-manifest`: sealed Week 6 case manifest
+validation (unlabelled/duplicate/one-sided refused),
+seal hash, external-label scoring (Autorize
+Bypassed!/enforced/enforced?? normalised,
+indeterminate its own bucket, missing vulnerable =
+FN); protocol frozen into
+`docs/autorize-benchmark-protocol.md`. Preparation
+only — real Autorize not run. Live: Juice Shop
+restored, identities re-provisioned (`--juice-only`,
+admin block preserved), address DELETE defended
+again (NOT_CONFIRMED, settle polling included);
+live delete/GraphQL/Autorize proofs still
+outstanding, stated plainly.
+Continuation waves same day: independent-review fixes
+(target binding + scope pre-check before traffic,
+DELETE access-loss whitelist, write-attribution
+refusal shapes, ConfirmTwice identity/class/marker
+binding, spelling-insensitive volatile keys,
+impersonation-header refusal, gqlpaths
+mutation-authoritative planning + segment type
+filter, benchmanifest full-field seal + strata
+completeness + strict parse), marker JSON-path
+binding, partial-206 guards, replay 30s default
+timeout, input size caps, `gql-paths --tested`
+coverage output, and a profile-driven speed fix
+(Collect10k 14.0s→9.0s: shadow-regexp cache +
+name-presence early exit, semantics unchanged).
+Live re-proofs after a Juice restart/reseed: write
+BOLA and BFLA CONFIRMED again with hash-identical
+cleanup, DELETE defended again; evidence pack and
+client report verified marker-free.
