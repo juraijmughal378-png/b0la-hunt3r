@@ -133,6 +133,24 @@ def provision_juice(state: dict) -> int:
         lines.append(f"- label: {label}")
         lines.append("  auth_headers:")
         lines.append(f"    Authorization: Bearer {juice_tokens[label]}")
+    # Preserve extra identity blocks already in the file
+    # (e.g. the seeded admin added 2026-12-17 for BFLA
+    # proof): refreshing alice/bob must not silently
+    # drop them. Blocks are copied verbatim, never printed.
+    if JUICE_IDENTITIES_PATH.exists():
+        block = []
+        keep = False
+        for line in JUICE_IDENTITIES_PATH.read_text(encoding="utf-8").splitlines():
+            if line.startswith("- label:"):
+                if keep and block:
+                    lines.extend(block)
+                label = line.split(":", 1)[1].strip()
+                keep = label not in ("alice", "bob")
+                block = [line] if keep else []
+            elif keep:
+                block.append(line)
+        if keep and block:
+            lines.extend(block)
     JUICE_IDENTITIES_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"wrote {JUICE_IDENTITIES_PATH}")
     return 0
@@ -144,6 +162,8 @@ def save_state(state: dict) -> None:
 
 def main() -> int:
     state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    if "--juice-only" in sys.argv[1:]:
+        return provision_juice(state)
     tokens: dict[str, str] = {}
     numbers = {"alice": "03001234567", "bob": "03001234568"}
     for label, email in EMAILS.items():
