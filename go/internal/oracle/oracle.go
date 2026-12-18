@@ -308,6 +308,19 @@ func isRefusal4xx(status int) bool {
 func ConfirmTwice(first, second Decision) Decision {
 	out := first
 	switch {
+	case first.Verdict == Confirmed && second.Verdict == Confirmed &&
+		(first.OwnerLabel != second.OwnerLabel ||
+			first.AccessedAs != second.AccessedAs ||
+			(first.Class != "" && second.Class != "" && first.Class != second.Class) ||
+			(first.MarkerHash != "" && second.MarkerHash != "" && first.MarkerHash != second.MarkerHash)):
+		// Two different findings do not reproduce each
+		// other: a delete + an alter, or different
+		// identities/markers, is not a second clean run.
+		out.Verdict = Inconclusive
+		out.Rule = RuleUnproven2xx
+		out.Reportable = false
+		out.Reproductions = 1
+		out.Reason = "confirmed twice but not the same finding (owner/accessed-as/class/marker differ); not reportable"
 	case first.Verdict == Confirmed && second.Verdict == Confirmed:
 		out.Reportable = true
 		out.Reproductions = 2

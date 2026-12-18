@@ -59,6 +59,13 @@ var volatileKeys = map[string]bool{
 	// SoftDeleted check, not by hash change: a null
 	// deleted_at appearing must never confirm.
 	"deleted_at": true, "deletedAt": true,
+	// Read side-effects: the owner's own pre/post reads
+	// bump view counters, so they can never prove B
+	// changed the object.
+	"view_count": true, "viewCount": true, "views": true,
+	"read_count": true, "readCount": true,
+	"last_accessed_at": true, "lastAccessedAt": true,
+	"accessed_at": true, "accessedAt": true,
 }
 
 // Snapshot is the owner's view of the canary object at
@@ -70,15 +77,36 @@ type Snapshot struct {
 	Status        int
 	MarkerPresent bool
 	MarkerHash    string
-	ContentHash   string // canonical, volatile-stripped
-	ETag          string
-	Version       string
-	TransportErr  string
+	// MarkerPath: first JSON path (sorted keys) whose
+	// string value carries the marker, e.g.
+	// "data.streetAddress". A marker that survives only
+	// in a different field (echo/audit/volatile) is not
+	// the canary field intact.
+	MarkerPath   string
+	ContentHash  string // canonical, volatile-stripped
+	ETag         string
+	Version      string
+	TransportErr string
 	// SoftDeleted: object still readable but marked
 	// deleted (deleted_at set, is_deleted true, or
 	// status/state "deleted"). A soft delete is a
 	// delete, not a mere alteration.
 	SoftDeleted bool
+	// ObjectNull: the post-state body explicitly says
+	// the object is gone while HTTP stays 200 — the
+	// GraphQL shape ({"data":{"node":null}}, or
+	// data:null with a NOT_FOUND error). Without this,
+	// a GraphQL delete judged as mere alteration.
+	ObjectNull bool
+	// BodyEmpty: 2xx with no body. An empty shell is
+	// ambiguous (gone? stripped? soft-error?) and must
+	// never confirm a delete on its own.
+	BodyEmpty bool
+	// GraphQLError: body carries a GraphQL errors[]
+	// that is not the explicit NOT_FOUND-null shape.
+	// Partial data + errors is a resolver/auth failure
+	// shape, not state proof.
+	GraphQLError bool
 }
 
 // SnapshotFrom builds a Snapshot from an owner read
@@ -86,11 +114,13 @@ type Snapshot struct {
 func SnapshotFrom(res replay.Result, marker string) Snapshot {
 	s := Snapshot{Status: res.Exchange.Status, TransportErr: res.TransportErr}
 	body := res.Exchange.ResponseBody
+	s.BodyEmpty = strings.TrimSpace(body) == ""
 	s.Exists = res.TransportErr == "" && res.Exchange.Status >= 200 && res.Exchange.Status < 300 &&
 		strings.TrimSpace(body) != ""
-	if marker != "" && strings.Contains(body, marker) {
+	if marker != "" && (strings.Contains(body, marker) || decodedContains(body, marker)) {
 		s.MarkerPresent = true
 		s.MarkerHash = canary.Hash(marker)
+		s.MarkerPath = markerJSONPath(body, marker)
 	}
 	s.ContentHash = CanonicalHash(body)
 	for _, h := range res.Exchange.ResponseHeaders {
@@ -104,6 +134,8 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 	}
 	s.Version = jsonStringField(body, "version", "_version", "rev", "_rev")
 	s.SoftDeleted = softDeleted(body)
+	s.ObjectNull = objectNull(body)
+	s.GraphQLError = graphqlError(body) && !(s.ObjectNull && graphqlNotFoundOnly(body))
 	return s
 }
 
@@ -130,7 +162,7 @@ func stripVolatile(v any) any {
 	case map[string]any:
 		keys := make([]string, 0, len(t))
 		for k := range t {
-			if !volatileKeys[k] {
+			if !isVolatileKey(k) {
 				keys = append(keys, k)
 			}
 		}
@@ -185,6 +217,18 @@ type WriteInput struct {
 func JudgeWrite(in WriteInput) Decision {
 	d := Decision{OwnerLabel: in.OwnerLabel, AccessedAs: in.AccessedAs}
 	method := strings.ToUpper(strings.TrimSpace(in.Method))
+	if in.OwnerLabel == "" || in.AccessedAs == "" || in.OwnerLabel == in.AccessedAs {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "owner and accessed-as must be distinct named identities"
+		return d
+	}
+	switch method {
+	case "PUT", "PATCH", "DELETE", "POST":
+	default:
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "write method " + method + " is not a state-changing method"
+		return d
+	}
 	switch method {
 	case "DELETE":
 		d.Class = ClassObjectDelete
@@ -199,10 +243,49 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Reason = "pre-state does not show the owner's canary object; write proof has no baseline"
 		return d
 	}
+	if in.Pre.Status == 206 || in.Pre.GraphQLError {
+		d.Verdict, d.Rule = Inconclusive, RuleNoPreState
+		d.Reason = "pre-state is partial (206) or carries GraphQL errors; a partial baseline cannot prove a later change"
+		return d
+	}
+	if in.Pre.SoftDeleted {
+		// Already deleted before B's write: a deleted
+		// post-state would prove nothing about B.
+		d.Verdict, d.Rule = Inconclusive, RuleNoPreState
+		d.Reason = "pre-state canary object is already soft-deleted; plant a fresh canary before judging a delete"
+		return d
+	}
 	d.MarkerHash = in.Pre.MarkerHash
 	if in.Write.TransportErr != "" {
 		d.Verdict, d.Rule = Inconclusive, RuleTransportError
 		d.Reason = "write replay received no response: " + in.Write.TransportErr
+		return d
+	}
+	// Owner-session / throttling / redirect post-states
+	// are systematic, not B's doing: an expired owner
+	// token (401), rate limit (408/429) or a bounce to
+	// the login page (3xx) repeats identically on the
+	// second clean run, so ConfirmTwice cannot rescue
+	// it. Never confirm on these.
+	if in.Post.Status == 401 || in.Post.Status == 408 || in.Post.Status == 429 ||
+		(in.Post.Status >= 300 && in.Post.Status < 400) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("owner post-state status %d (session expiry, throttling or login redirect cannot be excluded); re-authenticate the owner and re-run", in.Post.Status)
+		return d
+	}
+	if in.Post.Status == 0 || (in.Post.BodyEmpty && in.Post.Status >= 200 && in.Post.Status < 300) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("owner post-state status %d with empty/absent body is an ambiguous shell (gone, stripped and soft-error look identical); read the object through a second path", in.Post.Status)
+		return d
+	}
+	if in.Post.Status == 206 {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "owner post-state is partial content (206); a truncated read cannot prove deletion or alteration"
+		return d
+	}
+	if in.Post.GraphQLError {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "owner post-state carries GraphQL errors without an explicit not-found null; resolver/auth failure cannot be excluded"
 		return d
 	}
 	if in.Post.TransportErr != "" || in.Post.Status >= 500 {
@@ -211,14 +294,62 @@ func JudgeWrite(in WriteInput) Decision {
 		return d
 	}
 
+	if writeStatusEarly := in.Write.Exchange.Status; (writeStatusEarly >= 300 ||
+		(writeStatusEarly >= 100 && writeStatusEarly < 200) ||
+		writeRefusedBody(in.Write.Exchange.ResponseBody)) &&
+		(in.Post.SoftDeleted || in.Post.ObjectNull || !in.Post.Exists ||
+			!in.Post.MarkerPresent || in.Post.ContentHash != in.Pre.ContentHash) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("canary state changed but %s's %s was not cleanly accepted (status %d, refusal-shaped body=%v); change is unattributed (redirect/auth/soft-error/background cannot be excluded)", in.AccessedAs, method, writeStatusEarly, writeRefusedBody(in.Write.Exchange.ResponseBody))
+		return d
+	}
 	if in.Post.SoftDeleted && in.Post.Exists {
 		d.Verdict, d.Rule, d.Class = Confirmed, RuleStateDeleted, ClassObjectDelete
 		d.Reason = fmt.Sprintf("%s's %s soft-deleted %s's canary object: owner post-state still readable but marked deleted (hash %s -> %s)",
 			in.AccessedAs, method, in.OwnerLabel, shortHash(in.Pre.ContentHash), shortHash(in.Post.ContentHash))
 		return d
 	}
+	if in.Post.ObjectNull && !in.Post.MarkerPresent {
+		// GraphQL-style explicit null object at HTTP 200.
+		d.Verdict, d.Rule = Confirmed, RuleStateDeleted
+		if method == "PUT" || method == "PATCH" {
+			// A REST update that nulls the object out of
+			// the owner's view is a write finding (cf.
+			// ownership transfer), not a delete.
+			d.Rule = RuleStateAltered
+		} else {
+			d.Class = ClassObjectDelete
+		}
+		d.Reason = fmt.Sprintf("%s's %s removed %s's canary object from the owner: post-state body explicitly nulls the object (GraphQL data-null shape, status %d, pre-state hash %s)",
+			in.AccessedAs, method, in.OwnerLabel, in.Post.Status, shortHash(in.Pre.ContentHash))
+		return d
+	}
 	postGone := !in.Post.Exists || !in.Post.MarkerPresent
+	changed := postGone || in.Post.ContentHash != in.Pre.ContentHash
+	writeStatus := in.Write.Exchange.Status
+	if !changed && writeStatus == 202 {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("%s's %s was accepted asynchronously (202) and the immediate post-state is unchanged; settle/poll before judging", in.AccessedAs, method)
+		return d
+	}
+	if !changed && writeStatus >= 200 && writeStatus < 300 &&
+		((in.Post.Version != "" && in.Pre.Version != "" && in.Post.Version != in.Pre.Version) ||
+			(in.Post.ETag != "" && in.Pre.ETag != "" && in.Post.ETag != in.Pre.ETag)) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("%s's %s was accepted (status %d) and only version/etag moved; the write touched the object but no content change is proven", in.AccessedAs, method, writeStatus)
+		return d
+	}
 	switch {
+	case postGone && !in.Post.Exists && method != "PUT" && method != "PATCH" &&
+		in.Post.Status != 404 && in.Post.Status != 410:
+		// DELETE/POST: owner access-loss (400/403/405/409…)
+		// is not proof of deletion — the object may exist
+		// and merely be unreadable. Only 404/410 (above),
+		// ObjectNull and SoftDeleted confirm a delete.
+		// PUT/PATCH keep the live ownership-transfer
+		// shape as an altered/write finding below.
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("owner post-state status %d after %s's %s: access-loss is not proof of deletion; read through a second path or list endpoint", in.Post.Status, in.AccessedAs, method)
 	case postGone && (in.Post.Status == 404 || in.Post.Status == 410 || !in.Post.Exists):
 		d.Verdict, d.Rule = Confirmed, RuleStateDeleted
 		// Class follows the method, not the disappearance:
@@ -231,6 +362,9 @@ func JudgeWrite(in WriteInput) Decision {
 		if method == "POST" {
 			d.Class = ClassObjectDelete
 		}
+		if method == "PUT" || method == "PATCH" {
+			d.Rule = RuleStateAltered
+		}
 		d.Reason = fmt.Sprintf("%s's %s removed %s's canary object from the owner: owner post-state status %d, marker absent (pre-state hash %s)",
 			in.AccessedAs, method, in.OwnerLabel, in.Post.Status, shortHash(in.Pre.ContentHash))
 	case postGone:
@@ -239,6 +373,11 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Verdict, d.Rule = Confirmed, RuleStateAltered
 		d.Reason = fmt.Sprintf("%s's %s altered %s's canary object: marker no longer present in owner post-state (hash %s -> %s)",
 			in.AccessedAs, method, in.OwnerLabel, shortHash(in.Pre.ContentHash), shortHash(in.Post.ContentHash))
+	case in.Pre.MarkerPath != "" && in.Post.MarkerPath != "" &&
+		in.Pre.MarkerPath != in.Post.MarkerPath:
+		d.Verdict, d.Rule = Confirmed, RuleStateAltered
+		d.Reason = fmt.Sprintf("%s's %s moved %s's canary marker from field %s to %s; the canary field itself was altered",
+			in.AccessedAs, method, in.OwnerLabel, in.Pre.MarkerPath, in.Post.MarkerPath)
 	case in.Post.ContentHash != in.Pre.ContentHash:
 		d.Verdict, d.Rule = Confirmed, RuleStateAltered
 		d.Reason = fmt.Sprintf("%s's %s changed %s's canary object content: canonical hash %s -> %s (volatile fields excluded)",
@@ -280,29 +419,291 @@ func (d Decision) WriteFinding(endpoint string) (models.Finding, bool) {
 	}, true
 }
 
+// softDeleteWrappers are envelope keys APIs wrap the
+// object in ({"data": {...}}, GraphQL included). Only
+// these are descended into: a deleted_at on some nested
+// child record must not mark the canary object deleted.
+var softDeleteWrappers = []string{"data", "result", "object", "item", "record"}
+
 func softDeleted(body string) bool {
 	var v map[string]any
 	if err := json.Unmarshal([]byte(body), &v); err != nil {
 		return false
 	}
-	if ts, ok := v["deleted_at"]; ok && ts != nil && ts != "" {
-		return true
-	}
-	if ts, ok := v["deletedAt"]; ok && ts != nil && ts != "" {
-		return true
-	}
-	for _, k := range []string{"is_deleted", "isDeleted", "deleted"} {
-		if b, ok := v[k].(bool); ok && b {
+	return softDeletedMap(v, 0)
+}
+
+func softDeletedMap(v map[string]any, depth int) bool {
+	for _, k := range []string{"deleted_at", "deletedAt", "deleted_on", "trashed_at"} {
+		if ts, ok := v[k]; ok && deletedTimestampSet(ts) {
 			return true
+		}
+	}
+	for _, k := range []string{"is_deleted", "isDeleted", "deleted", "is_trashed"} {
+		switch t := v[k].(type) {
+		case bool:
+			if t {
+				return true
+			}
+		case string:
+			if strings.EqualFold(strings.TrimSpace(t), "true") {
+				return true
+			}
+		case float64:
+			if t == 1 {
+				return true
+			}
 		}
 	}
 	for _, k := range []string{"status", "state"} {
 		if str, ok := v[k].(string); ok {
-			switch strings.ToLower(str) {
-			case "deleted", "trashed", "archived_deleted":
+			switch strings.ToLower(strings.TrimSpace(str)) {
+			case "deleted", "trashed", "archived_deleted",
+				"soft_deleted", "soft-deleted", "trash":
+				return true
+			}
+		}
+	}
+	if depth >= 3 {
+		return false
+	}
+	for _, w := range softDeleteWrappers {
+		if inner, ok := v[w].(map[string]any); ok && softDeletedMap(inner, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// deletedTimestampSet reports whether a deleted_at value
+// is a real deletion time: null, empty, false, epoch 0
+// and zero-time strings are the not-deleted spellings
+// several ORMs emit.
+func deletedTimestampSet(ts any) bool {
+	switch t := ts.(type) {
+	case nil, bool:
+		return false
+	case float64:
+		return t > 0
+	case string:
+		t = strings.TrimSpace(t)
+		if t == "" || t == "0" || strings.HasPrefix(t, "0001-01-01") ||
+			strings.HasPrefix(t, "1970-01-01") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// objectNull detects the explicit-gone body shapes:
+// GraphQL {"data":{"<field>":null}} (every data field
+// null) and {"data":null,"errors":[{...NOT_FOUND...}]}.
+// An errors-only body without a not-found code is
+// ambiguous and returns false — a resolver crash is not
+// a delete.
+func objectNull(body string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	data, hasData := v["data"]
+	if !hasData {
+		return false
+	}
+	if data == nil {
+		return graphqlNotFound(v["errors"])
+	}
+	m, ok := data.(map[string]any)
+	if !ok || len(m) == 0 {
+		return false
+	}
+	for _, val := range m {
+		if val != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func graphqlNotFound(errorsVal any) bool {
+	errs, ok := errorsVal.([]any)
+	if !ok {
+		return false
+	}
+	for _, e := range errs {
+		em, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		if ext, ok := em["extensions"].(map[string]any); ok {
+			if code, ok := ext["code"].(string); ok &&
+				strings.Contains(strings.ToUpper(code), "NOT_FOUND") {
+				return true
+			}
+		}
+		if msg, ok := em["message"].(string); ok {
+			low := strings.ToLower(msg)
+			if strings.Contains(low, "not found") || strings.Contains(low, "not_found") {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// decodedContains finds the marker inside decoded JSON
+// string values, so a \uXXXX-escaped spelling of the
+// same marker still counts as present (raw substring
+// alone judged it stripped and false-confirmed).
+func decodedContains(body, marker string) bool {
+	var v any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	var walk func(any) bool
+	walk = func(x any) bool {
+		switch t := x.(type) {
+		case string:
+			return strings.Contains(t, marker)
+		case map[string]any:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+		case []any:
+			for _, e := range t {
+				if walk(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(v)
+}
+
+func graphqlError(body string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	errs, ok := v["errors"].([]any)
+	return ok && len(errs) > 0
+}
+
+// graphqlNotFoundOnly: every error is a not-found error
+// (the explicit-gone shape). An UNAUTHENTICATED error
+// beside a null field is an auth failure, not a delete.
+func graphqlNotFoundOnly(body string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	errs, ok := v["errors"].([]any)
+	if !ok || len(errs) == 0 {
+		return true
+	}
+	for _, e := range errs {
+		em, ok := e.(map[string]any)
+		if !ok {
+			return false
+		}
+		found := false
+		if ext, ok := em["extensions"].(map[string]any); ok {
+			if code, ok := ext["code"].(string); ok &&
+				strings.Contains(strings.ToUpper(code), "NOT_FOUND") {
+				found = true
+			}
+		}
+		if msg, ok := em["message"].(string); ok {
+			low := strings.ToLower(msg)
+			if strings.Contains(low, "not found") || strings.Contains(low, "not_found") {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// writeRefusedBody: GraphQL errors[] or REST
+// {"success":false} in a 200 write response is a
+// refusal shape, not an executed write.
+func writeRefusedBody(body string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	if errs, ok := v["errors"].([]any); ok && len(errs) > 0 {
+		return true
+	}
+	if ok, isBool := v["success"].(bool); isBool && !ok {
+		return true
+	}
+	return false
+}
+
+// isVolatileKey matches volatile keys case/underscore-
+// insensitively (UpdatedAt, lastModifiedAt, traceId…)
+// so a timestamp spelling variant cannot confirm.
+func isVolatileKey(k string) bool {
+	if volatileKeys[k] {
+		return true
+	}
+	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(k))
+	switch norm {
+	case "updatedat", "modifiedat", "lastmodified", "lastmodifiedat",
+		"datemodified", "traceid", "correlationid", "requestid",
+		"generatedat", "expiresat", "servertime", "timestamp",
+		"deletedat", "viewcount", "readcount", "lastaccessedat",
+		"accessedat", "etag", "version", "rev":
+		return true
+	}
+	return false
+}
+
+// markerJSONPath returns the first (sorted-key) JSON
+// path whose string value contains marker, or "" for
+// non-JSON bodies / marker in a key only.
+func markerJSONPath(body, marker string) string {
+	var v any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return ""
+	}
+	var walk func(v any, path string) string
+	walk = func(v any, path string) string {
+		switch t := v.(type) {
+		case string:
+			if strings.Contains(t, marker) {
+				return path
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				next := k
+				if path != "" {
+					next = path + "." + k
+				}
+				if found := walk(t[k], next); found != "" {
+					return found
+				}
+			}
+		case []any:
+			for i, e := range t {
+				if found := walk(e, fmt.Sprintf("%s[%d]", path, i)); found != "" {
+					return found
+				}
+			}
+		}
+		return ""
+	}
+	return walk(v, "")
 }
