@@ -453,6 +453,12 @@
 //	                           per-exchange ms; counts
 //	                           deterministic, timing local)
 //	similarity-bench [--iterations N]
+//	ml-export [--rows N] [--seed S] [--out <dataset.csv>]
+//	                           ML ranking dataset export (structural features only)
+//	ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
+//	gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]  GraphQL multi-path probe plan (planning only)
+//	bench-manifest <manifest.json> [arm=verdicts.json ...]  benchmark manifest seal/score
+//	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
 //	                           baseline (reimplementation —
@@ -1043,6 +1049,14 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdBench(argv[1:], stdout, stderr)
 		case "similarity-bench":
 			return cmdSimilarityBench(argv[1:], stdout, stderr)
+		case "ml-export":
+			return cmdMLExport(argv[1:], stdout, stderr)
+		case "ml-rank":
+			return cmdMLRank(argv[1:], stdout, stderr)
+		case "gql-paths":
+			return cmdGQLPaths(argv[1:], stdout, stderr)
+		case "bench-manifest":
+			return cmdBenchManifest(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -1258,6 +1272,10 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r ping-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r similarity-bench [--iterations N]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r ml-export [--rows N] [--seed S] [--out <dataset.csv>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0

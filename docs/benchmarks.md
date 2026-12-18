@@ -150,6 +150,20 @@ and the 250 ms replay rate limiter are. Matrix checks
 report per-check `duration_ms`; `--workers` parallelises
 across separate canary objects. Machine-local.
 
+2026-12-18 update (187 CLI): `BenchmarkCollect10k`
+(1 iteration) measured ≈14.0 s on this VM; profiling
+showed per-snippet regexp recompilation in the
+file-picker guard's shadow check plus shadow scans in
+three sibling guards. Caching the per-name patterns
+and adding a name-presence early exit (semantics
+unchanged; guard suites green) brought it to
+**≈9.0 s, ≈0.90 ms/exchange**. Still linear; the
+stress test's 30 s bound flaked once under parallel
+full-suite load (47 s) and passed isolated
+(28.4 s for two Collect runs) — the bound catches
+quadratic blowups, it is not a performance promise.
+Machine-local.
+
 ## Verdict benchmark: similarity baseline vs oracle (2026-12-16, corpus extended 2026-12-17)
 
 `similarity-bench` (182nd CLI) runs both verdict styles
