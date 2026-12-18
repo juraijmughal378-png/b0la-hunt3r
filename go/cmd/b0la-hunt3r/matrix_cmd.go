@@ -51,6 +51,8 @@ type matrixCheck struct {
 	RestoreURL    string `json:"restore_url,omitempty"`
 	RestoreBody   string `json:"restore_body,omitempty"`
 	MarkerFile    string `json:"marker_file,omitempty"` // overrides --marker-file
+	PostReads     int    `json:"post_reads,omitempty"`  // settle polling, cap 5
+	SettleMS      int    `json:"settle_ms,omitempty"`   // settle delay, cap 10000
 
 	// Function-kind fields: the recorded privileged
 	// request plus its proof expectation. Admin/As name
@@ -397,6 +399,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		return stateverify.Run(context.Background(), stateverify.Input{
 			Engine: engine, Owner: owner, As: as, Marker: marker,
 			Read: read, Write: write, Restore: restore,
+			PostReads: check.PostReads, SettleDelay: time.Duration(check.SettleMS) * time.Millisecond,
 		})
 	}
 	res, err := run()

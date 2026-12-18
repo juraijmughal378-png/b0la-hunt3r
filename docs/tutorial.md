@@ -868,7 +868,46 @@ reportable but no packs are supplied, that gap is flagged
 on the face of the report instead of silently counting
 rows as findings.
 
-## 23. Honest limits
+## 23. GraphQL paths + benchmark seal (2026-12-18)
+
+One GraphQL object is reachable many ways — direct
+field, `node(id:)` refetch, nested fields, mutation
+payloads — and the ownership check often lives on one
+path, not on the object. `gql-paths` turns a recording
+into the probe plan (planning only, no traffic):
+
+```sh
+/tmp/b0la-hunt3r gql-paths examples/graphql-sample-export.json
+```
+
+Delete-like mutations and node refetch sort first,
+every path carries its safety class (state-changing =
+canary + `--allow-writes` only) and the deterministic
+proof it needs, and the read paths render as one
+aliased query to run as the other identity. A served
+path is a signal; canary/oracle proof reproduced
+twice decides. Delete judging itself refuses the
+ambiguous shapes — owner 401/429/3xx/empty post-states,
+write-refused-but-changed attribution, already
+soft-deleted baselines — and recognises the GraphQL
+`data: {node: null}` delete shape; see
+`docs/write-verification.md`.
+
+For the Week 6 Autorize benchmark, `bench-manifest`
+validates and seals the case set before either tool
+runs (unlabelled/duplicate/one-sided ground truth is
+refused) and scores external labels (`Bypassed!` /
+`Is enforced!` / `Is enforced??`) against it:
+
+```sh
+/tmp/b0la-hunt3r bench-manifest examples/bench-manifest-sample.json autorize-style=examples/bench-verdicts-sample.json
+```
+
+Preparation only: real Autorize/Burp has not been
+run, and no number from the sample is a result.
+Protocol: `docs/autorize-benchmark-protocol.md`.
+
+## 24. Honest limits
 
 What this walkthrough does **not** establish, stated
 plainly so nobody over-claims from it:
@@ -924,6 +963,8 @@ plainly so nobody over-claims from it:
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.
+- `docs/ml-ranking.md` — ML ranking layer (order only,
+  oracle confirms), dataset v2 + Kaggle notebook.
 - `docs/write-verification.md` — plant/verify/matrix/
   function-check operator guide in depth.
 - `docs/demo-script.md` — the five-minute version of
