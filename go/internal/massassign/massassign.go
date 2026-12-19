@@ -35,7 +35,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
+	"net"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -52,6 +54,14 @@ var updateMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true}
 // maxLookupDepth bounds how deep field lookup descends into nested
 // JSON.
 const maxLookupDepth = 4
+
+// Probe caps (2026-12-19): a run is a handful of candidate
+// properties against one object; an accidental huge list or
+// field name must not flood the target.
+const (
+	maxProbes     = 512
+	maxFieldRunes = 128
+)
 
 // Candidate privileged properties, grouped by the type of value a
 // binder would have to accept. String fields get the run's unique
@@ -177,20 +187,115 @@ func asStringMap(value any) (map[string]any, bool) {
 
 func isNumber(v any) bool {
 	switch v.(type) {
-	case json.Number, int, int64, float64:
+	case json.Number,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
 		return true
 	default:
 		return false
 	}
 }
 
+// validJSONNumber reports whether s is a syntactically valid
+// JSON number. big.Rat alone accepts spellings JSON forbids
+// ("01", "+1", "0x1", fractions), which must never confirm a
+// planted value (2026-12-19).
+func validJSONNumber(s string) bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	return i == len(s)
+}
+
+// hugeNumberSpelling reports whether a valid JSON number is
+// too large to expand into a big.Rat safely (a re-read body
+// carrying 1e100000000 must not force an unbounded rational).
+// Such spellings compare by exact string only: identical
+// confirms, merely-equal spellings do not (safe direction).
+func hugeNumberSpelling(s string) bool {
+	if len(s) > 128 {
+		return true
+	}
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exp := strings.TrimLeft(s[i+1:], "+-")
+		exp = strings.TrimLeft(exp, "0")
+		if len(exp) > 4 {
+			return true
+		}
+	}
+	return false
+}
+
 func numbersEqual(a, b any) bool {
-	ar, aOK := new(big.Rat).SetString(numberString(a))
-	br, bOK := new(big.Rat).SetString(numberString(b))
+	// Non-finite floats are not JSON values and never
+	// confirm storage, not even against themselves.
+	// An invalid json.Number spelling can only come from a
+	// hand-built value, never a parsed re-read; it equates
+	// only with itself verbatim.
+	for _, v := range []any{a, b} {
+		if n, ok := v.(json.Number); ok && !validJSONNumber(n.String()) {
+			an, aOK := a.(json.Number)
+			bn, bOK := b.(json.Number)
+			return aOK && bOK && an.String() == bn.String()
+		}
+	}
+	for _, v := range []any{a, b} {
+		switch n := v.(type) {
+		case float32:
+			if math.IsNaN(float64(n)) || math.IsInf(float64(n), 0) {
+				return false
+			}
+		case float64:
+			if math.IsNaN(n) || math.IsInf(n, 0) {
+				return false
+			}
+		}
+	}
+	as, bs := numberString(a), numberString(b)
+	if hugeNumberSpelling(as) || hugeNumberSpelling(bs) {
+		return as == bs
+	}
+	ar, aOK := new(big.Rat).SetString(as)
+	br, bOK := new(big.Rat).SetString(bs)
 	if aOK && bOK {
 		return ar.Cmp(br) == 0
 	}
-	return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
+	return as == bs
 }
 
 func numberString(v any) string {
@@ -199,8 +304,26 @@ func numberString(v any) string {
 		return n.String()
 	case int:
 		return strconv.Itoa(n)
+	case int8:
+		return strconv.FormatInt(int64(n), 10)
+	case int16:
+		return strconv.FormatInt(int64(n), 10)
+	case int32:
+		return strconv.FormatInt(int64(n), 10)
 	case int64:
 		return strconv.FormatInt(n, 10)
+	case uint:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint64:
+		return strconv.FormatUint(n, 10)
+	case float32:
+		return strconv.FormatFloat(float64(n), 'g', -1, 32)
 	case float64:
 		return strconv.FormatFloat(n, 'g', -1, 64)
 	}
@@ -227,46 +350,89 @@ func toFloat(v any) (float64, bool) {
 	}
 }
 
-// lookup finds field in a parsed JSON value: the value itself if
-// it is a dict holding the field, else a depth-limited walk through
-// nested dicts and lists (responses commonly wrap the object, e.g.
-// {"data": {...}} or {"user": {...}}). It returns (found, value).
-func lookup(value any, field string, depth int) (bool, any) {
+// normalizeField folds a property spelling to the plain form
+// binders see: surrounding space trimmed, format/bidi
+// characters dropped, fullwidth ASCII and common homoglyph
+// letters folded to the Latin letter they imitate. A probe
+// field spelled "ｒｏｌｅ" or "ro\u200ble" is the same
+// property as "role" and must not dodge the legitimate-body
+// or duplicate guards (2026-12-19).
+func normalizeField(field string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r < 0x20 || r == 0x7f ||
+			(r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2060 && r <= 0x2064) ||
+			r == 0x00ad || r == 0xfeff:
+			return -1
+		}
+		if folded, ok := fieldHomoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, strings.TrimSpace(field))
+}
+
+var fieldHomoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ω': 'w',
+}
+
+func sameField(a, b string) bool {
+	return strings.EqualFold(normalizeField(a), normalizeField(b))
+}
+
+// lookupCandidates collects every value the re-read carries
+// for field at an allowed location: the top level (any case
+// or spelling variant) and one wrapper level
+// ({"data": {...}}, {"user": {...}}, a wrapper array's first
+// element). A deeper echo (audit.last_request.role) is a log
+// of the request, not stored state, and a sibling array
+// element proves nothing. Several candidates with different
+// values are ambiguous — one planted-looking copy beside a
+// different stored value must not confirm (2026-12-19).
+func lookupCandidates(value any, field string, depth int) []any {
+	var out []any
 	switch v := value.(type) {
 	case *jsonx.Object:
-		if item, ok := v.Values[field]; ok {
-			return true, item
-		}
-		// Case-variant spelling of the same property
-		// (Role vs role): many binders fold case, so the
-		// re-read proof must too (wave 41). Exact match
-		// above wins; Keys order keeps this deterministic.
 		for _, key := range v.Keys {
-			if strings.EqualFold(key, field) {
-				return true, v.Values[key]
+			if sameField(key, field) {
+				out = append(out, v.Values[key])
 			}
 		}
-		// One wrapper level only ({"data": {...}}): a
-		// deeper echo (audit.last_request.role) is a log
-		// of the request, not stored state.
 		if depth < 2 {
 			for _, key := range v.Keys {
-				if !wrapperKeys[strings.ToLower(key)] {
+				if !wrapperKeys[strings.ToLower(normalizeField(key))] {
 					continue
 				}
-				if found, result := lookup(v.Values[key], field, depth+1); found {
-					return true, result
-				}
+				out = append(out, lookupCandidates(v.Values[key], field, depth+1)...)
 			}
 		}
 	case []any:
-		// Only the first element can be the probed
-		// object; a sibling's field proves nothing.
 		if depth <= 2 && len(v) > 0 {
-			return lookup(v[0], field, depth+1)
+			out = append(out, lookupCandidates(v[0], field, depth+1)...)
 		}
 	}
-	return false, nil
+	return out
+}
+
+// lookup finds field in a parsed JSON value. It returns
+// (found, value) for the first candidate; probe verdicts use
+// lookupCandidates so ambiguous twins cannot confirm.
+func lookup(value any, field string, depth int) (bool, any) {
+	candidates := lookupCandidates(value, field, depth)
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	return true, candidates[0]
 }
 
 // parseJSONObject parses a body as a JSON object; it returns nil
@@ -346,16 +512,23 @@ func NewMassAssignProber(r *recorder.Recorder) *MassAssignProber {
 // the Recorder before any traffic.
 func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probes []models.PropertyProbe) ([]models.PropertyProbeResult, error) {
 	if strings.TrimSpace(update.IdentityLabel) != strings.TrimSpace(p.recorder.IdentityLabel()) {
+		// Labels are never echoed: a recorded label can be
+		// a token or other secret-shaped string.
 		return nil, fmt.Errorf(
-			"Exchange belongs to '%s', but this prober is bound to '%s'. "+
-				"Mass-assignment probes only ever write to the identity's own objects.",
-			update.IdentityLabel, p.recorder.IdentityLabel())
+			"Exchange belongs to a different identity than this prober. " +
+				"Mass-assignment probes only ever write to the identity's own objects.")
 	}
 	update.Method = strings.ToUpper(strings.TrimSpace(update.Method))
 	if !updateMethods[update.Method] {
+		// The recorded method is never echoed either: it
+		// can carry secret-shaped or log-forging text.
 		return nil, fmt.Errorf(
-			"Mass-assignment probes need an update exchange (POST/PUT/PATCH), got %s.",
-			update.Method)
+			"Mass-assignment probes need an update exchange (POST/PUT/PATCH).")
+	}
+	if len(probes) > maxProbes {
+		return nil, fmt.Errorf(
+			"Too many probes (%d); one run is capped at %d candidate properties.",
+			len(probes), maxProbes)
 	}
 	baseBody := parseJSONObject(update.RequestBody)
 	if baseBody == nil {
@@ -381,13 +554,13 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	results := make([]models.PropertyProbeResult, 0, len(probes))
 	seenProbes := map[string]bool{}
 	for _, probe := range probes {
-		probe.Field = strings.TrimSpace(probe.Field)
+		probe.Field = normalizeField(probe.Field)
 		probeKey := strings.ToLower(probe.Field) + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
-		if probe.Field == "" || seenProbes[probeKey] {
+		if probe.Field == "" || len([]rune(probe.Field)) > maxFieldRunes || seenProbes[probeKey] {
 			results = append(results, models.PropertyProbeResult{
 				Field: probe.Field, PlantedValue: probe.PlantedValue,
 				Verdict: "inconclusive",
-				Detail:  "Blank or duplicate probe skipped; no injection sent.",
+				Detail:  "Blank, oversize or duplicate probe skipped; no injection sent.",
 			})
 			continue
 		}
@@ -427,12 +600,49 @@ func (p *MassAssignProber) reread(rereadURL string) (*jsonx.Object, error) {
 	return parsed, nil
 }
 
+// weakPlantedValue reports whether a planted value is too
+// generic to prove binding by its mere appearance: false, 0,
+// "" and null are exactly what servers serialise by default.
+// Replacing a different baseline value with one still proves
+// a change; appearing where the field was absent does not.
+func weakPlantedValue(v any) bool {
+	switch n := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !n
+	case string:
+		return n == ""
+	default:
+		return isNumber(v) && numbersEqual(v, 0)
+	}
+}
+
+// objectIdentityChanged reports whether baseline and after
+// both carry an id and share none: the re-read swapped to a
+// different object, so its values prove nothing here.
+func objectIdentityChanged(baseline, after *jsonx.Object) bool {
+	before := lookupCandidates(baseline, "id", 0)
+	now := lookupCandidates(after, "id", 0)
+	if len(before) == 0 || len(now) == 0 {
+		return false
+	}
+	for _, b := range before {
+		for _, n := range now {
+			if ValuesEqual(b, n) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, probe models.PropertyProbe) (models.PropertyProbeResult, *jsonx.Object, error) {
-	// Case-variant spelling in the legitimate body is the
-	// same writable property (wave 41).
+	// Case- or spelling-variant field in the legitimate
+	// body is the same writable property (wave 41).
 	legit := false
 	for _, key := range baseBody.Keys {
-		if strings.EqualFold(key, probe.Field) {
+		if sameField(key, probe.Field) {
 			legit = true
 		}
 	}
@@ -443,13 +653,25 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			Detail:  "Field is already in the legitimate update body; the client may write it, so storage proves nothing.",
 		}, nil, nil
 	}
-	if foundAtBaseline, baselineValue := lookup(baseline, probe.Field, 0); foundAtBaseline && ValuesEqual(probe.PlantedValue, baselineValue) {
+	baselineCandidates := lookupCandidates(baseline, probe.Field, 0)
+	for _, baselineValue := range baselineCandidates {
+		if ValuesEqual(probe.PlantedValue, baselineValue) {
+			return models.PropertyProbeResult{
+				Field:        probe.Field,
+				PlantedValue: probe.PlantedValue,
+				UpdateStatus: 0,
+				Verdict:      "inconclusive",
+				Detail:       "Field already held the planted value at baseline.",
+			}, nil, nil
+		}
+	}
+	if len(baselineCandidates) == 0 && weakPlantedValue(probe.PlantedValue) {
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
 			PlantedValue: probe.PlantedValue,
 			UpdateStatus: 0,
 			Verdict:      "inconclusive",
-			Detail:       "Field already held the planted value at baseline.",
+			Detail:       "Planted value is a generic default (false/0/empty/null) and the field was absent at baseline; its appearance would prove nothing.",
 		}, nil, nil
 	}
 	body := &jsonx.Object{Keys: append([]string{}, baseBody.Keys...), Values: make(map[string]any, len(baseBody.Values)+1)}
@@ -465,26 +687,33 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 	if err != nil {
 		return models.PropertyProbeResult{}, nil, err
 	}
-	if sent.Status >= 500 {
-		// A 5xx update may or may not have stored before
-		// failing: inconclusive, never a clean rejection
-		// (wave 41).
-		return models.PropertyProbeResult{
-			Field:        probe.Field,
-			PlantedValue: probe.PlantedValue,
-			UpdateStatus: sent.Status,
-			Verdict:      "inconclusive",
-			Detail:       fmt.Sprintf("Update returned status %d; storage cannot be judged.", sent.Status),
-		}, nil, nil
-	}
 	if sent.Status >= 400 {
+		// A refused/failed update may still have stored
+		// and mirrored the plant before answering: refresh
+		// the baseline so a later probe cannot claim the
+		// mirrored value as its own storage. The verdict
+		// itself stays rejected (4xx) or inconclusive
+		// (5xx, wave 41).
+		after, rereadErr := p.reread(rereadURL)
+		if rereadErr != nil {
+			after = nil
+		}
+		if sent.Status >= 500 {
+			return models.PropertyProbeResult{
+				Field:        probe.Field,
+				PlantedValue: probe.PlantedValue,
+				UpdateStatus: sent.Status,
+				Verdict:      "inconclusive",
+				Detail:       fmt.Sprintf("Update returned status %d; storage cannot be judged.", sent.Status),
+			}, after, nil
+		}
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
 			PlantedValue: probe.PlantedValue,
 			UpdateStatus: sent.Status,
 			Verdict:      "rejected",
 			Detail:       fmt.Sprintf("Update refused with status %d.", sent.Status),
-		}, nil, nil
+		}, after, nil
 	}
 	after, err := p.reread(rereadURL)
 	if err != nil {
@@ -496,7 +725,24 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			Detail:       err.Error(),
 		}, nil, nil
 	}
-	if found, value := lookup(after, probe.Field, 0); found && ValuesEqual(probe.PlantedValue, value) {
+	if objectIdentityChanged(baseline, after) {
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "inconclusive",
+			Detail:       "Re-read object identity changed after the update; its values cannot verify this object.",
+		}, after, nil
+	}
+	candidates := lookupCandidates(after, probe.Field, 0)
+	plantedCount := 0
+	for _, value := range candidates {
+		if ValuesEqual(probe.PlantedValue, value) {
+			plantedCount++
+		}
+	}
+	switch {
+	case len(candidates) > 0 && plantedCount == len(candidates):
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
 			PlantedValue: probe.PlantedValue,
@@ -504,11 +750,21 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			Verdict:      "stored",
 			Detail:       "Planted value present on re-read.",
 		}, after, nil
-	} else {
+	case plantedCount > 0:
+		// Some copies carry the plant, others a different
+		// value: an echo beside stored state, or a partial
+		// mirror — ambiguous, never a finding.
+		return models.PropertyProbeResult{
+			Field:        probe.Field,
+			PlantedValue: probe.PlantedValue,
+			UpdateStatus: sent.Status,
+			Verdict:      "inconclusive",
+			Detail:       "Re-read carries conflicting values for the field; storage cannot be judged.",
+		}, after, nil
+	default:
 		detail := "Planted value absent on re-read."
-		if found {
+		if len(candidates) > 0 {
 			detail = "Re-read shows a different value, not the planted value (value not recorded)."
-			_ = value
 		}
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
@@ -526,23 +782,43 @@ func sameOrigin(a, b string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	// Default-port and trailing-dot spellings name the
-	// same origin; a non-default port does not (wave 41).
-	origin := func(u *url.URL) string {
+	// Default-port (any leading-zero spelling), trailing-dot
+	// and IP-literal spellings name the same origin; a
+	// non-default port, a different IP zone, or a missing
+	// scheme/host names no shared origin (wave 41, 2026-12-19).
+	origin := func(u *url.URL) (string, bool) {
 		scheme := strings.ToLower(u.Scheme)
 		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-		port := u.Port()
+		if scheme == "" || host == "" {
+			return "", false
+		}
+		zone := ""
+		if i := strings.LastIndex(host, "%"); i >= 0 {
+			zone = host[i:]
+			host = host[:i]
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			host = ip.String()
+		}
+		port := strings.TrimLeft(u.Port(), "0")
+		if u.Port() != "" && port == "" {
+			port = "0"
+		}
 		if port == "" {
 			switch scheme {
 			case "http":
 				port = "80"
 			case "https":
 				port = "443"
+			default:
+				port = "0"
 			}
 		}
-		return scheme + "://" + host + ":" + port
+		return scheme + "://" + host + zone + ":" + port, true
 	}
-	return origin(pa) == origin(pb)
+	oa, okA := origin(pa)
+	ob, okB := origin(pb)
+	return okA && okB && oa == ob
 }
 
 var wrapperKeys = map[string]bool{

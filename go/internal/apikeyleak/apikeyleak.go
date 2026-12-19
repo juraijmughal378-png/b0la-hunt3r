@@ -19,8 +19,10 @@
 // Patterns are prefix shapes, never values. Recognised:
 // AWS access key IDs, GitHub tokens, GitLab personal
 // access tokens, Slack tokens, Stripe live secret /
-// restricted keys, Google API keys, OpenAI-style secret
-// keys, PEM private-key headers, and labelled fields
+// restricted keys, Google API keys and OAuth client
+// secrets, OpenAI-style secret keys, SendGrid, npm,
+// PyPI, DigitalOcean and Shopify tokens, PEM
+// private-key headers, and labelled fields
 // (api_key, client_secret, secret_key, access_token,
 // auth_token, …) carrying a long opaque value. Stripe
 // test keys and placeholder values (example, redacted,
@@ -106,15 +108,21 @@ const (
 // value: which shape it matched, never the value or any
 // part of it beyond the generic format name.
 const (
-	PatternAWSAccessKeyID   = "aws_access_key_id"
-	PatternGitHubToken      = "github_token"
-	PatternGitLabToken      = "gitlab_token"
-	PatternSlackToken       = "slack_token"
-	PatternStripeLiveSecret = "stripe_live_secret"
-	PatternGoogleAPIKey     = "google_api_key"
-	PatternOpenAISecret     = "openai_secret_key"
-	PatternPrivateKeyPEM    = "private_key_pem"
-	PatternLabelledSecret   = "labelled_secret_field"
+	PatternAWSAccessKeyID    = "aws_access_key_id"
+	PatternGitHubToken       = "github_token"
+	PatternGitLabToken       = "gitlab_token"
+	PatternSlackToken        = "slack_token"
+	PatternStripeLiveSecret  = "stripe_live_secret"
+	PatternGoogleAPIKey      = "google_api_key"
+	PatternOpenAISecret      = "openai_secret_key"
+	PatternPrivateKeyPEM     = "private_key_pem"
+	PatternGoogleOAuthSecret = "google_oauth_secret"
+	PatternSendGridKey       = "sendgrid_key"
+	PatternNPMToken          = "npm_token"
+	PatternPyPIToken         = "pypi_token"
+	PatternDigitalOceanToken = "digitalocean_token"
+	PatternShopifyToken      = "shopify_token"
+	PatternLabelledSecret    = "labelled_secret_field"
 )
 
 // Locations a pattern can be observed in.
@@ -145,6 +153,12 @@ var providerPatterns = []patternDef{
 	{PatternStripeLiveSecret, []string{"k_live_", "whsec_"}, regexp.MustCompile(`\b(?:[rs]k_live|whsec)_[A-Za-z0-9]{16,}\b`)},
 	{PatternGoogleAPIKey, []string{"AIza"}, regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	{PatternOpenAISecret, []string{"sk-"}, regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`)},
+	{PatternGoogleOAuthSecret, []string{"GOCSPX-"}, regexp.MustCompile(`\bGOCSPX-[A-Za-z0-9_-]{20,}\b`)},
+	{PatternSendGridKey, []string{"SG."}, regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b`)},
+	{PatternNPMToken, []string{"npm_"}, regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
+	{PatternPyPIToken, []string{"pypi-"}, regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{32,}\b`)},
+	{PatternDigitalOceanToken, []string{"dop_v1_"}, regexp.MustCompile(`\bdop_v1_[a-f0-9]{64}\b`)},
+	{PatternShopifyToken, []string{"shp"}, regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}\b`)},
 	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[A-Za-z0-9+/=\s]{16,})?`)},
 }
 
@@ -158,7 +172,7 @@ var providerPatterns = []patternDef{
 // stays quiet. Values may carry symbols — real secrets
 // do — but not quotes, whitespace or form delimiters.
 var labelledRe = regexp.MustCompile(
-	`(?i)(?:api[_-]?keys?|apikey|client[_-]?secret|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|refresh[_-]?token|webhook[_-]?secret|signing[_-]?key|shared[_-]?secret)(?:[_-]?v\d+)?(?:\[\d*\])?["']?\s*[:=]\s*(?:\[\s*)?["']?([A-Za-z0-9!#$%^*~][A-Za-z0-9._\-+/=!#$%^*~@]{15,})`)
+	`(?i)(?:api[_-]?keys?|apikey|api[_-]?secret|app[_-]?secret|client[_-]?secret|consumer[_-]?secret|session[_-]?secret|shared[_-]?secret|webhook[_-]?secret|secret[_-]?key|secret[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|private[_-]?token|encryption[_-]?key|signing[_-]?key|aws[_-]?secret[_-]?access[_-]?key)(?:[_-]?v\d+)?(?:\[\d*\])?(?:["']?\s*[:=]\s*(?:\[\s*)?["']?|>\s*)([A-Za-z0-9!#$%^*~][A-Za-z0-9._\-+/=!#$%^*~@]{15,})`)
 
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -181,6 +195,19 @@ var anonymousIdentities = map[string]bool{
 	"unauthenticated-user": true, "visitor": true,
 	"logged-out": true, "signed-out": true,
 	"null": true, "nobody": true,
+	"anonymous-user": true, "public-user": true,
+}
+
+// isAnonymousIdentity judges a normalised label against
+// the anonymous-like set, folding underscore separators
+// and trailing punctuation (guest_user, anon.) so
+// spelling variants cannot dodge the public-exposure
+// verdict. Whole-label only: guesthouse-admin is a real
+// identity.
+func isAnonymousIdentity(label string) bool {
+	canonical := strings.ReplaceAll(label, "_", "-")
+	canonical = strings.TrimRight(canonical, ".-")
+	return anonymousIdentities[canonical]
 }
 
 // Entry is one (method, endpoint template, verdict,
@@ -200,10 +227,28 @@ type Entry struct {
 // Detail explains the entry in one sentence. It is
 // value-free: pattern kind and location only.
 func (e Entry) Detail() string {
+	// Scrub at render time so a hand-built entry cannot
+	// leak a key-shaped identity/endpoint or inject
+	// control junk; Analyze-produced entries are already
+	// clean and render unchanged.
+	endpoint := cleanDetailField(e.Endpoint)
+	if carriesKeyShape(endpoint) {
+		endpoint = "{redacted}"
+	}
+	identities := []string{}
+	for _, identity := range e.Identities {
+		identity = cleanDetailField(identity)
+		if identity == "" || strings.Contains(identity, "@") ||
+			carriesKeyShape(identity) {
+			continue
+		}
+		identities = append(identities, identity)
+	}
 	where := fmt.Sprintf("%s %s carried a %s-shaped value in the %s",
-		e.Method, e.Endpoint, e.Pattern, locationLabel(e.Location))
+		normaliseMethod(e.Method), endpoint, cleanDetailField(e.Pattern),
+		locationLabel(e.Location))
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; value not recorded",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	fix := "fix if confirmed: revoke and rotate the exposed credential, stop returning key material in responses, and keep secrets out of URLs and error bodies"
 	switch e.Verdict {
 	case VerdictCrossIdentityServed:
@@ -229,6 +274,17 @@ func (e Entry) Detail() string {
 	default:
 		return fmt.Sprintf("%s (%s) — unknown verdict, could not be judged", where, seen)
 	}
+}
+
+// cleanDetailField drops control/format runes from a
+// string about to be printed in a detail line.
+func cleanDetailField(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func locationLabel(location string) string {
@@ -329,7 +385,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.seenIn[occ.exchange] = true
 			agg.entry.Hits++
 		}
-		if label := normaliseIdentity(ex.IdentityLabel); label != "" && !carriesKeyShape(label) {
+		if label := normaliseIdentity(ex.IdentityLabel); label != "" &&
+			!strings.Contains(label, "@") && !carriesKeyShape(label) {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
@@ -400,7 +457,7 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 		recipient := normaliseIdentity(ex.IdentityLabel)
 		realSender := false
 		for sender := range sentBy {
-			if !anonymousIdentities[strings.ToLower(sender)] && sender != recipient {
+			if !isAnonymousIdentity(sender) && sender != recipient {
 				realSender = true
 			}
 		}
@@ -420,7 +477,7 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 	realSender := false
 	anonSender := false
 	for sender := range sentBy {
-		if anonymousIdentities[strings.ToLower(sender)] {
+		if isAnonymousIdentity(sender) {
 			anonSender = true
 		} else if sender != recipient {
 			realSender = true
@@ -429,7 +486,7 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 	if realSender {
 		return VerdictCrossIdentityServed
 	}
-	if anonSender || anonymousIdentities[strings.ToLower(recipient)] ||
+	if anonSender || isAnonymousIdentity(recipient) ||
 		hasPublicSegment(ex.URL) ||
 		(len(sentBy) == 0 && len(served) >= 2) {
 		return VerdictPublicExposure
@@ -459,7 +516,7 @@ func scan(text, location string) []occurrence {
 	seen := map[string]bool{}
 	var out []occurrence
 	add := func(pattern, value string) {
-		hash := sha256.Sum256([]byte(value))
+		hash := hashValue(value)
 		key := pattern + "\x00" + string(hash[:])
 		if seen[key] {
 			return
@@ -502,7 +559,7 @@ func scan(text, location string) []occurrence {
 			if isPlaceholder(value) {
 				continue
 			}
-			providerHashes[sha256.Sum256([]byte(value))] = true
+			providerHashes[hashValue(value)] = true
 			add(def.kind, value)
 		}
 	}
@@ -516,12 +573,20 @@ func scan(text, location string) []occurrence {
 		if isPlaceholder(value) || isJWTShaped(value) {
 			continue
 		}
-		if providerHashes[sha256.Sum256([]byte(value))] {
+		if providerHashes[hashValue(value)] {
 			continue
 		}
 		add(PatternLabelledSecret, value)
 	}
 	return out
+}
+
+// hashValue hashes a matched value for ownership
+// comparison. Trailing base64 padding is spelling, not
+// material: a value sent padded and served unpadded is
+// the same credential.
+func hashValue(value string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(strings.TrimRight(value, "=")))
 }
 
 // isPlaceholder reports whether a value is documentation
@@ -587,7 +652,8 @@ func hasPublicSegment(rawURL string) bool {
 		return false
 	}
 	for _, seg := range canonicalSegments(parsed) {
-		if seg == "public" {
+		if strings.TrimSuffix(seg, ".") == "public" ||
+			strings.TrimSuffix(percentDecodeASCII(seg), ".") == "public" {
 			return true
 		}
 	}
@@ -625,7 +691,7 @@ func endpointTemplate(rawURL string) string {
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
 		scheme := strings.ToLower(parsed.Scheme)
-		if scheme == "" {
+		if scheme == "" || len(scheme) > 16 || carriesKeyShape(scheme) {
 			scheme = "https"
 		}
 		host := strings.ToLower(parsed.Host)
@@ -669,6 +735,12 @@ var loweredKeyShapeRe = regexp.MustCompile(
 		`|(?:[rs]k_live|whsec)_[a-z0-9]{16,}` +
 		`|aiza[0-9a-z_-]{35}` +
 		`|sk-(?:proj-)?[a-z0-9_-]{20,}` +
+		`|gocspx-[a-z0-9_-]{20,}` +
+		`|sg\.[a-z0-9_-]{22}\.[a-z0-9_-]{43}` +
+		`|npm_[a-z0-9]{36}` +
+		`|pypi-[a-z0-9_-]{32,}` +
+		`|dop_v1_[a-f0-9]{64}` +
+		`|shp(?:at|ca|pa|ss)_[a-f0-9]{32}` +
 		`|private[-_ ]key`)
 
 // carriesKeyShape reports whether text contains a
@@ -720,8 +792,37 @@ func sortedStatuses(set map[int]bool) []int {
 // brackets, bidi marks) and capped, so case/padding/
 // junk variants aggregate as one identity and nothing
 // injects into a detail line. Labels print lowercased.
+// foldLookalikes folds fullwidth ASCII and Cyrillic/
+// Greek homoglyph letters to the Latin letter they
+// imitate, so a lookalike spelling of an identity or
+// method aggregates with the plain form instead of
+// fabricating a second identity (and a loud
+// cross-identity verdict).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3000':
+			return ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+}
+
 func normaliseIdentity(label string) string {
-	fields := strings.Fields(label)
+	fields := strings.Fields(foldLookalikes(label))
 	if len(fields) == 0 {
 		return ""
 	}
@@ -747,7 +848,7 @@ func normaliseIdentity(label string) string {
 // junk after the verb neither splits the group nor
 // injects into a detail line.
 func normaliseMethod(method string) string {
-	fields := strings.Fields(method)
+	fields := strings.Fields(foldLookalikes(method))
 	if len(fields) == 0 {
 		return ""
 	}

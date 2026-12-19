@@ -97,6 +97,8 @@ var sensitiveTokens = map[string]bool{
 	"otp": true, "session": true, "credential": true,
 	"pin": true, "pincode": true, "salt": true,
 	"iban": true, "authorization": true, "jwt": true,
+	"totp": true, "mnemonic": true, "seedphrase": true,
+	"accesskey": true,
 }
 
 func isIDShaped(segment string) bool {
@@ -129,9 +131,11 @@ func isSensitive(field string) bool {
 // point. Same table as the exposure module.
 var homoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
 	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
 	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
@@ -155,6 +159,42 @@ var homoglyphs = map[rune]rune{
 // homoglyph letters, and leet @/$ between letters
 // ("p@ssword"). A literal percent that is not valid
 // encoding stays.
+// isFormatRune reports zero-width, bidi and other
+// format characters: they join surrounding letters for
+// matching and are never recorded, so they cannot split
+// an identity/template/field or spoof a report line.
+func isFormatRune(r rune) bool {
+	return r >= '\u200b' && r <= '\u200f' ||
+		r >= '\u202a' && r <= '\u202e' ||
+		r >= '\u2060' && r <= '\u2064' ||
+		r >= '\u2066' && r <= '\u2069' ||
+		r == '\ufeff' || r == '\u00ad' || r == '\u180e' ||
+		r == '\u061c'
+}
+
+// foldLookalikes folds fullwidth ASCII and homoglyph
+// letters to the ASCII they imitate and drops format
+// characters, so alternate spellings of one method,
+// identity or path segment aggregate instead of
+// fabricating a split (the shadow/tenantid rule).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case isFormatRune(r):
+			return -1
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '　':
+			return ' '
+		default:
+			if folded, ok := homoglyphs[r]; ok {
+				return folded
+			}
+			return r
+		}
+	}, s)
+}
+
 func normalizeFieldName(name string) string {
 	for pass := 0; pass < 3; pass++ {
 		decoded, changed := percentDecodeOnce(name)
@@ -172,8 +212,7 @@ func normalizeFieldName(name string) string {
 			b.WriteRune(r - '！' + '!')
 		case r == '　': // ideographic space
 			b.WriteRune(' ')
-		case r >= '\u200b' && r <= '\u200f' || r == '\ufeff' ||
-			r == '\u00ad' || r == '\u2060' || r == '\u180e':
+		case isFormatRune(r):
 			// Zero-width / format characters join the
 			// surrounding letters instead of splitting.
 		case (r == '@' || r == '$') && i > 0 && i+1 < len(runes) &&
@@ -393,11 +432,16 @@ func capDisplay(s string) string {
 // so a recorded value can never inject a line into
 // Detail or a report.
 func escapeControls(s string) string {
-	if !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+	if !strings.ContainsFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || isFormatRune(r)
+	}) {
 		return s
 	}
 	var b strings.Builder
 	for _, r := range s {
+		if isFormatRune(r) {
+			continue
+		}
 		if r < 0x20 || r == 0x7f {
 			fmt.Fprintf(&b, `\u%04x`, r)
 		} else {
@@ -454,7 +498,7 @@ func appendSegment(segments []string, seg string, depth int) []string {
 		}
 		seg = decoded
 	}
-	seg = strings.TrimSpace(seg)
+	seg = foldLookalikes(strings.TrimSpace(seg))
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = strings.TrimSpace(seg[:i])
 	}
@@ -515,6 +559,12 @@ func isAlphaNumeric(s string) bool {
 func escapeComponent(key string) string {
 	var b strings.Builder
 	for _, r := range key {
+		if isFormatRune(r) {
+			continue
+		}
+		if r >= '！' && r <= '～' {
+			r = r - '！' + '!'
+		}
 		switch {
 		case r == '\\' || r == '.' || r == ',':
 			b.WriteByte('\\')
@@ -528,6 +578,70 @@ func escapeComponent(key string) string {
 	return capDisplay(b.String())
 }
 
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (the shadow rule).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string: a
+// secret glued to a label, method or field key
+// ("alice sk-live-…", "password=…") is still the secret.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || strings.ContainsRune(`/:\|,;=`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactedLabel renders a secret-carrying label without
+// the secret; the hash keeps distinct labels distinct
+// records instead of merging them into one.
+func redactedLabel(s string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return fmt.Sprintf("{redacted}~%08x", h.Sum32())
+}
+
+// sensitiveTokenOf returns the sensitive token a name
+// carries, so a glued-secret key can keep its signal
+// ("password={redacted}") without keeping the value.
+func sensitiveTokenOf(name string) string {
+	for _, acronym := range []bool{false, true} {
+		for _, tokens := range tokenForms(fieldNameTokens(name, acronym)) {
+			for i, tok := range tokens {
+				if sensitiveTokens[tok] {
+					return tok
+				}
+				joined := tok
+				for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
+					joined += tokens[j]
+					if len(joined) > maxSensitiveTokenLen {
+						break
+					}
+					if sensitiveTokens[joined] {
+						return joined
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // foldFieldKey records one JSON key. A dynamic map key
 // that is itself an identifier or token value (an email,
 // UUID, JWT, hex digest, opaque wallet id, numeric id)
@@ -537,6 +651,19 @@ func escapeComponent(key string) string {
 // carries digits ("sha256Hash", "base64Token"): that is
 // a field name, and folding it would hide the signal.
 func foldFieldKey(key string) string {
+	// A key carrying its value ("password=…", "token: …",
+	// "alice sk-live-…") is a value, not a field name:
+	// keep the sensitive signal, never the secret. The
+	// separator form redacts at any value length.
+	if i := strings.IndexAny(key, "=:"); i > 0 && isSensitiveName(key[:i]) {
+		return sensitiveTokenOf(key[:i]) + "={redacted}"
+	}
+	if containsSecretShape(key) {
+		if tok := sensitiveTokenOf(key); tok != "" {
+			return tok + "={redacted}"
+		}
+		return "{redacted}"
+	}
 	if !isSensitiveName(key) {
 		switch {
 		case isIDShaped(key):
@@ -672,7 +799,22 @@ func normalizeMethod(method string) string {
 		}
 		return r
 	}, method)
-	return capDisplay(strings.ToUpper(strings.TrimSpace(method)))
+	method = strings.ToUpper(strings.TrimSpace(foldLookalikes(method)))
+	if method == "" {
+		return ""
+	}
+	// A recorded "method" carrying a credential or any
+	// non-method characters ("Bearer …") is not a
+	// method: real methods are letter/digit/hyphen
+	// tokens, so anything else redacts (hash keeps
+	// distinct malformed methods distinct records).
+	if containsSecretShape(method) ||
+		strings.ContainsFunc(method, func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) {
+		return redactedLabel(method)
+	}
+	return capDisplay(method)
 }
 
 // normalizeIdentity trims padding and neutralises
@@ -686,7 +828,11 @@ func normalizeIdentity(identity string) string {
 		}
 		return r
 	}, identity)
-	return capDisplay(strings.TrimSpace(identity))
+	identity = strings.TrimSpace(foldLookalikes(identity))
+	if containsSecretShape(identity) {
+		return redactedLabel(identity)
+	}
+	return capDisplay(identity)
 }
 
 // Analyze inventories response field visibility per

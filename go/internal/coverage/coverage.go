@@ -39,6 +39,7 @@
 package coverage
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -68,7 +69,20 @@ const (
 	// maxLabelRunes bounds identity labels and operationIds
 	// copied into reports.
 	maxLabelRunes = 256
+	// maxPathBytes bounds a spec path key copied into reports;
+	// no real route template comes close.
+	maxPathBytes = 8192
 )
+
+// specMethods is Methods as a set of normalised (upper-case)
+// names, for recognising spec method keys under any spelling.
+var specMethods = func() map[string]bool {
+	set := make(map[string]bool, len(Methods))
+	for _, method := range Methods {
+		set[strings.ToUpper(method)] = true
+	}
+	return set
+}()
 
 // LoadSpec reads an OpenAPI specification file (JSON or YAML).
 //
@@ -94,8 +108,17 @@ func LoadSpec(path string) (map[string]any, error) {
 		// attempt runs first, as in the Python module). The
 		// parser's own error is not returned: it can quote the
 		// offending content, and a spec may carry secrets.
+		// Exactly one document is accepted: yaml.Unmarshal
+		// silently ignores trailing garbage and appended
+		// second documents, which would make which spec was
+		// loaded ambiguous.
+		decoder := yaml.NewDecoder(bytes.NewReader(text))
 		var yamlSpec map[string]any
-		if yamlErr := yaml.Unmarshal(text, &yamlSpec); yamlErr != nil {
+		if yamlErr := decoder.Decode(&yamlSpec); yamlErr != nil {
+			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
+		}
+		var extra any
+		if yamlErr := decoder.Decode(&extra); yamlErr != io.EOF {
 			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
 		}
 		spec = yamlSpec
@@ -112,34 +135,65 @@ func LoadSpec(path string) (map[string]any, error) {
 // SpecOperations returns every operation declared in a parsed
 // spec, sorted by (path, method) so inventories are stable and
 // diffable. Path keys are trimmed of surrounding padding; a path
-// that is empty or carries control bytes is not a route and is
-// skipped rather than copied into a report. Duplicate
-// (path, method) rows left by padding variants collapse to one,
-// chosen deterministically.
+// that is empty, oversized, or carries control bytes, a raw
+// query/fragment, or report-spoofing format characters is not a
+// route and is skipped rather than copied into a report (a query
+// could carry a credential). Method keys are recognised under
+// any case/padding spelling, so a hand-written spec cannot hide
+// operations from the inventory by capitalising them. Duplicate
+// rows for one route — padding, trailing/doubled-slash,
+// percent-encoded, or renamed-parameter spellings — collapse to
+// one, keeping the shortest (canonical) spelling, chosen
+// deterministically so input order never changes the inventory.
 func SpecOperations(spec map[string]any) []models.Operation {
 	operations := []models.Operation{}
 	paths, _ := spec["paths"].(map[string]any)
 	for rawPath, item := range paths {
 		path := strings.TrimSpace(rawPath)
-		if path == "" || strings.ContainsFunc(path, unicode.IsControl) {
+		if len(path) > maxPathBytes || !validRoutePath(path) {
 			continue
 		}
 		itemMap, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		for _, method := range Methods {
-			details, ok := itemMap[method].(map[string]any)
+		for key, rawDetails := range itemMap {
+			method := normalizeMethod(key)
+			if !specMethods[method] {
+				continue
+			}
+			details, ok := rawDetails.(map[string]any)
 			if !ok {
 				continue
 			}
 			operations = append(operations, models.Operation{
-				Method:      strings.ToUpper(method),
+				Method:      method,
 				Path:        path,
 				OperationID: sanitizeLabel(pythonStr(details["operationId"], "")),
 			})
 		}
 	}
+	sortOperations(operations)
+	deduped := []models.Operation{}
+	indexByRoute := make(map[string]int, len(operations))
+	for _, operation := range operations {
+		route := operation.Method + "\x00" + routeSignature(operation.Path)
+		if index, seen := indexByRoute[route]; seen {
+			if preferredSpelling(operation, deduped[index]) {
+				deduped[index] = operation
+			}
+			continue
+		}
+		indexByRoute[route] = len(deduped)
+		deduped = append(deduped, operation)
+	}
+	sortOperations(deduped)
+	return deduped
+}
+
+// sortOperations orders an inventory by (path, method,
+// operationId) so it is stable and diffable.
+func sortOperations(operations []models.Operation) {
 	sort.Slice(operations, func(i, j int) bool {
 		if operations[i].Path != operations[j].Path {
 			return operations[i].Path < operations[j].Path
@@ -149,16 +203,69 @@ func SpecOperations(spec map[string]any) []models.Operation {
 		}
 		return operations[i].OperationID < operations[j].OperationID
 	})
-	deduped := operations[:0]
-	for _, operation := range operations {
-		if n := len(deduped); n > 0 &&
-			deduped[n-1].Path == operation.Path &&
-			deduped[n-1].Method == operation.Method {
+}
+
+// validRoutePath reports whether a trimmed path can be a route
+// template at all: non-empty, no control bytes, no raw query or
+// fragment (encoded %3F/%23 stay usable literal segments), and
+// no format characters that spoof line-oriented reports.
+func validRoutePath(path string) bool {
+	return path != "" &&
+		!strings.ContainsFunc(path, unicode.IsControl) &&
+		!strings.ContainsAny(path, "?#") &&
+		!hasSpoofingFormat(path)
+}
+
+// hasSpoofingFormat reports whether s carries bidi controls, a
+// byte-order mark, or tag characters — format bytes whose
+// rendered form misrepresents the underlying route. (Zero-width
+// joiners stay allowed: they are legitimate in some scripts.)
+func hasSpoofingFormat(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= 0x202a && r <= 0x202e, // bidi embeddings/overrides
+			r >= 0x2066 && r <= 0x2069,   // bidi isolates
+			r == 0xfeff,                  // byte-order mark
+			r == 0xe0001,                 // language tag
+			r >= 0xe0020 && r <= 0xe007f: // tag characters
+			return true
+		}
+	}
+	return false
+}
+
+// routeSignature identifies a route by its decoded segments,
+// parameter names erased, so spelling variants of one route
+// (trailing/doubled slash, encoded literals, renamed
+// parameters) share a signature while distinct routes —
+// including a literal segment containing a decoded slash —
+// never collide.
+func routeSignature(path string) string {
+	var signature strings.Builder
+	for _, segment := range templateSegments(path) {
+		if paramRe.MatchString(segment) {
+			signature.WriteString("{};")
 			continue
 		}
-		deduped = append(deduped, operation)
+		signature.WriteString(strconv.Itoa(len(segment)))
+		signature.WriteByte(':')
+		signature.WriteString(segment)
+		signature.WriteByte(';')
 	}
-	return deduped
+	return signature.String()
+}
+
+// preferredSpelling ranks duplicate rows for one route: the
+// shortest path spelling is the canonical one, then
+// lexicographic path and operationId tie-breaks.
+func preferredSpelling(candidate, current models.Operation) bool {
+	if len(candidate.Path) != len(current.Path) {
+		return len(candidate.Path) < len(current.Path)
+	}
+	if candidate.Path != current.Path {
+		return candidate.Path < current.Path
+	}
+	return candidate.OperationID < current.OperationID
 }
 
 // pythonStr renders a spec value the way Python's str() does for
@@ -308,7 +415,7 @@ func compileOperations(operations []models.Operation) []compiledOperation {
 			operation: operation,
 			method:    normalizeMethod(operation.Method),
 			path:      path,
-			valid:     path != "" && !strings.ContainsFunc(path, unicode.IsControl),
+			valid:     validRoutePath(path),
 		}
 		if entry.valid {
 			entry.segments = templateSegments(path)
@@ -397,6 +504,8 @@ func bestMatch(compiled []compiledOperation, candidates []int, method string, co
 // OperationForURL returns the spec operation a concrete request
 // belongs to, or nil when no template matches — traffic the spec
 // does not declare (or a spec that has drifted from the app).
+// The result is a copy: mutating it cannot rewrite the caller's
+// inventory slice.
 func OperationForURL(operations []models.Operation, method, rawURL string) *models.Operation {
 	concrete, ok := concreteSegments(rawURL)
 	if !ok {
@@ -406,7 +515,8 @@ func OperationForURL(operations []models.Operation, method, rawURL string) *mode
 	if !ok {
 		return nil
 	}
-	return &operations[index]
+	operation := operations[index]
+	return &operation
 }
 
 // CoverageReport returns per-operation coverage for a set of

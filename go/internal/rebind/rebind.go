@@ -50,6 +50,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -58,6 +59,7 @@ import (
 
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	bareUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^-?\d+$`)
 )
@@ -90,7 +92,8 @@ var stateChanging = map[string]bool{
 var credentialParts = []string{
 	"session", "token", "csrf", "password", "passwd", "secret",
 	"apikey", "accesskey", "privatekey", "credential",
-	"bearer", "jwt", "cookie", "otp",
+	"bearer", "jwt", "cookie", "otp", "totp", "passcode",
+	"passphrase", "mnemonic",
 }
 
 // nonIDWords end in the letters "id" without naming an
@@ -117,13 +120,82 @@ var bindingNames = map[string]bool{
 	"owner": true, "parent": true, "assignee": true,
 	"workspace": true, "organisation": true,
 	"organization": true, "tenant": true,
+	"assignedto": true, "createdby": true, "ownedby": true,
+	"managedby": true,
+}
+
+// homoglyphs folds lookalike letters to the Latin letter
+// they imitate, so a field name cannot hide a reference
+// (or credential) shape behind a swapped code point.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+	'у': 'y', 'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
+	'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I',
+	'Ѕ': 'S',
+	'ο': 'o', 'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+	'ρ': 'p', 'τ': 't', 'χ': 'x', 'ω': 'w', 'υ': 'u',
+}
+
+// foldRune folds one rune for name matching/display:
+// format characters drop out, fullwidth ASCII and
+// homoglyph letters fold to the ASCII they imitate.
+func foldRune(r rune) rune {
+	if unicode.Is(unicode.Cf, r) {
+		return -1
+	}
+	if r >= 0xFF01 && r <= 0xFF5E {
+		r -= 0xFEE0
+	}
+	if h, ok := homoglyphs[r]; ok {
+		return h
+	}
+	return r
 }
 
 func normalise(name string) string {
-	name = strings.ToLower(name)
-	name = strings.ReplaceAll(name, "_", "")
-	name = strings.ReplaceAll(name, "-", "")
-	return name
+	var b strings.Builder
+	for _, r := range name {
+		r = foldRune(r)
+		if r < 0 || r == '_' || r == '-' {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+// nameSegments splits a field name into folded lowercase
+// word segments (snake/kebab parts and camelCase humps).
+func nameSegments(field string) []string {
+	segs := []string{}
+	var cur strings.Builder
+	var prev rune
+	flush := func() {
+		if cur.Len() > 0 {
+			segs = append(segs, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range field {
+		folded := foldRune(r)
+		if folded < 0 {
+			continue
+		}
+		if !unicode.IsLetter(folded) && !unicode.IsDigit(folded) {
+			flush()
+			prev = 0
+			continue
+		}
+		if cur.Len() > 0 && unicode.IsUpper(folded) &&
+			(unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+			flush()
+		}
+		cur.WriteRune(unicode.ToLower(folded))
+		prev = folded
+	}
+	flush()
+	return segs
 }
 
 // fieldBase strips bracket suffixes: project_id[] and
@@ -141,19 +213,50 @@ func fieldBase(field string) (base, bracket string) {
 	return field, ""
 }
 
-func isCredentialName(n string) bool {
-	for _, part := range credentialParts {
-		if strings.Contains(n, part) {
+// isCredentialName reports whether a field name names
+// credential/session material. The check is segment-aware:
+// a credential word must be a whole segment (x_session_id,
+// refresh_token_id), an adjacent pair (api_key_id), or the
+// whole name (sessionid) — a substring inside an ordinary
+// word (footprint_id, secretary_id) is not credential
+// material.
+func isCredentialName(field string) bool {
+	segs := nameSegments(field)
+	trimID := func(s string) string {
+		for _, suffix := range []string{"ids", "id"} {
+			if len(s) > len(suffix) && strings.HasSuffix(s, suffix) {
+				return s[:len(s)-len(suffix)]
+			}
+		}
+		return s
+	}
+	isPart := func(s string) bool {
+		for _, part := range credentialParts {
+			if s == part {
+				return true
+			}
+		}
+		return false
+	}
+	for i, seg := range segs {
+		if isPart(seg) || isPart(trimID(seg)) {
 			return true
 		}
+		if i+1 < len(segs) {
+			pair := seg + segs[i+1]
+			if isPart(pair) || isPart(trimID(pair)) {
+				return true
+			}
+		}
 	}
-	return false
+	joined := strings.Join(segs, "")
+	return isPart(joined) || isPart(trimID(joined))
 }
 
 func isIDLike(field string) bool {
 	base, _ := fieldBase(field)
 	n := normalise(base)
-	if nonIDWords[n] || isCredentialName(n) {
+	if nonIDWords[n] || isCredentialName(base) {
 		return false
 	}
 	return n == "id" || n == "uuid" || n == "guid" ||
@@ -163,7 +266,7 @@ func isIDLike(field string) bool {
 func isReferenceField(field string) bool {
 	base, bracket := fieldBase(field)
 	n := normalise(base)
-	if nonIDWords[n] || isCredentialName(n) {
+	if nonIDWords[n] || isCredentialName(base) {
 		return false
 	}
 	if b := normalise(bracket); (b == "id" || b == "uuid" || b == "guid") &&
@@ -176,20 +279,63 @@ func isReferenceField(field string) bool {
 	return strings.HasSuffix(n, "id") || strings.HasSuffix(n, "ids") || bindingNames[n]
 }
 
+// canonicalField folds bracket spellings of one reference
+// field together: project[id] is project_id, project_id[]
+// and project_id[0] are project_id.
+func canonicalField(field string) string {
+	base, bracket := fieldBase(field)
+	if !strings.Contains(field, "[") {
+		return field
+	}
+	switch normalise(bracket) {
+	case "id", "uuid", "guid":
+		return base + "_id"
+	case "":
+		return base
+	}
+	if numericRe.MatchString(bracket) {
+		return base
+	}
+	return field
+}
+
+// isDisclosureField accepts every shape that could later be
+// bound (reference fields, including flat owner/workspace
+// names) plus bare id/uuid/guid, so provenance is symmetric
+// with binding.
+func isDisclosureField(field string) bool {
+	return isIDLike(field) || isReferenceField(field)
+}
+
 // canonicalValue folds spellings of one identifier together:
 // surrounding space, UUID/ObjectId hex case and leading-zero
 // integers are the same value disclosed and later bound.
 func canonicalValue(v string) string {
 	v = strings.TrimSpace(v)
+	if len(v) >= len("urn:uuid:") &&
+		strings.EqualFold(v[:len("urn:uuid:")], "urn:uuid:") {
+		v = v[len("urn:uuid:"):]
+	}
+	if len(v) >= 2 && v[0] == '{' && v[len(v)-1] == '}' {
+		v = v[1 : len(v)-1]
+	}
 	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
 		return strings.ToLower(v)
 	}
-	if numericRe.MatchString(strings.TrimPrefix(v, "-")) {
-		sign := ""
-		digits := v
-		if strings.HasPrefix(digits, "-") {
-			sign, digits = "-", digits[1:]
-		}
+	if bareUUIDRe.MatchString(v) {
+		// The bare 32-hex spelling of a UUID is the same
+		// identifier as the hyphenated spelling.
+		s := strings.ToLower(v)
+		return s[:8] + "-" + s[8:12] + "-" + s[12:16] + "-" +
+			s[16:20] + "-" + s[20:]
+	}
+	sign, digits := "", v
+	if strings.HasPrefix(digits, "+") {
+		digits = digits[1:]
+	} else if strings.HasPrefix(digits, "-") {
+		sign, digits = "-", digits[1:]
+	}
+	if digits != "" && numericRe.MatchString(digits) {
 		digits = strings.TrimLeft(digits, "0")
 		if digits == "" {
 			return "0"
@@ -246,8 +392,8 @@ func collectFieldsUnder(v any, parent string, include func(string) bool, out map
 			name := k
 			// {"workspace":{"id":X}} binds workspace_id; a bare
 			// id under an envelope (data/result) is the own object.
-			if n := normalise(k); (n == "id" || n == "uuid") && parent != "" &&
-				!envelopeNames[normalise(parent)] && !isCredentialName(normalise(parent)) {
+			if n := normalise(k); (n == "id" || n == "uuid" || n == "guid") && parent != "" &&
+				!envelopeNames[normalise(parent)] && !isCredentialName(parent) {
 				name = parent + "_id"
 			}
 			if include(name) {
@@ -280,6 +426,7 @@ func bodyFields(body string, include func(string) bool) map[string][]string {
 	if len(body) > maxBodyScan {
 		body = body[:maxBodyScan]
 	}
+	body = strings.TrimPrefix(body, "\ufeff")
 	if strings.TrimSpace(body) == "" {
 		return out
 	}
@@ -287,16 +434,17 @@ func bodyFields(body string, include func(string) bool) map[string][]string {
 		collectFields(parsed, include, out)
 		return out
 	}
-	// Form-encoded bodies carry the same binding shape.
-	if values, err := url.ParseQuery(body); err == nil {
-		for field, vals := range values {
-			if !include(field) {
-				continue
-			}
-			for _, v := range vals {
-				if strongValue(v) {
-					out[field] = append(out[field], canonicalValue(v))
-				}
+	// Form-encoded bodies carry the same binding shape. One
+	// malformed pair must not discard the rest, and
+	// semicolon separators carry the same pairs.
+	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
+	for field, vals := range values {
+		if !include(field) {
+			continue
+		}
+		for _, v := range vals {
+			if strongValue(v) {
+				out[field] = append(out[field], canonicalValue(v))
 			}
 		}
 	}
@@ -342,12 +490,18 @@ func templateOf(rawURL string) string {
 	parts := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 				return -1
 			}
 			return r
 		}, seg)
 		if seg == "" {
+			continue
+		}
+		if utf8.RuneCountInString(seg) > 128 {
+			// An over-long segment is a value, not route
+			// structure; never print it verbatim.
+			parts = append(parts, "{redacted}")
 			continue
 		}
 		if models.IsTokenPathSegment(seg) {
@@ -381,7 +535,7 @@ func referencesIn(ex models.Exchange) []reference {
 			}
 			for _, v := range parsed.Query()[field] {
 				if strongValue(v) {
-					refs = append(refs, reference{field, LocationQuery, canonicalValue(v)})
+					refs = append(refs, reference{canonicalField(field), LocationQuery, canonicalValue(v)})
 				}
 			}
 		}
@@ -394,7 +548,7 @@ func referencesIn(ex models.Exchange) []reference {
 	sort.Strings(names)
 	for _, field := range names {
 		for _, v := range fields[field] {
-			refs = append(refs, reference{field, LocationBody, v})
+			refs = append(refs, reference{canonicalField(field), LocationBody, v})
 		}
 	}
 	// The same reference repeated in one exchange (duplicate
@@ -432,6 +586,9 @@ type Entry struct {
 // Detail explains the entry in one sentence.
 func foldControls(s string) string {
 	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
@@ -444,8 +601,13 @@ func (e Entry) Detail() string {
 	e.SourceIdentity = foldControls(e.SourceIdentity)
 	e.Field = foldControls(e.Field)
 	e.Template = foldControls(e.Template)
-	if e.SourceIdentity != "" {
+	if e.SourceIdentity != "" && e.SourceIdentity != "(unlabelled)" &&
+		e.UsingIdentity != "(unlabelled)" {
 		return fmt.Sprintf("%s bound %s (%s) on %s %s to %d value(s) first disclosed to %s and never to the caller: %d hit(s), %d served, %d refused — a shared object looks identical, so ownership decides",
+			e.UsingIdentity, e.Field, e.Location, e.Method, e.Template, e.DistinctValues, e.SourceIdentity, e.Hits, e.Served, e.Refused)
+	}
+	if e.SourceIdentity != "" && e.SourceIdentity != "(unlabelled)" {
+		return fmt.Sprintf("%s bound %s (%s) on %s %s to %d value(s) first disclosed to %s; the caller is unlabelled, so provenance is unproven: %d hit(s), %d served, %d refused — ownership decides",
 			e.UsingIdentity, e.Field, e.Location, e.Method, e.Template, e.DistinctValues, e.SourceIdentity, e.Hits, e.Served, e.Refused)
 	}
 	return fmt.Sprintf("%s bound %s (%s) on %s %s to %d value(s) with no disclosure provenance in the recordings: %d hit(s), %d served, %d refused — the reference may be legitimate, so ownership decides",
@@ -467,27 +629,38 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	entries := map[string]*agg{}
 
 	for _, ex := range exchanges {
-		method := normalizeMethod(ex.Method)
+		method := effectiveMethod(ex, normalizeMethod(ex.Method))
 		identity := normalizeLabel(ex.IdentityLabel)
+		// An unlabelled party cannot be proven the same as
+		// (or different from) any other party: it never
+		// suppresses a binding as "own" and never proves
+		// cross-identity on its own.
+		displayIdentity := identity
+		if displayIdentity == "" {
+			displayIdentity = "(unlabelled)"
+		}
 		if stateChanging[method] {
 			template := templateOf(ex.URL)
 			for _, ref := range referencesIn(ex) {
 				d, known := disclosed[ref.value]
-				if known && d.seenBy[identity] {
+				if known && identity != "" && d.seenBy[identity] {
 					continue
 				}
 				source := ""
 				if known {
 					source = d.firstSource
+					if source == "" {
+						source = "(unlabelled)"
+					}
 				}
-				key := strings.Join([]string{method, template, normalise(ref.field), ref.location, source, identity}, "\x00")
+				key := strings.Join([]string{method, template, normalise(ref.field), ref.location, source, displayIdentity}, "\x00")
 				a, exists := entries[key]
 				if !exists {
 					a = &agg{
 						entry: Entry{
 							Method: method, Template: template, Field: sanitizeField(ref.field),
 							Location: ref.location, SourceIdentity: source,
-							UsingIdentity: identity,
+							UsingIdentity: displayIdentity,
 						},
 						values: map[string]bool{},
 					}
@@ -505,7 +678,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 
 		if ex.Status >= 200 && ex.Status < 300 {
-			fields := bodyFields(ex.ResponseBody, isIDLike)
+			fields := bodyFields(ex.ResponseBody, isDisclosureField)
 			names := make([]string, 0, len(fields))
 			for field := range fields {
 				names = append(names, field)
@@ -518,7 +691,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						d = &disclosure{firstSource: identity, seenBy: map[string]bool{}}
 						disclosed[value] = d
 					}
-					d.seenBy[identity] = true
+					if identity != "" {
+						d.seenBy[identity] = true
+					}
 				}
 			}
 		}
@@ -528,7 +703,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, a := range entries {
 		entry := a.entry
 		entry.DistinctValues = len(a.values)
-		cross := entry.SourceIdentity != ""
+		cross := entry.SourceIdentity != "" &&
+			entry.SourceIdentity != "(unlabelled)" &&
+			entry.UsingIdentity != "(unlabelled)"
 		switch {
 		case entry.Served > 0 && cross:
 			entry.Verdict = VerdictCrossServed
@@ -574,22 +751,88 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// effectiveMethod resolves POST method tunnelling: a POST
+// carrying _method/method_override PUT/PATCH/DELETE (query
+// or body) is that route for grouping. Overrides to safe
+// verbs are ignored by frameworks and stay POST.
+func effectiveMethod(ex models.Exchange, method string) string {
+	if method != "POST" {
+		return method
+	}
+	override := ""
+	if parsed, err := url.Parse(ex.URL); err == nil {
+		for _, name := range []string{"_method", "method_override"} {
+			if vals := parsed.Query()[name]; len(vals) > 0 {
+				override = vals[0]
+				break
+			}
+		}
+	}
+	if override == "" {
+		override = overrideInBody(ex.RequestBody)
+	}
+	switch strings.ToUpper(strings.TrimSpace(override)) {
+	case "PUT", "PATCH", "DELETE":
+		return strings.ToUpper(strings.TrimSpace(override))
+	}
+	return method
+}
+
+func overrideInBody(body string) string {
+	if len(body) > maxBodyScan {
+		body = body[:maxBodyScan]
+	}
+	body = strings.TrimPrefix(body, "\ufeff")
+	if parsed, err := jsonx.Parse([]byte(body)); err == nil {
+		if obj, ok := parsed.(*jsonx.Object); ok {
+			for _, name := range []string{"_method", "method_override"} {
+				if s, ok := obj.Values[name].(string); ok {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
+	for _, name := range []string{"_method", "method_override"} {
+		if vals := values[name]; len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+// normalizeLabel folds an identity label to its first
+// field, dropping format characters and blanking
+// controls, so padded spellings aggregate and a label
+// cannot inject Detail lines. Case is preserved.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return ""
+	}
+	label = fields[0]
+	if utf8.RuneCountInString(label) > 128 {
+		label = string([]rune(label)[:128])
+	}
+	return label
 }
 
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
 		}
-		return r
+		return foldRune(r)
 	}, method)
 	return strings.ToUpper(method)
 }
@@ -603,8 +846,11 @@ func sanitizeField(field string) string {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		return foldRune(r)
 	}, field)
+	if utf8.RuneCountInString(field) > 128 {
+		return "{redacted}"
+	}
 	if folded := models.FoldPathSegment(field); folded != field {
 		return folded
 	}

@@ -31,7 +31,7 @@ var rawTextElements = map[string]bool{
 // scanTags calls fn for every start tag outside comments
 // and template content, in document order.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	templateDepth := 0
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -40,11 +40,22 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			// Abruptly closed comments (<!--> and <!--->)
+			// and the incorrect --!> close end the comment
+			// in browsers; what follows is live markup.
+			if strings.HasPrefix(body[i:], "<!-->") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(body[i:], "<!--->") {
+				i += 6
+				continue
+			}
+			end := commentEnd(body[i+4:])
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
-			i += 4 + end + 3
+			i += 4 + end
 			continue
 		}
 		k := i + 1
@@ -152,7 +163,7 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 			s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := asciiLower(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -197,4 +208,29 @@ func isHTMLSpace(c byte) bool {
 func isASCIIAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 		c >= '0' && c <= '9'
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indexes stay valid for the original.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// commentEnd returns the index just past the first -->
+// or --!> in s, or -1 if the comment never closes.
+func commentEnd(s string) int {
+	best := -1
+	if i := strings.Index(s, "-->"); i >= 0 {
+		best = i + 3
+	}
+	if i := strings.Index(s, "--!>"); i >= 0 && (best < 0 || i+4 < best) {
+		best = i + 4
+	}
+	return best
 }

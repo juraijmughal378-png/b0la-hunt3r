@@ -30,7 +30,8 @@
 //     hosts. Values are compared by SHA-256 hash and never
 //     stored or printed.
 //   - secret_in_url: a sensitive parameter name carried a
-//     non-empty value in the URL query string, or the URL
+//     non-empty value in the URL query string or fragment
+//     (OAuth implicit-flow callbacks), or the URL
 //     embedded userinfo credentials. URLs land in logs,
 //     proxies and browser history (CWE-598).
 //   - redirect_leaves_scope: a 3xx response followed a
@@ -43,7 +44,9 @@
 //     baseline and every other host is listed — a CDN or
 //     auth host will appear here, which is the point: an
 //     operator confirms it before replay, not after.
-//   - destructive_write_recorded: a DELETE, or a write to
+//   - destructive_write_recorded: a DELETE (including a
+//     _method/method_override DELETE the server acted
+//     on), or a write to
 //     a destructive/financial path (delete, remove,
 //     transfer, payment, withdraw, purge, reset), that
 //     succeeded (2xx). Replaying it cross-identity is
@@ -70,12 +73,15 @@ package safetypolicy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -152,6 +158,12 @@ var sensitiveNames = map[string]bool{
 	"privatekey": true, "otp": true, "totp": true,
 	"authorization": true, "cookie": true, "credential": true,
 	"clientsecret": true, "signingkey": true,
+	"authtoken": true, "apitoken": true, "idtoken": true,
+	"xapikey": true, "secretkey": true, "accesskey": true,
+	"csrftoken": true, "xsrftoken": true, "signature": true,
+	"auth": true, "session": true, "sessionkey": true,
+	"passphrase": true, "jwt": true, "remembertoken": true,
+	"confirmationtoken": true, "invitationtoken": true,
 }
 
 func normalise(name string) string {
@@ -183,10 +195,40 @@ func canonicalHost(host, scheme string) string {
 		}
 	}
 	host = strings.TrimSuffix(host, ".")
-	if decoded, err := url.PathUnescape(host); err == nil {
+	if decoded, err := url.PathUnescape(host); err == nil &&
+		validHostChars(decoded) {
+		// Only a decoding that stays host-shaped is
+		// folded; %0a/%2f/%20 spellings keep their
+		// encoded form so no control, slash or space
+		// can ride into a subject, host list or Detail.
 		host = strings.ToLower(decoded)
 	}
-	if isLoopbackHost(host) {
+	if !validHostChars(host) {
+		// A spelling that arrived already decoded
+		// (a literal space/control/slash in the host)
+		// is re-encoded, never emitted raw.
+		var b strings.Builder
+		for _, r := range host {
+			if validHostChars(string(r)) {
+				b.WriteRune(r)
+			} else {
+				for _, c := range []byte(string(r)) {
+					fmt.Fprintf(&b, "%%%02x", c)
+				}
+			}
+		}
+		host = b.String()
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		// Expanded/compressed IPv6 and IPv4-mapped
+		// spellings of one address are one host;
+		// every loopback spelling is localhost.
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	} else if isLoopbackHost(host) {
 		host = "localhost"
 	} else if ip, ok := parseWHATWGIPv4(host); ok {
 		host = ip
@@ -208,6 +250,23 @@ func canonicalHost(host, scheme string) string {
 	return host
 }
 
+// validHostChars reports whether s contains only
+// characters a host spelling may carry (letters, digits
+// and -._:%); anything else is an injection shape.
+func validHostChars(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			continue
+		}
+		switch r {
+		case '-', '.', '_', ':', '%':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func isAllDigits(s string) bool {
 	for _, r := range s {
 		if r < '0' || r > '9' {
@@ -217,7 +276,27 @@ func isAllDigits(s string) bool {
 	return s != ""
 }
 
-func isSensitive(name string) bool { return sensitiveNames[normalise(name)] }
+func isSensitive(name string) bool {
+	n := normalise(name)
+	// Plural carriers (api_keys, tokens) hold the same
+	// secrets as their singular form.
+	return sensitiveNames[n] || sensitiveNames[strings.TrimSuffix(n, "s")]
+}
+
+// isOverrideName reports whether a field/parameter name is
+// a method-override carrier (_method and friends), whose
+// value — not the recorded method — is what the server
+// acted on.
+func isOverrideName(name string) bool {
+	if strings.EqualFold(strings.TrimSpace(name), "_method") {
+		return true
+	}
+	switch normalise(name) {
+	case "methodoverride", "xhttpmethodoverride":
+		return true
+	}
+	return false
+}
 
 var redirectParams = map[string]bool{
 	"next": true, "returnto": true, "returnurl": true,
@@ -257,14 +336,24 @@ func hashValue(v string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// bodySecrets returns sensitive string fields in a JSON
-// body: normalised field name -> values. Also reports
-// whether an idempotency key field was present.
+// bodySecrets returns sensitive fields in a JSON or
+// form body: normalised field name -> values. Also
+// reports whether a non-empty idempotency key field was
+// present. An empty key field protects nothing, so it
+// does not count.
 func bodySecrets(body string) (map[string][]string, bool) {
+	secrets, idem, _ := bodyScan(body)
+	return secrets, idem
+}
+
+// bodyScan is bodySecrets plus the method-override value
+// (_method / method_override) the body carried, if any.
+func bodyScan(body string) (map[string][]string, bool, string) {
 	out := map[string][]string{}
 	idem := false
+	override := ""
 	if strings.TrimSpace(body) == "" {
-		return out, false
+		return out, false, ""
 	}
 	if len(body) > 4<<20 {
 		body = body[:4<<20]
@@ -282,17 +371,34 @@ func bodySecrets(body string) (map[string][]string, bool) {
 			name, _ = url.QueryUnescape(strings.ReplaceAll(name, "+", " "))
 			value, _ = url.QueryUnescape(strings.ReplaceAll(value, "+", " "))
 			n := normalise(name)
-			if n == "idempotencykey" || n == "idempotency" {
+			if (n == "idempotencykey" || n == "idempotency") &&
+				strings.TrimSpace(value) != "" {
 				idem = true
+			}
+			if isOverrideName(name) && value != "" {
+				override = normalizeMethod(value)
 			}
 			if value != "" && isSensitive(name) {
 				out[n] = append(out[n], value)
 			}
 		}
-		return out, idem
+		return out, idem, override
 	}
-	var walk func(v any, depth int)
-	walk = func(v any, depth int) {
+	// scalar renders a string or numeric field value;
+	// numeric OTPs/PINs are credentials too.
+	scalar := func(v any) (string, bool) {
+		switch value := v.(type) {
+		case string:
+			return value, value != ""
+		case json.Number:
+			return value.String(), true
+		}
+		return "", false
+	}
+	// inherited names the sensitive field whose array
+	// value is being walked ({"token": ["..."]}).
+	var walk func(v any, depth int, inherited string)
+	walk = func(v any, depth int, inherited string) {
 		if depth <= 0 {
 			return
 		}
@@ -300,22 +406,40 @@ func bodySecrets(body string) (map[string][]string, bool) {
 		case *jsonx.Object:
 			for _, key := range node.Keys {
 				n := normalise(key)
+				child := node.Values[key]
 				if n == "idempotencykey" || n == "idempotency" {
-					idem = true
+					if value, ok := scalar(child); ok &&
+						strings.TrimSpace(value) != "" {
+						idem = true
+					}
 				}
-				if s, ok := node.Values[key].(string); ok && s != "" && isSensitive(key) {
-					out[n] = append(out[n], s)
+				if isOverrideName(key) {
+					if value, ok := child.(string); ok && value != "" {
+						override = normalizeMethod(value)
+					}
 				}
-				walk(node.Values[key], depth-1)
+				if isSensitive(key) {
+					if value, ok := scalar(child); ok {
+						out[n] = append(out[n], value)
+					}
+					walk(child, depth-1, n)
+				} else {
+					walk(child, depth-1, "")
+				}
 			}
 		case []any:
 			for _, item := range node {
-				walk(item, depth-1)
+				if inherited != "" {
+					if value, ok := scalar(item); ok {
+						out[inherited] = append(out[inherited], value)
+					}
+				}
+				walk(item, depth-1, inherited)
 			}
 		}
 	}
-	walk(parsed, 8)
-	return out, idem
+	walk(parsed, 8, "")
+	return out, idem, override
 }
 
 // externalHost returns the canonical external host a
@@ -367,8 +491,10 @@ func externalHost(value, ownHost string) string {
 }
 
 var destructiveWords = []string{
-	"delete", "remove", "destroy", "purge", "wipe",
+	"delete", "deletion", "remove", "removal", "destroy",
+	"purge", "wipe", "erase", "truncate", "deactivate",
 	"transfer", "payment", "pay", "withdraw", "refund",
+	"charge", "checkout", "purchase", "payout",
 	"reset", "revoke", "terminate", "cancel",
 }
 
@@ -376,6 +502,14 @@ func isDestructive(method, path string) bool {
 	if method == "DELETE" {
 		return true
 	}
+	// One extra decoding pass: a double-encoded
+	// /%2564elete still names the delete route to a
+	// server that decodes twice, and control spellings
+	// (/delete%00.json) must not split the word.
+	if decoded, err := url.PathUnescape(path); err == nil {
+		path = decoded
+	}
+	path = cleanSegment(path)
 	// Split camel humps too: deleteUser is a delete.
 	var spaced strings.Builder
 	for i, r := range path {
@@ -386,7 +520,9 @@ func isDestructive(method, path string) bool {
 	}
 	lower := strings.ToLower(spaced.String())
 	for _, seg := range strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '/' || r == '-' || r == '_' || r == '.' || r == ';'
+		return r == '/' || r == '-' || r == '_' || r == '.' ||
+			r == ';' || r == ':' || r == '+' || r == '=' ||
+			r == ',' || r == '|'
 	}) {
 		seg = strings.TrimSuffix(seg, "s")
 		for _, w := range destructiveWords {
@@ -411,10 +547,24 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 	allowedSet := map[string]bool{}
 	for _, h := range allowed {
 		h = strings.TrimSpace(h)
+		if h == "" {
+			// A blank entry names no host; it must not
+			// disable the modal-host baseline.
+			continue
+		}
 		if u, err := url.Parse(decodePercentHost(h)); err == nil && u.Host != "" {
 			allowedSet[canonicalHost(u.Host, strings.ToLower(u.Scheme))] = true
+		} else if strings.Contains(h, "://") {
+			continue // scheme with no host names nothing
 		} else {
-			allowedSet[canonicalHost(h, "")] = true
+			// Bare host, possibly with a path tail
+			// (api.test/admin): the host is the scope.
+			if i := strings.IndexAny(h, "/?#"); i >= 0 {
+				h = h[:i]
+			}
+			if h != "" {
+				allowedSet[canonicalHost(h, "")] = true
+			}
 		}
 	}
 	hostCounts := map[string]int{}
@@ -497,7 +647,10 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 		identity := normalizeLabel(ex.IdentityLabel)
 		subject := method + " " + templateOf(u)
 
-		if host != "" && ex.RequestHeaders != nil {
+		// An empty identity label means "unknown": two
+		// unlabelled exchanges cannot prove one identity's
+		// credential header moved hosts.
+		if host != "" && identity != "" && ex.RequestHeaders != nil {
 			for _, header := range []string{"authorization", "cookie"} {
 				if !models.HasHeader(ex.RequestHeaders, header) {
 					continue
@@ -525,34 +678,54 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 			}
 		}
 		idem := models.HasHeader(ex.RequestHeaders, "idempotency-key")
+		override := ""
 		// Manual pair parsing: ";" separates pairs and a
 		// malformed pair must not drop its neighbours.
-		for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
-			return r == '&' || r == ';'
-		}) {
-			rawName, rawValue, _ := strings.Cut(pair, "=")
-			name, _ := url.QueryUnescape(strings.ReplaceAll(rawName, "+", " "))
-			v, _ := url.QueryUnescape(strings.ReplaceAll(rawValue, "+", " "))
-			n := normalise(name)
-			if n == "idempotencykey" || n == "idempotency" {
-				idem = true
-			}
-			if v == "" {
-				continue
-			}
-			if isSensitive(name) {
-				add(VerdictSecretInURL, subject+" ?"+displayParam(name), identity, host)
-				noteSecret(v, host, identity)
-			}
-			if redirectParams[n] && ex.Status >= 300 && ex.Status < 400 {
-				if ext := externalHost(v, host); ext != "" {
-					add(VerdictRedirectLeavesScope, subject+" ?"+displayParam(name), identity, ext)
+		// Query and fragment both carry secrets (OAuth
+		// implicit-flow callbacks land in the fragment);
+		// only the query can carry a redirect target or
+		// a method override the server acted on.
+		scanPairs := func(raw, marker string, isQuery bool) {
+			for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+				return r == '&' || r == ';'
+			}) {
+				rawName, rawValue, _ := strings.Cut(pair, "=")
+				name, _ := url.QueryUnescape(strings.ReplaceAll(rawName, "+", " "))
+				v, _ := url.QueryUnescape(strings.ReplaceAll(rawValue, "+", " "))
+				n := normalise(name)
+				if (n == "idempotencykey" || n == "idempotency") &&
+					strings.TrimSpace(v) != "" {
+					idem = true
+				}
+				if isQuery && isOverrideName(name) && v != "" {
+					override = normalizeMethod(v)
+				}
+				if v == "" {
+					continue
+				}
+				if isSensitive(name) {
+					add(VerdictSecretInURL, subject+" "+marker+displayParam(name), identity, host)
+					noteSecret(v, host, identity)
+				}
+				if isQuery && redirectParams[n] && ex.Status >= 300 && ex.Status < 400 {
+					if ext := externalHost(v, host); ext != "" {
+						add(VerdictRedirectLeavesScope, subject+" ?"+displayParam(name), identity, ext)
+					}
 				}
 			}
 		}
-		secrets, bodyIdem := bodySecrets(ex.RequestBody)
+		scanPairs(u.RawQuery, "?", true)
+		fragment := u.EscapedFragment()
+		if i := strings.Index(fragment, "?"); i >= 0 {
+			fragment = fragment[i+1:]
+		}
+		scanPairs(fragment, "#", false)
+		secrets, bodyIdem, bodyOverride := bodyScan(ex.RequestBody)
 		if bodyIdem {
 			idem = true
+		}
+		if override == "" {
+			override = bodyOverride
 		}
 		for _, values := range secrets {
 			for _, v := range values {
@@ -560,10 +733,16 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 			}
 		}
 
-		write := method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+		// A method override is the method the server
+		// acted on: POST + _method=DELETE is a delete.
+		effective := method
+		if override != "" {
+			effective = override
+		}
+		write := effective == "POST" || effective == "PUT" || effective == "PATCH" || effective == "DELETE"
 		succeeded := ex.Status >= 200 && ex.Status < 300
 		if write && succeeded {
-			if isDestructive(method, u.Path) {
+			if isDestructive(effective, u.Path) {
 				add(VerdictDestructiveWrite, subject, identity, host)
 			} else if !idem {
 				add(VerdictUnsafeWrite, subject, identity, host)

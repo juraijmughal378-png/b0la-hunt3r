@@ -24,6 +24,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/stateverify"
 )
 
 // Severity values for Problem.Severity.
@@ -84,6 +86,8 @@ type Check struct {
 	Name          string `json:"name"`
 	Kind          string `json:"kind,omitempty"` // "write" (default when empty), "read" or "function"
 	ReadURL       string `json:"read_url"`
+	ReadMethod    string `json:"read_method,omitempty"` // GET (default) or POST (GraphQL query snapshot)
+	ReadBody      string `json:"read_body,omitempty"`   // GraphQL query envelope
 	WriteMethod   string `json:"write_method"`
 	WriteURL      string `json:"write_url"`
 	WriteBody     string `json:"write_body,omitempty"`
@@ -415,6 +419,20 @@ func Lint(plan Plan) []Problem {
 			}
 		} else if strings.TrimSpace(check.ReadURL) != "" {
 			lintURL(add, label, "read_url", check.ReadURL)
+		}
+		// GraphQL snapshot leg (2026-12-19): read_method
+		// GET/POST only; a read_body must be a single
+		// GraphQL query operation — a mutation in a read
+		// leg would execute as the owner/other identity
+		// and manufacture or destroy proof.
+		if rm := strings.ToUpper(strings.TrimSpace(check.ReadMethod)); rm != "" && rm != "GET" && rm != "POST" {
+			add(label, SeverityError, "read_method must be GET or POST (GraphQL query)")
+		}
+		if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsGraphQLQueryBody(check.ReadBody) {
+			add(label, SeverityError, "read_body is not a single GraphQL query operation; mutation/subscription/batch documents are refused")
+		}
+		if markerLike.MatchString(check.ReadBody) {
+			add(label, SeverityError, "read_body contains {{marker}}: the marker must never be sent in a read leg")
 		}
 		if strings.TrimSpace(check.WriteURL) != "" {
 			lintURL(add, label, "write_url", check.WriteURL)

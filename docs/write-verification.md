@@ -65,11 +65,26 @@ Exit codes: `0` not confirmed, `1` reportable finding
 usage/safety refusal, `3` confirmed once (candidate) or
 inconclusive.
 
+GraphQL targets (2026-12-19): the snapshot read may be
+a GraphQL query over POST — `--read-method POST
+--read-body '{"query":"query($id: ID!) { node(id: $id)
+{ id body } }","variables":{"id":"..."}}'` — with the
+delete/update mutation as the `--write-body`. The
+snapshot gate refuses mutation/subscription/batch
+documents, duplicate envelope keys, and mutations
+smuggled via GET URL parameters, before any traffic:
+the owner is never made to execute a mutation during
+the snapshot leg. See `docs/graphql-live-lab.md`.
+
 ## 3. Run the authorization matrix
 
 One plan file, every method, one table — the partial
 fix (read patched, write/delete forgotten) shows up at
 a glance. See `examples/authz-matrix-plan.json`.
+GraphQL checks set `read_method: "POST"` plus a
+`read_body` query envelope (snapshot/read leg) and the
+mutation as `write_body`; `plan-lint` refuses a
+mutation in a read leg before any traffic.
 
 ```sh
 b0la-hunt3r authz-matrix \

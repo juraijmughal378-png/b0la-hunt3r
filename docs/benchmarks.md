@@ -221,3 +221,13 @@ this offline harness does not measure. Reproduce:
 cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r && cd ..
 /tmp/b0la-hunt3r similarity-bench
 ```
+
+## GraphQL lab proof timing (2026-12-19)
+
+`gql-live` (controlled local lab, loopback): full suite
+— 3 read paths judged twice + delete mutation verified
+twice with cleanup — observed ~5–7 ms total per mode on
+this VM (machine-local). `BenchmarkRunProofsVulnerable`
+≈4.7 ms/op in a quiet run (30 iterations). Timing proves the
+engine is not the bottleneck; it is not a benchmark
+against Autorize or any third-party product.

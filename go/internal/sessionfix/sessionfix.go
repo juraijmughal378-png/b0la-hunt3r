@@ -84,6 +84,8 @@
 package sessionfix
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -91,6 +93,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -123,6 +126,18 @@ type Entry struct {
 // Detail explains the entry in one sentence. It is
 // value-free: shapes and counts only.
 func (e Entry) Detail() string {
+	// Scrub even hand-built entries: Detail must never
+	// print a secret-shaped method, template segment or
+	// identity (2026-12-19).
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplate(e.Template)
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" {
+			ids = append(ids, label)
+		}
+	}
+	e.Identities = ids
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
@@ -278,7 +293,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // login POST (2xx or 3xx — recordings cannot tell a
 // validation failure from an accepted login).
 func isLoginSuccess(ex models.Exchange, template string) bool {
-	if !strings.EqualFold(strings.TrimSpace(ex.Method), "POST") {
+	if normalizeMethod(ex.Method) != "POST" {
 		return false
 	}
 	if ex.Status < 200 || ex.Status >= 400 {
@@ -308,7 +323,7 @@ func isLogout(ex models.Exchange, template string) bool {
 	if hasSegment(template, "logout", "signout") {
 		return true
 	}
-	if !strings.EqualFold(strings.TrimSpace(ex.Method), "DELETE") {
+	if normalizeMethod(ex.Method) != "DELETE" {
 		return false
 	}
 	switch lastSegment(template) {
@@ -332,24 +347,58 @@ func isLogout(ex models.Exchange, template string) bool {
 // "sign-in" reads as "signin"), equals one of the wanted
 // tokens.
 func hasSegment(template string, wants ...string) bool {
-	for _, seg := range strings.Split(strings.ToLower(template), "/") {
-		joined := strings.NewReplacer("-", "", "_", "", ".", "").Replace(seg)
-		for _, want := range wants {
-			if joined == want {
-				return true
+	for _, seg := range strings.Split(foldLookalikes(template), "/") {
+		tokens := segmentTokens(seg)
+		// Drop a trailing file extension: login.php and
+		// login.json are login routes.
+		if n := len(tokens); n > 1 {
+			switch tokens[n-1] {
+			case "php", "json", "html", "htm", "aspx", "jsp", "do":
+				tokens = tokens[:n-1]
 			}
 		}
-		for _, tok := range strings.FieldsFunc(seg, func(r rune) bool {
-			return r == '-' || r == '_' || r == '.'
-		}) {
+		// The wanted word must end the segment:
+		// user-login and sign-in count, login-history
+		// does not (2026-12-19).
+		for i := range tokens {
+			joined := strings.Join(tokens[i:], "")
 			for _, want := range wants {
-				if tok == want {
+				if joined == want {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// segmentTokens splits a segment on - _ . and camelCase
+// humps, lower-cased: userLogin -> [user login].
+func segmentTokens(seg string) []string {
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	runes := []rune(seg)
+	for i, r := range runes {
+		if r == '-' || r == '_' || r == '.' {
+			flush()
+			continue
+		}
+		if r >= 'A' && r <= 'Z' && len(cur) > 0 &&
+			(runes[i-1] >= 'a' && runes[i-1] <= 'z' ||
+				i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z' &&
+					runes[i-1] >= 'A' && runes[i-1] <= 'Z') {
+			flush()
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
 }
 
 // setsSessionCookie reports whether the response set a
@@ -388,15 +437,17 @@ func sessionIDParams(rawURL string) []string {
 		if decoded, err := url.QueryUnescape(name); err == nil {
 			name = decoded
 		}
+		name = paramBaseName(name)
 		if value != "" && isSessionIDName(name) {
-			found[strings.ToLower(name)] = true
+			found[strings.ToLower(foldLookalikes(name))] = true
 		}
 	}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		for _, matrix := range strings.Split(seg, ";")[1:] {
 			name, value, _ := strings.Cut(matrix, "=")
+			name = paramBaseName(name)
 			if value != "" && isSessionIDName(name) {
-				found[";"+strings.ToLower(name)] = true
+				found[";"+strings.ToLower(foldLookalikes(name))] = true
 			}
 		}
 	}
@@ -408,11 +459,11 @@ func sessionIDParams(rawURL string) []string {
 // ASP.NET_SessionId are the names frameworks use).
 func isSessionIDName(name string) bool {
 	norm := strings.NewReplacer("_", "", "-", "", ".", "").
-		Replace(strings.ToLower(name))
+		Replace(strings.ToLower(foldLookalikes(name)))
 	switch norm {
 	case "jsessionid", "phpsessid", "sessionid", "sid",
 		"sessid", "connectsid", "aspnetsessionid",
-		"cfid", "cftoken":
+		"cfid", "cftoken", "laravelsession":
 		return true
 	}
 	return false
@@ -429,13 +480,21 @@ func hostOf(rawURL string) string {
 	// Loopback spellings and percent-encoded hosts name
 	// the same authority for pairing (wave 43).
 	host := canonicalHostname(parsed.Hostname())
-	port := strings.TrimLeft(parsed.Port(), "0")
-	if port == "" ||
-		strings.EqualFold(parsed.Scheme, "https") && port == "443" ||
-		strings.EqualFold(parsed.Scheme, "http") && port == "80" {
+	rawPort := parsed.Port()
+	if rawPort == "" {
 		return host
 	}
-	return host + ":" + port
+	portNum, err := strconv.Atoi(rawPort)
+	if err != nil || portNum > 65535 {
+		// Malformed authority: never pairs (2026-12-19).
+		return ""
+	}
+	// Port 0 is its own authority, never the default.
+	if strings.EqualFold(parsed.Scheme, "https") && portNum == 443 ||
+		strings.EqualFold(parsed.Scheme, "http") && portNum == 80 {
+		return host
+	}
+	return host + ":" + strconv.Itoa(portNum)
 }
 
 // templateOf collapses ID-shaped segments of a URL path
@@ -463,10 +522,11 @@ func templateOf(rawURL string) string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
+		seg = foldLookalikes(seg)
 		if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, escapeSegment(models.FoldPathSegment(seg)))
+			segments = append(segments, escapeSegment(scrubSegment(seg)))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -500,24 +560,30 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// normalizeLabel folds an identity label to its first
-// field with controls blanked and zero-width characters
-// dropped, so padding spellings aggregate and a label
-// cannot inject report lines (wave 43, sibling pattern).
+// normalizeLabel folds an identity label: lookalikes and
+// format characters fold so spelling twins aggregate,
+// case folds, and a secret/email-shaped or oversized
+// label renders {redacted}~hash so distinct labels stay
+// distinct without printing (2026-12-19).
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		utf8.RuneCountInString(label) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
 }
 
 // isLoopbackHost reports whether a hostname (no port, no
@@ -582,9 +648,23 @@ func canonicalHostname(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.TrimSuffix(strings.ToLower(foldLookalikes(host)), ".")
 	if isLoopbackHost(host) {
 		return "localhost"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
 	return host
 }
@@ -629,14 +709,237 @@ func escapeSegment(seg string) string {
 	return seg
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod folds a recorded method: fullwidth
+// spellings aggregate with the plain verb, and a
+// secret-shaped, oversized or non-method-shaped value
+// renders {redacted} instead of printing (2026-12-19).
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+	method = strings.ToUpper(strings.TrimSpace(foldLookalikes(method)))
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// homoglyph letters to the Latin letter they imitate and
+// drops format/bidi characters, so spelling twins
+// aggregate and cannot spoof reports (sibling pattern).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0x2066 && r <= 0x206f ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
 			return -1
 		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ν': 'v', 'κ': 'k',
+	'ι': 'i', 'ω': 'w', 'χ': 'x',
+}
+
+// containsSecretShape reports whether a string carries a
+// credential shape anywhere: a known provider prefix
+// glued into it, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+		"akia", "asia", "aiza", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' ||
+			r == ',' || r == ';' || r == '{' || r == '}'
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// paramBaseName unwraps bracket carriers: sid[] and
+// sid[0] judge as sid, data[sid] as the bracketed name.
+func paramBaseName(name string) string {
+	for {
+		open := strings.Index(name, "[")
+		if open < 0 || !strings.HasSuffix(name, "]") {
+			return name
+		}
+		inner := name[open+1 : len(name)-1]
+		if inner == "" {
+			name = name[:open]
+			continue
+		}
+		if _, err := strconv.Atoi(inner); err == nil {
+			name = name[:open]
+			continue
+		}
+		name = inner
+	}
+}
+
+// scrubSegment folds one template segment for display:
+// oversized, secret-shaped and credential-pair segments
+// never print verbatim.
+func scrubSegment(seg string) string {
+	if utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	inner := strings.Trim(seg, "{}")
+	if containsSecretShape(inner) {
+		return "{redacted}"
+	}
+	if name, _, ok := strings.Cut(seg, "="); ok && isCredentialName(name) {
+		return strings.ToLower(foldLookalikes(name)) + "={redacted}"
+	}
+	if name, _, ok := strings.Cut(seg, ":"); ok && isCredentialName(name) {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+func isCredentialName(name string) bool {
+	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+		Replace(strings.ToLower(foldLookalikes(name)))
+	switch norm {
+	case "password", "passwd", "pwd", "token", "secret",
+		"apikey", "auth", "session", "sessionid", "sid",
+		"credential", "credentials", "authorization":
+		return true
+	}
+	return false
+}
+
+// scrubTemplate applies segment hygiene to a whole
+// template (hand-built entries included).
+func scrubTemplate(template string) string {
+	parts := strings.Split(foldLookalikes(template), "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		parts[i] = escapeSegment(scrubSegment(part))
+	}
+	out := strings.Join(parts, "/")
+	if out == "" {
+		return "/"
+	}
+	return out
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		d := i - oldi
+		if oldi == 0 {
+			d /= 700
+		} else {
+			d /= 2
+		}
+		d += d / outLen
+		k := 0
+		for d > (base-tmin)*tmax/2 {
+			d /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*d/(d+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

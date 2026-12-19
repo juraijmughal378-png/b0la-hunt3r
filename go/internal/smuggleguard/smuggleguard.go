@@ -26,7 +26,8 @@
 // Verdicts:
 //   - smuggleguard_cl_te_both_served (loud): request
 //     carries both Content-Length and Transfer-Encoding
-//     and was served (2xx/3xx) instead of refused.
+//     (canonical or obfuscated spelling of either) and
+//     was served (2xx/3xx) instead of refused.
 //   - smuggleguard_cl_te_both_refused (quiet): both
 //     present but refused (>=400) — the good rejection.
 //   - smuggleguard_te_obfuscated_name (loud): an
@@ -36,7 +37,8 @@
 //     counted.
 //   - smuggleguard_response_cl_te (loud): response
 //     carries both Content-Length and
-//     Transfer-Encoding — response-splitting / cache
+//     Transfer-Encoding (canonical or obfuscated
+//     spelling of either) — response-splitting / cache
 //     desync shape.
 //   - smuggleguard_cl_obfuscated_name (loud): the
 //     Content-Length mirror of the TE variant shape.
@@ -54,11 +56,16 @@
 package smuggleguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -94,10 +101,23 @@ func (e Entry) Detail() string {
 	// Entry: Analyze normalises its inputs, and Detail
 	// strips controls again so no field can inject a
 	// line (or terminal escape) into a report.
-	e.Method = stripControls(e.Method)
-	e.Template = stripControls(e.Template)
-	ids := stripControls(strings.Join(e.Identities, ", "))
-	headers := stripControls(strings.Join(e.Headers, ", "))
+	e.Method = displayMethod(normalizeMethod(e.Method))
+	e.Template = scrubTemplate(e.Template)
+	displayIDs := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if strings.HasPrefix(id, "{redacted}~") {
+			displayIDs = append(displayIDs, id)
+			continue
+		}
+		displayIDs = append(displayIDs,
+			displayLabel(normalizeLabel(id)))
+	}
+	ids := strings.Join(displayIDs, ", ")
+	displayHeaders := make([]string, 0, len(e.Headers))
+	for _, h := range e.Headers {
+		displayHeaders = append(displayHeaders, scrubHeaderLabel(h))
+	}
+	headers := strings.Join(displayHeaders, ", ")
 	switch e.Verdict {
 	case VerdictCLTEBothServed:
 		return fmt.Sprintf("%s %s was served with both Content-Length and Transfer-Encoding on the request — ambiguous framing a chained parser pair could split differently (CL.TE/TE.CL desync shape); %d hit(s), identities %s, statuses %v — signal only: one consistent parser is safe, desync needs a disagreeing chain; fix: reject requests carrying both headers at the edge",
@@ -131,18 +151,24 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		headers    map[string]bool
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, header string) {
-		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		method := displayMethod(normalizeMethod(ex.Method))
+		// Origin scopes grouping (never rendered): the
+		// same path on two hosts is different framing
+		// evidence and must not merge hits/identities.
+		origin := canonicalOrigin(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				headers:    map[string]bool{},
@@ -151,7 +177,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		g.entry.Hits++
 		if label := normalizeLabel(ex.IdentityLabel); label != "" {
-			g.identities[label] = true
+			g.identities[displayLabel(label)] = true
 		}
 		g.statuses[ex.Status] = true
 		if header != "" {
@@ -167,19 +193,31 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.RequestHeaders != nil {
 			cl := canonicalHeader(ex.RequestHeaders, "content-length")
 			te := canonicalHeader(ex.RequestHeaders, "transfer-encoding")
+			obfTE := obfuscatedTEVariants(ex.RequestHeaders)
+			obfCL := obfuscatedCLVariants(ex.RequestHeaders)
+			// Canonical partner + obfuscated other half
+			// (or obfuscated + obfuscated) is the same
+			// ambiguous framing as canonical CL+TE: a
+			// chained parser that honours the variant
+			// splits the message where one that ignores
+			// it does not. The response side already
+			// judged it this way; the request side
+			// silently missed it (2026-12-19).
+			clAny := cl || len(obfCL) > 0
+			teAny := te || len(obfTE) > 0
 			switch {
-			case cl && te && served:
+			case clAny && teAny && served:
 				add(ex, template, VerdictCLTEBothServed, true, "")
-			case cl && te && refused:
+			case clAny && teAny && refused:
 				add(ex, template, VerdictCLTEBothRefused, false, "")
-			case te && !cl && served:
+			case te && !clAny && served:
 				add(ex, template, VerdictChunkedRequest, false, "")
 			}
 			if served {
-				for _, variant := range obfuscatedTEVariants(ex.RequestHeaders) {
+				for _, variant := range obfTE {
 					add(ex, template, VerdictTEObfuscatedName, true, variant)
 				}
-				for _, variant := range obfuscatedCLVariants(ex.RequestHeaders) {
+				for _, variant := range obfCL {
 					add(ex, template, VerdictCLObfuscatedName, true, variant)
 				}
 				for _, dup := range duplicateFraming(ex.RequestHeaders) {
@@ -193,9 +231,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			te := canonicalHeader(ex.ResponseHeaders, "transfer-encoding")
 			obfTE := obfuscatedTEVariants(ex.ResponseHeaders)
 			obfCL := obfuscatedCLVariants(ex.ResponseHeaders)
-			// Canonical partner + obfuscated other half is the
-			// same ambiguous response framing as CL+TE.
-			if (cl && te) || (cl && len(obfTE) > 0) || (te && len(obfCL) > 0) {
+			// Canonical partner + obfuscated other half
+			// (or obfuscated + obfuscated) is the same
+			// ambiguous response framing as CL+TE.
+			if (cl || len(obfCL) > 0) && (te || len(obfTE) > 0) {
 				add(ex, template, VerdictResponseCLTE, true, "")
 			}
 			for _, variant := range obfTE {
@@ -210,25 +249,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Headers = sortedKeys(g.headers)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -349,10 +400,13 @@ func variantLabel(name, canonical string, folded bool) (string, bool) {
 	if i := strings.Index(trimmed, ":"); i >= 0 {
 		head := trimNamePadding(trimmed[:i])
 		switch head {
-		case canonical, underscore, spaced, "x-" + canonical:
+		case canonical, underscore, spaced, "x-" + canonical,
+			"x_" + underscore, "x_" + canonical, "x-" + underscore:
 			return head + ":", true
 		}
-		if normalizeInternalPadding(head) == canonical {
+		normalised := strings.ReplaceAll(
+			normalizeInternalPadding(head), "_", "-")
+		if normalised == canonical || normalised == "x-"+canonical {
 			return canonical + ":", true
 		}
 		return "", false
@@ -363,6 +417,10 @@ func variantLabel(name, canonical string, folded bool) (string, bool) {
 		return underscore, true
 	case "x-" + canonical:
 		return "x-" + canonical, true
+	// Stacking the x- prefix with the underscore spelling
+	// is the same variant shape (2026-12-19).
+	case "x_" + underscore, "x_" + canonical, "x-" + underscore:
+		return trimmed, true
 	case spaced:
 		return spaced, true
 	case canonical:
@@ -376,7 +434,9 @@ func variantLabel(name, canonical string, folded bool) (string, bool) {
 	// padding around it ("transfer\tencoding",
 	// "transfer - encoding"): still an invalid name
 	// that only differs from canonical by padding.
-	switch normalizeInternalPadding(trimmed) {
+	normalised := strings.ReplaceAll(
+		normalizeInternalPadding(trimmed), "_", "-")
+	switch normalised {
 	case canonical:
 		return canonical + " (whitespace-obfuscated name)", true
 	case "x-" + canonical:
@@ -453,37 +513,252 @@ func duplicateFraming(headers []models.HeaderRecord) []string {
 	return sortedKeys(seen)
 }
 
-// normalizeMethod folds a recorded method so padded or
-// control-split spellings of one method aggregate
-// together and cannot inject into Detail.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
-			unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+// foldLookalike folds fullwidth ASCII and Cyrillic/Greek
+// letters that render as Latin ones to the Latin letter
+// they imitate, so a lookalike spelling of a method,
+// identity or route word cannot split aggregation
+// (2026-12-19 hardening, shadow precedent). Header
+// names are deliberately not folded: a homoglyph header
+// name is a valid distinct name no parser folds.
+func foldLookalike(r rune) rune {
+	if r >= '！' && r <= '～' {
+		return r - 0xFEE0
+	}
+	if folded, ok := lookalikes[r]; ok {
+		return folded
+	}
+	return r
 }
 
-// normalizeLabel folds an identity label so padded
-// spellings of one identity aggregate together and a
-// label cannot inject lines into Detail: controls and
-// format characters drop, unicode spaces fold to one
-// ASCII space. An all-padding label normalises to ""
-// and lists no identity.
+var lookalikes = map[rune]rune{
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
+	'с': 'c', 'х': 'x', 'у': 'y', 'к': 'k', 'і': 'i',
+	'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I',
+	'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'α': 'a', 'ε': 'e',
+	'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x', 'ω': 'w',
+}
+
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) || r == '\u034f' ||
+		(r >= '\ufe00' && r <= '\ufe0f') ||
+		(r >= '\U000e0100' && r <= '\U000e01ef')
+}
+
+// normalizeMethod folds a recorded method so padded,
+// control-split or lookalike spellings of one method
+// aggregate together and cannot inject into Detail.
+func normalizeMethod(method string) string {
+	var b strings.Builder
+	for _, r := range method {
+		if r == utf8.RuneError || unicode.IsSpace(r) ||
+			unicode.IsControl(r) || isFormatRune(r) {
+			continue
+		}
+		b.WriteRune(foldLookalike(r))
+	}
+	return strings.ToUpper(b.String())
+}
+
+// normalizeLabel canonicalises an identity label for
+// aggregation: lookalikes fold, format/bidi characters
+// drop, whitespace collapses and case folds, so
+// "Alice", fullwidth and bidi-split spellings are one
+// identity and no label can inject report lines. An
+// all-padding label normalises to "" and lists no
+// identity.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+	cleaned := strings.Map(func(r rune) rune {
+		if isFormatRune(r) || r == utf8.RuneError {
 			return -1
 		}
-		if unicode.IsSpace(r) {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return ' '
 		}
-		return r
+		return foldLookalike(r)
 	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+	"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+	"-----begin",
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string:
+// a secret glued to a label or method is still the
+// secret. Fields are judged token-shaped individually.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isAlnumByte(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\\|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// displayLabel renders an identity key for output: a
+// secret/email/token-shaped label redacts with a hash
+// suffix so distinct labels stay distinct records, and
+// length is bounded. Aggregation uses the full key.
+func displayLabel(key string) string {
+	if key == "" {
+		return ""
+	}
+	if strings.Contains(key, "@") || containsSecretShape(key) ||
+		models.IsTokenPathSegment(key) {
+		return "{redacted}~" + shortHash(key)
+	}
+	if utf8.RuneCountInString(key) > 128 {
+		return string([]rune(key)[:64]) + "…~" + shortHash(key)
+	}
+	return key
+}
+
+// displayMethod renders a normalised method for output:
+// a secret-shaped, over-long or non-method-shaped value
+// (a credential recorded as the method) redacts instead
+// of printing. Real methods are short letter tokens.
+func displayMethod(method string) string {
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) ||
+		models.IsTokenPathSegment(method) ||
+		utf8.RuneCountInString(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// scrubHeaderLabel renders a header-variant label for
+// Detail: only the fixed labels Analyze generates pass;
+// anything else (a hand-built entry carrying a secret)
+// redacts.
+func scrubHeaderLabel(label string) string {
+	for _, canonical := range []string{
+		"content-length", "transfer-encoding",
+	} {
+		underscore := strings.Replace(canonical, "-", "_", 1)
+		spaced := strings.Replace(canonical, "-", " ", 1)
+		known := []string{
+			canonical, underscore, spaced, "x-" + canonical,
+			"x_" + underscore, "x_" + canonical, "x-" + underscore,
+			canonical + ":", underscore + ":", spaced + ":",
+			"x-" + canonical + ":", "x_" + underscore + ":",
+			"x_" + canonical + ":", "x-" + underscore + ":",
+			canonical + " (whitespace-padded name)",
+			canonical + " (whitespace-obfuscated name)",
+			canonical + " (duplicate)",
+		}
+		for _, k := range known {
+			if label == k {
+				return label
+			}
+		}
+	}
+	return "{redacted}"
+}
+
+// canonicalOrigin is the grouping origin of a recorded
+// URL: scheme and host folded, trailing dots trimmed,
+// ports compared numerically with defaults dropped, and
+// loopback spellings unified. It is a grouping key only,
+// never rendered.
+func canonicalOrigin(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		// Malformed recordings group by their raw
+		// authority spelling, hashed so no credential
+		// in it is carried anywhere.
+		if i := strings.Index(rawURL, "://"); i >= 0 {
+			rest := rawURL[i+3:]
+			if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+				rest = rest[:j]
+			}
+			return "raw~" + shortHash(strings.ToLower(rest))
+		}
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	host = strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, host)
+	host = strings.TrimRight(host, ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
+	port := parsed.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+			if scheme == "https" && n == 443 ||
+				scheme == "http" && n == 80 {
+				port = ""
+			}
+		}
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
 }
 
 // stripControls removes control and format characters
@@ -514,23 +789,59 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		// Percent-encoded controls (%0a, %1b) decode into
-		// the path: strip them so a segment cannot inject
-		// Detail lines, and trim padding so padded
-		// spellings of one route aggregate together.
+		// the path: cleanSegment strips them so a
+		// segment cannot inject Detail lines, folds
+		// lookalike spellings of one route together,
+		// bounds length, and folds secret/ID shapes.
 		seg = strings.TrimSpace(stripControls(seg))
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, cleanSegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// cleanSegment renders one path segment safe:
+// lookalikes fold, format/bidi characters drop, ID and
+// secret shapes fold via the shared models rule, and
+// length is bounded. Plain structure (password-reset,
+// {userId}) survives.
+func cleanSegment(seg string) string {
+	seg = strings.Map(func(r rune) rune {
+		if isFormatRune(r) || unicode.IsControl(r) ||
+			r == utf8.RuneError {
+			return -1
+		}
+		return foldLookalike(r)
+	}, seg)
+	seg = strings.TrimSpace(seg)
+	if seg == "" {
+		return "{redacted}"
+	}
+	if utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	if isIDShaped(seg) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// scrubTemplate applies the same segment cleaning to a
+// hand-built template before Detail renders it.
+func scrubTemplate(template string) string {
+	segments := []string{}
+	for _, seg := range strings.Split(template, "/") {
+		if seg == "" {
+			continue
+		}
+		segments = append(segments, cleanSegment(seg))
+	}
+	return "/" + strings.Join(segments, "/")
 }
 
 func isIDShaped(seg string) bool {

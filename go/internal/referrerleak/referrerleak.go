@@ -22,9 +22,11 @@
 //   - referrerleak_sensitive_url (quiet): sensitive
 //     parameter in the page URL, no cross-origin
 //     subresources observed.
-//   - referrerleak_policy_unsafe (quiet): page sets
-//     referrerpolicy="unsafe-url" or "no-referrer-when-
-//     downgrade" while loading cross-origin subresources.
+//   - referrerleak_policy_unsafe (quiet): effective
+//     policy is "unsafe-url" or "no-referrer-when-
+//     downgrade" (Referrer-Policy header, meta referrer
+//     or element referrerpolicy, in that precedence)
+//     while loading cross-origin subresources.
 //
 // Parameter names and subresource hosts are recorded;
 // values never are. Signals, not findings: the effective
@@ -32,10 +34,14 @@
 package referrerleak
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -62,15 +68,84 @@ var sensitiveParams = map[string]bool{
 	"otp": true, "otpcode": true, "verificationcode": true,
 	"code": true, "secret": true, "clientsecret": true,
 	"key": true, "privatekey": true,
+	// 2026-12-19: credential names sibling inventories
+	// already flag; exact normalised names only, so
+	// author/secretary/token_count stay quiet.
+	"pwd": true, "passphrase": true, "passcode": true,
+	"totp": true, "pin": true, "pincode": true,
+	"signature": true, "secretkey": true, "apisecret": true,
+	"appsecret": true, "consumersecret": true,
+	"accesskey": true, "encryptionkey": true,
+	"signingkey": true, "auth": true, "authorization": true,
+	"jwt": true, "session": true, "sessionkey": true,
+	"resetcode": true, "authcode": true, "logincode": true,
+	"securitycode": true, "mfacode": true,
+	"credential": true, "credentials": true,
 }
 
 func isSensitiveParam(name string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", ".", "").
-		Replace(strings.ToLower(name))
-	if sensitiveParams[norm] {
-		return true
+	for _, candidate := range paramNameCandidates(name) {
+		// Leading padding folds (wave-28 pin), but a
+		// control character inside or after the name
+		// (token%00) is not the sensitive name
+		// server-side; format characters fold, controls
+		// disqualify.
+		candidate = strings.TrimLeftFunc(candidate, func(r rune) bool {
+			return r <= 0x20 || r == 0x7f
+		})
+		if strings.ContainsFunc(candidate, func(r rune) bool {
+			return r < 0x20 || r == 0x7f
+		}) {
+			continue
+		}
+		norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").
+			Replace(strings.ToLower(foldLookalikes(candidate)))
+		if sensitiveParams[norm] {
+			return true
+		}
+		if len(norm) > len("token") && strings.HasSuffix(norm, "token") {
+			return true
+		}
 	}
-	return len(norm) > len("token") && strings.HasSuffix(norm, "token")
+	return false
+}
+
+// paramNameCandidates returns a parameter name plus any
+// bracketed inner names (token[], data[token]), the
+// carriers frameworks use for the same credential.
+func paramNameCandidates(name string) []string {
+	out := []string{name}
+	if open := strings.Index(name, "["); open > 0 {
+		out = append(out, name[:open])
+	}
+	rest := name
+	for {
+		open := strings.Index(rest, "[")
+		if open < 0 {
+			return out
+		}
+		rest = rest[open+1:]
+		close := strings.Index(rest, "]")
+		if close < 0 {
+			return out
+		}
+		if inner := rest[:close]; inner != "" {
+			out = append(out, inner)
+		}
+		rest = rest[close+1:]
+	}
+}
+
+// displayParamName renders a recorded parameter name: a
+// secret glued into the name, or an unbounded name, never
+// prints whole.
+func displayParamName(name string) string {
+	display := strings.TrimSpace(strings.ToLower(foldLookalikes(name)))
+	if containsSecretShape(display) ||
+		utf8.RuneCountInString(display) > 64 {
+		return "{redacted}"
+	}
+	return display
 }
 
 // sensitiveParamNames reads sensitive names from the query
@@ -90,14 +165,14 @@ func sensitiveParamNames(page *url.URL) []string {
 		// Referer to leak (?token, ?token=), matching
 		// the matrix-parameter rule below.
 		if value != "" && isSensitiveParam(name) {
-			found[strings.TrimSpace(foldForDetail(strings.ToLower(name)))] = true
+			found[displayParamName(name)] = true
 		}
 	}
 	for _, seg := range strings.Split(page.Path, "/") {
 		for _, matrix := range strings.Split(seg, ";")[1:] {
 			name, value, _ := strings.Cut(matrix, "=")
 			if value != "" && isSensitiveParam(name) {
-				found[strings.TrimSpace(foldForDetail(strings.ToLower(name)))] = true
+				found[displayParamName(name)] = true
 			}
 		}
 	}
@@ -142,11 +217,15 @@ func foldJoin(items []string) string {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := foldJoin(e.Identities)
-	params := foldJoin(e.Params)
-	hosts := foldJoin(e.Hosts)
-	e.Method = foldForDetail(e.Method)
-	e.Template = foldForDetail(e.Template)
+	// Hand-built entries get the same scrubbing Analyze
+	// applies, so a secret-shaped identity, method, host,
+	// parameter name or template segment cannot ride
+	// through Detail verbatim.
+	ids := foldJoin(mapStrings(e.Identities, displayIdentity))
+	params := foldJoin(mapStrings(e.Params, displayParamName))
+	hosts := foldJoin(mapStrings(e.Hosts, displayHost))
+	e.Method = displayMethod(e.Method)
+	e.Template = scrubTemplate(e.Template)
 	switch e.Verdict {
 	case VerdictSensitiveCrossOrigin:
 		return fmt.Sprintf("%s %s carries sensitive URL parameters (%s) and loads cross-origin subresources (%s) — Referer leakage shape; %d hit(s), identities %s, statuses %v — signal only: the effective referrer policy decides what leaks; fix if confirmed: keep tokens out of URLs and set Referrer-Policy: strict-origin-when-cross-origin or stricter",
@@ -173,7 +252,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, params, hosts []string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := displayMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -187,7 +266,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if id := displayIdentity(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		for _, p := range params {
 			g.params[p] = true
@@ -202,7 +283,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
-		if err != nil || page.Host == "" {
+		if err != nil || page.Host == "" ||
+			!strings.EqualFold(page.Scheme, "http") &&
+				!strings.EqualFold(page.Scheme, "https") ||
+			!validPort(page) {
 			continue
 		}
 		params := sensitiveParamNames(page)
@@ -210,7 +294,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		unprotected, unsafe := crossOriginHosts(page, body)
+		unprotected, unsafe := crossOriginHosts(page, body, headerPolicy(ex))
 		template := templateOf(ex.URL)
 		switch {
 		case len(params) > 0 && len(unprotected) > 0:
@@ -259,6 +343,31 @@ var (
 	}
 )
 
+// headerPolicy reads the recorded Referrer-Policy
+// response header: a comma list resolves to its last
+// valid token. A present-but-valueless record (value not
+// recorded) proves nothing and yields "".
+func headerPolicy(ex models.Exchange) string {
+	policy := ""
+	for _, value := range models.HeaderValues(ex.ResponseHeaders, "referrer-policy") {
+		for _, tok := range strings.Split(value, ",") {
+			if valid := validPolicy(tok); valid != "" {
+				policy = valid
+			}
+		}
+	}
+	return policy
+}
+
+func validPort(u *url.URL) bool {
+	port := u.Port()
+	if port == "" {
+		return true
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 0 && n <= 65535
+}
+
 func validPolicy(raw string) string {
 	policy := strings.ToLower(strings.TrimSpace(raw))
 	if safePolicies[policy] || unsafePolicies[policy] {
@@ -273,63 +382,94 @@ func validPolicy(raw string) string {
 // policy. Only real fetched elements count (see
 // htmlscan.go): comments, data-src lookalikes, duplicate
 // second attributes, dns-prefetch/canonical links and
-// non-JS script blocks fetch nothing. A document
-// <meta name="referrer"> policy applies unless the
-// element carries its own referrerpolicy.
-func crossOriginHosts(page *url.URL, body string) (unprotected, unsafe []string) {
+// non-JS script blocks fetch nothing. CSS url()/@import,
+// form actions, frames and link imagesrcset fetch too.
+// The recorded Referrer-Policy header is the document
+// policy until a valid <meta name="referrer"> after it
+// replaces it; an element referrerpolicy wins over both.
+// Meta and <base> govern only loads after them.
+func crossOriginHosts(page *url.URL, body, headerDocPolicy string) (unprotected, unsafe []string) {
+	// Document state applies in document order: the
+	// header policy stands until a valid meta replaces
+	// it (last valid meta wins, invalid changes nothing),
+	// and the first <base href> governs only loads after
+	// it. Each load snapshots the state at its position.
 	base := ""
-	docPolicy := ""
-	type load struct{ ref, policy string }
+	baseSet := false
+	docPolicy := headerDocPolicy
+	type load struct{ ref, policy, base, docPolicy string }
 	var loads []load
+	addLoad := func(ref, policy string) {
+		loads = append(loads, load{ref, policy, base, docPolicy})
+	}
 	scanTags(body, func(tag htmlTag) {
+		if style, ok := tag.attrs["style"]; ok {
+			for _, ref := range cssRefs(style) {
+				addLoad(ref, "")
+			}
+		}
 		switch tag.name {
 		case "base":
-			if base == "" {
-				base = tag.attrs["href"]
+			if href, ok := tag.attrs["href"]; ok && !baseSet {
+				base, baseSet = href, true
 			}
 		case "meta":
-			if docPolicy == "" && strings.EqualFold(tag.attrs["name"], "referrer") {
-				docPolicy = validPolicy(tag.attrs["content"])
+			if strings.EqualFold(tag.attrs["name"], "referrer") {
+				if policy := validPolicy(tag.attrs["content"]); policy != "" {
+					docPolicy = policy
+				}
+			}
+		case "style":
+			for _, ref := range cssRefs(tag.content) {
+				addLoad(ref, "")
 			}
 		case "script":
 			if isJSScriptType(tag.attrs["type"]) {
-				loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+				addLoad(tag.attrs["src"], tag.attrs["referrerpolicy"])
 			}
 		case "link":
 			if linkFetches(tag.attrs["rel"]) {
-				loads = append(loads, load{tag.attrs["href"], tag.attrs["referrerpolicy"]})
+				addLoad(tag.attrs["href"], tag.attrs["referrerpolicy"])
+				for _, ref := range srcsetRefs(tag.attrs["imagesrcset"]) {
+					addLoad(ref, tag.attrs["referrerpolicy"])
+				}
 			}
 		case "img", "source":
-			loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+			addLoad(tag.attrs["src"], tag.attrs["referrerpolicy"])
 			for _, ref := range srcsetRefs(tag.attrs["srcset"]) {
-				loads = append(loads, load{ref, tag.attrs["referrerpolicy"]})
+				addLoad(ref, tag.attrs["referrerpolicy"])
 			}
 		case "video":
-			loads = append(loads,
-				load{tag.attrs["src"], tag.attrs["referrerpolicy"]},
-				load{tag.attrs["poster"], tag.attrs["referrerpolicy"]})
-		case "audio", "iframe", "embed", "track":
-			loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+			addLoad(tag.attrs["src"], tag.attrs["referrerpolicy"])
+			addLoad(tag.attrs["poster"], tag.attrs["referrerpolicy"])
+		case "audio", "iframe", "embed", "track", "frame":
+			addLoad(tag.attrs["src"], tag.attrs["referrerpolicy"])
 		case "object":
-			loads = append(loads, load{tag.attrs["data"], tag.attrs["referrerpolicy"]})
+			addLoad(tag.attrs["data"], tag.attrs["referrerpolicy"])
+		case "form":
+			addLoad(tag.attrs["action"], "")
+		case "button":
+			addLoad(tag.attrs["formaction"], "")
 		case "input":
 			if strings.EqualFold(tag.attrs["type"], "image") {
-				loads = append(loads, load{tag.attrs["src"], tag.attrs["referrerpolicy"]})
+				addLoad(tag.attrs["src"], tag.attrs["referrerpolicy"])
 			}
+			addLoad(tag.attrs["formaction"], "")
 		}
 	})
 	seenUnprotected := map[string]bool{}
 	seenUnsafe := map[string]bool{}
 	for _, l := range loads {
-		resolved := resolveRef(page, base, l.ref)
-		if resolved == nil || resolved.Host == "" || !isCrossOrigin(page, resolved) {
+		resolved := resolveRef(page, l.base, l.ref)
+		if resolved == nil || resolved.Host == "" || !validPort(resolved) ||
+			!isCrossOrigin(page, resolved) {
 			continue
 		}
 		policy := validPolicy(l.policy)
 		if policy == "" {
-			policy = docPolicy
+			policy = l.docPolicy
 		}
-		host := canonicalHostname(resolved.Hostname())
+		host := displayHost(canonicalHostname(resolved.Hostname()))
 		if !safePolicies[policy] && !seenUnprotected[host] {
 			seenUnprotected[host] = true
 			unprotected = append(unprotected, host)
@@ -340,6 +480,101 @@ func crossOriginHosts(page *url.URL, body string) (unprotected, unsafe []string)
 		}
 	}
 	return unprotected, unsafe
+}
+
+// cssRefs extracts fetched URLs from CSS text: url(...)
+// and @import "..." forms. Comments and ordinary strings
+// fetch nothing and are skipped.
+func cssRefs(css string) []string {
+	css = stripCSSComments(css)
+	var refs []string
+	lower := asciiLower(css)
+	for i := 0; i < len(css); {
+		c := css[i]
+		if c == '"' || c == '\'' {
+			value, next := cssString(css, i)
+			if strings.HasSuffix(strings.TrimSpace(lower[:i]), "@import") {
+				refs = append(refs, value)
+			}
+			i = next
+			continue
+		}
+		if strings.HasPrefix(lower[i:], "url(") &&
+			(i == 0 || !isCSSIdentByte(css[i-1])) {
+			j := i + len("url(")
+			for j < len(css) && isHTMLSpace(css[j]) {
+				j++
+			}
+			if j < len(css) && (css[j] == '"' || css[j] == '\'') {
+				value, next := cssString(css, j)
+				refs = append(refs, value)
+				i = next
+				continue
+			}
+			end := strings.IndexByte(css[j:], ')')
+			if end < 0 {
+				break
+			}
+			refs = append(refs, cssUnescape(strings.TrimSpace(css[j:j+end])))
+			i = j + end + 1
+			continue
+		}
+		i++
+	}
+	return refs
+}
+
+func stripCSSComments(css string) string {
+	var b strings.Builder
+	for i := 0; i < len(css); {
+		if css[i] == '"' || css[i] == '\'' {
+			_, next := cssString(css, i)
+			b.WriteString(css[i:next])
+			i = next
+			continue
+		}
+		if strings.HasPrefix(css[i:], "/*") {
+			end := strings.Index(css[i+2:], "*/")
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(css[i])
+		i++
+	}
+	return b.String()
+}
+
+// cssString reads a quoted CSS string at i, returning its
+// unescaped value and the index just past the close quote.
+func cssString(css string, i int) (string, int) {
+	quote := css[i]
+	var b strings.Builder
+	j := i + 1
+	for j < len(css) && css[j] != quote {
+		if css[j] == '\\' && j+1 < len(css) {
+			b.WriteByte(css[j+1])
+			j += 2
+			continue
+		}
+		b.WriteByte(css[j])
+		j++
+	}
+	if j < len(css) {
+		j++
+	}
+	return b.String(), j
+}
+
+func cssUnescape(s string) string {
+	return strings.NewReplacer("\\/", "/", "\\:", ":").Replace(s)
+}
+
+func isCSSIdentByte(c byte) bool {
+	return isASCIIAlnum(c) || c == '-' || c == '_'
 }
 
 func isJSScriptType(raw string) bool {
@@ -473,10 +708,10 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if isIDShaped(foldLookalikes(seg)) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, scrubSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -529,4 +764,197 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// --- 2026-12-19 display scrubbing helpers ---
+
+func mapStrings(items []string, fn func(string) string) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if mapped := fn(item); mapped != "" {
+			out = append(out, mapped)
+		}
+	}
+	return out
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// foldLookalikes folds fullwidth and Cyrillic/Greek
+// homoglyph letters to the Latin letter they imitate and
+// drops control/format characters, so lookalike spellings
+// aggregate and cannot spoof a report line.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r < 0x20 || r == 0x7f || r == 0x00ad ||
+			(r >= 0x200b && r <= 0x200f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2060 && r <= 0x2069) ||
+			(r >= 0xfe00 && r <= 0xfe0f) ||
+			r == 0xfeff || r == 0x061c || r == 0x180e:
+			return -1
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'ο': 'o', 'ν': 'v', 'κ': 'k', 'ι': 'i', 'ω': 'w', 'ρ': 'p', 'τ': 't',
+	'χ': 'x', 'α': 'a', 'ε': 'e', 'Ο': 'O', 'Ν': 'N', 'Κ': 'K', 'Ι': 'I',
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "glpat-", "-----begin",
+}
+
+func hasSecretPrefix(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	if len(s) >= 16 {
+		for _, prefix := range []string{"akia", "asia", "aiza"} {
+			if strings.HasPrefix(lowered, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, glued to other text or not.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isASCIIAlnum(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return strings.ContainsRune(" /:\\|,;=", r)
+	}) {
+		if hasSecretPrefix(field) || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// displayIdentity renders an identity label for output:
+// lookalikes fold to one identity, secret/email-shaped
+// labels redact with a distinguishing hash, length is
+// bounded. Empty/invisible labels mint no identity.
+func displayIdentity(label string) string {
+	folded := strings.Join(strings.Fields(foldLookalikes(label)), " ")
+	folded = strings.ToLower(folded)
+	if folded == "" {
+		return ""
+	}
+	if strings.Contains(folded, "@") || containsSecretShape(label) ||
+		models.IsTokenPathSegment(folded) {
+		return "{redacted}~" + shortHash(label)
+	}
+	if utf8.RuneCountInString(folded) > 128 {
+		return string([]rune(folded)[:128]) + "~" + shortHash(label)
+	}
+	return folded
+}
+
+// displayMethod renders a recorded method: fullwidth
+// folds, a credential recorded as the method redacts.
+func displayMethod(method string) string {
+	folded := strings.ToUpper(strings.TrimSpace(foldLookalikes(method)))
+	if folded == "" {
+		return ""
+	}
+	if containsSecretShape(method) ||
+		models.IsTokenPathSegment(folded) ||
+		utf8.RuneCountInString(folded) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range folded {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return folded
+}
+
+// displayHost renders a subresource host: token/secret
+// shaped labels redact, ordinary labels stay readable.
+func displayHost(host string) string {
+	host = canonicalHostname(foldLookalikes(host))
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if containsSecretShape(label) ||
+			models.IsTokenPathSegment(label) ||
+			utf8.RuneCountInString(label) > 63 {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// scrubSegment renders one template segment safely.
+func scrubSegment(seg string) string {
+	seg = foldLookalikes(seg)
+	if seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	if name, _, ok := strings.Cut(seg, "="); ok && isSensitiveParam(name) {
+		return "{redacted}"
+	}
+	if containsSecretShape(seg) || utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+func scrubTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, seg := range parts {
+		if seg != "" {
+			parts[i] = scrubSegment(seg)
+		}
+	}
+	return foldForDetail(strings.Join(parts, "/"))
 }
