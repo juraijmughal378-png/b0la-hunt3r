@@ -906,6 +906,17 @@ refused) and scores external labels (`Bypassed!` /
 Preparation only: real Autorize/Burp has not been
 run, and no number from the sample is a result.
 Protocol: `docs/autorize-benchmark-protocol.md`.
+`autorize-import` (CLI 189, 2026-12-19) normalises an
+Autorize-style CSV/JSON export into the arm-label JSON
+above, indeterminate preserved, ambiguous or
+credential-carrying exports refused whole.
+
+GraphQL live judging (2026-12-19) is proven in the
+controlled local lab — `gql-live --mode partial`
+shows the direct field defended while `node(id:)` and
+`deleteDocument` still confirm. Self-built lab: engine
+proof, not a third-party result. Detail:
+`docs/graphql-live-lab.md`.
 
 ## 24. Honest limits
 
@@ -917,10 +928,12 @@ plainly so nobody over-claims from it:
   §17, 2026-12-16 and re-confirmed 2026-12-17), and
   BFLA on Juice Shop (`GET /api/Users` as a regular
   user against the seeded-admin baseline, §19,
-  2026-12-17). **Not proven live:** delete confirmation
-  (Juice address DELETE and crAPI community-post
-  PUT/DELETE all defended), GraphQL confirmation, and
-  the live Autorize benchmark (§21 is an offline
+  2026-12-17). GraphQL read+delete are proven in the
+  controlled local lab only (2026-12-19). **Not proven
+  on a third-party lab:** delete confirmation (Juice
+  address DELETE and crAPI community-post PUT/DELETE
+  all defended), GraphQL confirmation, and the live
+  Autorize benchmark (§21 is an offline
   reimplementation baseline).
 - **The oracle is mechanical.** It cannot know an
   object's intended audience (§16.2 shared forum post),
@@ -965,6 +978,8 @@ plainly so nobody over-claims from it:
 - `docs/cli-catalogue.md` — every subcommand.
 - `docs/ml-ranking.md` — ML ranking layer (order only,
   oracle confirms), dataset v2 + Kaggle notebook.
+- `docs/graphql-live-lab.md` — controlled local GraphQL
+  proof (`gql-live`, three modes), honestly labelled.
 - `docs/write-verification.md` — plant/verify/matrix/
   function-check operator guide in depth.
 - `docs/demo-script.md` — the five-minute version of

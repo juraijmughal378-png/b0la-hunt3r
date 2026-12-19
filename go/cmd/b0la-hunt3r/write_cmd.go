@@ -313,11 +313,11 @@ func findObjectID(v any, depth int) string {
 // safety refusal, 3 confirmed once but not reportable
 // (no second clean run possible, or cleanup failed).
 func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>] [--post-reads <1-5>] [--settle-ms <0-10000>]"
+	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST>] [--read-body <graphql query json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>] [--post-reads <1-5>] [--settle-ms <0-10000>]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--read-url",
 			"--write-method", "--write-url", "--write-body",
-			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out", "--post-reads", "--settle-ms"},
+			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out", "--post-reads", "--settle-ms", "--read-method", "--read-body"},
 		[]string{"--allow-writes"}, usage, stderr)
 	if !ok {
 		return 2
@@ -351,7 +351,18 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	writeMethod := strings.ToUpper(fs.values["--write-method"])
-	read := jsonExchange(ownerLabel, "GET", fs.values["--read-url"], "")
+	// Snapshot read leg: GET by default; POST only for a
+	// GraphQL query body (stateverify refuses mutation /
+	// subscription / batch documents before traffic).
+	readMethod := strings.ToUpper(fs.values["--read-method"])
+	if readMethod == "" {
+		readMethod = "GET"
+	}
+	if readMethod != "GET" && readMethod != "POST" {
+		fmt.Fprintln(stderr, "ERROR: --read-method must be GET or POST (GraphQL query)")
+		return 2
+	}
+	read := jsonExchange(ownerLabel, readMethod, fs.values["--read-url"], fs.values["--read-body"])
 	write := jsonExchange(ownerLabel, writeMethod, fs.values["--write-url"], fs.values["--write-body"])
 	var restore *models.Exchange
 	if fs.values["--restore-url"] != "" {

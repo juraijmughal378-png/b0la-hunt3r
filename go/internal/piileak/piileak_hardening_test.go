@@ -193,7 +193,7 @@ func TestHardeningShapeBoundaries(t *testing.T) {
 		{"4111-1111-1111-1111", "card"},
 		{"4111111111111112", ""}, // Luhn fail
 		{"GB29NWBK60161331926819", "iban"},
-		{"gb29nwbk60161331926819", ""}, // lowercase IBAN: documented shape is uppercase
+		{"gb29nwbk60161331926819", "iban"}, // 2026-12-19: lowercase IBAN is the same data; mod-97 still gates
 		{"+1-202-555-0147", "phone"},
 		{"2025550147", "phone"},
 		{"12345", ""},

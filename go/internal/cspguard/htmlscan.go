@@ -1,8 +1,13 @@
 package cspguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"html"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // HTML surface (hardening wave 40, shared in shape with
@@ -45,7 +50,21 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			rest := body[i+4:]
+			if strings.HasPrefix(rest, ">") {
+				i += 5 // abrupt closing <!-->
+				continue
+			}
+			if strings.HasPrefix(rest, "->") {
+				i += 6 // abrupt closing <!--->
+				continue
+			}
+			end := strings.Index(rest, "-->")
+			if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+				(end < 0 || bang < end) {
+				i += 4 + bang + 4 // incorrectly closed comment
+				continue
+			}
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
@@ -250,26 +269,154 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-// cleanIdentity normalises an identity label for
-// aggregation and Detail: surrounding/internal whitespace
-// (including newlines) collapses, so padding cannot split
-// one identity or inject a fake detail line. An empty
-// result is not an identity.
-func cleanIdentity(label string) string {
-	return strings.Join(strings.Fields(label), " ")
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// homoglyph letters to the Latin letter they imitate and
+// drops format/bidi/variation characters, so lookalike
+// spellings aggregate with the plain spelling instead of
+// splitting one identity/method/route into twins
+// (hardening 2026-12-19, sibling-module sweep). A
+// legitimately non-Latin name partially folds — the same
+// deliberate tradeoff as shadow/tenantid.
+func foldLookalikes(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case isFormatRune(r):
+			// dropped
+		case r >= '\uff01' && r <= '\uff5e':
+			b.WriteRune(r - 0xfee0)
+		case r == '\u3000':
+			b.WriteByte(' ')
+		default:
+			if folded, ok := homoglyphs[r]; ok {
+				b.WriteRune(folded)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
 }
 
-// cleanMethod normalises a recorded method: control bytes
-// vanish (a NUL inside PO\x00ST is recording noise, not a
-// different method), whitespace collapses, upper case.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o',
+	'ρ': 'p', 'τ': 't', 'χ': 'x', 'ω': 'w',
+}
+
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad || r == 0x061c || r == 0x180e || r == 0xfeff:
+		return true
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2060 && r <= 0x2064:
+		return true
+	case r >= 0x2066 && r <= 0x206f:
+		return true
+	case r >= 0xfe00 && r <= 0xfe0f:
+		return true
+	}
+	return false
+}
+
+// containsSecretShape reports whether s carries a
+// credential shape anywhere: a known provider prefix
+// glued into other text, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_",
+		"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
+		"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '/' || r == ':' ||
+			r == '|' || r == ',' || r == ';'
+	}) {
+		if len(field) >= 16 &&
+			(strings.HasPrefix(field, "AKIA") ||
+				strings.HasPrefix(field, "ASIA") ||
+				strings.HasPrefix(field, "AIza")) {
+			return true
+		}
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && at < len(s)-1 &&
+		strings.Contains(s[at+1:], ".") &&
+		!strings.ContainsAny(s, " \t")
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// cleanIdentity normalises an identity label for
+// aggregation and Detail: lookalikes fold, case folds,
+// whitespace collapses, so padding or a bidi twin cannot
+// split one identity or inject a fake detail line.
+// Secret/email-shaped labels render {redacted}~hash so
+// distinct labels stay distinct without printing the
+// credential; over-long labels cap with a hash suffix.
+// An empty result is not an identity.
+func cleanIdentity(label string) string {
+	folded := strings.ToLower(strings.Join(
+		strings.Fields(foldLookalikes(label)), " "))
+	if folded == "" {
+		return ""
+	}
+	if containsSecretShape(folded) || isEmailShaped(folded) {
+		return "{redacted}~" + shortHash(folded)
+	}
+	if utf8.RuneCountInString(folded) > 128 {
+		return string([]rune(folded)[:128]) + "~" + shortHash(folded)
+	}
+	return folded
+}
+
+// cleanMethod normalises a recorded method: lookalikes
+// fold, control bytes vanish (a NUL inside PO\x00ST is
+// recording noise, not a different method), upper case.
+// A credential recorded as the method, an over-long
+// method, or one carrying non-method characters renders
+// {redacted} instead of leaking.
 func cleanMethod(method string) string {
+	method = foldLookalikes(method)
 	method = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
 	}, method)
-	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
+	method = strings.ToUpper(strings.Join(strings.Fields(method), " "))
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) ||
+		utf8.RuneCountInString(method) > 16 ||
+		strings.ContainsFunc(method, func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) {
+		return "{redacted}"
+	}
+	return method
 }
 
 // cleanSegment percent-encodes control bytes in a path
@@ -282,10 +429,10 @@ func cleanSegment(seg string) string {
 	for i := 0; i < len(seg); i++ {
 		c := seg[i]
 		if c < 0x20 || c == 0x7f {
-			const hex = "0123456789ABCDEF"
+			const hexDigits = "0123456789ABCDEF"
 			b.WriteByte('%')
-			b.WriteByte(hex[c>>4])
-			b.WriteByte(hex[c&0xf])
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0xf])
 		} else {
 			b.WriteByte(c)
 		}

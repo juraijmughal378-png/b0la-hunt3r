@@ -2,6 +2,7 @@ package referrerleak
 
 import (
 	"html"
+	"net"
 	"strconv"
 	"strings"
 )
@@ -243,11 +244,120 @@ func urlSchemeOf(raw string) string {
 // trailing dot dropped, and IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
 func canonicalHostname(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.ToLower(strings.TrimRight(host, "."))
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip
 	}
+	// IPv6 spellings (expanded/compressed) are one host;
+	// an IPv4-mapped form keeps its spelling, as browsers
+	// treat it as a distinct host from the dotted quad.
+	if strings.Contains(host, ":") {
+		if ip := net.ParseIP(host); ip != nil {
+			if rendered := ip.String(); strings.Contains(rendered, ":") {
+				return rendered
+			}
+		}
+		return host
+	}
+	// A punycode label compares as the unicode label it
+	// encodes (xn--bcher-kva.example == bücher.example).
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return string(output), true
 }
 
 func parseWHATWGIPv4(host string) (string, bool) {

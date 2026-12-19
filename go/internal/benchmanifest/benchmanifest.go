@@ -16,6 +16,7 @@
 package benchmanifest
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,23 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+)
+
+// Input caps (2026-12-19 hardening). A benchmark arm
+// is hundreds of cases, not millions; caps keep a
+// wrong file (a HAR dump, a response body) from being
+// parsed as a manifest, matching the CLI's 8 MiB file
+// cap and autorizeimport's verdict caps.
+const (
+	maxInputBytes = 8 << 20
+	maxCases      = 10000
+	maxVerdicts   = 10000
+	maxArms       = 128
+	maxCaseIDLen  = 128
+	maxLabelLen   = 64
+	maxFieldLen   = 8192
+	maxJSONDepth  = 64
 )
 
 // Access types (protocol §1).
@@ -49,10 +67,37 @@ type Case struct {
 	Note             string `json:"note,omitempty"`
 }
 
+// key identifies the unit of analysis. Lab, identity
+// labels and access type are labels, so they fold
+// case/whitespace ("Alice" vs "alice" is the same
+// owner, not a second unit); endpoint template and
+// object ref stay case-sensitive, as URL paths and
+// object IDs are.
 func (c Case) key() string {
-	return strings.Join([]string{c.Lab, strings.ToUpper(c.Method),
-		c.EndpointTemplate, c.ObjectRef, c.Owner, c.Attacker,
-		c.AccessType}, "\x00")
+	fold := func(s string) string {
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+	return strings.Join([]string{fold(c.Lab),
+		strings.ToUpper(strings.TrimSpace(c.Method)),
+		strings.TrimSpace(c.EndpointTemplate),
+		strings.TrimSpace(c.ObjectRef),
+		fold(c.Owner), fold(c.Attacker), fold(c.AccessType)}, "\x00")
+}
+
+// foldID is the ambiguity fold for case IDs: exports
+// and spreadsheets fold case and surrounding space,
+// so IDs differing only by those are one ID.
+func foldID(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Manifest is the sealed benchmark case set.
@@ -77,7 +122,15 @@ func (m Manifest) SealHash() string {
 		if cases[i].ID != cases[j].ID {
 			return cases[i].ID < cases[j].ID
 		}
-		return cases[i].key() < cases[j].key()
+		if cases[i].key() != cases[j].key() {
+			return cases[i].key() < cases[j].key()
+		}
+		// Full-content tie-break: even duplicate-ID
+		// cases canonicalise, so the seal is a function
+		// of the case multiset, never of input order.
+		rawI, _ := json.Marshal(cases[i])
+		rawJ, _ := json.Marshal(cases[j])
+		return bytes.Compare(rawI, rawJ) < 0
 	})
 	sealed := m
 	sealed.Cases = cases
@@ -89,58 +142,101 @@ func (m Manifest) SealHash() string {
 // Validate refuses manifests that would produce a
 // dishonest benchmark. It returns every problem, not
 // just the first, so sealing is one fix pass.
+// Problems name cases by index and never echo field
+// values: a token pasted into the wrong field must
+// not come back out in a log.
 func (m Manifest) Validate() []string {
 	var problems []string
 	if strings.TrimSpace(m.Version) == "" {
 		problems = append(problems, "version is empty")
 	}
-	if strings.TrimSpace(m.ProtocolHash) == "" {
+	if m.ProtocolHash == "" {
 		problems = append(problems, "protocol_hash is empty: freeze the protocol and record its sha256 before sealing")
+	} else if !isHex64(m.ProtocolHash) {
+		// No trimming: a padded hash is not the digest
+		// that was recorded, and sealing it as-is would
+		// bake the padding into the seal.
+		problems = append(problems, "protocol_hash is not a sha256 hex digest (64 hex chars)")
 	}
 	if strings.TrimSpace(m.SealedAt) == "" {
 		problems = append(problems, "sealed_at is empty: ground truth must be sealed before either tool runs")
 	} else if _, err := time.Parse(time.RFC3339, m.SealedAt); err != nil {
 		problems = append(problems, "sealed_at is not RFC3339")
 	}
-	if h := strings.TrimSpace(m.ProtocolHash); h != "" && !isHex64(h) {
-		problems = append(problems, "protocol_hash is not a sha256 hex digest (64 hex chars)")
+	for _, f := range []string{m.Version, m.Protocol, m.ProtocolHash,
+		m.LabVersions, m.ToolVersions, m.SealedAt} {
+		if len(f) > maxFieldLen {
+			problems = append(problems, "manifest field exceeds length cap")
+			break
+		}
 	}
 	if len(m.Cases) == 0 {
 		problems = append(problems, "no cases")
 	}
+	if len(m.Cases) > maxCases {
+		problems = append(problems, fmt.Sprintf(
+			"too many cases (%d > %d cap)", len(m.Cases), maxCases))
+	}
 	ids := map[string]bool{}
-	keys := map[string]string{}
+	seenKeys := map[string]int{}
 	strata := map[string]int{}
 	vuln, safe := 0, 0
-	for _, c := range m.Cases {
-		if c.ID == "" {
-			problems = append(problems, "case with empty id")
-			continue
+	for i, c := range m.Cases {
+		at := fmt.Sprintf("case #%d", i)
+		if strings.TrimSpace(c.ID) == "" {
+			problems = append(problems, at+" has empty id")
+		} else {
+			if len(c.ID) > maxCaseIDLen || hasControl(c.ID) ||
+				strings.ContainsFunc(c.ID, unicode.IsSpace) {
+				problems = append(problems, at+
+					" id exceeds length cap or contains whitespace/control characters")
+			}
+			if ids[foldID(c.ID)] {
+				problems = append(problems, at+
+					" duplicate case id (exact or differing only by case/whitespace)")
+			}
+			ids[foldID(c.ID)] = true
 		}
-		if ids[c.ID] {
-			problems = append(problems, fmt.Sprintf("duplicate case id %q", c.ID))
+		if _, dup := seenKeys[c.key()]; dup {
+			problems = append(problems, at+
+				" is the same unit of analysis as an earlier case (lab/method/endpoint/object/owner/attacker/access)")
 		}
-		ids[c.ID] = true
-		if prev, dup := keys[c.key()]; dup {
-			problems = append(problems, fmt.Sprintf(
-				"cases %q and %q are the same unit of analysis (lab/method/endpoint/object/owner/attacker/access)", prev, c.ID))
-		}
-		keys[c.key()] = c.ID
+		seenKeys[c.key()] = i
 		if c.Vulnerable == nil {
-			problems = append(problems, fmt.Sprintf("case %q is unlabelled (vulnerable missing)", c.ID))
+			problems = append(problems, at+" is unlabelled (vulnerable missing)")
 		} else if *c.Vulnerable {
 			vuln++
 		} else {
 			safe++
 		}
 		if !AccessTypes[c.AccessType] {
-			problems = append(problems, fmt.Sprintf("case %q access_type %q not in read/write/delete/list-leak/function-level", c.ID, c.AccessType))
+			problems = append(problems, at+
+				" access_type not in read/write/delete/list-leak/function-level")
 		}
-		if c.Owner == "" || c.Attacker == "" || c.Owner == c.Attacker {
-			problems = append(problems, fmt.Sprintf("case %q owner/attacker must be distinct named identities (or unauthenticated)", c.ID))
+		if strings.TrimSpace(c.Owner) == "" ||
+			strings.TrimSpace(c.Attacker) == "" ||
+			foldID(c.Owner) == foldID(c.Attacker) {
+			problems = append(problems, at+
+				" owner/attacker must be distinct named identities (or unauthenticated)")
 		}
-		if c.Lab == "" || c.Method == "" || c.EndpointTemplate == "" || c.ObjectRef == "" {
-			problems = append(problems, fmt.Sprintf("case %q missing lab/method/endpoint_template/object_ref", c.ID))
+		if strings.TrimSpace(c.Lab) == "" ||
+			strings.TrimSpace(c.Method) == "" ||
+			strings.TrimSpace(c.EndpointTemplate) == "" ||
+			strings.TrimSpace(c.ObjectRef) == "" {
+			problems = append(problems, at+
+				" missing lab/method/endpoint_template/object_ref")
+		}
+		for _, f := range []string{c.Lab, c.Method, c.EndpointTemplate,
+			c.ObjectRef, c.Owner, c.Attacker, c.AccessType, c.Note} {
+			if len(f) > maxFieldLen {
+				problems = append(problems, at+" field exceeds length cap")
+				break
+			}
+			if hasControl(f) {
+				problems = append(problems, at+
+					" field contains control characters")
+				break
+			}
 		}
 		strata[c.AccessType]++
 	}
@@ -172,13 +268,28 @@ func (m Manifest) Coverage() string {
 			vuln++
 		}
 	}
+	// Coverage is a one-line report: strip control
+	// characters (line injection) and cap key length,
+	// since it can be called on an unvalidated manifest.
+	sanitise := func(s string) string {
+		r := []rune(strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return '?'
+			}
+			return r
+		}, s))
+		if len(r) > 64 {
+			r = r[:64]
+		}
+		return string(r)
+	}
 	parts := []string{}
 	for _, k := range sortedKeys(byLab) {
-		parts = append(parts, fmt.Sprintf("%s=%d", k, byLab[k]))
+		parts = append(parts, fmt.Sprintf("%s=%d", sanitise(k), byLab[k]))
 	}
 	access := []string{}
 	for _, k := range sortedKeys(byAccess) {
-		access = append(access, fmt.Sprintf("%s=%d", k, byAccess[k]))
+		access = append(access, fmt.Sprintf("%s=%d", sanitise(k), byAccess[k]))
 	}
 	return fmt.Sprintf("%d case(s), %d vulnerable / %d not; labs [%s]; access [%s]",
 		len(m.Cases), vuln, len(m.Cases)-vuln,
@@ -201,6 +312,9 @@ func sortedKeys(m map[string]int) []string {
 // indeterminate, with indeterminate never silently
 // counted as either.
 func NormaliseLabel(label string) (string, bool) {
+	if len(label) > maxLabelLen {
+		return "", false
+	}
 	switch strings.ToLower(strings.TrimSpace(label)) {
 	case "bypassed!", "bypassed", "confirmed", "positive", "flagged":
 		return "positive", true
@@ -233,6 +347,10 @@ type Score struct {
 // vulnerable, as FN (a tool that never judged the
 // case did not find it).
 func (m Manifest) ScoreExternal(verdicts map[string]string) (Score, error) {
+	if len(verdicts) > maxVerdicts {
+		return Score{}, fmt.Errorf(
+			"benchmanifest: too many verdicts (%d > %d cap)", len(verdicts), maxVerdicts)
+	}
 	if probs := m.Validate(); len(probs) > 0 {
 		return Score{}, fmt.Errorf("benchmanifest: manifest not valid/sealed: %s", strings.Join(probs, "; "))
 	}
@@ -241,17 +359,19 @@ func (m Manifest) ScoreExternal(verdicts map[string]string) (Score, error) {
 	for _, c := range m.Cases {
 		known[c.ID] = c
 	}
+	// Errors never echo the verdict key or label: either
+	// could be a token pasted into the wrong column.
 	for id, label := range verdicts {
 		c, ok := known[id]
 		if !ok {
-			return Score{}, fmt.Errorf("benchmanifest: verdict for unknown case %q", id)
+			return Score{}, fmt.Errorf("benchmanifest: verdict for unknown case id")
 		}
 		if c.Vulnerable == nil {
-			return Score{}, fmt.Errorf("benchmanifest: case %q is unlabelled; validate/seal first", id)
+			return Score{}, fmt.Errorf("benchmanifest: a case is unlabelled; validate/seal first")
 		}
 		norm, ok := NormaliseLabel(label)
 		if !ok {
-			return Score{}, fmt.Errorf("benchmanifest: unrecognised verdict label %q for case %q", label, id)
+			return Score{}, fmt.Errorf("benchmanifest: unrecognised verdict label")
 		}
 		switch {
 		case norm == "indeterminate":
@@ -287,8 +407,16 @@ func (m Manifest) ScoreExternal(verdicts map[string]string) (Score, error) {
 		}
 	}
 	sc.Recall = ratio(sc.TP, vuln)
-	if sc.Precision != nil && sc.Recall != nil && *sc.Precision+*sc.Recall > 0 {
-		f1 := 2 * *sc.Precision * *sc.Recall / (*sc.Precision + *sc.Recall)
+	if sc.Precision != nil && sc.Recall != nil {
+		// Precision=recall=0 (positive claims, all
+		// wrong) is F1=0, not n/a: the worst score must
+		// not hide behind an undefined ratio. F1 stays
+		// nil only when precision itself is undefined
+		// (no positive claims at all).
+		f1 := 0.0
+		if *sc.Precision+*sc.Recall > 0 {
+			f1 = 2 * *sc.Precision * *sc.Recall / (*sc.Precision + *sc.Recall)
+		}
 		sc.F1 = &f1
 	}
 	return sc, nil
@@ -304,18 +432,103 @@ func ratio(num, den int) *float64 {
 
 // Parse decodes a manifest file's JSON, rejecting
 // unknown fields so a typo'd label key cannot silently
-// unlabel a case.
+// unlabel a case, and duplicate keys (exact or
+// case-folded) so a repeated "vulnerable" key cannot
+// silently flip sealed ground truth — Go's decoder is
+// last-wins and matches field names case-insensitively.
 func Parse(raw []byte) (Manifest, error) {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	if len(raw) > maxInputBytes {
+		return Manifest{}, fmt.Errorf(
+			"benchmanifest: input exceeds %d byte cap", maxInputBytes)
+	}
+	if err := rejectDuplicateKeys(raw); err != nil {
+		return Manifest{}, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var m Manifest
 	if err := dec.Decode(&m); err != nil {
+		if strings.Contains(err.Error(), "unknown field") {
+			// The decoder echoes the field name; a token
+			// pasted as a key must not come back out.
+			return Manifest{}, fmt.Errorf("benchmanifest: unknown field in manifest JSON")
+		}
 		return Manifest{}, fmt.Errorf("benchmanifest: %w", err)
 	}
 	if dec.More() {
 		return Manifest{}, fmt.Errorf("benchmanifest: trailing data after manifest JSON")
 	}
 	return m, nil
+}
+
+// rejectDuplicateKeys scans the JSON token stream and
+// refuses any object with a repeated key, folding key
+// case (the struct decoder would map "Vulnerable" and
+// "vulnerable" onto the same field). Depth is capped
+// so hostile nesting cannot exhaust the stack. Keys
+// are never echoed in errors.
+func rejectDuplicateKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := scanValue(dec, 0); err != nil {
+		return err
+	}
+	if dec.More() {
+		return fmt.Errorf("benchmanifest: trailing data after manifest JSON")
+	}
+	return nil
+}
+
+func scanValue(dec *json.Decoder, depth int) error {
+	if depth > maxJSONDepth {
+		return fmt.Errorf("benchmanifest: JSON nested too deeply")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("benchmanifest: %w", err)
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return nil // scalar
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("benchmanifest: %w", err)
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("benchmanifest: malformed JSON object")
+			}
+			if seen[strings.ToLower(key)] {
+				return fmt.Errorf("benchmanifest: duplicate key in manifest JSON")
+			}
+			seen[strings.ToLower(key)] = true
+			if err := scanValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // closing }
+		if err != nil {
+			return fmt.Errorf("benchmanifest: %w", err)
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if err := scanValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token() // closing ]
+		if err != nil {
+			return fmt.Errorf("benchmanifest: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("benchmanifest: malformed JSON")
+	}
 }
 
 // ScoreAll scores several tools/arms against the same
@@ -326,10 +539,15 @@ func Parse(raw []byte) (Manifest, error) {
 // handling for every arm. Tool names are sorted in
 // the returned order list for deterministic reports.
 func (m Manifest) ScoreAll(arms map[string]map[string]string) (map[string]Score, []string, error) {
+	if len(arms) > maxArms {
+		return nil, nil, fmt.Errorf(
+			"benchmanifest: too many arms (%d > %d cap)", len(arms), maxArms)
+	}
 	names := make([]string, 0, len(arms))
 	for name := range arms {
-		if strings.TrimSpace(name) == "" {
-			return nil, nil, fmt.Errorf("benchmanifest: arm name is empty")
+		if strings.TrimSpace(name) == "" || len(name) > maxCaseIDLen ||
+			hasControl(name) {
+			return nil, nil, fmt.Errorf("benchmanifest: arm name is empty or invalid")
 		}
 		names = append(names, name)
 	}
@@ -338,7 +556,9 @@ func (m Manifest) ScoreAll(arms map[string]map[string]string) (map[string]Score,
 	for _, name := range names {
 		sc, err := m.ScoreExternal(arms[name])
 		if err != nil {
-			return nil, nil, fmt.Errorf("benchmanifest: arm %q: %w", name, err)
+			// Arm name not echoed: it is operator input
+			// and could carry a pasted token.
+			return nil, nil, fmt.Errorf("benchmanifest: an arm failed scoring: %w", err)
 		}
 		out[name] = sc
 	}
@@ -358,11 +578,17 @@ func isHex64(s string) bool {
 }
 
 // ParseVerdicts parses an arm verdict file
-// (case ID -> label) strictly: duplicate case IDs are
+// (case ID -> label) strictly: duplicate case IDs
+// (exact, or differing only by case/whitespace) are
 // refused instead of silently last-wins, trailing data
-// is refused, and non-string labels fail.
+// is refused, and non-string labels fail. Errors never
+// echo case IDs or labels.
 func ParseVerdicts(raw []byte) (map[string]string, error) {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	if len(raw) > maxInputBytes {
+		return nil, fmt.Errorf(
+			"benchmanifest verdicts: input exceeds %d byte cap", maxInputBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
@@ -371,21 +597,31 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		return nil, fmt.Errorf("benchmanifest verdicts: want a JSON object of case ID to label")
 	}
 	out := map[string]string{}
+	seen := map[string]bool{}
 	for dec.More() {
+		if len(out) >= maxVerdicts {
+			return nil, fmt.Errorf(
+				"benchmanifest verdicts: too many verdicts (%d cap)", maxVerdicts)
+		}
 		keyTok, err := dec.Token()
 		if err != nil {
 			return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
 		}
 		key, ok := keyTok.(string)
-		if !ok || key == "" {
-			return nil, fmt.Errorf("benchmanifest verdicts: empty case ID")
+		if !ok || strings.TrimSpace(key) == "" || len(key) > maxCaseIDLen ||
+			hasControl(key) || strings.ContainsFunc(key, unicode.IsSpace) {
+			return nil, fmt.Errorf("benchmanifest verdicts: invalid case ID")
 		}
-		if _, dup := out[key]; dup {
-			return nil, fmt.Errorf("benchmanifest verdicts: duplicate case ID %q", key)
+		if seen[foldID(key)] {
+			return nil, fmt.Errorf("benchmanifest verdicts: duplicate case ID")
 		}
+		seen[foldID(key)] = true
 		var label string
 		if err := dec.Decode(&label); err != nil {
-			return nil, fmt.Errorf("benchmanifest verdicts: case %q: %w", key, err)
+			return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
+		}
+		if len(label) > maxLabelLen {
+			return nil, fmt.Errorf("benchmanifest verdicts: label exceeds length cap")
 		}
 		out[key] = label
 	}

@@ -33,7 +33,9 @@
 //   - private_response_shared_cacheable: same, with
 //     s-maxage > 0 instead of public — the directive that
 //     explicitly authorises shared caches for authorised
-//     responses.
+//     responses (must-revalidate with a positive max-age
+//     is the other RFC 9111 spelling of that authorisation;
+//     duplicate Cache-Control records combine as a list).
 //   - cors_wildcard_with_credentials: Access-Control-
 //     Allow-Origin: * together with Access-Control-Allow-
 //     Credentials: true. Browsers reject the combination,
@@ -103,6 +105,8 @@
 package headerpolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"net/url"
 	"regexp"
@@ -147,12 +151,16 @@ type Entry struct {
 }
 
 // Detail explains the exposure and the safe policy.
+// Method and endpoint are re-scrubbed so a hand-built
+// entry cannot leak a secret or bidi spoof either.
 func (e Entry) Detail() string {
+	e.Method = normalizeMethod(e.Method)
+	e.Endpoint = displayEndpoint(e.Endpoint)
 	switch e.Verdict {
 	case VerdictPrivatePublicCache:
 		return e.Method + " " + e.Endpoint + " answered an authenticated request with Cache-Control: public — a shared cache may store one identity's response and serve it to another; use no-store (or private) on authenticated data"
 	case VerdictPrivateSharedCache:
-		return e.Method + " " + e.Endpoint + " answered an authenticated request with s-maxage — shared caches are explicitly authorised to store it; remove s-maxage and use no-store (or private) on authenticated data"
+		return e.Method + " " + e.Endpoint + " answered an authenticated request with a shared-cache authorisation (s-maxage, or must-revalidate with a freshness lifetime) — shared caches may store it; remove that authorisation and use no-store (or private) on authenticated data"
 	case VerdictCORSWildcardCreds:
 		return e.Method + " " + e.Endpoint + " sent Access-Control-Allow-Origin: * with credentials allowed — allowlist exact trusted origins for credentialed CORS, never a wildcard"
 	case VerdictCORSNullOriginCreds:
@@ -256,6 +264,11 @@ func templateOf(rawURL string) string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
+		seg = stripFormat(seg)
+		if len([]rune(seg)) > 128 {
+			segments = append(segments, "{redacted}")
+			continue
+		}
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
@@ -280,20 +293,54 @@ func escapeSegment(seg string) string {
 	return seg
 }
 
+// splitQuoted splits on sep outside double quotes, so a
+// quoted extension value cannot fabricate a directive or
+// smuggle one past a separator (2026-12-19 hardening).
+func splitQuoted(value string, sep byte) []string {
+	var out []string
+	start, inQuote := 0, false
+	for i := 0; i < len(value); i++ {
+		switch {
+		case inQuote && value[i] == '\\':
+			i++
+		case value[i] == '"':
+			inQuote = !inQuote
+		case !inQuote && value[i] == sep:
+			out = append(out, value[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, value[start:])
+}
+
 // cacheDirectives parses a Cache-Control value into
 // directive -> value ("" for valueless directives).
+// Duplicate spellings merge conservatively: an
+// unqualified directive beats a field-qualified one, and
+// a positive delta-seconds beats a zero one, because
+// some shared cache will honour the permissive reading.
 func cacheDirectives(value string) map[string]string {
 	out := map[string]string{}
-	for _, part := range strings.Split(value, ",") {
+	for _, part := range splitQuoted(value, ',') {
 		part = strings.TrimSpace(strings.ToLower(part))
 		if part == "" {
 			continue
 		}
-		if name, val, ok := strings.Cut(part, "="); ok {
-			out[strings.TrimSpace(name)] = strings.Trim(strings.TrimSpace(val), `"`)
-		} else {
-			out[part] = ""
+		name, val := part, ""
+		if n, v, ok := strings.Cut(part, "="); ok {
+			name, val = strings.TrimSpace(n),
+				strings.Trim(strings.TrimSpace(v), `"`)
 		}
+		if old, ok := out[name]; ok {
+			if old == "" || val == "" {
+				out[name] = ""
+				continue
+			}
+			if positiveDeltaSeconds(old) && !positiveDeltaSeconds(val) {
+				continue
+			}
+		}
+		out[name] = val
 	}
 	return out
 }
@@ -334,9 +381,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Cache privacy: judged only when the value was
 		// recorded, the response succeeded, and the
 		// request/response carries authentication evidence.
-		if cc, ok := models.HeaderValue(ex.ResponseHeaders, "cache-control"); ok &&
+		if ccs := models.HeaderValues(ex.ResponseHeaders, "cache-control"); len(ccs) > 0 &&
 			success && (method == "GET" || method == "HEAD") && authenticated(ex) {
-			d := cacheDirectives(cc)
+			// Cache-Control is a list header: duplicate
+			// records combine before judging.
+			d := cacheDirectives(strings.Join(ccs, ", "))
 			_, noStore := d["no-store"]
 			// Field-qualified private/no-cache
 			// (private="Set-Cookie") restricts only
@@ -350,6 +399,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if _, public := d["public"]; public {
 					add(VerdictPrivatePublicCache, method, endpoint, ex.IdentityLabel)
 				} else if raw, has := d["s-maxage"]; has && positiveDeltaSeconds(raw) {
+					add(VerdictPrivateSharedCache, method, endpoint, ex.IdentityLabel)
+				} else if _, mr := d["must-revalidate"]; mr &&
+					positiveDeltaSeconds(d["max-age"]) {
+					// RFC 9111 section 3.5: must-revalidate
+					// with a freshness lifetime also lets a
+					// shared cache store an authorised
+					// response.
 					add(VerdictPrivateSharedCache, method, endpoint, ex.IdentityLabel)
 				}
 			}
@@ -368,7 +424,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(VerdictCORSNullOriginCreds, method, endpoint, ex.IdentityLabel)
 			default:
 				if origin, ok := models.HeaderValue(ex.RequestHeaders, "origin"); ok &&
-					strings.EqualFold(strings.TrimSpace(origin), acao) &&
+					sameOrigin(origin, acao) &&
 					externalOrigin(acao, ex.URL) {
 					add(VerdictCORSCredentialedExt, method, endpoint, ex.IdentityLabel)
 				}
@@ -405,6 +461,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return entries
 }
 
+// sameOrigin compares two serialized-origin spellings by
+// canonical scheme+authority, so a default-port or
+// expanded-IP reflection still counts as reflected.
+func sameOrigin(a, b string) bool {
+	ua, err1 := parseURLLoose(strings.TrimSpace(a))
+	ub, err2 := parseURLLoose(strings.TrimSpace(b))
+	if err1 != nil || err2 != nil || ua.Host == "" || ub.Host == "" ||
+		ua.User != nil || ub.User != nil ||
+		ua.RawQuery != "" || ub.RawQuery != "" ||
+		ua.Fragment != "" || ub.Fragment != "" ||
+		(ua.Path != "" && ua.Path != "/") ||
+		(ub.Path != "" && ub.Path != "/") {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		canonicalAuthority(ua) == canonicalAuthority(ub)
+}
+
 func externalOrigin(origin, rawURL string) bool {
 	o, err1 := parseURLLoose(origin)
 	u, err2 := parseURLLoose(rawURL)
@@ -426,6 +500,9 @@ func canonicalAuthority(u *url.URL) string {
 		host = "[" + host + "]"
 	}
 	port := strings.TrimLeft(u.Port(), "0")
+	if u.Port() != "" && port == "" {
+		port = "0" // an explicit :0 is not the default port
+	}
 	if port == "" ||
 		scheme == "https" && port == "443" ||
 		scheme == "http" && port == "80" {
@@ -446,11 +523,13 @@ func cookieFlagsOf(ex models.Exchange) []models.CookieFlags {
 }
 
 func frameStrong(ex models.Exchange) bool {
-	v, ok := models.HeaderValue(ex.ResponseHeaders, "x-frame-options")
-	if !ok {
+	vs := models.HeaderValues(ex.ResponseHeaders, "x-frame-options")
+	if len(vs) == 0 {
 		return false
 	}
-	v = strings.ToUpper(strings.TrimSpace(v))
+	// Duplicate records combine into one list value,
+	// which is neither DENY nor SAMEORIGIN.
+	v := strings.ToUpper(strings.TrimSpace(strings.Join(vs, ", ")))
 	return v == "DENY" || v == "SAMEORIGIN"
 }
 
@@ -466,7 +545,7 @@ func frameCSPOnly(ex models.Exchange) bool {
 const hstsMinMaxAge = 31536000 // one year
 
 func hstsWeak(value string) bool {
-	for _, part := range strings.Split(value, ";") {
+	for _, part := range splitQuoted(value, ';') {
 		name, val, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if ok && strings.EqualFold(strings.TrimSpace(name), "max-age") {
 			// Compare as digit strings: an overflowing
@@ -539,8 +618,8 @@ func hardeningVerdicts(ex models.Exchange) []string {
 	}
 	if !models.HasHeader(resp, "x-content-type-options") {
 		add(VerdictXCTOMissing)
-	} else if v, ok := models.HeaderValue(resp, "x-content-type-options"); ok &&
-		!strings.EqualFold(strings.TrimSpace(v), "nosniff") {
+	} else if vs := models.HeaderValues(resp, "x-content-type-options"); len(vs) > 0 &&
+		!strings.EqualFold(strings.TrimSpace(strings.Join(vs, ", ")), "nosniff") {
 		add(VerdictXCTOInvalid)
 	}
 	// Frame: a recorded CSP suppresses the verdict (its
@@ -554,7 +633,8 @@ func hardeningVerdicts(ex models.Exchange) []string {
 	}
 	if !models.HasHeader(resp, "referrer-policy") {
 		add(VerdictReferrerMissing)
-	} else if v, ok := models.HeaderValue(resp, "referrer-policy"); ok && referrerWeak(v) {
+	} else if vs := models.HeaderValues(resp, "referrer-policy"); len(vs) > 0 &&
+		referrerWeak(strings.Join(vs, ", ")) {
 		add(VerdictReferrerWeak)
 	}
 	if !models.HasHeader(resp, "permissions-policy") &&
@@ -578,7 +658,10 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		switch sameSite {
 		case "":
 			add(VerdictSessionCookieNoSameSite)
-		case "invalid":
+		case "lax", "strict", "none":
+		default:
+			// "invalid" from capture, or any other
+			// unrecognised category in a foreign record.
 			add(VerdictSessionCookieBadSame)
 		}
 	}
@@ -640,36 +723,149 @@ func rank(verdict string) int {
 	}
 }
 
+// isFormatRune reports bidi/format/variation characters
+// that must never ride into a report or split an
+// aggregation key.
+func isFormatRune(r rune) bool {
+	return r == 0x00ad || r == 0x061c || r == 0x180e ||
+		r >= 0x200b && r <= 0x200f ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 ||
+		r >= 0x2066 && r <= 0x206f ||
+		r >= 0xfe00 && r <= 0xfe0f || r == 0xfeff
+}
+
+func stripFormat(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// foldFullwidth folds fullwidth ASCII spellings to the
+// ASCII they imitate.
+func foldFullwidth(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "github_pat_",
+	"akia", "asia", "aiza", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+	"xoxs-", "glpat-", "hf_", "npm_", "pypi-",
+}
+
+// containsSecretShape reports a credential glued into a
+// label/method/segment in any spelling (shadow rule):
+// known prefixes anywhere, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return strings.ContainsRune(" /:\\|,;", r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeEmail(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".") &&
+		!strings.ContainsAny(s, " /")
+}
+
 // normalizeLabel folds an identity label to its first
-// field with controls blanked and zero-width characters
-// dropped, so padding spellings aggregate and a label
-// cannot inject Detail lines (wave 43, sibling pattern).
+// field, fullwidth/format spellings folded and case
+// lowered so padding spellings aggregate; a secret- or
+// email-shaped label renders redacted with a hash suffix
+// so distinct labels stay distinct records
+// (2026-12-19 hardening).
 func normalizeLabel(label string) string {
+	label = foldFullwidth(stripFormat(label))
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || looksLikeEmail(label) {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		label = string(runes[:128])
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod folds a recorded method to upper-case
+// ASCII; a secret-shaped, over-long or non-token method
+// renders redacted rather than printing verbatim.
 func normalizeMethod(method string) string {
+	method = foldFullwidth(stripFormat(method))
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if len(method) > 32 || containsSecretShape(method) {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !strings.ContainsRune(
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~", r) {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// displayEndpoint re-scrubs a (possibly hand-built)
+// endpoint for Detail: format characters stripped,
+// secret/long segments folded.
+func displayEndpoint(endpoint string) string {
+	if endpoint == "" {
+		return ""
+	}
+	segments := strings.Split(endpoint, "/")
+	for i, seg := range segments {
+		seg = stripFormat(seg)
+		switch {
+		case seg == "{id}" || seg == "{redacted}":
+		case len([]rune(seg)) > 128 || containsSecretShape(seg):
+			seg = "{redacted}"
+		default:
+			seg = escapeSegment(models.FoldPathSegment(seg))
+		}
+		segments[i] = seg
+	}
+	return strings.Join(segments, "/")
 }
 
 // isLoopbackHost reports whether a hostname (no port, no
@@ -738,7 +934,46 @@ func canonicalHostname(host string) string {
 	if isLoopbackHost(host) {
 		return "localhost"
 	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	if ip, ok := atonIPv4(host); ok {
+		return ip
+	}
 	return host
+}
+
+// atonIPv4 canonicalises an inet_aton numeric host
+// (3232235777, 192.168.257, 0xc0a80101) to dotted quad,
+// with the range checks browsers apply.
+func atonIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return "", false
+	}
+	values := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return "", false
+		}
+		values = append(values, v)
+	}
+	limits := []uint64{0xffffffff, 0xffffff, 0xffff, 0xff}
+	if values[len(values)-1] > limits[len(values)-1] {
+		return "", false
+	}
+	for _, v := range values[:len(values)-1] {
+		if v > 0xff {
+			return "", false
+		}
+	}
+	addr := values[len(values)-1]
+	for i, v := range values[:len(values)-1] {
+		addr |= v << (24 - 8*i)
+	}
+	return net.IPv4(byte(addr>>24), byte(addr>>16),
+		byte(addr>>8), byte(addr)).String(), true
 }
 
 // positiveDeltaSeconds reports whether a delta-seconds

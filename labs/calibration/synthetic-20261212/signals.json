@@ -159,6 +159,12 @@
     },
     {
       "module": "safetypolicy",
+      "verdict": "destructive_write_recorded",
+      "subject": "GET /quay/api/berths/{id}",
+      "loud": true
+    },
+    {
+      "module": "safetypolicy",
       "verdict": "secret_in_url",
       "subject": "GET /quay/reset ?reset_token",
       "loud": true

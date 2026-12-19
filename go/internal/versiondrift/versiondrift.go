@@ -62,6 +62,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -90,8 +92,91 @@ func isIDShaped(segment string) bool {
 }
 
 func isVersionSegment(segment string) bool {
+	// A real version marker is short; a segment with
+	// thousands of digits is a value, not a variant, and
+	// must not bloat the report as a variant name.
+	if len(segment) > 16 {
+		return false
+	}
 	lowered := strings.ToLower(segment)
 	return versionRe.MatchString(lowered) || lowered == "beta" || lowered == "legacy"
+}
+
+// isFormatRune reports invisible format characters
+// (zero-width, bidi controls/isolates, soft hyphen,
+// variation selectors, tag characters) that split
+// aggregation or spoof rendered reports when they ride
+// inside a route word, label or method.
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		r >= 0xfe00 && r <= 0xfe0f ||
+		r >= 0xe0100 && r <= 0xe01ef
+}
+
+// foldLookalike folds fullwidth ASCII and Cyrillic/Greek
+// letters that render as Latin ones to the Latin letter
+// they imitate (shadow precedent), so a confusable
+// spelling of a route word, version segment, label or
+// method cannot split aggregation. Only letters that
+// imitate ASCII fold.
+func foldLookalike(r rune) rune {
+	if r >= '！' && r <= '～' {
+		return r - 0xFEE0
+	}
+	if folded, ok := lookalikes[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var lookalikes = map[rune]rune{
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
+	'с': 'c', 'х': 'x', 'у': 'y', 'к': 'k', 'і': 'i',
+	'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I',
+	'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'α': 'a', 'ε': 'e',
+	'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x', 'ω': 'w',
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (shadow precedent).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a label or method
+// carries a credential shape, bare or glued to other
+// text ("alice:sk-live-…").
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	if len(s) >= 16 {
+		for _, prefix := range []string{"akia", "asia", "aiza"} {
+			if strings.HasPrefix(lowered, prefix) {
+				return true
+			}
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '/' || r == ':' || r == '\\' || r == '|' ||
+			r == ',' || r == ';'
+	}) {
+		if !strings.Contains(field, "@") &&
+			models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 func isRefusal(status int) bool {
@@ -124,6 +209,10 @@ func familyOf(rawURL string) (template, variant string) {
 		}
 		if isIDShaped(seg) {
 			segments = append(segments, "{id}")
+		} else if utf8.RuneCountInString(seg) > 128 {
+			// A multi-kilobyte segment is a value, not
+			// route structure; never print it verbatim.
+			segments = append(segments, "{redacted}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
@@ -167,6 +256,19 @@ func canonicalSegments(parsed *url.URL) []string {
 		}
 		seg = strings.ReplaceAll(seg, "\\", "/")
 		for _, part := range strings.Split(seg, "/") {
+			// Drop control/format characters and fold
+			// lookalikes before any shape check, so an
+			// invisible or confusable spelling names
+			// the same route and cannot spoof the
+			// rendered template (encoded newline/NUL
+			// included).
+			part = strings.Map(func(r rune) rune {
+				if r < 0x20 || r >= 0x7f && r <= 0x9f ||
+					isFormatRune(r) {
+					return -1
+				}
+				return foldLookalike(r)
+			}, part)
 			if i := strings.Index(part, ";"); i >= 0 {
 				part = part[:i]
 			}
@@ -205,6 +307,15 @@ func exchangeFamily(rawURL string) (origin, template, variant, display string, o
 		scheme := strings.ToLower(parsed.Scheme)
 		if scheme != "http" && scheme != "https" {
 			return "", "", "", "", false
+		}
+		if port := parsed.Port(); port != "" {
+			// An out-of-range port is not a recording
+			// of a real service and must not fabricate
+			// a family.
+			n, err := strconv.ParseUint(port, 10, 32)
+			if err != nil || n > 65535 {
+				return "", "", "", "", false
+			}
 		}
 		origin = scheme + "://" + canonicalHostPort(scheme, parsed.Host)
 	} else if parsed.Scheme != "" {
@@ -365,7 +476,11 @@ func Analyze(exchanges []models.Exchange) []Family {
 			agg.variant.Refusals++
 		}
 	}
-	out := []Family{}
+	type familyRow struct {
+		family Family
+		origin string
+	}
+	rowsOut := []familyRow{}
 	for key, byVariant := range families {
 		if len(byVariant) < 2 {
 			continue
@@ -385,25 +500,40 @@ func Analyze(exchanges []models.Exchange) []Family {
 			}
 		}
 		sort.Slice(family.Variants, func(i, j int) bool {
-			return variantRank(family.Variants[i].Name) < variantRank(family.Variants[j].Name)
+			ri, rj := variantRank(family.Variants[i].Name), variantRank(family.Variants[j].Name)
+			if ri != rj {
+				return ri < rj
+			}
+			return family.Variants[i].Name < family.Variants[j].Name
 		})
 		if anyRefusal && anyOpen {
 			family.Verdict = VerdictAsymmetry
 		} else {
 			family.Verdict = VerdictUniform
 		}
-		out = append(out, family)
+		origin, _, _ := strings.Cut(key, "\x00")
+		rowsOut = append(rowsOut, familyRow{family, origin})
 	}
 	severity := map[string]int{VerdictAsymmetry: 0, VerdictUniform: 1}
-	sort.Slice(out, func(i, j int) bool {
-		if severity[out[i].Verdict] != severity[out[j].Verdict] {
-			return severity[out[i].Verdict] < severity[out[j].Verdict]
+	sort.Slice(rowsOut, func(i, j int) bool {
+		a, b := rowsOut[i].family, rowsOut[j].family
+		if severity[a.Verdict] != severity[b.Verdict] {
+			return severity[a.Verdict] < severity[b.Verdict]
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return len(out[i].Variants) < len(out[j].Variants)
+		if len(a.Variants) != len(b.Variants) {
+			return len(a.Variants) < len(b.Variants)
+		}
+		// Same template on two origins must order
+		// deterministically, not by map iteration.
+		return rowsOut[i].origin < rowsOut[j].origin
 	})
+	out := []Family{}
+	for _, row := range rowsOut {
+		out = append(out, row.family)
+	}
 	return out
 }
 
@@ -440,35 +570,55 @@ func sortedKeys(set map[string]bool) []string {
 }
 
 // normalizeLabel folds an identity label to its first
-// field, dropping zero-width/format characters and turning
-// controls into field breaks, so padded spellings of one
-// identity aggregate and a label cannot inject lines into
-// a rendered detail (wave-34 sibling pattern).
+// field, dropping format characters, folding lookalikes
+// and case, and turning controls into field breaks, so
+// padded/confusable spellings of one identity aggregate
+// and a label cannot inject lines into a rendered detail
+// (wave-34 sibling pattern). A secret-shaped label is
+// redacted whole: identities are names, never credentials.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
-			r == 0xfeff {
+		if isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLookalike(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	if containsSecretShape(fields[0]) {
+		return "{redacted}"
+	}
+	return strings.ToLower(fields[0])
 }
 
 // normalizeMethod takes the first field of a method,
 // upper-cases it and keeps token characters only. Digits
 // stay: GET2 is a different method from GET, not a padded
-// spelling of it.
+// spelling of it. Format/control characters drop and
+// lookalikes fold, so a fullwidth or split spelling
+// aggregates with the plain form; a secret-shaped or
+// over-long method is redacted, never printed.
 func normalizeMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if r < 0x20 || r >= 0x7f && r <= 0x9f || isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, method)
 	fields := strings.Fields(method)
 	if len(fields) == 0 {
 		return ""
+	}
+	if len(fields[0]) > 32 || containsSecretShape(fields[0]) {
+		return "{redacted}"
 	}
 	return strings.Map(func(r rune) rune {
 		switch {
@@ -552,6 +702,15 @@ func canonicalHostPort(scheme, hostport string) string {
 	}
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
+	}
+	// Leading-zero spellings name the same port
+	// (:0443 is the https default, :08443 is :8443).
+	if port != "" {
+		if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
+			port = trimmed
+		} else {
+			port = "0"
+		}
 	}
 	defaultPort := map[string]string{"http": "80", "https": "443"}[strings.ToLower(scheme)]
 	if port == "" || port == defaultPort {

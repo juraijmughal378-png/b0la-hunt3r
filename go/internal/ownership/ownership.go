@@ -88,7 +88,7 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
 	camelSplit = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 )
 
@@ -147,14 +147,18 @@ func normalizeMethod(method string) string {
 }
 
 // canonicalID folds ID spellings that name the same
-// object: numeric leading zeros, UUID/ObjectId case.
+// object: numeric leading zeros (signed too, so -05, -5
+// and -0/0 collide), UUID/ObjectId case.
 // The raw first-seen spelling is kept on the stored
 // object; only map keys use the canonical form.
 func canonicalID(id string) string {
 	if numericRe.MatchString(id) {
-		trimmed := strings.TrimLeft(id, "0")
+		trimmed := strings.TrimLeft(strings.TrimPrefix(id, "-"), "0")
 		if trimmed == "" {
 			return "0"
+		}
+		if strings.HasPrefix(id, "-") {
+			return "-" + trimmed
 		}
 		return trimmed
 	}
@@ -204,6 +208,7 @@ func isVolatileKey(key string) bool {
 func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
 	leaves := make(map[string]any)
 	idPaths := make(map[string]bool)
+	ambiguous := false
 
 	var walk func(value any, path, key string, level int)
 	walk = func(value any, path, key string, level int) {
@@ -226,6 +231,13 @@ func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
 		if path == "" || isVolatileKey(key) {
 			return
 		}
+		// A flat "a_b" leaf and a nested a.b leaf share one
+		// path. If they disagree, one would silently mask
+		// the other and two different private objects could
+		// compare core-equal; such a core proves nothing.
+		if existing, ok := leaves[path]; ok && !scalarEqual(existing, value) {
+			ambiguous = true
+		}
 		leaves[path] = value
 		if isIDField(key) {
 			idPaths[path] = true
@@ -233,6 +245,9 @@ func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
 	}
 
 	walk(container, "", "", 0)
+	if ambiguous {
+		return nil
+	}
 	nonID := 0
 	for path := range leaves {
 		if !idPaths[path] {
@@ -353,12 +368,14 @@ func idsFromJSON(value any, path string, container *jsonx.Object, out *[]idTripl
 
 // idString renders a JSON value as an ID candidate when it is a
 // string or an integer (Python: isinstance(item, (str, int))).
+// Integer syntax is checked textually, not via ParseInt:
+// snowflake-scale IDs overflow int64 and are still IDs.
 func idString(value any) (string, bool) {
 	switch v := value.(type) {
 	case string:
 		return v, true
 	case json.Number:
-		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+		if numericRe.MatchString(v.String()) {
 			return v.String(), true
 		}
 		return "", false
@@ -409,15 +426,19 @@ func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 	for _, body := range []string{exchange.RequestBody, exchange.ResponseBody} {
 		var triples []idTriple
 		idsFromBody(body, &triples)
-		bodyDigest := sha256Hex(body)
 		for _, triple := range triples {
 			family := baseFamily
 			if triple.fieldPath != "" {
 				family = baseFamily + "#" + triple.fieldPath
 			}
-			digest := bodyDigest
+			// A slice holding only ID fields (or a bare ID
+			// string) carries no object content: identical
+			// copies prove both identities saw the ID, not
+			// that the object is public, so it gets no
+			// content hash for shared marking.
+			digest := ""
 			var core []models.CoreProjectionPair
-			if triple.container != nil {
+			if triple.container != nil && hasNonIDScalar(triple.container, "") {
 				digest = contentDigest(triple.container)
 				core = coreProjection(triple.container)
 			}
@@ -439,6 +460,31 @@ func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 		}
 	}
 	return result
+}
+
+// hasNonIDScalar reports whether a JSON value carries any
+// scalar content under a non-ID field name.
+func hasNonIDScalar(value any, key string) bool {
+	switch v := value.(type) {
+	case *jsonx.Object:
+		for _, childKey := range v.Keys {
+			if hasNonIDScalar(v.Values[childKey], childKey) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range v {
+			if hasNonIDScalar(item, key) {
+				return true
+			}
+		}
+		return false
+	case nil:
+		return false
+	default:
+		return !isIDField(key)
+	}
 }
 
 // ExtractObjectIDs returns candidate object IDs from one exchange,
@@ -501,18 +547,21 @@ func sha256Hex(s string) string {
 // (objectID, family). Deduplication is on the (objectID, kept,
 // rejected) triple only — the same bare ID can conflict in a path
 // family and in a per-field body family at once, and that is one
-// conflict, not two. The family stored is the first recorded one;
-// path refs are extracted before body refs, so it is the path
-// family, and the shared check is conservative in that direction:
-// a path family is shared only when whole response bodies match,
-// which also makes every body family shared, while a body family
-// shared on core projection alone never hides a conflict whose
-// path family differs.
+// conflict, not two. Every family the triple conflicted in is
+// remembered, and the shared check is conservative: the conflict
+// counts as shared only when all of those families are shared, so
+// a body family shared on core projection alone — whenever it was
+// recorded — never hides a conflict whose path family differs.
 type conflict struct {
 	ObjectID      string
 	KeptOwner     string
 	RejectedOwner string
 	Family        string
+	// Families is every family the triple conflicted in.
+	// The conflict counts as shared only when ALL of them
+	// are shared: an early shared list sighting must not
+	// file a later private detail conflict as noise.
+	Families []string
 }
 
 // OwnershipMap is an (object ID, endpoint family) -> owning
@@ -579,8 +628,16 @@ func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
 			learned = append(learned, obj)
 		}
 	}
-	if normalizeMethod(exchange.Method) == "GET" && exchange.Status >= 200 && exchange.Status < 300 {
-		for _, ref := range refs {
+	// Shared marking is about content RECEIVED: re-extract
+	// without the request body so identical requests cannot
+	// mark a private object shared, and a request slice
+	// cannot shadow the response slice of the same family.
+	// An empty response carries no object content either.
+	if normalizeMethod(exchange.Method) == "GET" && exchange.Status >= 200 && exchange.Status < 300 &&
+		strings.TrimSpace(exchange.ResponseBody) != "" {
+		received := exchange
+		received.RequestBody = ""
+		for _, ref := range ExtractObjectRefs(received) {
 			if ref.ContentHash != "" {
 				m.noteFetch(ref.ObjectID, ref.Family, label, ref.ContentHash)
 			}
@@ -687,15 +744,40 @@ func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoin
 }
 
 func (m *OwnershipMap) recordConflict(objectID, keptOwner, rejectedOwner, family string) {
-	c := conflict{objectID, keptOwner, rejectedOwner, family}
-	for _, existing := range m.conflicts {
+	for i := range m.conflicts {
+		existing := &m.conflicts[i]
 		// Dedupe on the triple: one conflict per (object, pair),
-		// however many families it was seen in.
-		if canonicalID(existing.ObjectID) == canonicalID(c.ObjectID) && existing.KeptOwner == c.KeptOwner && existing.RejectedOwner == c.RejectedOwner {
+		// however many families it was seen in — but remember
+		// every family for the shared classification.
+		if canonicalID(existing.ObjectID) == canonicalID(objectID) && existing.KeptOwner == keptOwner && existing.RejectedOwner == rejectedOwner {
+			for _, seen := range existing.Families {
+				if seen == family {
+					return
+				}
+			}
+			existing.Families = append(existing.Families, family)
 			return
 		}
 	}
-	m.conflicts = append(m.conflicts, c)
+	m.conflicts = append(m.conflicts, conflict{
+		ObjectID: objectID, KeptOwner: keptOwner,
+		RejectedOwner: rejectedOwner, Family: family,
+		Families: []string{family},
+	})
+}
+
+// conflictShared reports whether every family the conflict
+// was seen in is marked shared.
+func (m *OwnershipMap) conflictShared(c conflict) bool {
+	if len(c.Families) == 0 {
+		return false
+	}
+	for _, family := range c.Families {
+		if !m.shared[[2]string{canonicalID(c.ObjectID), family}] {
+			return false
+		}
+	}
+	return true
 }
 
 // OwnerOf returns the first-seen owner of the bare ID, or "" if
@@ -780,7 +862,7 @@ func (m *OwnershipMap) Conflicts() [][3]string {
 func (m *OwnershipMap) SharedConflicts() [][3]string {
 	out := [][3]string{}
 	for _, c := range m.conflicts {
-		if m.shared[[2]string{canonicalID(c.ObjectID), c.Family}] {
+		if m.conflictShared(c) {
 			out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
 		}
 	}
@@ -794,7 +876,7 @@ func (m *OwnershipMap) SharedConflicts() [][3]string {
 func (m *OwnershipMap) NonSharedConflicts() [][3]string {
 	out := [][3]string{}
 	for _, c := range m.conflicts {
-		if !m.shared[[2]string{canonicalID(c.ObjectID), c.Family}] {
+		if !m.conflictShared(c) {
 			out = append(out, [3]string{c.ObjectID, c.KeptOwner, c.RejectedOwner})
 		}
 	}

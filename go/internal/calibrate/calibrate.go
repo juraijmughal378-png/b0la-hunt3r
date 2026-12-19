@@ -178,7 +178,12 @@ func scanJSONValue(decoder *json.Decoder) error {
 				return sanitiseJSONError(err)
 			}
 			key, _ := keyToken.(string)
-			folded := strings.ToLower(key)
+			// The decoder also folds long s (ſ) onto s
+			// when matching field names, so fold it here
+			// too or "caſes" would silently last-win
+			// over "cases". (Kelvin sign already
+			// lowercases to k.)
+			folded := strings.ReplaceAll(strings.ToLower(key), "ſ", "s")
 			if _, duplicate := seen[folded]; duplicate {
 				return fmt.Errorf("duplicate JSON object key")
 			}
@@ -235,7 +240,10 @@ func ParseTruth(data []byte) ([]Case, error) {
 		return nil, fmt.Errorf("parse ground truth: %w", err)
 	}
 	if file.SchemaVersion != SchemaVersion {
-		return nil, fmt.Errorf("unsupported ground-truth schema_version %d", file.SchemaVersion)
+		// Do not echo the value: a planted numeric
+		// secret would leak into logs (see
+		// sanitiseJSONError).
+		return nil, fmt.Errorf("unsupported ground-truth schema_version")
 	}
 	if file.Cases == nil {
 		return nil, fmt.Errorf("ground truth cases must be an array")
@@ -250,7 +258,7 @@ func ParseSignals(data []byte) ([]Signal, error) {
 		return nil, fmt.Errorf("parse signals: %w", err)
 	}
 	if file.SchemaVersion != SchemaVersion {
-		return nil, fmt.Errorf("unsupported signals schema_version %d", file.SchemaVersion)
+		return nil, fmt.Errorf("unsupported signals schema_version")
 	}
 	if file.Signals == nil {
 		return nil, fmt.Errorf("signals must be an array")

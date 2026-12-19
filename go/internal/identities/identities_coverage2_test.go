@@ -31,11 +31,14 @@ func TestNodeToAnyEmptyDocument(t *testing.T) {
 
 func TestNodeToAnyAlias(t *testing.T) {
 	// YAML anchors/aliases resolve through the alias.
+	// (Bob carries an extra cookie so his whole auth
+	// material is not contained in Alice's — that shape
+	// is refused as same-credential since 2026-12-19.)
 	// ParseIdentities takes parsed data, not bytes, so
 	// the document goes through nodeToAny first — the
 	// same path LoadIdentities uses.
 	var node yaml.Node
-	doc := "identities:\n  - label: alice\n    auth_headers:\n      Authorization: \"Bearer <redacted>\"\n    cookies:\n      session: &tok abc123\n  - label: bob\n    cookies:\n      session: *tok\n"
+	doc := "identities:\n  - label: alice\n    auth_headers:\n      Authorization: \"Bearer <redacted>\"\n    cookies:\n      session: &tok abc123\n  - label: bob\n    cookies:\n      session: *tok\n      theme: dark\n"
 	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
 		t.Fatalf("yaml: %v", err)
 	}

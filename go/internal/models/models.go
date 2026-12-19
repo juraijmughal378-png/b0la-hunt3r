@@ -3,6 +3,14 @@
 // field for field; the Python implementation remains the reference.
 package models
 
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
 // Identity roles (2026-12-16). Role is an optional
 // operator declaration in the identities file; it is
 // metadata about the provisioned account, never proof
@@ -59,17 +67,24 @@ func (i Identity) EffectiveRole() string {
 // label cannot forge log lines or terminal escapes.
 func foldControls(s string) string {
 	// Rune-wise: C0/C1 controls, DEL, line/paragraph
-	// separators, zero-width marks and bidi overrides
-	// all fold to a space, so a hostile label cannot
-	// forge log lines, terminal escapes or visually
-	// reordered text. Ordinary unicode is preserved.
+	// separators, every Unicode format character (Cf:
+	// zero-width marks, bidi overrides, the Arabic
+	// letter mark, word joiner, soft hyphen, tag
+	// characters, …), variation selectors and Hangul
+	// fillers all fold to a space, so a hostile label
+	// cannot forge log lines, terminal escapes,
+	// visually reordered text or invisible payloads.
+	// Ordinary unicode is preserved.
 	var b []rune
 	for _, r := range s {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
 			r == 0x2028 || r == 0x2029 ||
-			(r >= 0x200b && r <= 0x200f) ||
-			(r >= 0x202a && r <= 0x202e) ||
-			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
+			unicode.Is(unicode.Cf, r) ||
+			(r >= 0xfe00 && r <= 0xfe0f) ||
+			(r >= 0xe0100 && r <= 0xe01ef) ||
+			r == 0x115f || r == 0x1160 ||
+			r == 0x17b4 || r == 0x17b5 || r == 0xffa0 ||
+			r == utf8.RuneError {
 			r = ' '
 		}
 		b = append(b, r)
@@ -79,13 +94,25 @@ func foldControls(s string) string {
 
 // String renders an identity without auth material, so
 // logging an identity can never leak a token or cookie.
+// The label is quoted so a label carrying field syntax
+// ("alice, Role:admin") cannot forge a second field.
 func (i Identity) String() string {
-	return "Identity{Label:" + foldControls(i.Label) + ", Role:" + i.EffectiveRole() +
+	return "Identity{Label:" + strconv.Quote(foldControls(i.Label)) + ", Role:" + i.EffectiveRole() +
 		", AuthHeaders:<redacted>, Cookies:<redacted>}"
 }
 
 // GoString keeps %#v formatting redacted too.
 func (i Identity) GoString() string { return i.String() }
+
+// MarshalJSON exports only the label and declared role:
+// auth material stays local even when an identity is
+// nested in a struct or map handed to a JSON encoder.
+func (i Identity) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Label string
+		Role  string
+	}{Label: i.Label, Role: i.Role})
+}
 
 // OwnedObject is one object attributed to the identity that owns it.
 type OwnedObject struct {
@@ -217,6 +244,9 @@ type Exchange struct {
 // record for name (case-insensitive).
 func HasHeader(headers []HeaderRecord, name string) bool {
 	name = trimSpace(name)
+	if name == "" {
+		return false
+	}
 	for _, h := range headers {
 		if h.Present && equalFoldASCII(trimSpace(h.Name), name) {
 			return true
@@ -231,16 +261,35 @@ func HasHeader(headers []HeaderRecord, name string) bool {
 // presence is known, the value is not, by design.
 func HeaderValue(headers []HeaderRecord, name string) (string, bool) {
 	name = trimSpace(name)
-	if sensitiveHeaderName(name) {
+	if name == "" || sensitiveHeaderName(name) {
 		return "", false
 	}
 	for _, h := range headers {
 		if h.Present && equalFoldASCII(trimSpace(h.Name), name) && h.Value != "" &&
+			headerValueSafe(h.Value) &&
 			!sensitiveHeaderName(trimSpace(h.Name)) {
 			return h.Value, true
 		}
 	}
 	return "", false
+}
+
+// headerValueSafe reports whether a recorded value is
+// printable field text. A foreign record whose value
+// carries CR/LF or other controls is a log-forging
+// payload, not a policy value, and is refused at read
+// time; a tab is legal field whitespace.
+func headerValueSafe(value string) bool {
+	if !utf8.ValidString(value) {
+		return false
+	}
+	for _, r := range value {
+		if (r < 0x20 && r != '\t') || (r >= 0x7f && r <= 0x9f) ||
+			r == 0x2028 || r == 0x2029 {
+			return false
+		}
+	}
+	return true
 }
 
 func equalFoldASCII(a, b string) bool {
@@ -491,11 +540,12 @@ type OperationSecurity struct {
 func HeaderValues(headers []HeaderRecord, name string) []string {
 	name = trimSpace(name)
 	out := []string{}
-	if sensitiveHeaderName(name) {
+	if name == "" || sensitiveHeaderName(name) {
 		return out
 	}
 	for _, h := range headers {
 		if h.Present && equalFoldASCII(trimSpace(h.Name), name) && h.Value != "" &&
+			headerValueSafe(h.Value) &&
 			!sensitiveHeaderName(trimSpace(h.Name)) {
 			out = append(out, h.Value)
 		}
@@ -519,41 +569,62 @@ func trimSpace(s string) string {
 // this at read time as defence in depth: the recorder's
 // allowlist already keeps such values out, but a foreign
 // or hand-edited recording that smuggles one in must not
-// hand it back to a report. Matching is by hyphen part,
-// so access-control-allow-credentials (a boolean) and
-// strict-transport-security stay readable.
+// hand it back to a report. Matching is by name part
+// split on any separator (hyphen, underscore, dot, …)
+// after lookalike/whitespace/format characters are
+// folded away, so x_api_key, x-credentials,
+// www-authenticate and a fullwidth or zero-width-spliced
+// "authorization" are all caught, while
+// access-control-allow-credentials (a boolean) and
+// strict-transport-security stay readable. Any "key"
+// part counts: api/access/subscription/functions keys
+// are all credential material.
 func sensitiveHeaderName(name string) bool {
-	lower := make([]byte, len(name))
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
+	name = normalizeLookalikes(trimSpace(name))
+	var cleaned []rune
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) ||
+			r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			continue
 		}
-		lower[i] = c
+		if 'A' <= r && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		cleaned = append(cleaned, r)
 	}
-	name = string(lower)
+	name = string(cleaned)
 	if name == "access-control-allow-credentials" {
 		return false
 	}
-	prev := ""
-	start := 0
-	for i := 0; i <= len(name); i++ {
-		if i < len(name) && name[i] != '-' {
-			continue
-		}
-		part := name[start:i]
-		start = i + 1
+	parts := strings.FieldsFunc(name, func(r rune) bool {
+		return !(('a' <= r && r <= 'z') || ('0' <= r && r <= '9'))
+	})
+	for _, part := range parts {
 		switch part {
-		case "authorization", "cookie", "password", "passwd",
-			"secret", "token", "session", "apikey", "auth",
-			"private", "credential", "bearer":
+		case "authorization", "authenticate", "authentication",
+			"cookie", "cookies", "password", "passwords",
+			"passwd", "passphrase", "pwd",
+			"secret", "secrets", "token", "tokens",
+			"session", "sessionid", "jsessionid", "phpsessid",
+			"apikey", "auth", "private",
+			"credential", "credentials", "bearer", "jwt",
+			"key", "keys":
 			return true
-		case "key":
-			if prev == "api" {
-				return true
-			}
 		}
-		prev = part
+	}
+	// Concatenated spellings (accesstoken, clientsecret,
+	// a separator-spliced authori-zation) join to a
+	// credential marker even when no single part matches.
+	joined := strings.Join(parts, "")
+	for _, marker := range []string{
+		"authorization", "authentication", "apikey",
+		"accesstoken", "refreshtoken", "sessiontoken",
+		"authtoken", "clientsecret", "privatekey",
+		"setcookie", "sessionid",
+	} {
+		if strings.Contains(joined, marker) {
+			return true
+		}
 	}
 	return false
 }

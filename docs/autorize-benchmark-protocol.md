@@ -225,3 +225,15 @@ stratum is where similarity flagging is *expected* to FP and canary-proof is
 *expected* to stay quiet — that contrast is the hypothesis under test, so
 stratum C must be sized generously (all recorded posts/feedback), not
 trimmed to flatter either tool.
+
+## Version note — 2026-12-19 (import tooling, protocol unchanged)
+
+`autorize-import` (CLI 189) normalises an Autorize-style
+verdict export (CSV/JSON, operator adds `case_id` per
+sealed manifest case) into `bench-manifest` labels:
+`Bypassed!` → positive, `Is enforced!` → negative,
+`Is enforced??` → indeterminate (its own bucket, never
+merged). Ambiguous/duplicate/credential-carrying
+exports are refused whole. This changes no protocol
+rule, threshold or scoring definition above; Autorize
+itself still has not been run.

@@ -47,6 +47,7 @@
 package chainleak
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -62,10 +63,11 @@ import (
 )
 
 var (
-	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^-?\d+$`)
-	dateRe     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}([t ].*)?$`)
+	uuidRe        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe    = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe     = regexp.MustCompile(`^[+-]?\d+$`)
+	compactUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+	dateRe        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}([t ].*)?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -111,20 +113,89 @@ func placeholderValue(v string) bool {
 	return same || ascending || descending
 }
 
+// decodeGlobalID unwraps a Relay-style GraphQL global ID,
+// base64("Type:value"), in either alphabet with or without
+// padding. Only a canonical encoding whose decoded form is
+// a type name, a colon and a non-empty value qualifies, so
+// an ordinary opaque ID is never reinterpreted.
+func decodeGlobalID(v string) (string, bool) {
+	if len(v) < 8 || len(v) > 8192 || strings.ContainsAny(v, " \t\r\n") {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		decoded, err := enc.DecodeString(v)
+		if err != nil || enc.EncodeToString(decoded) != v {
+			continue
+		}
+		s := string(decoded)
+		if !utf8.ValidString(s) {
+			continue
+		}
+		typeName, inner, found := strings.Cut(s, ":")
+		if !found || typeName == "" {
+			continue
+		}
+		validType := true
+		for i, r := range typeName {
+			if !(unicode.IsLetter(r) || r == '_' || r == '-' || (i > 0 && unicode.IsDigit(r))) {
+				validType = false
+				break
+			}
+		}
+		inner = strings.TrimSpace(inner)
+		if validType && inner != "" {
+			return inner, true
+		}
+	}
+	return "", false
+}
+
+// unwrapIDSpelling strips structural spellings of the same
+// identifier: surrounding wrappers, an urn:uuid: prefix and
+// GraphQL global-ID encoding. The strength gate and the
+// canonical form both judge the unwrapped value, so a
+// global ID wrapping a weak or placeholder value stays
+// quiet and a braced UUID matches its bare spelling.
+func unwrapIDSpelling(v string) string {
+	for i := 0; i < 4; i++ {
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 {
+			pairs := map[byte]byte{'[': ']', '{': '}', '(': ')', '<': '>', '"': '"', '\'': '\''}
+			if close, ok := pairs[v[0]]; ok && v[len(v)-1] == close {
+				v = v[1 : len(v)-1]
+				continue
+			}
+		}
+		if strings.HasPrefix(strings.ToLower(v), "urn:uuid:") {
+			v = v[len("urn:uuid:"):]
+			continue
+		}
+		if inner, ok := decodeGlobalID(v); ok {
+			v = inner
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(v)
+}
+
 // strongValue reports whether an identifier value is distinctive
 // enough to track: a UUID, a 24-hex ObjectId, a string of at
 // least 8 characters, or a number of at least 4 digits.
 // Placeholder/sentinel shapes never qualify.
 func strongValue(v string) bool {
-	v = strings.TrimSpace(v)
+	v = unwrapIDSpelling(v)
 	if placeholderValue(v) {
 		return false
 	}
-	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
+	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) || compactUUIDRe.MatchString(v) {
 		return true
 	}
 	if numericRe.MatchString(v) {
-		return len(strings.TrimPrefix(v, "-")) >= 4
+		return len(strings.TrimLeft(v, "+-")) >= 4
 	}
 	return len(v) >= 8
 }
@@ -135,13 +206,17 @@ func strongValue(v string) bool {
 // Opaque IDs stay case-sensitive — folding those would
 // manufacture chains between distinct values.
 func canonicalValue(v string) string {
-	v = strings.TrimSpace(v)
+	v = unwrapIDSpelling(v)
 	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
 		return strings.ToLower(v)
 	}
+	if compactUUIDRe.MatchString(v) {
+		lower := strings.ToLower(v)
+		return lower[:8] + "-" + lower[8:12] + "-" + lower[12:16] + "-" + lower[16:20] + "-" + lower[20:]
+	}
 	if numericRe.MatchString(v) {
 		sign := ""
-		digits := v
+		digits := strings.TrimPrefix(v, "+")
 		if strings.HasPrefix(digits, "-") {
 			sign, digits = "-", digits[1:]
 		}
@@ -158,18 +233,63 @@ func normalise(name string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
 }
 
+// confusableLatin maps Cyrillic/Greek letters that render
+// as Latin letters to the letter they imitate, so an
+// obfuscated field name or identity label cannot hide
+// behind a swapped code point.
+var confusableLatin = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041d': 'H',
+	'\u041a': 'K', '\u041c': 'M', '\u041e': 'O', '\u0420': 'P',
+	'\u0421': 'C', '\u0422': 'T', '\u0425': 'X',
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+	'\u0399': 'I', '\u039a': 'K', '\u039c': 'M', '\u039d': 'N',
+	'\u039f': 'O', '\u03a1': 'P', '\u03a4': 'T', '\u03a7': 'X',
+	'\u03b1': 'a', '\u03b5': 'e', '\u03b9': 'i', '\u03bf': 'o',
+	'\u03c1': 'p', '\u03c4': 't', '\u03c7': 'x',
+}
+
+func foldLookalikeRune(r rune) rune {
+	switch {
+	case r >= 0xff01 && r <= 0xff5e: // fullwidth ASCII
+		return r - 0xfee0
+	case r == 0x3000: // ideographic space
+		return ' '
+	default:
+		if mapped, ok := confusableLatin[r]; ok {
+			return mapped
+		}
+		return r
+	}
+}
+
 // cleanFieldName drops control/format characters and
 // padding from a recorded field name so an obfuscated
-// spelling (" user_id ", zero-width joins) is judged — and
-// rendered — as the name it spells, never as raw bytes.
+// spelling (" user_id ", zero-width joins, fullwidth or
+// confusable letters) is judged — and rendered — as the
+// name it spells, never as raw bytes.
 func cleanFieldName(field string) string {
 	field = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
 			return -1
 		}
-		return r
+		return foldLookalikeRune(r)
 	}, field)
 	return strings.TrimSpace(field)
+}
+
+// hasCamelSuffix reports whether field ends in suffix at
+// a real camelCase boundary: the rune before the suffix
+// is a lowercase letter or a digit (userID, vehicleUUID).
+// An all-caps English word (VALID, ANDROID, FLUID) has an
+// uppercase rune there and is not an identifier field.
+func hasCamelSuffix(field, suffix string) bool {
+	if len(field) <= len(suffix) || !strings.HasSuffix(field, suffix) {
+		return false
+	}
+	before, _ := utf8.DecodeLastRuneInString(field[:len(field)-len(suffix)])
+	return unicode.IsLower(before) || unicode.IsDigit(before)
 }
 
 func isIDLike(field string) bool {
@@ -180,16 +300,24 @@ func isIDLike(field string) bool {
 	// camelCase hump (orderId).
 	field = cleanFieldName(field)
 	lower := strings.ToLower(field)
-	if lower == "id" || lower == "uuid" || lower == "$id" || lower == "@id" {
+	switch lower {
+	case "id", "uuid", "guid", "uid", "$id", "@id", "$oid", "$uuid":
 		return true
 	}
-	for _, suffix := range []string{"_id", "-id", ".id", "_uuid", "-uuid", ".uuid"} {
+	for _, suffix := range []string{
+		"_id", "-id", ".id", "_uuid", "-uuid", ".uuid",
+		"_guid", "-guid", ".guid", "_uid", "-uid", ".uid",
+	} {
 		if strings.HasSuffix(lower, suffix) {
 			return true
 		}
 	}
-	return strings.HasSuffix(field, "Id") || strings.HasSuffix(field, "ID") ||
-		strings.HasSuffix(field, "Uuid") || strings.HasSuffix(field, "UUID")
+	for _, suffix := range []string{"Id", "ID", "Uuid", "UUID", "Guid", "GUID", "Uid", "UID"} {
+		if hasCamelSuffix(field, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // isPluralIDLike matches ids/uuids spellings. It only ever
@@ -198,16 +326,24 @@ func isIDLike(field string) bool {
 func isPluralIDLike(field string) bool {
 	field = cleanFieldName(field)
 	lower := strings.ToLower(field)
-	if lower == "ids" || lower == "uuids" {
+	switch lower {
+	case "ids", "uuids", "guids", "uids":
 		return true
 	}
-	for _, suffix := range []string{"_ids", "-ids", ".ids", "_uuids", "-uuids", ".uuids"} {
+	for _, suffix := range []string{
+		"_ids", "-ids", ".ids", "_uuids", "-uuids", ".uuids",
+		"_guids", "-guids", ".guids", "_uids", "-uids", ".uids",
+	} {
 		if strings.HasSuffix(lower, suffix) {
 			return true
 		}
 	}
-	return strings.HasSuffix(field, "Ids") || strings.HasSuffix(field, "IDs") ||
-		strings.HasSuffix(field, "Uuids") || strings.HasSuffix(field, "UUIDs")
+	for _, suffix := range []string{"Ids", "IDs", "Uuids", "UUIDs", "Guids", "GUIDs", "Uids", "UIDs"} {
+		if hasCamelSuffix(field, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // idSuffix renders the id-shaped tail kept when a field
@@ -223,6 +359,51 @@ func idSuffix(field string) string {
 	return ""
 }
 
+// alnumLower keeps only lowercase ASCII letters and
+// digits, so separator and case variants of one value
+// compare equal for leakage checks.
+func alnumLower(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// containsValueVariant reports whether text carries the
+// identifier value in any recoverable spelling: exact,
+// case-folded, percent-encoded, separator-swapped,
+// leading-zero, wrapped, urn:/global-ID encoded, or as a
+// structural candidate part. Rendering checks use it so a
+// variant spelling cannot print what the exact spelling
+// would have folded.
+func containsValueVariant(text, value string) bool {
+	if text == "" || value == "" {
+		return false
+	}
+	variants := []string{text}
+	if decoded, err := url.PathUnescape(text); err == nil && decoded != text {
+		variants = append(variants, decoded)
+	}
+	valueAlnum := alnumLower(value)
+	for _, variant := range variants {
+		if strings.Contains(strings.ToLower(variant), strings.ToLower(value)) {
+			return true
+		}
+		if len(valueAlnum) >= 4 && strings.Contains(alnumLower(variant), valueAlnum) {
+			return true
+		}
+		for _, candidate := range candidateValues(variant) {
+			if canonicalValue(candidate) == value {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // sanitizeField renders a disclosure field name for the
 // inventory: control/format characters drop out, a
 // secret-shaped or over-long name (a token used as a JSON
@@ -230,7 +411,7 @@ func idSuffix(field string) string {
 // itself never prints it.
 func sanitizeField(field, value string) string {
 	field = cleanFieldName(field)
-	if value != "" && strings.Contains(field, value) {
+	if containsValueVariant(field, value) {
 		return "{redacted}" + idSuffix(field)
 	}
 	if len(field) > 64 {
@@ -277,6 +458,29 @@ func normalizeLabel(label string) string {
 	return label
 }
 
+// identityKey is the provenance key for an identity
+// label: the full cleaned label, lookalike-folded and
+// case-folded. Display folding (truncation, redaction)
+// never feeds this key, so distinct long or token-shaped
+// labels stay distinct identities while case/fullwidth
+// spellings of one label stay one identity.
+func identityKey(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return foldLookalikeRune(r)
+	}, label)
+	label = strings.Join(strings.Fields(label), " ")
+	if label == "" {
+		return "(unlabeled)"
+	}
+	return strings.ToLower(label)
+}
+
 // cleanDisplay is Detail's last line of defence for an
 // Entry built outside Analyze: single-line, valid UTF-8,
 // bounded.
@@ -305,6 +509,18 @@ func collectIDValues(v any, field string, out map[string][]string) {
 	case []any:
 		for _, item := range t {
 			collectIDValues(item, field, out)
+		}
+	case *jsonx.Object:
+		// Value wrappers: {"order_id":{"value":123456}}
+		// and extended-JSON number wrappers carry the
+		// identifier under a fixed key. ($oid/$uuid are
+		// id-like fields themselves and are collected by
+		// the idFields recursion.)
+		for _, k := range t.Keys {
+			switch strings.ToLower(cleanFieldName(k)) {
+			case "value", "$numberlong", "$numberint":
+				collectIDValues(t.Values[k], field, out)
+			}
 		}
 	default:
 		if s, ok := scalarString(v); ok && strongValue(s) {
@@ -351,17 +567,51 @@ func scalarString(v any) (string, bool) {
 	return "", false
 }
 
-func parseBody(body string) (map[string][]string, bool) {
-	if strings.TrimSpace(body) == "" {
+// parseFormBody extracts id-like fields from a
+// form-encoded body. Plural fields count only with an
+// explicit array key (order_ids[]=), mirroring the JSON
+// scalar-plural pin. Values expand through
+// candidateValues so comma lists disclose each element.
+func parseFormBody(body string) (map[string][]string, bool) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") ||
+		strings.HasPrefix(trimmed, "[") || !strings.Contains(trimmed, "=") {
 		return nil, false
 	}
-	v, err := jsonx.Parse([]byte(body))
-	if err != nil {
+	form, err := url.ParseQuery(trimmed)
+	if len(form) == 0 {
+		_ = err
 		return nil, false
 	}
 	out := map[string][]string{}
-	idFields(v, out)
+	for key, vals := range form {
+		array := strings.HasSuffix(key, "[]")
+		field := cleanFieldName(strings.TrimSuffix(key, "[]"))
+		if !isIDLike(field) && !(array && isPluralIDLike(field)) {
+			continue
+		}
+		for _, raw := range vals {
+			for _, candidate := range candidateValues(raw) {
+				if strongValue(candidate) {
+					out[field] = append(out[field], canonicalValue(candidate))
+				}
+			}
+		}
+	}
 	return out, true
+}
+
+func parseBody(body string) (map[string][]string, bool) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if trimmed == "" {
+		return nil, false
+	}
+	if v, err := jsonx.Parse([]byte(trimmed)); err == nil {
+		out := map[string][]string{}
+		idFields(v, out)
+		return out, true
+	}
+	return parseFormBody(body)
 }
 
 // opaqueIDSegment reports whether a segment looks like an
@@ -403,7 +653,7 @@ func idShapedSegment(seg string) bool {
 // rule, and printing it would leak the very value this
 // inventory never lists (wave 48).
 func foldSegment(seg, value string) string {
-	if value != "" && strings.Contains(seg, value) {
+	if containsValueVariant(seg, value) {
 		return "{id}"
 	}
 	for _, candidate := range candidateValues(seg) {
@@ -459,9 +709,12 @@ func templateOfValue(rawURL, value string) string {
 		return "/"
 	}
 	parts := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
 		if seg == "" {
 			continue
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
 		}
 		parts = append(parts, foldSegment(seg, value))
 	}
@@ -486,7 +739,7 @@ func candidateValues(raw string) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	add := func(v string) {
-		v = strings.Trim(strings.TrimSpace(v), "[]\"'")
+		v = strings.Trim(strings.TrimSpace(v), "[]{}()<>\"'`")
 		if v != "" && !seen[v] {
 			seen[v] = true
 			out = append(out, v)
@@ -494,7 +747,7 @@ func candidateValues(raw string) []string {
 	}
 	add(raw)
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';'
+		return r == ',' || r == ';' || r == '/' || r == '\\'
 	}) {
 		add(part)
 		// name=value / name:value: the value half may carry
@@ -534,8 +787,15 @@ func usedValues(ex models.Exchange) map[string]string {
 		}
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
-		for _, seg := range strings.Split(parsed.Path, "/") {
+		// EscapedPath keeps an encoded slash (%2F) inside
+		// its segment: unescaping per segment preserves an
+		// identifier value that itself contains a slash,
+		// while candidateValues still offers the parts.
+		for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
 			if seg != "" {
+				if decoded, err := url.PathUnescape(seg); err == nil {
+					seg = decoded
+				}
 				add(seg, "")
 			}
 		}
@@ -551,25 +811,12 @@ func usedValues(ex models.Exchange) map[string]string {
 			}
 		}
 	}
+	// parseBody covers JSON and form-encoded bodies; a
+	// non-id field carrying the value is no use either way.
 	if fields, ok := parseBody(ex.RequestBody); ok {
 		for field, vals := range fields {
 			for _, v := range vals {
 				used[v] = field
-			}
-		}
-	} else if body := strings.TrimSpace(ex.RequestBody); strings.Contains(body, "=") &&
-		!strings.HasPrefix(body, "{") && !strings.HasPrefix(body, "[") {
-		// Form-encoded request body: id-like fields only,
-		// so a non-id field carrying the value is no use.
-		if form, err := url.ParseQuery(body); err == nil || len(form) > 0 {
-			for key, vals := range form {
-				field := cleanFieldName(strings.TrimSuffix(key, "[]"))
-				if !isIDLike(field) {
-					continue
-				}
-				for _, v := range vals {
-					add(v, field)
-				}
 			}
 		}
 	}
@@ -591,48 +838,68 @@ type Entry struct {
 // Detail explains the entry in one sentence. The identifier
 // value itself is never included.
 func (e Entry) Detail() string {
+	// Sanitise every rendered component, not only entries
+	// Analyze built: a hand-built Entry must not print a
+	// token-shaped identity, field or template segment.
 	return fmt.Sprintf("%s used a %s value first disclosed to %s (never in its own responses) on %s: %d use(s), %d served, %d refused — public objects disclose IDs legitimately, so ownership decides",
-		cleanDisplay(e.UsingIdentity, 64), cleanDisplay(e.Field, 64),
-		cleanDisplay(e.SourceIdentity, 64), cleanDisplay(e.Template, 256),
+		cleanDisplay(normalizeLabel(e.UsingIdentity), 64),
+		cleanDisplay(sanitizeField(e.Field, ""), 64),
+		cleanDisplay(normalizeLabel(e.SourceIdentity), 64),
+		cleanDisplay(templateOf(e.Template), 256),
 		e.Uses, e.Served, e.Refused)
 }
 
 // Analyze inventories chained disclosures in recording order.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type disclosure struct {
-		firstSource string
-		field       string
-		seenBy      map[string]bool
+		firstSource    string
+		firstSourceKey string
+		field          string
+		seenBy         map[string]bool
+	}
+	// entryRecord keeps the provenance identity keys beside
+	// the display entry: aggregation and ordering use the
+	// keys, rendering uses the display forms.
+	type entryRecord struct {
+		entry     *Entry
+		sourceKey string
+		usingKey  string
 	}
 	disclosed := map[string]*disclosure{}
-	entries := map[string]*Entry{}
+	entries := map[string]*entryRecord{}
 
 	for _, ex := range exchanges {
 		identity := normalizeLabel(ex.IdentityLabel)
+		key := identityKey(ex.IdentityLabel)
 		// Uses are checked against disclosures from earlier
 		// exchanges only, so an identity is never chained to
 		// its own response in the same exchange.
 		for value := range usedValues(ex) {
 			d, ok := disclosed[value]
-			if !ok || d.seenBy[identity] {
+			if !ok || d.seenBy[key] {
 				continue
 			}
 			template := templateOfValue(ex.URL, value)
-			// An identity label embedding the value itself
-			// must not print it.
+			// An identity label embedding the value itself,
+			// in any spelling, must not print it.
 			source, using := d.firstSource, identity
-			if strings.Contains(source, value) {
+			if containsValueVariant(source, value) {
 				source = "{redacted}"
 			}
-			if strings.Contains(using, value) {
+			if containsValueVariant(using, value) {
 				using = "{redacted}"
 			}
-			key := strings.Join([]string{source, using, template, d.field}, "\x00")
-			entry, exists := entries[key]
+			entryKey := strings.Join([]string{d.firstSourceKey, key, template, d.field}, "\x00")
+			record, exists := entries[entryKey]
 			if !exists {
-				entry = &Entry{SourceIdentity: source, UsingIdentity: using, Template: template, Field: d.field}
-				entries[key] = entry
+				record = &entryRecord{
+					entry:     &Entry{SourceIdentity: source, UsingIdentity: using, Template: template, Field: d.field},
+					sourceKey: d.firstSourceKey,
+					usingKey:  key,
+				}
+				entries[entryKey] = record
 			}
+			entry := record.entry
 			entry.Uses++
 			switch {
 			case ex.Status >= 200 && ex.Status < 300:
@@ -653,18 +920,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					for _, value := range fields[field] {
 						d, exists := disclosed[value]
 						if !exists {
-							d = &disclosure{firstSource: identity, field: sanitizeField(field, value), seenBy: map[string]bool{}}
+							d = &disclosure{firstSource: identity, firstSourceKey: key, field: sanitizeField(field, value), seenBy: map[string]bool{}}
 							disclosed[value] = d
 						}
-						d.seenBy[identity] = true
+						d.seenBy[key] = true
 					}
 				}
 			}
 		}
 	}
 
-	out := []Entry{}
-	for _, entry := range entries {
+	records := []*entryRecord{}
+	for _, record := range entries {
+		entry := record.entry
 		switch {
 		case entry.Served > 0:
 			entry.Verdict = VerdictServed
@@ -673,23 +941,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		default:
 			entry.Verdict = VerdictInconclusive
 		}
-		out = append(out, *entry)
+		records = append(records, record)
 	}
 	severity := map[string]int{VerdictServed: 0, VerdictInconclusive: 1, VerdictRefused: 2}
-	sort.Slice(out, func(i, j int) bool {
-		if severity[out[i].Verdict] != severity[out[j].Verdict] {
-			return severity[out[i].Verdict] < severity[out[j].Verdict]
+	sort.Slice(records, func(i, j int) bool {
+		a, b := records[i].entry, records[j].entry
+		if severity[a.Verdict] != severity[b.Verdict] {
+			return severity[a.Verdict] < severity[b.Verdict]
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		if out[i].UsingIdentity != out[j].UsingIdentity {
-			return out[i].UsingIdentity < out[j].UsingIdentity
+		if a.UsingIdentity != b.UsingIdentity {
+			return a.UsingIdentity < b.UsingIdentity
 		}
-		if out[i].Field != out[j].Field {
-			return out[i].Field < out[j].Field
+		if a.Field != b.Field {
+			return a.Field < b.Field
 		}
-		return out[i].SourceIdentity < out[j].SourceIdentity
+		if a.SourceIdentity != b.SourceIdentity {
+			return a.SourceIdentity < b.SourceIdentity
+		}
+		if records[i].usingKey != records[j].usingKey {
+			return records[i].usingKey < records[j].usingKey
+		}
+		return records[i].sourceKey < records[j].sourceKey
 	})
+	out := []Entry{}
+	for _, record := range records {
+		out = append(out, *record.entry)
+	}
 	return out
 }
