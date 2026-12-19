@@ -53,8 +53,8 @@ func (p Pack) SARIF() ([]byte, error) {
 	ruleID := sarifRuleID(c)
 	uri := scrubEvidenceURL(accessed.URL)
 
-	message := replay.MaskCanaries(c.Finding.Title)
-	if detail := strings.TrimSpace(replay.MaskCanaries(c.Oracle.Detail)); detail != "" && detail != message {
+	message := sarifText(c.Finding.Title)
+	if detail := strings.TrimSpace(sarifText(c.Oracle.Detail)); detail != "" && detail != message {
 		message += " — " + detail
 	}
 
@@ -64,16 +64,16 @@ func (p Pack) SARIF() ([]byte, error) {
 		DefaultConfig:    sarifDefaultConfiguration{Level: "error"},
 		Properties: map[string]any{
 			"tags":     sarifTags(c),
-			"severity": c.Finding.Severity,
-			"owasp":    c.Finding.OWASP,
-			"cwe":      c.Finding.CWE,
+			"severity": sarifText(c.Finding.Severity),
+			"owasp":    sarifText(c.Finding.OWASP),
+			"cwe":      sarifText(c.Finding.CWE),
 		},
 	}
 	if strings.TrimSpace(c.Remediation) != "" {
-		rule.Help = &sarifMessage{Text: c.Remediation}
+		rule.Help = &sarifMessage{Text: sarifText(c.Remediation)}
 	}
 	if detail := strings.TrimSpace(c.Oracle.Detail); detail != "" {
-		rule.FullDescription = &sarifMessage{Text: replay.MaskCanaries(detail)}
+		rule.FullDescription = &sarifMessage{Text: sarifText(detail)}
 	}
 
 	log := sarifLog{
@@ -81,8 +81,8 @@ func (p Pack) SARIF() ([]byte, error) {
 		Version: "2.1.0",
 		Runs: []sarifRun{{
 			Tool: sarifTool{Driver: sarifDriver{
-				Name:    toolName,
-				Version: toolVersion,
+				Name:    sarifText(toolName),
+				Version: sarifText(toolVersion),
 				Rules:   []sarifRule{rule},
 			}},
 			Results: []sarifResult{{
@@ -100,15 +100,15 @@ func (p Pack) SARIF() ([]byte, error) {
 					"b0la-hunt3r/v1": sarifFingerprint(ruleID, uri, c),
 				},
 				Properties: map[string]any{
-					"owner":        c.Identities.Owner,
-					"accessedAs":   c.Identities.AccessedAs,
-					"markerSha256": c.Canary.MarkerSHA256,
-					"verdict":      c.Oracle.Verdict,
-					"oracleRule":   c.Oracle.Rule,
-					"severity":     c.Finding.Severity,
-					"owasp":        c.Finding.OWASP,
-					"cwe":          c.Finding.CWE,
-					"method":       accessed.Method,
+					"owner":        sarifText(c.Identities.Owner),
+					"accessedAs":   sarifText(c.Identities.AccessedAs),
+					"markerSha256": sarifText(c.Canary.MarkerSHA256),
+					"verdict":      sarifText(c.Oracle.Verdict),
+					"oracleRule":   sarifText(c.Oracle.Rule),
+					"severity":     sarifText(c.Finding.Severity),
+					"owasp":        sarifText(c.Finding.OWASP),
+					"cwe":          sarifText(c.Finding.CWE),
+					"method":       sarifText(accessed.Method),
 					"status":       accessed.Status,
 				},
 			}},
@@ -121,12 +121,20 @@ func (p Pack) SARIF() ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
+// sarifText masks canary markers and credential-shaped
+// text in any contract value before export, so even a
+// hand-assembled or mutated Pack cannot leak through
+// SARIF properties, help or message text.
+func sarifText(s string) string {
+	return scrubCredentialText(replay.MaskCanaries(s))
+}
+
 // sarifRuleID names the rule after the deterministic
 // oracle rule that confirmed the finding, prefixed by
 // the proven class: a BFLA pack is never labelled BOLA.
 func sarifRuleID(c proofcontract.Pack) string {
 	var b strings.Builder
-	for _, r := range strings.TrimSpace(c.Oracle.Rule) {
+	for _, r := range strings.TrimSpace(sarifText(c.Oracle.Rule)) {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
 			b.WriteRune(r)

@@ -71,6 +71,19 @@ func FoldPathSegment(segment string) string {
 	if gluedIDSegment(segment) {
 		return "{id}"
 	}
+	// A separator-bearing segment whose parts are only
+	// opaque-ID-sized (a base64 token split by '/' or
+	// '\' into two halves) is judged part by part:
+	// neither half may ride through verbatim.
+	if strings.ContainsAny(segment, `/\`) {
+		for _, part := range strings.FieldsFunc(segment, func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			if FoldPathSegment(part) != part {
+				return "{id}"
+			}
+		}
+	}
 	return segment
 }
 
@@ -150,10 +163,16 @@ func isTokenPathSegment(segment string, depth int) bool {
 		}
 	}
 	// A token glued to punctuation (token:…, a,…,
-	// auth|…) is judged by its maximal token-alphabet
-	// runs; the whole-segment shape checks below would
-	// reject it on the punctuation alone.
-	if strings.ContainsAny(segment, ":;,|~@#()[]{}<>\"'`!?$^* ") {
+	// auth|…, token&…, a tab or NBSP prefix) is judged
+	// by its maximal token-alphabet runs; the
+	// whole-segment shape checks below would reject it
+	// on the glue alone. Any rune outside the token
+	// alphabet is glue, not just a listed few.
+	if strings.IndexFunc(segment, func(r rune) bool {
+		return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+			('0' <= r && r <= '9') || r == '-' || r == '_' ||
+			r == '+' || r == '.' || r == '=')
+	}) >= 0 {
 		for _, run := range strings.FieldsFunc(segment, func(r rune) bool {
 			return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
 				('0' <= r && r <= '9') || r == '-' || r == '_' ||
@@ -207,7 +226,16 @@ func RedactURL(rawURL string) string {
 		return path
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	host := foldHostLabels(parsed.Host)
+	// Hostname/Port split the port (and IPv6 brackets)
+	// off before label folding, so a token in the last
+	// label folds without eating the port.
+	host := foldHostLabels(parsed.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := parsed.Port(); port != "" {
+		host += ":" + port
+	}
 	if scheme == "" {
 		return host + path
 	}
@@ -644,10 +672,17 @@ func gluedIDSegment(segment string) bool {
 			return true
 		}
 	}
-	if strings.ContainsAny(segment, ";:,|~@#") {
+	// Any separator outside the identifier alphabet
+	// glues the value to its surroundings: ';', ':',
+	// '&', '=', a tab, … (a bare numeric segment has
+	// no separator and stays the caller's "{id}" call).
+	if strings.IndexFunc(segment, func(r rune) bool {
+		return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+			('0' <= r && r <= '9') || r == '-' || r == '_' || r == '.')
+	}) >= 0 {
 		for _, part := range strings.FieldsFunc(segment, func(r rune) bool {
-			return r == ';' || r == ':' || r == ',' || r == '|' ||
-				r == '~' || r == '@' || r == '#'
+			return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+				('0' <= r && r <= '9') || r == '-' || r == '_' || r == '.')
 		}) {
 			candidate := part
 			if i := strings.LastIndex(candidate, "="); i >= 0 {
@@ -681,12 +716,15 @@ func gluedIDSegment(segment string) bool {
 
 // foldHostLabels lowercases a host and folds any
 // token-shaped label (a secret riding in a subdomain)
-// to "{redacted}". Ordinary labels, ports and IP
+// to "{redacted}". A long label the path rule would
+// fold as an opaque ID (a hyphen-joined token the slug
+// guard keeps) folds too; short ordinary labels and IP
 // literals pass through lowercased as before.
 func foldHostLabels(host string) string {
 	labels := strings.Split(host, ".")
 	for i, label := range labels {
-		if IsTokenPathSegment(label) {
+		if IsTokenPathSegment(label) ||
+			(len(label) >= 16 && FoldPathSegment(label) != label) {
 			labels[i] = "{redacted}"
 		} else {
 			labels[i] = strings.ToLower(label)

@@ -83,6 +83,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
 	prevWord := ""
 	wordBefore := byte(0) // significant byte before prevWord
+	lineStart := true     // only whitespace since last newline
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
@@ -91,6 +92,13 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--") ||
+			lineStart && strings.HasPrefix(src[i:], "-->"):
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			out.WriteByte(' ')
+			prevWord = ""
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -108,22 +116,27 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			value, next := scanQuoted(src, i)
 			emitLiteral(value)
 			i = next
+			lineStart = false
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			lineStart = false
 		case c == '/' && prevSignificant >= 'a' && prevSignificant <= 'z' &&
 			regexKeywords[prevWord] && wordBefore != '.':
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
 			prevWord = ""
+			lineStart = false
 		case c == '/' && regexAllowed(prevSignificant) &&
 			!(i >= 2 && (src[i-1] == '+' && src[i-2] == '+' ||
 				src[i-1] == '-' && src[i-2] == '-')):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
+			lineStart = false
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
 				if decoded == "_" || decoded == "$" ||
@@ -145,6 +158,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				lineStart = false
 			}
 			i += size
 		default:
@@ -159,6 +173,11 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			}
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+			}
+			if c == '\n' || c == '\r' {
+				lineStart = true
+			} else if !isHTMLSpace(c) && c != '\v' {
+				lineStart = false
 			}
 			i++
 		}

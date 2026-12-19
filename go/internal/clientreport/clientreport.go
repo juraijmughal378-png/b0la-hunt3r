@@ -30,6 +30,7 @@ package clientreport
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -110,7 +111,18 @@ func Build(in Input) (Report, error) {
 	}
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
-	seen := map[string]bool{}
+	seen := map[string]int{} // duplicate key -> index in Findings (-1: excluded)
+	addScope := func(pack proofcontract.Pack) {
+		for _, h := range pack.Safety.ScopeHosts {
+			hosts[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+		for _, m := range pack.Safety.Methods {
+			methods[strings.ToUpper(strings.TrimSpace(m))] = true
+		}
+		if !pack.Safety.WritesExcluded {
+			r.WritesUsed = true
+		}
+	}
 	for i, rawPack := range in.Packs {
 		// Sanitise before validating (2026-12-17): the
 		// proof contract is fail-closed on a raw canary
@@ -126,35 +138,36 @@ func Build(in Input) (Report, error) {
 			return Report{}, fmt.Errorf("evidence pack %d (%q) fails proof contract: %s",
 				i+1, scrub(pack.Finding.Title), strings.Join(res.Problems, "; "))
 		}
+		key := duplicateKey(pack)
+		if idx, dup := seen[key]; dup {
+			r.Duplicates++
+			// A duplicate copy carrying a higher severity
+			// must not be silently downgraded by whichever
+			// copy arrived first: keep the graver pack.
+			if idx >= 0 && severityRank[canonicalSeverity(pack.Finding.Severity)] <
+				severityRank[canonicalSeverity(r.Findings[idx].Pack.Finding.Severity)] {
+				old := r.Findings[idx]
+				r.BySeverity[canonicalSeverity(old.Pack.Finding.Severity)]--
+				r.ByClass[old.Class]--
+				f := Finding{Pack: pack, Class: deriveClass(pack)}
+				r.Findings[idx] = f
+				r.BySeverity[canonicalSeverity(pack.Finding.Severity)]++
+				r.ByClass[f.Class]++
+				addScope(pack)
+			}
+			continue
+		}
 		if pack.Oracle.Verdict != proofcontract.VerdictConfirmed {
+			seen[key] = -1
 			r.Excluded = append(r.Excluded, pack)
 			continue
 		}
-		key := pack.Canary.MarkerSHA256 + "\x00" + pack.Finding.Title + "\x00" +
-			pack.Identities.Owner + "\x00" + pack.Identities.AccessedAs
-		for _, ex := range pack.Exchanges {
-			if ex.Role == proofcontract.RoleAccessed {
-				key += "\x00" + strings.ToUpper(ex.Method) + " " + ex.URL
-			}
-		}
-		if seen[key] {
-			r.Duplicates++
-			continue
-		}
-		seen[key] = true
+		seen[key] = len(r.Findings)
 		f := Finding{Pack: pack, Class: deriveClass(pack)}
 		r.Findings = append(r.Findings, f)
-		r.BySeverity[strings.ToLower(pack.Finding.Severity)]++
+		r.BySeverity[canonicalSeverity(pack.Finding.Severity)]++
 		r.ByClass[f.Class]++
-		for _, h := range pack.Safety.ScopeHosts {
-			hosts[strings.ToLower(strings.TrimSpace(h))] = true
-		}
-		for _, m := range pack.Safety.Methods {
-			methods[strings.ToUpper(strings.TrimSpace(m))] = true
-		}
-		if !pack.Safety.WritesExcluded {
-			r.WritesUsed = true
-		}
+		addScope(pack)
 		if r.Owner == "" {
 			r.Owner = pack.Identities.Owner
 		}
@@ -164,8 +177,8 @@ func Build(in Input) (Report, error) {
 	}
 	sort.SliceStable(r.Findings, func(i, j int) bool {
 		a, b := r.Findings[i], r.Findings[j]
-		ra := severityRank[strings.ToLower(a.Pack.Finding.Severity)]
-		rb := severityRank[strings.ToLower(b.Pack.Finding.Severity)]
+		ra := severityRank[canonicalSeverity(a.Pack.Finding.Severity)]
+		rb := severityRank[canonicalSeverity(b.Pack.Finding.Severity)]
 		if ra != rb {
 			return ra < rb
 		}
@@ -176,33 +189,134 @@ func Build(in Input) (Report, error) {
 	return r, nil
 }
 
+// canonicalSeverity normalises a pack severity the way
+// the proof contract accepts it (case/space tolerant), so
+// a padded " Low " still counts and sorts as low instead
+// of vanishing from the table and sorting as critical.
+func canonicalSeverity(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// duplicateKey identifies the same proof re-supplied:
+// proof hash, verdict, normalised title/identities and
+// the accessed request set (method + safe URL, host
+// case/default-port/query cosmetics folded). Cosmetic
+// re-exports must not double-count a confirmed finding.
+func duplicateKey(pack proofcontract.Pack) string {
+	norm := func(s string) string {
+		return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+	}
+	accessed := map[string]bool{}
+	for _, ex := range pack.Exchanges {
+		if ex.Role == proofcontract.RoleAccessed {
+			accessed[strings.ToUpper(strings.TrimSpace(ex.Method))+" "+normaliseDupURL(ex.URL)] = true
+		}
+	}
+	reqs := make([]string, 0, len(accessed))
+	for req := range accessed {
+		reqs = append(reqs, req)
+	}
+	sort.Strings(reqs)
+	return strings.Join([]string{
+		pack.Canary.MarkerSHA256, pack.Oracle.Verdict,
+		norm(pack.Finding.Title), norm(pack.Identities.Owner),
+		norm(pack.Identities.AccessedAs), strings.Join(reqs, "\x00"),
+	}, "\x00")
+}
+
+func normaliseDupURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (strings.ToLower(u.Scheme) == "https" && port == "443") ||
+		(strings.ToLower(u.Scheme) == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return strings.ToLower(u.Scheme) + "://" + host + u.Path
+}
+
 // deriveClass recovers the finding class a pack carries
 // implicitly: the contract has no class field, so the
 // OWASP mapping and the class-aware title verb decide.
 // The report labels this as derived (see Limitations).
 func deriveClass(pack proofcontract.Pack) string {
-	title := strings.ToLower(pack.Finding.Title)
-	switch {
-	case strings.HasPrefix(title, "bfla:") || pack.Finding.OWASP == "API5:2023":
+	title := strings.Join(strings.Fields(strings.ToLower(pack.Finding.Title)), " ")
+	owasp := strings.ToUpper(strings.TrimSpace(pack.Finding.OWASP))
+	if strings.HasPrefix(title, "bfla:") || owasp == "API5:2023" {
 		return "function_level"
-	case strings.Contains(title, " deleted "):
-		return "object_delete"
-	case strings.Contains(title, " modified "):
-		return "object_write"
-	case strings.Contains(title, "transitioned state of"):
-		return "state_transition"
-	case strings.Contains(title, "cached copy of"):
-		return "cache_leak"
-	case strings.HasPrefix(title, "bola:"):
-		return "object_read"
-	default:
-		return "access_control"
 	}
+	// Anchor the verb to the accessed identity when the
+	// title follows the producer format
+	// "BOLA: <accessed> <verb> <owner>'s private object":
+	// a read of a "deleted"-named object is not a delete.
+	rest := strings.TrimSpace(strings.TrimPrefix(title, "bola:"))
+	accessed := strings.Join(strings.Fields(strings.ToLower(pack.Identities.AccessedAs)), " ")
+	anchored := false
+	if accessed != "" && strings.HasPrefix(rest, accessed+" ") {
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, accessed))
+		anchored = true
+	}
+	verbClass := func(text string) string {
+		switch {
+		case strings.HasPrefix(text, "deleted "):
+			return "object_delete"
+		case strings.HasPrefix(text, "modified "):
+			return "object_write"
+		case strings.HasPrefix(text, "transitioned state of"):
+			return "state_transition"
+		case strings.HasPrefix(text, "received a cached copy of"):
+			return "cache_leak"
+		case strings.HasPrefix(text, "accessed "):
+			return "object_read"
+		}
+		return ""
+	}
+	if anchored {
+		if class := verbClass(rest); class != "" && class != "object_read" {
+			return class
+		}
+	} else {
+		// Legacy/hand-written titles: substring verbs.
+		switch {
+		case strings.Contains(title, " deleted "):
+			return "object_delete"
+		case strings.Contains(title, " modified "):
+			return "object_write"
+		case strings.Contains(title, "transitioned state of"):
+			return "state_transition"
+		case strings.Contains(title, "cached copy of"):
+			return "cache_leak"
+		}
+	}
+	// A DELETE accessed exchange is concrete evidence of
+	// a delete even under a generic "accessed" title.
+	// (POST is not promoted: GraphQL/search reads ride it.)
+	for _, ex := range pack.Exchanges {
+		if ex.Role == proofcontract.RoleAccessed &&
+			strings.EqualFold(strings.TrimSpace(ex.Method), "DELETE") {
+			return "object_delete"
+		}
+	}
+	if anchored {
+		if class := verbClass(rest); class != "" {
+			return class
+		}
+	}
+	if strings.HasPrefix(title, "bola:") {
+		return "object_read"
+	}
+	return "access_control"
 }
 
 // matrixCounts buckets matrix rows without double
 // counting: reportable, then candidate, then verdict.
-func (r Report) matrixCounts() (reportable, candidates, inconclusive, notConfirmed int) {
+func (r Report) matrixCounts() (reportable, candidates, inconclusive, notConfirmed, other int) {
 	for _, row := range r.Matrix {
 		switch {
 		case row.Reportable:
@@ -213,9 +327,24 @@ func (r Report) matrixCounts() (reportable, candidates, inconclusive, notConfirm
 			inconclusive++
 		case verdictIs(row.Verdict, "NOT_CONFIRMED"):
 			notConfirmed++
+		default:
+			// INDETERMINATE / ERROR / unknown / confirmed-
+			// but-unclassified: counted, never vanished,
+			// and never promoted to a finding.
+			other++
 		}
 	}
 	return
+}
+
+// matrixOtherSuffix keeps the summary buckets summing to
+// the total checks run; omitted when zero so the common
+// wording is unchanged.
+func matrixOtherSuffix(other int) string {
+	if other == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d other (indeterminate/unclassified)", other)
 }
 
 func verdictIs(verdict, canonical string) bool {
@@ -227,10 +356,28 @@ var (
 	// Bearer credentials and JWTs anywhere in free text.
 	bearerRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
 	jwtRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-	// Labelled secrets: authorization/cookie/api-key/
-	// token/password/secret followed by a value.
-	labelledRe = regexp.MustCompile(`(?i)\b(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|password|passwd|secret|session[-_ ]?id)\b(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
-	emailRe    = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+	// Case-variant canary markers MaskCanaries (exact
+	// lowercase form) leaves behind.
+	markerVariantRe = regexp.MustCompile(`(?i)b0la-canary-[0-9a-f]{32}`)
+	// Authorization/Cookie header values run to end of
+	// line: "Basic <b64>", "session=a; theme=b" and
+	// Digest parameter lists must not leak past the
+	// first token.
+	headerRe = regexp.MustCompile(`(?i)\b(authorization|cookie)(\s*[:=]\s*)[^\r\n]+`)
+	// JSON/quoted labelled secrets: {"password": "..."}.
+	jsonLabelRe = regexp.MustCompile("(?i)([\"'](?:authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)[\"']\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,}]+)")
+	// Labelled secrets, including underscore-prefixed
+	// labels (client_secret, aws_secret_access_key)
+	// where a word boundary before the label fails.
+	labelledRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+	// Credentials embedded in a free-text URL, and
+	// secret-shaped query parameters in one.
+	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	querySecretRe = regexp.MustCompile(`(?i)([?&](?:session|auth|key|sig|signature|access_token|token|api_key|password|secret)=)[^\s&]+`)
+	// Well-known token shapes pasted bare into free text.
+	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	basicRe      = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})`)
+	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 )
 
 // scrub masks raw markers, tokens and private values in
@@ -238,11 +385,36 @@ var (
 // inserts never pass through here, so proof hashes stay
 // readable while anything secret-shaped in free text is
 // replaced by a fixed placeholder (never a partial echo).
+// ANSI/control and bidi/zero-width format characters are
+// stripped so free text cannot spoof the rendered report.
 func scrub(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f ||
+			(r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, s)
 	s = replay.MaskCanaries(s)
+	s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
+	s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
+	s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
+		// Only redact credential-shaped values, not the
+		// prose phrase "basic authentication".
+		parts := strings.Fields(m)
+		if len(parts) == 2 && strings.ContainsAny(parts[1], "0123456789+/=") {
+			return "Basic [redacted]"
+		}
+		return m
+	})
 	s = jwtRe.ReplaceAllString(s, "[redacted-jwt]")
-	s = labelledRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = tokenShapeRe.ReplaceAllString(s, "[redacted-token]")
+	s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
+	s = labelledRe.ReplaceAllString(s, "$1$2$3[redacted]")
+	s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
+	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	return s
 }
@@ -259,6 +431,9 @@ func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
 	pack.Tool.Name = scrub(pack.Tool.Name)
 	pack.Tool.Version = scrub(pack.Tool.Version)
 	pack.Finding.Title = scrub(pack.Finding.Title)
+	pack.Finding.Severity = scrub(pack.Finding.Severity)
+	pack.Finding.OWASP = scrub(pack.Finding.OWASP)
+	pack.Finding.CWE = scrub(pack.Finding.CWE)
 	pack.Identities.Owner = scrub(pack.Identities.Owner)
 	pack.Identities.AccessedAs = scrub(pack.Identities.AccessedAs)
 	// marker_sha256 is the proof binding, not free text:
@@ -267,12 +442,15 @@ func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
 	// is refused, never silently re-bound to a proof it
 	// did not carry.
 	pack.Canary.MarkerSHA256 = scrub(pack.Canary.MarkerSHA256)
+	pack.Oracle.Verdict = scrub(pack.Oracle.Verdict)
 	pack.Oracle.Rule = scrub(pack.Oracle.Rule)
 	pack.Oracle.Detail = scrub(pack.Oracle.Detail)
 	pack.Remediation = scrub(pack.Remediation)
 	pack.Exchanges = append([]proofcontract.Exchange(nil), pack.Exchanges...)
 	for i := range pack.Exchanges {
+		pack.Exchanges[i].Role = scrub(pack.Exchanges[i].Role)
 		pack.Exchanges[i].Identity = scrub(pack.Exchanges[i].Identity)
+		pack.Exchanges[i].Method = scrub(pack.Exchanges[i].Method)
 		pack.Exchanges[i].URL = safeURL(pack.Exchanges[i].URL)
 	}
 	pack.Safety.ScopeHosts = scrubAll(pack.Safety.ScopeHosts)
@@ -319,18 +497,40 @@ func sortedClassKeys(m map[string]int) []string {
 	return out
 }
 
-// cell/inline mirror matrixreport's Markdown escaping,
-// applied after scrubbing.
-func cell(s string) string {
+// cell/inline escape operator text for Markdown after
+// scrubbing: raw HTML, links/images, code spans and
+// table pipes in pack/matrix text must render as text,
+// never as markup, a tracker or a broken table. The
+// backslash is escaped first so an input "\|" cannot
+// smuggle a live cell separator past the pipe escape.
+func mdEscape(s string) string {
 	s = scrub(s)
+	s = strings.ReplaceAll(s, "\\", "\\\\")
+	s = strings.NewReplacer(
+		"|", `\|`, "<", "&lt;", ">", "&gt;",
+		"`", "\\`", "[", `\[`, "]", `\]`,
+	).Replace(s)
+	return s
+}
+
+func cell(s string) string {
+	s = mdEscape(s)
 	s = strings.ReplaceAll(s, "\r\n", "<br>")
-	return strings.NewReplacer("\n", "<br>", "\r", "<br>", "|", `\|`).Replace(s)
+	return strings.NewReplacer("\n", "<br>", "\r", "<br>").Replace(s)
 }
 
 func inline(s string) string {
-	s = scrub(s)
+	s = mdEscape(s)
 	s = strings.ReplaceAll(s, "\r\n", " ")
-	return strings.NewReplacer("\n", " ", "\r", " ", "|", `\|`).Replace(s)
+	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
+	// A value starting a paragraph must not become a
+	// heading/list/quote structure of its own.
+	if trimmed := strings.TrimLeft(s, " \t"); len(trimmed) > 1 &&
+		(trimmed[0] == '#' ||
+			(strings.ContainsRune("-+>", rune(trimmed[0])) && trimmed[1] == ' ')) {
+		s = "\\" + s
+	}
+	return s
 }
 
 func dash(s string) string {
@@ -397,11 +597,11 @@ func Markdown(r Report) string {
 	}
 	b.WriteString("\n")
 	if len(r.Matrix) > 0 {
-		rep, cand, inc, notConf := r.matrixCounts()
+		rep, cand, inc, notConf, other := r.matrixCounts()
 		fmt.Fprintf(&b, "Authorization matrix: %d check(s) run — %d reportable, %d candidate(s), "+
-			"%d inconclusive, %d not confirmed. Matrix rows are coverage/triage evidence and "+
+			"%d inconclusive, %d not confirmed%s. Matrix rows are coverage/triage evidence and "+
 			"are not added to the confirmed count above (a row and a pack may describe the "+
-			"same issue).\n\n", len(r.Matrix), rep, cand, inc, notConf)
+			"same issue).\n\n", len(r.Matrix), rep, cand, inc, notConf, matrixOtherSuffix(other))
 		if rep > len(r.Findings) {
 			fmt.Fprintf(&b, "**Gap flagged:** %d reportable matrix row(s) but %d confirmed pack(s) "+
 				"supplied — reportable rows without an evidence pack are not counted as "+
@@ -423,7 +623,7 @@ func Markdown(r Report) string {
 	for i, f := range r.Findings {
 		p := f.Pack
 		fmt.Fprintf(&b, "### F%d. %s\n\n", i+1, inline(p.Finding.Title))
-		fmt.Fprintf(&b, "- Severity: %s\n", inline(strings.ToLower(p.Finding.Severity)))
+		fmt.Fprintf(&b, "- Severity: %s\n", inline(canonicalSeverity(p.Finding.Severity)))
 		fmt.Fprintf(&b, "- OWASP: %s\n", inline(dash(p.Finding.OWASP)))
 		fmt.Fprintf(&b, "- CWE: %s\n", inline(dash(p.Finding.CWE)))
 		fmt.Fprintf(&b, "- Class: %s (derived from pack title/OWASP mapping)\n", f.Class)

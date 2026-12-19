@@ -53,6 +53,7 @@
 package webhook
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"net/url"
@@ -87,8 +88,9 @@ const (
 )
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
+	xmlFieldRe = regexp.MustCompile(`<([A-Za-z][A-Za-z0-9_.\-]*)(?:\s[^>]*)?>([^<]*)</[A-Za-z][^>]*>`)
 )
 
 // callbackParams are normalised field names that register
@@ -102,6 +104,9 @@ var callbackParams = map[string]bool{
 	"callbackendpoint": true, "notifyuri": true, "hookuri": true,
 	"deliveryurl": true, "postbackurl": true, "pingurl": true,
 	"eventurl": true, "subscriberurl": true,
+	"webhookendpointurl": true, "destinationurl": true,
+	"receiverurl": true, "eventcallbackurl": true,
+	"notifyendpoint": true, "hookendpoint": true,
 }
 
 // signatureParams are normalised field names that look
@@ -112,6 +117,10 @@ var signatureParams = map[string]bool{
 	"secret": true, "webhooksecret": true, "signingsecret": true,
 	"token": true, "webhooktoken": true, "verificationtoken": true,
 	"xhubsignature": true, "xsignature": true,
+	"sharedsecret": true, "secretkey": true,
+	"signingkey": true, "clientsecret": true,
+	"apisecret": true, "accesstoken": true,
+	"authtoken": true,
 }
 
 // pathWords mark a webhook-shaped path segment.
@@ -145,11 +154,91 @@ type Entry struct {
 // it matters.
 func foldControls(s string) string {
 	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
 		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
 		return r
 	}, s)
+}
+
+// isFormatRune reports invisible format/bidi characters
+// that split spellings and spoof rendered reports.
+func isFormatRune(r rune) bool {
+	switch {
+	case r == '\u00ad' || r == '\u061c' || r == '\u180e' || r == '\ufeff':
+		return true
+	case r >= '\u200b' && r <= '\u200f':
+		return true
+	case r >= '\u202a' && r <= '\u202e':
+		return true
+	case r >= '\u2060' && r <= '\u2064':
+		return true
+	case r >= '\u2066' && r <= '\u206f':
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f':
+		return true
+	}
+	return false
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+}
+
+// foldLookalikes folds fullwidth and homoglyph spellings
+// to the plain form and drops format/bidi characters, so
+// an obfuscated spelling judges and groups like its
+// plain form (2026-12-19).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		if r == '\u3000' {
+			return ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var secretPrefixes = []string{
+	"sk-live-", "sk_live_", "sk-", "ghp_", "gho_", "github_pat_",
+	"akia", "asia", "aiza", "xoxb-", "xoxp-", "glpat-",
+}
+
+// containsSecretShape reports credential-shaped material
+// anywhere in s: a known provider prefix glued to other
+// text, or a token/email-shaped field.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '_' || r == '@' || r == '.')
+	}) {
+		if strings.Contains(field, "@") || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 // canonicalIdentity is the one spelling an identity is
@@ -158,13 +247,18 @@ func foldControls(s string) string {
 // zero-width-padded spelling are one identity in any
 // input order (wave 48).
 func canonicalIdentity(identity string) string {
-	identity = strings.Map(func(r rune) rune {
-		if r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff' {
-			return -1
-		}
-		return r
-	}, identity)
-	return strings.ToLower(strings.TrimSpace(identity))
+	id := strings.ToLower(strings.TrimSpace(foldLookalikes(identity)))
+	if id == "" {
+		return ""
+	}
+	// A secret/email-shaped or unbounded label is never
+	// printed; the hash suffix keeps distinct labels
+	// distinct records instead of merging them.
+	if containsSecretShape(id) || len([]rune(id)) > 64 {
+		sum := sha256.Sum256([]byte(id))
+		return fmt.Sprintf("{redacted}~%x", sum[:4])
+	}
+	return id
 }
 
 // canonicalMethod strips whitespace/control padding from
@@ -176,8 +270,20 @@ func canonicalMethod(method string) string {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, foldLookalikes(method))
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	// A credential recorded as the method, or an
+	// unbounded/non-token method, is never printed.
+	if containsSecretShape(method) || len(method) > 16 ||
+		strings.IndexFunc(method, func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) >= 0 {
+		return "{redacted}"
+	}
+	return method
 }
 
 func (e Entry) Detail() string {
@@ -188,7 +294,11 @@ func (e Entry) Detail() string {
 	}
 	where := fmt.Sprintf("%s %s", e.Method, e.Endpoint)
 	if e.Param != "" {
-		where += fmt.Sprintf(" field %q", e.Param)
+		param := foldControls(e.Param)
+		if containsSecretShape(param) {
+			param = "{redacted}"
+		}
+		where += fmt.Sprintf(" field %q", param)
 	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; values not recorded",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
@@ -287,7 +397,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Smallest name wins: params arrive in map
 			// order, so first-seen would be nondeterministic
 			// when several signature fields are present.
-			if isSignatureName(norm) && (p.present || strings.TrimSpace(p.value) != "") {
+			if (isSignatureName(norm) ||
+				(metaSignatureName(norm) && len(strings.TrimSpace(p.value)) >= 16)) &&
+				(p.present || strings.TrimSpace(p.value) != "") {
 				// Only a canonical field name is recorded:
 				// a bracket prefix or a canary glued onto a
 				// signature-shaped name is attacker-chosen
@@ -442,14 +554,27 @@ func onlyRefused(statuses []int) bool {
 // webhook-shaped (webhook, callbacks, hooks, or a
 // segment containing webhook/callback as a word part).
 func isWebhookPath(rawURL string) bool {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(strings.ReplaceAll(rawURL, "\\", "/"))
 	if err != nil {
 		return false
 	}
-	for _, seg := range strings.Split(strings.ToLower(parsed.Path), "/") {
+	for _, seg := range strings.Split(parsed.Path, "/") {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
+		// hookReceiver / hooksReceiver split on the camel
+		// hump; lookalike spellings fold to the plain word.
+		seg = foldLookalikes(seg)
+		var camel strings.Builder
+		prevLower := false
+		for _, r := range seg {
+			if prevLower && r >= 'A' && r <= 'Z' {
+				camel.WriteByte('-')
+			}
+			camel.WriteRune(r)
+			prevLower = r >= 'a' && r <= 'z' || r >= '0' && r <= '9'
+		}
+		seg = strings.ToLower(camel.String())
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
@@ -499,11 +624,21 @@ func requestParams(ex models.Exchange) []param {
 		}
 		return out
 	}
-	if values, err := url.ParseQuery(body); err == nil {
-		for name, vs := range values {
-			for _, v := range vs {
-				out = append(out, param{name: name, value: v})
-			}
+	if body[0] == '<' {
+		// XML webhook shape: <callback_url>…</callback_url>,
+		// <signature>…</signature>. Tag text only.
+		for _, m := range xmlFieldRe.FindAllStringSubmatch(body, -1) {
+			out = append(out, param{name: m[1], value: strings.TrimSpace(m[2])})
+		}
+		return out
+	}
+	// A malformed pair or a semicolon separator must not
+	// discard the whole form body: ParseQuery returns the
+	// pairs it could read alongside its error.
+	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
+	for name, vs := range values {
+		for _, v := range vs {
+			out = append(out, param{name: name, value: v})
 		}
 	}
 	return out
@@ -584,10 +719,31 @@ func classifyDestination(value string) (hostCategory, bool) {
 	// Browser URL cleanup: tab/LF/CR vanish, backslashes are
 	// slashes in special-scheme URLs.
 	trimmed := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(value))
+	// Browsers strip leading C0 controls before parsing.
+	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
 	if trimmed == "" || strings.Contains(trimmed, " ") {
 		return categoryNone, false
 	}
 	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
+	// http:host/path, https:/host and https:///host name
+	// the same destination as http://host/path to the
+	// fetchers that accept them; judge that host, never
+	// the scheme word as a single-label internal host.
+	for _, scheme := range []string{"https", "http", "wss", "ws", "ftp"} {
+		rest, ok := strings.CutPrefix(strings.ToLower(trimmed), scheme+":")
+		if !ok {
+			continue
+		}
+		authority := strings.TrimLeft(rest, "/")
+		if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+			authority = authority[:i]
+		}
+		if strings.ContainsAny(authority, ".:[") ||
+			strings.EqualFold(authority, "localhost") {
+			trimmed = scheme + "://" + strings.TrimLeft(rest, "/")
+		}
+		break
+	}
 	host := ""
 	if parsed, err := url.Parse(trimmed); err == nil && parsed.Host != "" {
 		host = parsed.Hostname()
@@ -658,7 +814,12 @@ func classifyDestination(value string) (hostCategory, bool) {
 	// Wildcard-DNS names embedding the target address
 	// (127.0.0.1.nip.io, 10-0-0-9.sslip.io) resolve to
 	// the embedded address, so judge that address.
-	for _, suffix := range []string{".nip.io", ".sslip.io"} {
+	if host == "localtest.me" || strings.HasSuffix(host, ".localtest.me") ||
+		host == "lvh.me" || strings.HasSuffix(host, ".lvh.me") {
+		// Public names that resolve to loopback.
+		return categoryInternal, true
+	}
+	for _, suffix := range []string{".nip.io", ".sslip.io", ".xip.io"} {
 		if strings.HasSuffix(host, suffix) {
 			if embedded := embeddedIPv4(strings.TrimSuffix(host, suffix)); embedded != nil {
 				return classifyIP(embedded), true
@@ -717,8 +878,17 @@ func classifyIP(ip net.IP) hostCategory {
 		}
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 		return categoryInternal
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Benchmarking 198.18/15, reserved 240/4 and the
+		// IETF special-purpose 192.0.0/24 are not public
+		// destinations a callback should reach.
+		if v4[0] == 198 && v4[1]&0xfe == 18 || v4[0] >= 240 ||
+			v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
+			return categoryInternal
+		}
 	}
 	return categoryExternal
 }
@@ -825,22 +995,38 @@ func parseAltIPv4(host string) net.IP {
 	return ip
 }
 
+// metaSignatureName reports a field about a signature
+// (signature_verified, signature_status, hmac_algorithm,
+// secret_question): it carries no signature itself and
+// must not quiet the verdict — unless its value is long
+// enough to be the signature (valid_signature: "sha256=…").
+func metaSignatureName(norm string) bool {
+	for _, meta := range []string{
+		"verified", "isvalid", "signaturevalid", "validsignature",
+		"present", "status", "algorithm", "checked", "result",
+		"question", "hint", "policy",
+	} {
+		if strings.Contains(norm, meta) {
+			return true
+		}
+	}
+	return false
+}
+
 func isSignatureName(norm string) bool {
 	if signatureParams[norm] {
 		return true
 	}
-	// A meta field about a signature (signature_verified,
-	// signature_status, hmac_algorithm) carries no
-	// signature itself and must not quiet the verdict.
-	for _, meta := range []string{
-		"verified", "isvalid", "signaturevalid", "validsignature",
-		"present", "status", "algorithm", "checked", "result",
-	} {
-		if strings.Contains(norm, meta) {
-			return false
-		}
+	if metaSignatureName(norm) {
+		return false
 	}
-	return strings.Contains(norm, "signature") || strings.Contains(norm, "hmac")
+	if strings.Contains(norm, "signature") || strings.Contains(norm, "hmac") {
+		return true
+	}
+	// client_secret / shared-secret kin carry auth
+	// material; secretary is a word, not a secret.
+	return strings.Contains(norm, "secret") &&
+		!strings.HasPrefix(norm, "secretary")
 }
 
 // canonicalParamName unwraps bracket nesting:
@@ -851,15 +1037,16 @@ func canonicalParamName(name string) string {
 	for i := 0; i < 8; i++ {
 		open := strings.Index(name, "[")
 		if open < 0 {
-			return name
+			break
 		}
 		inner := strings.TrimSuffix(name[open+1:], "]")
 		if inner == "" {
-			return name[:open]
+			name = name[:open]
+			break
 		}
 		name = inner
 	}
-	return name
+	return strings.TrimSpace(foldLookalikes(name))
 }
 
 // knownSignatureNames are signature field names recorded
@@ -878,31 +1065,29 @@ func canonicalSignatureName(name string) string {
 	if signatureParams[normalise(name)] || knownSignatureNames[strings.ToLower(name)] {
 		return name
 	}
-	if strings.Contains(normalise(name), "hmac") {
+	switch norm := normalise(name); {
+	case strings.Contains(norm, "hmac"):
 		return "hmac"
+	case strings.Contains(norm, "secret"):
+		return "secret"
+	case strings.Contains(norm, "token"):
+		return "token"
 	}
 	return "signature"
 }
 
 func normalise(name string) string {
-	// data[callback_url] / callback_url[] name callback_url.
-	if i := strings.Index(name, "["); i >= 0 {
-		inner := strings.TrimSuffix(name[i+1:], "]")
-		if inner != "" {
-			name = inner
-		} else {
-			name = name[:i]
-		}
+	// data[config[callback_url]] / callback_url[] name
+	// callback_url; lookalike spellings name it too.
+	lowered := strings.ToLower(canonicalParamName(name))
+	for _, sep := range []string{"_", "-", ".", " "} {
+		lowered = strings.ReplaceAll(lowered, sep, "")
 	}
-	lowered := strings.ToLower(name)
-	lowered = strings.ReplaceAll(lowered, "_", "")
-	lowered = strings.ReplaceAll(lowered, "-", "")
-	lowered = strings.ReplaceAll(lowered, ".", "")
 	return lowered
 }
 
 func endpointTemplate(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(strings.ReplaceAll(rawURL, "\\", "/"))
 	if err != nil {
 		return "/"
 	}
@@ -921,27 +1106,57 @@ func endpointTemplate(rawURL string) string {
 		if d, err := url.PathUnescape(seg); err == nil {
 			decoded = d
 		}
-		if numericRe.MatchString(decoded) || uuidRe.MatchString(decoded) {
+		decoded = foldLookalikes(decoded)
+		switch {
+		case len([]rune(decoded)) > 128:
+			segments = append(segments, "{redacted}")
+		case numericRe.MatchString(decoded) || uuidRe.MatchString(decoded):
 			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		case colonIDSegment(decoded) != "":
+			segments = append(segments, colonIDSegment(decoded))
+		default:
+			segments = append(segments, models.FoldPathSegment(decoded))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
 		scheme := strings.ToLower(parsed.Scheme)
-		host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
-		if strings.Contains(host, ":") {
+		host := strings.TrimRight(foldLookalikes(strings.ToLower(parsed.Hostname())), ".")
+		if !strings.Contains(host, ":") {
+			labels := strings.Split(host, ".")
+			for i, label := range labels {
+				if containsSecretShape(label) {
+					labels[i] = "{redacted}"
+				}
+			}
+			host = strings.Join(labels, ".")
+		} else {
 			host = "[" + host + "]"
 		}
-		if port := parsed.Port(); port != "" &&
-			!(scheme == "https" && port == "443") &&
-			!(scheme == "http" && port == "80") {
-			host += ":" + port
+		if port := parsed.Port(); port != "" {
+			if n, err := strconv.Atoi(port); err == nil && n <= 65535 &&
+				!(scheme == "https" && n == 443) &&
+				!(scheme == "http" && n == 80) {
+				host += ":" + strconv.Itoa(n)
+			}
 		}
 		endpoint = scheme + "://" + host + endpoint
 	}
 	return endpoint
+}
+
+// colonIDSegment folds an ID glued to a custom method
+// or extension (42:cancel, 42.json) to {id}:cancel /
+// {id}.json; "" when the segment is not that shape.
+func colonIDSegment(seg string) string {
+	for _, sep := range []string{":", "."} {
+		head, tail, ok := strings.Cut(seg, sep)
+		if ok && tail != "" &&
+			(numericRe.MatchString(head) || uuidRe.MatchString(head)) {
+			return "{id}" + sep + models.FoldPathSegment(tail)
+		}
+	}
+	return ""
 }
 
 func sortedKeys(set map[string]bool) []string {

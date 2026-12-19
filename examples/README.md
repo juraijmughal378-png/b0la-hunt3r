@@ -89,6 +89,16 @@ alice's thing 42 content).
 - `bench-verdicts-sample.json` — illustrative arm
   verdicts for `bench-manifest ... arm=<file>`
   scoring shape only; not a benchmark result.
+- `authz-matrix-graphql-plan.json` — GraphQL matrix
+  plan shape: document/node read checks plus a
+  delete-mutation write check (`read_method: POST`
+  query snapshot; plan-lint refuses mutations in read
+  legs). IDs are illustrative global IDs.
+- `autorize-verdicts-sample.csv` — the
+  `autorize-import` subcommand: Autorize-style verdicts
+  (Bypassed! / Is Enforced???) normalised to
+  bench-manifest labels; indeterminate stays
+  indeterminate. Sample only; Autorize not run.
 - `websocket-sample-export.json` — the `websocket`
   subcommand: token in a wss URL served to two identities,
   one plaintext ws endpoint.

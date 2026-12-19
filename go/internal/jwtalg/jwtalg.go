@@ -18,9 +18,12 @@
 // signature and the kid value never appear on an entry or
 // in Detail. Only alg, typ, kid presence and whether the
 // kid is injection-shaped (path traversal in raw, encoded,
-// double-encoded or overlong spelling, an absolute path or
-// file/URL kid, a single quote, or a UNION SELECT fragment)
-// are recorded. Duplicate alg/kid keys are judged
+// double-encoded or overlong spelling, an absolute, home-
+// relative or scheme/URL kid, a single quote, a UNION
+// SELECT / boolean / stacked-query fragment, or a nested
+// NoSQL-operator kid) are recorded. Credential- or email-
+// shaped labels, methods, alg/typ values and host labels
+// record as {redacted}/"other", never verbatim. Duplicate alg/kid keys are judged
 // worst-first: verifiers disagree on first-vs-last.
 //
 // Entries are grouped by method, endpoint template
@@ -84,7 +87,7 @@ var (
 	// header segment decodes to a JSON object with a
 	// string alg, which is what keeps version strings,
 	// hostnames and other dotted text out.
-	candidateRe = regexp.MustCompile(`[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]*={0,2}`)
+	candidateRe = regexp.MustCompile(`[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_+\-/]*={0,2}\.[A-Za-z0-9_+\-/]*={0,2}`)
 	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	numericRe   = regexp.MustCompile(`^\d+$`)
 	// headerValueRe bounds what alg/typ spellings may be
@@ -93,6 +96,11 @@ var (
 	// string cannot ride into a report.
 	headerValueRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]{0,31}$`)
 	unionRe       = regexp.MustCompile(`(?i)(?:\bunion[ \t\r\n]+(?:all[ \t\r\n]+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
+	// Boolean/stacked-query kid shapes that need no quote
+	// (2026-12-19): "1 OR 1=1", "x; DROP TABLE keys".
+	orTautologyRe = regexp.MustCompile(`(?i)\bor\s+\d+\s*=\s*\d+`)
+	stackedRe     = regexp.MustCompile(`(?i);\s*(?:drop|delete|insert|update|alter|truncate)\b`)
+	schemeKidRe   = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://`)
 )
 
 // maxHeaderSegment caps the header segment we will decode;
@@ -319,12 +327,19 @@ func shapesInExchange(ex models.Exchange) []headerShape {
 		urlSource = urlSource[:i]
 	}
 	sources := []string{urlSource, ex.RequestBody, ex.ResponseBody}
-	if decoded, err := url.QueryUnescape(urlSource); err == nil && decoded != urlSource {
-		sources = append(sources, decoded)
-		// A second pass: dots double-encoded (%252e) reach
-		// stacks that decode the query twice.
-		if twice, err := url.QueryUnescape(decoded); err == nil && twice != decoded {
-			sources = append(sources, twice)
+	// Percent-decoded spellings, two passes: dots encoded
+	// (%2e) or double-encoded (%252e) in the URL query or
+	// a form-encoded body reach stacks that decode once
+	// or twice (2026-12-19: bodies were not decoded).
+	for _, source := range []string{urlSource, ex.RequestBody, ex.ResponseBody} {
+		current := source
+		for pass := 0; pass < 2; pass++ {
+			decoded, err := url.QueryUnescape(current)
+			if err != nil || decoded == current {
+				break
+			}
+			sources = append(sources, decoded)
+			current = decoded
 		}
 	}
 	seenTokens := map[string]bool{}
@@ -442,15 +457,13 @@ func decodeHeader(token string) (headerShape, bool) {
 				if isString && kidInjectionShaped(text) {
 					shape.kidInjectionShaped = true
 				}
-				// A NoSQL-operator kid object ({"$gt":""})
-				// is injection-shaped for a lookup that
-				// passes kid into a query (wave 43).
-				if obj, isObj := value.(map[string]any); isObj {
-					for name := range obj {
-						if strings.HasPrefix(name, "$") {
-							shape.kidInjectionShaped = true
-						}
-					}
+				// A NoSQL-operator kid ({"$gt":""}, nested
+				// {"a":{"$gt":""}} or [{"$gt":""}]) is
+				// injection-shaped for a lookup that
+				// passes kid into a query (wave 43;
+				// nesting/array 2026-12-19).
+				if kidOperatorShaped(value) {
+					shape.kidInjectionShaped = true
 				}
 			}
 		default:
@@ -478,13 +491,33 @@ func decodeHeader(token string) (headerShape, bool) {
 	return shape, true
 }
 
+// kidOperatorShaped reports whether a non-string kid
+// value carries a $-prefixed operator key at any depth.
+func kidOperatorShaped(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for name, nested := range v {
+			if strings.HasPrefix(name, "$") || kidOperatorShaped(nested) {
+				return true
+			}
+		}
+	case []any:
+		for _, nested := range v {
+			if kidOperatorShaped(nested) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // normaliseAlg records an alg verbatim when it is a
 // plausible JOSE identifier, folds every case/space
 // variant of "none" to "none" (the bypass spellings group
 // with the plain one), and records anything else as
 // "other".
 func normaliseAlg(alg string) string {
-	trimmed := strings.Trim(alg, " \t")
+	trimmed := strings.Trim(alg, " \t\r\n\v\f")
 	if strings.EqualFold(trimmed, "none") {
 		return "none"
 	}
@@ -492,11 +525,62 @@ func normaliseAlg(alg string) string {
 }
 
 func sanitiseHeaderValue(value string) string {
-	trimmed := strings.Trim(value, " \t")
-	if headerValueRe.MatchString(trimmed) {
+	trimmed := strings.Trim(value, " \t\r\n\v\f")
+	// A credential-shaped alg/typ fits the 32-char bound
+	// and must still never print (2026-12-19).
+	if headerValueRe.MatchString(trimmed) && !containsSecretShape(trimmed) {
 		return trimmed
 	}
 	return "other"
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (sibling pattern).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func hasSecretPrefix(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	if len(s) >= 16 {
+		for _, prefix := range []string{"akia", "asia", "aiza"} {
+			if strings.HasPrefix(lowered, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string:
+// known prefixes count as substrings, and each
+// separator-delimited field is judged token-shaped.
+func containsSecretShape(s string) bool {
+	if models.IsTokenPathSegment(s) {
+		return true
+	}
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r <= 0x20 || strings.ContainsRune(`/:\\|,;@`, r)
+	}) {
+		if hasSecretPrefix(field) || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 // kidInjectionShaped reports whether a kid value is
@@ -508,11 +592,19 @@ func sanitiseHeaderValue(value string) string {
 // it is never stored or printed.
 func kidInjectionShaped(kid string) bool {
 	lowered := strings.ToLower(kid)
-	trimmed := strings.Trim(lowered, " \t")
+	trimmed := strings.Trim(lowered, " \t\r\n\v\f")
 	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) ||
+		strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) ||
+		trimmed == ".." || strings.HasSuffix(trimmed, "/..") ||
+		strings.HasSuffix(trimmed, `\..`) ||
+		strings.HasSuffix(trimmed, "/..;") ||
+		schemeKidRe.MatchString(trimmed) ||
 		strings.HasPrefix(trimmed, "file:") ||
-		strings.HasPrefix(trimmed, "http://") ||
-		strings.HasPrefix(trimmed, "https://") ||
+		strings.HasPrefix(trimmed, "data:") ||
+		strings.HasPrefix(trimmed, "php:") ||
+		strings.HasPrefix(trimmed, "jar:") ||
+		strings.HasPrefix(trimmed, "phar:") ||
+		strings.HasPrefix(trimmed, "expect:") ||
 		(len(trimmed) >= 3 && trimmed[1] == ':' &&
 			(trimmed[2] == '/' || trimmed[2] == '\\') &&
 			trimmed[0] >= 'a' && trimmed[0] <= 'z') {
@@ -529,6 +621,8 @@ func kidInjectionShaped(kid string) bool {
 		// the separator.
 		"....//", `....\\`, ".%2e/", `.%2e\`,
 		"%2e./", `%2e.\`, "..%00/", `..%00\`,
+		// Overlong-encoded dots (2026-12-19).
+		"%c0%ae%c0%ae",
 	} {
 		if strings.Contains(lowered, marker) {
 			return true
@@ -537,7 +631,9 @@ func kidInjectionShaped(kid string) bool {
 	if strings.Contains(kid, "'") {
 		return true
 	}
-	return unionRe.MatchString(kid)
+	return unionRe.MatchString(kid) ||
+		orTautologyRe.MatchString(kid) ||
+		stackedRe.MatchString(kid)
 }
 
 // endpointTemplate renders scheme://host/path with numeric
@@ -616,36 +712,74 @@ func sortedStatuses(set map[int]bool) []int {
 	return out
 }
 
+// foldLookalikeRune folds fullwidth ASCII to ASCII and
+// drops bidi/format characters, so lookalike spellings
+// aggregate with the plain one and cannot spoof a report
+// line (2026-12-19, sibling pattern).
+func foldLookalikeRune(r rune) rune {
+	switch {
+	case r >= 0xff01 && r <= 0xff5e:
+		return r - 0xfee0
+	case r == 0x3000:
+		return ' '
+	case r == 0x00ad || r == 0x061c || r == 0x180e ||
+		r >= 0x200b && r <= 0x200f ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 ||
+		r >= 0x2066 && r <= 0x2069 || r == 0xfeff:
+		return -1
+	}
+	return r
+}
+
 // normalizeLabel folds an identity label to its first
-// field with controls blanked and zero-width characters
+// field with controls blanked and format characters
 // dropped, so padding spellings aggregate and a label
 // cannot inject Detail lines (wave 43, sibling pattern).
+// A credential- or email-shaped label is not a label and
+// records as {redacted} (2026-12-19).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
-		return r
+		return foldLookalikeRune(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	if containsSecretShape(fields[0]) {
+		return "{redacted}"
+	}
+	return fields[0]
 }
 
 // normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// whitespace, control and format characters inside it.
+// A secret-shaped, over-long or non-method-shaped value
+// records as {redacted}: real methods are short
+// letter/hyphen tokens (2026-12-19, sibling pattern).
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		return foldLookalikeRune(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if len(method) > 16 || containsSecretShape(method) {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // isLoopbackHost reports whether a hostname (no port, no
@@ -714,7 +848,15 @@ func canonicalHostname(host string) string {
 	if isLoopbackHost(host) {
 		return "localhost"
 	}
-	return host
+	// A credential/token-shaped host label must not print
+	// (2026-12-19); ordinary labels stay structure.
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if containsSecretShape(label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
 }
 
 // foldAuthority renders a URL authority canonically:

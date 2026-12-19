@@ -184,9 +184,10 @@ type Result struct {
 	CleanupVerified   bool
 	CleanupDetail     string
 	// RedactValues are the raw proof values (fixed
-	// expectation and every fresh marker minted), held
-	// in memory only so evidence artefacts can mask
-	// them. Never print these.
+	// expectation and every fresh marker minted) and
+	// the identities' auth values, held in memory only
+	// so traces and evidence artefacts can mask them.
+	// Never print these.
 	RedactValues []string
 }
 
@@ -275,6 +276,15 @@ func (in Input) fixedProof() string {
 	return in.ExpectAbsent
 }
 
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
 func hashOf(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -322,7 +332,9 @@ func (in Input) validate() error {
 		return fmt.Errorf("%w: request URL is required", ErrInvalidInput)
 	}
 	if !replay.NonDestructive(in.method()) && !in.Engine.AllowsWrites() {
-		return fmt.Errorf("%w: %s %s", ErrWritesNotAllowed, in.method(), in.Request.URL)
+		// No URL in the error: it may carry the proof
+		// value or other operator secrets in its query.
+		return fmt.Errorf("%w: %s action", ErrWritesNotAllowed, in.method())
 	}
 	if in.Restore != nil {
 		rm := strings.ToUpper(strings.TrimSpace(in.Restore.Method))
@@ -338,7 +350,7 @@ func (in Input) validate() error {
 			return fmt.Errorf("%w: restore URL is required", ErrInvalidInput)
 		}
 		if !replay.NonDestructive(rm) && !in.Engine.AllowsWrites() {
-			return fmt.Errorf("%w: restore %s %s", ErrWritesNotAllowed, rm, in.Restore.URL)
+			return fmt.Errorf("%w: restore %s", ErrWritesNotAllowed, rm)
 		}
 		if !in.stateMode() {
 			return fmt.Errorf("%w: restore requires a verify URL so cleanup can be read-back verified", ErrInvalidInput)
@@ -420,7 +432,14 @@ func authShaped(name string) bool {
 		switch seg {
 		case "token", "secret", "session", "auth", "apikey",
 			"password", "passwd", "credential", "credentials",
-			"cookie", "authorization", "bearer":
+			"cookie", "authorization", "bearer",
+			// Identity/role material replay would send
+			// verbatim: an admin recording's X-Role or
+			// X-JWT replayed as the low identity
+			// manufactures function-level proof.
+			"jwt", "signature", "otp", "private", "key",
+			"role", "roles", "identity", "principal",
+			"passphrase":
 			return true
 		case "api":
 			if i+1 < len(segments) && segments[i+1] == "key" {
@@ -849,6 +868,33 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	}
 	p := &probe{in: in, cleanupOK: true}
 	p.res.ProofKind = in.proofKind()
+	// Identity auth values join the redact list before
+	// any leg runs: auth material under an innocuous
+	// header name (X-Custom) would otherwise print raw
+	// in leg traces and evidence. Short values are
+	// skipped so masking cannot mangle ordinary text.
+	for _, id := range []models.Identity{in.Admin, in.Low} {
+		values := make([]string, 0, len(id.AuthHeaders)+len(id.Cookies))
+		for _, v := range id.AuthHeaders {
+			values = append(values, v)
+		}
+		for _, v := range id.Cookies {
+			values = append(values, v)
+		}
+		for _, v := range values {
+			v = strings.TrimSpace(v)
+			variants := []string{v}
+			if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+				variants = append(variants, strings.TrimSpace(v[7:]))
+			}
+			for _, variant := range variants {
+				if len(variant) >= oracle.MinPrivateValueLen &&
+					!containsString(p.res.RedactValues, variant) {
+					p.res.RedactValues = append(p.res.RedactValues, variant)
+				}
+			}
+		}
+	}
 	if proof := in.fixedProof(); proof != "" {
 		p.res.ProofHash = hashOf(proof)
 		p.res.RedactValues = append(p.res.RedactValues, proof)
@@ -925,6 +971,10 @@ func Run(ctx context.Context, in Input) (Result, error) {
 }
 
 func (p *probe) finish() Result {
+	// Reasons and cleanup notes can echo transport or
+	// restore errors that carry the proof value or an
+	// identity credential; mask before anything prints.
+	p.res.Decision.Reason = p.redact(p.res.Decision.Reason)
 	if p.in.stateMode() {
 		p.res.CleanupVerified = p.cleanupOK
 		if len(p.cleanup) > 0 {
@@ -932,6 +982,7 @@ func (p *probe) finish() Result {
 		} else {
 			p.res.CleanupDetail = "no privileged effect was achieved; nothing to clean up"
 		}
+		p.res.CleanupDetail = p.redact(p.res.CleanupDetail)
 	}
 	return p.res
 }
@@ -1033,6 +1084,13 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 		d.Reason = "low-privilege replay received no response: " + low.TransportErr
 		return d
 	}
+	if low.Status == 0 && !low.PreStateWrong && !low.VerifyUnreadable {
+		// No response was recorded for the low leg; a
+		// proof/effect flag alone confirms nothing.
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleTransportError
+		d.Reason = "low-privilege replay recorded no response; cannot judge function-level authorization"
+		return d
+	}
 
 	if obs.ProofKind == ProofState {
 		return judgeStateRun(obs, d)
@@ -1045,7 +1103,10 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 				d.Reason = "proof value visible without any credentials: public access / broken authentication, not function-level authorization bypass"
 				return d
 			}
-			if obs.Unauth.TransportErr != "" || obs.Unauth.Status >= 500 {
+			if obs.Unauth.TransportErr != "" || obs.Unauth.Status >= 500 ||
+				obs.Unauth.Status == 0 || obs.Unauth.Skipped || obs.Unauth.VerifyUnreadable {
+				// Status 0 / skipped: the control never
+				// ran, which is not a clean control.
 				d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
 				d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
 				return d
@@ -1124,7 +1185,7 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 			d.Reason = "unauthenticated action also achieved the privileged effect: public access / broken authentication, not function-level authorization bypass"
 			return d
 		}
-		if unauth.Skipped || unauth.VerifyUnreadable || unauth.TransportErr != "" {
+		if unauth.Skipped || unauth.VerifyUnreadable || unauth.TransportErr != "" || unauth.Status == 0 {
 			d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
 			d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
 			return d

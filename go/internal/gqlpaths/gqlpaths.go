@@ -30,11 +30,12 @@ import (
 
 // Probe kinds.
 const (
-	KindNode       = "node_refetch"
-	KindDirect     = "direct_field"
-	KindMutation   = "mutation"
-	KindDeleteLike = "delete_mutation"
-	KindIntrospect = "introspection"
+	KindNode         = "node_refetch"
+	KindDirect       = "direct_field"
+	KindMutation     = "mutation"
+	KindDeleteLike   = "delete_mutation"
+	KindIntrospect   = "introspection"
+	KindSubscription = "subscription"
 )
 
 // Probe is one planned cross-identity test of one path
@@ -63,7 +64,22 @@ type Probe struct {
 	Signal string
 }
 
-var deleteLikeRe = regexp.MustCompile(`(?i)^(delete|remove|destroy|trash|purge|archive)[A-Z_]|(?i)(delete|remove|destroy)$`)
+// deleteLikeRe matches a delete verb as a whole name
+// segment: prefix (deleteInvoice, DELETE_INVOICE),
+// embedded camelCase (softDeleteInvoice,
+// invoiceDeleteById), snake segment (invoice_delete,
+// my_delete_check) or suffix (invoiceRemove). The
+// boundary after the verb must be uppercase, "_" or
+// end-of-name, so past-tense/noun listings
+// (deletedInvoices, archivedPosts, destroyerInfo)
+// stay reads. Case-insensitivity is scoped to the verb
+// only: a blanket (?i) would make [A-Z_] match
+// lowercase and re-admit the false friends.
+var deleteLikeRe = regexp.MustCompile(
+	`^(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop)([A-Z_]|$)` +
+		`|(?i:delete|remove|destroy|erase)$` +
+		`|[a-z](Delete|Remove|Destroy|Erase|Wipe)([A-Z_]|$)` +
+		`|_(?i:delete|remove|destroy|erase|wipe)(_|$)`)
 
 // Plan builds the probe list from inventory entries.
 // Refused-only and inconclusive-only paths stay on the
@@ -74,38 +90,54 @@ func Plan(entries []graphql.Entry) []Probe {
 	var probes []Probe
 	seen := map[string]bool{}
 	for _, e := range entries {
-		key := e.Operation + "\x00" + e.RootField + "\x00" + e.Endpoint
-		if seen[key] || e.RootField == "" {
+		// Normalise before classifying: a cased or padded
+		// operation (" Mutation ") is still a mutation,
+		// and the endpoint is scrubbed of query/fragment/
+		// userinfo so plan output never carries a token
+		// (the inventory already path-templates it; this
+		// is defence in depth for other entry sources).
+		op := strings.ToLower(strings.TrimSpace(e.Operation))
+		field := stripControls(strings.TrimSpace(e.RootField))
+		endpoint := scrubEndpoint(e.Endpoint)
+		key := op + "\x00" + field + "\x00" + endpoint
+		if seen[key] || field == "" {
 			continue
 		}
 		seen[key] = true
 		p := Probe{
-			Operation:     e.Operation,
-			RootField:     e.RootField,
-			Endpoint:      e.Endpoint,
-			IDVariables:   append([]string(nil), e.IDVariables...),
-			GlobalIDTypes: append([]string(nil), e.GlobalIDTypes...),
-			Signal:        e.Verdict,
+			Operation:     op,
+			RootField:     field,
+			Endpoint:      endpoint,
+			IDVariables:   identNames(e.IDVariables),
+			GlobalIDTypes: identNames(e.GlobalIDTypes),
+			Signal:        stripControls(strings.TrimSpace(e.Verdict)),
 		}
+		// Order matters: delete naming and mutation win
+		// over node/introspection labels, which must never
+		// mask a state-changing path as a read.
 		switch {
-		case e.Introspection || e.RootField == "__schema" || e.RootField == "__type":
-			p.Kind, p.Priority = KindIntrospect, 90
-			p.Proof = "schema data served to a non-admin identity (disclosure signal; gate introspection, not an object finding)"
-		case e.Operation == "mutation" && deleteLikeRe.MatchString(e.RootField):
+		case op == "mutation" && deleteLikeRe.MatchString(field):
 			p.Kind, p.Priority, p.StateChanging = KindDeleteLike, 10, true
 			p.Proof = "owner post-state shows the canary object gone/soft-deleted after the other identity's mutation, reproduced on a fresh canary (stateverify); a 200/data payload alone proves nothing"
-		case e.Operation != "mutation" && (e.NodeField || e.RootField == "node" || e.RootField == "nodes"):
-			p.Kind, p.Priority = KindNode, 20
-			p.Proof = "owner's canary marker in the other identity's node response, absent from that identity's baseline, reproduced twice"
-		case e.Operation == "mutation":
-			p.Kind, p.Priority, p.StateChanging = KindMutation, 40, true
-			p.Proof = "owner pre/post state change under the other identity's mutation (stateverify), reproduced twice; mutation payload echo is not proof"
-		case deleteLikeRe.MatchString(e.RootField):
-			// Delete-named query: bad-but-real APIs mutate
-			// on GET/query. Treat as state-changing, never
-			// render into the aliased read query.
+		case op != "mutation" && deleteLikeRe.MatchString(field):
+			// Delete-named query/subscription: bad-but-real
+			// APIs mutate on GET/query. Treat as
+			// state-changing, never render into the
+			// aliased read query.
 			p.Kind, p.Priority, p.StateChanging = KindDeleteLike, 15, true
 			p.Proof = "owner post-state shows the canary object gone/soft-deleted after the other identity's delete-named query, reproduced on a fresh canary (stateverify)"
+		case op == "mutation":
+			p.Kind, p.Priority, p.StateChanging = KindMutation, 40, true
+			p.Proof = "owner pre/post state change under the other identity's mutation (stateverify), reproduced twice; mutation payload echo is not proof"
+		case op == "subscription":
+			p.Kind, p.Priority = KindSubscription, 60
+			p.Proof = "owner's canary marker delivered to the other identity's subscription, absent from that identity's baseline, reproduced twice"
+		case e.Introspection || field == "__schema" || field == "__type":
+			p.Kind, p.Priority = KindIntrospect, 90
+			p.Proof = "schema data served to a non-admin identity (disclosure signal; gate introspection, not an object finding)"
+		case e.NodeField || field == "node" || field == "nodes":
+			p.Kind, p.Priority = KindNode, 20
+			p.Proof = "owner's canary marker in the other identity's node response, absent from that identity's baseline, reproduced twice"
 		default:
 			p.Kind, p.Priority = KindDirect, 30
 			p.Proof = "owner's canary marker (or private value) in the other identity's response, absent from baseline, reproduced twice"
@@ -113,25 +145,80 @@ func Plan(entries []graphql.Entry) []Probe {
 		// Cross-served signals jump the queue within
 		// their kind: the recording already shows the
 		// same ID reaching two identities.
-		if e.Verdict == graphql.VerdictCrossIDServed ||
-			e.Verdict == graphql.VerdictGlobalIDCrossServed {
+		if p.Signal == graphql.VerdictCrossIDServed ||
+			p.Signal == graphql.VerdictGlobalIDCrossServed {
 			p.Priority -= 5
 		}
-		if e.Verdict == graphql.VerdictRefusedOnly {
+		if p.Signal == graphql.VerdictRefusedOnly {
 			p.Priority += 50
 		}
 		probes = append(probes, p)
 	}
+	// Full tie-break chain: plan order must not depend on
+	// entry order, or evidence packs stop reproducing.
 	sort.SliceStable(probes, func(i, j int) bool {
-		if probes[i].Priority != probes[j].Priority {
-			return probes[i].Priority < probes[j].Priority
+		a, b := probes[i], probes[j]
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
 		}
-		if probes[i].RootField != probes[j].RootField {
-			return probes[i].RootField < probes[j].RootField
+		if a.RootField != b.RootField {
+			return a.RootField < b.RootField
 		}
-		return probes[i].Endpoint < probes[j].Endpoint
+		if a.Endpoint != b.Endpoint {
+			return a.Endpoint < b.Endpoint
+		}
+		if a.Operation != b.Operation {
+			return a.Operation < b.Operation
+		}
+		return a.Kind < b.Kind
 	})
 	return probes
+}
+
+// stripControls removes C0/DEL control characters so a
+// recorded name can never inject lines into plan output.
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// scrubEndpoint keeps scheme/host/path (distinct hosts
+// stay distinct endpoints) and drops query, fragment and
+// userinfo, which is where tokens and passwords ride.
+func scrubEndpoint(raw string) string {
+	s := stripControls(strings.TrimSpace(raw))
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.Index(s, "://"); i >= 0 {
+		rest := s[i+3:]
+		authority := rest
+		if j := strings.Index(rest, "/"); j >= 0 {
+			authority = rest[:j]
+		}
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			s = s[:i+3] + rest[at+1:]
+		}
+	}
+	return s
+}
+
+// identNames copies only valid GraphQL names: ID variable
+// names and global-ID type names are identifiers by
+// contract, and anything else is unusable in a plan and
+// must not ride into printed output.
+func identNames(in []string) []string {
+	var out []string
+	for _, name := range in {
+		if name = strings.TrimSpace(name); fieldNameRe.MatchString(name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 var fieldNameRe = regexp.MustCompile(`^[_A-Za-z][_0-9A-Za-z]*$`)
@@ -144,9 +231,16 @@ var fieldNameRe = regexp.MustCompile(`^[_A-Za-z][_0-9A-Za-z]*$`)
 // partial-data response (one path null, another
 // served) is exactly the inconsistent-check shape.
 //
-// Only node/direct probes with a known ID variable are
-// rendered; mutations are never rendered into a query.
-// The variable is a placeholder ($id) — the operator
+// Only node/direct query probes with a known ID variable
+// are rendered; mutations, subscriptions and delete-named
+// fields are refused here too, not only in Plan, so a
+// mislabelled probe cannot slip into the read query. All
+// rendered paths share one endpoint (the one with the
+// most read paths) — one query can only be sent to one
+// endpoint,
+// and mixing endpoints would misattribute refusals;
+// other-endpoint paths are skipped and named. The
+// variable is a placeholder ($id) — the operator
 // supplies the canary object's ID/global ID; no ID
 // value is ever baked in here. Field names are
 // validated, never interpolated raw.
@@ -164,22 +258,52 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 	if len(fields) == 0 {
 		fields = []string{"id"}
 	}
+	seenField := map[string]bool{}
+	selectionFields := fields[:0:0]
 	for _, f := range fields {
 		if !fieldNameRe.MatchString(f) {
 			return "", nil, fmt.Errorf("gqlpaths: invalid selection field %q", f)
 		}
+		if !seenField[f] {
+			seenField[f] = true
+			selectionFields = append(selectionFields, f)
+		}
 	}
-	selection := "{ " + strings.Join(fields, " ") + " }"
+	selection := "{ " + strings.Join(selectionFields, " ") + " }"
+	// One query, one endpoint: render the endpoint with
+	// the most read paths (ties keep plan order) and name
+	// the rest in skipped, never mix them in.
+	endpoint, best := "", -1
+	perEndpoint := map[string]int{}
+	for _, p := range probes {
+		if _, ok := readArg(p); ok {
+			perEndpoint[p.Endpoint]++
+		}
+	}
+	for _, p := range probes {
+		if n := perEndpoint[p.Endpoint]; n > best {
+			endpoint, best = p.Endpoint, n
+		}
+	}
 	var lines, skipped []string
 	usedAlias := map[string]bool{}
 	for _, p := range probes {
-		if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) {
-			skipped = append(skipped, p.RootField+" ("+p.Kind+")")
+		label := stripControls(p.RootField)
+		op := strings.ToLower(strings.TrimSpace(p.Operation))
+		if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) ||
+			(op != "" && op != "query") || deleteLikeRe.MatchString(p.RootField) {
+			skipped = append(skipped, label+" ("+stripControls(p.Kind)+")")
 			continue
 		}
-		if !fieldNameRe.MatchString(p.RootField) || len(p.IDVariables) == 0 ||
-			!fieldNameRe.MatchString(p.IDVariables[0]) {
-			skipped = append(skipped, p.RootField+" (unrenderable field/variable)")
+		arg, ok := readArg(p)
+		if !ok {
+			skipped = append(skipped, label+" (unrenderable field/variable)")
+			continue
+		}
+		if p.Endpoint != endpoint {
+			skipped = append(skipped, fmt.Sprintf(
+				"%s (different endpoint %s; render separately)",
+				label, scrubEndpoint(p.Endpoint)))
 			continue
 		}
 		alias := "p_" + p.RootField
@@ -187,7 +311,6 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 			alias = fmt.Sprintf("p_%s_%d", p.RootField, n)
 		}
 		usedAlias[alias] = true
-		arg := p.IDVariables[0]
 		if p.RootField == "nodes" {
 			lines = append(lines, fmt.Sprintf("  %s: %s(%s: [$id]) %s", alias, p.RootField, arg, selection))
 		} else {
@@ -199,6 +322,47 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 	}
 	q := "query B0laMultiPath($id: ID!) {\n" + strings.Join(lines, "\n") + "\n}"
 	return q, skipped, nil
+}
+
+// readArg reports whether a probe may be rendered into
+// the aliased read query, and with which argument name.
+// It re-checks operation and delete naming instead of
+// trusting Kind/StateChanging alone.
+func readArg(p Probe) (string, bool) {
+	op := strings.ToLower(strings.TrimSpace(p.Operation))
+	if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) ||
+		(op != "" && op != "query") || deleteLikeRe.MatchString(p.RootField) ||
+		!fieldNameRe.MatchString(p.RootField) {
+		return "", false
+	}
+	arg := pickArg(p)
+	return arg, arg != ""
+}
+
+// pickArg chooses the argument name to render. The
+// inventory records variable names, not argument names,
+// so the canonical name wins when it was seen (Relay
+// node(id:)/nodes(ids:), direct id:); otherwise the
+// first valid recorded name is the fallback. Invalid
+// names are never rendered and never block a valid one.
+func pickArg(p Probe) string {
+	preferred := "id"
+	if p.RootField == "nodes" {
+		preferred = "ids"
+	}
+	fallback := ""
+	for _, name := range p.IDVariables {
+		if !fieldNameRe.MatchString(name) {
+			continue
+		}
+		if name == preferred {
+			return name
+		}
+		if fallback == "" {
+			fallback = name
+		}
+	}
+	return fallback
 }
 
 // Coverage reports which planned paths have no recorded
@@ -270,7 +434,13 @@ func FilterType(probes []Probe, typeName string) []Probe {
 		}
 		match := fieldNamesType(p.RootField, typeName)
 		for _, t := range p.GlobalIDTypes {
-			if strings.EqualFold(t, typeName) {
+			// Singular/plural spelling of the type counts
+			// either way round (operator: Invoices,
+			// decoded prefix: Invoice).
+			t = strings.TrimSpace(t)
+			if strings.EqualFold(t, typeName) ||
+				strings.EqualFold(t+"s", typeName) ||
+				strings.EqualFold(t, typeName+"s") {
 				match = true
 			}
 		}
@@ -305,8 +475,14 @@ func fieldNamesType(field, typeName string) bool {
 		segments = append(segments, cur)
 	}
 	for _, seg := range segments {
+		// Versioned fields (invoice2) still name the type.
+		seg = strings.TrimRight(seg, "0123456789")
+		if seg == "" {
+			continue
+		}
 		if strings.EqualFold(seg, typeName) ||
-			strings.EqualFold(seg, typeName+"s") {
+			strings.EqualFold(seg, typeName+"s") ||
+			strings.EqualFold(seg+"s", typeName) {
 			return true
 		}
 	}

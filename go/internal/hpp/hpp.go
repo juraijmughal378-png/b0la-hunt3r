@@ -59,19 +59,22 @@
 // edge whitespace on a recorded body are transport
 // dressing and are stripped before parsing. Parameter
 // names are recorded (they are schema) after cleaning
-// padding/control/zero-width characters, and a
-// token-shaped or over-long name is folded to
-// "{redacted}" — a secret used as a name is a value in
-// disguise; parameter values are only compared in memory
-// to tell "different" from "same" and are never recorded,
-// hashed into the entry, or echoed in Detail. Copies are
-// grouped case-insensitively (ID/id is one parameter to
-// case-insensitive layers; the recorded Param is the
-// lexicographically smallest spelling seen, so it does
-// not depend on input order), and method/identity labels
-// are cleaned of padding and control characters before
-// grouping so they cannot split an entry or inject lines
-// into Detail. Across query/JSON, a JSON scalar compares
+// padding/control/format characters and folding
+// lookalike spellings, and a secret-shaped or over-long
+// name is folded to "{redacted}" — a secret used as a
+// name is a value in disguise; parameter values are only
+// compared in memory to tell "different" from "same" and
+// are never recorded, hashed into the entry, or echoed
+// in Detail. Copies are grouped case- and
+// separator-insensitively (ID/id and user_id/userId are
+// one parameter to normalising layers; the recorded
+// Param is the lexicographically smallest spelling
+// seen, so it does not depend on input order), a
+// trailing "[]" groups with the bare name while an
+// all-bracketed shape stays quiet multi-value inventory,
+// and method/identity labels are folded and scrubbed
+// before grouping so they cannot split an entry, leak a
+// credential, or inject lines into Detail. Across query/JSON, a JSON scalar compares
 // by its value spelling (?id=1 with {"id":1} is the same
 // copy); within JSON, type-differing copies ("1" vs 1)
 // still count as different.
@@ -92,12 +95,15 @@
 package hpp
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -135,11 +141,65 @@ var securityParams = map[string]bool{
 	"tenant": true, "role": true, "admin": true,
 	"amount": true, "price": true, "redirect": true,
 	"url": true, "token": true, "owner": true,
+	// 2026-12-19: identity/money/navigation names the
+	// sibling inventories already treat as
+	// security-relevant; duplicated with different
+	// values they are a bypass shape, not inventory.
+	"tenantid": true, "ownerid": true, "isadmin": true,
+	"accesstoken": true, "authtoken": true,
+	"sessionid": true, "session": true, "password": true,
+	"returnurl": true, "callbackurl": true, "next": true,
+	"orgid": true, "organizationid": true,
+	"workspaceid": true, "customerid": true,
+	"account": true, "user": true, "balance": true,
+	"total": true, "discount": true, "permission": true,
+	"permissions": true, "scope": true, "email": true,
+	"username": true, "verified": true, "isverified": true,
+	"csrftoken": true, "csrf": true, "otp": true,
+	"secret": true, "apikey": true, "wallet": true,
+	"credit": true, "superuser": true, "staff": true,
+	"privilege": true, "entitlement": true,
+	"clearance": true, "plan": true, "subscription": true,
+	"callback": true, "returnto": true, "destination": true,
+	"active": true, "approved": true,
 }
 
 func isSecurityParam(name string) bool {
 	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(name))
-	return securityParams[norm]
+	if securityParams[norm] {
+		return true
+	}
+	// Boundary suffixes: any *_id / *Id / *_token /
+	// *_url name carries identity, credential or
+	// navigation weight. The boundary requirement keeps
+	// lookalikes (valid, grid, tokenize, curl) quiet.
+	for _, suffix := range []string{"id", "token", "url"} {
+		if hasBoundarySuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBoundarySuffix reports whether name ends with suffix
+// (case-insensitive) at a separator or camelCase
+// boundary, with something before it.
+func hasBoundarySuffix(name, suffix string) bool {
+	if len(name) <= len(suffix) {
+		return false
+	}
+	tail := name[len(name)-len(suffix):]
+	if !strings.EqualFold(tail, suffix) {
+		return false
+	}
+	before := name[len(name)-len(suffix)-1]
+	if before == '_' || before == '-' || before == '.' {
+		return len(name) > len(suffix)+1
+	}
+	// camelCase: lowercase/digit before a capitalised
+	// suffix (tenantId, callbackUrl, documentID).
+	return (before >= 'a' && before <= 'z' || before >= '0' && before <= '9') &&
+		tail[0] >= 'A' && tail[0] <= 'Z'
 }
 
 // Entry is one parameter-pollution signal for one
@@ -159,28 +219,47 @@ type Entry struct {
 
 // Detail explains the entry in one sentence, value-free.
 func (e Entry) Detail() string {
+	// Scrub through the same display helpers Analyze
+	// uses, so a hand-built entry cannot leak a secret
+	// through Param, Identities or Source either.
+	param := canonicalParam(e.Param)
+	if param == "" {
+		param = "{redacted}"
+	}
+	source := e.Source
+	switch source {
+	case SourceQuery, SourceBody, SourceJSON, SourceQueryBody:
+	default:
+		source = "{redacted}"
+	}
+	identities := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if cleaned := cleanIdentity(id); cleaned != "" {
+			identities = append(identities, cleaned)
+		}
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictSecurityDuplicated:
 		return fmt.Sprintf("security parameter %q arrived up to %d times with different values in the %s and was served 2xx; which copy each layer read is unproven — a live probe must vary the copies; %s",
-			e.Param, e.MaxCopies, e.Source, seen)
+			param, e.MaxCopies, source, seen)
 	case VerdictCrossSource:
 		return fmt.Sprintf("security parameter %q arrived in both query and body with different values (%d copies in total) and was served 2xx; which source wins per layer is unproven — a live probe must vary the copies; %s",
-			e.Param, e.MaxCopies, seen)
+			param, e.MaxCopies, seen)
 	case VerdictDuplicatedMany:
 		return fmt.Sprintf("parameter %q arrived up to %d times with different values in the %s and was served 2xx; %s",
-			e.Param, e.MaxCopies, e.Source, seen)
+			param, e.MaxCopies, source, seen)
 	case VerdictDuplicated:
 		if e.Source == SourceQueryBody {
 			return fmt.Sprintf("parameter %q arrived in both query and body with different values and was served 2xx; %s",
-				e.Param, seen)
+				param, seen)
 		}
 		return fmt.Sprintf("parameter %q arrived up to %d times with different values in the %s and was served 2xx; %s",
-			e.Param, e.MaxCopies, e.Source, seen)
+			param, e.MaxCopies, source, seen)
 	case VerdictRefusedOnly:
 		return fmt.Sprintf("parameter %q arrived with different values in the %s but was only ever refused (4xx), never served; validation appears to reject the duplicate; %s",
-			e.Param, e.Source, seen)
+			param, source, seen)
 	}
 	return seen
 }
@@ -201,12 +280,16 @@ type observation struct {
 	source string
 	copies int
 	cross  bool
+	// bracketOnly: every copy arrived as name[] — an
+	// ordinary multi-value shape, never loud on
+	// security grounds alone.
+	bracketOnly bool
 }
 
 // verdictFor maps an observation to its served verdict
 // and loudness.
 func verdictFor(o observation) (string, bool) {
-	security := isSecurityParam(o.param)
+	security := isSecurityParam(strings.TrimSuffix(o.param, "[]")) && !o.bracketOnly
 	switch {
 	case o.cross && security:
 		return VerdictCrossSource, true
@@ -263,10 +346,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(e.URL)
 		for _, o := range obs {
 			method := cleanMethod(e.Method)
-			sk := shapeKey{method, template, strings.ToLower(o.param), o.source}
+			sk := shapeKey{method, template, groupKey(o.param), o.source}
 			if isServed {
 				verdict, loud := verdictFor(o)
-				k := key{method, template, verdict, strings.ToLower(o.param), o.source}
+				k := key{method, template, verdict, groupKey(o.param), o.source}
 				en, ok := served[k]
 				if !ok {
 					en = &Entry{Template: template, Method: method,
@@ -341,11 +424,15 @@ type paramValues struct {
 	// compared across sources (JSON objects/arrays
 	// cannot; everything else can).
 	comparable map[string]bool
+	// bracketOnly marks groups whose every copy arrived
+	// with a trailing "[]" marker.
+	bracketOnly map[string]bool
 }
 
 func newParamValues() *paramValues {
 	return &paramValues{display: map[string]string{},
-		values: map[string][]string{}, comparable: map[string]bool{}}
+		values: map[string][]string{}, comparable: map[string]bool{},
+		bracketOnly: map[string]bool{}}
 }
 
 func (p *paramValues) add(name, value string, comparable bool) {
@@ -353,13 +440,17 @@ func (p *paramValues) add(name, value string, comparable bool) {
 	if name == "" {
 		return
 	}
-	group := strings.ToLower(name)
+	group := groupKey(name)
 	if _, ok := p.values[group]; !ok {
 		p.order = append(p.order, group)
 		p.display[group] = name
 		p.comparable[group] = true
+		p.bracketOnly[group] = true
 	} else if name < p.display[group] {
 		p.display[group] = name
+	}
+	if !strings.HasSuffix(name, "[]") {
+		p.bracketOnly[group] = false
 	}
 	p.values[group] = append(p.values[group], value)
 	if !comparable {
@@ -374,54 +465,204 @@ func (p *paramValues) duplicates(source string) []observation {
 	for _, group := range p.order {
 		vals := p.values[group]
 		if len(vals) >= 2 && !allEqual(vals) {
-			out = append(out, observation{param: p.display[group], source: source, copies: len(vals)})
+			out = append(out, observation{param: p.display[group], source: source,
+				copies: len(vals), bracketOnly: p.bracketOnly[group]})
 		}
 	}
 	return out
 }
 
+// groupKey is the grouping form of a parameter name:
+// lower-cased with separators removed, so user_id,
+// userId and USER-ID are one parameter to the layers
+// that normalise separators — splitting them would hide
+// the pollution shape.
+func groupKey(name string) string {
+	name = strings.TrimSuffix(name, "[]")
+	return strings.NewReplacer("_", "", "-", "", ".", "").
+		Replace(strings.ToLower(name))
+}
+
 // canonicalParam cleans a parameter name as sent —
-// padding, control and zero-width characters stripped,
-// case and separators preserved — and folds a
-// token-shaped or over-long name to "{redacted}" so a
-// secret used as a name never rides into a report.
+// padding, control, format and lookalike characters
+// folded, case and separators preserved — and folds a
+// secret-shaped or over-long name to "{redacted}" so a
+// secret used as a name never rides into a report. A
+// A trailing "[]" array marker groups with the bare
+// name (id[] and id are the same parameter to
+// array-collapsing layers), but an all-bracketed shape
+// stays quiet inventory: ordinary multi-value clients
+// send id[] twice on purpose. Indexed id[0]/id[1] stay
+// distinct spellings.
 func canonicalParam(name string) string {
-	name = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f ||
-			r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, name)
-	name = strings.TrimSpace(name)
-	if len(name) > 48 || models.IsTokenPathSegment(name) {
+	name = strings.TrimSpace(foldLookalikes(name))
+	if name == "" {
+		return ""
+	}
+	if len(name) > 48 || models.IsTokenPathSegment(name) ||
+		containsSecretShape(name) || credentialPairName(name) {
 		return "{redacted}"
 	}
 	return name
 }
 
-// cleanIdentity normalises an identity label for
-// grouping and display: control characters (including
-// newlines that would inject Detail lines) stripped,
-// padding trimmed. An empty result is not recorded.
-func cleanIdentity(label string) string {
-	return strings.TrimSpace(strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+// credentialPairName reports whether a name is a glued
+// credential assignment (password=<value>,
+// token:<value>) — the value half is a secret in
+// disguise.
+func credentialPairName(name string) bool {
+	for _, sep := range []string{"=", ":"} {
+		if head, _, found := strings.Cut(name, sep); found {
+			switch strings.ToLower(head) {
+			case "password", "passwd", "pwd", "token", "secret",
+				"api_key", "apikey", "auth", "session", "cookie",
+				"authorization", "credential", "access_token":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// secretPrefixes are credential shapes that count as a
+// secret wherever they appear, even glued inside a
+// longer label or name.
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_",
+	"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin", "akia", "asia",
+	"aiza", "gocspx-", "npm_", "pypi-", "shpat_", "dop_v1_",
+}
+
+// containsSecretShape reports whether s carries a
+// credential shape: a known prefix anywhere, an
+// email-shaped field, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '\\' ||
+			r == '|' || r == ',' || r == ';' || r == '='
+	}) {
+		if models.IsTokenPathSegment(field) || isEmailShaped(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".") &&
+		!strings.ContainsAny(s, " \t")
+}
+
+// foldLookalikes folds fullwidth and homoglyph letters
+// to the Latin letter they imitate and drops control,
+// format and bidi characters, so a lookalike spelling
+// aggregates with the plain one instead of splitting an
+// entry or spoofing a report.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
 		return r
-	}, label))
+	}, s)
+}
+
+func isFormatRune(r rune) bool {
+	switch {
+	case r >= 0x200b && r <= 0x200f, r >= 0x202a && r <= 0x202e,
+		r >= 0x2060 && r <= 0x2064, r >= 0x2066 && r <= 0x2069:
+		return true
+	}
+	switch r {
+	case 0x00ad, 0x061c, 0x180e, 0xfeff, 0xfffc:
+		return true
+	}
+	return unicode.Is(unicode.Cf, r)
+}
+
+// homoglyphs folds lookalike letters (Cyrillic and Greek
+// letters that render as Latin ones, plus common
+// accented Latin) to the Latin letter they imitate.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ν': 'v', 'κ': 'k',
+	'ι': 'i', 'ω': 'w', 'χ': 'x', 'Α': 'A', 'Β': 'B', 'Ε': 'E',
+	'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O',
+	'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'è': 'e', 'é': 'e',
+	'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o', 'ù': 'u', 'ú': 'u',
+	'û': 'u', 'ü': 'u', 'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+}
+
+// cleanIdentity normalises an identity label for
+// grouping and display: lookalikes folded, format and
+// control characters dropped, case folded, padding
+// trimmed. A secret- or email-shaped label renders
+// "{redacted}~hash" so distinct labels stay distinct
+// records without printing the value; long labels cap
+// with a hash suffix. An empty result is not recorded.
+func cleanIdentity(label string) string {
+	label = strings.TrimSpace(foldLookalikes(label))
+	if label == "" {
+		return ""
+	}
+	if containsSecretShape(label) {
+		return "{redacted}~" + shortHash(label)
+	}
+	label = strings.ToLower(label)
+	if runes := []rune(label); len(runes) > 128 {
+		return string(runes[:128]) + "~" + shortHash(label)
+	}
+	return label
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
 }
 
 // cleanMethod normalises a method token for grouping:
-// whitespace/control dressing removed, upper-cased.
+// lookalikes folded, whitespace/control dressing
+// removed, upper-cased. A secret-shaped, over-long or
+// non-method-shaped recorded method renders
+// "{redacted}" instead of printing the value.
 func cleanMethod(method string) string {
-	return strings.ToUpper(strings.Map(func(r rune) rune {
+	method = strings.ToUpper(strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method))
+	}, foldLookalikes(method)))
+	if method == "" {
+		return method
+	}
+	if len(method) > 16 || containsSecretShape(method) {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 func allEqual(vals []string) bool {
@@ -472,6 +713,7 @@ func observations(e models.Exchange) []observation {
 			out = append(out, observation{
 				param: param, source: SourceQueryBody,
 				copies: len(all), cross: true,
+				bracketOnly: query.bracketOnly[group] && body.bracketOnly[group],
 			})
 		}
 	}
@@ -525,7 +767,8 @@ func parseBody(e models.Exchange) (*paramValues, string) {
 	if body == "" {
 		return empty, SourceBody
 	}
-	if ct, ok := models.HeaderValue(e.RequestHeaders, "content-type"); ok {
+	if ct, ok := models.HeaderValue(e.RequestHeaders, "content-type"); ok &&
+		strings.TrimSpace(ct) != "" {
 		ct = strings.ToLower(ct)
 		switch {
 		case strings.Contains(ct, "application/x-www-form-urlencoded"):
@@ -926,10 +1169,23 @@ func templateOf(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		seg = foldLookalikes(seg)
 		if seg == "" {
 			continue
 		}
-		if models.IsTokenPathSegment(seg) {
+		// Colon custom-method shape (/orders/42:cancel):
+		// the ID half folds, the action half is route
+		// structure — printing the ID would leak it and
+		// split the template per object.
+		if head, tail, found := strings.Cut(seg, ":"); found &&
+			isIDShaped(head) && tail != "" &&
+			!containsSecretShape(tail) && len(tail) <= 64 {
+			segments = append(segments, "{id}:"+models.FoldPathSegment(tail))
+			continue
+		}
+		if len([]rune(seg)) > 128 {
+			segments = append(segments, "{redacted}")
+		} else if models.IsTokenPathSegment(seg) {
 			segments = append(segments, "{redacted}")
 		} else if isIDShaped(seg) {
 			segments = append(segments, "{id}")

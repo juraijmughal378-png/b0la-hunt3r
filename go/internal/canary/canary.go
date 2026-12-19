@@ -182,11 +182,11 @@ func (r *Registry) Register(c Canary) error {
 	if err := checkLabel("canary source endpoint", c.SourceEndpoint, 8192); err != nil {
 		return err
 	}
-	if u, err := url.Parse(c.SourceEndpoint); err == nil && u.User != nil {
+	if err := checkEndpointCredentials(c.SourceEndpoint); err != nil {
 		// The endpoint is printed in cleanup lists and
 		// reports; embedded credentials must never ride
 		// along. The error names no part of the value.
-		return errors.New("canary source endpoint must not carry userinfo credentials")
+		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -297,10 +297,15 @@ func (r *Registry) Len() int {
 	return len(r.byMarker)
 }
 
-// checkLabel refuses control, format (bidi/zero-width) and
-// line/paragraph-separator characters in a registry label,
-// and bounds its length in bytes.
+// checkLabel refuses control, format (bidi/zero-width),
+// line/paragraph-separator and invisible characters in a
+// registry label, and bounds its length in bytes.
 func checkLabel(what, value string, maxBytes int) error {
+	// Length first: the bound must bite before any scan of an
+	// unbounded value (FindMarkers allocates per marker found).
+	if len(value) > maxBytes {
+		return fmt.Errorf("%s is too long (%d bytes, max %d)", what, len(value), maxBytes)
+	}
 	if !utf8.ValidString(value) {
 		return fmt.Errorf("%s is not valid UTF-8", what)
 	}
@@ -310,28 +315,96 @@ func checkLabel(what, value string, maxBytes int) error {
 		// the label; only the hash may travel.
 		return fmt.Errorf("%s must not contain a raw canary marker", what)
 	}
-	if len(value) > maxBytes {
-		return fmt.Errorf("%s is too long (%d bytes, max %d)", what, len(value), maxBytes)
-	}
 	for _, ch := range value {
 		if unicode.IsControl(ch) || unicode.Is(unicode.Cf, ch) ||
-			unicode.Is(unicode.Zl, ch) || unicode.Is(unicode.Zp, ch) {
-			return fmt.Errorf("%s contains a control or format character", what)
+			unicode.Is(unicode.Zl, ch) || unicode.Is(unicode.Zp, ch) ||
+			invisibleLabelRune(ch) {
+			return fmt.Errorf("%s contains a control, format or invisible character", what)
 		}
 	}
 	return nil
 }
 
-// normalizeOwner folds runs of ordinary whitespace
-// (including NBSP) to one space. Line/paragraph
-// separators are NOT folded: checkLabel refuses them.
+// invisibleLabelRune reports runes that render invisibly or
+// blank without being control/format characters: variation
+// selectors, the combining grapheme joiner, and Hangul/Braille
+// fillers. Left in, each makes a visually identical twin label
+// that is a distinct owner or object in every report.
+func invisibleLabelRune(ch rune) bool {
+	switch ch {
+	case 0x034f, 0x115f, 0x1160, 0x2800, 0x3164, 0xffa0:
+		return true
+	}
+	return (0xfe00 <= ch && ch <= 0xfe0f) || // variation selectors
+		(0xe0100 <= ch && ch <= 0xe01ef) // variation selectors supplement
+}
+
+// sensitiveEndpointParams are query/fragment parameter names
+// whose values are credentials. An endpoint carrying one would
+// print the secret into cleanup lists and reports.
+var sensitiveEndpointParams = map[string]bool{
+	"access_token": true, "refresh_token": true, "id_token": true,
+	"token": true, "auth_token": true, "api_token": true,
+	"api_key": true, "apikey": true, "api-key": true, "x-api-key": true,
+	"key": true, "password": true, "passwd": true, "pwd": true,
+	"secret": true, "client_secret": true, "auth": true,
+	"authorization": true, "session": true, "session_id": true,
+	"sessionid": true, "jsessionid": true, "signature": true,
+	"sig": true, "x-amz-signature": true, "x-goog-signature": true,
+}
+
+// checkEndpointCredentials refuses an endpoint carrying
+// credentials, in userinfo or in a query/fragment/path
+// parameter. It scans the raw string instead of trusting
+// url.Parse: a leading space, a "GET " method prefix or a bad
+// escape makes Parse fail, which used to skip the userinfo
+// check and store the credential. Backslashes are scanned as
+// slashes, as browsers treat them in special-scheme URLs. The
+// errors name no part of the value.
+func checkEndpointCredentials(endpoint string) error {
+	scan := strings.ReplaceAll(endpoint, "\\", "/")
+	for rest := scan; ; {
+		i := strings.Index(rest, "//")
+		if i < 0 {
+			break
+		}
+		authority := rest[i+2:]
+		if j := strings.IndexAny(authority, "/?# \t"); j >= 0 {
+			authority = authority[:j]
+		}
+		if strings.Contains(authority, "@") {
+			return errors.New("canary source endpoint must not carry userinfo credentials")
+		}
+		rest = rest[i+2:]
+	}
+	if strings.Contains(strings.ToLower(scan), ";jsessionid=") {
+		return errors.New("canary source endpoint must not carry credential parameters")
+	}
+	if idx := strings.IndexAny(scan, "?#"); idx >= 0 {
+		params := scan[idx+1:]
+		for _, pair := range strings.FieldsFunc(params, func(r rune) bool {
+			return r == '&' || r == ';' || r == '#' || r == '?'
+		}) {
+			key, _, _ := strings.Cut(pair, "=")
+			if unescaped, err := url.QueryUnescape(key); err == nil {
+				key = unescaped
+			}
+			if sensitiveEndpointParams[strings.ToLower(strings.TrimSpace(key))] {
+				return errors.New("canary source endpoint must not carry credential parameters")
+			}
+		}
+	}
+	return nil
+}
+
+// normalizeOwner folds runs of ordinary whitespace to one
+// space: tab and every Unicode space separator (Zs — NBSP,
+// em/ideographic/narrow spaces, ...), so respelling the gap
+// cannot split one owner into two. Line/paragraph separators
+// are NOT folded: checkLabel refuses them.
 func normalizeOwner(label string) string {
 	label = strings.TrimSpace(label)
 	return strings.Join(strings.FieldsFunc(label, func(r rune) bool {
-		switch r {
-		case ' ', '\t', 0xa0:
-			return true
-		}
-		return false
+		return r == '\t' || unicode.Is(unicode.Zs, r)
 	}), " ")
 }

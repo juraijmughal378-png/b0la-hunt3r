@@ -48,11 +48,16 @@
 package paramtype
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -72,6 +77,9 @@ var operatorSubkeys = map[string]bool{
 	"$lte": true, "$regex": true, "$where": true,
 	"$exists": true, "$in": true, "$nin": true,
 	"$eq": true, "$or": true, "$and": true,
+	"$not": true, "$nor": true, "$elemMatch": true,
+	"$size": true, "$all": true, "$type": true,
+	"$mod": true, "$expr": true, "$text": true,
 }
 
 // Entry is one aggregated paramtype signal.
@@ -85,12 +93,25 @@ type Entry struct {
 	Hits       int
 	Statuses   []int
 	Families   []string
+
+	// origin scopes grouping to one host (2026-12-19):
+	// the same path on two hosts is two parameters, not
+	// one juggling types. Sort tiebreak only; the
+	// displayed template stays path-only.
+	origin string
 }
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
+	scrubbed := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		scrubbed[i] = scrubDisplay(id)
+	}
+	ids := strings.Join(scrubbed, ", ")
 	fams := strings.Join(e.Families, "+")
+	e.Method = scrubDisplay(e.Method)
+	e.Param = scrubDisplay(e.Param)
+	e.Template = scrubTemplate(e.Template)
 	switch e.Verdict {
 	case VerdictOperatorObject:
 		return fmt.Sprintf("%s %s parameter %s carried an operator object (%s) and was served — query-parser operator smuggling shape; %d hit(s), identities %s, statuses %v — signal only: the driver may ignore it; fix if confirmed: reject non-scalar values for scalar parameters and disable bracket-object parsing for auth fields",
@@ -119,6 +140,7 @@ type observation struct {
 	identity string
 	status   int
 	source   string // "query" (query/form) or "json"
+	origin   string
 }
 
 // Analyze inventories type-juggling shapes, loud first,
@@ -129,14 +151,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		method := normalizeMethod(ex.Method)
 		identity := normalizeLabel(ex.IdentityLabel)
+		origin := canonicalOrigin(ex.URL)
 		for _, o := range queryObservations(ex) {
 			o.template, o.method, o.source = template, method, "query"
-			o.identity, o.status = identity, ex.Status
+			o.identity, o.status, o.origin = identity, ex.Status, origin
 			obs = append(obs, o)
 		}
 		for _, o := range jsonObservations(ex) {
 			o.template, o.method, o.source = template, method, "json"
-			o.identity, o.status = identity, ex.Status
+			o.identity, o.status, o.origin = identity, ex.Status, origin
 			obs = append(obs, o)
 		}
 	}
@@ -149,12 +172,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(o observation, verdict string, loud bool) {
-		key := strings.Join([]string{o.method, o.template, o.param, verdict}, "\x00")
+		key := strings.Join([]string{o.method, o.template, o.param, o.origin, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry: Entry{Template: o.template, Method: o.method,
-					Param: o.param, Verdict: verdict, Loud: loud},
+					Param: o.param, Verdict: verdict, Loud: loud,
+					origin: o.origin},
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				families:   map[string]bool{},
@@ -176,7 +200,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	servedByParam := map[string][]observation{}
 	for _, o := range obs {
 		if o.status >= 200 && o.status < 300 {
-			key := strings.Join([]string{o.method, o.template, o.param, o.source}, "\x00")
+			key := strings.Join([]string{o.method, o.template, o.param, o.origin, o.source}, "\x00")
 			servedByParam[key] = append(servedByParam[key], o)
 		}
 	}
@@ -195,7 +219,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(fams) >= 2 {
 			// key carries the source; the quiet-inventory
 			// suppression below is per parameter.
-			multiType[strings.Join(strings.Split(key, "\x00")[:3], "\x00")] = true
+			multiType[strings.Join(strings.Split(key, "\x00")[:4], "\x00")] = true
 			for _, o := range list {
 				if o.family != "operator" {
 					add(o, VerdictMultiType, true)
@@ -205,7 +229,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, o := range obs {
-		key := strings.Join([]string{o.method, o.template, o.param}, "\x00")
+		key := strings.Join([]string{o.method, o.template, o.param, o.origin}, "\x00")
 		served := o.status >= 200 && o.status < 300
 		refused := o.status >= 400 && o.status < 500
 		switch {
@@ -242,6 +266,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Param != out[j].Param {
 			return out[i].Param < out[j].Param
 		}
+		if out[i].origin != out[j].origin {
+			return out[i].origin < out[j].origin
+		}
 		return out[i].Verdict < out[j].Verdict
 	})
 	return out
@@ -259,11 +286,22 @@ func queryObservations(ex models.Exchange) []observation {
 			}
 			base = foldParam(base)
 			if family == "scalar" {
+				// An embedded-JSON value is its own
+				// family sighting; it does not also
+				// count as a plain scalar beside
+				// itself (2026-12-19).
+				plain := false
 				for _, v := range vals {
 					if isEmbeddedJSON(v) {
 						out = append(out, observation{param: base, family: "embedded-json"})
+					} else {
+						plain = true
 					}
 				}
+				if plain {
+					out = append(out, observation{param: base, family: family})
+				}
+				continue
 			}
 			out = append(out, observation{param: base, family: family})
 		}
@@ -271,19 +309,23 @@ func queryObservations(ex models.Exchange) []observation {
 	if u, err := url.Parse(ex.URL); err == nil {
 		// Some stacks (Java servlet containers) also
 		// split pairs on ';', which url.ParseQuery drops.
-		if values, err := url.ParseQuery(strings.ReplaceAll(u.RawQuery, ";", "&")); err == nil {
-			collect(values)
-		}
+		// One malformed pair must not discard the rest:
+		// ParseQuery returns the well-formed pairs
+		// alongside its error (2026-12-19).
+		values, _ := url.ParseQuery(strings.ReplaceAll(u.RawQuery, ";", "&"))
+		collect(values)
 	}
 	formBody := strings.TrimSpace(strings.TrimPrefix(
 		strings.TrimSpace(ex.RequestBody), "\ufeff"))
-	if strings.Contains(ex.RequestBody, "=") &&
+	// A body that parses as JSON (object, array, or a
+	// bare string/number) is not form data, however
+	// form-shaped its contents look.
+	if strings.Contains(formBody, "=") && !json.Valid([]byte(formBody)) &&
 		!strings.HasPrefix(formBody, "{") &&
 		!strings.HasPrefix(formBody, "[") &&
 		!strings.HasPrefix(formBody, "<") {
-		if values, err := url.ParseQuery(strings.ReplaceAll(ex.RequestBody, ";", "&")); err == nil {
-			collect(values)
-		}
+		values, _ := url.ParseQuery(strings.ReplaceAll(formBody, ";", "&"))
+		collect(values)
 	}
 	return out
 }
@@ -413,15 +455,11 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = stripControls(seg)
+		seg = foldLookalikes(seg)
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, displaySegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"
@@ -487,60 +525,283 @@ func isEmbeddedJSON(v string) bool {
 	return json.Unmarshal([]byte(v), &decoded) == nil
 }
 
-// normalizeLabel trims an identity label and drops
-// control and zero-width characters, so padded
-// spellings of one identity aggregate together and a
-// label cannot inject lines into a rendered detail.
+// normalizeLabel folds an identity label so lookalike
+// spellings of one identity aggregate together, and
+// secret/email-shaped or oversized labels never print
+// (2026-12-19; sibling shadow/fieldvis direction).
+// Distinct redacted labels stay distinct via a hash
+// suffix. An invisible-only label is unattributed.
 func normalizeLabel(label string) string {
+	// Controls become field separators (wave 34 pin:
+	// "alice\nFAKE" is alice), format chars strip.
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	label = foldLookalikes(label)
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || utf8.RuneCountInString(label) > 64 {
+		return "{redacted}~" + shortHash(label)
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod folds a recorded method so lookalike
+// spellings aggregate with the plain verb; a credential
+// recorded as a method, or an oversized/non-token
+// method, never prints.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, foldLookalikes(method))
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) || len(method) > 16 ||
+		strings.ContainsFunc(method, func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) {
+		return "{redacted}"
+	}
+	return method
 }
 
 func stripControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, s)
 }
 
-// foldParam renders a parameter name safe to print:
-// controls stripped, ID/token-shaped names folded, and
-// overlong names folded rather than echoed whole.
-func foldParam(name string) string {
-	name = stripControls(name)
-	if isIDShaped(name) {
+// isFormatRune reports whether r is a format/bidi/
+// variation character that must not ride into output or
+// split an aggregation key.
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad, r == 0x034f, r == 0x061c, r == 0x180e,
+		r >= 0x200b && r <= 0x200f, r >= 0x202a && r <= 0x202e,
+		r >= 0x2060 && r <= 0x2064, r >= 0x2066 && r <= 0x206f,
+		r == 0xfeff, r >= 0xfe00 && r <= 0xfe0f,
+		r == 0xe0001, r >= 0xe0020 && r <= 0xe007f:
+		return true
+	}
+	return false
+}
+
+var lookalikes = map[rune]rune{
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
+	'с': 'c', 'х': 'x', 'у': 'y', 'к': 'k', 'і': 'i',
+	'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I',
+	'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'α': 'a', 'ε': 'e',
+	'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x', 'ω': 'w', '。': '.',
+}
+
+// foldLookalikes strips controls/format characters and
+// folds fullwidth and Cyrillic/Greek lookalike letters
+// to the Latin letter they imitate, so a spelling
+// variant cannot split an aggregation key or hide a
+// plain name. Case is preserved.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
+			return -1
+		}
+		if r >= '！' && r <= '～' {
+			return r - 0xFEE0
+		}
+		if folded, ok := lookalikes[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether s carries a
+// credential-shaped or email-shaped field anywhere,
+// glued or separated.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r <= 0x20 || strings.ContainsRune(`/:\|,;=`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+		if at := strings.Index(field, "@"); at > 0 &&
+			strings.Contains(field[at:], ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:3])
+}
+
+// credentialPair renders a name=value / name:value
+// credential pair safe: the value never prints. The
+// second result reports whether s was such a pair.
+func credentialPair(s string) (string, bool) {
+	for _, sep := range []string{"=", ":"} {
+		name, _, found := strings.Cut(s, sep)
+		if !found || name == "" {
+			continue
+		}
+		lowered := strings.ToLower(name)
+		credential := false
+		for _, word := range []string{
+			"password", "passwd", "secret", "token",
+			"apikey", "api_key", "credential", "auth",
+			"session", "cookie", "private",
+		} {
+			if strings.Contains(lowered, word) {
+				credential = true
+				break
+			}
+		}
+		if sep == ":" {
+			switch lowered {
+			case "user", "username", "root", "pwd":
+				credential = true
+			}
+		}
+		if credential {
+			if containsSecretShape(name) ||
+				utf8.RuneCountInString(name) > 64 {
+				return "{redacted}~" + shortHash(s), true
+			}
+			return name + sep + "{redacted}", true
+		}
+	}
+	return s, false
+}
+
+// displaySegment renders one template segment safe:
+// credential pairs and secret shapes fold, oversized
+// segments fold, ID/token shapes fold via models.
+func displaySegment(seg string) string {
+	if pair, ok := credentialPair(seg); ok {
+		return pair
+	}
+	if containsSecretShape(seg) || utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	if isIDShaped(seg) {
 		return "{id}"
 	}
-	if folded := models.FoldPathSegment(name); folded != name {
-		return folded
+	return models.FoldPathSegment(seg)
+}
+
+// scrubDisplay renders a hand-built entry field safe
+// for Detail: format characters stripped, secret
+// shapes redacted.
+func scrubDisplay(s string) string {
+	s = foldLookalikes(s)
+	if pair, ok := credentialPair(s); ok {
+		return pair
 	}
-	if len(name) > 64 {
-		return "{param}"
+	if containsSecretShape(s) {
+		return "{redacted}"
+	}
+	return s
+}
+
+func scrubTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, seg := range parts {
+		if seg != "" {
+			parts[i] = displaySegment(foldLookalikes(seg))
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// canonicalOrigin scopes grouping to one host:
+// scheme/host case, trailing dots, loopback and IP
+// spellings, and numeric/default ports fold. A
+// malformed port gets its own bucket rather than
+// merging with a valid origin. Hostless recordings
+// share the empty origin.
+func canonicalOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.TrimRight(strings.ToLower(foldLookalikes(u.Hostname())), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else if v4 := ip.To4(); v4 != nil {
+			host = v4.String()
+		} else {
+			host = ip.String()
+		}
+	}
+	scheme := strings.ToLower(foldLookalikes(u.Scheme))
+	origin := scheme + "://" + host
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n > 65535 {
+			return origin + ":invalid~" + shortHash(raw)
+		}
+		if !(scheme == "http" && n == 80 || scheme == "https" && n == 443) {
+			origin += ":" + strconv.Itoa(n)
+		}
+	}
+	return origin
+}
+
+// foldParam renders a parameter name safe to print and
+// stable to group by: lookalikes fold, credential
+// pairs and secret/email shapes redact, and folded
+// names carry a hash suffix so distinct names never
+// merge into one bucket (2026-12-19).
+func foldParam(name string) string {
+	name = foldLookalikes(name)
+	if pair, ok := credentialPair(name); ok {
+		return pair
+	}
+	if containsSecretShape(name) {
+		return "{redacted}~" + shortHash(name)
+	}
+	if isIDShaped(name) {
+		return "{id}~" + shortHash(name)
+	}
+	if folded := models.FoldPathSegment(name); folded != name {
+		return folded + "~" + shortHash(name)
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return "{param}~" + shortHash(name)
 	}
 	return name
 }

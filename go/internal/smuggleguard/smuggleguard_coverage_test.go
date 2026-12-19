@@ -93,10 +93,14 @@ func TestCoverageObfuscatedAbsentCaseAndPadding(t *testing.T) {
 	// 2026-12-16: "transfer-encoding:" and
 	// "transfer encoding" moved to the variant list —
 	// double-colon and internal-space spellings are
-	// classic parser-disagreement probes.)
+	// classic parser-disagreement probes. Hardening
+	// 2026-12-19: "x-transfer_encoding" likewise moved
+	// to the variant list — stacking the x- prefix with
+	// the underscore spelling is the same shape, see
+	// TestH19StackedVariantCombosLoud.)
 	for _, name := range []string{
 		"transfer-encodingg", "transfer--encoding",
-		"x-transfer_encoding", "te", "transfer-encoding",
+		"te", "transfer-encoding",
 	} {
 		if got := obfuscatedTEVariants(hdr(name)); len(got) != 0 {
 			t.Fatalf("near-miss %q variants = %v", name, got)
