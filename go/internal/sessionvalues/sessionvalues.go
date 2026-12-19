@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -67,20 +68,60 @@ var nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)
 // not a token to replay into other requests.
 const maxSessionValueLen = 16384
 
+// maxDistinctFields bounds the store: a recording minting
+// unbounded distinct session-field names cannot grow it
+// without limit. Known fields still refresh at the cap.
+const maxDistinctFields = 1024
+
+// maxFieldNameLen bounds a learned field name; a giant
+// name is page content, not a form field.
+const maxFieldNameLen = 256
+
 // learnableValue reports whether an extracted value may
 // be learned: non-empty (an empty placeholder filled by
-// script must never overwrite a real token) and bounded.
+// script must never overwrite a real token), bounded, and
+// free of control/format characters (a real token carries
+// none; CR/LF or bidi bytes would ride into reports and
+// every substituted request).
 func learnableValue(value string) bool {
-	// Whitespace-only placeholders must never overwrite
-	// a real token.
-	return strings.TrimSpace(value) != "" &&
-		len(value) <= maxSessionValueLen
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || len(value) > maxSessionValueLen {
+		return false
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
+
+// nameLookalikes folds letters that imitate ASCII ones
+// (Cyrillic/Greek homoglyphs, accented Latin) to the
+// letter they imitate, so a session field cannot hide
+// behind a swapped code point.
+var nameLookalikes = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'ο': 'o', 'ν': 'v', 'κ': 'k', 'ι': 'i', 'ω': 'w', 'χ': 'x',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'å': 'a',
+	'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e',
+	'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o', 'ø': 'o',
+	'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u',
+	'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
 }
 
 // normaliseName lowercases a field name and strips
 // non-alphanumerics.
 func normaliseName(name string) string {
 	name = strings.Map(func(r rune) rune {
+		if folded, ok := nameLookalikes[r]; ok {
+			return folded
+		}
 		switch {
 		case r >= '０' && r <= '９':
 			return '0' + (r - '０')
@@ -149,9 +190,15 @@ func newFoundSet() *foundSet {
 }
 
 func (f *foundSet) set(normalised, name, value string) {
+	if len(name) > maxFieldNameLen {
+		return
+	}
 	if existing, ok := f.byKey[normalised]; ok {
 		existing.name = name
 		existing.value = value
+		return
+	}
+	if len(f.order) >= maxDistinctFields {
 		return
 	}
 	f.order = append(f.order, normalised)
@@ -202,16 +249,24 @@ func extractFromHTML(body string, found *foundSet) {
 			return
 		}
 		name := tag.attrs["name"]
-		if name == "" && tag.name == "meta" {
-			name = tag.attrs["property"]
+		if tag.name == "meta" && !IsSessionField(name) {
+			// A meta may carry an unrelated name beside a
+			// session property (the csrf-token convention).
+			if prop := tag.attrs["property"]; IsSessionField(prop) {
+				name = prop
+			}
 		}
 		if name == "" || !IsSessionField(name) {
 			return
 		}
-		value, ok := tag.attrs["value"]
-		if !ok {
-			value, ok = tag.attrs["content"]
+		// Attribute roles are strict: an input's value is
+		// its value attribute, a meta's is content. The
+		// other attribute is inert markup, not a token.
+		attr := "value"
+		if tag.name == "meta" {
+			attr = "content"
 		}
+		value, ok := tag.attrs[attr]
 		if ok && learnableValue(value) {
 			found.set(normaliseName(name), name, strings.TrimSpace(value))
 		}
@@ -228,11 +283,13 @@ func extractFromExchange(exchange models.Exchange) []foundValue {
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err == nil {
+		// A JSON body is JSON even when scalar: a string
+		// body containing an <input> tag teaches nothing.
 		switch parsed.(type) {
 		case *jsonx.Object, []any:
 			extractFromJSON(parsed, found, 0)
-			return found.items()
 		}
+		return found.items()
 	}
 	extractFromHTML(body, found)
 	return found.items()
@@ -281,6 +338,9 @@ func (s *SessionValueStore) Observe(exchange models.Exchange) []models.SessionVa
 			SourceEndpoint: source,
 		}
 		if _, ok := s.values[key]; !ok {
+			if len(s.order) >= maxDistinctFields {
+				continue
+			}
 			s.order = append(s.order, key)
 		}
 		s.values[key] = sv
@@ -371,7 +431,20 @@ func (s *SessionValueStore) substituteURL(rawURL string) string {
 // instead of being dropped by a parse/re-encode round
 // trip.
 func (s *SessionValueStore) substitutePairs(raw string) (string, bool) {
-	chunks := strings.Split(raw, "&")
+	// Both "&" and ";" separate pairs (frameworks accept
+	// either); the separator itself is preserved, so
+	// refreshing one pair never swallows the next.
+	chunks := []string{}
+	seps := []string{}
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '&' || raw[i] == ';' {
+			chunks = append(chunks, raw[start:i])
+			seps = append(seps, raw[i:i+1])
+			start = i + 1
+		}
+	}
+	chunks = append(chunks, raw[start:])
 	changed := false
 	for i, chunk := range chunks {
 		eq := strings.Index(chunk, "=")
@@ -401,7 +474,14 @@ func (s *SessionValueStore) substitutePairs(raw string) (string, bool) {
 		}
 		chunks[i] = replacement
 	}
-	return strings.Join(chunks, "&"), changed
+	var out strings.Builder
+	for i, chunk := range chunks {
+		if i > 0 {
+			out.WriteString(seps[i-1])
+		}
+		out.WriteString(chunk)
+	}
+	return out.String(), changed
 }
 
 func (s *SessionValueStore) substituteBody(body string) string {
@@ -411,6 +491,7 @@ func (s *SessionValueStore) substituteBody(body string) string {
 	}
 	parsed, err := jsonx.Parse([]byte(trimmed))
 	if err == nil {
+		// A JSON scalar body is not a form to pair-rewrite.
 		switch parsed.(type) {
 		case *jsonx.Object, []any:
 			refreshed, changed := s.refreshJSON(parsed, 0)
@@ -419,6 +500,7 @@ func (s *SessionValueStore) substituteBody(body string) string {
 			}
 			return jsonx.Dumps(refreshed)
 		}
+		return body
 	}
 	if refreshed, changed := s.substitutePairs(trimmed); changed {
 		return refreshed
@@ -439,6 +521,20 @@ func (s *SessionValueStore) refreshJSON(value any, depth int) (any, bool) {
 			item := v.Values[key]
 			keyNorm := normaliseName(key)
 			if sv, ok := s.values[keyNorm]; ok {
+				// A null/bool/float placeholder is a stale
+				// value like any other; containers recurse.
+				switch item.(type) {
+				case nil, bool:
+					refreshed.Values[key] = sv.Value
+					changed = true
+					continue
+				case json.Number:
+					if _, isScalar := scalarToStr(item); !isScalar {
+						refreshed.Values[key] = sv.Value
+						changed = true
+						continue
+					}
+				}
 				if current, isScalar := scalarToStr(item); isScalar {
 					// A numeric field stays numeric when
 					// the learned value is an integer.
@@ -584,40 +680,139 @@ func isCanonicalInt(s string) bool {
 // userinfo/query/fragment dropped, ID/token-shaped path
 // segments folded.
 func sourceEndpoint(exchange models.Exchange) string {
-	method := strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, exchange.Method)
-	if fields := strings.Fields(method); len(fields) > 0 {
-		method = strings.ToUpper(fields[0])
-	} else {
-		method = "GET"
-	}
+	method := displayMethod(exchange.Method)
 	parsed, err := url.Parse(exchange.URL)
 	if err != nil || parsed.Host == "" {
 		return method + " /"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, seg)
+		seg = stripFormatChars(seg)
+		// Matrix parameters ride after ";": the route is
+		// the part before it, the parameters may carry a
+		// session id and never print.
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		if isIDSegment(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		segments = append(segments, displaySegment(seg))
+	}
+	return method + " " + parsed.Scheme + "://" +
+		displayHost(parsed.Host) +
+		"/" + strings.Join(segments, "/")
+}
+
+// stripFormatChars drops control and format/bidi
+// characters that would spoof a printed report line.
+func stripFormatChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+var secretPrefixes = []string{
+	"sk-", "sk_", "ghp_", "gho_", "github_pat_", "akia", "asia",
+	"xoxb-", "xoxp-", "aiza", "glpat-", "bearer", "basic",
+}
+
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
 		}
 	}
-	return method + " " + parsed.Scheme + "://" + parsed.Host +
-		"/" + strings.Join(segments, "/")
+	return models.IsTokenPathSegment(s)
+}
+
+// displayMethod renders a recorded method only when it is
+// shaped like one; a credential recorded as the method
+// never prints.
+func displayMethod(raw string) string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f
+	})
+	if len(fields) == 0 {
+		return "GET"
+	}
+	method := strings.ToUpper(stripFormatChars(fields[0]))
+	if len(method) > 32 || containsSecretShape(method) {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// displayHost folds secret-shaped host labels (a token
+// subdomain) while ordinary hosts stay readable.
+func displayHost(host string) string {
+	host = stripFormatChars(host)
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		// A port rides on the last label; judge the
+		// label without it.
+		name := label
+		if j := strings.LastIndex(label, ":"); j >= 0 &&
+			!strings.Contains(label, "]") {
+			name = label[:j]
+		}
+		if containsSecretShape(name) {
+			labels[i] = "{redacted}" + label[len(name):]
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// displaySegment folds ID/token segments and
+// credential-shaped glued segments (user:secret,
+// password=secret, email addresses).
+func displaySegment(seg string) string {
+	if isIDSegment(seg) {
+		return "{id}"
+	}
+	if folded := models.FoldPathSegment(seg); folded != seg {
+		return folded
+	}
+	if containsSecretShape(seg) {
+		return "{redacted}"
+	}
+	if strings.Contains(seg, "@") && strings.Contains(seg, ".") {
+		return "{redacted}" // email-shaped
+	}
+	for _, sep := range []string{":", "="} {
+		if i := strings.Index(seg, sep); i > 0 {
+			name, value := seg[:i], seg[i+1:]
+			if credentialName(name) || len(value) >= 8 ||
+				models.IsTokenPathSegment(value) {
+				return "{redacted}"
+			}
+		}
+	}
+	return seg
+}
+
+func credentialName(name string) bool {
+	normalised := normaliseName(name)
+	for _, marker := range []string{
+		"password", "passwd", "pwd", "secret", "token",
+		"session", "auth", "credential", "apikey", "user",
+		"username", "root", "admin",
+	} {
+		if normalised == marker {
+			return true
+		}
+	}
+	return false
 }
 
 func isIDSegment(seg string) bool {

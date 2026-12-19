@@ -3108,3 +3108,45 @@ Live re-proofs after a Juice restart/reseed: write
 BOLA and BFLA CONFIRMED again with hash-identical
 cleanup, DELETE defended again; evidence pack and
 client report verified marker-free.
+
+Daily build 2026-12-19 (Week 3; GraphQL live judging +
+Autorize import): research first (GraphQL global-ID
+BOLA, action-level 41.7% of confirmed disclosures,
+Autorize soft-200 false positives). New
+`internal/gqllab` + CLI 188 `gql-live`: controlled
+loopback GraphQL lab (vulnerable/defended/partial-fix)
+proving direct/node/viewer read BOLA and
+deleteDocument delete BOLA twice via oracle +
+stateverify; defended soft-200 NOT_CONFIRMED. Honestly
+labelled self-built — third-party delete/GraphQL still
+open. `stateverify` snapshot gate now accepts a
+GraphQL query over POST and refuses mutation/
+subscription/batch, duplicate envelope keys,
+CR-comment smuggling, and mutations riding GET URL
+parameters, before traffic; `verify-write
+--read-method/--read-body`, authz-matrix
+`read_method/read_body`, planlint and draft-plan all
+carry the same rule (mutation never a read leg). New
+`internal/autorizeimport` + CLI 189 `autorize-import`:
+Autorize verdict normalisation, indeterminate
+preserved, ambiguous/duplicate/credential-carrying
+exports refused. Hardening waves with failing-first
+tests fixed real bugs in gqlpaths (delete-naming
+rendered as read), benchmanifest (duplicate-key
+ground-truth flip, secret echo, F1), oracle write
+judging (GraphQL null/soft-error false CONFIRMED,
+ConfirmTwice binding), clientreport/matrixreport
+(bucketing, promotion, leakage, escaping), evidence
+(private-value leakage, shell quoting, class mapping)
+and bfla (unrun controls, recorded identity headers).
+
+2026-12-19 continuation: inventory hardening waves
+across ~55 packages (failing-first tests; secret/email
+identity labels, lookalike identity/method splitting,
+template credential pairs, vocabulary gaps; amplify
+fragment-cycle hang capped). Signals roll-up on crAPI
+59/8 -> 60/9 (piileak pinCode flags the real vehicles
+pincode field; pin updated with dated comment).
+Final: 6,330 test functions, 163 fuzz targets, CLI
+189, 202 internal packages, full suite green after
+the pin fix (203 packages), Python 158 passed.

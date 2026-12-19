@@ -167,8 +167,13 @@ Optional 30-second add-on (2026-12-18): `gql-paths`
 on the GraphQL sample (multi-path probe plan, aliased
 read query, planning only) and `bench-manifest` on the
 sample manifest (seal hash + arm scoring; preparation
-only, Autorize not run). Close with the honesty line:
-read BOLA (crAPI), write BOLA and BFLA (Juice Shop)
-are proven live; delete and GraphQL live proof, the
-Autorize benchmark, and the licensing decision are
-still open — see `docs/release-checklist.md`.
+only, Autorize not run). Add-on (2026-12-19):
+`gql-live --mode partial` — direct field fixed,
+`node(id:)` and `deleteDocument` still CONFIRMED in
+the controlled local GraphQL lab. Close with the
+honesty line: read BOLA (crAPI), write BOLA and BFLA
+(Juice Shop) are proven live; GraphQL read+delete are
+proven in the self-built local lab only (not a
+third-party product), and the real Autorize benchmark
+and licensing decision are still open — see
+`docs/release-checklist.md`.

@@ -70,6 +70,8 @@
 package oauth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -106,9 +108,11 @@ var (
 	// scopeRe is a scope-name shape: a word, or a URI-ish
 	// name (https://…/auth/…), never free text.
 	scopeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_:\-./~]{0,127}$`)
-	// urnGrantRe is an extension grant type in URN form
-	// (urn:ietf:params:oauth:grant-type:…).
-	urnGrantRe = regexp.MustCompile(`^urn:[a-z0-9][a-z0-9:._\-]{0,120}$`)
+	// urnGrantRe is an extension grant type in URN form.
+	// Only the IETF grant-type namespace is recorded: an
+	// arbitrary urn:… value could carry a secret into a
+	// report (wave 41).
+	urnGrantRe = regexp.MustCompile(`^urn:ietf:params:oauth:grant-type:[a-z0-9][a-z0-9_\-]{0,63}$`)
 )
 
 // oauthSegments are the path segments that mark an
@@ -175,6 +179,12 @@ type Entry struct {
 	// this is true: another exchange in the group had
 	// none.
 	CodeChallengePresent bool
+	// CodeChallengeMethod is the weakest recognised
+	// code_challenge_method observed on the request
+	// side: "plain" when any exchange used it (the
+	// challenge is then no secret at all), else "s256"
+	// when only S256 was seen, else "".
+	CodeChallengeMethod string
 }
 
 // Detail explains the entry in one sentence. It is
@@ -228,6 +238,12 @@ func (e Entry) flowSummary() string {
 	if e.CodeChallengePresent {
 		parts = append(parts, "code_challenge present")
 	}
+	switch e.CodeChallengeMethod {
+	case "plain":
+		parts = append(parts, "code_challenge_method=plain (weak: the verifier is exposed, require S256)")
+	case "s256":
+		parts = append(parts, "code_challenge_method=S256")
+	}
 	return strings.Join(parts, "; ")
 }
 
@@ -249,6 +265,7 @@ type flowParams struct {
 	redirectCategories map[string]bool
 	redirectPresent    bool
 	codeChallenge      bool
+	challengeMethod    string // weakest recognised: "plain" beats "s256"
 }
 
 func newFlowParams() *flowParams {
@@ -274,12 +291,15 @@ func (p *flowParams) add(name, value string) {
 		}
 	case "granttype":
 		value = strings.ToLower(strings.TrimSpace(value))
-		if grantTypes[value] || urnGrantRe.MatchString(value) {
+		if grantTypes[value] || (urnGrantRe.MatchString(value) && !containsSecretShape(value)) {
 			p.grantTypes[value] = true
 		}
 	case "scope":
 		for _, token := range splitValues(value) {
-			if scopeRe.MatchString(token) {
+			// A token-shaped "scope" is a secret pasted
+			// into the field, not a scope name (wave 41).
+			if scopeRe.MatchString(token) && !models.IsTokenPathSegment(token) &&
+				!containsSecretShape(token) {
 				p.scopes[token] = true
 			}
 		}
@@ -295,11 +315,20 @@ func (p *flowParams) add(name, value string) {
 		if strings.TrimSpace(value) != "" {
 			p.codeChallenge = true
 		}
+	case "codechallengemethod":
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "plain":
+			p.challengeMethod = "plain"
+		case "s256":
+			if p.challengeMethod == "" {
+				p.challengeMethod = "s256"
+			}
+		}
 	}
 }
 
 func normaliseParam(name string) string {
-	lowered := strings.ToLower(name)
+	lowered := strings.ToLower(foldLookalikes(name))
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	lowered = strings.ReplaceAll(lowered, ".", "")
@@ -320,7 +349,10 @@ func splitValues(value string) []string {
 func paramsOf(parsed *url.URL, ex models.Exchange) *flowParams {
 	params := newFlowParams()
 	query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
-	if values, err := url.ParseQuery(query); err == nil {
+	// ParseQuery returns the well-formed pairs even when
+	// one pair is malformed; discarding them all would
+	// let a junk neighbour hide the flow (2026-12-19).
+	if values, _ := url.ParseQuery(query); values != nil {
 		for name, list := range values {
 			for _, value := range list {
 				params.add(name, value)
@@ -332,8 +364,10 @@ func paramsOf(parsed *url.URL, ex models.Exchange) *flowParams {
 	// nothing about the request; judge PKCE on the
 	// request side only.
 	challenge := params.codeChallenge
+	method := params.challengeMethod
 	addBodyParams(params, ex.ResponseBody)
 	params.codeChallenge = challenge
+	params.challengeMethod = method
 	return params
 }
 
@@ -342,8 +376,17 @@ func paramsOf(parsed *url.URL, ex models.Exchange) *flowParams {
 // depth) so nested flow objects count; string and
 // string-array values are read, and a non-empty
 // code_challenge of any shape marks presence.
+// maxBodyBytes caps flow-parameter parsing of one
+// recorded body (codebase scan convention); a larger
+// body is not parsed at all rather than unmarshalled
+// whole per exchange.
+const maxBodyBytes = 1 << 20
+
 func addBodyParams(params *flowParams, body string) {
-	trimmed := strings.TrimSpace(body)
+	if len(body) > maxBodyBytes {
+		return
+	}
+	trimmed := strings.TrimPrefix(strings.TrimSpace(body), "\ufeff")
 	if trimmed == "" {
 		return
 	}
@@ -361,7 +404,7 @@ func addBodyParams(params *flowParams, body string) {
 			case map[string]any:
 				for key, item := range v {
 					switch normaliseParam(key) {
-					case "responsetype", "granttype", "scope", "redirecturi", "postlogoutredirecturi", "redirecturl", "codechallenge":
+					case "responsetype", "granttype", "scope", "redirecturi", "postlogoutredirecturi", "redirecturl", "codechallenge", "codechallengemethod":
 						addJSONValue(params, key, item)
 					}
 					walk(item, depth-1)
@@ -375,7 +418,7 @@ func addBodyParams(params *flowParams, body string) {
 		walk(decoded, 6)
 		return
 	}
-	if values, err := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); err == nil {
+	if values, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); values != nil {
 		for name, list := range values {
 			for _, value := range list {
 				params.add(name, value)
@@ -395,7 +438,9 @@ func addJSONValue(params *flowParams, name string, value any) {
 			}
 		}
 	default:
-		// 0 / {} / false are not a challenge.
+		// 0 / {} / false are not a challenge, and neither
+		// is a numeric value: a PKCE challenge is a string.
+		// (Pinned by TestAddJSONValueNonStringCodeChallenge.)
 	}
 }
 
@@ -419,13 +464,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok || strings.TrimSpace(ex.Method) == "" {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		method := cleanMethod(ex.Method)
+		if method == "" {
+			// A method that sanitises to nothing ("123",
+			// "!!!") must not mint a blank-method entry
+			// (wave 41).
+			continue
+		}
 		endpoint := endpointTemplate(parsed)
 		key := method + "\x00" + endpoint
 		agg, ok := groups[key]
@@ -439,7 +484,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = agg
 		}
 		agg.entry.Hits++
-		if label := strings.TrimSpace(ex.IdentityLabel); label != "" {
+		if label := cleanIdentity(ex.IdentityLabel); label != "" {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
@@ -459,6 +504,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		agg.params.redirectPresent = agg.params.redirectPresent || params.redirectPresent
 		agg.params.codeChallenge = agg.params.codeChallenge || params.codeChallenge
+		if params.challengeMethod == "plain" ||
+			(params.challengeMethod == "s256" && agg.params.challengeMethod == "") {
+			agg.params.challengeMethod = params.challengeMethod
+		}
 
 		served2xx := ex.Status >= 200 && ex.Status < 300
 		served3xx := ex.Status == 301 || ex.Status == 302 || ex.Status == 303 || ex.Status == 307 || ex.Status == 308
@@ -486,6 +535,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		entry.RedirectCategories = sortedKeys(agg.params.redirectCategories)
 		entry.RedirectURIPresent = agg.params.redirectPresent
 		entry.CodeChallengePresent = agg.params.codeChallenge
+		entry.CodeChallengeMethod = agg.params.challengeMethod
 		switch {
 		case agg.implicit:
 			entry.Verdict = VerdictImplicitFlowServed
@@ -534,7 +584,18 @@ func rank(verdict string) int {
 // malformed URLs, ordinary REST traffic and static assets
 // under an oauth mount are ignored.
 func parseOAuthExchange(ex models.Exchange) (*url.URL, bool) {
-	parsed, err := url.Parse(ex.URL)
+	// A browser treats backslash as a path separator in
+	// an http(s) URL, authority included; url.Parse
+	// rejects or misreads that spelling, so normalise
+	// the head (before any query/fragment, where a
+	// backslash is data) first (2026-12-19).
+	raw := ex.URL
+	head, tail := raw, ""
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		head, tail = raw[:i], raw[i:]
+	}
+	raw = strings.ReplaceAll(head, "\\", "/") + tail
+	parsed, err := url.Parse(raw)
 	if err != nil {
 		return nil, false
 	}
@@ -553,7 +614,9 @@ func parseOAuthExchange(ex models.Exchange) (*url.URL, bool) {
 // an OAuth/OIDC endpoint marker. A trailing static-asset
 // segment (the consent-page logo) does not count.
 func pathSuggestsOAuth(path string) bool {
-	segments := strings.Split(path, "/")
+	segments := strings.FieldsFunc(path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
 	last := ""
 	for _, seg := range segments {
 		if seg != "" {
@@ -565,6 +628,9 @@ func pathSuggestsOAuth(path string) bool {
 	}
 	for _, seg := range segments {
 		seg = strings.ToLower(seg)
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i] // matrix parameter: oauth;jsessionid=…
+		}
 		if dot := strings.LastIndex(seg, "."); dot > 0 {
 			seg = seg[:dot] // token.json, authorize.php, …
 		}
@@ -588,7 +654,9 @@ func pathSuggestsOAuth(path string) bool {
 // recorded URL renders as its path template alone.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -601,6 +669,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = stripControl(seg)
 		if seg == "" {
 			continue
 		}
@@ -616,22 +685,224 @@ func endpointTemplate(parsed *url.URL) string {
 	switch {
 	case parsed.Host != "" && parsed.Scheme != "":
 		return strings.ToLower(parsed.Scheme) + "://" +
-			normaliseHost(parsed.Host) + path
+			normaliseHost(parsed.Scheme, parsed.Host) + path
 	case parsed.Host != "":
-		return "//" + normaliseHost(parsed.Host) + path
+		return "//" + normaliseHost(parsed.Scheme, parsed.Host) + path
 	default:
 		return path
 	}
 }
 
-func normaliseHost(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		if port := host[i+1:]; port == "80" || port == "443" {
-			host = host[:i]
+// normaliseHost lowercases the host, folds unicode-dot
+// and fullwidth spellings, redacts token-shaped labels
+// (a secret riding in a subdomain must not print,
+// 2026-12-19), drops a trailing dot and canonicalises
+// the port numerically, dropping it only when it is the
+// scheme's default (wave 41; leading-zero spellings
+// group with the plain port).
+func normaliseHost(scheme, host string) string {
+	host = foldUnicodeDots(foldLookalikes(strings.TrimSpace(host)))
+	port := ""
+	if strings.HasPrefix(host, "[") {
+		if end := strings.Index(host, "]"); end >= 0 && end+1 < len(host) && host[end+1] == ':' {
+			port, host = host[end+2:], host[:end+1]
+		}
+	} else if i := strings.LastIndex(host, ":"); i >= 0 {
+		port, host = host[i+1:], host[:i]
+	}
+	host = strings.TrimSuffix(host, ".")
+	if !strings.HasPrefix(host, "[") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) ||
+				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
+				labels[i] = "{redacted}"
+			} else {
+				labels[i] = strings.ToLower(label)
+			}
+		}
+		host = strings.Join(labels, ".")
+	} else {
+		host = strings.ToLower(host)
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			if (strings.EqualFold(scheme, "http") && n == 80) ||
+				(strings.EqualFold(scheme, "https") && n == 443) {
+				return host
+			}
+			port = strconv.Itoa(n)
+		}
+		return host + ":" + port
+	}
+	return host
+}
+
+// foldUnicodeDots maps the ideographic and fullwidth
+// full stops a browser treats as host label separators
+// to the ASCII dot.
+func foldUnicodeDots(s string) string {
+	return strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(s)
+}
+
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// isFormatRune reports Unicode format/bidi characters
+// that render invisibly and only serve spoofing or
+// label-splitting in a report.
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad, r == 0x061c, r == 0x180e, r == 0xfeff:
+		return true
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2060 && r <= 0x2064:
+		return true
+	case r >= 0x2066 && r <= 0x206f:
+		return true
+	}
+	return false
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/
+// Greek homoglyph letters to the Latin letter they
+// imitate and drops format characters, so one identity,
+// method or parameter name cannot split into twins by
+// spelling (2026-12-19, shadow/exposure precedent).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case isFormatRune(r):
+			return -1
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ο': 'o', 'ρ': 'p',
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (shadow precedent).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s: known prefixes count glued
+// after other text, AKIA/ASIA/AIza key IDs count at key
+// length, and each separator-delimited field is judged
+// token-shaped on its own.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isAlnumByte(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || strings.ContainsRune(`/:\\|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumByte(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') ||
+		('0' <= b && b <= '9')
+}
+
+// redactedLabel renders a secret-shaped or oversized
+// label as {redacted} plus a short hash, so distinct
+// labels stay distinct records without printing.
+func redactedLabel(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "{redacted}~" + hex.EncodeToString(sum[:4])
+}
+
+// cleanMethod normalises a recorded method for grouping
+// and display: fullwidth folds, a secret-shaped or
+// oversized method redacts whole (sanitising alone left
+// most of a glued credential readable), digits stay so
+// GET2 is not GET, and a method with no letter at all
+// ("123", "!!!") mints no entry.
+func cleanMethod(raw string) string {
+	folded := strings.TrimSpace(foldLookalikes(raw))
+	if containsSecretShape(folded) {
+		return "{redacted}"
+	}
+	method := strings.Map(func(r rune) rune {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return -1
+	}, strings.ToUpper(folded))
+	if !strings.ContainsAny(method, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+		return ""
+	}
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	return method
+}
+
+// cleanIdentity normalises an identity label for
+// grouping and display (wave 41): lookalike spellings
+// fold to one identity, and a secret-shaped or oversized
+// label redacts to a hashed placeholder instead of
+// printing (2026-12-19).
+func cleanIdentity(label string) string {
+	cleaned := strings.TrimSpace(stripControl(foldLookalikes(label)))
+	if cleaned == "" {
+		return ""
+	}
+	if containsSecretShape(cleaned) || len([]rune(cleaned)) > 128 {
+		return redactedLabel(cleaned)
+	}
+	return cleaned
 }
 
 func shortIDSegment(seg string) bool {
@@ -661,6 +932,25 @@ func shortIDSegment(seg string) bool {
 // backslash spellings (//host, /\host, \\host) are read
 // for their host, as a browser would.
 func redirectCategory(value string) string {
+	category := redirectCategoryOnce(value)
+	// Percent-encoded host spellings (http://%31%32%37…)
+	// and double-encoded authorities (%252f%252f127…)
+	// yield no host on the first pass; a server decoding
+	// again lands on the decoded host (wave 41). Only an
+	// empty first verdict is retried, so a value that
+	// already named a host keeps its meaning.
+	for i := 0; i < 3 && category == "" && strings.Contains(value, "%"); i++ {
+		decoded, err := url.PathUnescape(value)
+		if err != nil || decoded == value {
+			break
+		}
+		value = decoded
+		category = redirectCategoryOnce(value)
+	}
+	return category
+}
+
+func redirectCategoryOnce(value string) string {
 	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
 	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
 	trimmed = strings.TrimSpace(trimmed)
@@ -683,6 +973,14 @@ func redirectCategory(value string) string {
 		if err != nil || parsed.Host == "" {
 			return ""
 		}
+		// A custom-scheme app redirect
+		// (com.example.app://oauth/cb) records presence
+		// only: its authority is an app route, not a web
+		// host (wave 41).
+		if scheme := strings.ToLower(parsed.Scheme); scheme != "" &&
+			scheme != "http" && scheme != "https" {
+			return ""
+		}
 		host = parsed.Hostname()
 	}
 	return hostCategory(host)
@@ -692,11 +990,15 @@ func redirectCategory(value string) string {
 // spelled without a scheme (host[:port][/path], possibly
 // with userinfo).
 func hostOfAuthority(authority string) string {
+	// The authority ends at the first path separator,
+	// backslash included: in https://evil.example\@127.0.0.1
+	// a browser navigates to evil.example and the @-tail
+	// is path, not userinfo (2026-12-19).
+	if cut := strings.IndexAny(authority, "/\\?#"); cut >= 0 {
+		authority = authority[:cut]
+	}
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
-		// Only userinfo before the first path separator.
-		if slash := strings.IndexAny(authority, "/\\?#"); slash < 0 || at < slash {
-			authority = authority[at+1:]
-		}
+		authority = authority[at+1:]
 	}
 	if parsed, err := url.Parse("//" + authority); err == nil {
 		return parsed.Hostname()
@@ -712,6 +1014,7 @@ func hostOfAuthority(authority string) string {
 // recording proves: a public name resolving to a private
 // address still categorises external.
 func hostCategory(host string) string {
+	host = foldUnicodeDots(foldLookalikes(host))
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
 		return ""
@@ -719,17 +1022,27 @@ func hostCategory(host string) string {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return RedirectLoopback
 	}
-	if isAtonLoopback(host) {
-		return RedirectLoopback
+	ip := net.ParseIP(host)
+	if ip == nil {
+		// inet_aton spellings (0300.0250.0.1, 192.168.1,
+		// 0xC0.0xA8.0.1, integer forms) name the same
+		// address as the dotted quad (wave 41).
+		if aton, ok := parseAtonIP(host); ok {
+			ip = aton
+		}
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip != nil {
 		switch {
 		case ip.IsLoopback():
 			return RedirectLoopback
 		case ip.IsPrivate(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(),
-			ip.IsUnspecified():
+			ip.IsUnspecified(), ip.IsMulticast():
 			return RedirectPrivate
 		default:
+			if ip4 := ip.To4(); ip4 != nil &&
+				(ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127)) {
+				return RedirectPrivate
+			}
 			return RedirectExternal
 		}
 	}
@@ -762,37 +1075,67 @@ func sortedStatuses(set map[int]bool) []int {
 	return out
 }
 
-// isAtonLoopback recognises inet_aton loopback spellings:
-// 127.1, 0177.0.0.1, 2130706433, 0x7f000001.
-func isAtonLoopback(host string) bool {
-	parsePart := func(s string) (uint64, bool) {
-		base := 10
-		if strings.HasPrefix(s, "0x") {
-			base, s = 16, s[2:]
-		} else if len(s) > 1 && s[0] == '0' {
-			base = 8
-		}
-		if s == "" {
-			return 0, false
-		}
-		n, err := strconv.ParseUint(s, base, 64)
-		return n, err == nil
-	}
+// parseAtonIP decodes inet_aton-style IPv4 spellings the
+// standard parser rejects: 1-4 dot-separated parts in
+// decimal, octal (leading 0) or hex (0x), the last part
+// filling the remaining bytes — 2130706433, 0x7f000001,
+// 0177.0.0.1, 0300.0250.0.1 and 192.168.1 all name an
+// address (wave 41). A single small integer is not an
+// address spelling and is rejected.
+func parseAtonIP(host string) (net.IP, bool) {
 	parts := strings.Split(host, ".")
-	if len(parts) == 1 {
-		n, ok := parsePart(parts[0])
-		return ok && n>>24 == 127
-	}
 	if len(parts) > 4 {
-		return false
+		return nil, false
 	}
-	nums := make([]uint64, len(parts))
+	values := make([]uint64, len(parts))
 	for i, part := range parts {
-		n, ok := parsePart(part)
+		value, ok := parseAtonPart(part)
 		if !ok {
-			return false
+			return nil, false
 		}
-		nums[i] = n
+		values[i] = value
 	}
-	return nums[0] == 127
+	if len(parts) == 1 && values[0] < 1<<24 {
+		return nil, false
+	}
+	for _, value := range values[:len(values)-1] {
+		if value > 255 {
+			return nil, false
+		}
+	}
+	last := values[len(values)-1]
+	remaining := 4 - (len(values) - 1)
+	if last >= uint64(1)<<(8*remaining) {
+		return nil, false
+	}
+	bytes := []byte{}
+	for _, value := range values[:len(values)-1] {
+		bytes = append(bytes, byte(value))
+	}
+	for shift := remaining - 1; shift >= 0; shift-- {
+		bytes = append(bytes, byte(last>>(8*shift)))
+	}
+	return net.IPv4(bytes[0], bytes[1], bytes[2], bytes[3]), true
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(digits, base, 32)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
 }

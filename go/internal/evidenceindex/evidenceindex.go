@@ -32,10 +32,12 @@
 // full-field tie-breaking, problems sorted and
 // deduplicated). The index must never become the leak:
 // raw canary markers — including uppercase, separator,
-// percent-encoded, HTML-entity, base64 and hex spellings —
+// fullwidth, percent-encoded, HTML-entity, base64 and hex
+// spellings (chunked and 0x-prefixed included) —
 // and ordinary secrets/tokens (bearer/basic credentials,
 // credential assignments, URL userinfo and sensitive
-// query parameters, JWTs, known token shapes) are
+// query parameters, JWTs, known token shapes, PEM
+// private-key blocks) are
 // redacted from every stored field, problem, rendered
 // cell and Scan error. A summary field that needed such
 // redaction also marks its entry invalid. Fields,
@@ -436,6 +438,11 @@ func cleanField(s string, maxBytes int, trim, collapse bool) (string, bool) {
 	s = unescapeLiteralEscapes(s)
 	s = strings.Map(func(r rune) rune {
 		switch {
+		case '！' <= r && r <= '～':
+			// Fullwidth ASCII folds to ASCII, so a
+			// fullwidth-spelled marker or secret is
+			// seen by the redactor like any other.
+			return r - '！' + '!'
 		case unicode.IsSpace(r):
 			return ' '
 		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
@@ -525,9 +532,8 @@ var (
 	// Raw marker in any case, with separator variants
 	// between the prefix parts and inside the hex body.
 	markerRe = regexp.MustCompile(
-		`(?i)b0la[-_ ]canary[-_ ](?:[0-9a-f][-_ .]?){31}[0-9a-f]`)
-	percentMarkerRe = regexp.MustCompile(percentMarkerPattern())
-	entityMarkerRe  = regexp.MustCompile(entityMarkerPattern())
+		`(?i)b0la[-_ .:/]+canary[-_ .:/]+(?:[0-9a-f][-_ .:/]?){31}[0-9a-f]`)
+	encodedMarkerRe = regexp.MustCompile(encodedMarkerPattern())
 
 	cookieRe = regexp.MustCompile(
 		`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s;]+(?:\s*;\s*[^\s;=]+=[^;\s]*)*`)
@@ -560,9 +566,22 @@ var (
 			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
 			`AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
 			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,})\b`)
+	// A PEM private-key block: header, any header lines
+	// and base64 body lines, and the END line. Redacting
+	// only the header would leave the key body readable.
 	pemRe = regexp.MustCompile(
-		`-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s*[A-Za-z0-9+/=]{20,})?`)
+		`-----BEGIN [A-Z ]*PRIVATE KEY-----` +
+			`(?:(?:\s+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z][A-Za-z-]*:\s*[^\s]+))+` +
+			`(?:\s+[A-Za-z0-9+/=]{4,})?` +
+			`(?:\s+-----END [A-Z ]*PRIVATE KEY-----)?` +
+			`|\s+-----END [A-Z ]*PRIVATE KEY-----)?`)
 	tokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]{40,}`)
+	// Separator-chunked encodings of a whole marker:
+	// hex bytes (62:30:6c:… / 62 30 6c …) and base64 in
+	// space-separated groups. Candidates are only
+	// redacted when they actually decode to a marker.
+	hexBytesRe   = regexp.MustCompile(`\b(?:[0-9a-fA-F]{2}[-: ]){43,}[0-9a-fA-F]{2}\b`)
+	chunkedB64Re = regexp.MustCompile(`(?:[A-Za-z0-9+/=_-]{4} ){10,}[A-Za-z0-9+/=_-]{2,}`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling
@@ -575,36 +594,42 @@ var (
 		`(?:%[0-9a-fA-F]{2}){4,}$|(?:&#\d+;){4,}$`)
 )
 
-// percentMarkerPattern matches the marker with any
-// characters percent-encoded (singly or doubly), e.g.
-// b0la%2dcanary%2d… or fully encoded %62%30%6c….
-func percentMarkerPattern() string {
+// encodedMarkerPattern matches the marker with any
+// characters percent-encoded (singly, doubly or triply)
+// and/or written as HTML numeric entities (with or
+// without the semicolon, singly or doubly &-escaped),
+// mixed freely: b0la%2dcanary-&#48;…, %62%30%6c…,
+// &#98;&#48;&#108;…, &amp;#98;….
+func encodedMarkerPattern() string {
 	var b strings.Builder
 	b.WriteString("(?i)")
-	for _, c := range canary.MarkerPrefix {
-		fmt.Fprintf(&b, "(?:%s|%%%02x|%%25%02x)",
-			regexp.QuoteMeta(string(c)), c, c)
+	percentAll := func(s string) string {
+		var out strings.Builder
+		for i := 0; i < len(s); i++ {
+			fmt.Fprintf(&out, "%%%02x", s[i])
+		}
+		return out.String()
 	}
-	// One hex character, literal or percent-encoded
-	// ('0'-'9' = %30-%39, 'A'-'F' = %41-%46,
-	// 'a'-'f' = %61-%66), singly or doubly.
-	b.WriteString(`(?:[0-9a-f]|%3[0-9]|%[46][1-6]|%253[0-9]|%25[46][1-6]){32}`)
-	return b.String()
-}
-
-// entityMarkerPattern matches the marker with any
-// characters written as HTML numeric entities, e.g.
-// &#98;&#48;&#108;… or &#x62;&#x30;….
-func entityMarkerPattern() string {
-	var b strings.Builder
-	b.WriteString("(?i)")
 	for _, c := range canary.MarkerPrefix {
-		fmt.Fprintf(&b, "(?:%s|&#0*%d;|&#[xX]0*%x;)",
-			regexp.QuoteMeta(string(c)), c, c)
+		// Selective re-encoding (%62 -> %2562 -> %252562)
+		// and full-byte re-encoding (%62 -> %25%36%32 ->
+		// %25%32%35%25%33%36%25%33%32) both occur.
+		single := fmt.Sprintf("%%%02x", c)
+		fmt.Fprintf(&b, "(?:%s|%s|%%25%02x|%%2525%02x|%s|%s|"+
+			"&(?:amp;){0,2}#0*%d;?|&(?:amp;){0,2}#[xX]0*%x;?)",
+			regexp.QuoteMeta(string(c)), single, c, c,
+			percentAll(single), percentAll(percentAll(single)), c, c)
 	}
-	b.WriteString(`(?:[0-9a-f]|` +
-		`&#0*(?:4[8-9]|5[0-7]|6[5-9]|70|9[7-9]|10[0-2]);|` +
-		`&#[xX]0*(?:3[0-9]|4[1-6]|6[1-6]);){32}`)
+	// One hex character, literal or encoded as above
+	// ('0'-'9' = %30-%39 / &#48;-&#57;, 'A'-'F' =
+	// %41-%46 / &#65;-&#70;, 'a'-'f' = %61-%66 /
+	// &#97;-&#102;).
+	b.WriteString(`(?:[0-9a-f]` +
+		`|%3[0-9]|%[46][1-6]|%253[0-9]|%25[46][1-6]` +
+		`|%25253[0-9]|%2525[46][1-6]` +
+		`|%25%3[346]%3[0-9]|%25%32%35%25%33%3[346]%25%33%3[0-9]` +
+		`|&(?:amp;){0,2}#0*(?:4[8-9]|5[0-7]|6[5-9]|70|9[7-9]|10[0-2]);?` +
+		`|&(?:amp;){0,2}#[xX]0*(?:3[0-9]|4[1-6]|6[1-6]);?){32}`)
 	return b.String()
 }
 
@@ -657,12 +682,22 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		}
 		return markerHashForm(canary.MarkerPrefix + hexPart.String())
 	})
-	s = percentMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+	s = encodedMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+		// Peel mixed percent/entity layers; a match that
+		// does not decode to a valid marker still fails
+		// closed rather than travelling as-is.
 		decoded := m
-		for i := 0; i < 2 && strings.Contains(decoded, "%"); i++ {
-			next, err := url.PathUnescape(decoded)
-			if err != nil {
-				return "[redacted]"
+		for i := 0; i < 4; i++ {
+			next := html.UnescapeString(decoded)
+			if strings.Contains(next, "%") {
+				unescaped, err := url.PathUnescape(next)
+				if err != nil {
+					return "[redacted]"
+				}
+				next = unescaped
+			}
+			if next == decoded {
+				break
 			}
 			decoded = next
 		}
@@ -671,12 +706,19 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		}
 		return "[redacted]"
 	})
-	s = entityMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
-		decoded := html.UnescapeString(m)
-		if canary.Valid(strings.ToLower(decoded)) {
-			return markerHashForm(decoded)
+	s = hexBytesRe.ReplaceAllStringFunc(s, func(m string) string {
+		joined := strings.NewReplacer("-", "", ":", "", " ", "").Replace(m)
+		if redacted := redactEncodedToken(joined); redacted != joined {
+			return redacted
 		}
-		return "[redacted]"
+		return m
+	})
+	s = chunkedB64Re.ReplaceAllStringFunc(s, func(m string) string {
+		joined := strings.ReplaceAll(m, " ", "")
+		if redacted := redactEncodedToken(joined); redacted != joined {
+			return redacted
+		}
+		return m
 	})
 	s = tokenRe.ReplaceAllStringFunc(s, redactEncodedToken)
 
@@ -694,7 +736,13 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 // Ordinary long tokens — hashes, identifiers — decode to
 // no marker and pass through untouched.
 func redactEncodedToken(token string) string {
-	if decoded, ok := decodeHexToken(token); ok {
+	// A 0x-prefixed hex encoding is still a hex encoding.
+	hexToken := token
+	if len(hexToken) > 2 && hexToken[0] == '0' &&
+		(hexToken[1] == 'x' || hexToken[1] == 'X') {
+		hexToken = hexToken[2:]
+	}
+	if decoded, ok := decodeHexToken(hexToken); ok {
 		if m := markerRe.FindString(decoded); m != "" {
 			return markerHashForm(m)
 		}
@@ -757,6 +805,28 @@ func Markdown(entries []Entry) string {
 	rows := make([]Entry, len(entries))
 	copy(rows, entries)
 	for i := range rows {
+		// Fail closed for manually built entries too: a
+		// summary field carrying a raw marker or secret
+		// (redacted at render time), or a marker_sha256
+		// that is not a hash, cannot count as valid just
+		// because Valid was set. Entries from Scan are
+		// already redacted/invalid, so this adds nothing
+		// for them.
+		for _, field := range []string{
+			rows[i].Title, rows[i].Severity, rows[i].OWASP,
+			rows[i].CWE, rows[i].Owner, rows[i].AccessedAs,
+			rows[i].Verdict, rows[i].Rule,
+		} {
+			if _, secret := cleanField(field, maxFieldBytes, true, false); secret {
+				rows[i].Problems = append(rows[i].Problems,
+					"entry contained a raw canary marker or secret; redacted in index")
+				break
+			}
+		}
+		if rows[i].MarkerSHA256 != "" && !isHash(rows[i].MarkerSHA256) {
+			rows[i].Problems = append(rows[i].Problems,
+				"marker_sha256 is not a SHA-256 hash")
+		}
 		rows[i].Problems = normaliseProblems(rows[i].Problems)
 		if len(rows[i].Problems) > 0 {
 			rows[i].Valid = false

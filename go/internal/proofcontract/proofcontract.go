@@ -147,6 +147,10 @@ type Result struct {
 
 var (
 	hashRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	owaspRe    = regexp.MustCompile(`^(API([1-9]|10):(2019|2023)|A(0[1-9]|10):(2017|2021))(\s.*)?$`)
+	cweRe      = regexp.MustCompile(`^CWE-[1-9][0-9]{0,4}(\s.*)?$`)
+	markerRe   = regexp.MustCompile(`(?i)b0la-canary-[0-9a-f]{32}`)
+	quotedRe   = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
 	severities = map[string]bool{
 		"critical": true, "high": true, "medium": true,
 		"low": true, "info": true,
@@ -303,7 +307,128 @@ func redactMarkers(s string) string {
 	for _, m := range canary.FindMarkers(s) {
 		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
 	}
+	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
+		return "canary-sha256:" + canary.Hash(strings.ToLower(m))
+	})
+	if containsRawMarker(s) {
+		// Percent-encoded marker inside a quoted value:
+		// scrub the quoted segments rather than echo a
+		// trivially decodable secret.
+		s = quotedRe.ReplaceAllString(s, `"[redacted]"`)
+	}
 	return s
+}
+
+// containsRawMarker reports whether s carries a raw canary
+// marker under the trivial transforms a leak can wear:
+// case changes and (repeated) percent-encoding. The marker
+// is the secret however it is spelled.
+func containsRawMarker(s string) bool {
+	cur := s
+	for i := 0; i < 4; i++ {
+		if len(canary.FindMarkers(strings.ToLower(cur))) > 0 {
+			return true
+		}
+		decoded := pctDecode(cur)
+		if decoded == cur {
+			return false
+		}
+		cur = decoded
+	}
+	return len(canary.FindMarkers(strings.ToLower(cur))) > 0
+}
+
+// pctDecode decodes valid %XX escapes, leaving invalid
+// ones untouched so one stray % cannot hide an encoded
+// marker elsewhere in the string.
+func pctDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := fromHex(s[i+1]); ok1 {
+				if lo, ok2 := fromHex(s[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func fromHex(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// credentialParam returns the normalised name of the first
+// credential-bearing query/fragment parameter in raw (a
+// raw query or fragment string), or "". A redacted
+// placeholder value is not a leak.
+func credentialParam(raw string) string {
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		name = strings.ToLower(pctDecode(strings.ReplaceAll(name, "+", " ")))
+		name = strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(name)
+		if !isCredentialName(name) {
+			continue
+		}
+		value = strings.ToLower(strings.TrimSpace(pctDecode(value)))
+		switch value {
+		case "", "redacted", "<redacted>", "[redacted]", "***":
+			continue
+		}
+		return name
+	}
+	return ""
+}
+
+func isCredentialName(name string) bool {
+	switch name {
+	case "token", "password", "passwd", "pwd", "secret",
+		"session", "session_id", "sessionid", "sid",
+		"phpsessid", "jsessionid", "auth", "authorization",
+		"cookie", "credential", "credentials", "signature",
+		"apikey", "x_amz_signature", "x_amz_credential":
+		return true
+	}
+	return strings.HasSuffix(name, "_token") ||
+		strings.HasSuffix(name, "_key") ||
+		strings.HasSuffix(name, "_secret") ||
+		strings.HasSuffix(name, "_password")
+}
+
+// scopeContains reports whether the exchange URL's host is
+// inside the declared scope, honouring a scope entry that
+// names the scheme's default port for an implicit-port URL
+// (host:443 covers https://host, never http://host).
+func scopeContains(scopeHosts map[string]bool, u *url.URL) bool {
+	host := canonicalURLHost(u)
+	if scopeHosts[host] {
+		return true
+	}
+	port := normalisePort(u.Port())
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return (port == "" || port == "443") && scopeHosts[host+":443"]
+	case "http":
+		return (port == "" || port == "80") && scopeHosts[host+":80"]
+	}
+	return false
 }
 
 // Validate checks a parsed pack against every contract
@@ -332,8 +457,22 @@ func Validate(pack Pack) Result {
 	if !severities[strings.ToLower(strings.TrimSpace(pack.Finding.Severity))] {
 		add("finding.severity must be critical|high|medium|low|info, got %q", pack.Finding.Severity)
 	}
-	if strings.TrimSpace(pack.Finding.OWASP) == "" {
-		add("finding.owasp is required (map the finding, e.g. API1:2023)")
+	owasp := strings.ToUpper(strings.TrimSpace(pack.Finding.OWASP))
+	if !owaspRe.MatchString(owasp) {
+		add("finding.owasp must be an OWASP category (e.g. API1:2023), got %q", pack.Finding.OWASP)
+	}
+	if !cweRe.MatchString(strings.ToUpper(strings.TrimSpace(pack.Finding.CWE))) {
+		add("finding.cwe must be a CWE id (e.g. CWE-639), got %q", pack.Finding.CWE)
+	}
+	// The title's class prefix and the OWASP mapping must
+	// name the same class: a BFLA title mapped to API1 (or
+	// vice versa) mislabels the proven finding.
+	title := strings.ToLower(strings.TrimSpace(pack.Finding.Title))
+	switch {
+	case strings.HasPrefix(title, "bfla:") && !strings.HasPrefix(owasp, "API5:2023"):
+		add("finding.title claims BFLA but finding.owasp is %q, want API5:2023", pack.Finding.OWASP)
+	case strings.HasPrefix(title, "bola:") && !strings.HasPrefix(owasp, "API1:2023"):
+		add("finding.title claims BOLA but finding.owasp is %q, want API1:2023", pack.Finding.OWASP)
 	}
 	owner := strings.TrimSpace(pack.Identities.Owner)
 	accessed := strings.TrimSpace(pack.Identities.AccessedAs)
@@ -343,7 +482,7 @@ func Validate(pack Pack) Result {
 	if accessed == "" {
 		add("identities.accessed_as is required")
 	}
-	if owner != "" && owner == accessed {
+	if owner != "" && strings.EqualFold(owner, accessed) {
 		add("identities.owner and identities.accessed_as must differ")
 	}
 	if !hashRe.MatchString(pack.Canary.MarkerSHA256) {
@@ -414,7 +553,13 @@ func Validate(pack Pack) Result {
 				// attestation does not cover.
 				add("%s.url must not contain userinfo/credentials", where)
 			}
-			if len(scopeHosts) > 0 && !scopeHosts[canonicalURLHost(u)] {
+			if name := credentialParam(u.RawQuery); name != "" {
+				add("%s.url must not contain credential parameter %q (redact it)", where, name)
+			}
+			if name := credentialParam(u.EscapedFragment()); name != "" {
+				add("%s.url fragment must not contain credential parameter %q (redact it)", where, name)
+			}
+			if len(scopeHosts) > 0 && !scopeContains(scopeHosts, u) {
 				add("%s.url host %q is outside safety.scope_hosts", where, u.Host)
 			}
 		}
@@ -478,7 +623,7 @@ func Validate(pack Pack) Result {
 	// marker in any free-text field turns the evidence pack
 	// itself into the leak, however valid the rest is.
 	for field, value := range packTextFields(pack) {
-		if len(canary.FindMarkers(value)) > 0 {
+		if containsRawMarker(value) {
 			add("%s must not contain a raw canary marker (hash only)", field)
 		}
 	}

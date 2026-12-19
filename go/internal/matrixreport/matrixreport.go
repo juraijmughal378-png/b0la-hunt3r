@@ -15,7 +15,10 @@ package matrixreport
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 )
 
 // Row is one authorization-matrix check result. The JSON
@@ -52,41 +55,152 @@ func ParseRows(data []byte) ([]Row, error) {
 	return rows, nil
 }
 
-// counts buckets rows the same way the authz-matrix
-// command summarises them, so a row is never counted
-// twice: reportable first, then candidate, then by
-// verdict (inconclusive / not confirmed).
+// counts buckets rows without double counting, so the
+// buckets always sum to the total checks run:
+// reportable, candidate, inconclusive, not confirmed,
+// and other (INDETERMINATE / ERROR / unknown /
+// confirmed-but-unclassified). An indeterminate row is
+// counted, never vanished, and never promoted.
 type counts struct {
 	reportable   int
 	candidates   int
 	inconclusive int
 	notConfirmed int
+	other        int
 }
 
 func countRows(rows []Row) counts {
 	var c counts
 	for _, row := range rows {
 		switch {
-		case row.Reportable:
+		case effectiveReportable(row):
 			c.reportable++
-		case row.Candidate:
+		case effectiveCandidate(row):
 			c.candidates++
 		case verdictIs(row.Verdict, "INCONCLUSIVE"):
 			c.inconclusive++
 		case verdictIs(row.Verdict, "NOT_CONFIRMED"):
 			c.notConfirmed++
+		default:
+			c.other++
 		}
 	}
 	return c
 }
 
+// effectiveReportable is the only route into the
+// findings section: the row must be flagged reportable
+// AND carry a CONFIRMED verdict in a class that can be
+// a finding. A hand-edited row claiming reportable with
+// an INCONCLUSIVE / NOT_CONFIRMED / INDETERMINATE
+// verdict, or a cache_leak / field_stripped_read class
+// (which the oracle downgrades, never reports), is
+// demoted to its verdict bucket instead of promoted.
+func effectiveReportable(row Row) bool {
+	return row.Reportable && verdictIs(row.Verdict, "CONFIRMED") &&
+		!nonReportableClass(row.Class)
+}
+
+// effectiveCandidate mirrors that rule for candidates:
+// confirmed once, not reportable. A candidate flag on a
+// non-confirmed verdict does not manufacture a candidate.
+func effectiveCandidate(row Row) bool {
+	return !effectiveReportable(row) && row.Candidate &&
+		verdictIs(row.Verdict, "CONFIRMED") &&
+		!nonReportableClass(row.Class)
+}
+
+func nonReportableClass(class string) bool {
+	canonical, known := canonicalClass(class)
+	return known && (canonical == "cache_leak" ||
+		canonical == "field_stripped_read")
+}
+
+// canonicalClass normalises a recorded class label
+// (case, surrounding space, hyphen/space separators) to
+// the oracle's class vocabulary. known is false for a
+// blank or unrecognised label.
+func canonicalClass(class string) (canonical string, known bool) {
+	normalised := strings.ToLower(strings.TrimSpace(class))
+	normalised = strings.NewReplacer("-", "_", " ", "_", "\t", "_").Replace(normalised)
+	switch normalised {
+	case "object_read", "field_stripped_read", "object_write",
+		"object_delete", "state_transition", "cache_leak",
+		"function_level":
+		return normalised, true
+	}
+	return normalised, false
+}
+
+// classLabel is the class as presented to the client:
+// canonical when recognised, "-" when unrecorded, and
+// "unclassified" for an unrecognised label (never
+// presented as a real finding class). A recorded kind
+// that disagrees with the class is shown alongside it
+// so a function-level (BFLA) check is never silently
+// labelled a plain object read, and vice versa. A
+// function check with no recorded class is labelled
+// function_level, the only class that kind produces.
+func classLabel(row Row) string {
+	canonical, known := canonicalClass(row.Class)
+	kind := strings.ToLower(strings.TrimSpace(row.Kind))
+	kindKnown := kind == "read" || kind == "write" || kind == "function"
+	kindSuffix := ""
+	if kind != "" && !kindKnown {
+		kindSuffix = " (kind: unclassified)"
+	} else if kindKnown && known && !kindMatchesClass(kind, canonical) {
+		kindSuffix = " (kind: " + kind + ")"
+	}
+	switch {
+	case known:
+		return canonical + kindSuffix
+	case canonical == "" && kind == "function":
+		return "function_level"
+	case canonical == "":
+		if kindKnown {
+			return "- (kind: " + kind + ")"
+		}
+		return "-" + kindSuffix
+	default:
+		// Keep the recorded label visible for triage,
+		// but never present it as a real finding class.
+		return "unclassified (" + canonical + ")" + kindSuffix
+	}
+}
+
+func kindMatchesClass(kind, class string) bool {
+	switch kind {
+	case "read":
+		return class == "object_read" || class == "field_stripped_read" ||
+			class == "cache_leak"
+	case "write":
+		return class == "object_write" || class == "object_delete" ||
+			class == "state_transition"
+	case "function":
+		return class == "function_level"
+	}
+	return false
+}
+
 // verdictIs compares a verdict against a canonical form
-// (e.g. NOT_CONFIRMED), tolerating case and space or
-// hyphen separators ("not confirmed", "not-confirmed").
+// (e.g. NOT_CONFIRMED), tolerating case and runs of
+// space, tab, hyphen or underscore separators
+// ("not confirmed", "not-confirmed", "not\tconfirmed").
 func verdictIs(verdict, canonical string) bool {
-	normalised := strings.ToUpper(strings.TrimSpace(verdict))
-	normalised = strings.NewReplacer(" ", "_", "-", "_").Replace(normalised)
-	return normalised == canonical
+	var b strings.Builder
+	separator := false
+	for _, r := range strings.ToUpper(strings.TrimSpace(verdict)) {
+		if r == ' ' || r == '\t' || r == '-' || r == '_' {
+			separator = true
+			continue
+		}
+		if separator && b.Len() > 0 {
+			b.WriteByte('_')
+		}
+		separator = false
+		b.WriteRune(r)
+	}
+	return b.String() == canonical
 }
 
 // Markdown renders the client-grade summary: title, the
@@ -114,6 +228,7 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	fmt.Fprintf(&b, "- Candidates (not reportable): %d\n", c.candidates)
 	fmt.Fprintf(&b, "- Inconclusive: %d\n", c.inconclusive)
 	fmt.Fprintf(&b, "- Not confirmed: %d\n", c.notConfirmed)
+	fmt.Fprintf(&b, "- Other (indeterminate/unclassified): %d\n", c.other)
 	fmt.Fprintf(&b, "- Total checks: %d\n\n", len(rows))
 
 	b.WriteString("## Checks\n\n")
@@ -125,7 +240,8 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 		for _, row := range rows {
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %t | %t | %t | %d | %s |\n",
 				cell(row.Name), cell(row.Method), cell(row.Verdict),
-				cell(classOrDash(row.Class)), row.Reportable, row.Candidate,
+				cell(classLabel(row)), effectiveReportable(row),
+				effectiveCandidate(row),
 				row.CleanupVerified, row.DurationMillis, cell(row.Detail))
 		}
 		b.WriteString("\n")
@@ -134,13 +250,13 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	b.WriteString("## Findings\n\n")
 	findings := 0
 	for _, row := range rows {
-		if !row.Reportable {
+		if !effectiveReportable(row) {
 			continue
 		}
 		findings++
 		fmt.Fprintf(&b, "### %s — %s\n\n", inline(row.Name), inline(row.Method))
 		fmt.Fprintf(&b, "- Verdict: %s\n", inline(row.Verdict))
-		fmt.Fprintf(&b, "- Class: %s\n", inline(classOrDash(row.Class)))
+		fmt.Fprintf(&b, "- Class: %s\n", inline(classLabel(row)))
 		if strings.TrimSpace(row.Detail) != "" {
 			fmt.Fprintf(&b, "- Evidence: %s\n", inline(row.Detail))
 		}
@@ -194,13 +310,6 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	return b.String()
 }
 
-func classOrDash(class string) string {
-	if strings.TrimSpace(class) == "" {
-		return "-"
-	}
-	return class
-}
-
 func identityOrUnspecified(identity string) string {
 	if strings.TrimSpace(identity) == "" {
 		return "(not specified)"
@@ -208,22 +317,133 @@ func identityOrUnspecified(identity string) string {
 	return inline(identity)
 }
 
-// cell escapes a value for a Markdown table cell: pipe
-// characters are backslash-escaped so they cannot split
-// the cell, and newlines become <br> so a multi-line
-// detail cannot break the table row.
+// cell escapes a value for a Markdown table cell: pipes
+// and other Markdown/HTML structure characters are
+// escaped so untrusted row text cannot split the cell,
+// inject markup or links, or break the table row;
+// newlines become <br>.
 func cell(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "<br>")
-	s = strings.NewReplacer("\n", "<br>", "\r", "<br>", "|", `\|`).Replace(s)
+	s = scrubText(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = escapeMarkdown(s)
+	s = strings.NewReplacer("\n", "<br>", "\t", " ").Replace(s)
 	return s
 }
 
 // inline flattens a value for use in a heading or list
-// item: newlines collapse to spaces and pipes are
-// escaped, so untrusted row text cannot break the
-// report structure.
+// item: newlines collapse to spaces and Markdown/HTML
+// structure characters are escaped, so untrusted row
+// text cannot break the report structure or inject
+// markup, links or emphasis into it.
 func inline(s string) string {
+	s = scrubText(s)
 	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.NewReplacer("\n", " ", "\r", " ", "|", `\|`).Replace(s)
+	s = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ").Replace(s)
+	return escapeMarkdown(s)
+}
+
+var markdownEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	"`", "\\`",
+	"*", `\*`,
+	"[", `\[`,
+	"]", `\]`,
+	"<", "&lt;",
+	">", "&gt;",
+	"|", `\|`,
+	"~", `\~`,
+)
+
+func escapeMarkdown(s string) string {
+	return markdownEscaper.Replace(s)
+}
+
+var (
+	// Case-variant and separator-encoded canary markers
+	// that canary.FindMarkers (exact lowercase form)
+	// leaves behind: B0LA-CANARY-<hex>, b0la-canary&#45;
+	// <hex>, b0la-canary%2d<hex>.
+	markerVariantRe = regexp.MustCompile(
+		`(?i)b0la(?:-|&#45;|&#x2d;|%2d)canary(?:-|&#45;|&#x2d;|%2d)[0-9a-f]{32}`)
+	// Authorization/Cookie header values run to end of
+	// line so "Basic <b64>" and "session=a; theme=b"
+	// cannot leak past the first token.
+	headerRe = regexp.MustCompile(`(?i)\b(authorization|cookie)(\s*[:=]\s*)[^\r\n]+`)
+	bearerRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	basicRe  = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})`)
+	jwtRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	// Labelled secrets with an explicit separator, or a
+	// quoted value: password=..., "api_key": "...",
+	// client_secret: ... Ordinary prose ("password
+	// reset required") has neither and is left alone.
+	labelledRe = regexp.MustCompile(
+		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)(["']?\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+	// Credentials embedded in a free-text URL, and
+	// secret-shaped query parameters in one.
+	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	querySecretRe = regexp.MustCompile(`(?i)([?&](?:session|auth|key|sig|signature|access_token|token|api_key|password|secret)=)[^\s&]+`)
+	// Well-known token shapes pasted bare into free text.
+	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+)
+
+// scrubText masks raw canary markers and secret-shaped
+// values in operator- or target-influenced text before
+// it reaches a client deliverable (2026-12-17 marker
+// masking, extended 2026-12-19): exact markers keep
+// their hash form, variants and secrets become a fixed
+// placeholder (never a partial echo). ANSI/control and
+// bidi/zero-width format characters are stripped so
+// free text cannot spoof the rendered report, and
+// Unicode line separators become plain newlines for
+// the renderers to flatten.
+func scrubText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\u2028' || r == '\u2029' || r == '\u0085':
+			return '\n'
+		case (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f ||
+			(r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff:
+			return -1
+		}
+		return r
+	}, s)
+	for _, m := range canary.FindMarkers(s) {
+		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
+	}
+	s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
+	s = privateKeyRe.ReplaceAllString(s, "[redacted-private-key]")
+	s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
+	s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
+		// Only redact credential-shaped values, not the
+		// prose phrase "basic authentication".
+		parts := strings.Fields(m)
+		if len(parts) == 2 && strings.ContainsAny(parts[1], "0123456789+/=") {
+			return "Basic [redacted]"
+		}
+		return m
+	})
+	s = jwtRe.ReplaceAllString(s, "[redacted-jwt]")
+	s = tokenShapeRe.ReplaceAllString(s, "[redacted-token]")
+	s = labelledRe.ReplaceAllStringFunc(s, func(m string) string {
+		// A bare-space separator only counts when the
+		// value is quoted; unquoted prose after a label
+		// word ("password reset required") stays.
+		sub := labelledRe.FindStringSubmatch(m)
+		if sub == nil {
+			return m
+		}
+		sep, val := sub[3], sub[4]
+		if !strings.ContainsAny(sep, ":=") &&
+			!strings.HasPrefix(val, "\"") && !strings.HasPrefix(val, "'") {
+			return m
+		}
+		return sub[1] + sub[2] + sep + "[redacted]"
+	})
+	s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
+	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	return s
 }

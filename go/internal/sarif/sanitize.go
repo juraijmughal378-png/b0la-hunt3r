@@ -45,12 +45,20 @@ const (
 )
 
 var (
-	privateKeyRe  = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
-	urlInTextRe   = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	opaqueURIRe   = regexp.MustCompile(`(?i)\b(?:javascript|data|file|vbscript):[^\s"'<>]+`)
-	emailRe       = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	bearerRe      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]+`)
-	sensitiveKVRe = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|authorization|cookie|session(?:id)?|credential|auth)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
+	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
+	urlInTextRe  = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	opaqueURIRe  = regexp.MustCompile(`(?i)\b(?:javascript|data|file|vbscript):[^\s"'<>]+`)
+	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	bearerRe     = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]+`)
+	cookieHdrRe  = regexp.MustCompile(`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s=;]+=[^\r\n]*`)
+	authHdrRe    = regexp.MustCompile(`(?i)\b(proxy-authorization|authorization)(\s*:\s*)[^\r\n]+`)
+	// Credential key=value in every spelling a recorded
+	// exchange carries: bare, JSON-quoted (including
+	// backslash-escaped), compound (auth_token, csrf-token,
+	// x-api-key) and spaced (api key). The key and separator
+	// survive; only the value is redacted.
+	sensitiveKVRe = regexp.MustCompile(`(?i)((?:\\?["'])?(?:[A-Za-z0-9]+[-_])*(?:password|passwd|pwd|secret|token|api[-_ ]?key|client[-_ ]?secret|private[-_ ]?key|authorization|cookie|session(?:id)?|credential|auth)(?:[-_][A-Za-z0-9]+)*(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)[^\s,;}\]"']+`)
+	b64SlashRe    = regexp.MustCompile(`[A-Za-z0-9+]{8,}(?:/[A-Za-z0-9+]{4,})+={0,2}`)
 	unicodeEscRe  = regexp.MustCompile(`[A-Za-z0-9_\-]*(?:\\u[0-9a-fA-F]{4}[A-Za-z0-9_\-]*)+`)
 	htmlEntityRe  = regexp.MustCompile(`[A-Za-z0-9_\-]*(?:&#(?:x[0-9a-fA-F]+|[0-9]+);[A-Za-z0-9_\-]*)+`)
 	candidateRe   = regexp.MustCompile(`[A-Za-z0-9%_~+=\-]{4,}(?:\.[A-Za-z0-9%_~+=\-]{1,})*`)
@@ -59,9 +67,42 @@ var (
 	hex64Re       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
+// foldRunes canonicalises lookalike and invisible
+// characters before any shape check: fullwidth ASCII folds
+// to ASCII (a fullwidth marker renders as the marker) and
+// format characters (soft hyphen, bidi controls, variation
+// selectors, tag characters, zero-width) are removed so
+// they cannot split a marker past the checks or reorder
+// displayed text. Ordinary control characters in prose
+// are preserved (JSON escapes them; pinned by test).
+func foldRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '　':
+			return ' '
+		case r == '\u00ad' || r == '\u034f' || r == '\u061c' ||
+			(r >= '\u115f' && r <= '\u1160') ||
+			(r >= '\u17b4' && r <= '\u17b5') ||
+			(r >= '\u180b' && r <= '\u180f') ||
+			(r >= '\u200b' && r <= '\u200f') ||
+			(r >= '\u202a' && r <= '\u202e') ||
+			(r >= '\u2060' && r <= '\u206f') ||
+			r == '\u3164' || (r >= '\ufe00' && r <= '\ufe0f') ||
+			r == '\ufeff' || r == '\uffa0' ||
+			(r >= '\U000e0000' && r <= '\U000e01ef'):
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
 // scrubText replaces secret-shaped substrings of s with
 // {redacted}, leaving ordinary prose untouched.
 func scrubText(s string) string {
+	s = foldRunes(s)
 	s = privateKeyRe.ReplaceAllString(s, redacted)
 	s = urlInTextRe.ReplaceAllStringFunc(s, func(m string) string {
 		trimmed := strings.TrimRight(m, ".,;:!?)]}\"'")
@@ -69,8 +110,12 @@ func scrubText(s string) string {
 	})
 	s = opaqueURIRe.ReplaceAllString(s, redacted)
 	s = emailRe.ReplaceAllString(s, redacted)
+	// Whole headers: every Cookie pair and every
+	// Authorization parameter is as secret as the first.
+	s = cookieHdrRe.ReplaceAllString(s, "$1$2"+redacted)
+	s = authHdrRe.ReplaceAllString(s, "$1$2"+redacted)
 	s = bearerRe.ReplaceAllString(s, "$1 "+redacted)
-	s = sensitiveKVRe.ReplaceAllString(s, "$1$2"+redacted)
+	s = sensitiveKVRe.ReplaceAllString(s, "$1"+redacted)
 	s = unicodeEscRe.ReplaceAllStringFunc(s, func(m string) string {
 		if secretish(decodeUnicodeEscapes(m), 0) {
 			return redacted
@@ -80,6 +125,26 @@ func scrubText(s string) string {
 	s = htmlEntityRe.ReplaceAllStringFunc(s, func(m string) string {
 		if secretish(decodeHTMLEntities(m), 0) {
 			return redacted
+		}
+		return m
+	})
+	// A base64 secret whose encoding contains '/' (the AWS
+	// secret-key shape) must not slip past by being split
+	// at the slashes. All three character classes, a
+	// secret-sized length and a successful decode keep
+	// ordinary routes in prose untouched.
+	s = b64SlashRe.ReplaceAllStringFunc(s, func(m string) string {
+		trimmed := strings.TrimRight(m, "=")
+		if len(trimmed) < 32 || !hasUpperAndLower(trimmed) ||
+			!strings.ContainsAny(trimmed, "0123456789") {
+			return m
+		}
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding, base64.RawStdEncoding,
+		} {
+			if raw, err := enc.DecodeString(trimmed); err == nil && len(raw) >= 24 {
+				return redacted
+			}
 		}
 		return m
 	})
@@ -253,16 +318,9 @@ func preBound(s string, max int) string {
 
 // cleanFreeText scrubs and bounds prose, preserving its
 // whitespace and control characters (JSON escapes them).
+// Bidi and format characters are folded away in scrubText.
 func cleanFreeText(s string, max int) string {
-	// Zero-width characters can split a marker past the
-	// shape checks; they carry no prose meaning here.
-	s = strings.Map(func(r rune) rune {
-		if r == '\ufeff' || (r >= '\u200b' && r <= '\u200f') || r == '\u2060' {
-			return -1
-		}
-		return r
-	}, preBound(s, 16384))
-	return truncateRunes(scrubText(s), max)
+	return truncateRunes(scrubText(preBound(s, 16384)), max)
 }
 
 // cleanSingleLine canonicalises a structural field: one
@@ -680,6 +738,51 @@ func sanitizePropertyValue(value any, depth int) (any, bool) {
 	}
 }
 
+// sensitiveKeyName reports whether a property key names
+// credential material (password, api_key, authToken,
+// client-secret, ...). Such a value is secret by name,
+// whatever its shape or type, so it is redacted without
+// judging the value. Word parts are split on separators
+// and camel-case transitions, so "secretary" and "author"
+// do not qualify.
+func sensitiveKeyName(key string) bool {
+	var parts []string
+	var part strings.Builder
+	flush := func() {
+		if part.Len() > 0 {
+			parts = append(parts, strings.ToLower(part.String()))
+			part.Reset()
+		}
+	}
+	runes := []rune(key)
+	for i, r := range runes {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			if unicode.IsUpper(r) && part.Len() > 0 &&
+				(unicode.IsLower(runes[i-1]) || unicode.IsDigit(runes[i-1])) {
+				flush()
+			}
+			part.WriteRune(r)
+		default:
+			flush()
+		}
+	}
+	flush()
+	for i, p := range parts {
+		switch p {
+		case "password", "passwd", "pwd", "secret", "token",
+			"authorization", "cookie", "session", "credential",
+			"credentials", "auth", "apikey", "privatekey":
+			return true
+		case "api", "private":
+			if i+1 < len(parts) && parts[i+1] == "key" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func sanitizeProperties(properties map[string]any, depth int) map[string]any {
 	out := map[string]any{}
 	keys := make([]string, 0, len(properties))
@@ -693,6 +796,10 @@ func sanitizeProperties(properties map[string]any, depth int) map[string]any {
 		}
 		cleanedKey := cleanSingleLine(key, 64)
 		if cleanedKey == "" {
+			continue
+		}
+		if sensitiveKeyName(cleanedKey) {
+			out[cleanedKey] = redacted
 			continue
 		}
 		if value, ok := sanitizePropertyValue(properties[key], depth); ok {
@@ -752,7 +859,15 @@ func normalizeResult(result Result) Result {
 		}
 	}
 	fingerprints := map[string]string{}
-	for key, value := range result.Fingerprints {
+	// Sorted keys: spellings that canonicalise to one key
+	// resolve deterministically, never by map order.
+	fingerprintKeys := make([]string, 0, len(result.Fingerprints))
+	for key := range result.Fingerprints {
+		fingerprintKeys = append(fingerprintKeys, key)
+	}
+	sort.Strings(fingerprintKeys)
+	for _, key := range fingerprintKeys {
+		value := result.Fingerprints[key]
 		cleanedKey := cleanSingleLine(key, 64)
 		if cleanedKey == "" {
 			continue
@@ -772,9 +887,22 @@ func normalizeResult(result Result) Result {
 	return result
 }
 
+var pascalNameRe = regexp.MustCompile(`^[A-Z][a-z]+(?:[A-Z][a-z]+|[0-9]+)*$`)
+
 func normalizeRule(rule Rule) Rule {
 	rule.ID = cleanRuleID(rule.ID)
-	rule.Name = cleanLabel(rule.Name, rule.ID)
+	// A PascalCase rule name is an identifier, not a
+	// secret: the long camelCase names this package emits
+	// (ExcessiveDataExposureSensitiveField) are base64-
+	// shaped enough for the generic scrub to redact them.
+	// Anything else goes through the full label scrub.
+	if name := strings.Join(strings.Fields(
+		preBound(rule.Name, 4096)), " "); pascalNameRe.MatchString(name) &&
+		len(name) <= 128 && !canaryRe.MatchString(name) {
+		rule.Name = name
+	} else {
+		rule.Name = cleanLabel(rule.Name, rule.ID)
+	}
 	rule.ShortDescription = Text{cleanLabel(rule.ShortDescription.Text,
 		"Access-control result "+rule.ID+".")}
 	rule.FullDescription = Text{cleanFreeText(rule.FullDescription.Text, maxMessageLen)}

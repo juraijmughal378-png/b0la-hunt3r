@@ -194,12 +194,25 @@ func isParamSegment(seg string) bool {
 // runs, UUIDs, ObjectIds, opaque tokens) fold to {id} so
 // a recorded concrete ID never reaches a report. Short
 // numeric segments such as a year or version stay, so
-// distinct routes do not merge. ok is false for an empty
-// or query-only path, which names no resource.
+// distinct routes do not merge. An absolute URL keeps only
+// its path (scheme, host and any userinfo credential are
+// not route structure), matrix parameters and encoded
+// query/fragment/semicolon tails are stripped per segment,
+// and a parameter segment is sanitised so a secret glued
+// to it cannot ride through unfolded. ok is false for an
+// empty or query-only path, which names no resource.
 func cleanPath(raw string) (string, bool) {
 	path := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		switch r {
+		case '／', '∕', '＼', '⧵': // unicode slash/backslash lookalikes
+			return '/'
+		case '｛':
+			return '{'
+		case '｝':
+			return '}'
 		}
 		return r
 	}, raw)
@@ -208,6 +221,9 @@ func cleanPath(raw string) (string, bool) {
 		path = path[:i]
 	}
 	path = strings.ReplaceAll(path, "\\", "/")
+	// An encoded backslash is the same separator spelling.
+	path = strings.ReplaceAll(strings.ReplaceAll(path, "%5C", "/"), "%5c", "/")
+	path = stripAuthority(path)
 	if path == "" {
 		return "", false
 	}
@@ -216,6 +232,7 @@ func cleanPath(raw string) (string, bool) {
 	}
 	parts := []string{}
 	for _, seg := range strings.Split(path, "/") {
+		seg = decodeUnreserved(seg)
 		switch seg {
 		case "", ".":
 			continue
@@ -225,8 +242,13 @@ func cleanPath(raw string) (string, bool) {
 			}
 			continue
 		}
-		seg = decodeUnreserved(seg)
-		if !isParamSegment(seg) {
+		seg = stripSegmentTail(seg)
+		if seg == "" {
+			continue
+		}
+		if isParamSegment(seg) {
+			seg = sanitizeParamSegment(seg)
+		} else {
 			seg = foldIDSegment(seg)
 		}
 		parts = append(parts, seg)
@@ -235,6 +257,111 @@ func cleanPath(raw string) (string, bool) {
 		return "/", true
 	}
 	return "/" + strings.Join(parts, "/"), true
+}
+
+// stripAuthority drops scheme and authority from an
+// absolute URL (https://user:pass@host/users is /users)
+// and from a scheme-relative URL whose authority carries
+// userinfo (//user:pass@host/users). A plain double slash
+// with no userinfo stays a path spelling, as before.
+func stripAuthority(path string) string {
+	if i := strings.Index(path, "://"); i >= 0 {
+		rest := path[i+3:]
+		if j := strings.Index(rest, "/"); j >= 0 {
+			return rest[j:]
+		}
+		return "/"
+	}
+	if strings.HasPrefix(path, "//") {
+		rest := path[2:]
+		if j := strings.Index(rest, "/"); j >= 0 &&
+			strings.Contains(rest[:j], "@") {
+			return rest[j:]
+		}
+	}
+	return path
+}
+
+// stripSegmentTail cuts a segment at a matrix parameter
+// (;jsessionid=...) or an encoded query, fragment or
+// semicolon tail (%3F, %23, %3B): none of them is route
+// structure, and all of them can carry secrets.
+func stripSegmentTail(seg string) string {
+	cut := len(seg)
+	if i := strings.Index(seg, ";"); i >= 0 {
+		cut = i
+	}
+	lower := strings.ToLower(seg)
+	for _, esc := range []string{"%3f", "%23", "%3b"} {
+		if i := strings.Index(lower, esc); i >= 0 && i < cut {
+			cut = i
+		}
+	}
+	return seg[:cut]
+}
+
+// sanitizeParamSegment keeps a parameter template's shape
+// ({id}.json stays) without letting it smuggle a secret:
+// a template whose name is not a plain identifier (it
+// carries '=', a credential, or a token-shaped value)
+// becomes {id}, and a token-shaped or name=value suffix
+// glued outside the braces folds the whole segment.
+func sanitizeParamSegment(seg string) string {
+	var out strings.Builder
+	var rest strings.Builder
+	for i := 0; i < len(seg); {
+		if seg[i] == '{' {
+			if j := strings.Index(seg[i:], "}"); j >= 0 {
+				name := seg[i+1 : i+j]
+				if validParamName(name) {
+					out.WriteString(seg[i : i+j+1])
+				} else {
+					out.WriteString("{id}")
+				}
+				i += j + 1
+				continue
+			}
+		}
+		if i+2 < len(seg) && strings.EqualFold(seg[i:i+3], "%7b") {
+			if j := strings.Index(strings.ToLower(seg[i:]), "%7d"); j >= 0 {
+				name := seg[i+3 : i+j]
+				if validParamName(name) {
+					out.WriteString(seg[i : i+j+3])
+				} else {
+					out.WriteString("{id}")
+				}
+				i += j + 3
+				continue
+			}
+		}
+		out.WriteByte(seg[i])
+		rest.WriteByte(seg[i])
+		i++
+	}
+	suffix := rest.String()
+	if strings.ContainsAny(suffix, "=@") ||
+		models.FoldPathSegment(suffix) != suffix {
+		return "{id}"
+	}
+	return out.String()
+}
+
+// validParamName reports whether a template name is a
+// plain identifier, not a value: short, identifier
+// characters only, and not token-shaped.
+func validParamName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_' || r == '-' ||
+			r == '.' || r == '~') {
+			return false
+		}
+	}
+	return models.FoldPathSegment(name) == name &&
+		foldIDSegment(name) == name
 }
 
 // decodeUnreserved decodes percent-escapes of unreserved
@@ -369,21 +496,29 @@ func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 	byKey := make(map[string]candidate)
 	for _, root := range roots {
 		ops := byRoot[root]
-		var read *models.OperationSecurity
+		// The baseline is the strongest GET; HEAD counts
+		// only when no GET is declared, so a secured HEAD
+		// beside a public GET cannot manufacture a gap.
+		var read, head *models.OperationSecurity
 		for _, op := range ops {
 			if op.Method != "GET" && op.Method != "HEAD" {
 				continue
 			}
-			better := read == nil ||
-				strength(op.State) > strength(read.State) ||
-				(strength(op.State) == strength(read.State) &&
-					((read.Method == "HEAD" && op.Method == "GET") ||
-						(read.Method == op.Method &&
-							read.State == "global" && op.State == "secured")))
+			best := &read
+			if op.Method == "HEAD" {
+				best = &head
+			}
+			better := *best == nil ||
+				strength(op.State) > strength((*best).State) ||
+				(strength(op.State) == strength((*best).State) &&
+					(*best).State == "global" && op.State == "secured")
 			if better {
 				op := op
-				read = &op
+				*best = &op
 			}
+		}
+		if read == nil {
+			read = head
 		}
 		if read == nil {
 			continue
@@ -417,13 +552,18 @@ func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 		cands = append(cands, c)
 	}
 	// Deterministic order: normalised path, then verb-try
-	// order, then the reported spelling.
+	// order, then write state and the reported spelling —
+	// the same path and verb in two states must not order
+	// by map iteration.
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].normPath != cands[j].normPath {
 			return cands[i].normPath < cands[j].normPath
 		}
 		if cands[i].verb != cands[j].verb {
 			return cands[i].verb < cands[j].verb
+		}
+		if cands[i].asym.WriteState != cands[j].asym.WriteState {
+			return cands[i].asym.WriteState < cands[j].asym.WriteState
 		}
 		return cands[i].asym.Path < cands[j].asym.Path
 	})

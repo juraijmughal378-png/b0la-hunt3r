@@ -74,21 +74,36 @@ func (c *Crawler) newRecorder(id models.Identity) *recorder.Recorder {
 	return rec
 }
 
-// NewCrawler returns a Crawler over the given session manager. A nil
-// client gets the default direct (no-proxy) client, time-bounded
-// like the session package's login client so a hanging seed cannot
-// hang the crawl forever. A nil scope refuses every seed: it must
-// not silently widen to the recorder's localhost default, which
-// would send traffic the operator never allowlisted. A nil manager
-// is stored as-is; every entry point then fails closed with an
-// error instead of panicking.
+// NewCrawler returns a Crawler over the given session manager. The
+// client is cloned and normalised so a caller-supplied client
+// cannot break the crawl's invariants: the cookie jar is dropped
+// (a shared jar would carry one identity's server-set cookies
+// into another identity's requests — sessions must never mix),
+// CheckRedirect is dropped (the recorder installs the
+// scope-checked policy per identity), a zero/negative timeout
+// becomes 30s like the session package's login client so a
+// hanging seed cannot hang the crawl forever, and a nil transport
+// becomes direct (no-proxy) instead of the environment-proxy
+// default. The caller's client is left unmutated. A nil scope
+// refuses every seed: it must not silently widen to the
+// recorder's localhost default, which would send traffic the
+// operator never allowlisted. A nil manager is stored as-is;
+// every entry point then fails closed with an error instead of
+// panicking.
 func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionManager) *Crawler {
 	if client == nil {
-		client = &http.Client{
-			Transport: &http.Transport{Proxy: nil},
-			Timeout:   30 * time.Second,
-		}
+		client = &http.Client{}
 	}
+	clone := *client
+	clone.Jar = nil
+	clone.CheckRedirect = nil
+	if clone.Timeout <= 0 {
+		clone.Timeout = 30 * time.Second
+	}
+	if clone.Transport == nil {
+		clone.Transport = &http.Transport{Proxy: nil}
+	}
+	client = &clone
 	if s == nil {
 		s = scope.NewScope() // empty allowlist: refuse all
 	}
@@ -131,20 +146,96 @@ func safeLabel(label string) string {
 	return b.String()
 }
 
+// scrubErrorText removes URL secrets from error text:
+// double-quoted spans (Go quotes the server-controlled
+// redirect Location and the URL it failed to parse — both
+// can carry tokens), the raw seed/redirect URLs, and their
+// path, query (whole and per-value), fragment and userinfo
+// parts, in case a transport embeds any of them unquoted.
+func scrubErrorText(msg string, rawURLs ...string) string {
+	var b strings.Builder
+	for i := 0; i < len(msg); {
+		if msg[i] != '"' {
+			b.WriteByte(msg[i])
+			i++
+			continue
+		}
+		b.WriteString("<redacted>")
+		i++
+		for i < len(msg) {
+			if msg[i] == '\\' {
+				i += 2
+				continue
+			}
+			if msg[i] == '"' {
+				i++
+				break
+			}
+			i++
+		}
+	}
+	msg = b.String()
+	for _, raw := range rawURLs {
+		if raw == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, raw, "<redacted>")
+		parsed, perr := url.Parse(raw)
+		if perr != nil {
+			continue
+		}
+		sensitive := []string{parsed.RawQuery, parsed.Fragment, parsed.EscapedPath()}
+		if parsed.Path != parsed.EscapedPath() {
+			sensitive = append(sensitive, parsed.Path)
+		}
+		if parsed.User != nil {
+			sensitive = append(sensitive, parsed.User.String())
+			if password, ok := parsed.User.Password(); ok {
+				sensitive = append(sensitive, password)
+			}
+		}
+		if values, qerr := url.ParseQuery(parsed.RawQuery); qerr == nil {
+			for _, vs := range values {
+				for _, v := range vs {
+					if len(v) >= 8 {
+						sensitive = append(sensitive, v)
+					}
+				}
+			}
+		}
+		for _, part := range sensitive {
+			if len(part) > 1 {
+				msg = strings.ReplaceAll(msg, part, "<redacted>")
+			}
+		}
+	}
+	return msg
+}
+
 // seedError wraps a per-seed failure for label without
 // leaking seed-URL secrets into the error text. A
 // *url.Error carries the full seed URL — path segments,
 // query and fragment can all hold tokens — so it is
-// reduced to operation + host + underlying cause. Other
-// errors (scope refusals, oversized bodies) keep their
-// chain for errors.As/Is, unless their text embeds the
-// seed's query, fragment or userinfo, which is scrubbed.
+// reduced to operation + host + underlying cause, with
+// the cause scrubbed (a malformed redirect Location is
+// quoted verbatim into it, token and all). Other errors
+// (scope refusals, oversized bodies) keep their chain
+// for errors.As/Is, unless scrubbing changed their text.
 func seedError(label, seed string, err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		host := ""
 		if parsed, perr := url.Parse(urlErr.URL); perr == nil {
 			host = parsed.Host
+		}
+		cause := urlErr.Err.Error()
+		if scrubbed := scrubErrorText(cause, seed, urlErr.URL); scrubbed != cause {
+			if host != "" {
+				return fmt.Errorf("identity '%s': %s %s: %s",
+					safeLabel(label), urlErr.Op, host, scrubbed)
+			}
+			return fmt.Errorf("identity '%s': %s: %s",
+				safeLabel(label), urlErr.Op, scrubbed)
 		}
 		if host != "" {
 			return fmt.Errorf("identity '%s': %s %s: %w",
@@ -154,18 +245,7 @@ func seedError(label, seed string, err error) error {
 			safeLabel(label), urlErr.Op, urlErr.Err)
 	}
 	msg := err.Error()
-	scrubbed := msg
-	if parsed, perr := url.Parse(seed); perr == nil {
-		for _, sensitive := range []string{parsed.RawQuery, parsed.Fragment} {
-			if sensitive != "" {
-				scrubbed = strings.ReplaceAll(scrubbed, sensitive, "<redacted>")
-			}
-		}
-		if parsed.User != nil {
-			scrubbed = strings.ReplaceAll(scrubbed, parsed.User.String(), "<redacted>")
-		}
-	}
-	if scrubbed != msg {
+	if scrubbed := scrubErrorText(msg, seed); scrubbed != msg {
 		return fmt.Errorf("identity '%s': %s", safeLabel(label), scrubbed)
 	}
 	return fmt.Errorf("identity '%s': %w", safeLabel(label), err)

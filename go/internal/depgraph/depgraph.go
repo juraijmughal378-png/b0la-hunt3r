@@ -42,10 +42,12 @@
 package depgraph
 
 import (
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/exposure"
@@ -54,13 +56,54 @@ import (
 
 var paramRe = regexp.MustCompile(`\{([^{}]+)\}`)
 
+// homoglyphs folds lookalike letters (Cyrillic/Greek letters
+// that render as Latin ones) to the letter they imitate, so a
+// field or parameter name cannot hide behind a swapped code
+// point (2026-12-19).
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o',
+	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+}
+
+// foldLookalikes maps fullwidth ASCII and homoglyph letters to
+// plain ASCII and drops format characters (zero-width, bidi,
+// soft hyphen), which never carry route/name meaning here.
+func foldLookalikes(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			r = folded
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // normalise lowercases a name and drops `_`/`-`: `vehicleId` ->
 // `vehicleid`, `order_id` -> `orderid`, `uuid` -> `uuid`.
+// Lookalike spellings fold first, a trailing version digit is
+// dropped (`noteId2` -> `noteid`), and an `identifier` suffix
+// canonicalises to `id` (`postIdentifier` -> `postid`).
 func normalise(name string) string {
 	// Padding around a spec name ("{ noteId }", " noteId ")
 	// is the same name, not a different one (wave 38).
-	name = strings.TrimSpace(name)
-	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
+	name = foldLookalikes(strings.TrimSpace(name))
+	name = strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
+	name = strings.TrimRight(name, "0123456789")
+	if strings.HasSuffix(name, "identifier") {
+		name = strings.TrimSuffix(name, "identifier") + "id"
+	}
+	return name
 }
 
 // nonIDWords end in the letters "id" without naming an
@@ -77,6 +120,14 @@ var nonIDWords = map[string]bool{
 	"covid": true, "stupid": true, "pyramid": true,
 	"plasmid": true, "orchid": true, "squalid": true,
 	"intrepid": true, "lipid": true,
+	// 2026-12-19: more -id/-guid words naming no identifier.
+	"asteroid": true, "squid": true, "languid": true,
+	"void": true, "avoid": true, "humanoid": true,
+	"paranoid": true, "steroid": true, "tabloid": true,
+	"celluloid": true, "rhomboid": true, "solenoid": true,
+	"alkaloid": true, "flavonoid": true, "carotenoid": true,
+	"astrid": true, "ingrid": true, "madrid": true,
+	"druid": true, "oid": true,
 }
 
 // isIDLike reports whether a field or parameter name is id-like:
@@ -149,6 +200,8 @@ var envelopeSegments = map[string]bool{
 	"data": true, "result": true, "results": true, "item": true,
 	"items": true, "record": true, "records": true, "resource": true,
 	"payload": true,
+	// Spring-style page envelope: content[*].id (2026-12-19).
+	"content": true,
 }
 
 // producerPathOK reports whether a declared field's containing
@@ -162,12 +215,71 @@ func producerPathOK(path string) bool {
 	// is still the produced object; any non-envelope
 	// segment (data.author.id) is a nested relation.
 	for _, segment := range strings.Split(path, ".") {
-		name := strings.TrimSuffix(segment, "[*]")
-		if !envelopeSegments[strings.ToLower(name)] {
+		if strings.TrimSpace(segment) == "[*]" {
+			// A list of envelopes: [*].data.id.
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimSpace(segment), "[*]")
+		if !envelopeSegments[strings.ToLower(foldLookalikes(strings.TrimSpace(name)))] {
 			return false
 		}
 	}
 	return true
+}
+
+// secretPrefixes are credential shapes that must never ride
+// into a returned graph or field set (the CLI prints both
+// verbatim). Matched as substrings, case-insensitively.
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "sk-ant-", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
+	"xoxa-", "xoxs-", "hf_", "akia", "asia", "aiza",
+}
+
+// secretShaped reports whether a spec string carries credential
+// material: a known provider prefix glued anywhere, or a
+// token-shaped value.
+func secretShaped(s string) bool {
+	lower := strings.ToLower(foldLookalikes(s))
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return models.IsTokenPathSegment(s)
+}
+
+// displayName redacts a secret-shaped field/operation name.
+func displayName(s string) string {
+	if secretShaped(s) {
+		return "{redacted}"
+	}
+	return s
+}
+
+// displayOperation returns the operation with secret-shaped
+// path segments (and parameter names / operationId) redacted;
+// ordinary route structure is unchanged.
+func displayOperation(operation models.Operation) models.Operation {
+	segs := strings.Split(operation.Path, "/")
+	for i, segment := range segs {
+		if strings.Contains(segment, "{") {
+			segs[i] = paramRe.ReplaceAllStringFunc(segment, func(match string) string {
+				inner := match[1 : len(match)-1]
+				if secretShaped(inner) {
+					return "{redacted}"
+				}
+				return match
+			})
+			continue
+		}
+		if secretShaped(segment) {
+			segs[i] = "{redacted}"
+		}
+	}
+	operation.Path = strings.Join(segs, "/")
+	operation.OperationID = displayName(operation.OperationID)
+	return operation
 }
 
 // ProducerIDFields returns the id-like field names an operation's
@@ -175,7 +287,16 @@ func producerPathOK(path string) bool {
 // names only — `posts[*].id` and `data.id` count as `id`; a
 // nested relation's `author.id` does not). Every declared 2xx
 // status is read, so a 201-only create is a producer.
+// Secret-shaped field names render as {redacted}.
 func ProducerIDFields(spec map[string]any, operation models.Operation) map[string]bool {
+	fields := map[string]bool{}
+	for field := range producerIDFields(spec, operation) {
+		fields[displayName(field)] = true
+	}
+	return fields
+}
+
+func producerIDFields(spec map[string]any, operation models.Operation) map[string]bool {
 	components := map[string]any{}
 	if comps, ok := spec["components"].(map[string]any); ok {
 		if schemas, ok := comps["schemas"].(map[string]any); ok {
@@ -183,49 +304,76 @@ func ProducerIDFields(spec map[string]any, operation models.Operation) map[strin
 		}
 	}
 	fields := make(map[string]bool)
-	collect := func(schema map[string]any) {
+	for _, schema := range responseSchemas(spec, operation) {
 		for pair := range exposure.DeclaredFieldPairs(schema, components) {
 			if producerPathOK(pair.Path) && isIDLike(pair.Name) {
 				fields[pair.Name] = true
 			}
 		}
 	}
-	for _, status := range declared2xxStatuses(spec, operation) {
-		if schema := exposure.ResponseSchema(spec, operation, status); schema != nil {
-			collect(schema)
-		}
-	}
-	// Wave 38 fallback: spec spellings the strict lookup
-	// drops — a "2XX" response key (valid OpenAPI), a
-	// padded status key, a vendor +json media type, a
-	// charset parameter — still declare the schema.
-	for _, schema := range fallbackResponseSchemas(spec, operation) {
-		collect(schema)
-	}
 	return fields
 }
 
 // operationDetails finds an operation's spec node, tolerating
-// method case/padding on direct calls.
+// path-key padding (coverage trims the path it reports) and
+// method case/padding. Duplicate spellings resolve
+// deterministically: the exact path key and the canonical
+// lowercase method key win (2026-12-19; map iteration order
+// previously decided).
 func operationDetails(spec map[string]any, operation models.Operation) map[string]any {
 	paths, _ := spec["paths"].(map[string]any)
-	item, _ := paths[operation.Path].(map[string]any)
+	keys := make([]string, 0, len(paths))
+	for key := range paths {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var item map[string]any
+	for _, key := range keys {
+		if key == operation.Path {
+			item, _ = paths[key].(map[string]any)
+			break
+		}
+	}
+	if item == nil {
+		for _, key := range keys {
+			if strings.TrimSpace(key) == operation.Path {
+				item, _ = paths[key].(map[string]any)
+				break
+			}
+		}
+	}
 	want := strings.ToLower(strings.TrimSpace(operation.Method))
-	for key, value := range item {
+	methodKeys := make([]string, 0, len(item))
+	for key := range item {
+		methodKeys = append(methodKeys, key)
+	}
+	sort.Strings(methodKeys)
+	for _, key := range methodKeys {
+		if key == want {
+			details, _ := item[key].(map[string]any)
+			return details
+		}
+	}
+	for _, key := range methodKeys {
 		if strings.ToLower(strings.TrimSpace(key)) == want {
-			details, _ := value.(map[string]any)
+			details, _ := item[key].(map[string]any)
 			return details
 		}
 	}
 	return nil
 }
 
-// fallbackResponseSchemas returns 2xx response schemas under
-// spellings exposure.ResponseSchema does not read. The
-// "default" response is used only when no 2xx key exists at
-// all, so a default error shape never manufactures a
-// producer beside a real 2xx schema.
-func fallbackResponseSchemas(spec map[string]any, operation models.Operation) []map[string]any {
+// responseSchemas returns every JSON schema an operation's 2xx
+// responses declare, across spec spellings: a "2XX" response
+// key (valid OpenAPI), padded status keys, vendor +json and
+// wildcard media types, charset parameters, response $refs
+// into components/responses, and every JSON representation of
+// one status (union — representations describe the same
+// resource). The "default" response is used only when no 2xx
+// key exists at all, so a default error shape never
+// manufactures a producer beside a real 2xx response —
+// including a bodyless 204 (2026-12-19).
+func responseSchemas(spec map[string]any, operation models.Operation) []map[string]any {
 	details := operationDetails(spec, operation)
 	responses, _ := details["responses"].(map[string]any)
 	keys := make([]string, 0, len(responses))
@@ -244,71 +392,65 @@ func fallbackResponseSchemas(spec map[string]any, operation models.Operation) []
 			continue
 		}
 		has2xx = true
-		if schema := jsonContentSchema(responses[key]); schema != nil {
-			schemas = append(schemas, schema)
-		}
+		schemas = append(schemas, jsonContentSchemas(spec, responses[key])...)
 	}
 	if !has2xx {
 		for _, key := range keys {
 			if strings.EqualFold(strings.TrimSpace(key), "default") {
-				if schema := jsonContentSchema(responses[key]); schema != nil {
-					schemas = append(schemas, schema)
-				}
+				schemas = append(schemas, jsonContentSchemas(spec, responses[key])...)
 			}
 		}
 	}
 	return schemas
 }
 
-// jsonContentSchema picks the JSON schema from a response
-// node: application/json first, then any +json vendor type,
-// ignoring case and media parameters, deterministically.
-func jsonContentSchema(response any) map[string]any {
+// jsonContentSchemas picks every JSON schema from a response
+// node, resolving a local response $ref first.
+func jsonContentSchemas(spec map[string]any, response any) []map[string]any {
 	entry, _ := response.(map[string]any)
+	if ref, ok := entry["$ref"].(string); ok {
+		if resolved := resolveLocalRef(spec, ref); resolved != nil {
+			entry = resolved
+		}
+	}
 	content, _ := entry["content"].(map[string]any)
 	keys := make([]string, 0, len(content))
 	for key := range content {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	var fallback map[string]any
+	var schemas []map[string]any
 	for _, key := range keys {
 		media := strings.ToLower(strings.TrimSpace(strings.Split(key, ";")[0]))
-		if media != "application/json" && !strings.HasSuffix(media, "+json") {
+		if media != "application/json" && media != "*/*" &&
+			media != "application/*" && !strings.HasSuffix(media, "+json") {
 			continue
 		}
 		mediaMap, _ := content[key].(map[string]any)
-		schema, _ := mediaMap["schema"].(map[string]any)
-		if schema == nil {
-			continue
-		}
-		if media == "application/json" {
-			return schema
-		}
-		if fallback == nil {
-			fallback = schema
+		if schema, _ := mediaMap["schema"].(map[string]any); schema != nil {
+			schemas = append(schemas, schema)
 		}
 	}
-	return fallback
+	return schemas
 }
 
-// declared2xxStatuses lists the numeric 2xx response statuses an
-// operation declares, sorted; with none declared it falls back
-// to 200 so the "2xx"/"default" schema lookup still runs.
-func declared2xxStatuses(spec map[string]any, operation models.Operation) []int {
-	details := operationDetails(spec, operation)
-	responses, _ := details["responses"].(map[string]any)
-	statuses := []int{}
-	for key := range responses {
-		if code, err := strconv.Atoi(strings.TrimSpace(key)); err == nil && code >= 200 && code < 300 {
-			statuses = append(statuses, code)
+// resolveLocalRef resolves a "#/components/..." JSON pointer
+// against the spec, or nil for anything else.
+func resolveLocalRef(spec map[string]any, ref string) map[string]any {
+	if !strings.HasPrefix(ref, "#/") {
+		return nil
+	}
+	node := any(spec)
+	for _, part := range strings.Split(ref[2:], "/") {
+		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		m, ok := node.(map[string]any)
+		if !ok {
+			return nil
 		}
+		node = m[part]
 	}
-	if len(statuses) == 0 {
-		return []int{200}
-	}
-	sort.Ints(statuses)
-	return statuses
+	resolved, _ := node.(map[string]any)
+	return resolved
 }
 
 // DependencyGraph is the inferred producer -> consumer edges of a
@@ -318,8 +460,78 @@ type DependencyGraph struct {
 	Unresolved []models.Operation
 }
 
+// canonicalSegment is the comparison form of one path segment:
+// percent-decoded (bounded) and lookalike-folded, case kept —
+// /api/%70osts and /api/posts are one collection, /api/Posts
+// is a different route.
+func canonicalSegment(segment string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil || decoded == segment {
+			break
+		}
+		segment = decoded
+	}
+	return foldLookalikes(segment)
+}
+
+func canonicalPrefix(segs []string) string {
+	parts := make([]string, len(segs))
+	for i, segment := range segs {
+		parts[i] = canonicalSegment(segment)
+	}
+	return strings.Join(parts, "/")
+}
+
+// templateSignature erases parameter names, for same-template
+// comparison between a producer and a consumer.
+func templateSignature(path string) string {
+	segs := segments(path)
+	for i, segment := range segs {
+		segs[i] = paramRe.ReplaceAllString(canonicalSegment(segment), "{}")
+	}
+	return strings.Join(segs, "/")
+}
+
+// producerCanFeed reports whether a producer may feed one
+// consumer parameter. A producer that itself requires that
+// identifier (POST /posts/{postId}/comments returning a
+// comment id) is not its origin and must not feed the parent
+// consumer — unless producer and consumer share the template
+// (PUT /orders/{order_id} returning the object feeds the GET
+// of the same route, the documented design).
+func producerCanFeed(producerOp, consumer models.Operation, param string) bool {
+	if templateSignature(producerOp.Path) == templateSignature(consumer.Path) {
+		return true
+	}
+	bare := func(norm string) bool {
+		return norm == "id" || norm == "uuid" || norm == "guid"
+	}
+	paramNorm := normalise(param)
+	for _, segment := range segments(producerOp.Path) {
+		for _, required := range segmentParams(segment) {
+			requiredNorm := normalise(required)
+			if requiredNorm == paramNorm {
+				return false
+			}
+			// A bare {id} consumer and a named required
+			// parameter (or the reverse) name the same
+			// object identifier.
+			if isIDLike(required) && isIDLike(param) &&
+				(bare(requiredNorm) || bare(paramNorm)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // BuildDependencyGraph returns the producer -> consumer edges of
 // a spec, plus the parameterised operations no producer feeds.
+// A multi-parameter consumer is unresolved while any of its
+// parameters is unfed, even when another parameter has an
+// edge; a root-parameter consumer with no collection prefix
+// is unresolved rather than fed by any producer in the spec.
 func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 	operations := coverage.SpecOperations(spec)
 	type producer struct {
@@ -331,14 +543,14 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 	// scanning every producer (quadratic on a huge spec).
 	byPrefix := map[string][]producer{}
 	for _, operation := range operations {
-		fields := ProducerIDFields(spec, operation)
+		fields := producerIDFields(spec, operation)
 		if len(fields) == 0 {
 			continue
 		}
 		p := producer{operation, fields}
 		segs := segments(operation.Path)
 		for i := 0; i <= len(segs); i++ {
-			key := strings.Join(segs[:i], "/")
+			key := canonicalPrefix(segs[:i])
 			byPrefix[key] = append(byPrefix[key], p)
 		}
 	}
@@ -351,37 +563,59 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 			continue
 		}
 		params := []string{}
+		seenParam := map[string]bool{}
 		for _, segment := range segments(consumer.Path) {
-			params = append(params, segmentParams(segment)...)
-		}
-		var found []models.DependencyEdge
-		for _, p := range byPrefix[strings.Join(prefix, "/")] {
-			if p.operation == consumer {
-				continue
+			for _, param := range segmentParams(segment) {
+				if norm := normalise(param); !seenParam[norm] {
+					seenParam[norm] = true
+					params = append(params, param)
+				}
 			}
-			for _, param := range params {
-				matches := []string{}
-				for field := range p.fields {
-					if paramMatches(param, field) {
-						matches = append(matches, field)
+		}
+		fed := map[string]bool{}
+		var found []models.DependencyEdge
+		if len(prefix) > 0 {
+			for _, p := range byPrefix[canonicalPrefix(prefix)] {
+				if p.operation == consumer {
+					continue
+				}
+				edgeField := ""
+				for _, param := range params {
+					if !producerCanFeed(p.operation, consumer, param) {
+						continue
+					}
+					matches := []string{}
+					for field := range p.fields {
+						if paramMatches(param, field) {
+							matches = append(matches, field)
+						}
+					}
+					if len(matches) == 0 {
+						continue
+					}
+					sort.Strings(matches)
+					fed[normalise(param)] = true
+					if edgeField == "" {
+						edgeField = matches[0]
 					}
 				}
-				if len(matches) > 0 {
-					sort.Strings(matches)
+				if edgeField != "" {
+					viaSegs := make([]string, len(prefix))
+					for i, segment := range prefix {
+						viaSegs[i] = displayName(segment)
+					}
 					found = append(found, models.DependencyEdge{
-						Producer: p.operation,
-						Consumer: consumer,
-						Via:      strings.Join(prefix, "/"),
-						IDField:  matches[0],
+						Producer: displayOperation(p.operation),
+						Consumer: displayOperation(consumer),
+						Via:      strings.Join(viaSegs, "/"),
+						IDField:  displayName(edgeField),
 					})
-					break
 				}
 			}
 		}
-		if len(found) > 0 {
-			edges = append(edges, found...)
-		} else {
-			unresolved = append(unresolved, consumer)
+		edges = append(edges, found...)
+		if len(fed) < len(params) {
+			unresolved = append(unresolved, displayOperation(consumer))
 		}
 	}
 	sort.Slice(edges, func(i, j int) bool {
@@ -394,7 +628,10 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 		if edges[i].Producer.Path != edges[j].Producer.Path {
 			return edges[i].Producer.Path < edges[j].Producer.Path
 		}
-		return edges[i].Producer.Method < edges[j].Producer.Method
+		if edges[i].Producer.Method != edges[j].Producer.Method {
+			return edges[i].Producer.Method < edges[j].Producer.Method
+		}
+		return edges[i].IDField < edges[j].IDField
 	})
 	return DependencyGraph{Edges: edges, Unresolved: unresolved}
 }

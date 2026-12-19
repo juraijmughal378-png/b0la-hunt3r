@@ -1,0 +1,28 @@
+{
+  "checks": [
+    {
+      "name": "graphql document read",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:4000/graphql",
+      "read_method": "POST",
+      "read_body": "{\"query\":\"query($id: ID!) { document(id: $id) { id body } }\",\"variables\":{\"id\":\"RG9jdW1lbnQ6MQ==\"}}"
+    },
+    {
+      "name": "graphql node read",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:4000/graphql",
+      "read_method": "POST",
+      "read_body": "{\"query\":\"query($id: ID!) { node(id: $id) { id body } }\",\"variables\":{\"id\":\"RG9jdW1lbnQ6MQ==\"}}"
+    },
+    {
+      "name": "graphql delete mutation",
+      "kind": "write",
+      "read_url": "http://127.0.0.1:4000/graphql",
+      "read_method": "POST",
+      "read_body": "{\"query\":\"query($id: ID!) { node(id: $id) { id body } }\",\"variables\":{\"id\":\"RG9jdW1lbnQ6MQ==\"}}",
+      "write_method": "POST",
+      "write_url": "http://127.0.0.1:4000/graphql",
+      "write_body": "{\"query\":\"mutation($id: ID!) { deleteDocument(id: $id) { id deleted } }\",\"variables\":{\"id\":\"RG9jdW1lbnQ6MQ==\"}}"
+    }
+  ]
+}

@@ -125,8 +125,20 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// Snapshot legs must be reads: a destructive recorded
 	// "read" would destroy the canary as the owner
 	// before the write under test is even sent.
-	if rm := strings.ToUpper(strings.TrimSpace(in.Read.Method)); rm != "" && rm != "GET" {
-		return Result{}, fmt.Errorf("stateverify: snapshot read method %q is not GET; refusing a destructive snapshot leg", rm)
+	// Snapshot legs must be reads, whatever the method:
+	// GraphQL reads travel over POST, and GraphQL
+	// mutations can ride a GET URL or body. Allow GET /
+	// empty / POST only when every carrier (body, URL
+	// query parameter) is provably a single query
+	// operation — see graphql_read.go. Anything else is
+	// refused before traffic: a destructive recorded
+	// "read" would destroy the canary as the owner
+	// before the write under test is even sent.
+	if rm := strings.ToUpper(strings.TrimSpace(in.Read.Method)); rm != "" && rm != "GET" && rm != "POST" {
+		return Result{}, fmt.Errorf("stateverify: snapshot read method %q is not GET or a GraphQL query; refusing a destructive snapshot leg", rm)
+	}
+	if !snapshotReadSafe(in.Read) {
+		return Result{}, fmt.Errorf("stateverify: snapshot read carries a non-query GraphQL document; refusing a destructive snapshot leg")
 	}
 	if in.Restore != nil {
 		switch strings.ToUpper(strings.TrimSpace(in.Restore.Method)) {

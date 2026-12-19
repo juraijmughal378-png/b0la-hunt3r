@@ -41,6 +41,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -154,6 +155,10 @@ func TemplateURL(raw string) string {
 	if i := strings.IndexAny(raw, "?#"); i >= 0 {
 		raw = raw[:i]
 	}
+	// Redact over the whole URL, not per segment: a marker
+	// riding in the authority/scheme or split across path
+	// segments must not survive into the template.
+	raw = redactSecretsURL(raw)
 	scheme, authority, path, opaque := splitURL(raw)
 	prefix := ""
 	switch {
@@ -340,6 +345,17 @@ func canonicalAuthority(scheme, authority string) string {
 		host = decoded
 	}
 	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		// IPv6 spelling drift ([0:0::1] vs [::1], v4-mapped
+		// forms) is one host; render the canonical form.
+		if ip := net.ParseIP(host[1 : len(host)-1]); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				host = v4.String()
+			} else {
+				host = "[" + ip.String() + "]"
+			}
+		}
+	}
 	if port != "" {
 		if isAllDigits(port) {
 			port = normalisePort(port)
@@ -655,6 +671,9 @@ func New() *Store {
 // Add inserts f and reports whether it was new.
 // A duplicate fingerprint keeps the first finding
 // stored (first evidence wins) and returns false.
+// At the maxStoreFindings cap a new finding also
+// returns false (fail closed): growing past the cap
+// would produce a Save document Load must reject.
 // A nil store cannot be allocated through the receiver,
 // so Add on one fails closed (false) rather than panic.
 func (s *Store) Add(f Finding) bool {
@@ -669,6 +688,9 @@ func (s *Store) Add(f Finding) bool {
 		s.byFinger = make(map[string]Finding)
 	}
 	if _, seen := s.byFinger[fp]; seen {
+		return false
+	}
+	if len(s.byFinger) >= maxStoreFindings {
 		return false
 	}
 	s.byFinger[fp] = clean
@@ -726,13 +748,26 @@ type wire struct {
 }
 
 // MarshalJSON serialises the store deterministically
-// (findings sorted by fingerprint).
+// (findings sorted by fingerprint). It fails closed
+// rather than emit a document Load would reject as
+// oversize (e.g. one finding with a huge identity
+// field): the in-memory store is left intact.
 func (s *Store) MarshalJSON() ([]byte, error) {
 	findings := s.All()
 	if findings == nil {
 		findings = []Finding{}
 	}
-	return json.Marshal(wire{Findings: findings})
+	if len(findings) > maxStoreFindings {
+		return nil, fmt.Errorf("findingstore: encode: too many findings (%d)", len(findings))
+	}
+	data, err := json.Marshal(wire{Findings: findings})
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxStoreBytes {
+		return nil, fmt.Errorf("findingstore: encode: store document too large (%d bytes)", len(data))
+	}
+	return data, nil
 }
 
 // UnmarshalJSON replaces the store's contents with
@@ -740,8 +775,8 @@ func (s *Store) MarshalJSON() ([]byte, error) {
 // fingerprint (first occurrence wins). The shape must
 // be exactly what MarshalJSON emits: a null document,
 // a missing/null findings list, an unknown key (the
-// classic mistyped "finding"), a null entry or trailing
-// data are errors, never a silent wipe of the store.
+// classic mistyped "finding"), a null entry/field or
+// trailing data are errors, never a silent wipe.
 // Documents are size-, count- and depth-bounded, and
 // invalid UTF-8 or lone surrogate escapes are rejected
 // instead of being silently coerced to U+FFFD (which
@@ -822,12 +857,15 @@ func (s *Store) Load(data []byte) error {
 
 // sanitiseFinding returns the copy of f that is safe to
 // store, print and persist. Raw canary markers — in any
-// spelling: upper/mixed case, percent-encoded, split by
-// whitespace or zero-width characters — become their
-// SHA-256 hash in every field (so a marker_sha256 field
-// holding the raw marker is converted, not copied).
-// Labelled secrets (password=, api_key:, Bearer/Basic
-// credentials, known token shapes, PEM private keys,
+// spelling: upper/mixed case, fullwidth, percent-encoded,
+// split by whitespace, zero-width or punctuation, riding
+// in the URL authority/scheme or across path segments —
+// become their SHA-256 hash in every field (so a
+// marker_sha256 field holding the raw marker is
+// converted, not copied). Labelled secrets (password=,
+// JSON/quoted forms, api_key:, Bearer/Basic/Token
+// credentials, Cookie pairs, known token shapes, PEM
+// private keys,
 // JWTs) are redacted, email addresses in title/URL are
 // hashed, control/bidi bytes that could forge log lines
 // or spoof reports are neutralised, invalid UTF-8 is
@@ -911,20 +949,35 @@ const (
 	identityMethod
 )
 
-// canonicalIdentity is the fingerprint form of an
-// identity field: sanitised exactly as at rest, then
-// padding-canonicalised (fullwidth folded, zero-width
-// padding dropped, whitespace runs collapsed). Class is
-// lower-cased, method upper-cased with internal spacing
-// removed (fixed vocabularies); labels keep their case.
-func canonicalIdentity(s string, kind identityKind) string {
-	s = sanitiseText(s, false)
-	s = strings.Map(func(r rune) rune {
+// foldFullwidth maps fullwidth ASCII spellings to ASCII
+// (and the ideographic space to a space), so a fullwidth
+// marker or "ｐａｓｓｗｏｒｄ＝…" label is recognised by the
+// redaction patterns instead of persisting decodably.
+func foldFullwidth(s string) string {
+	return strings.Map(func(r rune) rune {
 		switch {
 		case r >= '\uFF01' && r <= '\uFF5E':
 			return r - 0xFEE0 // fullwidth ASCII
 		case r == '\u3000':
 			return ' '
+		}
+		return r
+	}, s)
+}
+
+// canonicalIdentity is the fingerprint form of an
+// identity field: sanitised exactly as at rest, then
+// padding-canonicalised (fullwidth folded, zero-width
+// padding dropped, whitespace runs collapsed). Class is
+// lower-cased with separator drift (kebab/snake/dot/
+// slash/space) folded to "-", method upper-cased with
+// internal spacing removed (fixed vocabularies); labels
+// keep their case and separators.
+func canonicalIdentity(s string, kind identityKind) string {
+	s = sanitiseText(s, false)
+	s = foldFullwidth(s)
+	s = strings.Map(func(r rune) rune {
+		switch {
 		case r == '\u200B' || r == '\uFEFF':
 			return -1
 		case kind != identityLabel && (r == '\u200C' || r == '\u200D'):
@@ -935,7 +988,21 @@ func canonicalIdentity(s string, kind identityKind) string {
 	s = strings.Join(strings.Fields(s), " ")
 	switch kind {
 	case identityClass:
-		return strings.ToLower(s)
+		s = strings.ToLower(s)
+		var b strings.Builder
+		sep := false
+		for _, r := range s {
+			if r == '-' || r == '_' || r == '.' || r == '/' || r == ' ' {
+				sep = b.Len() > 0
+				continue
+			}
+			if sep {
+				b.WriteByte('-')
+				sep = false
+			}
+			b.WriteRune(r)
+		}
+		return b.String()
 	case identityMethod:
 		return strings.ToUpper(strings.ReplaceAll(s, " ", ""))
 	}
@@ -959,16 +1026,26 @@ func truncateBytes(s string, max int) string {
 // markerRe matches a canary marker in any spelling a
 // producer or a target might echo it back in: any case,
 // any character percent-encoded, separator characters
-// (whitespace, controls, zero-width) between characters.
+// (whitespace, controls, zero-width, and the punctuation
+// a marker gets split by in titles/paths: . _ - / : ; ,)
+// between characters. The full 128-bit entropy must
+// still appear in order, so ordinary text cannot match.
 var markerRe = buildMarkerRe()
 
 func buildMarkerRe() *regexp.Regexp {
-	sep := `(?:[\s\x00-\x1f\x7f\x{200b}-\x{200d}\x{feff}]*)`
+	sep := `(?:[\s\x00-\x1f\x7f\x{200b}-\x{200d}\x{feff}._\-/:;,@]*)`
 	var b strings.Builder
 	b.WriteString(`(?i)`)
 	for i, c := range canary.MarkerPrefix {
 		if i > 0 {
 			b.WriteString(sep)
+		}
+		if c == '-' {
+			// The prefix hyphens themselves may be replaced
+			// by another separator or dropped entirely
+			// (b0la_canary_…, b0la/canary/…, b0lacanary…).
+			b.WriteString(`(?:[\s\x00-\x1f\x7f\x{200b}-\x{200d}\x{feff}._\-/:;,@]|%2d)?`)
+			continue
 		}
 		fmt.Fprintf(&b, `(?:%s|%%%02x)`, regexp.QuoteMeta(string(c)), c)
 	}
@@ -984,21 +1061,39 @@ func buildMarkerRe() *regexp.Regexp {
 // the canonical marker, or "" if it does not decode to
 // one (the regex should prevent that; fail safe).
 func canonicalMarker(match string) string {
-	s := strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || unicode.IsControl(r) ||
-			r == '\u200B' || r == '\u200C' || r == '\u200D' || r == '\uFEFF' {
-			return -1
-		}
-		return r
-	}, match)
+	s := foldFullwidth(match)
 	if decoded, err := url.PathUnescape(s); err == nil {
 		s = decoded
 	}
-	s = strings.ToLower(s)
-	if canary.Valid(s) {
-		return s
+	// Keep only the alphanumeric skeleton: separators of
+	// any spelling drop out, the prefix and entropy remain.
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') {
+			b.WriteRune(r)
+		}
+	}
+	skeleton := b.String()
+	prefix := strings.ReplaceAll(canary.MarkerPrefix, "-", "")
+	if !strings.HasPrefix(skeleton, prefix) {
+		return ""
+	}
+	canonical := canary.MarkerPrefix + skeleton[len(prefix):]
+	if canary.Valid(canonical) {
+		return canonical
 	}
 	return ""
+}
+
+func kvSecretPattern(bareValue string) *regexp.Regexp {
+	label := `(password|passwd|pwd|api[-_]?key|access[-_]?token|` +
+		`auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|` +
+		`secret|token|session[-_]?id|session|authorization|auth|` +
+		`private[-_]?key)`
+	return regexp.MustCompile(`(?i)\b` + label +
+		`(?:(\s*["']?\s*[:=]\s*")([^"]*)"` +
+		`|(\s*["']?\s*[:=]\s*')([^']*)'` +
+		`|(\s*["']?\s*[:=]\s*)(\[redacted\]|` + bareValue + `))`)
 }
 
 var (
@@ -1007,12 +1102,27 @@ var (
 	jwtRe = regexp.MustCompile(
 		`\beyJ[A-Za-z0-9_-]{5,}={0,2}\.[A-Za-z0-9_-]{3,}={0,2}\.[A-Za-z0-9_-]{3,}={0,2}`)
 	bearerRe = regexp.MustCompile(
-		`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	kvSecretRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|api[-_]?key|access[-_]?token|` +
-			`auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|` +
-			`secret|token|session[-_]?id|session|cookie|authorization|` +
-			`private[-_]?key)(\s*[:=]\s*["']?)(\[redacted\]|[^\s&;,"'<>\)\]\}]+)`)
+		`(?i)\b(Bearer|Basic|Token|ApiKey)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	bearerURLRe = regexp.MustCompile(
+		`(?i)\b(Bearer|Basic|Token|ApiKey)\s+[A-Za-z0-9._~+=-]{8,}`)
+	// Labelled secrets in plain (password=x), JSON
+	// ("password": "x") and quoted-passphrase
+	// (password="correct horse …") spellings. Groups:
+	// 1 label, 2/3 double-quoted separator+value,
+	// 4/5 single-quoted, 6/7 bare.
+	kvSecretRe = kvSecretPattern(`[^\s&;,"'<>\)\]\}]+`)
+	// URL form: a bare value stops at "/" so redacting a
+	// whole URL cannot swallow following route segments
+	// (which would merge distinct routes into one finding).
+	kvSecretURLRe = kvSecretPattern(`[^\s&;,"'<>\)\]\}/]+`)
+	// A Cookie header is a list of pairs; redacting only
+	// the first pair leaves later session/auth pairs.
+	cookieRe = regexp.MustCompile(
+		`(?i)\b(cookie|set-cookie)(\s*[:=]\s*)` +
+			`(?:[A-Za-z0-9!#$%&'*+.^_` + "`" + `|~-]+=[^;,\s]*\s*(?:;\s*)?)+`)
+	cookieURLRe = regexp.MustCompile(
+		`(?i)\b(cookie|set-cookie)(\s*[:=]\s*)` +
+			`(?:[A-Za-z0-9!#$%&'*+.^_` + "`" + `|~-]+=[^;,\s/]*\s*(?:;\s*)?)+`)
 	knownTokenRe = regexp.MustCompile(
 		`\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|` +
 			`github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
@@ -1031,6 +1141,41 @@ var (
 // arbitrary strings are evidence and are kept: they
 // cannot be told apart from route/object vocabulary.
 func redactSecrets(s string, pii bool) string {
+	return redactSecretsMode(s, pii, false)
+}
+
+// redactSecretsURL is redactSecrets for a whole URL:
+// bare labelled values and bearer tokens stop at "/"
+// so following route segments survive (see kvSecretURLRe).
+// Userinfo is stripped before email hashing: hashing
+// "pass@host" as an email first would destroy the "@"
+// that marks it as userinfo and leak "user:<hash>" as
+// the host.
+func redactSecretsURL(s string) string {
+	s = redactSecretsMode(s, false, true)
+	scheme, authority, path, opaque := splitURL(s)
+	if authority != "" {
+		if i := strings.LastIndex(authority, "@"); i >= 0 {
+			authority = authority[i+1:]
+		}
+		if scheme != "" {
+			s = scheme + "://" + authority + path
+		} else {
+			s = "//" + authority + path
+		}
+	} else if opaque {
+		s = scheme + ":" + path
+	} else {
+		s = path
+	}
+	return emailRe.ReplaceAllStringFunc(s, func(m string) string {
+		sum := sha256.Sum256([]byte(m))
+		return hex.EncodeToString(sum[:])
+	})
+}
+
+func redactSecretsMode(s string, pii, urlMode bool) string {
+	s = foldFullwidth(s)
 	s = pemRe.ReplaceAllString(s, "[redacted]")
 	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
 		if canonical := canonicalMarker(m); canonical != "" {
@@ -1042,13 +1187,40 @@ func redactSecrets(s string, pii bool) string {
 		sum := sha256.Sum256([]byte(m))
 		return hex.EncodeToString(sum[:])
 	})
-	s = bearerRe.ReplaceAllString(s, "$1 [redacted]")
-	s = kvSecretRe.ReplaceAllStringFunc(s, func(m string) string {
-		parts := kvSecretRe.FindStringSubmatch(m)
-		if parts[3] == "[redacted]" {
-			return m // already redacted: idempotent
+	if urlMode {
+		s = bearerURLRe.ReplaceAllString(s, "$1 [redacted]")
+	} else {
+		s = bearerRe.ReplaceAllString(s, "$1 [redacted]")
+	}
+	if urlMode {
+		s = cookieURLRe.ReplaceAllString(s, "$1$2[redacted]")
+	} else {
+		s = cookieRe.ReplaceAllString(s, "$1$2[redacted]")
+	}
+	kvRe := kvSecretRe
+	if urlMode {
+		kvRe = kvSecretURLRe
+	}
+	s = kvRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := kvRe.FindStringSubmatch(m)
+		// Exactly one separator/value pair is populated.
+		for _, pair := range [][2]int{{2, 3}, {4, 5}, {6, 7}} {
+			sep, value := parts[pair[0]], parts[pair[1]]
+			if sep == "" {
+				continue
+			}
+			if value == "[redacted]" {
+				return m // already redacted: idempotent
+			}
+			out := parts[1] + sep + "[redacted]"
+			if strings.HasSuffix(sep, `"`) {
+				out += `"`
+			} else if strings.HasSuffix(sep, `'`) {
+				out += `'`
+			}
+			return out
 		}
-		return parts[1] + parts[2] + "[redacted]"
+		return m
 	})
 	s = knownTokenRe.ReplaceAllString(s, "[redacted]")
 	if pii {
@@ -1079,6 +1251,9 @@ func sanitiseURL(raw string) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		s = s[:i] // query/fragment: where tokens ride
 	}
+	// Whole-URL redaction first (marker in authority/scheme
+	// or split across segments), exactly as TemplateURL.
+	s = redactSecretsURL(s)
 	scheme, authority, path, opaque := splitURL(s)
 	var head string
 	switch {
@@ -1354,6 +1529,11 @@ func rejectNonCanonicalKeys(data, canonical []byte) error {
 }
 
 func checkKeys(in, canon any) error {
+	if in == nil {
+		// The store format has no nulls; Go's decoder would
+		// silently coerce a null field to its zero value.
+		return fmt.Errorf("null value where the store format has none")
+	}
 	switch inVal := in.(type) {
 	case map[string]any:
 		canonMap, ok := canon.(map[string]any)

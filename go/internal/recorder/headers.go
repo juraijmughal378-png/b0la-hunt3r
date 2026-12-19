@@ -179,7 +179,10 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 			}
 		}
 		if h.Value != "" && valueAllowlist[name] && !valuePoisoned[name] {
-			v := strings.TrimSpace(h.Value)
+			// Even a policy value can be filled with
+			// credentials by a hostile peer (an Origin
+			// carrying userinfo); scrub before storing.
+			v := scrubUserinfo(strings.TrimSpace(h.Value))
 			switch {
 			case len(v) > maxHeaderValueBytes || hasControlChar(v):
 				// An unstoreable part poisons the join: a

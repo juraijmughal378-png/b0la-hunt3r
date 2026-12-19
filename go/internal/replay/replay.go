@@ -139,6 +139,40 @@ func NonDestructive(method string) bool {
 	return false
 }
 
+// stateChangingVerb reports whether method is one of
+// the four known write verbs the AllowStateChanging
+// opt-in covers.
+func stateChangingVerb(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+// methodTunnelVerb returns the verb named by a _method
+// override parameter in the recorded URL query or form
+// body, or "" when there is none.
+func methodTunnelVerb(rawURL, body string) string {
+	if u, err := url.Parse(rawURL); err == nil {
+		for name, values := range u.Query() {
+			if strings.EqualFold(name, "_method") && len(values) > 0 {
+				return strings.ToUpper(strings.TrimSpace(values[0]))
+			}
+		}
+	}
+	if strings.Contains(body, "_method") {
+		if form, err := url.ParseQuery(body); err == nil {
+			for name, values := range form {
+				if strings.EqualFold(name, "_method") && len(values) > 0 {
+					return strings.ToUpper(strings.TrimSpace(values[0]))
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // Result is one replay: the captured exchange (labelled
 // with the replaying identity), who owned the original
 // request, and a redacted trace safe for logs/evidence.
@@ -227,7 +261,7 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	if as.Label == "" {
 		return Result{}, errors.New("replaying identity label is required")
 	}
-	if recorded.IdentityLabel != "" && recorded.IdentityLabel == as.Label {
+	if recorded.IdentityLabel != "" && strings.EqualFold(recorded.IdentityLabel, as.Label) {
 		return Result{}, fmt.Errorf("%w: %q", ErrSameIdentity, as.Label)
 	}
 	if err := validateIdentityMaterial(as); err != nil {
@@ -237,8 +271,19 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	if method == "" {
 		method = http.MethodGet
 	}
-	if !NonDestructive(method) && !e.allowWrites {
+	if !NonDestructive(method) && (!stateChangingVerb(method) || !e.allowWrites) {
+		// Unknown verbs (TRACE, CONNECT, PURGE, custom)
+		// stay refused even under the write opt-in: the
+		// opt-in covers the four known write verbs only.
 		return Result{}, fmt.Errorf("%w: %s (opt in with AllowStateChanging)", ErrMethodNotAllowed, method)
+	}
+	if !e.allowWrites {
+		// A safe outer verb carrying _method=<write>
+		// (query or form body) is a write on servers
+		// honouring method override; gate it like one.
+		if v := methodTunnelVerb(recorded.URL, recorded.RequestBody); v != "" && !NonDestructive(v) {
+			return Result{}, fmt.Errorf("%w: %s tunnelled via _method (opt in with AllowStateChanging)", ErrMethodNotAllowed, v)
+		}
 	}
 	if _, err := e.scope.Check(recorded.URL); err != nil {
 		return Result{}, err
@@ -378,15 +423,18 @@ func authShaped(name string) bool {
 		case "authorization", "cookie", "token", "secret",
 			"session", "auth", "credential", "credentials",
 			"signature", "password", "passwd", "bearer",
-			"jwt", "otp", "apikey", "private":
+			"jwt", "otp", "apikey", "private", "key",
+			"csrf", "xsrf", "pwd", "passphrase", "authenticate":
 			return true
 		}
 	}
 	joined := strings.Join(words, "")
+	// "token" as a substring catches fused spellings
+	// (CSRFToken, APIToken) that word-splitting cannot
+	// separate; over-stripping a "Tokenize" header is
+	// the safe direction.
 	return strings.Contains(joined, "apikey") ||
-		strings.Contains(joined, "accesstoken") ||
-		strings.Contains(joined, "refreshtoken") ||
-		strings.Contains(joined, "authtoken") ||
+		strings.Contains(joined, "token") ||
 		strings.Contains(joined, "sessionid")
 }
 
@@ -398,16 +446,16 @@ func sensitiveParam(name string) bool {
 		case "token", "auth", "password", "passwd", "secret",
 			"session", "cookie", "credential", "credentials",
 			"signature", "sig", "jwt", "bearer", "otp",
-			"apikey", "key", "private":
+			"apikey", "key", "private", "sid", "pwd",
+			"csrf", "xsrf", "code", "passphrase":
 			return true
 		}
 	}
 	joined := strings.Join(nameWords(name), "")
 	return strings.Contains(joined, "apikey") ||
-		strings.Contains(joined, "accesstoken") ||
-		strings.Contains(joined, "refreshtoken") ||
-		strings.Contains(joined, "authtoken") ||
+		strings.Contains(joined, "token") ||
 		strings.Contains(joined, "sessionid") ||
+		strings.Contains(joined, "sessid") ||
 		strings.Contains(joined, "clientsecret")
 }
 
@@ -486,8 +534,30 @@ func allowlistedResponseHeaders(h http.Header) []models.HeaderRecord {
 // server treat B's replay as a duplicate of A's
 // request (cached response, no state change) and hide
 // a real write BOLA.
+// identityAssertionHeader names headers a trusting
+// proxy uses to assert who the caller is. The owner's
+// recorded values must never ride into B's replay (the
+// server would attribute it to A), and the values must
+// not show in a trace.
+func identityAssertionHeader(name string) bool {
+	switch strings.ReplaceAll(strings.ToLower(name), "_", "-") {
+	case "x-forwarded-user", "x-remote-user", "remote-user",
+		"x-user", "x-user-id", "x-user-email",
+		"x-authenticated-user", "x-original-user",
+		"x-forwarded-email":
+		return true
+	}
+	return false
+}
+
 func replayUnsafeHeader(name string) bool {
-	switch strings.ToLower(name) {
+	if identityAssertionHeader(name) {
+		return true
+	}
+	// Underscore spellings (X_HTTP_METHOD_OVERRIDE) are
+	// normalised to hyphens by some servers/proxies, so
+	// judge them as the hyphenated name.
+	switch strings.ReplaceAll(strings.ToLower(name), "_", "-") {
 	case "idempotency-key", "x-idempotency-key", "x-request-id",
 		"x-correlation-id", "if-match", "if-none-match",
 		"if-modified-since", "if-unmodified-since",
@@ -503,7 +573,16 @@ func replayUnsafeHeader(name string) bool {
 		// or attribute it to A.
 		"x-original-url", "x-rewrite-url", "x-forwarded-for",
 		"x-forwarded-host", "x-forwarded-proto", "forwarded",
-		"origin", "referer",
+		"origin", "referer", "-method",
+		// A recorded Accept-Encoding (e.g. br) disables
+		// the transport's own gzip negotiation and
+		// decompression, so the oracle would judge a
+		// compressed body as the representation.
+		"accept-encoding",
+		// Hop-by-hop headers describe A's connection,
+		// not the resource.
+		"connection", "keep-alive", "te", "trailer",
+		"upgrade", "proxy-connection", "expect",
 		"host", "content-length", "transfer-encoding":
 		return true
 	}
@@ -528,13 +607,40 @@ func maskedHeaders(h http.Header) map[string]string {
 	}
 	out := make(map[string]string, len(h))
 	for name, values := range h {
-		if authShaped(name) {
+		switch {
+		case authShaped(name) || identityAssertionHeader(name):
 			out[name] = "<redacted>"
-		} else {
+		case urlBearingHeader(name):
+			// Location/Refresh values are URLs and can
+			// carry userinfo or credential query values;
+			// scrub each like the trace URL.
+			scrubbed := make([]string, len(values))
+			for i, v := range values {
+				scrubbed[i] = scrubHeaderURL(v)
+			}
+			out[name] = strings.Join(scrubbed, ", ")
+		default:
 			out[name] = MaskCanaries(strings.Join(values, ", "))
 		}
 	}
 	return out
+}
+
+func urlBearingHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "location", "content-location", "refresh":
+		return true
+	}
+	return false
+}
+
+// scrubHeaderURL scrubs a URL-bearing header value,
+// preserving a Refresh header's "delay; url=" prefix.
+func scrubHeaderURL(value string) string {
+	if i := strings.Index(strings.ToLower(value), "url="); i >= 0 {
+		return value[:i+4] + scrubTraceURL(strings.TrimSpace(value[i+4:]))
+	}
+	return scrubTraceURL(value)
 }
 
 // MaskCanaries replaces every canary marker in s with
@@ -567,6 +673,11 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
 			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
 			return -1
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			// Fullwidth ASCII ("ａlice") is the same
+			// label in another spelling.
+			return r - 0xfee0
 		}
 		return r
 	}, fields[0])

@@ -46,6 +46,7 @@ package enumeration
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -59,6 +60,15 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^[+-]?\d+$`)
+	// Extension-suffixed ID: the suffix must start with a
+	// letter, so a decimal value (1.5) is not ID 1.
+	extensionIDRe = regexp.MustCompile(`^([+-]?\d+)\.([A-Za-z][A-Za-z0-9]*)$`)
+	// Prefixed numeric ID (user-1, doc_1); the prefix is
+	// family-defining and stays in the template.
+	prefixedIDRe = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9]*[-_])([+-]?\d+)$`)
+	// Slug numeric ID (123-hello-world); a digit-led
+	// suffix is a date or range, never a slug.
+	slugIDRe = regexp.MustCompile(`^([+-]?\d+)-([A-Za-z].*)$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -83,8 +93,15 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 	if err != nil {
 		return "", 0, false
 	}
+	// Browsers treat backslash as a path separator on
+	// http(s) URLs, including the percent-encoded form
+	// (already decoded into Path by url.Parse).
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	for _, seg := range strings.Split(strings.ReplaceAll(parsed.Path, "\\", "/"), "/") {
+		seg = cleanSegment(seg)
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -94,60 +111,288 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 			}
 			continue
 		}
-		if i := strings.Index(seg, ";"); i >= 0 {
-			seg = seg[:i]
-		}
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, seg)
-		if seg != "" {
-			segments = append(segments, strings.ToLower(seg))
-		}
+		segments = append(segments, seg)
 	}
 	lastNumeric := -1
 	var value int64
+	lastTemplate := "{id}"
 	for i, seg := range segments {
-		candidate := seg
-		if j := strings.LastIndex(candidate, "."); j > 0 {
-			candidate = candidate[:j]
-		}
-		if numericRe.MatchString(candidate) {
-			if v, err := strconv.ParseInt(candidate, 10, 64); err == nil {
-				lastNumeric, value = i, v
-			}
+		if v, template, ok := segmentID(seg); ok {
+			lastNumeric, value, lastTemplate = i, v, template
 		}
 	}
-	if lastNumeric < 0 {
-		// Query-carried ID walk (?id=1..6).
-		for _, name := range []string{"id", "user_id", "userid", "userId", "object_id", "objectId"} {
-			if raw := parsed.Query().Get(name); numericRe.MatchString(raw) {
-				if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
-					parts := []string{}
-					for _, seg := range segments {
-						parts = append(parts, foldSegment(seg))
-					}
-					return "/" + strings.Join(parts, "/") + "?id={id}", v, true
-				}
-			}
+	// Query-carried ID walk (?id=1..6). A query ID wins
+	// when the path carries no numeric ID, or only a
+	// non-final one (a tenant/version/date number must
+	// not mask the varying object ID); a final path ID
+	// is the object and wins over the query.
+	if qv, ok := queryID(parsed); ok &&
+		(lastNumeric < 0 || lastNumeric != len(segments)-1) {
+		parts := []string{}
+		for _, seg := range segments {
+			parts = append(parts, foldSegment(seg))
 		}
+		return "/" + strings.Join(parts, "/") + "?id={id}", qv, true
+	}
+	if lastNumeric < 0 {
 		return "", 0, false
 	}
 	parts := []string{}
 	for _, seg := range segments[:lastNumeric] {
 		parts = append(parts, foldSegment(seg))
 	}
-	return "/" + strings.Join(parts, "/") + "/{id}", value, true
+	return "/" + strings.Join(parts, "/") + "/" + lastTemplate, value, true
+}
+
+// segmentID extracts a numeric object ID from one path
+// segment and the template that segment renders as.
+// Plain, extension-suffixed (1.json), prefixed (user-1)
+// and slug (123-hello) shapes count; decimals (1.5),
+// dates (2026-12-19) and pagination prefixes (page-1)
+// do not.
+func segmentID(seg string) (int64, string, bool) {
+	parse := func(raw string) (int64, bool) {
+		if !numericRe.MatchString(raw) {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(raw, 10, 64)
+		return v, err == nil
+	}
+	if v, ok := parse(seg); ok {
+		return v, "{id}", true
+	}
+	if m := extensionIDRe.FindStringSubmatch(seg); m != nil {
+		if v, ok := parse(m[1]); ok {
+			return v, "{id}", true
+		}
+	}
+	if m := prefixedIDRe.FindStringSubmatch(seg); m != nil {
+		prefix := strings.TrimRight(m[1], "-_")
+		if prefix == "page" || prefix == "pages" || prefix == "pagination" {
+			return 0, "", false
+		}
+		if v, ok := parse(m[2]); ok {
+			return v, m[1] + "{id}", true
+		}
+	}
+	if m := slugIDRe.FindStringSubmatch(seg); m != nil {
+		if v, ok := parse(m[1]); ok {
+			return v, "{id}", true
+		}
+	}
+	return 0, "", false
+}
+
+// queryID returns the numeric ID carried by an ID-shaped
+// query parameter: exact id first, then the known
+// spellings, then any *_id / *-id / *Id / *ID name in
+// sorted order. Lookalikes (valid, grid) never count.
+func queryID(parsed *url.URL) (int64, bool) {
+	query := parsed.Query()
+	known := map[string]bool{
+		"user_id": true, "userid": true, "userId": true,
+		"object_id": true, "objectId": true,
+	}
+	names := []string{}
+	for name := range query {
+		lower := strings.ToLower(name)
+		if lower == "id" || known[name] ||
+			strings.HasSuffix(lower, "_id") ||
+			strings.HasSuffix(lower, "-id") ||
+			(len(name) > 2 && (strings.HasSuffix(name, "Id") ||
+				strings.HasSuffix(name, "ID"))) {
+			names = append(names, name)
+		}
+	}
+	rank := func(name string) int {
+		switch {
+		case strings.EqualFold(name, "id"):
+			return 0
+		case known[name]:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if rank(names[i]) != rank(names[j]) {
+			return rank(names[i]) < rank(names[j])
+		}
+		return names[i] < names[j]
+	})
+	for _, name := range names {
+		raw := query.Get(name)
+		if numericRe.MatchString(raw) {
+			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				return v, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func foldSegment(seg string) string {
+	if len([]rune(seg)) > 128 {
+		return "{redacted}"
+	}
+	if containsSecretShape(seg) || credentialPair(seg) {
+		return "{redacted}"
+	}
+	// A param-wrapped secret ({sk-live-...}) is still a
+	// secret; a plain declared param ({userId}) stays.
+	if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") && len(seg) > 2 {
+		inner := seg[1 : len(seg)-1]
+		if containsSecretShape(inner) || credentialPair(inner) ||
+			models.IsTokenPathSegment(inner) || foldSegment(inner) != inner {
+			return "{redacted}"
+		}
+		return seg
+	}
 	if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 		objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 		return "{id}"
 	}
+	if _, template, ok := segmentID(seg); ok {
+		return template
+	}
 	return models.FoldPathSegment(seg)
+}
+
+// credentialPair reports a name=value / name:value
+// segment whose name is a credential name, whatever
+// shape the value has.
+func credentialPair(seg string) bool {
+	i := strings.IndexAny(seg, "=:")
+	if i <= 0 {
+		return false
+	}
+	switch strings.ToLower(seg[:i]) {
+	case "password", "passwd", "pwd", "token", "secret",
+		"api_key", "apikey", "api-key", "auth", "session",
+		"jsessionid", "access_token", "auth_token",
+		"client_secret", "private_key":
+		return true
+	}
+	return false
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled or glued.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "akia", "asia", "aiza",
+	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isFormatRune reports Unicode format/bidi/variation
+// characters that render invisibly and must neither
+// split aggregation nor reach output.
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad || r == 0x034f || r == 0x061c ||
+		r == 0x115f || r == 0x1160 || r == 0x17b4 ||
+		r == 0x17b5 || r == 0x180e || r == 0x3164 ||
+		r == 0xfeff || r == 0xffa0:
+		return true
+	case r >= 0x200b && r <= 0x200f,
+		r >= 0x202a && r <= 0x202e,
+		r >= 0x2060 && r <= 0x2064,
+		r >= 0x2066 && r <= 0x206f,
+		r >= 0xfe00 && r <= 0xfe0f,
+		r >= 0xe0001 && r <= 0xe007f,
+		r >= 0xe0100 && r <= 0xe01ef:
+		return true
+	}
+	return false
+}
+
+var lookalikes = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041a': 'K', '\u041c': 'M',
+	'\u041d': 'H', '\u041e': 'O', '\u0420': 'P', '\u0421': 'C', '\u0422': 'T',
+	'\u0425': 'X', '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0445': 'x', '\u0443': 'y', '\u043a': 'k', '\u0456': 'i',
+	'\u0455': 's', '\u0458': 'j', '\u04bb': 'h',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H', '\u0399': 'I',
+	'\u039a': 'K', '\u039c': 'M', '\u039d': 'N', '\u039f': 'O', '\u03a1': 'P',
+	'\u03a4': 'T', '\u03a7': 'X', '\u0396': 'Z', '\u03b1': 'a', '\u03b5': 'e',
+	'\u03b9': 'i', '\u03ba': 'k', '\u03bd': 'v', '\u03bf': 'o', '\u03c1': 'p',
+	'\u03c4': 't', '\u03c7': 'x', '\u03c9': 'w',
+}
+
+// foldLookalike folds fullwidth ASCII and Cyrillic/Greek
+// letters that render as Latin ones to the letter they
+// imitate, so a confusable spelling cannot split a
+// family or an identity.
+func foldLookalike(r rune) rune {
+	if r >= 0xff01 && r <= 0xff5e {
+		return r - 0xfee0
+	}
+	if r == 0x3000 {
+		return ' '
+	}
+	if folded, ok := lookalikes[r]; ok {
+		return folded
+	}
+	return r
+}
+
+// cleanSegment strips control/format characters, folds
+// lookalikes and lower-cases one path segment.
+func cleanSegment(seg string) string {
+	seg = strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, seg)
+	return strings.ToLower(seg)
+}
+
+// normalizeLabel canonicalises an identity label for
+// aggregation: control/format characters go, lookalikes
+// fold, case folds, and only the first field counts
+// (a trailing forged line never becomes part of it).
+// An invisible-only label normalises to empty and is
+// unattributed, exactly like a blank label.
+func normalizeLabel(raw string) string {
+	label := strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return ' '
+		}
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, raw)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return strings.ToLower(fields[0])
+	}
+	return ""
+}
+
+// displayLabel renders an identity key for output: a
+// token/email/secret-shaped label is redacted and the
+// length is bounded. Aggregation always uses the full
+// key, so redaction cannot merge distinct identities.
+func displayLabel(key string) string {
+	if strings.Contains(key, "@") || containsSecretShape(key) ||
+		models.IsTokenPathSegment(key) {
+		return "{redacted}"
+	}
+	if runes := []rune(key); len(runes) > 128 {
+		return string(runes[:128]) + "\u2026"
+	}
+	return key
 }
 
 func shortIDSegment(seg string) bool {
@@ -183,19 +428,36 @@ type Entry struct {
 	// host is the origin the family was seen on, kept
 	// unexported so output never prints it; it makes
 	// ordering deterministic when two hosts produce
-	// otherwise identical entries.
+	// otherwise identical entries. key is the full
+	// identity aggregation key, likewise unexported, so
+	// two redacted labels still order deterministically
+	// without either secret printing.
 	host string
+	key  string
 }
 
-// Detail explains the entry in one sentence.
+// Detail explains the entry in one sentence. Identity
+// and family are re-scrubbed here so even a hand-built
+// entry cannot leak a secret-shaped label or smuggle
+// format characters into a report.
 func (e Entry) Detail() string {
+	identity := displayLabel(e.Identity)
+	family := strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, e.Family)
+	if runes := []rune(family); len(runes) > 512 {
+		family = string(runes[:512]) + "\u2026"
+	}
 	switch e.Verdict {
 	case VerdictWalk:
-		return fmt.Sprintf("%s touched %d distinct IDs in %s with a walk shape (longest consecutive run %d, %d upward +1 steps, %d successes, %d refusals) — a crawler or export looks identical, so ownership decides", e.Identity, e.DistinctIDs, e.Family, e.LongestRun, e.MonotonicSteps, e.Successes, e.Refusals)
+		return fmt.Sprintf("%s touched %d distinct IDs in %s with a walk shape (longest consecutive run %d, %d upward +1 steps, %d successes, %d refusals) — a crawler or export looks identical, so ownership decides", identity, e.DistinctIDs, family, e.LongestRun, e.MonotonicSteps, e.Successes, e.Refusals)
 	case VerdictSpread:
-		return fmt.Sprintf("%s touched %d distinct IDs in %s without a sequential shape (%d successes, %d refusals) — wide access worth an ownership check", e.Identity, e.DistinctIDs, e.Family, e.Successes, e.Refusals)
+		return fmt.Sprintf("%s touched %d distinct IDs in %s without a sequential shape (%d successes, %d refusals) — wide access worth an ownership check", identity, e.DistinctIDs, family, e.Successes, e.Refusals)
 	default:
-		return fmt.Sprintf("%s touched %d distinct IDs in %s; shape could not be judged from the recording", e.Identity, e.DistinctIDs, e.Family)
+		return fmt.Sprintf("%s touched %d distinct IDs in %s; shape could not be judged from the recording", identity, e.DistinctIDs, family)
 	}
 }
 
@@ -213,18 +475,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		label := strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return ' '
-			}
-			if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-				return -1
-			}
-			return r
-		}, strings.TrimSpace(ex.IdentityLabel))
-		if fields := strings.Fields(label); len(fields) > 0 {
-			label = fields[0]
-		}
+		label := normalizeLabel(ex.IdentityLabel)
 		if label == "" {
 			continue
 		}
@@ -236,7 +487,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		agg, exists := entries[key]
 		if !exists {
 			agg = &entryAgg{
-				entry: Entry{Identity: label, Family: family, host: host},
+				entry: Entry{Identity: displayLabel(label), Family: family, host: host, key: label},
 				seen:  map[int64]bool{},
 			}
 			entries[key] = agg
@@ -300,7 +551,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Identity != out[j].Identity {
 			return out[i].Identity < out[j].Identity
 		}
-		return out[i].host < out[j].host
+		if out[i].host != out[j].host {
+			return out[i].host < out[j].host
+		}
+		return out[i].key < out[j].key
 	})
 	return out
 }
@@ -310,7 +564,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // while the default port spelled out merges.
 func originOf(parsed *url.URL) string {
 	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.ToLower(parsed.Hostname())
+	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+	// Loopback spellings are one origin, and IP hosts
+	// canonicalise (expanded/compressed IPv6 unify).
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		host = "localhost"
+	} else if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
 	port := parsed.Port()
 	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
 		port = trimmed
