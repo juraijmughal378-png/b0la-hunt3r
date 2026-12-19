@@ -55,6 +55,7 @@ package tenantid
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/url"
 	"regexp"
 	"sort"
@@ -96,18 +97,136 @@ var tenantFields = map[string]bool{
 	"customerid":     true,
 }
 
+// isFormatRune reports Unicode format/bidi/variation
+// characters that render invisibly or reorder text. They
+// are stripped before any comparison or recording so they
+// cannot split an identity, field or route in two, nor
+// leak into a report (2026-12-19 hardening).
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad || r == 0x061c || r == 0x180e || r == 0xfeff:
+		return true
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2060 && r <= 0x2064:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	case r >= 0xfe00 && r <= 0xfe0f:
+		return true
+	case r == 0xe0001 || r >= 0xe0020 && r <= 0xe007f:
+		return true
+	}
+	return false
+}
+
+// foldRune maps fullwidth and common homoglyph letters to
+// the ASCII letter they imitate.
+func foldRune(r rune) rune {
+	if r >= 0xff01 && r <= 0xff5e {
+		return r - 0xfee0
+	}
+	switch r {
+	case 'а', 'α':
+		return 'a'
+	case 'е', 'ε':
+		return 'e'
+	case 'о', 'ο':
+		return 'o'
+	case 'р', 'ρ':
+		return 'p'
+	case 'с':
+		return 'c'
+	case 'х', 'χ':
+		return 'x'
+	case 'у':
+		return 'y'
+	case 'к', 'κ':
+		return 'k'
+	case 'і', 'ι':
+		return 'i'
+	case 'ѕ':
+		return 's'
+	case 'ν':
+		return 'v'
+	case 'ω':
+		return 'w'
+	case 'τ':
+		return 't'
+	case 'η', 'н':
+		return 'n'
+	case 'м':
+		return 'm'
+	case 'г':
+		return 'r'
+	case 'ԁ':
+		return 'd'
+	case 'ɡ':
+		return 'g'
+	case 'ʑ':
+		return 'z'
+	}
+	return r
+}
+
+func stripFormat(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 // normaliseField lowercases a field name and strips
-// underscores and hyphens, so tenant_id, tenantId and
-// Tenant-ID compare equal.
+// separators (underscore, hyphen, dot, space), format
+// characters and fullwidth/homoglyph spellings, so
+// tenant_id, tenantId, Tenant-ID and obfuscated spellings
+// a lenient binder would accept compare equal.
 func normaliseField(name string) string {
-	lowered := strings.ToLower(name)
-	lowered = strings.ReplaceAll(lowered, "_", "")
-	lowered = strings.ReplaceAll(lowered, "-", "")
-	return lowered
+	var b strings.Builder
+	for _, r := range name {
+		if isFormatRune(r) {
+			continue
+		}
+		r = foldRune(r)
+		switch r {
+		case '_', '-', '.', ' ', '\t':
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.ToLower(b.String())
 }
 
 func isTenantField(name string) bool {
 	return tenantFields[normaliseField(name)]
+}
+
+// tenantFieldName resolves a sent parameter name to the
+// tenant field it carries, including bracket forms
+// (tenant_id[], tenant_id[0], tenant[tenant_id]). The
+// returned spelling is the field as sent minus format
+// characters and padding, safe to record.
+func tenantFieldName(name string) (string, bool) {
+	clean := func(s string) string {
+		return strings.TrimSpace(stripFormat(s))
+	}
+	if isTenantField(name) {
+		return clean(name), true
+	}
+	if i := strings.Index(name, "["); i >= 0 && strings.HasSuffix(name, "]") {
+		base, inner := name[:i], name[i+1:len(name)-1]
+		if isTenantField(base) {
+			return clean(base), true
+		}
+		if isTenantField(inner) {
+			return clean(inner), true
+		}
+	}
+	return "", false
 }
 
 func isIDShaped(segment string) bool {
@@ -140,6 +259,15 @@ func templateOf(rawURL string) string {
 			}
 			continue
 		}
+		seg = strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return foldRune(r)
+		}, seg)
+		if seg == "" {
+			continue
+		}
 		switch {
 		case hasControlOrInvalid(seg):
 			segments = append(segments, "{redacted}")
@@ -170,13 +298,15 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+		if isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldRune(r)
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+		// identities folds label case; a case spelling
+		// must not split one identity in two here either.
+		return strings.ToLower(fields[0])
 	}
 	return ""
 }
@@ -208,7 +338,7 @@ func parsePairs(raw string) [][2]string {
 // merely mentions a field is not form data.
 func formTenantFields(body string) map[string][]string {
 	out := map[string][]string{}
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" || len(trimmed) > 1<<20 {
 		return out
 	}
@@ -216,8 +346,8 @@ func formTenantFields(body string) map[string][]string {
 		return out
 	}
 	for _, pair := range parsePairs(trimmed) {
-		if isTenantField(pair[0]) {
-			out[pair[0]] = append(out[pair[0]], pair[1])
+		if field, ok := tenantFieldName(pair[0]); ok {
+			out[field] = append(out[field], pair[1])
 		}
 	}
 	return out
@@ -233,11 +363,43 @@ func valueString(value any) (string, bool) {
 		if n, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
 			return strconv.FormatInt(n, 10), true
 		}
-		// 1.0, 1e2 and 100 are one numeric tenant, not
-		// three; canonicalise integral spellings.
-		if f, err := strconv.ParseFloat(v.String(), 64); err == nil &&
-			f == float64(int64(f)) && f < 1e15 && f > -1e15 {
-			return strconv.FormatInt(int64(f), 10), true
+		// Decimal spellings of one number (1.50, 1.5,
+		// 15e-1, 1.0, 1e2) are one numeric tenant, not
+		// several — canonicalise exactly with big.Rat so
+		// float rounding never merges distinct values
+		// (1 vs 1.0000000000000001, 0 vs 1e-999). The
+		// length/exponent guard keeps a hostile exponent
+		// from minting a giant rational.
+		if len(v.String()) <= 128 {
+			if rat, ok := new(big.Rat).SetString(v.String()); ok {
+				if rat.IsInt() {
+					return rat.Num().String(), true
+				}
+				// Exact decimal expansion: a JSON decimal's
+				// reduced denominator is 2^a*5^b, so
+				// max(a,b) digits render it exactly.
+				den := new(big.Int).Set(rat.Denom())
+				digits := 0
+				for _, prime := range []int64{2, 5} {
+					count := 0
+					q, r := new(big.Int), new(big.Int)
+					for {
+						q.QuoRem(den, big.NewInt(prime), r)
+						if r.Sign() != 0 {
+							break
+						}
+						den.Set(q)
+						count++
+					}
+					if count > digits {
+						digits = count
+					}
+				}
+				if den.Cmp(big.NewInt(1)) == 0 && digits <= 1000 {
+					return rat.FloatString(digits), true
+				}
+				return rat.RatString(), true
+			}
 		}
 		return v.String(), true
 	case bool:
@@ -255,7 +417,7 @@ func bodyTenantFields(body string) map[string][]string {
 	if body == "" {
 		return out
 	}
-	parsed, err := jsonx.Parse([]byte(body))
+	parsed, err := jsonx.Parse([]byte(strings.TrimPrefix(body, "\ufeff")))
 	if err != nil {
 		// Not JSON: a form-encoded body carries the
 		// tenant from the client exactly the same way.
@@ -269,10 +431,26 @@ func bodyTenantFields(body string) map[string][]string {
 		switch v := value.(type) {
 		case *jsonx.Object:
 			for _, key := range v.Keys {
-				if isTenantField(key) {
-					if s, ok := valueString(v.Values[key]); ok {
-						out[key] = append(out[key], s)
+				if field, ok := tenantFieldName(key); ok {
+					// Scalar or array-of-scalars value:
+					// each element is a client-supplied
+					// tenant value.
+					var collect func(value any, depth int)
+					collect = func(value any, depth int) {
+						if depth <= 0 {
+							return
+						}
+						if arr, isArr := value.([]any); isArr {
+							for _, item := range arr {
+								collect(item, depth-1)
+							}
+							return
+						}
+						if s, ok := valueString(value); ok {
+							out[field] = append(out[field], s)
+						}
 					}
+					collect(v.Values[key], depth)
 				}
 				walk(v.Values[key], depth-1)
 			}
@@ -325,12 +503,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// An empty or whitespace-only value is no tenant
 		// at all, and padding around a value does not
 		// mint a second tenant.
-		value = strings.TrimSpace(value)
+		value = strings.TrimSpace(stripFormat(value))
 		if value == "" {
 			return
 		}
 		identity = normalizeLabel(identity)
-		key := template + "\x00" + field + "\x00" + location
+		// Aggregate by normalised field: alternating
+		// tenant_id/tenantId spellings is one field and
+		// must not dodge the varies verdict. The recorded
+		// spelling is the lexicographically smallest seen,
+		// so input order cannot change the entry.
+		key := template + "\x00" + normaliseField(field) + "\x00" + location
 		agg, ok := entries[key]
 		if !ok {
 			agg = &entryAgg{
@@ -341,13 +524,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entries[key] = agg
 		}
 		agg.entry.Hits++
+		if field < agg.entry.Field {
+			agg.entry.Field = field
+		}
 		if identity != "" {
 			agg.identity[identity] = true
+			// Unknown identities never aggregate: two
+			// unlabelled exchanges are not one identity
+			// sending two distinct values.
+			if agg.values[identity] == nil {
+				agg.values[identity] = map[string]bool{}
+			}
+			agg.values[identity][value] = true
 		}
-		if agg.values[identity] == nil {
-			agg.values[identity] = map[string]bool{}
-		}
-		agg.values[identity][value] = true
 		if status >= 200 && status < 300 {
 			agg.entry.Successes++
 		}
@@ -359,8 +548,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		if parsed, err := url.Parse(ex.URL); err == nil {
 			for _, pair := range parsePairs(parsed.RawQuery) {
-				if isTenantField(pair[0]) {
-					record(template, pair[0], LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
+				if field, ok := tenantFieldName(pair[0]); ok {
+					record(template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
+				}
+			}
+			// Matrix parameters (;tenant_id=2 on a path
+			// segment) carry the tenant from the client
+			// exactly like query parameters.
+			for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+				if i := strings.Index(seg, ";"); i >= 0 {
+					for _, pair := range parsePairs(seg[i+1:]) {
+						if field, ok := tenantFieldName(pair[0]); ok {
+							record(template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
+						}
+					}
 				}
 			}
 		}

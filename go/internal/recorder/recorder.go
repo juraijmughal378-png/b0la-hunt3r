@@ -145,6 +145,12 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 		return nil
 	}
 	identity.Label = normalizeLabel(identity.Label)
+	// Own the auth material: the caller's maps may be
+	// mutated or reused for another identity after
+	// construction, and that must not change (or race
+	// with) what this recorder sends.
+	identity.AuthHeaders = copyStringMap(identity.AuthHeaders)
+	identity.Cookies = copyStringMap(identity.Cookies)
 	return &Recorder{identity: identity, scope: s, client: &clone}
 }
 
@@ -171,7 +177,7 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 	}
 	req, err := http.NewRequest(method, url, bodyReader)
 	if err != nil {
-		return models.Exchange{}, err
+		return models.Exchange{}, scrubURLError(err)
 	}
 	for name, value := range r.identity.AuthHeaders {
 		req.Header.Set(name, value)
@@ -184,24 +190,22 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 	}
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return models.Exchange{}, err
+		return models.Exchange{}, scrubURLError(err)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
-		return models.Exchange{}, err
+		return models.Exchange{}, scrubURLError(err)
 	}
 	if len(respBody) > MaxResponseBytes {
 		return models.Exchange{}, fmt.Errorf(
 			"response body exceeds %d bytes; refusing to record", MaxResponseBytes)
 	}
 	// The fragment is never sent to the server and can
-	// carry tokens (OAuth implicit flow); it must not
-	// reach the recording or the export.
-	recordedURL := url
-	if i := strings.IndexByte(recordedURL, '#'); i >= 0 {
-		recordedURL = recordedURL[:i]
-	}
+	// carry tokens (OAuth implicit flow); embedded
+	// credentials likewise. Neither reaches the
+	// recording or the export.
+	recordedURL := scrubRecordedURL(url)
 	exchange := models.Exchange{
 		IdentityLabel: r.identity.Label,
 		Method:        method,
@@ -366,7 +370,7 @@ func toRecord(e models.Exchange) exchangeRecord {
 	return exchangeRecord{
 		IdentityLabel:   e.IdentityLabel,
 		Method:          e.Method,
-		URL:             e.URL,
+		URL:             scrubRecordedURL(e.URL),
 		Status:          e.Status,
 		RequestBody:     e.RequestBody,
 		ResponseBody:    e.ResponseBody,
@@ -477,14 +481,21 @@ func recordToExchange(item map[string]any) (models.Exchange, bool) {
 	if !ok {
 		return models.Exchange{}, false
 	}
+	// Same normalisation as Request/HAR import: padding
+	// or a newline in a foreign label must not split one
+	// identity into two or inject report lines.
+	label = normalizeLabel(label)
 	method, ok := item["method"].(string)
-	if !ok || strings.TrimSpace(method) == "" {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if !ok || !validMethodToken(method) {
 		return models.Exchange{}, false
 	}
 	url, ok := item["url"].(string)
-	if !ok || strings.TrimSpace(url) == "" {
+	url = strings.TrimSpace(url)
+	if !ok || url == "" || hasURLControl(url) {
 		return models.Exchange{}, false
 	}
+	url = scrubRecordedURL(url)
 	status, ok := numberToInt(item["status"])
 	if !ok || status < 100 || status > 599 {
 		return models.Exchange{}, false
@@ -760,12 +771,12 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 	methodRaw, _ := request["method"].(string)
 	method := strings.ToUpper(strings.TrimSpace(methodRaw))
 	urlRaw, _ := request["url"].(string)
-	reqURL := strings.TrimSpace(urlRaw)
-	if i := strings.IndexByte(reqURL, '#'); i >= 0 {
-		reqURL = reqURL[:i] // fragments can carry tokens; never sent, never stored
-	}
+	// Fragments and embedded credentials can carry
+	// tokens; never sent as-is, never stored.
+	reqURL := scrubRecordedURL(strings.TrimSpace(urlRaw))
 	status, ok := numberToInt(response["status"])
-	if method == "" || reqURL == "" || !ok || status < 100 || status > 599 {
+	if !validMethodToken(method) || reqURL == "" || hasURLControl(reqURL) ||
+		!ok || status < 100 || status > 599 {
 		// Status 0 (failed request) and other non-HTTP
 		// statuses are not exchanges; importing them
 		// would fabricate judgeable traffic.
@@ -800,7 +811,7 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 				decoded, err := decodeHarBase64(text)
 				if err != nil {
 					return models.Exchange{}, false, fmt.Errorf(
-						"%s: undecodable base64 response body for %s %s.", path, method, reqURL)
+						"%s: undecodable base64 response body for %s %s.", path, method, errorURL(reqURL))
 				}
 				responseBody = string(decoded)
 			} else {
@@ -857,6 +868,120 @@ func sortedKeys(m map[string]string) []string {
 // field, dropping format characters, so padding cannot
 // split one identity into two and a newline cannot
 // inject lines into reports that print the label.
+// scrubRecordedURL removes the parts of a URL that must
+// never reach a recording: the fragment (can carry OAuth
+// tokens, never sent to the server) and any userinfo
+// (embedded credentials). Everything else is preserved
+// byte-for-byte, query included — the query is part of
+// the request evidence. Applied at every boundary:
+// live recording, HAR import, exchange load, dump.
+func scrubRecordedURL(raw string) string {
+	if i := strings.IndexByte(raw, '#'); i >= 0 {
+		raw = raw[:i]
+	}
+	return scrubUserinfo(raw)
+}
+
+// scrubUserinfo strips "user:pass@" from every authority
+// in s (a recorded URL, or an allowlisted header value
+// such as an Origin a hostile peer filled with
+// credentials). String surgery, not url.Parse, so the
+// rest of the value is preserved exactly.
+func scrubUserinfo(s string) string {
+	search := 0
+	for search < len(s) {
+		var start int
+		if search == 0 && strings.HasPrefix(s, "//") {
+			start = 2
+		} else {
+			i := strings.Index(s[search:], "://")
+			if i < 0 {
+				return s
+			}
+			start = search + i + 3
+		}
+		end := len(s)
+		for j := start; j < len(s); j++ {
+			if strings.IndexByte("/?# \t\"'", s[j]) >= 0 {
+				end = j
+				break
+			}
+		}
+		if at := strings.LastIndexByte(s[start:end], '@'); at >= 0 {
+			s = s[:start] + s[start+at+1:]
+			end -= at + 1
+		}
+		search = end
+	}
+	return s
+}
+
+// errorURL is the form of a URL safe for an error string
+// (logs, reports): scrubRecordedURL plus the query cut,
+// since a query can carry access tokens.
+func errorURL(raw string) string {
+	raw = scrubRecordedURL(raw)
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		raw = raw[:i]
+	}
+	return raw
+}
+
+// scrubURLError rewrites a *url.Error's URL to errorURL
+// form so transport/construction errors cannot echo a
+// query token or embedded credentials. Other errors pass
+// through unchanged; wrapping (errors.Is/As) is kept.
+func scrubURLError(err error) error {
+	if ue, ok := err.(*url.Error); ok {
+		clone := *ue
+		clone.URL = errorURL(ue.URL)
+		return &clone
+	}
+	return err
+}
+
+// validMethodToken reports whether m is an RFC 9110
+// token, the only shape an HTTP method may take. A
+// foreign file's "G ET" is not an exchange.
+func validMethodToken(m string) bool {
+	if m == "" {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		c := m[i]
+		ok := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9') ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// hasURLControl reports whether s carries a control
+// character (tab included): such a URL in a foreign
+// file could forge log/report lines.
+func hasURLControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func normalizeLabel(label string) string {
 	fields := strings.Fields(label)
 	if len(fields) == 0 {

@@ -1,0 +1,4 @@
+case_id,method,url,verdict
+sample-read-1,GET,https://lab.example/identity/api/v2/vehicle/1/location,Bypassed!
+sample-delete-1,DELETE,https://lab.example/api/Addresss/1,Is Enforced???
+sample-function-1,GET,https://lab.example/api/Users,bypassed

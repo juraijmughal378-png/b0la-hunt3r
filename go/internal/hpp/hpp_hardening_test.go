@@ -103,8 +103,12 @@ func TestHardeningSecurityNameSpellings(t *testing.T) {
 			t.Errorf("%s: entries=%+v, want loud security duplicate", name, entries)
 		}
 	}
-	// Near misses stay quiet inventory.
-	for _, name := range []string{"identity", "user", "roles", "tokenize", "owner_id", "redirect_url"} {
+	// Near misses stay quiet inventory. (2026-12-19:
+	// user, owner_id and redirect_url moved to the loud
+	// vocabulary — identity/navigation names duplicated
+	// with different values are a bypass shape; see
+	// TestH19SecurityVocabulary.)
+	for _, name := range []string{"identity", "roles", "tokenize"} {
 		entries := Analyze([]models.Exchange{
 			ex("alice", "GET", "https://api.example.test/v1/x?"+name+"=a&"+name+"=b", 200, ""),
 		})

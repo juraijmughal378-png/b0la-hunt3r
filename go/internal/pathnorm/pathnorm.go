@@ -104,7 +104,10 @@
 package pathnorm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"regexp"
 	"sort"
 	"strconv"
@@ -184,9 +187,28 @@ type Entry struct {
 // value-free: shape names and counts only, never a
 // recorded path.
 func (e Entry) Detail() string {
-	shapes := strings.Join(e.Shapes, ", ")
+	known := map[string]bool{}
+	for _, s := range []string{ShapeDoubleSlash, ShapeDotSegment,
+		ShapeDotDotSegment, ShapeEncodedSlash, ShapeEncodedBackslash,
+		ShapeRawBackslash, ShapeEncodedDot, ShapeDoubleEncoded,
+		ShapeMatrixParam, ShapeTrailingSlash, ShapeCaseVariant,
+		ShapeEncodedUnreserved, ShapeControlChar} {
+		known[s] = true
+	}
+	var shapeNames, identities []string
+	for _, s := range e.Shapes {
+		if known[s] {
+			shapeNames = append(shapeNames, s)
+		}
+	}
+	for _, id := range e.Identities {
+		if d := normalizeLabel(id); d != "" {
+			identities = append(identities, d)
+		}
+	}
+	shapes := strings.Join(shapeNames, ", ")
 	seen := fmt.Sprintf("identities %s, statuses %s",
-		strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictVariantServedCanonicalRefused:
 		return fmt.Sprintf("non-canonical path spelling (%s) served 2xx while the canonical spelling was refused 401/403 for the same identity; %d served variant hit(s) of %d variant hit(s), canonical refused %d time(s), %s",
@@ -205,36 +227,146 @@ func (e Entry) Detail() string {
 	return seen
 }
 
-// normalizeLabel folds padded/control spellings of one
+// isFormatRune reports format/bidi/variation runes that
+// must never ride into output or split one spelling.
+func isFormatRune(r rune) bool {
+	return r == 0x00ad || r == 0x034f || r == 0x061c ||
+		r == 0x115f || r == 0x1160 || r == 0x17b4 || r == 0x17b5 ||
+		r == 0x180e || r >= 0x200b && r <= 0x200f ||
+		r >= 0x202a && r <= 0x202e || r >= 0x2060 && r <= 0x2064 ||
+		r >= 0x2066 && r <= 0x206f || r == 0xfeff || r == 0xffa0 ||
+		r >= 0xfe00 && r <= 0xfe0f || r >= 0xe0100 && r <= 0xe01ef
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'Α': 'A', 'Β': 'B',
+	'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N',
+	'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+}
+
+// foldLookalikes folds fullwidth ASCII and homoglyph
+// letters to the Latin letter they imitate and drops
+// format/bidi runes, so lookalike spellings aggregate
+// with the plain spelling instead of splitting.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if r == 0x3000 {
+			return ' '
+		}
+		if f, ok := homoglyphs[r]; ok {
+			return f
+		}
+		return r
+	}, s)
+}
+
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "sk-ant-", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin", "akia", "asia", "aiza",
+}
+
+// containsSecretShape reports credential-shaped material
+// glued anywhere in s, or a token/email-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			// AKIA/ASIA/AIza count only at key length.
+			if prefix == "akia" || prefix == "asia" || prefix == "aiza" {
+				if len(s) < 16 {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "sk-") && len(s) >= 12 {
+		return true
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '\\' ||
+			r == '|' || r == ',' || r == ';' || r == '='
+	}) {
+		if emailShaped(field) || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func emailShaped(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".") &&
+		!strings.ContainsAny(s, " \t\r\n")
+}
+
+func hashSuffix(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// normalizeLabel folds lookalike/format spellings of one
 // identity together (first field wins), so same-identity
-// evidence cannot be dodged by padding and a label cannot
-// inject Detail lines.
+// evidence cannot be dodged by respelling and a label
+// cannot inject Detail lines. Secret/email-shaped and
+// overlong labels render redacted/capped with a hash
+// suffix, so distinct labels never merge.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
+	folded := foldLookalikes(strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, label))
+	fields := strings.Fields(folded)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	name := fields[0]
+	if containsSecretShape(name) {
+		return "{redacted}~" + hashSuffix(name)
+	}
+	if runes := []rune(name); len(runes) > 128 {
+		return string(runes[:128]) + "~" + hashSuffix(name)
+	}
+	return name
 }
 
-// normalizeMethod upper-cases a method and drops all
-// whitespace/control characters inside it.
+// normalizeMethod folds lookalikes, upper-cases and drops
+// whitespace/control characters inside a method. A
+// secret-shaped, oversized or non-method-shaped recorded
+// method renders redacted instead of leaking.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200f || r == 0xfeff {
+	folded := foldLookalikes(method)
+	cleaned := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, folded)
+	upper := strings.ToUpper(cleaned)
+	if upper == "" {
+		return ""
+	}
+	if containsSecretShape(cleaned) || len(upper) > 16 ||
+		strings.ContainsFunc(upper, func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) {
+		return "{redacted}"
+	}
+	return upper
 }
 
 func joinStatuses(statuses []int) string {
@@ -283,7 +415,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		raw, host, ok := rawPathHost(e.URL)
-		if !ok {
+		if !ok || host == malformedHost {
 			continue
 		}
 		canonical := canonicalPath(raw)
@@ -636,6 +768,8 @@ func schemeAuthorityEnd(s string) int {
 // — one authority, however spelled, is one scope. A
 // non-default port stays: a different port is a
 // different origin.
+const malformedHost = "\x00malformed"
+
 func authorityHost(scheme, authority string) string {
 	if i := strings.LastIndex(authority, "@"); i >= 0 {
 		authority = authority[i+1:]
@@ -651,9 +785,36 @@ func authorityHost(scheme, authority string) string {
 	} else if i := strings.LastIndex(authority, ":"); i >= 0 {
 		host, port = authority[:i], authority[i+1:]
 	}
-	host = strings.TrimSuffix(strings.ToLower(percentDecode(host)), ".")
-	if scheme == "http" && port == "80" || scheme == "https" && port == "443" {
-		port = ""
+	host = strings.TrimRight(strings.ToLower(percentDecode(host)), ".")
+	host = foldLookalikes(host)
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 0 || n > 65535 {
+			return malformedHost
+		}
+		port = strconv.Itoa(n)
+		if scheme == "http" && n == 80 || scheme == "https" && n == 443 {
+			port = ""
+		}
+	}
+	if strings.HasPrefix(host, "[") {
+		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+			if ip.IsLoopback() {
+				host = "localhost"
+			} else {
+				host = "[" + ip.String() + "]"
+			}
+		}
+	} else if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
 	if isLoopbackHost(host) {
 		host = "localhost"
@@ -662,6 +823,90 @@ func authorityHost(scheme, authority string) string {
 		return host + ":" + port
 	}
 	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492), bounded and total (redirect precedent).
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }
 
 // isLoopbackHost reports whether a canonicalised host is
@@ -754,6 +999,7 @@ func canonicalPath(raw string) string {
 	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", "/")
 	decoded = strings.ReplaceAll(decoded, "\xc1\x9c", "/")
 	decoded = replaceUnicodeSlashes(decoded)
+	decoded = strings.ReplaceAll(decoded, "．", ".")
 	var stack []string
 	for _, seg := range strings.Split(decoded, "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
@@ -851,7 +1097,7 @@ func intrinsicShapes(raw string) map[string]bool {
 	if strings.Contains(lower, "%5c") {
 		shapes[ShapeEncodedBackslash] = true
 	}
-	if strings.Contains(lower, "%2e") {
+	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%u002e") {
 		shapes[ShapeEncodedDot] = true
 	}
 	if hasDoubleEncoding(lower) {
@@ -888,6 +1134,8 @@ func intrinsicShapes(raw string) map[string]bool {
 		// Encoded dots spell the same segment: %2e%2e and
 		// .%2e are dotdot segments, not a quieter shape.
 		decodedSeg := strings.ReplaceAll(strings.ToLower(seg), "%2e", ".")
+		decodedSeg = strings.ReplaceAll(decodedSeg, "%u002e", ".")
+		decodedSeg = strings.ReplaceAll(decodedSeg, "．", ".")
 		switch decodedSeg {
 		case ".":
 			shapes[ShapeDotSegment] = true
@@ -996,6 +1244,7 @@ func templateOf(canonical string) string {
 		if seg == "" {
 			continue
 		}
+		seg = scrubSegment(seg)
 		switch {
 		case hasControlOrInvalid(seg):
 			// A decoded control character (or invalid
@@ -1009,6 +1258,37 @@ func templateOf(canonical string) string {
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+var credentialNames = map[string]bool{
+	"password": true, "passwd": true, "pwd": true, "token": true,
+	"secret": true, "api_key": true, "apikey": true, "auth": true,
+	"session": true, "sessionid": true, "access_token": true,
+	"client_secret": true, "user": true, "username": true,
+	"root": true, "admin": true,
+}
+
+// scrubSegment keeps recorded secrets out of templates:
+// format/bidi runes drop, credential name=value/name:
+// pairs keep only the name, secret/email-shaped and
+// overlong segments redact whole. Ordinary structure
+// (password-reset, {userId}, en:us) stays readable.
+func scrubSegment(seg string) string {
+	seg = foldLookalikes(seg)
+	if len([]rune(seg)) > 128 || containsSecretShape(seg) ||
+		emailShaped(seg) {
+		return "{redacted}"
+	}
+	for _, sep := range []string{"=", ":"} {
+		if name, _, ok := strings.Cut(seg, sep); ok &&
+			credentialNames[strings.ToLower(name)] {
+			if sep == "=" {
+				return name + "={redacted}"
+			}
+			return "{redacted}"
+		}
+	}
+	return seg
 }
 
 func hasControlOrInvalid(seg string) bool {

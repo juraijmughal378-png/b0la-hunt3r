@@ -62,9 +62,11 @@ package bulk
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -118,17 +120,50 @@ type BulkOp struct {
 	siblingSchemes  []string
 }
 
+// safeMethod renders a spec-declared method for Detail:
+// the first run of letters, uppercased. Anything after a
+// control or separator is not a method and is dropped, so
+// a hostile spec cannot forge log lines through it.
+func safeMethod(method string) string {
+	var b strings.Builder
+	for _, r := range method {
+		if !unicode.IsLetter(r) {
+			break
+		}
+		b.WriteRune(unicode.ToUpper(r))
+	}
+	if b.Len() == 0 {
+		return "?"
+	}
+	return b.String()
+}
+
+// safeDetailPath renders a spec path for Detail: query and
+// fragment dropped, control/format runes neutralised, and
+// token-shaped segments folded via models.RedactPath.
+func safeDetailPath(path string) string {
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	if i := strings.IndexFunc(path, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}); i >= 0 {
+		path = path[:i]
+	}
+	return models.RedactPath(path)
+}
+
 // Detail explains the bulk operation in one sentence.
 func (b BulkOp) Detail() string {
 	sibling := "no single-item sibling exists in the spec, so the declared auth cannot be compared"
 	if b.Sibling != nil {
 		switch b.AuthVerdict {
 		case AuthMatches:
-			sibling = fmt.Sprintf("declares the same authentication as its single-item sibling %s %s", b.Sibling.Method, b.Sibling.Path)
+			sibling = fmt.Sprintf("declares the same authentication as its single-item sibling %s %s", safeMethod(b.Sibling.Method), safeDetailPath(b.Sibling.Path))
 		case AuthWeaker:
-			sibling = fmt.Sprintf("declares WEAKER authentication than its single-item sibling %s %s — the batch route is the softer target", b.Sibling.Method, b.Sibling.Path)
+			sibling = fmt.Sprintf("declares WEAKER authentication than its single-item sibling %s %s — the batch route is the softer target", safeMethod(b.Sibling.Method), safeDetailPath(b.Sibling.Path))
 		case AuthStronger:
-			sibling = fmt.Sprintf("declares stronger authentication than its single-item sibling %s %s", b.Sibling.Method, b.Sibling.Path)
+			sibling = fmt.Sprintf("declares stronger authentication than its single-item sibling %s %s", safeMethod(b.Sibling.Method), safeDetailPath(b.Sibling.Path))
 		}
 	}
 	visibility := ""
@@ -140,7 +175,14 @@ func (b BulkOp) Detail() string {
 	default:
 		visibility = "no recording exercised this operation, so the traffic half is unknown"
 	}
-	return fmt.Sprintf("%s %s takes %s (%s); %s; %s", b.Operation.Method, b.Operation.Path, b.Shape, b.ItemKind, sibling, visibility)
+	shape, itemKind := b.Shape, b.ItemKind
+	if shape != ShapeArrayBody && shape != ShapeIDsProperty {
+		shape = "unknown shape"
+	}
+	if itemKind != ItemIDScalars && itemKind != ItemIDObjects {
+		itemKind = "unknown items"
+	}
+	return fmt.Sprintf("%s %s takes %s (%s); %s; %s", safeMethod(b.Operation.Method), safeDetailPath(b.Operation.Path), shape, itemKind, sibling, visibility)
 }
 
 // resolveSchema follows a #/components/schemas/<Name> $ref one
@@ -175,7 +217,7 @@ func resolveSchema(schema map[string]any, spec map[string]any, depth int) map[st
 func isIDsName(name string) bool {
 	lowered := strings.ToLower(name)
 	return lowered == "ids" || strings.HasSuffix(lowered, "_ids") ||
-		strings.HasSuffix(name, "Ids")
+		strings.HasSuffix(name, "Ids") || strings.HasSuffix(name, "IDs")
 }
 
 // schemaType returns a schema's type, accepting the
@@ -202,6 +244,21 @@ func schemaType(schema map[string]any) string {
 }
 
 func requestBodySchema(op map[string]any, spec map[string]any) map[string]any {
+	schemas := requestBodySchemas(op, spec)
+	if len(schemas) == 0 {
+		return nil
+	}
+	return schemas[0]
+}
+
+// requestBodySchemas returns every declared request-body
+// schema in preference order: application/json first, then
+// the remaining media types sorted. Analyze checks each in
+// turn — an operation that accepts a bulk shape under any
+// declared representation (vendor +json, json with
+// parameters) is a bulk operation, and one representation's
+// plain schema must not shadow another's bulk schema.
+func requestBodySchemas(op map[string]any, spec map[string]any) []map[string]any {
 	body, _ := op["requestBody"].(map[string]any)
 	if body == nil {
 		return nil
@@ -226,28 +283,27 @@ func requestBodySchema(op map[string]any, spec map[string]any) map[string]any {
 	if content == nil {
 		return nil
 	}
-	media, _ := content["application/json"].(map[string]any)
-	if media == nil {
-		types := make([]string, 0, len(content))
-		for ct := range content {
+	types := make([]string, 0, len(content))
+	for ct := range content {
+		if ct != "application/json" {
 			types = append(types, ct)
 		}
-		sort.Strings(types)
-		for _, ct := range types {
-			media, _ = content[ct].(map[string]any)
-			if media != nil {
-				break
-			}
+	}
+	sort.Strings(types)
+	types = append([]string{"application/json"}, types...)
+	schemas := []map[string]any{}
+	for _, ct := range types {
+		media, _ := content[ct].(map[string]any)
+		if media == nil {
+			continue
 		}
+		schema, _ := media["schema"].(map[string]any)
+		if schema == nil {
+			continue
+		}
+		schemas = append(schemas, resolveSchema(schema, spec, 5))
 	}
-	if media == nil {
-		return nil
-	}
-	schema, _ := media["schema"].(map[string]any)
-	if schema == nil {
-		return nil
-	}
-	return resolveSchema(schema, spec, 5)
+	return schemas
 }
 
 // itemKindOf names what an array's items are: ID scalars
@@ -267,6 +323,25 @@ func itemKindOf(items map[string]any, spec map[string]any) string {
 	return ""
 }
 
+// cappedBelowBatch reports whether an array schema declares
+// maxItems < 2: such an array can never carry a batch, so
+// flagging it would be a false positive. A non-numeric
+// maxItems is malformed paperwork and caps nothing.
+func cappedBelowBatch(schema map[string]any) bool {
+	switch v := schema["maxItems"].(type) {
+	case float64:
+		return v < 2
+	case int:
+		return v < 2
+	case int64:
+		return v < 2
+	case json.Number:
+		f, err := v.Float64()
+		return err == nil && f < 2
+	}
+	return false
+}
+
 // bulkShapeOf reports whether a requestBody schema is a bulk
 // shape: a bare array of IDs, or an object with an ids/*_ids
 // array property of IDs. allOf/anyOf/oneOf compositions are
@@ -277,6 +352,9 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 	}
 	schema = resolveSchema(schema, spec, 5)
 	if schemaType(schema) == "array" {
+		if cappedBelowBatch(schema) {
+			return "", "", false
+		}
 		items, _ := schema["items"].(map[string]any)
 		if items == nil {
 			return "", "", false
@@ -301,7 +379,7 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 		if prop != nil {
 			prop = resolveSchema(prop, spec, 5)
 		}
-		if prop == nil || schemaType(prop) != "array" {
+		if prop == nil || schemaType(prop) != "array" || cappedBelowBatch(prop) {
 			continue
 		}
 		items, _ := prop["items"].(map[string]any)
@@ -354,7 +432,23 @@ func collectionPrefix(path string) string {
 		if lowered == "batch" || lowered == "bulk" || lowered == "multi" || lowered == "mass" {
 			return true
 		}
-		return strings.Contains(lowered, "bulk") || strings.Contains(lowered, "batch")
+		// Delimited verb compounds (batch-jobs,
+		// bulk-delete, deleteBulk) are verb segments;
+		// a name merely containing the letters with no
+		// word boundary (bulkhead, batchjobs) is a
+		// collection, not a verb.
+		for _, verb := range []string{"bulk", "batch"} {
+			if rest, ok := strings.CutPrefix(lowered, verb); ok && rest != "" &&
+				(rest[0] == '-' || rest[0] == '_' || (s[len(verb)] >= 'A' && s[len(verb)] <= 'Z')) {
+				return true
+			}
+			if rest, ok := strings.CutSuffix(lowered, verb); ok && rest != "" &&
+				(rest[len(rest)-1] == '-' || rest[len(rest)-1] == '_' ||
+					(s[len(s)-len(verb)] >= 'A' && s[len(s)-len(verb)] <= 'Z')) {
+				return true
+			}
+		}
+		return false
 	}
 	for len(segments) > 0 {
 		last := segments[len(segments)-1]
@@ -423,13 +517,128 @@ func coversSchemes(bulkSchemes, siblingSchemes []string) bool {
 	return true
 }
 
+// securityAlternatives returns an operation's declared
+// security requirement as OR-of-AND alternatives: each
+// alternative is the set of scheme/scope requirements that
+// must all hold (an empty set is optional/public auth).
+// The operation's own `security` wins; absent that, the
+// spec's global requirement applies. ok is false when
+// nothing readable is declared (undeclared or malformed),
+// leaving the caller to fall back on the rank comparison.
+func securityAlternatives(op, spec map[string]any) ([][]string, bool) {
+	raw, present := op["security"]
+	if !present {
+		raw, present = spec["security"]
+		if !present {
+			return nil, false
+		}
+	}
+	req, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	if len(req) == 0 {
+		return [][]string{{}}, true // declared public
+	}
+	alternatives := make([][]string, 0, len(req))
+	for _, entry := range req {
+		alt, ok := entry.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		set := []string{}
+		for name, scopesRaw := range alt {
+			if strings.TrimSpace(name) == "" {
+				return nil, false
+			}
+			scopes, ok := scopesRaw.([]any)
+			if !ok {
+				return nil, false
+			}
+			if len(scopes) == 0 {
+				set = append(set, name)
+			}
+			for _, scope := range scopes {
+				s, ok := scope.(string)
+				if !ok {
+					return nil, false
+				}
+				set = append(set, name+"\x00"+s)
+			}
+		}
+		sort.Strings(set)
+		alternatives = append(alternatives, set)
+	}
+	return alternatives, true
+}
+
+// compareAlternatives orders two OR-of-AND requirements:
+// bulk is weaker when some bulk alternative requires
+// nothing the sibling always requires (no sibling
+// alternative is a subset of it) — that alternative is a
+// softer way in. Stronger keeps the module's established
+// meaning (a rank gap, here: the sibling admits
+// unauthenticated access and the bulk op does not); a
+// bulk op that merely requires a superset still matches.
+func compareAlternatives(bulk, sibling [][]string) string {
+	subset := func(a, b []string) bool { // a ⊆ b
+		have := map[string]bool{}
+		for _, s := range b {
+			have[s] = true
+		}
+		for _, s := range a {
+			if !have[s] {
+				return false
+			}
+		}
+		return true
+	}
+	covered := func(alts, by [][]string) bool {
+		for _, alt := range alts {
+			ok := false
+			for _, other := range by {
+				if subset(other, alt) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	hasEmpty := func(alts [][]string) bool {
+		for _, alt := range alts {
+			if len(alt) == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case !covered(bulk, sibling):
+		return AuthWeaker
+	case hasEmpty(sibling) && !hasEmpty(bulk):
+		return AuthStronger
+	default:
+		return AuthMatches
+	}
+}
+
 // batchSize returns the largest array of IDs in a request
 // body: an array under an `ids` / `*_ids` key, or an array of
 // objects each carrying an `id` field. Zero when the body
 // carries no ID array — mirroring secondpath's rule, which
 // this module reuses for the recordings half.
+// maxBatchBodyScan caps recorded-body parsing, matching
+// the codebase's 1 MiB body-scan convention: a hostile
+// recording must not make every exchange parse unbounded
+// JSON. Over-cap bodies are unmeasured (0), not parsed.
+const maxBatchBodyScan = 1 << 20
+
 func batchSize(body string) int {
-	if body == "" {
+	if body == "" || len(body) > maxBatchBodyScan {
 		return 0
 	}
 	parsed, err := jsonx.Parse([]byte(body))
@@ -509,8 +718,21 @@ func idString(value any) (string, bool) {
 	case string:
 		return v, true
 	case json.Number:
-		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
-			return v.String(), true
+		s := v.String()
+		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return s, true
+		}
+		// Integers beyond int64 (snowflake IDs) are
+		// still IDs, as are integral values in float
+		// or exponent notation (2.0, 2e3); a genuinely
+		// fractional value is not an ID.
+		if digits := strings.TrimPrefix(s, "-"); digits != "" &&
+			strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			return s, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil &&
+			!math.IsInf(f, 0) && math.Trunc(f) == f {
+			return s, true
 		}
 		return "", false
 	default:
@@ -571,8 +793,13 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 			continue
 		}
 		details := operationDetails(spec, method, op.Path)
-		schema := requestBodySchema(details, spec)
-		shape, itemKind, ok := bulkShapeOf(schema, spec)
+		var shape, itemKind string
+		ok := false
+		for _, schema := range requestBodySchemas(details, spec) {
+			if shape, itemKind, ok = bulkShapeOf(schema, spec); ok {
+				break
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -597,7 +824,20 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 			b.siblingAuthRank = authRank(sibAuth.State)
 			b.siblingSchemes = sibAuth.Schemes
 			bulkRank := authRank(bulkAuth.State)
+			// When both sides declare readable
+			// requirements, compare the full
+			// OR-of-AND alternatives (scopes
+			// included): the rank/first-alternative
+			// view misses a weaker extra
+			// alternative and misorders optional
+			// vs public. Undeclared/malformed
+			// sides fall back on rank + coverage.
+			bulkAlts, bulkOK := securityAlternatives(details, spec)
+			sibAlts, sibOK := securityAlternatives(
+				operationDetails(spec, sib.Method, sib.Path), spec)
 			switch {
+			case bulkOK && sibOK:
+				b.AuthVerdict = compareAlternatives(bulkAlts, sibAlts)
 			case bulkRank < b.siblingAuthRank:
 				b.AuthVerdict = AuthWeaker
 			case bulkRank > b.siblingAuthRank:

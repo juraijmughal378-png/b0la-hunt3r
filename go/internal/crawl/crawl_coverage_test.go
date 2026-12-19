@@ -2,6 +2,7 @@ package crawl
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,7 +23,12 @@ func TestRecordRefreshRejectedAborts(t *testing.T) {
 			_, _ = w.Write([]byte(`{"message":"bad credentials"}`))
 			return
 		}
+		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), "bob") {
+			_, _ = w.Write([]byte(`{"token": "jwt-bob-1"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"token": "jwt-alice-1"}`))
 	}))
 	defer login.Close()

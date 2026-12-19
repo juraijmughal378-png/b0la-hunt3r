@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -43,6 +44,11 @@ var AuthzClaimNames = map[string]bool{
 	"is_admin": true, "admin": true, "isAdmin": true,
 	"authorities": true, "access_level": true, "org_id": true,
 	"account_type": true, "user_role": true, "userRole": true,
+	// 2026-12-19: Django flags, entitlement/clearance
+	// vocabulary, organisation/workspace tenancy.
+	"is_superuser": true, "superuser": true, "is_staff": true,
+	"privileges": true, "entitlements": true, "clearance": true,
+	"organization_id": true, "workspace_id": true, "company_id": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -54,6 +60,10 @@ var IDClaimNames = map[string]bool{
 	"id": true, "email": true, "username": true,
 	"subject": true, "account_id": true,
 	"preferred_username": true, "oid": true,
+	// 2026-12-19: customer/member/employee IDs, Azure
+	// upn/unique_name.
+	"customer_id": true, "member_id": true, "employee_id": true,
+	"upn": true, "unique_name": true,
 }
 
 var sigRe = regexp.MustCompile(`^[A-Za-z0-9_-]+={0,2}$`)
@@ -68,9 +78,17 @@ func b64URLDecode(segment string) (map[string]any, bool) {
 	if len(segment) > maxSegment {
 		return nil, false
 	}
+	segment = strings.TrimRight(segment, "=")
 	padded := segment + strings.Repeat("=", (4-len(segment)%4)%4)
 	raw, err := base64.URLEncoding.DecodeString(padded)
 	if err != nil {
+		return nil, false
+	}
+	// Duplicate keys are a parser differential (first-
+	// wins vs last-wins libraries disagree on alg and
+	// claim types), so a segment carrying them at any
+	// depth is refused (2026-12-19).
+	if !noDuplicateKeys(raw) {
 		return nil, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -88,6 +106,55 @@ func b64URLDecode(segment string) (map[string]any, bool) {
 		return nil, false
 	}
 	return value, true
+}
+
+// noDuplicateKeys walks one JSON value and reports
+// whether every object in it has distinct keys. A
+// malformed value reports false; the caller's decode
+// then fails on its own terms.
+func noDuplicateKeys(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // 1e999 must not kill the walk
+	return walkJSONValue(dec)
+}
+
+func walkJSONValue(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return true
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			key, ok := keyTok.(string)
+			if !ok || seen[key] {
+				return false
+			}
+			seen[key] = true
+			if !walkJSONValue(dec) {
+				return false
+			}
+		}
+	case '[':
+		for dec.More() {
+			if !walkJSONValue(dec) {
+				return false
+			}
+		}
+	default:
+		return false
+	}
+	_, err = dec.Token() // closing delimiter
+	return err == nil
 }
 
 // DecodeJWT splits a JWT into (header, payload) without verifying
@@ -139,10 +206,15 @@ func jsonType(value any) string {
 // or "" when it carries neither.
 func tokenCandidates(identity models.Identity) []string {
 	out := []string{}
-	if t := tokenFromHeaders(identity); t != "" {
-		out = append(out, t)
-	}
-	for _, name := range []string{"token", "access_token", "accessToken", "jwt", "auth_token"} {
+	out = append(out, tokenFromHeaders(identity)...)
+	for _, name := range []string{
+		"token", "access_token", "accessToken", "jwt", "auth_token",
+		// 2026-12-19: OIDC id_token and session cookies
+		// carrying a JWT. Unparseable values are skipped
+		// by the caller, so extra names cannot shadow a
+		// real token.
+		"id_token", "idToken", "session", "sessionid",
+	} {
 		// Case-variant duplicate names resolve in a
 		// fixed order (exact-case first), never by map
 		// iteration (wave 43).
@@ -155,27 +227,61 @@ func tokenCandidates(identity models.Identity) []string {
 			}
 			if value != "" {
 				out = append(out, value)
+				// Percent-encoded dots (some frameworks
+				// encode cookie values) decode to the
+				// same token (2026-12-19).
+				if strings.Contains(value, "%2") {
+					if unescaped, err := url.PathUnescape(value); err == nil &&
+						unescaped != value {
+						out = append(out, unescaped)
+					}
+				}
 			}
 		}
 	}
 	return out
 }
 
-func tokenFromHeaders(identity models.Identity) string {
+// tokenFromHeaders collects header-carried candidates:
+// Authorization Bearer (capitalised spelling first,
+// wave 43), a raw JWT in Authorization with no scheme,
+// and the X-*-Token header family (2026-12-19).
+func tokenFromHeaders(identity models.Identity) []string {
+	out := []string{}
 	for _, name := range sortedNameVariants(identity.AuthHeaders, "authorization") {
-		fields := strings.Fields(identity.AuthHeaders[name])
-		if len(fields) == 2 && strings.EqualFold(fields[0], "bearer") {
-			return fields[1]
+		value := strings.TrimSpace(identity.AuthHeaders[name])
+		if fields := strings.Fields(value); len(fields) == 2 &&
+			strings.EqualFold(fields[0], "bearer") {
+			out = append(out, fields[1])
+		} else if jwtShaped(value) {
+			out = append(out, value)
 		}
 	}
-	return ""
+	for _, header := range []string{
+		"x-access-token", "x-auth-token", "x-jwt", "x-id-token",
+	} {
+		for _, name := range sortedNameVariants(identity.AuthHeaders, header) {
+			value := strings.Trim(strings.TrimSpace(identity.AuthHeaders[name]), `"'`)
+			if fields := strings.Fields(value); len(fields) == 2 &&
+				strings.EqualFold(fields[0], "bearer") {
+				value = fields[1]
+			}
+			if value != "" {
+				out = append(out, value)
+			}
+		}
+	}
+	return out
 }
 
-// sortedNameVariants returns the map keys that match name
-// case-insensitively (after trimming) in byte order
-// (capitalised spelling first), so duplicate spellings
-// resolve deterministically, never by map iteration
-// (wave 43).
+// jwtShaped reports whether a value has the three
+// dot-separated segments of a JWT (shape only; decode
+// decides).
+func jwtShaped(value string) bool {
+	return strings.Count(value, ".") == 2 &&
+		!strings.ContainsAny(value, " \t\r\n")
+}
+
 func sortedNameVariants(m map[string]string, name string) []string {
 	var out []string
 	for key := range m {
@@ -188,11 +294,15 @@ func sortedNameVariants(m map[string]string, name string) []string {
 }
 
 func TokenForIdentity(identity models.Identity) string {
-	candidates := tokenCandidates(identity)
-	if len(candidates) == 0 {
-		return ""
+	// First parseable candidate: a junk Authorization
+	// header must not shadow a real cookie token
+	// (2026-12-19).
+	for _, candidate := range tokenCandidates(identity) {
+		if _, _, ok := DecodeJWT(candidate); ok {
+			return candidate
+		}
 	}
-	return candidates[0]
+	return ""
 }
 
 // claimEntries returns claim (dotted-name, JSON type) pairs for a
@@ -339,14 +449,33 @@ func CompareInventories(inventories []models.JwtClaimInventory) InventoryCompari
 	if len(inventories) == 0 {
 		return empty
 	}
+	// Claim paths are sanitised on the way in: a
+	// hand-built inventory must not smuggle secret-
+	// shaped or newline-bearing paths into the
+	// comparison (2026-12-19). A path recorded with
+	// two types in one inventory keeps both: the type
+	// set is the state, never last-wins.
 	byLabel := make([]map[string]string, 0, len(inventories))
 	allNames := make(map[string]bool)
 	for _, inv := range inventories {
-		claims := make(map[string]string, len(inv.Claims))
+		types := make(map[string]map[string]bool, len(inv.Claims))
 		for _, entry := range inv.Claims {
 			typ, _ := entry.Value.(string)
-			claims[entry.Path] = typ
-			allNames[entry.Path] = true
+			path := sanitiseClaimPath(entry.Path)
+			if types[path] == nil {
+				types[path] = map[string]bool{}
+			}
+			types[path][typ] = true
+			allNames[path] = true
+		}
+		claims := make(map[string]string, len(types))
+		for path, set := range types {
+			joined := make([]string, 0, len(set))
+			for typ := range set {
+				joined = append(joined, typ)
+			}
+			sort.Strings(joined)
+			claims[path] = strings.Join(joined, "+")
 		}
 		byLabel = append(byLabel, claims)
 	}
@@ -373,7 +502,7 @@ func CompareInventories(inventories []models.JwtClaimInventory) InventoryCompari
 	for i, inv := range inventories {
 		set := make(map[string]bool, len(inv.AuthzClaims))
 		for _, name := range inv.AuthzClaims {
-			set[name] = true
+			set[sanitiseClaimPath(name)] = true
 		}
 		if i == 0 {
 			shared = set
@@ -411,7 +540,7 @@ func normaliseClaimLeaf(leaf string) string {
 			return r
 		}
 		return -1
-	}, strings.ToLower(leaf))
+	}, strings.ToLower(foldLookalikes(leaf)))
 }
 
 var authzNormalised = func() map[string]bool {
@@ -443,15 +572,127 @@ var claimNameRe = regexp.MustCompile(`^[A-Za-z0-9_\-\.]{1,64}$`)
 
 // sanitiseClaimName: claim names are recorded, so a
 // secret-shaped or email-shaped name must not leak.
+// Namespaced names (Auth0 URI namespaces, Microsoft
+// schema URIs, URNs) keep only their leaf under a
+// {ns} marker: the namespace can carry secret
+// material, the leaf carries the authorisation weight
+// (2026-12-19). Lookalike spellings (fullwidth,
+// homoglyph, format characters) fold to the plain
+// name instead of vanishing (2026-12-19).
 func sanitiseClaimName(name string) string {
+	name = strings.Trim(foldLookalikes(name), ".")
+	if i := strings.LastIndexAny(name, "/:"); i >= 0 {
+		leaf := sanitiseClaimName(name[i+1:])
+		if leaf == "{claim}" {
+			return "{claim}"
+		}
+		return "{ns}." + leaf
+	}
 	lower := strings.ToLower(name)
 	if !claimNameRe.MatchString(name) || strings.Contains(name, "@") ||
 		len(name) > 32 || strings.Contains(lower, "secret") ||
 		strings.Contains(lower, "password") || strings.Contains(lower, "s3cr3t") ||
+		credentialPrefix(lower) || tokenShapedName(name) ||
 		idShapedClaimName(name) {
 		return "{claim}"
 	}
 	return name
+}
+
+// credentialPrefixes are provider credential shapes a
+// claim name or identity label must never print
+// verbatim (2026-12-19).
+var credentialPrefixes = []string{
+	"sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+	"xoxa-", "xoxp-", "xoxr-", "xoxs-", "akia", "asia",
+	"aiza", "ya29.",
+}
+
+func credentialPrefix(lower string) bool {
+	for _, prefix := range credentialPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// tokenShapedName reports whether a name is a long
+// mixed-class token wearing a name's clothes (upper +
+// lower + digit, 20+ chars). Ordinary claim vocabulary
+// (preferred_username, organizationIdentifier) never
+// mixes all three classes at that length (2026-12-19).
+func tokenShapedName(name string) bool {
+	if len(name) < 20 {
+		return false
+	}
+	var upper, lower, digit bool
+	for _, r := range name {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= '0' && r <= '9':
+			digit = true
+		}
+	}
+	return upper && lower && digit
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/
+// Greek homoglyph letters to the Latin letter they
+// imitate and drops format/bidi characters, so a
+// lookalike claim name aggregates with the plain
+// spelling (2026-12-19, sibling pattern in exposure
+// and shadow).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r == 0x00ad || r == 0x2060 ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2066 && r <= 0x2069:
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'κ': 'k', 'ι': 'i', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x', 'ω': 'w',
+}
+
+// sanitiseClaimPath sanitises a dotted claim path from
+// a hand-built inventory segment by segment, so
+// comparison output cannot smuggle secret-shaped or
+// newline-bearing paths (2026-12-19). {ns}/{claim}
+// markers recorded by sanitiseClaimName pass through.
+func sanitiseClaimPath(path string) string {
+	if strings.ContainsAny(path, "/:") {
+		return sanitiseClaimName(path)
+	}
+	segments := strings.Split(path, ".")
+	for i, segment := range segments {
+		if segment == "{ns}" || segment == "{claim}" {
+			continue
+		}
+		segments[i] = sanitiseClaimName(segment)
+	}
+	return strings.Join(segments, ".")
 }
 
 // idShapedClaimName reports whether a claim name is an
@@ -505,10 +746,18 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	// A token- or email-shaped label is credential/PII
+	// material, not an identity name (2026-12-19).
+	if strings.Contains(fields[0], "@") ||
+		credentialPrefix(strings.ToLower(fields[0])) ||
+		jwtShaped(fields[0]) {
+		return "{redacted}"
+	}
+	return fields[0]
 }
 
 // arrayClaimEntries expands objects inside an array claim

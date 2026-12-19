@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -105,12 +106,33 @@ func safeSchemeName(name string) string {
 	if len(name) > 128 || models.IsTokenPathSegment(name) {
 		return "{redacted}"
 	}
+	return neutraliseControls(name)
+}
+
+// neutraliseControls replaces control and format
+// characters with '?': ASCII and C1 controls, line and
+// paragraph separators, and the Unicode format set
+// (bidi overrides/isolates, zero-width and word-joiner
+// characters, BOM, soft hyphen) that terminals and log
+// viewers honour for spoofing. Ordinary letters —
+// including non-ASCII ones — pass through, so distinct
+// names stay distinct.
+func neutraliseControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		switch {
+		case unicode.IsControl(r):
+			return '?'
+		case r == 0x00ad, r == 0x061c, r == 0x180e,
+			r >= 0x200b && r <= 0x200f,
+			r == 0x2028, r == 0x2029,
+			r >= 0x202a && r <= 0x202e,
+			r >= 0x2060 && r <= 0x2064,
+			r >= 0x2066 && r <= 0x2069,
+			r == 0xfeff, r >= 0xfff9 && r <= 0xfffb:
 			return '?'
 		}
 		return r
-	}, name)
+	}, s)
 }
 
 // safeStructural reports whether a description field
@@ -147,8 +169,19 @@ func safeScalar(value any) (string, bool) {
 			return v, true
 		}
 		return "", false
-	case bool, json.Number:
+	case bool:
 		return pythonStr(value, ""), true
+	case json.Number:
+		// A Number is just a string underneath: render
+		// only a short, syntactically valid JSON number,
+		// never arbitrary or unbounded text smuggled in
+		// through the type.
+		if len(v) == 0 || len(v) > 64 ||
+			!(v[0] == '-' || v[0] >= '0' && v[0] <= '9') ||
+			!json.Valid([]byte(v)) {
+			return "", false
+		}
+		return v.String(), true
 	default:
 		return "", false
 	}
@@ -220,7 +253,11 @@ func truthy(value any) bool {
 // alternative of a `security` requirement list (`[{schemeA: []},
 // {schemeB: []}]` -> the first alternative's names).
 // Blank names are dropped and names are rendered through
-// safeSchemeName, de-duplicated after sanitising.
+// safeSchemeName, de-duplicated after sanitising. An
+// entry whose value is not a list of scope strings (the
+// only shape OpenAPI allows) is malformed paperwork and
+// earns no name here, so it cannot make an operation
+// read as secured.
 func requirementSchemes(requirement any) []string {
 	req, ok := requirement.([]any)
 	if !ok || len(req) == 0 {
@@ -232,8 +269,8 @@ func requirementSchemes(requirement any) []string {
 	}
 	seen := make(map[string]bool, len(first))
 	names := make([]string, 0, len(first))
-	for name := range first {
-		if !validSchemeName(name) {
+	for name, scopes := range first {
+		if !validSchemeName(name) || !validScopes(scopes) {
 			continue
 		}
 		safe := safeSchemeName(name)
@@ -244,6 +281,22 @@ func requirementSchemes(requirement any) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// validScopes reports whether a requirement entry's
+// value is a list of scope strings (empty for schemes
+// without scopes).
+func validScopes(value any) bool {
+	scopes, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	for _, scope := range scopes {
+		if _, ok := scope.(string); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // analyzeRequirement classifies a non-empty `security`
@@ -289,12 +342,7 @@ func safePath(path string) string {
 }
 
 func safePathSegment(segment string) string {
-	segment = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return '?'
-		}
-		return r
-	}, segment)
+	segment = neutraliseControls(segment)
 	if len(segment) > 256 {
 		return "{redacted}"
 	}

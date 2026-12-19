@@ -9,7 +9,7 @@ Signals are cheap. Findings need evidence.</p>
   <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-red"></a>
   <img alt="Go" src="https://img.shields.io/badge/Go-1.23-00ADD8">
   <img alt="Go tests" src="https://img.shields.io/badge/Go%20tests-5687%20passing-brightgreen">
-  <img alt="CLI commands" src="https://img.shields.io/badge/CLI%20commands-187-orange">
+  <img alt="CLI commands" src="https://img.shields.io/badge/CLI%20commands-189-orange">
   <a href="https://doi.org/10.5281/zenodo.24779286"><img alt="DOI" src="https://zenodo.org/badge/DOI/10.5281/zenodo.24779286.svg"></a>
   <a href="https://github.com/juraijmughal378-png/b0la-hunt3r/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/juraijmughal378-png/b0la-hunt3r?style=flat&color=yellow"></a>
 </p>
@@ -23,7 +23,7 @@ Signals are cheap. Findings need evidence.</p>
   <a href="https://juraijmughal378-png.github.io/juraij-cyber-portfolio/"><b>Author portfolio</b></a>
 </p>
 
-> **Project status:** Active development, Dec 2026 → Jan 2027. The identity engine, recorder, ownership map, signal inventories, calibration layer, offline safety-policy audit and proof contract are built and tested. The proof core is live: canary planting (`plant-canary`), cross-identity replay (`replay`), write/delete state verification (`verify-write`, `authz-matrix`), vertical function-level verification (`verify-action`, 181st CLI), the offline similarity-baseline benchmark (`similarity-bench`, 182nd), client-grade report aggregation (`client-report`, 183rd), the deterministic oracle and replayable evidence packs. **Live-lab proof landed 2026-12-16** (see [`labs/verification/live-proof-2026-12-16.md`](labs/verification/live-proof-2026-12-16.md)): read BOLA **CONFIRMED** on crAPI (bob replaying alice's vehicle-location request received her coordinates and email; unauthenticated 401; private-value proof, second clean run, controls clean) and write BOLA **CONFIRMED** on Juice Shop (bob's address `PUT` rewrote alice's canary address and transferred ownership; `verify-write` confirmed twice, cleanup verified). **Live BFLA proof landed 2026-12-17** (see [`labs/verification/live-proof-2026-12-17.md`](labs/verification/live-proof-2026-12-17.md)): with Juice Shop's seeded admin as the baseline identity, bob's `GET /api/Users` was **CONFIRMED** `function_level` (admin proof value served to a regular user, unauthenticated 401, reflection clean, second clean run), and the Juice Shop write BOLA was re-confirmed on the fresh lab database. Honest limits: Juice Shop address read and `DELETE` stayed defended (`NOT_CONFIRMED`), crAPI community-post PUT/DELETE as bob were also refused/no-op, so live delete confirmation is still outstanding; `similarity-bench` is an offline reimplementation baseline, **not** Autorize/Burp, and the live benchmark against Autorize itself has not been run. A crAPI community canary post mechanically confirmed, then was analyst-downgraded as shared forum content by design — not a reportable BOLA (see dev log).
+> **Project status:** Active development, Dec 2026 → Jan 2027. The identity engine, recorder, ownership map, signal inventories, calibration layer, offline safety-policy audit and proof contract are built and tested. The proof core is live: canary planting (`plant-canary`), cross-identity replay (`replay`), write/delete state verification (`verify-write`, `authz-matrix`), vertical function-level verification (`verify-action`, 181st CLI), the offline similarity-baseline benchmark (`similarity-bench`, 182nd), client-grade report aggregation (`client-report`, 183rd), the deterministic oracle and replayable evidence packs. **Live-lab proof landed 2026-12-16** (see [`labs/verification/live-proof-2026-12-16.md`](labs/verification/live-proof-2026-12-16.md)): read BOLA **CONFIRMED** on crAPI (bob replaying alice's vehicle-location request received her coordinates and email; unauthenticated 401; private-value proof, second clean run, controls clean) and write BOLA **CONFIRMED** on Juice Shop (bob's address `PUT` rewrote alice's canary address and transferred ownership; `verify-write` confirmed twice, cleanup verified). **Live BFLA proof landed 2026-12-17** (see [`labs/verification/live-proof-2026-12-17.md`](labs/verification/live-proof-2026-12-17.md)): with Juice Shop's seeded admin as the baseline identity, bob's `GET /api/Users` was **CONFIRMED** `function_level` (admin proof value served to a regular user, unauthenticated 401, reflection clean, second clean run), and the Juice Shop write BOLA was re-confirmed on the fresh lab database. Honest limits: Juice Shop address read and `DELETE` stayed defended (`NOT_CONFIRMED`), crAPI community-post PUT/DELETE as bob were also refused/no-op, so live delete confirmation is still outstanding; `similarity-bench` is an offline reimplementation baseline, **not** Autorize/Burp, and the live benchmark against Autorize itself has not been run (`autorize-import`, CLI 189, now parses Autorize verdict exports for that benchmark, but no Autorize run has happened). GraphQL read/delete judging is proven in a self-built controlled local lab (`gql-live`, CLI 188, 2026-12-19: direct/node/nested reads and the delete mutation CONFIRMED when vulnerable, NOT_CONFIRMED when defended, partial-fix shape named per path) — engine evidence only, not a third-party GraphQL proof. A crAPI community canary post mechanically confirmed, then was analyst-downgraded as shared forum content by design — not a reportable BOLA (see dev log).
 
 *"Another access-control scanner? Let us guess — it swaps an ID and calls every 200 a finding."*
 
@@ -238,7 +238,7 @@ Progress so far:
 
 ## Command line
 
-Selected commands — full list of all 187 in [docs/cli-catalogue.md](docs/cli-catalogue.md).
+Selected commands — full list of all 189 in [docs/cli-catalogue.md](docs/cli-catalogue.md).
 
 ```bash
 b0la-hunt3r http://127.0.0.1:3000     # scope-check a target (refused if out of scope)
@@ -329,6 +329,8 @@ b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> --url <u
 b0la-hunt3r client-report [--matrix <matrix.json>] [--format md|html] [--out <report>] <pack.json> [...]   # client-grade report from evidence packs (confirmed-only counts)
 b0la-hunt3r bench --iterations 20 alice.json bob.json   # offline signals roll-up timing (total / per-iteration / per-exchange ms)
 b0la-hunt3r similarity-bench   # offline verdict benchmark: similarity baseline (reimplementation, not Autorize/Burp) vs deterministic oracle
+b0la-hunt3r gql-live --mode partial   # controlled local GraphQL lab proof: direct/node/viewer/delete, three modes (loopback, self-built)
+b0la-hunt3r autorize-import --json verdicts.csv   # normalise Autorize verdicts to bench-manifest labels (indeterminate preserved)
 ```
 
 Try the bundled sample on a fresh clone:

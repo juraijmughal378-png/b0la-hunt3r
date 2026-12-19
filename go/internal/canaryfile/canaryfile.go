@@ -147,7 +147,11 @@ const maxMarkerFileBytes = 4096
 // rather than handing back something the oracle would
 // never match. The path itself must be a regular file: a
 // symlink can be repointed at another file, and a FIFO or
-// device can block or stream forever.
+// device can block or stream forever. The parent must not
+// be a symlink either (Write refuses to plant through one,
+// so a marker reached through one was not planted by
+// Write), and the file mode must satisfy the same
+// 0600-or-stricter rule CheckPermissions reports.
 func Read(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("canary marker file path is required")
@@ -159,14 +163,23 @@ func Read(path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("canary marker path %s is not a regular file (mode %s)", redactMarkers(path), info.Mode())
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		// A group/other-accessible marker file has
-		// already exposed the secret (or was planted
-		// by someone else); refuse rather than trust
-		// it. CheckPermissions reports the same rule.
-		return "", fmt.Errorf("canary marker file %s has mode %04o; want 0600 or stricter", redactMarkers(path), info.Mode().Perm())
+	if info.Mode().Perm()&^FileMode != 0 ||
+		info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		// A group/other-accessible, executable, or
+		// special-bit marker file has already exposed
+		// the secret (or was planted by someone else);
+		// refuse rather than trust it. This is exactly
+		// the rule CheckPermissions reports — the two
+		// must never disagree.
+		return "", fmt.Errorf("canary marker file %s has mode %v; want 0600 or stricter", redactMarkers(path), info.Mode())
 	}
-	if err := checkAncestors(filepath.Dir(path)); err != nil {
+	dir := filepath.Dir(path)
+	if dinfo, err := os.Lstat(dir); err != nil {
+		return "", wrapErr("stat canary marker directory", err)
+	} else if dinfo.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("canary marker directory %s is a symlink; refusing to read through it", redactMarkers(dir))
+	}
+	if err := checkAncestors(dir); err != nil {
 		return "", err
 	}
 	f, err := os.Open(path)

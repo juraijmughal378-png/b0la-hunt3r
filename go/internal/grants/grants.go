@@ -151,6 +151,15 @@ var revokeWords = map[string]string{
 	"unshare":     "share",
 }
 
+// cancelWords name ending a grant without the un- prefix:
+// POST /subscriptions/{id}/cancel, .../share/revoke. A
+// cancel route never creates a grant; with the object
+// named it revokes the grant kind named beside it.
+var cancelWords = map[string]bool{
+	"cancel": true, "revoke": true, "remove": true,
+	"disable": true, "deactivate": true, "delete": true,
+}
+
 // normalizeWord lowercases a path segment or action value and
 // strips separators, so "saved-search", "saved_search" and
 // "SavedSearch" all land on "savedsearch".
@@ -206,7 +215,8 @@ func displayLabel(key string) string {
 	if key == "" {
 		return "(unknown)"
 	}
-	if strings.Contains(key, "@") || models.IsTokenPathSegment(key) {
+	if strings.Contains(key, "@") || hasSecretPrefix(key) ||
+		models.IsTokenPathSegment(key) {
 		return "{redacted}"
 	}
 	if runes := []rune(key); len(runes) > 128 {
@@ -223,6 +233,16 @@ var secretPrefixes = []string{
 	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
 }
 
+func hasSecretPrefix(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // displayObjectID renders an object ID for output. Ordinary
 // IDs print as recorded; a token/email/secret-shaped,
 // whitespace-bearing or over-long ID is tracked internally
@@ -231,11 +251,8 @@ func displayObjectID(id string) string {
 	if id == "" {
 		return ""
 	}
-	lowered := strings.ToLower(id)
-	for _, prefix := range secretPrefixes {
-		if strings.HasPrefix(lowered, prefix) {
-			return "{redacted}"
-		}
+	if hasSecretPrefix(id) {
+		return "{redacted}"
 	}
 	if len(id) > 64 || strings.Contains(id, "@") ||
 		strings.ContainsAny(id, " \t\r\n") ||
@@ -351,6 +368,9 @@ func displaySegment(seg string) string {
 	if isIDShaped(seg) {
 		return "{id}"
 	}
+	if hasSecretPrefix(seg) {
+		return "{redacted}"
+	}
 	if len(seg) > 64 || strings.ContainsAny(seg, "=;@") {
 		if folded := models.FoldPathSegment(seg); folded == "{id}" {
 			return folded
@@ -447,9 +467,9 @@ func collectBodyIDs(value any, parentKey string, primary, principal *[]string) {
 		for _, key := range v.Keys {
 			item := v.Values[key]
 			lowered := strings.ToLower(key)
-			if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+			if isID, isPrincipal := idKeyKind(key, lowered); isID {
 				if s, ok := idString(item); ok {
-					if principalKeys[lowered] || principalKeys[parentKey] {
+					if isPrincipal || principalKeys[parentKey] {
 						add(principal, s)
 					} else {
 						add(primary, s)
@@ -473,6 +493,24 @@ func collectBodyIDs(value any, parentKey string, primary, principal *[]string) {
 	}
 }
 
+// idKeyKind reports whether a JSON key names an ID:
+// "id", "*_id", or the camelCase spellings "*Id" / "*ID"
+// (documentId, userID) that JS/GraphQL APIs emit. The
+// camel suffix must be capitalised, so lookalikes ending
+// in lowercase "id" (valid, grid) stay quiet. Principal
+// reports whether the key names the caller/recipient side.
+func idKeyKind(key, lowered string) (isID, principal bool) {
+	if lowered == "id" || strings.HasSuffix(lowered, "_id") {
+		return true, principalKeys[lowered]
+	}
+	if len(key) > 2 && (strings.HasSuffix(key, "Id") ||
+		strings.HasSuffix(key, "ID")) {
+		base := strings.ToLower(key[:len(key)-2])
+		return true, principalKeys[base] || principalKeys[base+"_id"]
+	}
+	return false, false
+}
+
 // mergeIDs concatenates ID buckets in order, deduplicated
 // by canonical form, keeping the first spelling seen.
 func mergeIDs(buckets ...[]string) []string {
@@ -493,12 +531,20 @@ func mergeIDs(buckets ...[]string) []string {
 // returning its normalised action/type value and its ID
 // buckets. A non-object or malformed body yields neither.
 func parseRequestBody(body string) (action string, primary, principal []string) {
+	action, _, primary, principal = parseRequestBodyFull(body)
+	return action, primary, principal
+}
+
+// parseRequestBodyFull also returns a body-carried method
+// override (_method / method_override), the Rails/Laravel
+// tunnelling spelling.
+func parseRequestBodyFull(body string) (action, override string, primary, principal []string) {
 	if body == "" {
-		return "", nil, nil
+		return "", "", nil, nil
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return "", nil, nil
+		return "", "", nil, nil
 	}
 	if obj, ok := parsed.(*jsonx.Object); ok {
 		// `action` is the precise field, `type` the
@@ -518,9 +564,17 @@ func parseRequestBody(body string) (action string, primary, principal []string) 
 				break
 			}
 		}
+		for _, key := range obj.Keys {
+			if strings.EqualFold(key, "_method") ||
+				strings.EqualFold(key, "method_override") {
+				if s, ok := obj.Values[key].(string); ok {
+					override = normalizeMethod(s)
+				}
+			}
+		}
 	}
 	collectBodyIDs(parsed, "", &primary, &principal)
-	return action, primary, principal
+	return action, override, primary, principal
 }
 
 // bodyAction reads a top-level JSON request-body field
@@ -549,6 +603,7 @@ type exchangeInfo struct {
 	familyKey   string
 	family      string
 	action      string
+	hasBodyIDs  bool
 	reqIDs      []string
 	primaryIDs  []string // path + non-principal body IDs
 
@@ -564,17 +619,46 @@ func buildInfo(ex models.Exchange) *exchangeInfo {
 		method:      normalizeMethod(ex.Method),
 		identityKey: normalizeLabel(ex.IdentityLabel),
 	}
+	override := ""
 	if parsed, err := url.Parse(ex.URL); err == nil {
 		info.segments = segmentsFromParsed(parsed)
 		info.host = hostKey(parsed)
+		q := parsed.Query()
+		override = normalizeMethod(q.Get("_method"))
+		if override == "" {
+			override = normalizeMethod(q.Get("method_override"))
+		}
 	}
 	info.normSegs = make([]string, len(info.segments))
 	for i, seg := range info.segments {
 		info.normSegs[i] = normalizeWord(seg)
 	}
 	info.familyKey, info.family = familyFromSegments(info.segments)
-	action, primary, principal := parseRequestBody(ex.RequestBody)
+	action, bodyOverride, primary, principal := parseRequestBodyFull(ex.RequestBody)
 	info.action = action
+	info.hasBodyIDs = len(primary)+len(principal) > 0
+	if override == "" {
+		override = bodyOverride
+	}
+	if override == "" {
+		for _, name := range []string{
+			"X-HTTP-Method-Override", "X-Method-Override",
+		} {
+			if v, ok := models.HeaderValue(ex.RequestHeaders, name); ok {
+				override = normalizeMethod(v)
+				break
+			}
+		}
+	}
+	// A POST tunnelling PUT/PATCH/DELETE is that method:
+	// POST .../follow?_method=DELETE revokes, it does not
+	// create a second grant.
+	if info.method == "POST" {
+		switch override {
+		case "PUT", "PATCH", "DELETE":
+			info.method = override
+		}
+	}
 	pathIDs := []string{}
 	for _, seg := range info.segments {
 		if isIDShaped(seg) {
@@ -681,11 +765,11 @@ func detectKindInfo(info *exchangeInfo) string {
 		return ""
 	}
 	for _, word := range info.normSegs {
-		if _, ok := revokeWords[word]; ok {
+		if _, ok := revokeWords[word]; ok || cancelWords[word] {
 			return ""
 		}
 	}
-	if _, ok := revokeWords[info.action]; ok {
+	if _, ok := revokeWords[info.action]; ok || cancelWords[info.action] {
 		return ""
 	}
 	if kind, ok := grantWords[info.action]; ok {
@@ -697,7 +781,7 @@ func detectKindInfo(info *exchangeInfo) string {
 			hasSchedule = true
 		}
 	}
-	for _, word := range info.normSegs {
+	for i, word := range info.normSegs {
 		if word == "export" {
 			if hasSchedule {
 				return "schedule"
@@ -706,7 +790,17 @@ func detectKindInfo(info *exchangeInfo) string {
 		}
 		if kind, ok := grantWords[word]; ok {
 			if kind == "notify" || kind == "alert" {
-				if len(info.reqIDs) == 0 {
+				// The object must come first
+				// (/documents/{id}/notifications) or in
+				// the body: /notifications/{id}/read
+				// names a notification, not a grant.
+				idBefore := false
+				for _, seg := range info.segments[:i] {
+					if isIDShaped(seg) {
+						idBefore = true
+					}
+				}
+				if !idBefore && !info.hasBodyIDs {
 					continue
 				}
 			}
@@ -739,7 +833,35 @@ func detectRevocationInfo(info *exchangeInfo) (kind string, explicit bool) {
 	if kind, ok := revokeWords[info.action]; ok {
 		return kind, true
 	}
+	// Cancel form: the cancel word ends the grant kind
+	// named beside it (.../subscribe/cancel).
+	cancel := cancelWords[info.action]
+	for _, word := range info.normSegs {
+		if cancelWords[word] {
+			cancel = true
+		}
+	}
+	if cancel {
+		for _, word := range info.normSegs {
+			if kind, ok := grantWords[word]; ok {
+				return kind, true
+			}
+		}
+		if kind, ok := grantWords[info.action]; ok {
+			return kind, true
+		}
+		return "", true
+	}
 	return "", false
+}
+
+// isRevocationTraffic reports whether an exchange is
+// revocation-shaped (DELETE, un- action, cancel route):
+// such traffic names the object to end the grant, so it is
+// neither a post-revocation delivery nor a re-check.
+func isRevocationTraffic(info *exchangeInfo) bool {
+	_, explicit := detectRevocationInfo(info)
+	return explicit
 }
 
 func detectRevocation(ex models.Exchange) (kind string, explicit bool) {
@@ -879,6 +1001,9 @@ func (g Grant) Detail() string {
 	if kind == "" {
 		kind = "grant"
 	}
+	if hasSecretPrefix(kind) {
+		kind = "{redacted}"
+	}
 	if runes := []rune(kind); len(runes) > 64 {
 		kind = string(runes[:64]) + "…"
 	}
@@ -998,19 +1123,30 @@ func Analyze(exchanges []models.Exchange) []Grant {
 		if info.method != "DELETE" || !is2xx(info.ex.Status) {
 			continue
 		}
+		// An ID naming one grant's object revokes that
+		// grant, not merely the earliest: DELETE
+		// /follows/999 beside grants on 123 and 999 is
+		// about 999. Only a truly unnamed revocation
+		// falls back to the earliest matching grant.
 		earliest := -1
-		for gi := range grants {
-			g := &grants[gi]
-			if g.CreatedIndex >= j || !trackable(gi) ||
-				claimed[gi] != -1 ||
-				(explicitRevoked[gi] != -1 && explicitRevoked[gi] < j) ||
-				!belongs(info, gi) ||
-				!revokesInfo(info, g, keys[gi].family) ||
-				!ambiguousRevocation(info, keys[gi].family) {
-				continue
+		for _, objectMatch := range []bool{true, false} {
+			for gi := range grants {
+				g := &grants[gi]
+				if g.CreatedIndex >= j || !trackable(gi) ||
+					claimed[gi] != -1 ||
+					(explicitRevoked[gi] != -1 && explicitRevoked[gi] < j) ||
+					!belongs(info, gi) ||
+					!revokesInfo(info, g, keys[gi].family) ||
+					!ambiguousRevocation(info, keys[gi].family) ||
+					(objectMatch && !info.touchesObject(g.ObjectID)) {
+					continue
+				}
+				earliest = gi
+				break
 			}
-			earliest = gi
-			break
+			if earliest != -1 {
+				break
+			}
 		}
 		if earliest == -1 {
 			continue
@@ -1029,6 +1165,30 @@ func Analyze(exchanges []models.Exchange) []Grant {
 		}
 	}
 
+	rawIDs := make([]string, len(grants))
+	for gi := range grants {
+		rawIDs[gi] = grants[gi].ObjectID
+	}
+	// regranted reports whether the same grant (identity,
+	// host, kind, object) was created again after this
+	// grant's revocation and before exchange j: delivery
+	// under the fresh grant is legitimate, not this grant
+	// outliving its revocation.
+	regranted := func(gi, revoked, j int) bool {
+		for gj := range grants {
+			other := &grants[gj]
+			if gj != gi && other.CreatedIndex > revoked &&
+				other.CreatedIndex < j &&
+				keys[gj].identity == keys[gi].identity &&
+				keys[gj].host == keys[gi].host &&
+				other.Kind == grants[gi].Kind &&
+				sameID(rawIDs[gj], rawIDs[gi]) &&
+				is2xx(exchanges[other.CreatedIndex].Status) {
+				return true
+			}
+		}
+		return false
+	}
 	for gi := range grants {
 		g := &grants[gi]
 		switch {
@@ -1051,13 +1211,19 @@ func Analyze(exchanges []models.Exchange) []Grant {
 				}
 				if g.RevokedIndex != -1 {
 					if is2xx(info.ex.Status) &&
-						responseDeliversInfo(info, g.ObjectID) {
+						!isRevocationTraffic(info) &&
+						detectKindInfo(info) == "" &&
+						!regranted(gi, g.RevokedIndex, j) &&
+						responseDeliversInfo(info, rawIDs[gi]) {
 						g.DeliveryAfterRev = true
 					}
 					continue
 				}
-				if info.touchesObject(g.ObjectID) && (info.ex.Status == 401 ||
-					info.ex.Status == 403 || info.ex.Status == 404) {
+				if info.touchesObject(rawIDs[gi]) &&
+					!isRevocationTraffic(info) &&
+					detectKindInfo(info) == "" &&
+					(info.ex.Status == 401 ||
+						info.ex.Status == 403 || info.ex.Status == 404) {
 					g.Revalidated = true
 				}
 			}

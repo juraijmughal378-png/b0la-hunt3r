@@ -160,7 +160,67 @@ func escapeControls(s string) string {
 }
 
 func isControlRune(r rune) bool {
-	return r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029'
+	return r < 0x20 || r == 0x7f || isFormatRune(r)
+}
+
+// isFormatRune covers invisible format/bidi characters:
+// zero-width, bidi controls, soft hyphen, variation
+// selectors. ASCII controls are not format chars; they
+// keep their %XX escaping and whitespace collapsing.
+func isFormatRune(r rune) bool {
+	return r == '\u00ad' || r == '\u061c' || r == '\u180e' ||
+		(r >= '\u200b' && r <= '\u200f') ||
+		(r >= '\u2028' && r <= '\u202e') ||
+		(r >= '\u2060' && r <= '\u2064') ||
+		(r >= '\u2066' && r <= '\u2069') || r == '\ufeff' ||
+		(r >= '\ufe00' && r <= '\ufe0f')
+}
+
+// homoglyphs folds letters that imitate ASCII (Cyrillic and
+// Greek lookalikes) to the letter they render as, so a
+// transition word or identity cannot hide behind a swapped
+// code point.
+var homoglyphs = map[rune]rune{
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0445': 'x', '\u0443': 'y', '\u043a': 'k',
+	'\u0456': 'i', '\u0455': 's', '\u0458': 'j',
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041a': 'K',
+	'\u041c': 'M', '\u041d': 'H', '\u041e': 'O', '\u0420': 'P',
+	'\u0421': 'C', '\u0422': 'T', '\u0425': 'X',
+	'\u03bf': 'o', '\u03b1': 'a', '\u03b5': 'e', '\u03b9': 'i',
+	'\u03ba': 'k', '\u03bd': 'v', '\u03c1': 'p', '\u03c4': 't',
+	'\u03c7': 'x', '\u03c9': 'w',
+}
+
+// foldLookalikes maps fullwidth and homoglyph spellings to
+// the plain ASCII they render as and drops format/bidi
+// characters, so "can\u200bcel", the fullwidth spelling and
+// the Cyrillic-\u0430 spelling are the one route "cancel".
+func foldLookalikes(s string) string {
+	changed := false
+	for _, r := range s {
+		if r >= 0xff01 && r <= 0xff5e || homoglyphs[r] != 0 || isFormatRune(r) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			b.WriteRune(r - 0xfee0)
+		case homoglyphs[r] != 0:
+			b.WriteRune(homoglyphs[r])
+		case isFormatRune(r):
+			// dropped: invisible bytes are not route structure
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // normalizeIdentity collapses padding and internal
@@ -170,6 +230,7 @@ func isControlRune(r rune) bool {
 // label normalises to "" (unknown). Case still
 // distinguishes identities.
 func normalizeIdentity(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if isControlRune(r) || r == ',' {
 			return ' '
@@ -191,20 +252,89 @@ func normalizeMethod(method string) string {
 // userinfo never included. "" for a relative URL (unknown
 // host groups separately rather than merging with a known
 // one and fabricating a cross).
-func canonicalHost(parsed *url.URL) string {
+func canonicalHost(parsed *url.URL) (display, key string) {
 	hostname := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
 	if hostname == "" {
-		return ""
+		return "", ""
+	}
+	// A token-shaped label (a secret riding in a subdomain)
+	// never reaches a report; the grouping key keeps the
+	// real host so two token subdomains stay two object
+	// spaces and cannot fabricate a cross verdict.
+	displayHost := hostname
+	if !strings.Contains(hostname, ":") {
+		labels := strings.Split(hostname, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) ||
+				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		displayHost = strings.Join(labels, ".")
 	}
 	if strings.Contains(hostname, ":") {
 		hostname = "[" + hostname + "]"
+		displayHost = hostname
 	}
 	port := parsed.Port()
 	if port == "" || (strings.EqualFold(parsed.Scheme, "http") && port == "80") ||
 		(strings.EqualFold(parsed.Scheme, "https") && port == "443") {
-		return hostname
+		return displayHost, hostname
 	}
-	return hostname + ":" + port
+	return displayHost + ":" + port, hostname + ":" + port
+}
+
+// displayIdentity renders an identity label for reports:
+// email-shaped and token-shaped labels are identifiers,
+// not names, and fold to {redacted}. The internal identity
+// stays distinct, so cross counting is unaffected.
+func displayIdentity(identity string) string {
+	if i := strings.Index(identity, "@"); i > 0 &&
+		strings.Contains(identity[i:], ".") {
+		return "{redacted}"
+	}
+	if models.IsTokenPathSegment(identity) ||
+		(len(identity) >= 16 && models.FoldPathSegment(identity) != identity) {
+		return "{redacted}"
+	}
+	return identity
+}
+
+// effectiveMethod resolves method-override tunnelling: a
+// recorded GET/POST carrying _method / method_override
+// (query) or an override header naming a state-changing
+// verb performed that verb, whatever the recorded method
+// says. Overrides only ever upgrade to state-changing; a
+// safe or junk override leaves the recorded method alone.
+func effectiveMethod(ex models.Exchange) string {
+	method := normalizeMethod(ex.Method)
+	if stateChanging[method] {
+		return method
+	}
+	override := ""
+	raw := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(ex.URL))
+	if parsed, err := url.Parse(raw); err == nil {
+		for key, values := range parsed.Query() {
+			lower := strings.ToLower(key)
+			if (lower == "_method" || lower == "method_override") && len(values) > 0 {
+				override = values[0]
+			}
+		}
+	}
+	if override == "" {
+		for _, name := range []string{
+			"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
+		} {
+			if value, ok := models.HeaderValue(ex.RequestHeaders, name); ok {
+				override = value
+				break
+			}
+		}
+	}
+	if candidate := normalizeMethod(override); stateChanging[candidate] {
+		return candidate
+	}
+	return method
 }
 
 // deepPercentNesting reports whether a segment is still
@@ -258,26 +388,68 @@ func opaqueIDSegment(seg string) bool {
 // trailing ID under two tenants is two objects. The key is
 // internal only and never printed.
 func parsePath(rawURL string) (template, transition, objectID string) {
-	template, transition, objectID, _ = parseRoute(rawURL)
+	template, transition, objectID, _, _ = parseRoute(rawURL)
 	return template, transition, objectID
 }
 
-// parseRoute is parsePath plus the canonical grouping host.
-func parseRoute(rawURL string) (template, transition, objectID, host string) {
+// segmentParts splits a segment on hyphen, underscore and
+// colon (the Google custom-method separator, so
+// "1001:cancel" and "urn:user:1001" expose their parts).
+// With camel set, camelCase humps split too
+// ("cancelOrder" -> cancel, Order) and render with a
+// hyphen separator.
+func segmentParts(seg string, camel bool) (parts []string, seps []byte) {
+	start := 0
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c == '-' || c == '_' || c == ':' {
+			parts = append(parts, seg[start:i])
+			seps = append(seps, c)
+			start = i + 1
+			continue
+		}
+		if camel && i > start && c >= 'A' && c <= 'Z' {
+			prev := seg[i-1]
+			nextLower := i+1 < len(seg) && seg[i+1] >= 'a' && seg[i+1] <= 'z'
+			if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') ||
+				(prev >= 'A' && prev <= 'Z' && nextLower) {
+				parts = append(parts, seg[start:i])
+				seps = append(seps, '-')
+				start = i
+			}
+		}
+	}
+	parts = append(parts, seg[start:])
+	return parts, seps
+}
+
+func hasTransitionPart(seg string) bool {
+	parts, _ := segmentParts(seg, true)
+	for _, part := range parts {
+		if Transitions[strings.ToLower(part)] {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRoute is parsePath plus the display host and the
+// internal grouping host key.
+func parseRoute(rawURL string) (template, transition, objectID, host, hostKey string) {
 	// Browsers strip tab/CR/LF anywhere in a URL and
 	// recordings carry padding; neither may hide a route
 	// ("can\tcel") or split one.
 	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(rawURL))
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "/", "", "", ""
+		return "/", "", "", "", ""
 	}
-	host = canonicalHost(parsed)
+	host, hostKey = canonicalHost(parsed)
 	var objectKeys []string
 	parts := []string{}
 	// Backslash is a separator spelling ("%5c" included,
 	// already decoded into Path by url.Parse).
-	for _, seg := range strings.Split(strings.ReplaceAll(parsed.Path, "\\", "/"), "/") {
+	for _, seg := range strings.Split(strings.ReplaceAll(foldLookalikes(parsed.Path), "\\", "/"), "/") {
 		// Matrix parameters (;jsessionid=...) carry session
 		// values: strip them before any classification so
 		// the value never reaches the template and cannot
@@ -331,18 +503,113 @@ func parseRoute(rawURL string) (template, transition, objectID, host string) {
 			objectKeys = append(objectKeys, canonicalObjectKey(seg[:dot]))
 			continue
 		}
-		// Hyphen/underscore parts: an ID part folds
-		// ("order-1001", "1001-cancel"), a transition part
-		// canonicalises to lower case in the template so
-		// CANCEL and cancel are one route, and the rest is
-		// route structure with controls escaped.
+		// Punctuation-glued object IDs: wrapped ((1001),
+		// [1001], {1001}), dotted/comma ID lists
+		// (1001.2002, 1001,2002) and separator-bearing
+		// opaque IDs / phone numbers whose parts would
+		// otherwise leak around the folded numeric part.
+		if len(seg) >= 3 {
+			pairs := map[byte]byte{'(': ')', '[': ']', '{': '}'}
+			if close, ok := pairs[seg[0]]; ok && seg[len(seg)-1] == close &&
+				(isIDSegment(seg[1:len(seg)-1]) || models.IsOpaqueIDSegment(seg[1:len(seg)-1])) {
+				inner := seg[1 : len(seg)-1]
+				if seg[0] == '{' {
+					parts = append(parts, "{id}")
+				} else {
+					parts = append(parts, string(seg[0])+"{id}"+string(close))
+				}
+				objectKeys = append(objectKeys, canonicalObjectKey(inner))
+				continue
+			}
+		}
+		if strings.ContainsAny(seg, ".,") {
+			fields := strings.FieldsFunc(seg, func(r rune) bool {
+				return r == '.' || r == ','
+			})
+			allID := len(fields) >= 2
+			for _, field := range fields {
+				if !isIDSegment(field) {
+					allID = false
+				}
+			}
+			if allID {
+				var rendered strings.Builder
+				field := 0
+				for i := 0; i < len(seg); i++ {
+					if seg[i] == '.' || seg[i] == ',' {
+						rendered.WriteString("{id}")
+						rendered.WriteByte(seg[i])
+						objectKeys = append(objectKeys, canonicalObjectKey(fields[field]))
+						field++
+					}
+				}
+				rendered.WriteString("{id}")
+				objectKeys = append(objectKeys, canonicalObjectKey(fields[field]))
+				parts = append(parts, rendered.String())
+				continue
+			}
+		}
+		if models.IsOpaqueIDSegment(seg) && !hasTransitionPart(seg) {
+			// Fold whole only when part rendering would
+			// leak a value-bearing part (mixed-case or
+			// digit-bearing, not itself an ID); a plain
+			// route word plus ID (order-1001) keeps its
+			// shape below.
+			leaky := false
+			plainParts, _ := segmentParts(seg, false)
+			for _, part := range plainParts {
+				if part == "" || isIDSegment(part) {
+					continue
+				}
+				hasDigit, hasUpper, hasLower := false, false, false
+				for i := 0; i < len(part); i++ {
+					switch {
+					case part[i] >= '0' && part[i] <= '9':
+						hasDigit = true
+					case part[i] >= 'A' && part[i] <= 'Z':
+						hasUpper = true
+					case part[i] >= 'a' && part[i] <= 'z':
+						hasLower = true
+					}
+				}
+				if hasDigit || (hasUpper && hasLower) || strings.HasPrefix(seg, "+") {
+					leaky = true
+				}
+			}
+			if leaky {
+				parts = append(parts, "{id}")
+				objectKeys = append(objectKeys, canonicalObjectKey(seg))
+				continue
+			}
+		}
+		// Hyphen/underscore/colon parts: an ID part folds
+		// ("order-1001", "1001-cancel", "1001:cancel"), a
+		// transition part canonicalises to lower case in
+		// the template so CANCEL and cancel are one route,
+		// and the rest is route structure with controls
+		// escaped. CamelCase humps split only when a hump
+		// is a transition word (cancelOrder), rendering
+		// hyphen-joined lower case so camel and hyphen
+		// spellings are one route; other camel segments
+		// keep their recorded spelling.
+		segParts, segSeps := segmentParts(seg, false)
+		lowerAll := false
+		if camelParts, camelSeps := segmentParts(seg, true); len(camelParts) > len(segParts) {
+			for _, part := range camelParts {
+				if Transitions[strings.ToLower(part)] {
+					segParts, segSeps, lowerAll = camelParts, camelSeps, true
+					break
+				}
+			}
+		}
 		var rendered strings.Builder
-		partStart := 0
-		flush := func(end int) {
-			part := seg[partStart:end]
+		for i, part := range segParts {
+			if i > 0 {
+				rendered.WriteByte(segSeps[i-1])
+			}
 			switch {
 			case part == "":
-			case isIDSegment(part):
+			case isIDSegment(part) || models.IsOpaqueIDSegment(part):
 				rendered.WriteString("{id}")
 				objectKeys = append(objectKeys, canonicalObjectKey(part))
 			case Transitions[strings.ToLower(part)]:
@@ -351,21 +618,18 @@ func parseRoute(rawURL string) (template, transition, objectID, host string) {
 				if transition == "" {
 					transition = lower
 				}
+			case models.IsTokenPathSegment(part):
+				rendered.WriteString("{redacted}")
 			default:
+				if lowerAll {
+					part = strings.ToLower(part)
+				}
 				rendered.WriteString(escapeControls(part))
 			}
 		}
-		for i := 0; i < len(seg); i++ {
-			if seg[i] == '-' || seg[i] == '_' {
-				flush(i)
-				rendered.WriteByte(seg[i])
-				partStart = i + 1
-			}
-		}
-		flush(len(seg))
 		parts = append(parts, rendered.String())
 	}
-	return "/" + strings.Join(parts, "/"), transition, strings.Join(objectKeys, "/"), host
+	return "/" + strings.Join(parts, "/"), transition, strings.Join(objectKeys, "/"), host, hostKey
 }
 
 // isAlphaSuffix reports whether an extension suffix is a
@@ -424,6 +688,7 @@ func (e Entry) Detail() string {
 // Analyze inventories state-transition routes in the recordings.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
+		hostKey     string
 		entry       Entry
 		transitions map[string]bool
 		servedBy    map[string]bool
@@ -432,17 +697,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	type routeKey struct{ host, template string }
 	byRoute := map[routeKey]*agg{}
 	for _, ex := range exchanges {
-		if !stateChanging[normalizeMethod(ex.Method)] {
+		if !stateChanging[effectiveMethod(ex)] {
 			continue
 		}
-		template, transition, objectID, host := parseRoute(ex.URL)
+		template, transition, objectID, host, hostKey := parseRoute(ex.URL)
 		if transition == "" {
 			continue
 		}
-		key := routeKey{host, template}
+		key := routeKey{hostKey, template}
 		a, ok := byRoute[key]
 		if !ok {
 			a = &agg{
+				hostKey:     hostKey,
 				entry:       Entry{Host: host, Template: template},
 				transitions: map[string]bool{},
 				servedBy:    map[string]bool{},
@@ -476,15 +742,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry   Entry
+		hostKey string
+	}
+	rankedOut := []ranked{}
 	for _, a := range byRoute {
 		entry := a.entry
 		for t := range a.transitions {
 			entry.Transitions = append(entry.Transitions, t)
 		}
 		sort.Strings(entry.Transitions)
+		seenDisplay := map[string]bool{}
 		for id := range a.servedBy {
-			entry.ServedBy = append(entry.ServedBy, id)
+			display := displayIdentity(id)
+			if !seenDisplay[display] {
+				seenDisplay[display] = true
+				entry.ServedBy = append(entry.ServedBy, display)
+			}
 		}
 		sort.Strings(entry.ServedBy)
 		entry.DistinctObjects = len(a.objects)
@@ -503,17 +778,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		default:
 			entry.Verdict = VerdictInconclusive
 		}
-		out = append(out, entry)
+		rankedOut = append(rankedOut, ranked{entry, a.hostKey})
 	}
 	severity := map[string]int{VerdictCrossServed: 0, VerdictServed: 1, VerdictInconclusive: 2, VerdictRefusedOnly: 3}
-	sort.Slice(out, func(i, j int) bool {
-		if severity[out[i].Verdict] != severity[out[j].Verdict] {
-			return severity[out[i].Verdict] < severity[out[j].Verdict]
+	sort.Slice(rankedOut, func(i, j int) bool {
+		if severity[rankedOut[i].entry.Verdict] != severity[rankedOut[j].entry.Verdict] {
+			return severity[rankedOut[i].entry.Verdict] < severity[rankedOut[j].entry.Verdict]
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if rankedOut[i].entry.Template != rankedOut[j].entry.Template {
+			return rankedOut[i].entry.Template < rankedOut[j].entry.Template
 		}
-		return out[i].Host < out[j].Host
+		if rankedOut[i].entry.Host != rankedOut[j].entry.Host {
+			return rankedOut[i].entry.Host < rankedOut[j].entry.Host
+		}
+		return rankedOut[i].hostKey < rankedOut[j].hostKey
 	})
+	out := []Entry{}
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }

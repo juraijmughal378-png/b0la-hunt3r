@@ -60,11 +60,11 @@ func HTML(r Report) string {
 	}
 	b.WriteString("</tbody>\n</table>\n")
 	if len(r.Matrix) > 0 {
-		rep, cand, inc, notConf := r.matrixCounts()
+		rep, cand, inc, notConf, other := r.matrixCounts()
 		fmt.Fprintf(&b, "<p>Authorization matrix: %d check(s) run — %d reportable, %d candidate(s), "+
-			"%d inconclusive, %d not confirmed. Matrix rows are coverage/triage evidence and "+
+			"%d inconclusive, %d not confirmed%s. Matrix rows are coverage/triage evidence and "+
 			"are not added to the confirmed count above (a row and a pack may describe the "+
-			"same issue).</p>\n", len(r.Matrix), rep, cand, inc, notConf)
+			"same issue).</p>\n", len(r.Matrix), rep, cand, inc, notConf, matrixOtherSuffix(other))
 		if rep > len(r.Findings) {
 			fmt.Fprintf(&b, "<p class=\"warning\"><strong>Gap flagged:</strong> %d reportable matrix "+
 				"row(s) but %d confirmed pack(s) supplied — reportable rows without an evidence "+
@@ -89,7 +89,7 @@ func HTML(r Report) string {
 		p := f.Pack
 		b.WriteString("<article>\n")
 		fmt.Fprintf(&b, "<h3>F%d. %s</h3>\n<ul>\n", i+1, esc(p.Finding.Title))
-		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(strings.ToLower(p.Finding.Severity)))
+		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(canonicalSeverity(p.Finding.Severity)))
 		fmt.Fprintf(&b, "<li>OWASP: %s</li>\n<li>CWE: %s</li>\n", esc(dash(p.Finding.OWASP)), esc(dash(p.Finding.CWE)))
 		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(f.Class))
 		fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n<li>Accessed as: %s</li>\n</ul>\n",
@@ -121,9 +121,10 @@ func HTML(r Report) string {
 		b.WriteString("<h4>Retest instructions</h4>\n<ol>\n")
 		for _, step := range retestInstructions(f) {
 			// Steps are report-authored; identity labels inside
-			// were Markdown-escaped, so unescape pipes before
-			// HTML-escaping to avoid showing "\|" literally.
-			fmt.Fprintf(&b, "<li>%s</li>\n", html.EscapeString(strings.ReplaceAll(step, `\|`, "|")))
+			// were Markdown-escaped, so undo those escapes
+			// before HTML-escaping to avoid showing them
+			// literally or double-escaping angle brackets.
+			fmt.Fprintf(&b, "<li>%s</li>\n", html.EscapeString(mdUnescape(step)))
 		}
 		b.WriteString("</ol>\n</article>\n")
 	}
@@ -234,6 +235,16 @@ func HTML(r Report) string {
 		"and matrix rows without packs need a clean confirming run and a pack before " +
 		"they can be reported as issues.</p>\n</footer>\n</body>\n</html>\n")
 	return b.String()
+}
+
+// mdUnescape reverses mdEscape/inline for the HTML
+// rendering of Markdown-authored retest steps.
+func mdUnescape(s string) string {
+	s = strings.NewReplacer(
+		"&lt;", "<", "&gt;", ">",
+		`\|`, "|", `\[`, "[", `\]`, "]", "\\`", "`",
+	).Replace(s)
+	return strings.ReplaceAll(s, "\\\\", "\\")
 }
 
 // esc scrubs, then HTML-escapes, a dynamic value.
