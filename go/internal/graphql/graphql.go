@@ -59,9 +59,13 @@
 package graphql
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -110,6 +114,7 @@ type Entry struct {
 	CrossGlobalIDValues int      // distinct global IDs served to 2+ identities
 	TypeConfusionLocals int      // local IDs served under 2+ type prefixes
 	NodeField           bool     // node/nodes root field
+	origin              string   // canonical origin, grouping/sort only
 }
 
 // Detail explains the verdict and carries the fix an
@@ -154,7 +159,9 @@ type operation struct {
 	typ       string
 	rootField string
 	endpoint  string
-	identity  string
+	origin    string
+	identity  string              // display form (redacted when secret-shaped)
+	identityK string              // aggregation key; "" = unlabelled/unknown
 	ids       map[string][]string // variable name -> values
 	globals   []globalid.GlobalID // decoded global IDs in ids/inline args
 	node      bool                // node/nodes root field
@@ -170,7 +177,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	order := []string{}
 	for _, ex := range exchanges {
 		for _, op := range parseExchange(ex) {
-			key := op.typ + "\x00" + op.rootField + "\x00" + op.endpoint
+			key := op.typ + "\x00" + op.rootField + "\x00" + op.endpoint + "\x00" + op.origin
 			if _, ok := groups[key]; !ok {
 				order = append(order, key)
 			}
@@ -191,7 +198,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if entries[i].RootField != entries[j].RootField {
 			return entries[i].RootField < entries[j].RootField
 		}
-		return entries[i].Endpoint < entries[j].Endpoint
+		if entries[i].Endpoint != entries[j].Endpoint {
+			return entries[i].Endpoint < entries[j].Endpoint
+		}
+		return entries[i].origin < entries[j].origin
 	})
 	return entries
 }
@@ -216,7 +226,7 @@ func rank(verdict string) int {
 }
 
 func summarise(ops []operation) Entry {
-	e := Entry{Operation: ops[0].typ, RootField: ops[0].rootField, Endpoint: ops[0].endpoint}
+	e := Entry{Operation: ops[0].typ, RootField: ops[0].rootField, Endpoint: ops[0].endpoint, origin: ops[0].origin}
 	identities := map[string]bool{}
 	servedTo := map[string]bool{}
 	idNames := map[string]bool{}
@@ -229,7 +239,9 @@ func summarise(ops []operation) Entry {
 	servedLocalTypes := map[string]map[string]bool{} // local ID -> types served
 	for _, op := range ops {
 		e.Hits++
-		identities[op.identity] = true
+		if op.identityK != "" {
+			identities[op.identity] = true
+		}
 		if op.node {
 			e.NodeField = true
 		}
@@ -241,17 +253,21 @@ func summarise(ops []operation) Entry {
 			e.Introspection = true
 		}
 		for name := range op.ids {
-			idNames[name] = true
+			idNames[displayVarName(name)] = true
 		}
 		switch op.outcome {
 		case "served":
 			e.Served++
-			servedTo[op.identity] = true
+			if op.identityK != "" {
+				servedTo[op.identity] = true
+			}
 			for _, g := range op.globals {
-				if servedGlobals[g.Key()] == nil {
-					servedGlobals[g.Key()] = map[string]bool{}
+				if op.identityK != "" {
+					if servedGlobals[g.Key()] == nil {
+						servedGlobals[g.Key()] = map[string]bool{}
+					}
+					servedGlobals[g.Key()][op.identityK] = true
 				}
-				servedGlobals[g.Key()][op.identity] = true
 				local := g.LocalID
 				if g.Kind == globalid.LocalUUID {
 					local = strings.ToLower(local)
@@ -279,10 +295,12 @@ func summarise(ops []operation) Entry {
 						// distinct large IDs never collide.
 						k = canon
 					}
-					if servedIDs[k] == nil {
-						servedIDs[k] = map[string]bool{}
+					if op.identityK != "" {
+						if servedIDs[k] == nil {
+							servedIDs[k] = map[string]bool{}
+						}
+						servedIDs[k][op.identityK] = true
 					}
-					servedIDs[k][op.identity] = true
 				}
 			}
 		case "refused":
@@ -354,9 +372,11 @@ func sortedKeys(m map[string]bool) []string {
 // yields one inconclusive persisted entry.
 func parseExchange(ex models.Exchange) []operation {
 	endpoint := endpointPath(ex.URL)
+	origin := canonicalOrigin(ex.URL)
+	displayID, keyID := identityForms(ex.IdentityLabel)
 	var envelopes []envelope
 	var responses []any
-	body := strings.TrimSpace(ex.RequestBody)
+	body := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
 	if body != "" {
 		if decoded, ok := decodeExact(body); ok {
 			switch v := decoded.(type) {
@@ -383,6 +403,32 @@ func parseExchange(ex models.Exchange) []operation {
 					envelopes = []envelope{env}
 				}
 			}
+		}
+	}
+	if len(envelopes) == 0 && body != "" {
+		// Form-encoded GraphQL: query=...&variables=...
+		if strings.Contains(body, "query=") {
+			if vals, err := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); err == nil &&
+				vals.Get("query") != "" {
+				env := envelope{Query: vals.Get("query"), OperationName: vals.Get("operationName")}
+				if raw := vals.Get("variables"); raw != "" {
+					if vars, ok := decodeExact(raw); ok {
+						if m, ok := vars.(map[string]any); ok {
+							env.Variables = m
+						}
+					}
+				}
+				envelopes = []envelope{env}
+			}
+		}
+	}
+	if len(envelopes) == 0 && body != "" {
+		// Raw application/graphql body: the document
+		// itself. Only when it parses as a document with
+		// root fields — a REST JSON object never does
+		// (its strings are stripped, leaving no fields).
+		if typ, roots, _, _ := parseDocumentNamed(body, ""); typ != "" && len(roots) > 0 {
+			envelopes = []envelope{{Query: body}}
 		}
 	}
 	if len(envelopes) == 0 {
@@ -419,6 +465,11 @@ func parseExchange(ex models.Exchange) []operation {
 		response := singleResponse
 		if i < len(responses) {
 			response = responses[i]
+		} else if len(envelopes) > 1 {
+			// A batch answered by one non-array response
+			// (or a short array) cannot serve the
+			// remaining operations.
+			response = nil
 		}
 		if strings.TrimSpace(env.Query) == "" {
 			// Only a persistedQuery extension is a
@@ -429,7 +480,8 @@ func parseExchange(ex models.Exchange) []operation {
 			}
 			ops = append(ops, operation{
 				typ: "persisted", rootField: "(persisted-query)",
-				endpoint: endpoint, identity: normalizeLabel(ex.IdentityLabel),
+				endpoint: endpoint, origin: origin,
+				identity: displayID, identityK: keyID,
 				ids: map[string][]string{}, outcome: "inconclusive",
 			})
 			continue
@@ -440,6 +492,14 @@ func parseExchange(ex models.Exchange) []operation {
 		}
 		varIDs := map[string][]string{}
 		collectIDVariables(env.Variables, varIDs)
+		for name, values := range variableDefaults(env.Query, env.OperationName) {
+			if _, present := env.Variables[name]; present {
+				continue // explicit variable wins over default
+			}
+			if idNameRe.MatchString(name) || idListNameRe.MatchString(name) {
+				varIDs[name] = append(varIDs[name], values...)
+			}
+		}
 		// Global IDs are harvested by VALUE, not variable
 		// name: a global ID in variables.cursor/ref/key is
 		// the audit gap this closes. The value joins the
@@ -500,7 +560,7 @@ func parseExchange(ex models.Exchange) []operation {
 				inlineGlobalsByField[root.field]...))
 			ops = append(ops, operation{
 				typ: typ, rootField: root.field, endpoint: endpoint,
-				identity: normalizeLabel(ex.IdentityLabel), ids: ids,
+				origin: origin, identity: displayID, identityK: keyID, ids: ids,
 				globals:   globals,
 				node:      root.field == "node" || root.field == "nodes",
 				sensitive: present,
@@ -513,18 +573,73 @@ func parseExchange(ex models.Exchange) []operation {
 }
 
 // decodeExact decodes one JSON document and rejects
-// trailing data after it.
+// trailing data after it. Duplicate object keys at any
+// depth are refused: last-wins here versus first-wins
+// in another parser is a differential an inventory must
+// not judge through.
 func decodeExact(data string) (any, bool) {
+	data = strings.TrimPrefix(data, "\ufeff")
 	dec := json.NewDecoder(strings.NewReader(data))
 	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	v, ok := decodeValue(dec, 0)
+	if !ok {
 		return nil, false
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, false
 	}
 	return v, true
+}
+
+func decodeValue(dec *json.Decoder, depth int) (any, bool) {
+	if depth > 512 {
+		return nil, false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	switch tok {
+	case json.Delim('{'):
+		obj := map[string]any{}
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return nil, false
+			}
+			key, ok := ktok.(string)
+			if !ok {
+				return nil, false
+			}
+			if _, dup := obj[key]; dup {
+				return nil, false
+			}
+			val, ok := decodeValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj[key] = val
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return obj, true
+	case json.Delim('['):
+		arr := []any{}
+		for dec.More() {
+			val, ok := decodeValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return arr, true
+	default:
+		return tok, true
+	}
 }
 
 // envelopeOf reads a GraphQL envelope with exact
@@ -638,19 +753,206 @@ func isHex(s string) bool {
 
 // normalizeLabel folds identity padding (see domsink).
 func normalizeLabel(label string) string {
+	display, _ := identityForms(label)
+	return display
+}
+
+var lookalikeFold = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+}
+
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 || r >= 0x2066 && r <= 0x2069 ||
+		r == 0xfeff || r == 0x00ad || r == 0x061c || r == 0x180e
+}
+
+// foldLabelText folds fullwidth and homoglyph spellings,
+// drops format/bidi characters, and lowercases: Alice,
+// fullwidth alice and a bidi-suffixed alice are one
+// identity, never a fabricated cross serve.
+func foldLabelText(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		switch {
+		case r < 0x20 || r == 0x7f:
 			return ' '
-		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		case isFormatRune(r):
 			return -1
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		}
+		if folded, ok := lookalikeFold[r]; ok {
+			return folded
 		}
 		return r
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+		return strings.ToLower(fields[0])
 	}
 	return ""
+}
+
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_", "ghs_",
+	"ghr_", "github_pat_", "akia", "asia", "aiza", "xoxb-", "xoxp-",
+	"glpat-", "bearer ", "basic ",
+}
+
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' || r == ',' || r == ';'
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+		if strings.Contains(field, "@") && strings.Contains(field, ".") {
+			return true // email-shaped
+		}
+	}
+	return false
+}
+
+// identityForms returns the display label and the
+// aggregation key. Secret/email-shaped or oversized
+// labels display as {redacted}~hash so distinct labels
+// stay distinct records without printing the value.
+// An unlabelled exchange keys to "" (unknown) and never
+// aggregates into a cross-identity verdict.
+func identityForms(label string) (string, string) {
+	key := foldLabelText(label)
+	if key == "" {
+		return "", ""
+	}
+	if containsSecretShape(key) || len([]rune(key)) > 64 {
+		sum := sha256.Sum256([]byte(key))
+		return "{redacted}~" + hex.EncodeToString(sum[:4]), key
+	}
+	return key, key
+}
+
+// displayVarName renders an ID variable/argument name:
+// only plain identifiers print; anything secret-shaped,
+// control-bearing or oversized folds to {redacted}.
+func displayVarName(name string) string {
+	if len(name) > 64 || containsSecretShape(name) {
+		return "{redacted}"
+	}
+	for i, r := range name {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			i > 0 && r >= '0' && r <= '9') {
+			return "{redacted}"
+		}
+	}
+	if name == "" {
+		return "{redacted}"
+	}
+	return name
+}
+
+// canonicalOrigin is the grouping origin: scheme and
+// host canonicalised (case, trailing dots, loopback
+// spellings, numeric/default ports). The displayed
+// Endpoint stays the path template; the origin only
+// stops two hosts sharing a path from fabricating a
+// cross-identity serve.
+func canonicalOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimRight(host, ".")
+	host = strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, host)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	} else if host == "localhost" {
+		host = "localhost"
+	}
+	port := u.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			scheme := strings.ToLower(u.Scheme)
+			if n == 80 && scheme == "http" || n == 443 && scheme == "https" {
+				port = ""
+			} else {
+				port = strconv.Itoa(n)
+			}
+		}
+	}
+	origin := strings.ToLower(u.Scheme) + "://" + host
+	if port != "" {
+		origin += ":" + port
+	}
+	return origin
+}
+
+var varDefaultRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:\[[^\]]*\]|[A-Za-z_][A-Za-z0-9_]*!?)\s*=\s*("[^"]*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|\[[^\]]*\])`)
+
+// variableDefaults harvests ID-shaped variable default
+// values from the chosen operation's variable
+// definitions: query($id: ID = "42") sends 42 when no
+// variables override it.
+func variableDefaults(query, opName string) map[string][]string {
+	clean := stripComments(query)
+	header := clean
+	// Restrict to the chosen operation definition header
+	// when several operations share the document.
+	for _, m := range opDefRe.FindAllStringSubmatchIndex(clean, -1) {
+		if braceDepth(clean[:m[0]]) != 0 {
+			continue
+		}
+		name := ""
+		if m[4] >= 0 {
+			name = clean[m[4]:m[5]]
+		}
+		if opName != "" && name != opName {
+			continue
+		}
+		open := selectionBrace(clean[m[1]:])
+		if open < 0 {
+			return nil
+		}
+		header = clean[m[0] : m[1]+open]
+		break
+	}
+	out := map[string][]string{}
+	for _, m := range varDefaultRe.FindAllStringSubmatch(header, -1) {
+		name, raw := m[1], m[2]
+		if strings.HasPrefix(raw, "[") {
+			for _, v := range inlineStringRe.FindAllStringSubmatch(raw, -1) {
+				value := v[1]
+				if value == "" {
+					value = v[0]
+				}
+				out[name] = append(out[name], value)
+			}
+			continue
+		}
+		out[name] = append(out[name], strings.Trim(raw, `"`))
+	}
+	return out
 }
 
 // judge decides served / refused / inconclusive. GraphQL
@@ -721,7 +1023,7 @@ func parseDocument(query string) (string, []string, []string) {
 
 var (
 	opDefRe   = regexp.MustCompile(`\b(query|mutation|subscription)\b\s*([A-Za-z_][A-Za-z0-9_]*)?`)
-	fragDefRe = regexp.MustCompile(`\bfragment\s+[A-Za-z_][A-Za-z0-9_]*\s+on\s+[A-Za-z_][A-Za-z0-9_]*`)
+	fragDefRe = regexp.MustCompile(`\bfragment\s+([A-Za-z_][A-Za-z0-9_]*)\s+on\s+[A-Za-z_][A-Za-z0-9_]*`)
 )
 
 // parseDocumentNamed selects the named operation (or the
@@ -776,13 +1078,13 @@ func parseDocumentNamed(query, opName string) (string, []rootField, []string, ma
 			return "", nil, nil, nil
 		}
 	}
-	roots, selected, aliases := walkSelection(chosen.body)
-	// Fragment definition fields count as selected.
-	seen := map[string]bool{}
-	for _, f := range selected {
-		seen[f] = true
-	}
-	for _, m := range fragDefRe.FindAllStringIndex(clean, -1) {
+	roots, selected, aliases, spreads := walkSelection(chosen.body)
+	// Only fragments actually spread (transitively) from
+	// the chosen operation count as selected; a root-level
+	// spread contributes its root fields. An unspread
+	// fragment definition selects nothing.
+	fragBodies := map[string]string{}
+	for _, m := range fragDefRe.FindAllStringSubmatchIndex(clean, -1) {
 		if braceDepth(clean[:m[0]]) != 0 {
 			continue
 		}
@@ -790,7 +1092,27 @@ func parseDocumentNamed(query, opName string) (string, []rootField, []string, ma
 		if open < 0 {
 			continue
 		}
-		_, fragSel, fragAliases := walkSelection(clean[m[1]+open:])
+		fragBodies[clean[m[2]:m[3]]] = clean[m[1]+open:]
+	}
+	seen := map[string]bool{}
+	for _, f := range selected {
+		seen[f] = true
+	}
+	seenRoot := map[string]bool{}
+	for _, r := range roots {
+		seenRoot[r.key] = true
+	}
+	expanded := map[string]bool{}
+	queue := append([]spreadRef{}, spreads...)
+	for len(queue) > 0 {
+		sp := queue[0]
+		queue = queue[1:]
+		body, ok := fragBodies[sp.name]
+		if !ok || expanded[sp.name] {
+			continue
+		}
+		expanded[sp.name] = true
+		fragRoots, fragSel, fragAliases, fragSpreads := walkSelection(body)
 		for _, f := range fragSel {
 			if !seen[f] {
 				seen[f] = true
@@ -799,6 +1121,20 @@ func parseDocumentNamed(query, opName string) (string, []rootField, []string, ma
 		}
 		for f, keys := range fragAliases {
 			aliases[f] = append(aliases[f], keys...)
+		}
+		if sp.depth == 1 {
+			for _, r := range fragRoots {
+				if !seenRoot[r.key] {
+					seenRoot[r.key] = true
+					roots = append(roots, r)
+				}
+			}
+		}
+		for _, inner := range fragSpreads {
+			if sp.depth > 1 && inner.depth == 1 {
+				inner.depth = sp.depth
+			}
+			queue = append(queue, inner)
 		}
 	}
 	if len(roots) == 0 {
@@ -843,27 +1179,52 @@ func selectionBrace(rest string) int {
 	return -1
 }
 
+type spreadRef struct {
+	name  string
+	depth int // selection depth at the spread (1 = root)
+}
+
 // walkSelection walks one selection set returning root
-// fields (with response keys) and all selected names.
-func walkSelection(body string) ([]rootField, []string, map[string][]string) {
+// fields (with response keys), all selected names,
+// aliases, and fragment spreads. Inline fragments
+// (... on Type { ... }) contribute fields at the depth
+// they appear, so a root field reached only through one
+// is still a root field.
+func walkSelection(body string) ([]rootField, []string, map[string][]string, []spreadRef) {
 	roots := []rootField{}
 	seenRoot := map[string]bool{}
 	selected := []string{}
 	seenSel := map[string]bool{}
 	aliases := map[string][]string{}
+	spreads := []spreadRef{}
+	// Brace stack: true = counted selection brace,
+	// false = inline-fragment brace (same depth).
+	var stack []bool
 	depth := 0
+	pendingInline := false
 	i := 0
 	for i < len(body) {
 		c := body[i]
 		switch {
 		case c == '{':
-			depth++
+			if pendingInline {
+				stack = append(stack, false)
+				pendingInline = false
+			} else {
+				stack = append(stack, true)
+				depth++
+			}
 			i++
 		case c == '}':
-			depth--
+			if len(stack) > 0 {
+				if stack[len(stack)-1] {
+					depth--
+				}
+				stack = stack[:len(stack)-1]
+			}
 			i++
-			if depth == 0 {
-				return roots, selected, aliases
+			if depth == 0 && len(stack) == 0 {
+				return roots, selected, aliases, spreads
 			}
 		case c == '(':
 			level := 0
@@ -888,8 +1249,25 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string) {
 			for i < len(body) && body[i] == '.' {
 				i++
 			}
-			if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
-				i += loc[1]
+			rest := strings.TrimLeft(body[i:], " \t\r\n")
+			i += len(body[i:]) - len(rest)
+			loc := identRe.FindStringIndex(body[i:])
+			if loc == nil || loc[0] != 0 {
+				continue
+			}
+			name := body[i : i+loc[1]]
+			i += loc[1]
+			if name == "on" {
+				// Inline fragment: skip the type name;
+				// its selection set sits at this depth.
+				rest := strings.TrimLeft(body[i:], " \t\r\n")
+				i += len(body[i:]) - len(rest)
+				if loc2 := identRe.FindStringIndex(body[i:]); loc2 != nil && loc2[0] == 0 {
+					i += loc2[1]
+				}
+				pendingInline = true
+			} else {
+				spreads = append(spreads, spreadRef{name, depth})
 			}
 		case isIdentStart(c):
 			loc := identRe.FindStringIndex(body[i:])
@@ -910,12 +1288,6 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string) {
 					i = j + loc2[1]
 				}
 			}
-			if name == "on" {
-				if loc2 := identRe.FindStringIndex(strings.TrimLeft(body[i:], " \t\r\n")); loc2 != nil {
-					i += len(body[i:]) - len(strings.TrimLeft(body[i:], " \t\r\n")) + loc2[1]
-				}
-				continue
-			}
 			if !seenSel[name] {
 				seenSel[name] = true
 				selected = append(selected, name)
@@ -931,7 +1303,7 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string) {
 			i++
 		}
 	}
-	return roots, selected, aliases
+	return roots, selected, aliases, spreads
 }
 
 func isIdentStart(c byte) bool {
@@ -967,18 +1339,32 @@ func collectIDVariablesDepth(vars map[string]any, out map[string][]string, depth
 		case map[string]any:
 			collectIDVariablesDepth(v, out, depth-1)
 		case []any:
-			for _, item := range v {
-				if nested, ok := item.(map[string]any); ok {
-					collectIDVariablesDepth(nested, out, depth-1)
-				} else if idListNameRe.MatchString(name) {
-					if sv, ok := scalarID(item); ok {
-						out[name] = append(out[name], sv)
-					}
-				}
-			}
+			collectIDList(name, v, out, depth-1)
 		default:
 			if idNameRe.MatchString(name) {
 				if sv, ok := scalarID(value); ok {
+					out[name] = append(out[name], sv)
+				}
+			}
+		}
+	}
+}
+
+// collectIDList walks an ID list, recursing into nested
+// lists ([["42"]]) and input objects.
+func collectIDList(name string, list []any, out map[string][]string, depth int) {
+	if depth <= 0 {
+		return
+	}
+	for _, item := range list {
+		switch v := item.(type) {
+		case map[string]any:
+			collectIDVariablesDepth(v, out, depth-1)
+		case []any:
+			collectIDList(name, v, out, depth-1)
+		default:
+			if idListNameRe.MatchString(name) {
+				if sv, ok := scalarID(item); ok {
 					out[name] = append(out[name], sv)
 				}
 			}
@@ -998,9 +1384,9 @@ func scalarID(v any) (string, bool) {
 	return "", false
 }
 
-var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"([^"]+)"|(-?[0-9]+))`)
+var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"([^"]+)"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?))`)
 var inlineIDListRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\[([^\]]*)\]`)
-var inlineStringRe = regexp.MustCompile(`"([^"]+)"|-?[0-9]+`)
+var inlineStringRe = regexp.MustCompile(`"([^"]+)"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`)
 
 // stripComments removes # comments outside string
 // literals, preserving string contents.
@@ -1156,6 +1542,14 @@ var sensitiveNames = map[string]bool{
 	"privatekey": true, "ssn": true, "creditcard": true,
 	"cardnumber": true, "otp": true, "totpsecret": true,
 	"sessiontoken": true, "authkey": true,
+	// 2026-12-19 sync with exposure/fieldvis vocabulary.
+	"totp": true, "mnemonic": true, "seedphrase": true,
+	"accesskey": true, "apisecret": true, "clientsecret": true,
+	"idtoken": true, "csrftoken": true, "passphrase": true,
+	"passcode": true, "sessionid": true, "authorization": true,
+	"credential": true, "credentials": true, "authtoken": true,
+	"bearertoken": true, "sessionkey": true, "encryptionkey": true,
+	"signingkey": true, "pincode": true, "pin": true, "cvv": true,
 }
 
 func sensitiveSelected(selected []string) []string {
@@ -1223,27 +1617,27 @@ func dataHasField(response any, field string) bool {
 	return walk(obj["data"])
 }
 
-var numericIDRe = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
+var numericIDRe = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
 
 // canonicalNumericID renders an integer-valued numeric
-// ID canonically ("042", "+42", "42.0" -> "42") using
-// string arithmetic only.
+// ID canonically ("042", "+42", "42.0", "4.2e1" -> "42")
+// with exact rational arithmetic, so distinct large IDs
+// never collide and fractional IDs never merge with
+// integers. Absurd exponents/lengths are refused rather
+// than expanded.
 func canonicalNumericID(value string) (string, bool) {
-	if !numericIDRe.MatchString(value) {
+	if len(value) > 100 || !numericIDRe.MatchString(value) {
 		return "", false
 	}
-	neg := strings.HasPrefix(value, "-")
-	value = strings.TrimLeft(value, "+-")
-	intPart, frac, _ := strings.Cut(value, ".")
-	if strings.Trim(frac, "0") != "" {
+	if i := strings.IndexAny(value, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(value[i+1:])
+		if err != nil || exp > 1000 || exp < -1000 {
+			return "", false
+		}
+	}
+	rat, ok := new(big.Rat).SetString(value)
+	if !ok || !rat.IsInt() {
 		return "", false
 	}
-	intPart = strings.TrimLeft(intPart, "0")
-	if intPart == "" {
-		return "0", true
-	}
-	if neg {
-		return "-" + intPart, true
-	}
-	return intPart, true
+	return rat.Num().String(), true
 }

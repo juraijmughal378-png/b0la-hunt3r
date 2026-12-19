@@ -22,7 +22,10 @@
 //
 //   - Unkeyed input is judged by header-name presence.
 //   - Shared-cacheability is judged from the recorded
-//     Cache-Control value, from Age presence (a shared
+//     Cache-Control value, from a still-future Expires
+//     date when Cache-Control carries no decisive
+//     directive (Pragma: no-cache suppresses it), from
+//     Age presence (a shared
 //     cache demonstrably stored and re-served the
 //     response — the value is not needed), and from an
 //     X-Cache value containing HIT when a value exists
@@ -88,13 +91,18 @@
 package cachepoison
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -119,6 +127,14 @@ var unkeyedHeaders = []string{
 	"x-host",
 	"x-original-url",
 	"x-rewrite-url",
+	// 2026-12-19: steering headers origins commonly use
+	// for absolute-URL/redirect building while caches key
+	// on path+host only.
+	"x-forwarded-server",
+	"x-forwarded-prefix",
+	"x-forwarded-port",
+	"x-original-host",
+	"x-http-host-override",
 }
 
 // privateSegments mark a path as private-looking when a
@@ -159,9 +175,15 @@ type Entry struct {
 // Detail explains the entry in one sentence, value-free:
 // header names, counts, identities and statuses only.
 func (e Entry) Detail() string {
+	identities := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" {
+			identities = append(identities, label)
+		}
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
-	headers := strings.Join(e.Headers, ", ")
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+	headers := strings.Join(scrubHeaderNames(e.Headers), ", ")
 	switch e.Verdict {
 	case VerdictUnkeyedCacheable:
 		return fmt.Sprintf("unkeyed header(s) %s present on a shared-cacheable response with no covering Vary; %s",
@@ -235,7 +257,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if e.Status < 200 || e.Status > 299 {
 			continue
 		}
-		u, err := url.Parse(e.URL)
+		u, err := parseRecordedURL(e.URL)
 		if err != nil || u.Host == "" {
 			continue
 		}
@@ -301,18 +323,67 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// parseRecordedURL parses a recorded URL, retrying with
+// backslashes folded to slashes: browsers treat
+// https://host\account as https://host/account, while
+// url.Parse rejects the backslash in the authority.
+func parseRecordedURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if (err != nil || u.Host == "" || strings.Contains(u.Host, `\`)) &&
+		strings.Contains(raw, `\`) {
+		if retry, retryErr := url.Parse(strings.ReplaceAll(raw, `\`, "/")); retryErr == nil {
+			return retry, nil
+		}
+	}
+	return u, err
+}
+
 // presentUnkeyed returns the sorted unkeyed header names
 // present in the captured request headers. Nil headers
 // (not captured) yield none — unknown, not absent, so no
 // unkeyed verdict fires on unjudgeable input.
 func presentUnkeyed(headers []models.HeaderRecord) []string {
-	var out []string
+	known := map[string]bool{}
 	for _, name := range unkeyedHeaders {
-		if models.HasHeader(headers, name) {
+		known[name] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range headers {
+		if !h.Present {
+			continue
+		}
+		// Underscore spellings (x_forwarded_host) are
+		// normalised to hyphens by common server stacks
+		// (CGI/PHP), so they steer the origin the same way.
+		name := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(h.Name)), "_", "-")
+		if known[name] && !seen[name] {
+			seen[name] = true
 			out = append(out, name)
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// scrubHeaderNames keeps only known unkeyed header names
+// for Detail, so a hand-built entry cannot inject text
+// through the Headers field.
+func scrubHeaderNames(headers []string) []string {
+	known := map[string]bool{}
+	for _, name := range unkeyedHeaders {
+		known[name] = true
+	}
+	var out []string
+	for _, h := range headers {
+		name := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(h)), "_", "-")
+		if known[name] && !contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 && len(headers) > 0 {
+		return []string{"{redacted}"}
+	}
 	return out
 }
 
@@ -329,7 +400,7 @@ func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered
 	}
 	names := map[string]bool{}
 	for _, part := range strings.Split(strings.Join(varyValues, ","), ",") {
-		names[strings.ToLower(strings.Trim(strings.TrimSpace(part), `"`))] = true
+		names[strings.ReplaceAll(strings.ToLower(strings.Trim(strings.TrimSpace(part), `"`)), "_", "-")] = true
 	}
 	for _, h := range unkeyed {
 		if names["*"] || names[h] {
@@ -357,6 +428,9 @@ func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered
 //   - X-Cache value containing HIT, when a value exists
 //     (the recorder drops it; presence alone may be a
 //     MISS and does not count).
+//   - Expires (value recorded) still in the future, when
+//     Cache-Control carries no decisive directive and no
+//     Pragma: no-cache is recorded.
 //
 // Nil headers (not captured) are not cacheable evidence.
 func sharedCacheable(headers []models.HeaderRecord) bool {
@@ -370,9 +444,6 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 		return true
 	}
 	ccValues := models.HeaderValues(headers, "cache-control")
-	if len(ccValues) == 0 {
-		return false
-	}
 	// Duplicate numeric directives: the smallest value
 	// governs (a cache may honour the first occurrence,
 	// so a lone 0 must not be overridden by a later 60).
@@ -388,10 +459,7 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 		case "no-store":
 			return false
 		case "s-maxage", "max-age":
-			n, err := strconv.Atoi(value)
-			if err != nil {
-				n = 0
-			}
+			n := parseDeltaSeconds(value)
 			target := &maxAge
 			if name == "s-maxage" {
 				target = &sMaxAge
@@ -426,7 +494,91 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 	if noCacheBare {
 		return false
 	}
-	return maxAge != nil && *maxAge > 0
+	if maxAge != nil {
+		return *maxAge > 0
+	}
+	// No decisive Cache-Control directive: an Expires
+	// date still in the future is shared-cacheable
+	// evidence (its value is allowlisted in recordings).
+	// A future Expires at analysis time was necessarily
+	// future at recording time too, so this cannot
+	// fabricate cacheability for an old recording; an
+	// Expires that has since passed is simply missed.
+	// Pragma: no-cache (the HTTP/1.0 spelling, also
+	// allowlisted) suppresses it.
+	if pragmaNoCache(headers) {
+		return false
+	}
+	return expiresFuture(headers)
+}
+
+// parseDeltaSeconds parses a Cache-Control delta-seconds
+// value. Invalid spellings judge as 0 (the directive was
+// present but grants no freshness); a digit string too
+// large for int is a huge freshness lifetime, not zero —
+// caches cap it, they do not expire it at once.
+func parseDeltaSeconds(value string) int {
+	if value == "" {
+		return 0
+	}
+	neg := false
+	digits := value
+	switch digits[0] {
+	case '+':
+		digits = digits[1:]
+	case '-':
+		neg = true
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return 0
+	}
+	n := 0
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0
+		}
+		n = n*10 + int(digits[i]-'0')
+		if n > 1<<30 {
+			n = 1 << 30
+		}
+	}
+	if neg {
+		return -n
+	}
+	return n
+}
+
+// pragmaNoCache reports a Pragma: no-cache token.
+func pragmaNoCache(headers []models.HeaderRecord) bool {
+	for _, value := range models.HeaderValues(headers, "pragma") {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "no-cache") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// expiresFuture reports whether the recorded Expires
+// date (earliest, if repeated) is still in the future.
+// Unparseable values ("0", garbage) are the conventional
+// already-expired spelling and judge false.
+func expiresFuture(headers []models.HeaderRecord) bool {
+	var earliest time.Time
+	found := false
+	for _, value := range models.HeaderValues(headers, "expires") {
+		when, err := http.ParseTime(strings.TrimSpace(value))
+		if err != nil {
+			continue
+		}
+		if !found || when.Before(earliest) {
+			earliest = when
+			found = true
+		}
+	}
+	return found && earliest.After(time.Now())
 }
 
 // xCacheHit reports whether an X-Cache value carries HIT
@@ -474,7 +626,33 @@ func splitDirectives(value string) []string {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:]+\]|[a-z0-9%_](?:[a-z0-9%_.-]*[a-z0-9%_])?)(?::[0-9]+)?`)
+	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:]+\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
+
+// entitySlashRe matches HTML-entity spellings of '/'
+// (&#x2f; / &#47;) that an HTML body may carry inside a
+// reflected URL.
+var entitySlashRe = regexp.MustCompile(`(?i)&#(?:x2f|47);`)
+
+// decodeReflectedURLText unfolds the encodings a reflected
+// absolute URL commonly wears in a served body: JSON
+// escaped slashes (\/ and \u002f), HTML-entity slashes,
+// and backslash authority spellings browsers navigate to
+// the same host (https:\\host, \/\/host, https:/\host).
+// Only authority-shaped backslash sequences fold, so
+// ordinary backslash text cannot fabricate a host.
+func decodeReflectedURLText(text string) string {
+	text = strings.ReplaceAll(text, `\u005c`, `\`)
+	text = strings.ReplaceAll(text, `\u005C`, `\`)
+	text = strings.ReplaceAll(text, `\u002f`, `/`)
+	text = strings.ReplaceAll(text, `\u002F`, `/`)
+	text = entitySlashRe.ReplaceAllString(text, `/`)
+	text = strings.ReplaceAll(text, `\/`, `/`)
+	text = strings.ReplaceAll(text, `:\\`, `://`)
+	text = strings.ReplaceAll(text, `:/\`, `://`)
+	text = strings.ReplaceAll(text, `"\\`, `"//`)
+	text = strings.ReplaceAll(text, `'\\`, `'//`)
+	return text
+}
 
 // foreignHosts returns the set of hosts in absolute URLs
 // in the response body (and a Location value, if one was
@@ -486,11 +664,12 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 	own := canonicalHostname(req.Hostname())
 	out := map[string]bool{}
 	scan := func(text string) {
-		if !strings.Contains(text, "//") {
-			return
-		}
 		if len(text) > maxBodyScan {
 			text = text[:maxBodyScan]
+		}
+		text = decodeReflectedURLText(text)
+		if !strings.Contains(text, "//") {
+			return
 		}
 		for _, m := range absoluteURLRe.FindAllStringSubmatch(text, -1) {
 			host := canonicalHostname(m[1])
@@ -506,15 +685,37 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 	return out
 }
 
+// pathSegments returns the lexically resolved path
+// segments a browser/cache would key on: backslash is a
+// separator, "." drops, ".." pops, and lookalike/format
+// spellings fold to the plain segment.
+func pathSegments(u *url.URL) []string {
+	var segments []string
+	for _, seg := range strings.Split(strings.ReplaceAll(u.Path, `\`, "/"), "/") {
+		seg = stripControls(foldLookalikes(seg))
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		segments = append(segments, seg)
+	}
+	return segments
+}
+
 // privatePath reports whether any path segment names a
 // private-looking area. Tokens of a segment count too
-// ("account-settings", "profile.html"), whole-token
-// equality only ("theme" is not "me", "administrator"
-// is not "admin").
+// ("account-settings", "profile.html", camelCase
+// "myAccount", matrix "account;jsessionid=…", colon
+// "account:edit"), whole-token equality only ("theme"
+// is not "me", "administrator" is not "admin").
 func privatePath(u *url.URL) bool {
-	for _, seg := range strings.Split(u.Path, "/") {
-		for _, tok := range strings.FieldsFunc(strings.ToLower(seg),
-			func(r rune) bool { return r == '-' || r == '_' || r == '.' }) {
+	for _, seg := range pathSegments(u) {
+		for _, tok := range segmentTokens(seg) {
 			if privateSegments[tok] {
 				return true
 			}
@@ -523,23 +724,59 @@ func privatePath(u *url.URL) bool {
 	return false
 }
 
+// segmentTokens splits a segment on '-', '_', '.', ';'
+// and ':' and on camelCase humps, lower-cased.
+func segmentTokens(seg string) []string {
+	var tokens []string
+	var cur []rune
+	runes := []rune(seg)
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for i, r := range runes {
+		if r == '-' || r == '_' || r == '.' || r == ';' || r == ':' || r == '=' {
+			flush()
+			continue
+		}
+		if unicode.IsUpper(r) && len(cur) > 0 {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+				unicode.IsUpper(prev) && nextLower {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
 // templateOf collapses ID-shaped segments of a URL path
 // to {id} and folds token-shaped segments, matching the
 // house template shape. The host is not part of the
 // template; foreign-host comparison is per exchange.
 func templateOf(u *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(u.Path, "/") {
+	for _, seg := range pathSegments(u) {
+		// Matrix parameters carry session values; the
+		// route is the part before ';'.
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
 		if seg == "" {
 			continue
 		}
-		seg = stripControls(seg)
-		if seg == "" {
-			continue
-		}
-		if isIDShaped(seg) {
+		switch {
+		case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
+			strings.Contains(seg, "@"):
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
 			segments = append(segments, "{id}")
-		} else {
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
@@ -574,35 +811,125 @@ func containsInt(list []int, want int) bool {
 	return false
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters cannot split aggregation or
-// inject detail lines; only the first field is kept.
+// homoglyphs folds lookalike letters (Cyrillic and Greek
+// letters that render as Latin ones) to the Latin letter
+// they imitate, so a spelling cannot split aggregation or
+// hide a private segment. Only letters that imitate ASCII
+// fold; a genuinely non-Latin name stays unmatched.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+}
+
+// foldLookalikes folds fullwidth ASCII and homoglyph
+// letters to plain ASCII and drops format/bidi
+// characters, so lookalike spellings aggregate with the
+// plain spelling and never ride into output.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '　':
+			return ' '
+		case unicode.Is(unicode.Cf, r):
+			return -1
+		case r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+// containsSecretShape reports whether a label/segment
+// carries credential material: a known provider prefix
+// anywhere, an AWS/Google key-ID shape, or a token-shaped
+// field. Such values are never recorded verbatim.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+		"xoxs-", "dop_v1_", "npm_", "pypi-", "shpat_", "shpss_",
+		"gocspx-", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '/' || r == ':' || r == '\\' || r == '|' || r == ',' ||
+			r == ';' || r == '{' || r == '}' || r == '=' || unicode.IsSpace(r)
+	}) {
+		if (strings.HasPrefix(field, "AKIA") || strings.HasPrefix(field, "ASIA") ||
+			strings.HasPrefix(field, "AIza")) && len(field) >= 16 {
+			return true
+		}
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	// Credential name=value / name: pairs glued into a
+	// segment ("password=…") carry the value with them.
+	for _, name := range []string{
+		"password", "passwd", "secret", "token", "api-key", "apikey",
+		"session", "auth",
+	} {
+		if strings.Contains(lower, name+"=") || strings.Contains(lower, name+":") {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel folds an identity label to its display
+// form: lookalikes fold, case folds, only the first field
+// is kept, and secret-shaped, email-shaped or oversized
+// labels render as {redacted}~hash (distinct labels stay
+// distinct records, values never print).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 ||
 			r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, foldLookalikes(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || strings.Contains(label, "@") {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		sum := sha256.Sum256([]byte(label))
+		return string(runes[:128]) + "~" + hex.EncodeToString(sum[:4])
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops
-// whitespace/control characters inside it ("G ET" = GET).
+// whitespace/control/format characters inside it
+// ("G ET" = GET); fullwidth spellings fold first.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f || r == 0xa0 {
 			return -1
 		}
 		return r
-	}, method)
+	}, foldLookalikes(method))
 	return strings.ToUpper(method)
 }
 
@@ -667,7 +994,106 @@ func canonicalHostname(host string) string {
 		}
 		return ip.String()
 	}
+	// A punycode label compares as the unicode label it
+	// encodes, so xn--bcher-kva.example and
+	// bücher.example are one host.
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }
 
 // parseAton parses inet_aton IPv4 spellings: 1-4 parts,

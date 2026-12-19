@@ -47,6 +47,8 @@
 package captchaguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -97,10 +99,10 @@ var tokenFields = []string{
 }
 
 var (
-	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*(?:\.\s*(?:render|execute)|\[\s*'(?:render|execute)'\s*\])\s*\(`)
+	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*(?:(?:\.\s*enterprise|\[\s*'enterprise'\s*\])\s*)?(?:\.\s*(?:render|execute)|\[\s*'(?:render|execute)'\s*\])\s*\(`)
 	jsonPairRe   = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"`)
 	jsonKeyRe    = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:`)
-	multipartRe  = regexp.MustCompile(`(?i)name\s*=\s*["'](g-recaptcha-response|h-captcha-response|cf-turnstile-response)["'][^\r\n]*(?:\r\n\r\n|\n\n)([^\r\n]*)`)
+	multipartRe  = regexp.MustCompile(`(?i)name\s*=\s*["'](g-recaptcha-response|h-captcha-response|cf-turnstile-response)["'][^\r\n]*(?:\r\n|\n)(?:[^\r\n]+(?:\r\n|\n))*?(?:\r\n|\n)([^\r\n]*)`)
 )
 
 // Entry is one aggregated captchaguard signal.
@@ -119,17 +121,36 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
+	// Scrub through the same display helpers Analyze
+	// uses, so a hand-built entry cannot leak a secret
+	// label, credential method or credential-pair
+	// template segment (2026-12-19).
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" {
+			ids = append(ids, label)
+		}
+	}
+	method := normalizeMethod(e.Method)
+	template := displayTemplate(e.Template)
+	fields := make([]string, 0, len(e.Fields))
+	for _, field := range e.Fields {
+		if canonical := canonicalTokenField(field); canonical != "" {
+			fields = append(fields, canonical)
+		} else {
+			fields = append(fields, "{redacted}")
+		}
+	}
 	switch e.Verdict {
 	case VerdictSensitiveNoCaptcha:
 		return fmt.Sprintf("%s %s is a sensitive flow served with no captcha marker — credential-stuffing / card-testing runs look for exactly this frictionless shape; %d hit(s), identities %s, statuses %v — signal only: rate limiting, MFA or a WAF may be the real control and leave no marker; fix if nothing else throttles it: add a captcha challenge (or equivalent friction) and server-side attempt limits",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, strings.Join(ids, ", "), e.Statuses)
 	case VerdictTokenReplayedShape:
 		return fmt.Sprintf("%s %s submitted the same captcha token value (%s) in %d recorded request(s) — tokens are single-use, so reuse means replay is not checked server-side and one solved challenge can be recycled; identities %s, statuses %v — signal only: confirm the provider verify call enforces single-use/expiry; fix: verify every token server-side and reject reuse (token value never recorded here)",
-			e.Method, e.Template, strings.Join(e.Fields, ", "), e.Hits, ids, e.Statuses)
+			method, template, strings.Join(fields, ", "), e.Hits, strings.Join(ids, ", "), e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s is a sensitive flow with a captcha marker present — the expected shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, strings.Join(ids, ", "), e.Statuses)
 	}
 }
 
@@ -176,7 +197,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	byToken := map[string]map[int]*tokenUse{}
 	for i, ex := range exchanges {
-		for field, values := range tokenFieldValues(ex.RequestBody) {
+		for field, values := range tokenFieldValues(ex.RequestBody, ex.URL) {
 			for _, value := range values {
 				if utf8.RuneCountInString(value) < minTokenLen {
 					continue
@@ -214,7 +235,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
-		if hasResponseCaptchaMarker(respBody) || hasRequestCaptchaMarker(bounded(ex.RequestBody)) {
+		if hasResponseCaptchaMarker(respBody) || hasRequestCaptchaMarker(bounded(ex.RequestBody), ex.URL) {
 			add(ex, template, VerdictSensitiveWithCaptcha, false, nil)
 		} else {
 			add(ex, template, VerdictSensitiveNoCaptcha, true, nil)
@@ -494,7 +515,7 @@ func blankJSInto(src string, out *strings.Builder) {
 			out.WriteByte(' ')
 		case c == '\'' || c == '"':
 			value, next := scanJSLiteral(src, i)
-			if value == "render" || value == "execute" {
+			if value == "render" || value == "execute" || value == "enterprise" {
 				out.WriteString("'" + value + "'")
 			} else {
 				out.WriteString("''")
@@ -636,7 +657,8 @@ var sensitiveWords = map[string]bool{
 	"resetpassword": true, "passwordreset": true,
 	"forgot": true, "forgotpassword": true,
 	"checkout": true, "payment": true, "otp": true,
-	"verify": true,
+	"verify": true, "mfa": true, "2fa": true,
+	"totp": true,
 }
 
 var pageExtensions = map[string]bool{
@@ -675,6 +697,7 @@ func pathSensitive(raw string) bool {
 // segmentParts splits a path segment on -/_/. and
 // camelCase humps, lower-cased.
 func segmentParts(seg string) []string {
+	seg = foldLookalikes(seg)
 	var parts []string
 	var cur []rune
 	flush := func() {
@@ -743,8 +766,8 @@ func hasResponseCaptchaMarker(body string) bool {
 // token field (any value, even empty) in a form, JSON or
 // multipart request body. The word in a value is not a
 // marker.
-func hasRequestCaptchaMarker(body string) bool {
-	return len(tokenFieldValues(body)) > 0
+func hasRequestCaptchaMarker(body, rawURL string) bool {
+	return len(tokenFieldValues(body, rawURL)) > 0
 }
 
 // providerSrc reports whether a script/iframe src
@@ -770,24 +793,20 @@ func providerSrc(src string) bool {
 // as a field; last duplicate key wins, as a JSON parser
 // would see it); the regex fallback serves malformed
 // JSON-shaped bodies only.
-func tokenFieldValues(body string) map[string][]string {
+func tokenFieldValues(body, rawURL string) map[string][]string {
 	body = bounded(body)
 	out := map[string][]string{}
-	isTokenField := func(name string) bool {
-		for _, field := range tokenFields {
-			if name == field {
-				return true
-			}
-		}
-		return false
-	}
 	// Form-encoded pairs (& and ; separators).
 	for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
 		return r == '&' || r == ';'
 	}) {
 		key, value, _ := strings.Cut(pair, "=")
 		key, err := url.QueryUnescape(key)
-		if err != nil || !isTokenField(key) {
+		if err != nil {
+			continue
+		}
+		key = canonicalTokenField(key)
+		if key == "" {
 			continue
 		}
 		if decoded, err := url.QueryUnescape(value); err == nil {
@@ -795,9 +814,21 @@ func tokenFieldValues(body string) map[string][]string {
 		}
 		out[key] = append(out[key], strings.TrimSpace(value))
 	}
+	// Query-string pairs: a GET form submits the token
+	// in the URL, not a body (2026-12-19).
+	if u, err := url.Parse(browserURLSpelling(rawURL)); err == nil {
+		for key, values := range u.Query() {
+			if canonical := canonicalTokenField(key); canonical != "" {
+				for _, value := range values {
+					out[canonical] = append(out[canonical],
+						strings.TrimSpace(value))
+				}
+			}
+		}
+	}
 	// Multipart parts.
 	for _, m := range multipartRe.FindAllStringSubmatch(body, -1) {
-		field := strings.ToLower(m[1])
+		field := canonicalTokenField(m[1])
 		out[field] = append(out[field],
 			strings.TrimSpace(strings.TrimRight(m[2], "\r")))
 	}
@@ -811,8 +842,14 @@ func tokenFieldValues(body string) map[string][]string {
 		walk = func(v any) {
 			switch node := v.(type) {
 			case map[string]any:
-				for key, member := range node {
-					if isTokenField(key) {
+				keys := make([]string, 0, len(node))
+				for key := range node {
+					keys = append(keys, key)
+				}
+				sort.Strings(keys)
+				for _, rawKey := range keys {
+					key, member := canonicalTokenField(rawKey), node[rawKey]
+					if key != "" {
 						if value, ok := member.(string); ok {
 							out[key] = []string{strings.TrimSpace(value)}
 						} else if _, seen := out[key]; !seen {
@@ -841,8 +878,8 @@ func tokenFieldValues(body string) map[string][]string {
 			json.Unmarshal([]byte(`"`+m[2]+`"`), &value) != nil {
 			continue
 		}
-		if isTokenField(key) {
-			out[key] = []string{strings.TrimSpace(value)}
+		if canonical := canonicalTokenField(key); canonical != "" {
+			out[canonical] = []string{strings.TrimSpace(value)}
 		}
 	}
 	for _, m := range jsonKeyRe.FindAllStringSubmatch(body, -1) {
@@ -850,45 +887,69 @@ func tokenFieldValues(body string) map[string][]string {
 		if json.Unmarshal([]byte(`"`+m[1]+`"`), &key) != nil {
 			continue
 		}
-		if isTokenField(key) {
-			if _, seen := out[key]; !seen {
-				out[key] = []string{""}
+		if canonical := canonicalTokenField(key); canonical != "" {
+			if _, seen := out[canonical]; !seen {
+				out[canonical] = []string{""}
 			}
 		}
 	}
 	return out
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters drop, first field wins, so a
-// padded spelling aggregates with the clean one and can
-// never inject a detail line (sibling pattern).
+// normalizeLabel folds identity padding and lookalike
+// spellings (fullwidth, homoglyphs, format/bidi chars,
+// case) so one identity aggregates; a secret-shaped,
+// email-shaped or over-long label renders
+// {redacted}~hash so distinct labels stay distinct
+// without printing (2026-12-19, sibling pattern).
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		utf8.RuneCountInString(label) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace (unicode included) and control characters.
+// normalizeMethod folds lookalike spellings and drops
+// whitespace/control characters; a credential recorded
+// as the method, an over-long method or a non-method
+// shape renders {redacted} instead of printing
+// (2026-12-19).
 func normalizeMethod(method string) string {
+	method = foldLookalikes(method)
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
 			return -1
 		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) ||
+		utf8.RuneCountInString(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
@@ -967,7 +1028,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, displaySegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -1002,6 +1063,112 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return s != ""
+}
+
+// canonicalTokenField returns the canonical token field
+// name for a case-variant spelling (framework model
+// binding is commonly case-insensitive), or "".
+func canonicalTokenField(name string) string {
+	name = strings.ToLower(foldLookalikes(strings.TrimSpace(name)))
+	for _, field := range tokenFields {
+		if name == field {
+			return field
+		}
+	}
+	return ""
+}
+
+// displaySegment renders one template segment safely:
+// lookalikes fold, credential name=value pairs keep only
+// the name, over-long segments fold whole.
+func displaySegment(seg string) string {
+	seg = foldLookalikes(seg)
+	if utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	if name, _, ok := strings.Cut(seg, "="); ok {
+		lower := strings.ToLower(name)
+		for _, word := range []string{
+			"password", "passwd", "secret", "token",
+			"credential", "api-key", "apikey", "auth",
+			"session",
+		} {
+			if strings.Contains(lower, word) {
+				return name + "={redacted}"
+			}
+		}
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// displayTemplate scrubs a (possibly hand-built) template
+// segment by segment.
+func displayTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, part := range parts {
+		if part != "" {
+			parts[i] = displaySegment(part)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// homoglyphs to the Latin letter they imitate and drops
+// format/bidi/variation characters (sibling pattern).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0x2066 && r <= 0x206f ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	'χ': 'x',
+}
+
+// containsSecretShape reports credential prefixes glued
+// anywhere or a token-shaped field (shadow precedent).
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+		"akia", "asia", "aiza", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' ||
+			r == ',' || r == ';' || r == '{' || r == '}'
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys(m map[string]bool) []string {

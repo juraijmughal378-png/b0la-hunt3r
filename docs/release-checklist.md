@@ -32,11 +32,14 @@ decision are the remaining v1.0 blockers.
       CONFIRMED on Juice Shop address PUT (two clean
       runs, cleanup verified). Juice address read and
       DELETE were defended (NOT_CONFIRMED).
-- [ ] Live delete BOLA confirmation (Juice address
-      DELETE defended 2026-12-16 and 2026-12-17; crAPI
-      community-post PUT/DELETE as bob also refused/
-      no-op 2026-12-17. Needs a lab target whose delete
-      is actually broken.)
+- [ ] Live delete BOLA confirmation on a third-party
+      lab (Juice address DELETE defended 2026-12-16/17;
+      crAPI community-post PUT/DELETE as bob refused/
+      no-op 2026-12-17). Engine half closed 2026-12-19:
+      `gql-live` deleteDocument CONFIRMED twice in the
+      controlled local GraphQL lab, defended mode
+      NOT_CONFIRMED — self-built lab, not a product
+      result.
 - [x] Live BFLA confirmation (2026-12-17,
       `labs/verification/live-proof-2026-12-17.md`):
       Juice Shop seeded admin as baseline, bob's
@@ -44,18 +47,19 @@ decision are the remaining v1.0 blockers.
       (unauthenticated 401, reflection clean, second
       clean run, evidence pack written). Write BOLA
       re-confirmed the same day on the fresh lab DB.
-- [ ] Live GraphQL confirmation (Relay global-ID
-      support is fixture/unit verified only; no live
-      GraphQL lab proof). `gql-paths` multi-path
-      planning shipped 2026-12-18 (CLI 186, planning
-      only); delete judging hardened the same day
-      (ambiguous post-states/attribution/GraphQL-null),
-      live delete still defended 2026-12-18.
+- [ ] Live GraphQL confirmation on a third-party lab.
+      Engine half closed 2026-12-19: `gql-live` (CLI
+      188) proves direct/node/viewer/delete judging
+      over HTTP in vulnerable/defended/partial modes
+      (`docs/graphql-live-lab.md`); `gql-paths` planning
+      shipped 2026-12-18 (CLI 186).
 
 Live claims may cover exactly the confirmed proofs
 above (read, write, BFLA), labelled as local-lab
-results. Nothing else — delete, GraphQL, benchmark —
-may be claimed live until its own proof exists.
+results, plus GraphQL read+delete labelled
+"controlled local lab (self-built)". The Autorize
+benchmark may not be claimed until Autorize itself
+has run.
 
 ## Benchmark proof — similarity baseline built, live Autorize pending
 
@@ -115,7 +119,7 @@ may be claimed live until its own proof exists.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (187 named
+- [x] README quickstart, CLI catalogue (189 named
       subcommands), architecture and usage docs.
 - [x] Runnable 5-minute demo script
       (`docs/demo-script.md`, updated 2026-12-16 to
@@ -247,8 +251,9 @@ README). Every package ≥ 97.0%.
 ## Release gate
 
 v1.0 ships when the proof core (live read + write done
-2026-12-16, live BFLA done 2026-12-17; delete/GraphQL
-live proof still open),
+2026-12-16, live BFLA done 2026-12-17; GraphQL
+read+delete proven in the controlled local lab
+2026-12-19, third-party delete/GraphQL still open),
 the live Autorize benchmark (similarity baseline built;
 Autorize itself not run) and the licensing decision
 (pending the user) are done — in that order of honesty,

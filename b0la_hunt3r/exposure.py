@@ -64,7 +64,26 @@ SENSITIVE_NAME_TOKENS = frozenset(
         "creditcard",
         "cardnumber",
         "iban",
+        # 2026-12-19 sync with Go SensitiveNameTokens.
+        "authorization",
+        "credential",
+        "passphrase",
+        "passcode",
+        "sessionid",
+        "accesskey",
+        "totp",
+        "seedphrase",
+        "mnemonic",
     }
+)
+
+_SENSITIVE_PAIRS = (
+    ("api", "key"),
+    ("pass", "phrase"),
+    ("pass", "code"),
+    ("session", "id"),
+    ("access", "key"),
+    ("seed", "phrase"),
 )
 
 _TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])")
@@ -89,7 +108,7 @@ def is_sensitive_name(name: str) -> bool:
     tokens = field_name_tokens(name)
     if any(tok in SENSITIVE_NAME_TOKENS for tok in tokens):
         return True
-    return "api" in tokens and "key" in tokens
+    return any(a in tokens and b in tokens for a, b in _SENSITIVE_PAIRS)
 
 
 def response_schema(

@@ -391,21 +391,21 @@ func TestHardeningIDSegmentBoundaries(t *testing.T) {
 		{"0", "/orders/{id}/cancel", "0"},
 		{"007", "/orders/{id}/cancel", "007"},
 		{"12345678901234567890", "/orders/{id}/cancel", "12345678901234567890"},
-		{"550E8400-E29B-41D4-A716-446655440000", "/orders/{id}/cancel", "550e8400-e29b-41d4-a716-446655440000"}, // key canonicalised
-		{"507f1f77bcf86cd799439011", "/orders/{id}/cancel", "507f1f77bcf86cd799439011"},                         // 24-hex ObjectId
-		{"507f1f77bcf86cd79943901", "/orders/{id}/cancel", "507f1f77bcf86cd79943901"},                           // 23 hex: opaque rule
-		{"a1b2c3d4e5f6g7h8i9j0k1l2", "/orders/{id}/cancel", "a1b2c3d4e5f6g7h8i9j0k1l2"},                         // 24 mixed, non-hex
-		{"a1b2c3d4", "/orders/{id}/cancel", "a1b2c3d4"},                                                         // opaque floor: 8 mixed
-		{"version2", "/orders/{id}/cancel", "version2"},                                                         // route word, 8 mixed: folds
-		{"oauth2callback", "/orders/{id}/cancel", "oauth2callback"},                                             // route word: folds
-		{"abc123", "/orders/abc123/cancel", ""},                                                                 // 6 mixed: kept verbatim
-		{"a1b2c34", "/orders/a1b2c34/cancel", ""},                                                               // 7 mixed: kept verbatim
-		{"abcdefghij", "/orders/abcdefghij/cancel", ""},                                                         // letters only: kept
-		{"my-secret-order", "/orders/my-secret-order/cancel", ""},                                               // slug: kept verbatim
-		{"alice", "/orders/alice/cancel", ""},                                                                   // username-shaped: kept
-		{"v1", "/orders/v1/cancel", ""},                                                                         // version segment: kept
-		{"{550e8400-e29b-41d4-a716-446655440000}", "/orders/{550e8400-e29b-41d4-a716-446655440000}/cancel", ""}, // braced UUID: kept
-		{"alice@example.test", "/orders/{redacted}/cancel", ""},                                                 // email: redacted, not an object
+		{"550E8400-E29B-41D4-A716-446655440000", "/orders/{id}/cancel", "550e8400-e29b-41d4-a716-446655440000"},   // key canonicalised
+		{"507f1f77bcf86cd799439011", "/orders/{id}/cancel", "507f1f77bcf86cd799439011"},                           // 24-hex ObjectId
+		{"507f1f77bcf86cd79943901", "/orders/{id}/cancel", "507f1f77bcf86cd79943901"},                             // 23 hex: opaque rule
+		{"a1b2c3d4e5f6g7h8i9j0k1l2", "/orders/{id}/cancel", "a1b2c3d4e5f6g7h8i9j0k1l2"},                           // 24 mixed, non-hex
+		{"a1b2c3d4", "/orders/{id}/cancel", "a1b2c3d4"},                                                           // opaque floor: 8 mixed
+		{"version2", "/orders/{id}/cancel", "version2"},                                                           // route word, 8 mixed: folds
+		{"oauth2callback", "/orders/{id}/cancel", "oauth2callback"},                                               // route word: folds
+		{"abc123", "/orders/abc123/cancel", ""},                                                                   // 6 mixed: kept verbatim
+		{"a1b2c34", "/orders/a1b2c34/cancel", ""},                                                                 // 7 mixed: kept verbatim
+		{"abcdefghij", "/orders/abcdefghij/cancel", ""},                                                           // letters only: kept
+		{"my-secret-order", "/orders/my-secret-order/cancel", ""},                                                 // slug: kept verbatim
+		{"alice", "/orders/alice/cancel", ""},                                                                     // username-shaped: kept
+		{"v1", "/orders/v1/cancel", ""},                                                                           // version segment: kept
+		{"{550e8400-e29b-41d4-a716-446655440000}", "/orders/{id}/cancel", "550e8400-e29b-41d4-a716-446655440000"}, // braced UUID folds (2026-12-19)
+		{"alice@example.test", "/orders/{redacted}/cancel", ""},                                                   // email: redacted, not an object
 	}
 	for _, tc := range cases {
 		template, transition, objectID := parsePath("http://lab/orders/" + tc.segment + "/cancel")

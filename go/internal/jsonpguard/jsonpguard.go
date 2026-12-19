@@ -43,6 +43,8 @@
 package jsonpguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -75,6 +77,12 @@ var sensitiveSegments = map[string]bool{
 	"account": true, "profile": true, "order": true,
 	"invoice": true, "user": true, "admin": true,
 	"settings": true,
+	// Plural REST routes are the norm, and wallet/
+	// billing/payment carry the same authenticated data
+	// (hardening 2026-12-19).
+	"accounts": true, "profiles": true, "orders": true,
+	"invoices": true, "users": true, "wallet": true,
+	"billing": true, "payment": true, "payments": true,
 }
 
 // callbackNameRe is the identifier shape a reflected
@@ -102,8 +110,28 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	params := strings.Join(e.Params, ", ")
+	// Hand-built entries get the same scrubbing Analyze
+	// applies, so Detail can never print a secret-shaped
+	// method, template segment, identity or parameter
+	// (hardening 2026-12-19).
+	e.Method = cleanMethod(e.Method)
+	e.Template = scrubTemplate(e.Template)
+	cleanIDs := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if c := cleanIdentity(id); c != "" {
+			cleanIDs = append(cleanIDs, c)
+		}
+	}
+	cleanParams := make([]string, 0, len(e.Params))
+	for _, param := range e.Params {
+		if callbackParams[strings.ToLower(param)] {
+			cleanParams = append(cleanParams, strings.ToLower(param))
+		} else {
+			cleanParams = append(cleanParams, "{redacted}")
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	params := strings.Join(cleanParams, ", ")
 	switch e.Verdict {
 	case VerdictCallbackJavaScript:
 		return fmt.Sprintf("%s %s honours a JSONP callback parameter (%s) with a JavaScript response — any site can load it as a script and read the data with the victim's cookies; %d hit(s), identities %s, statuses %v — signal only: a public unauthenticated feed may be deliberate; fix if authenticated data rides it: drop JSONP for CORS-checked JSON",
@@ -136,7 +164,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, param string) {
 		method := cleanMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin-scoped grouping: the same path on two
+		// hosts is two endpoints, not one merged signal
+		// (hardening 2026-12-19). Template stays path-only.
+		origin := ""
+		if u, err := url.Parse(ex.URL); err == nil {
+			origin = originOf(u)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -194,8 +229,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		reflected := false
 		for _, p := range params {
-			if reflectsCallback(body, p.value) {
-				reflected = true
+			// Duplicate parameters: last-wins frameworks
+			// reflect a later value, so every recorded
+			// value is judged (hardening 2026-12-19).
+			for _, value := range p.values {
+				if reflectsCallback(body, value) {
+					reflected = true
+				}
 			}
 		}
 
@@ -241,8 +281,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 type callbackParam struct {
-	name  string
-	value string
+	name   string
+	values []string
 }
 
 // callbackParamsOf returns the callback parameters in
@@ -288,16 +328,23 @@ func callbackParamsOf(u *url.URL) []callbackParam {
 	})
 	for _, key := range keys {
 		values := query[key]
-		name := strings.ToLower(key)
-		if !callbackParams[name] || seen[name] {
+		// Bracket carriers (callback[], callback[0],
+		// data[callback]) are how PHP/Rails-style parsers
+		// deliver the parameter (hardening 2026-12-19).
+		name := callbackNameOf(key)
+		if name == "" {
+			continue
+		}
+		if seen[name] {
+			for i := range out {
+				if out[i].name == name {
+					out[i].values = append(out[i].values, values...)
+				}
+			}
 			continue
 		}
 		seen[name] = true
-		value := ""
-		if len(values) > 0 {
-			value = values[0]
-		}
-		out = append(out, callbackParam{name, value})
+		out = append(out, callbackParam{name, append([]string{}, values...)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
 	return out
@@ -451,7 +498,7 @@ func looksJSON(body string) bool {
 func pathSensitive(path string) bool {
 	for _, seg := range strings.FieldsFunc(path,
 		func(r rune) bool { return r == '/' || r == '\\' }) {
-		seg = strings.ToLower(seg)
+		seg = strings.ToLower(foldLookalikes(seg))
 		seg, _, _ = strings.Cut(seg, ";")
 		parts := strings.Split(seg, ".")
 		for i, part := range parts {
@@ -495,7 +542,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
+			parts = append(parts, cleanSegment(scrubSegment(models.FoldPathSegment(seg))))
 		}
 	}
 	if len(parts) == 0 {
@@ -551,23 +598,50 @@ func sortedStatuses(m map[int]bool) []int {
 }
 
 // cleanIdentity normalises an identity label for
-// aggregation and Detail: whitespace (including
-// newlines) collapses, so padding cannot split one
-// identity or inject a fake detail line.
+// aggregation and Detail: lookalikes fold, whitespace
+// collapses, and secret/email-shaped or over-long labels
+// render redacted with a hash suffix so distinct labels
+// stay distinct (hardening 2026-12-19).
 func cleanIdentity(label string) string {
-	return strings.Join(strings.Fields(label), " ")
+	label = strings.Join(strings.Fields(foldLookalikes(label)), " ")
+	if label == "" {
+		return ""
+	}
+	if containsSecretShape(label) {
+		return "{redacted}~" + shortHash(label)
+	}
+	if utf8.RuneCountInString(label) > 128 {
+		return string([]rune(label)[:128]) + "~" + shortHash(label)
+	}
+	return label
 }
 
-// cleanMethod normalises a recorded method: control
-// bytes vanish, whitespace collapses, upper case.
+// cleanMethod normalises a recorded method: lookalikes
+// fold, control bytes vanish, upper case. A credential
+// recorded as the method, an over-long method, or one
+// with non-method characters renders {redacted}
+// (hardening 2026-12-19).
 func cleanMethod(method string) string {
+	method = foldLookalikes(method)
 	method = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
 	}, method)
-	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
+	method = strings.ToUpper(strings.Join(strings.Fields(method), " "))
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) || len(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // cleanSegment percent-encodes control bytes in a path
@@ -586,4 +660,186 @@ func cleanSegment(seg string) string {
 		}
 	}
 	return b.String()
+}
+
+// callbackNameOf returns the canonical callback parameter
+// name for a query key, unwrapping bracket carriers
+// (callback[], data[callback]); "" when no component is a
+// callback name.
+func callbackNameOf(key string) string {
+	parts := []string{}
+	rest := key
+	for {
+		open := strings.Index(rest, "[")
+		if open < 0 {
+			parts = append(parts, rest)
+			break
+		}
+		parts = append(parts, rest[:open])
+		close := strings.Index(rest[open:], "]")
+		if close < 0 {
+			parts = append(parts, rest[open+1:])
+			break
+		}
+		parts = append(parts, rest[open+1:open+close])
+		rest = rest[open+close+1:]
+		if rest == "" {
+			break
+		}
+	}
+	for _, part := range parts {
+		if name := strings.ToLower(strings.TrimSpace(part)); callbackParams[name] {
+			return name
+		}
+	}
+	return ""
+}
+
+// originOf canonicalises scheme+authority for grouping:
+// case, trailing dots, loopback spellings and numeric
+// ports fold; the default port drops.
+func originOf(u *url.URL) string {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(foldLookalikes(u.Hostname()))
+	host = strings.TrimRight(host, ".")
+	if host == "localhost" || host == "::1" ||
+		strings.HasPrefix(host, "127.") {
+		host = "localhost"
+	}
+	port := u.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			if (scheme == "http" && n == 80) ||
+				(scheme == "https" && n == 443) {
+				port = ""
+			} else {
+				port = strconv.Itoa(n)
+			}
+		}
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// scrubTemplate scrubs each segment of a rendered
+// template (hand-built Detail path).
+func scrubTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, part := range parts {
+		if part != "" && part != "{id}" && part != "{redacted}" {
+			parts[i] = cleanSegment(scrubSegment(models.FoldPathSegment(part)))
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+var credentialPairNames = map[string]bool{
+	"password": true, "passwd": true, "pwd": true,
+	"secret": true, "token": true, "api_key": true,
+	"apikey": true, "auth": true, "session": true,
+	"cookie": true, "credential": true, "private": true,
+	"user": true, "username": true, "root": true,
+}
+
+// scrubSegment folds lookalikes and redacts credential
+// name=value / name:value pairs, param-wrapped secrets
+// and over-long segments (hardening 2026-12-19). Plain
+// word pairs (en:us) and route words (password-reset)
+// stay structure.
+func scrubSegment(seg string) string {
+	seg = foldLookalikes(seg)
+	if utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	inner := strings.TrimSuffix(strings.TrimPrefix(seg, "{"), "}")
+	if inner != seg && containsSecretShape(inner) {
+		return "{id}"
+	}
+	for _, sep := range []string{"=", ":"} {
+		if name, _, ok := strings.Cut(seg, sep); ok &&
+			credentialPairNames[strings.ToLower(name)] {
+			if sep == "=" {
+				return strings.ToLower(name) + "={redacted}"
+			}
+			return "{redacted}"
+		}
+	}
+	if containsSecretShape(seg) {
+		return "{redacted}"
+	}
+	return seg
+}
+
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "ghp_", "gho_", "github_pat_",
+	"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+	"-----begin", "akia", "asia", "aiza",
+}
+
+// containsSecretShape reports whether s carries a
+// credential shape anywhere: a known provider prefix, an
+// email, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' ||
+			r == ';' || r == ',' || r == '\t'
+	}) {
+		if strings.Contains(field, "@") &&
+			strings.Contains(field[strings.Index(field, "@"):], ".") {
+			return true
+		}
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'х': 'x', 'у': 'y', 'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'ο': 'o', 'κ': 'k', 'ι': 'i', 'ν': 'v',
+	'ω': 'w',
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// homoglyphs to the Latin letter they imitate and drops
+// format/bidi/variation characters, so lookalike
+// spellings aggregate with the plain spelling and never
+// ride into output.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			return r - 0xFEE0
+		case r == 0x3000:
+			return ' '
+		case r == 0x00AD || r == 0x061C || r == 0x180E ||
+			(r >= 0x200B && r <= 0x200F) ||
+			(r >= 0x202A && r <= 0x202E) ||
+			(r >= 0x2060 && r <= 0x2064) ||
+			(r >= 0x2066 && r <= 0x206F) ||
+			r == 0xFEFF || (r >= 0xFE00 && r <= 0xFE0F):
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
 }

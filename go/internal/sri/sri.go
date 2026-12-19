@@ -29,6 +29,12 @@
 //     subresources carrying integrity hashes — the good
 //     shape, inventoried so coverage is visible.
 //
+// Preload/modulepreload fetches and leading stylesheet
+// @import rules load subresources too and are judged the
+// same way; an enforcing upgrade-insecure-requests policy
+// (header shape or a meta policy before the load) upgrades
+// http subresources, so they are not mixed content.
+//
 // Markup is tokenised as a browser reads it: comments,
 // raw-text, template, noscript and plaintext content are
 // inert, data-* lookalikes are not attributes, the first
@@ -48,7 +54,9 @@
 package sri
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"net"
@@ -87,24 +95,29 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	hosts := strings.Join(e.Hosts, ", ")
+	// Scrub every rendered field: a hand-built entry must
+	// not inject lines or leak a secret-shaped identity,
+	// method, template segment or host (2026-12-19).
+	method := normalizeMethod(e.Method)
+	template := displayTemplate(e.Template)
+	ids := strings.Join(displayIdentities(e.Identities), ", ")
+	hosts := strings.Join(displayHosts(e.Hosts), ", ")
 	switch e.Verdict {
 	case VerdictScriptNoIntegrity:
 		return fmt.Sprintf("%s %s loads cross-origin scripts without integrity hashes (%s) — supply-chain delegation into the page origin; %d hit(s), identities %s, statuses %v — signal only: a first-party CDN may be deliberate; fix if not: pin SRI hashes and a CSP script-src allowlist",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	case VerdictStyleNoIntegrity:
 		return fmt.Sprintf("%s %s loads cross-origin stylesheets without integrity hashes (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	case VerdictMixedActive:
 		return fmt.Sprintf("%s %s is https but loads active subresources over http (%s) — transport downgrade on executable content; %d hit(s), identities %s, statuses %v — signal only: confirm the page is really served over https in production; fix if confirmed: serve every subresource over https and add upgrade-insecure-requests",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	case VerdictMixedPassive:
 		return fmt.Sprintf("%s %s is https but loads passive subresources over http (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s loads cross-origin subresources with integrity hashes (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -160,8 +173,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if _, candidate, valid := parseWHATWGIPv4(page.Hostname()); candidate && !valid {
 			continue // a browser rejects this host outright
 		}
+		if strings.Contains(page.Hostname(), "%") {
+			continue // IPv6 zone / invalid escape: a browser rejects the host
+		}
 		template := templateOf(ex.URL)
 		httpsPage := strings.EqualFold(page.Scheme, "https")
+		// An enforcing upgrade-insecure-requests policy
+		// upgrades http subresources to https before the
+		// fetch, so they are not mixed content. The header
+		// shape is recorded at capture; a meta policy joins
+		// when the scan reaches it (below).
+		upgradeInsecure := false
+		for _, h := range ex.ResponseHeaders {
+			if h.Present && h.CSP != nil && h.CSP.UpgradeInsecure &&
+				strings.EqualFold(strings.TrimSpace(h.Name), "content-security-policy") {
+				upgradeInsecure = true
+			}
+		}
 
 		tags := scanTags(body)
 		// The document base URL: the first <base href>
@@ -186,6 +214,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				return // data:, blob:, javascript: load nothing cross-origin
 			}
 			rawHost := resolved.Hostname()
+			if strings.Contains(rawHost, "%") {
+				return // IPv6 zone / invalid escape: nothing loads
+			}
 			atonIP, candidate, valid := parseWHATWGIPv4(rawHost)
 			if candidate && !valid {
 				return // a browser rejects this host; nothing loads
@@ -197,12 +228,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// One spelling per address: expanded
 				// and 4-in-6 forms record identically.
 				host = ip.String()
+			} else {
+				host = displayHost(host)
 			}
 			if len(host) > 253 {
 				host = "{oversized-host}"
 			}
 			crossOrigin := isCrossOrigin(page, resolved)
-			if httpsPage && scheme == "http" && !isLoopbackHost(rawHost) {
+			if httpsPage && scheme == "http" && !upgradeInsecure && !isLoopbackHost(rawHost) {
 				if kind == "script" || kind == "style" || kind == "embed" {
 					add(ex, template, VerdictMixedActive, true, host)
 				} else {
@@ -224,6 +257,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		for _, tag := range tags {
 			if tag.foreign {
+				if tag.name == "style" {
+					for _, imp := range cssImports(tag.content) {
+						judge(imp, "style", false)
+					}
+					continue
+				}
 				// svg/math content loads via (xlink:)href,
 				// never src; other foreign elements load
 				// nothing judged here.
@@ -239,12 +278,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					if scriptTypeLoads(tag.attrs["type"]) {
 						judge(href, "script", validIntegrity(tag.attrs["integrity"]))
 					}
-				case "image":
+				case "image", "use":
 					judge(href, "passive", false)
 				}
 				continue
 			}
 			switch tag.name {
+			case "meta":
+				if strings.EqualFold(strings.TrimSpace(tag.attrs["http-equiv"]),
+					"content-security-policy") &&
+					models.ParseCSPShape(tag.attrs["content"]).UpgradeInsecure {
+					upgradeInsecure = true
+				}
+			case "style":
+				for _, imp := range cssImports(tag.content) {
+					judge(imp, "style", false)
+				}
 			case "base":
 				if href, ok := tag.attrs["href"]; ok && !baseSeen {
 					baseSeen = true
@@ -262,13 +311,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 			case "link":
 				rel := asciiFields(strings.ToLower(tag.attrs["rel"]))
-				if _, disabled := tag.attrs["disabled"]; disabled {
+				href, hasHref := tag.attrs["href"]
+				if !hasHref {
 					continue
 				}
-				if containsToken(rel, "stylesheet") && !containsToken(rel, "alternate") {
-					if href, ok := tag.attrs["href"]; ok {
-						judge(href, "style", validIntegrity(tag.attrs["integrity"]))
+				integrity := validIntegrity(tag.attrs["integrity"])
+				switch {
+				case containsToken(rel, "stylesheet") && !containsToken(rel, "alternate"):
+					if _, disabled := tag.attrs["disabled"]; !disabled {
+						judge(href, "style", integrity)
 					}
+				case containsToken(rel, "modulepreload"):
+					judge(href, "script", integrity)
+				case containsToken(rel, "preload"):
+					// A preload fetch is a real subresource
+					// load; SRI applies to script/style.
+					switch strings.ToLower(strings.TrimSpace(tag.attrs["as"])) {
+					case "script":
+						judge(href, "script", integrity)
+					case "style":
+						judge(href, "style", integrity)
+					default:
+						judge(href, "passive", false)
+					}
+				case containsToken(rel, "icon") ||
+					containsToken(rel, "apple-touch-icon") ||
+					containsToken(rel, "mask-icon") ||
+					containsToken(rel, "manifest"):
+					judge(href, "passive", false)
 				}
 			case "img":
 				// A non-empty srcset wins; src is only the
@@ -302,6 +372,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if src, ok := tag.attrs["src"]; ok {
 					judge(src, "passive", false)
 				}
+			case "frame":
+				if src, ok := tag.attrs["src"]; ok {
+					judge(src, "passive", false)
+				}
+			case "body", "table", "td", "th":
+				if bg, ok := tag.attrs["background"]; ok {
+					judge(bg, "passive", false)
+				}
 			case "iframe":
 				// srcdoc takes precedence over src.
 				if _, srcdoc := tag.attrs["srcdoc"]; !srcdoc {
@@ -310,7 +388,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					}
 				}
 			case "input":
-				if strings.EqualFold(strings.TrimSpace(tag.attrs["type"]), "image") {
+				// Enumerated attribute: the keyword matches
+				// exactly (ASCII case-insensitive); a padded
+				// value is the text state and loads nothing.
+				if strings.EqualFold(tag.attrs["type"], "image") {
 					if src, ok := tag.attrs["src"]; ok {
 						judge(src, "passive", false)
 					}
@@ -329,9 +410,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	out := []Entry{}
 	for _, g := range groups {
-		g.entry.Identities = sortedKeys(g.identities)
+		g.entry.Identities = capSorted(sortedKeys(g.identities), 64)
 		g.entry.Statuses = sortedStatuses(g.statuses)
-		g.entry.Hosts = sortedKeys(g.hosts)
+		g.entry.Hosts = capSorted(sortedKeys(g.hosts), 64)
 		out = append(out, g.entry)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -404,13 +485,174 @@ func parseURLLoose(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// isInvisibleRune reports zero-width, bidi-control and
-// soft-hyphen runes: padding that must not split one
-// identity or method into two.
+// isInvisibleRune reports zero-width, bidi-control,
+// soft-hyphen and variation-selector runes: padding that
+// must not split one identity or method into two, nor
+// ride into a report as spoofing bytes.
 func isInvisibleRune(r rune) bool {
 	return r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
 		r >= 0x2060 && r <= 0x2064 || r >= 0x2066 && r <= 0x2069 ||
-		r == 0xfeff || r == 0x00ad
+		r >= 0xfe00 && r <= 0xfe0f || r >= 0xe0100 && r <= 0xe01ef ||
+		r == 0xfeff || r == 0x00ad || r == 0x061c || r == 0x180e
+}
+
+// homoglyphs folds Cyrillic/Greek letters that render as
+// Latin ones to the letter they imitate, so a lookalike
+// spelling cannot split one identity or route in two
+// (the exposure/shadow direction; a legitimately
+// non-Latin name partially folds — deliberate tradeoff).
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+}
+
+// foldLookalikes folds fullwidth ASCII to ASCII, drops
+// invisible/format runes and folds homoglyph letters.
+// Ideographic/fullwidth full stops fold to '.' only when
+// dot is set (host spellings a browser's IDNA mapping
+// treats as label separators).
+func foldLookalikes(s string, dot bool) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case isInvisibleRune(r):
+			return -1
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case dot && (r == 0x3002 || r == 0xff61):
+			return '.'
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+// containsSecretShape reports whether a recorded label,
+// method or host label carries credential material: a
+// known credential prefix glued anywhere, a token- or
+// email-shaped field, or a credential name=value pair.
+// Such values render redacted, never verbatim.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk_live_", "sk-test-", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
+		"xoxa-", "xoxs-", "akia", "asia", "aiza", "-----begin",
+		"password=", "passwd=", "token=", "secret=", "api_key=",
+		"apikey=", "access_token=", "session=", "credential=",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
+			r == '/' || r == ':' || r == '|' || r == ',' || r == ';'
+	}) {
+		if models.IsTokenPathSegment(field) || isEmailShaped(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.Index(s, "@")
+	return at > 0 && strings.Contains(s[at+1:], ".") &&
+		!strings.HasSuffix(s, ".")
+}
+
+// redactedHash renders a secret-shaped value as a stable
+// redacted record: distinct secrets stay distinct entries
+// without the value ever printing.
+func redactedHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "{redacted}~" + hex.EncodeToString(sum[:4])
+}
+
+func capSorted(values []string, max int) []string {
+	if len(values) > max {
+		return values[:max]
+	}
+	return values
+}
+
+// displayHost renders a recorded host safely: fullwidth
+// and ideographic-dot spellings fold to the host a
+// browser loads from, format padding drops, and a
+// token-shaped label (a secret subdomain) redacts.
+func displayHost(host string) string {
+	host = foldLookalikes(strings.ToLower(host), true)
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if label != "" && containsSecretShape(label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+func displayHosts(hosts []string) []string {
+	out := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		out = append(out, displayHost(host))
+	}
+	return out
+}
+
+func displayIdentities(identities []string) []string {
+	out := make([]string, 0, len(identities))
+	for _, id := range identities {
+		if folded := normalizeLabel(id); folded != "" {
+			out = append(out, folded)
+		}
+	}
+	return out
+}
+
+// displayTemplate scrubs a template segment by segment
+// for Detail: credential pairs and secret-shaped segments
+// redact, lookalikes fold, oversized segments fold, and
+// control bytes percent-encode. A normal template renders
+// unchanged.
+func displayTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, seg := range parts {
+		parts[i] = cleanSegmentDisplay(seg)
+	}
+	return strings.Join(parts, "/")
+}
+
+func cleanSegmentDisplay(seg string) string {
+	seg = foldLookalikes(seg, false)
+	if name, _, ok := strings.Cut(seg, "="); ok && credentialSegmentName(name) {
+		return strings.ToLower(name) + "={redacted}"
+	}
+	if containsSecretShape(seg) {
+		return "{redacted}"
+	}
+	seg = models.FoldPathSegment(seg)
+	if len([]rune(seg)) > 128 {
+		return "{redacted}"
+	}
+	return cleanSegment(seg)
+}
+
+func credentialSegmentName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "password", "passwd", "pwd", "token", "secret", "api_key",
+		"apikey", "access_token", "session", "session_id",
+		"credential", "credentials", "authorization", "auth":
+		return true
+	}
+	return false
 }
 
 // normalizeLabel folds an identity label for aggregation:
@@ -423,23 +665,30 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if isInvisibleRune(r) {
-			return -1
-		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return capLabel(fields[0], 128)
+	label = foldLookalikes(label, false)
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	first := fields[0]
+	if containsSecretShape(first) || containsSecretShape(label) {
+		return redactedHash(strings.TrimSpace(label))
+	}
+	return capLabel(strings.ToLower(first), 128)
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace (including NBSP), control and invisible
 // characters inside it, capped like a label.
 func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return redactedHash(strings.TrimSpace(method))
+	}
+	method = foldLookalikes(method, false)
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || isInvisibleRune(r) ||
+		if r <= 0x20 || r == 0x7f ||
 			r > 0x7f && unicode.IsSpace(r) {
 			return -1
 		}
@@ -479,6 +728,14 @@ func cleanURLRef(src string) string {
 			if j > 0 {
 				return scheme + "://" + strings.ReplaceAll(rest[j:], `\`, "/")
 			}
+			// Slash-less special scheme: a browser reads
+			// https:cdn.example.net/x.js as an authority
+			// reference to that host. A query/fragment-only
+			// or dot-relative remainder stays relative.
+			if rest != "" && !strings.HasPrefix(rest, "?") &&
+				!strings.HasPrefix(rest, "#") && !strings.HasPrefix(rest, ".") {
+				return scheme + "://" + strings.ReplaceAll(rest, `\`, "/")
+			}
 		}
 	}
 	return s
@@ -499,22 +756,19 @@ func isCrossOrigin(page, resolved *url.URL) bool {
 	if canonicalHost(page.Hostname()) != canonicalHost(resolved.Hostname()) {
 		return true
 	}
-	// Only an explicit non-default port on the
-	// subresource makes a same-host load cross-origin;
-	// scheme alone (http on an https page) is the
-	// mixed-content axis, not this one.
-	port := resolved.Port()
-	if port == "" {
+	// Ports compare by effective value: a page on a
+	// non-default port loading the same host on the
+	// default port is cross-origin, explicit or not.
+	// Scheme alone (http on an https page, both on their
+	// scheme defaults) is the mixed-content axis, not
+	// this one.
+	pagePort, subPort := effectivePort(page), effectivePort(resolved)
+	if pagePort == subPort {
 		return false
 	}
-	n, err := strconv.Atoi(port)
-	if err != nil {
-		return true
-	}
-	if def, err := strconv.Atoi(defaultPort(resolved.Scheme)); err == nil && n == def {
-		return false
-	}
-	return n != effectivePort(page)
+	pageDef, _ := strconv.Atoi(defaultPort(page.Scheme))
+	subDef, _ := strconv.Atoi(defaultPort(resolved.Scheme))
+	return !(pagePort == pageDef && subPort == subDef)
 }
 
 // canonicalHost folds a hostname to the one spelling a
@@ -523,7 +777,7 @@ func isCrossOrigin(page, resolved *url.URL) bool {
 // address, and a punycode label compares as the unicode
 // label it encodes.
 func canonicalHost(host string) string {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.TrimRight(foldLookalikes(strings.ToLower(host), true), ".")
 	if ip, candidate, valid := parseWHATWGIPv4(host); candidate && valid {
 		return ip.String()
 	}
@@ -549,7 +803,7 @@ func canonicalHost(host string) string {
 // any spelling a browser accepts. http loopback is
 // potentially trustworthy, so it is never mixed content.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.TrimRight(foldLookalikes(strings.ToLower(host), true), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -835,8 +1089,12 @@ func containsToken(tokens []string, want string) bool {
 }
 
 // srcsetCandidates returns the URL of each srcset
-// candidate; descriptors are dropped. A data: candidate
-// keeps its commas and is judged (and skipped) whole.
+// candidate; descriptors are dropped. Parsing follows
+// the HTML srcset algorithm: a candidate URL runs to
+// whitespace, a trailing comma ends the candidate with
+// no descriptor (so descriptor-less candidates after the
+// first are not lost), and a data: candidate keeps its
+// inner commas and is judged (and skipped) whole.
 func srcsetCandidates(srcset string) []string {
 	var out []string
 	rest := srcset
@@ -850,8 +1108,13 @@ func srcsetCandidates(srcset string) []string {
 			out = append(out, strings.TrimSuffix(rest, ","))
 			return out
 		}
-		out = append(out, strings.TrimSuffix(rest[:end], ","))
+		url := rest[:end]
 		rest = rest[end:]
+		if strings.HasSuffix(url, ",") {
+			out = append(out, strings.TrimSuffix(url, ","))
+			continue
+		}
+		out = append(out, url)
 		if i := strings.Index(rest, ","); i >= 0 {
 			rest = rest[i+1:]
 		} else {
@@ -868,6 +1131,10 @@ type htmlTag struct {
 	name    string
 	attrs   map[string]string
 	foreign bool
+	// content is the raw text of a style element, kept so
+	// leading @import rules can be judged; other raw-text
+	// content is inert and discarded.
+	content string
 }
 
 var rawTextElements = map[string]bool{
@@ -1003,6 +1270,15 @@ func scanTags(body string) []htmlTag {
 			case tag.name == "template":
 				i = skipTemplate(body, lower, i)
 				continue
+			case tag.name == "style":
+				tag.foreign = true
+				if !selfClosing {
+					contentEnd, after := rawTextClose(body, lower, i, "style")
+					tag.content = body[i:contentEnd]
+					i = after
+				}
+				tags = append(tags, tag)
+				continue
 			default:
 				tag.foreign = true
 				tags = append(tags, tag)
@@ -1019,8 +1295,12 @@ func scanTags(body string) []htmlTag {
 		case tag.name == "template":
 			i = skipTemplate(body, lower, i)
 		case rawTextElements[tag.name]:
+			contentEnd, after := rawTextClose(body, lower, i, tag.name)
+			if tag.name == "style" {
+				tag.content = body[i:contentEnd]
+			}
 			tags = append(tags, tag)
-			i = skipRawText(body, lower, i, tag.name)
+			i = after
 		default:
 			tags = append(tags, tag)
 		}
@@ -1162,18 +1442,239 @@ func tagNameEnds(body string, pos int) bool {
 }
 
 func skipRawText(body, lower string, i int, name string) int {
+	_, after := rawTextClose(body, lower, i, name)
+	return after
+}
+
+// rawTextClose finds the close of a raw-text element:
+// the index where its content ends and the index just
+// past the closing tag. A fake close (</scriptx>) closes
+// nothing.
+func rawTextClose(body, lower string, i int, name string) (int, int) {
 	needle := "</" + name
 	for {
 		idx := strings.Index(lower[i:], needle)
 		if idx < 0 {
-			return len(body)
+			return len(body), len(body)
 		}
 		pos := i + idx
 		if tagNameEnds(body, pos+len(needle)) {
-			return skipTagRest(body, pos+len(needle))
+			return pos, skipTagRest(body, pos+len(needle))
 		}
 		i = pos + len(needle)
 	}
+}
+
+// cssImports returns the URLs of leading @import rules
+// in a stylesheet: the only position a browser honours
+// them (after @charset and empty @layer statements, CDO/
+// CDC wrappers aside). An @import after any other rule,
+// inside a conditional group, a comment or a string is
+// inert and never returned.
+func cssImports(content string) []string {
+	css := stripCSSComments(content)
+	var out []string
+	i := 0
+	for i < len(css) {
+		i = skipCSSSpace(css, i)
+		switch {
+		case strings.HasPrefix(css[i:], "<!--"):
+			i += len("<!--")
+		case strings.HasPrefix(css[i:], "-->"):
+			i += len("-->")
+		case cssAtRule(css, i, "@charset") || cssAtRule(css, i, "@layer"):
+			end, terminated := cssStatementEnd(css, i)
+			if !terminated {
+				return out // a block rule: later imports are inert
+			}
+			i = end
+		case cssAtRule(css, i, "@import"):
+			end, _ := cssStatementEnd(css, i)
+			if imp := cssImportURL(css[i:end]); imp != "" {
+				out = append(out, imp)
+			}
+			i = end
+		default:
+			return out
+		}
+	}
+	return out
+}
+
+func cssAtRule(css string, i int, rule string) bool {
+	if len(css)-i < len(rule) || !strings.EqualFold(css[i:i+len(rule)], rule) {
+		return false
+	}
+	rest := i + len(rule)
+	return rest >= len(css) || !isCSSIdent(css[rest])
+}
+
+func isCSSIdent(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' ||
+		b >= '0' && b <= '9' || b == '-' || b == '_' || b >= 0x80
+}
+
+func skipCSSSpace(css string, i int) int {
+	for i < len(css) && isHTMLSpace(css[i]) {
+		i++
+	}
+	return i
+}
+
+// cssStatementEnd returns the index just past the ';'
+// ending the statement at i, honouring strings and
+// parentheses (a data: URL carries semicolons), and
+// whether a ';' terminated it before any block opened.
+func cssStatementEnd(css string, i int) (int, bool) {
+	depth := 0
+	for i < len(css) {
+		switch css[i] {
+		case '"', '\'':
+			i = skipCSSString(css, i)
+		case '(':
+			depth++
+			i++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case ';':
+			if depth == 0 {
+				return i + 1, true
+			}
+			i++
+		case '{':
+			if depth == 0 {
+				return i, false
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return len(css), false
+}
+
+func skipCSSString(css string, i int) int {
+	quote := css[i]
+	i++
+	for i < len(css) && css[i] != quote {
+		if css[i] == '\\' {
+			i++
+		}
+		i++
+	}
+	if i < len(css) {
+		i++
+	}
+	return i
+}
+
+// cssImportURL extracts the URL from one @import
+// statement: a string literal or url(...) form, CSS
+// escapes resolved.
+func cssImportURL(stmt string) string {
+	rest := strings.TrimSpace(stmt[len("@import"):])
+	if len(rest) >= 4 && strings.EqualFold(rest[:4], "url(") {
+		inner := rest[4:]
+		if end := strings.LastIndex(inner, ")"); end >= 0 {
+			inner = inner[:end]
+		}
+		inner = strings.TrimSpace(inner)
+		if len(inner) >= 2 && (inner[0] == '"' || inner[0] == '\'') {
+			inner = inner[1 : skipCSSString(inner, 0)-1]
+		}
+		return cssUnescape(strings.TrimSpace(inner))
+	}
+	if len(rest) >= 1 && (rest[0] == '"' || rest[0] == '\'') {
+		end := skipCSSString(rest, 0)
+		if end >= 2 {
+			return cssUnescape(rest[1 : end-1])
+		}
+	}
+	return ""
+}
+
+func cssUnescape(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		if s[i] == '\n' || s[i] == '\r' || s[i] == '\f' {
+			continue // line continuation
+		}
+		hexDigits := 0
+		value := 0
+		for i < len(s) && hexDigits < 6 && isHexDigit(s[i]) {
+			value = value*16 + hexValue(s[i])
+			i++
+			hexDigits++
+		}
+		if hexDigits > 0 {
+			if i < len(s) && isHTMLSpace(s[i]) {
+				i++ // one whitespace terminator is consumed
+			}
+			i--
+			if value == 0 || value > 0x10ffff {
+				b.WriteRune(0xfffd)
+			} else {
+				b.WriteRune(rune(value))
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isHexDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+}
+
+func hexValue(b byte) int {
+	switch {
+	case b >= '0' && b <= '9':
+		return int(b - '0')
+	case b >= 'a' && b <= 'f':
+		return int(b-'a') + 10
+	default:
+		return int(b-'A') + 10
+	}
+}
+
+// stripCSSComments replaces /* */ comments with a space,
+// leaving string literals untouched.
+func stripCSSComments(css string) string {
+	if !strings.Contains(css, "/*") {
+		return css
+	}
+	var b strings.Builder
+	for i := 0; i < len(css); {
+		switch {
+		case css[i] == '"' || css[i] == '\'':
+			end := skipCSSString(css, i)
+			b.WriteString(css[i:end])
+			i = end
+		case strings.HasPrefix(css[i:], "/*"):
+			end := strings.Index(css[i+2:], "*/")
+			b.WriteByte(' ')
+			if end < 0 {
+				return b.String()
+			}
+			i += 2 + end + 2
+		default:
+			b.WriteByte(css[i])
+			i++
+		}
+	}
+	return b.String()
 }
 
 // skipTemplate skips template content in one pass,
@@ -1278,7 +1779,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
+			parts = append(parts, cleanSegmentDisplay(seg))
 		}
 	}
 	if len(parts) == 0 {

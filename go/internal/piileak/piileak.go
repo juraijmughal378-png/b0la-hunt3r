@@ -76,6 +76,7 @@
 package piileak
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -106,6 +107,13 @@ var secretFields = map[string]bool{
 	"cvv": true, "cvc": true, "cardnumber": true,
 	"creditcard": true, "ssn": true, "socialsecurity": true,
 	"bankaccount": true, "accountnumber": true, "iban": true,
+	// 2026-12-19: credential names sibling inventories
+	// already treat as sensitive.
+	"passphrase": true, "passcode": true, "totp": true,
+	"mnemonic": true, "seedphrase": true, "sessionid": true,
+	"otp": true, "pin": true, "pincode": true,
+	"credential": true, "authorization": true,
+	"resettoken": true, "tokenreset": true,
 }
 
 // piiFields are field names carrying personal data.
@@ -298,6 +306,13 @@ func walk(v any, depth int, nodes *int, fn func(field, value string)) {
 		}
 	case string:
 		fn("", t)
+	case json.Number:
+		// A card serialised as a JSON number under no
+		// field name is still a card; other numbers are
+		// counts/IDs and stay unjudged.
+		if isCardNumber(t.String()) {
+			fn("", t.String())
+		}
 	}
 }
 
@@ -341,6 +356,12 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 		// Named container: recurse, keeping the field
 		// name for the strings inside it.
 		walkNamed(t, field, depth+1, nodes, fn)
+	case json.Number:
+		if isCardNumber(t.String()) {
+			fn(field, t.String())
+		} else {
+			fn(field, "")
+		}
 	default:
 		// Non-string scalar: field-name inventory still
 		// applies (isAdmin:true, salary:95000).
@@ -368,6 +389,9 @@ func walkNamed(v any, field string, depth int, nodes *int, fn func(field, value 
 			if s, ok := item.(string); ok {
 				*nodes++
 				fn(field, s)
+			} else if n, ok := item.(json.Number); ok && isCardNumber(n.String()) {
+				*nodes++
+				fn(field, n.String())
 			} else {
 				walk(item, depth+1, nodes, fn)
 			}
@@ -394,16 +418,84 @@ func foldText(s string) string {
 			b.WriteRune(r - 0xFEE0)
 		case r == 0x3000 || r == 0x00A0:
 			b.WriteByte(' ')
-		case r == 0x200B || r == 0x200C || r == 0x200D ||
-			r == 0xFEFF || r == 0x00AD:
-			// dropped
+		case isFormatRune(r):
+			// dropped: zero-width, bidi, word-joiner and
+			// friends must not hide a name or ride into
+			// a report.
 		case r >= 0x2010 && r <= 0x2015:
 			b.WriteByte('-')
+		case r >= 0x0660 && r <= 0x0669:
+			b.WriteRune('0' + r - 0x0660)
+		case r >= 0x06F0 && r <= 0x06F9:
+			b.WriteRune('0' + r - 0x06F0)
 		default:
-			b.WriteRune(r)
+			if folded, ok := homoglyphs[r]; ok {
+				b.WriteRune(folded)
+			} else {
+				b.WriteRune(r)
+			}
 		}
 	}
 	return b.String()
+}
+
+// isFormatRune reports Unicode format/bidi characters
+// that render invisibly or reorder text: they can hide a
+// sensitive name from matching and spoof a report line.
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00AD || r == 0x061C || r == 0x180E || r == 0xFEFF:
+		return true
+	case r >= 0x200B && r <= 0x200F:
+		return true
+	case r >= 0x202A && r <= 0x202E:
+		return true
+	case r >= 0x2060 && r <= 0x2064:
+		return true
+	case r >= 0x2066 && r <= 0x206F:
+		return true
+	}
+	return false
+}
+
+// homoglyphs folds Cyrillic/Greek lookalike letters to
+// the Latin letter they imitate, so a field name cannot
+// hide a sensitive token behind a swapped code point
+// (same table as the exposure inventory).
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (shadow precedent).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a string carries a
+// credential shape anywhere: a known prefix glued after
+// other text, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 // normaliseField lowercases a field name and strips
@@ -511,6 +603,17 @@ var metadataParts = map[string]bool{
 // asserts one exists: hasPassword).
 func metadataField(field string) bool {
 	parts := splitFieldParts(field)
+	// A reset token is the credential itself, not
+	// metadata about one: passwordResetToken must stay
+	// loud even though "reset" is a metadata part.
+	hasReset, hasToken := false, false
+	for _, p := range parts {
+		hasReset = hasReset || p == "reset"
+		hasToken = hasToken || p == "token"
+	}
+	if hasReset && hasToken {
+		return false
+	}
 	if len(parts) > 1 && parts[0] == "has" {
 		return true
 	}
@@ -532,6 +635,20 @@ func metadataField(field string) bool {
 func safeFieldName(field string) bool {
 	if field == "" || len(field) > 64 {
 		return false
+	}
+	if containsSecretShape(field) {
+		return false
+	}
+	// A long opaque part glued to a schema name
+	// (password_<value>) is a value riding in the key,
+	// not schema: canonical name only. Ordinary long
+	// schema words (confirmation, authentication as a
+	// joined part) are the accepted tradeoff.
+	for _, part := range splitFieldParts(field) {
+		if len(part) >= 13 && part != "authorization" &&
+			part != "socialsecurity" {
+			return false
+		}
 	}
 	digits := 0
 	for _, r := range field {
@@ -572,6 +689,12 @@ func cleanIdentity(id string) string {
 	if cleaned == "" {
 		return "unknown"
 	}
+	// Case spellings of one identity aggregate, like the
+	// padded spelling already does.
+	cleaned = strings.ToLower(cleaned)
+	if containsSecretShape(cleaned) {
+		return "{identity}"
+	}
 	digits := 0
 	for _, r := range cleaned {
 		if unicode.IsDigit(r) {
@@ -597,6 +720,9 @@ func cleanMethod(method string) string {
 	fields := strings.Fields(foldText(method))
 	if len(fields) == 0 {
 		return ""
+	}
+	if containsSecretShape(fields[0]) || len(fields[0]) > 16 {
+		return "{redacted}"
 	}
 	var b strings.Builder
 	for _, r := range strings.ToUpper(fields[0]) {
@@ -677,7 +803,7 @@ func isSSN(v string) bool {
 // isIBAN matches the IBAN shape (printed space grouping
 // allowed) with a valid mod-97 checksum.
 func isIBAN(v string) bool {
-	compact := strings.ReplaceAll(v, " ", "")
+	compact := strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(v))
 	if !ibanRe.MatchString(compact) {
 		return false
 	}
@@ -710,7 +836,7 @@ func isCardNumber(value string) bool {
 		switch {
 		case c >= '0' && c <= '9':
 			digits = append(digits, c)
-		case c == ' ' || c == '-' || c == '.' || c == '\t':
+		case c == ' ' || c == '-' || c == '.' || c == '\t' || c == '/' || c == '_':
 			if len(digits) == 0 {
 				return false
 			}
@@ -800,6 +926,12 @@ func templateOf(rawURL string) string {
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
+		seg = strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

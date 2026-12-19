@@ -244,15 +244,130 @@ func urlSchemeOf(raw string) string {
 }
 
 // canonicalHostname folds a hostname the way WHATWG URL
-// parsing does for origin comparison: lower case, one
-// trailing dot dropped, and IPv4 spellings (127.1,
+// parsing does for origin comparison: lower case, fullwidth
+// letters and unicode label separators folded, format
+// characters dropped, trailing dots dropped, punycode
+// labels decoded to unicode, and IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
+// Homoglyph letters deliberately do not fold: a Cyrillic
+// host label is a different domain, not a spelling of the
+// Latin one.
 func canonicalHostname(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case isFormatRune(r):
+			return -1
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '。' || r == '｡':
+			return '.'
+		default:
+			return r
+		}
+	}, host)
+	host = strings.TrimRight(strings.ToLower(host), ".")
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip
 	}
 	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492) so it compares equal to its unicode
+// spelling. Bounded: oversized or malformed labels
+// report false and keep their ASCII form.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		// Bias adaptation (RFC 3492 section 6.1).
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return string(output), true
 }
 
 func parseWHATWGIPv4(host string) (string, bool) {

@@ -66,6 +66,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -87,7 +88,7 @@ const (
 
 const maxBodyScan = 256 * 1024
 
-var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)?(?:<!doctype\s+html(?:\s|>)|<html(?:\s|>|$))`)
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)?(?:<\?xml[^>]*\?>\s*)?(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|$))`)
 
 // Entry is one aggregated cspguard signal.
 type Entry struct {
@@ -102,7 +103,24 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
+	seen := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if cleaned := cleanIdentity(id); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			cleanIDs = append(cleanIDs, cleaned)
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	method := cleanMethod(e.Method)
+	if method == "" {
+		method = "{redacted}"
+	}
+	template := displayTemplate(e.Template)
+	// The switch below formats method/template, not the
+	// raw fields, so a hand-built entry cannot leak a
+	// credential recorded as either.
+	e.Method, e.Template = method, template
 	switch e.Verdict {
 	case VerdictMissingOnHTML:
 		return fmt.Sprintf("%s %s serves HTML with no Content-Security-Policy (header or meta) — injected script has no browser-side backstop; %d hit(s), identities %s, statuses %v — signal only: confirm the page renders user content; fix if it does: nonce-based script-src with 'strict-dynamic', object-src 'none', base-uri 'self'",
@@ -228,9 +246,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 
 		switch {
+		case headerShape != nil && !sawShapedCSP:
+			// Enforcing policy present, shape not
+			// captured (pre-2026-12-13 recording):
+			// presence is known, quality is not, and
+			// a meta beside it intersects with an
+			// unknown policy — no gap is claimable
+			// (hardening 2026-12-19).
 		case headerShape != nil:
 			shape := *headerShape
-			if hasMeta && sawShapedCSP {
+			if hasMeta {
 				// Browsers enforce header and meta
 				// policies together (intersection);
 				// judging the header alone flagged a
@@ -375,7 +400,10 @@ func isHTML(ex models.Exchange, body string) bool {
 }
 
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	// Browsers treat backslash as a path separator in
+	// special-scheme URLs; the recorded spelling must
+	// template as the route it served.
+	u, err := url.Parse(strings.ReplaceAll(raw, "\\", "/"))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -390,16 +418,126 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
-		}
+		parts = append(parts, displaySegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// displayTemplate scrubs a stored template segment by
+// segment for Detail, so hand-built entries get the same
+// treatment as Analyze output.
+func displayTemplate(template string) string {
+	if template == "" {
+		return "/"
+	}
+	parts := []string{}
+	for _, seg := range strings.Split(template, "/") {
+		if seg == "" {
+			continue
+		}
+		parts = append(parts, displaySegment(seg))
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+var credentialSegmentNames = map[string]bool{
+	"password": true, "passwd": true, "pwd": true,
+	"secret": true, "token": true, "apikey": true,
+	"api-key": true, "auth": true, "session": true,
+	"sid": true, "csrf": true, "otp": true,
+	"credential": true, "authorization": true,
+	"user": true, "username": true, "root": true,
+}
+
+// displaySegment renders one path segment for a template:
+// lookalikes fold, secret/credential-bearing and over-long
+// segments redact, identifier spellings (bare, prefixed,
+// signed, colon sub-action, extension) fold to {id} forms,
+// and ordinary route structure survives.
+func displaySegment(seg string) string {
+	seg = foldLookalikes(seg)
+	if utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") &&
+		len(seg) > 2 {
+		inner := seg[1 : len(seg)-1]
+		if containsSecretShape(inner) ||
+			models.IsTokenPathSegment(inner) {
+			return "{redacted}"
+		}
+		if isIDShaped(inner) {
+			return "{id}"
+		}
+		return seg
+	}
+	if name, _, ok := strings.Cut(seg, "="); ok &&
+		credentialSegmentNames[strings.ToLower(name)] {
+		return strings.ToLower(name) + "={redacted}"
+	}
+	if name, _, ok := strings.Cut(seg, ":"); ok &&
+		credentialSegmentNames[strings.ToLower(name)] {
+		return "{redacted}"
+	}
+	if containsSecretShape(seg) {
+		return "{redacted}"
+	}
+	if folded, ok := foldIDSegment(seg); ok {
+		return folded
+	}
+	return cleanSegment(models.FoldPathSegment(seg))
+}
+
+// foldIDSegment folds identifier spellings the bare
+// numeric/UUID/ObjectId rule misses: signed numbers,
+// prefixed sequential IDs (usr_41, doc-9), and an ID with
+// a colon sub-action or file extension (42:cancel,
+// 42.json), keeping the route shape around the value.
+func foldIDSegment(seg string) (string, bool) {
+	if isIDShaped(seg) {
+		return "{id}", true
+	}
+	if len(seg) > 1 && (seg[0] == '-' || seg[0] == '+') &&
+		isAllDigits(seg[1:]) {
+		return "{id}", true
+	}
+	if left, right, ok := strings.Cut(seg, ":"); ok &&
+		right != "" && isIDShaped(left) {
+		return "{id}:" + right, true
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 &&
+		isAllDigits(seg[:i]) && isAllLetters(seg[i+1:]) {
+		return "{id}." + seg[i+1:], true
+	}
+	if i := strings.LastIndexAny(seg, "-_"); i > 0 &&
+		isAllDigits(seg[i+1:]) && hasLetter(seg[:i]) {
+		return seg[:i+1] + "{id}", true
+	}
+	return "", false
+}
+
+func isAllLetters(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			return true
+		}
+	}
+	return false
 }
 
 func isIDShaped(seg string) bool {

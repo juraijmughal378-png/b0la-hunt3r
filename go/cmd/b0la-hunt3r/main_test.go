@@ -413,7 +413,7 @@ func TestJwtClaimsFixture(t *testing.T) {
 		"      Authorization: 'Bearer " + token + "'\n" +
 		"  - label: bob\n" +
 		"    auth_headers:\n" +
-		"      Authorization: 'Bearer " + token + "'\n"
+		"      Authorization: 'Bearer " + token + "b'\n"
 	code, out, _ := runCLI("jwt-claims", writeTemp(t, config))
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
@@ -2066,8 +2066,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 187 {
-		t.Errorf("dispatch table has %d named subcommands, want 187: %v",
+	if len(dispatch) != 189 {
+		t.Errorf("dispatch table has %d named subcommands, want 189: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
