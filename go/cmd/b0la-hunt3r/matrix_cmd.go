@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,8 @@ type matrixCheck struct {
 	Name          string `json:"name"`
 	Kind          string `json:"kind,omitempty"` // "write" (default), "read" or "function"
 	ReadURL       string `json:"read_url"`
+	ReadMethod    string `json:"read_method,omitempty"` // GET (default) or POST for a GraphQL query snapshot
+	ReadBody      string `json:"read_body,omitempty"`   // GraphQL query envelope when read_method=POST
 	WriteMethod   string `json:"write_method"`
 	WriteURL      string `json:"write_url"`
 	WriteBody     string `json:"write_body,omitempty"`
@@ -307,7 +310,7 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(storePath, raw, 0o644); err != nil {
+		if err := writeFileAtomic0600(storePath, raw); err != nil {
 			fmt.Fprintf(stderr, "ERROR: write store: %v\n", err)
 			return 1
 		}
@@ -383,7 +386,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	if strings.EqualFold(check.Kind, "read") {
 		return runMatrixReadCheck(engine, owner, as, ownerLabel, check, marker, row, start)
 	}
-	read := jsonExchange(ownerLabel, "GET", check.ReadURL, "")
+	read := jsonExchange(ownerLabel, matrixReadMethod(check), check.ReadURL, check.ReadBody)
 	write := jsonExchange(ownerLabel, row.Method, check.WriteURL, check.WriteBody)
 	var restore *models.Exchange
 	if check.RestoreURL != "" {
@@ -444,10 +447,24 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 // reflection/public/cache controls. One matrix then
 // shows read and write enforcement side by side.
 func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel string, check matrixCheck, marker string, row matrixRow, start time.Time) matrixRow {
-	row.Method = "GET"
+	row.Method = matrixReadMethod(check)
+	if row.Method != "GET" && row.Method != "POST" {
+		row.Verdict = string(oracle.Inconclusive)
+		row.Detail = "refused: read_method must be GET or POST (GraphQL query)"
+		row.DurationMillis = time.Since(start).Milliseconds()
+		return row
+	}
+	if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsGraphQLQueryBody(check.ReadBody) {
+		// A read check must never execute a mutation as
+		// the other identity and call it a read.
+		row.Verdict = string(oracle.Inconclusive)
+		row.Detail = "refused: read_body is not a single GraphQL query operation"
+		row.DurationMillis = time.Since(start).Milliseconds()
+		return row
+	}
 	registry := canary.NewRegistry()
 	_ = registry.Register(canary.Canary{Marker: marker, OwnerLabel: ownerLabel, SourceEndpoint: check.ReadURL})
-	read := jsonExchange(ownerLabel, "GET", check.ReadURL, "")
+	read := jsonExchange(ownerLabel, matrixReadMethod(check), check.ReadURL, check.ReadBody)
 	// Owner baseline first (2026-12-16): proves the
 	// canary object is still readable by its owner and
 	// gives the oracle a known-good status, so a
@@ -464,7 +481,7 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 	ownerStatus := 0
 	var privateValues []oracle.PrivateValue
 	if base, err := engine.Replay(context.Background(),
-		jsonExchange("owner-baseline", "GET", check.ReadURL, ""), owner); err == nil {
+		jsonExchange("owner-baseline", matrixReadMethod(check), check.ReadURL, check.ReadBody), owner); err == nil {
 		ownerStatus = base.Exchange.Status
 		privateValues = oracle.ExtractPrivateValues(
 			base.Exchange.ResponseBody, check.ReadURL)
@@ -634,4 +651,41 @@ func maskMatrixProof(s string, values ...string) string {
 		}
 	}
 	return s
+}
+
+// matrixReadMethod defaults the snapshot/read leg to GET;
+// POST is for a GraphQL query envelope in read_body
+// (stateverify/oracle gates refuse mutation documents
+// on snapshot legs; read checks judge by canary only).
+func matrixReadMethod(check matrixCheck) string {
+	m := strings.ToUpper(strings.TrimSpace(check.ReadMethod))
+	if m == "" {
+		return "GET"
+	}
+	return m
+}
+
+// writeFileAtomic0600 writes via a same-directory temp
+// file + rename at 0600: the finding store is client
+// data at rest, and a crash mid-write must not tear it.
+func writeFileAtomic0600(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".finding-store-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }

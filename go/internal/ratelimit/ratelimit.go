@@ -94,6 +94,7 @@
 package ratelimit
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -137,6 +138,8 @@ var sensitiveTokens = map[string]bool{
 	"inference": true, "chat": true, "completion": true,
 	"completions": true, "sms": true, "send": true,
 	"resend": true, "token": true, "tokens": true,
+	"totp": true, "mfa": true, "passcode": true,
+	"verification": true, "verifications": true,
 }
 
 // excludedTokens mark the login surface, owned by
@@ -144,6 +147,7 @@ var sensitiveTokens = map[string]bool{
 // excluded even if a sensitive token is also present.
 var excludedTokens = map[string]bool{
 	"login": true, "signin": true,
+	"logon": true, "signon": true,
 }
 
 // bodyPhrases mark a rate-limit-shaped refusal body,
@@ -172,10 +176,77 @@ type Entry struct {
 }
 
 func (e Entry) subject() string {
-	if e.Method == "" {
-		return e.Template
+	// Scrubbed at render too, so a hand-built entry
+	// cannot print a credential recorded as its method
+	// or riding in its template.
+	method := normalizeMethod(e.Method)
+	template := scrubTemplate(e.Template)
+	if method == "" {
+		return template
 	}
-	return e.Method + " " + e.Template
+	return method + " " + template
+}
+
+// scrubTemplate renders a template segment by segment
+// through the same hygiene templateOf applies, so
+// hand-built entries cannot leak either. Ordinary
+// templates render unchanged.
+func scrubTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, part := range parts {
+		parts[i] = scrubSegment(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+// scrubSegment folds one template segment: matrix
+// parameters dropped, format characters stripped,
+// credential pairs and oversized segments redacted,
+// token shapes folded by the shared models rule.
+func scrubSegment(seg string) string {
+	if j := strings.Index(seg, ";"); j >= 0 {
+		seg = seg[:j]
+	}
+	seg = foldLookalikes(seg)
+	seg = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return -1
+		}
+		return r
+	}, seg)
+	if seg == "" || seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	if len([]rune(seg)) > 128 {
+		return "{redacted}"
+	}
+	if name, ok := credentialPairName(seg); ok {
+		return name + "={redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// credentialPairName reports the name half of a
+// credential name=value / name:value segment
+// ("password=…", "user:…"), whose value must never
+// print. Plain word pairs stay structure.
+func credentialPairName(seg string) (string, bool) {
+	for _, sep := range []string{"=", ":"} {
+		i := strings.Index(seg, sep)
+		if i <= 0 {
+			continue
+		}
+		name := strings.ToLower(seg[:i])
+		switch name {
+		case "password", "passwd", "pwd", "secret", "token",
+			"api_key", "apikey", "api-key", "auth", "session",
+			"cookie", "credential", "credentials",
+			"private_key", "access_token", "refresh_token",
+			"user", "username", "root":
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // Detail explains the entry in one sentence, value-free:
@@ -184,7 +255,7 @@ func (e Entry) subject() string {
 func (e Entry) Detail() string {
 	seen := fmt.Sprintf("%d hit(s), %d served 2xx, %d throttled 429, identities %s, statuses %s",
 		e.Hits, e.Served, e.Throttled,
-		strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		strings.Join(displayLabels(e.Identities), ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictNoEvidenceManyHits:
 		return fmt.Sprintf("%s: %s with zero throttle evidence (no 429, no Retry-After/RateLimit header, no rate-limit body) although response headers were captured — signal only: recordings carry no timestamps so hit count is not a rate, and a limit may key on source or CAPTCHA; check live; fix if confirmed: rate-limit per account and source and return 429 with Retry-After/RateLimit headers",
@@ -205,36 +276,193 @@ func (e Entry) Detail() string {
 	return fmt.Sprintf("%s: %s", e.subject(), seen)
 }
 
-// normalizeLabel folds padded/control spellings of one
-// identity together (first field wins), so the
-// per-identity threshold cannot be dodged by padding and
-// a label cannot inject Detail lines.
+// normalizeLabel folds padded/lookalike spellings of
+// one identity together (first field wins), so the
+// per-identity threshold cannot be dodged by padding,
+// fullwidth/homoglyph letters or format characters,
+// and renders secret-shaped, email-shaped or oversized
+// labels redacted so a credential recorded as a label
+// never prints. Case stays significant (documented):
+// "alice" and "Alice" are distinct identities, but
+// lookalike spellings of each aggregate.
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
 		return r
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+		return displayLabel(fields[0])
 	}
 	return ""
 }
 
-// normalizeMethod upper-cases a method and drops all
-// whitespace/control characters inside it.
+// displayLabel renders one identity label safe to
+// print: secret/email-shaped labels redact whole with
+// a short hash suffix so distinct labels stay distinct
+// records, oversized labels cap with the same suffix,
+// ordinary labels pass through. Already-redacted
+// labels pass through unchanged.
+func displayLabel(label string) string {
+	if label == "" || strings.HasPrefix(label, "{redacted}") {
+		return label
+	}
+	if containsSecretShape(label) || isEmailShaped(label) {
+		return "{redacted}~" + labelHash(label)
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		return string(runes[:128]) + "~" + labelHash(label)
+	}
+	return label
+}
+
+func displayLabels(labels []string) []string {
+	out := make([]string, len(labels))
+	for i, label := range labels {
+		out[i] = displayLabel(foldLookalikes(label))
+	}
+	return out
+}
+
+func labelHash(label string) string {
+	sum := sha256.Sum256([]byte(label))
+	return fmt.Sprintf("%x", sum[:4])
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.Index(s, "@")
+	return at > 0 && at < len(s)-1 &&
+		strings.Contains(s[at+1:], ".") &&
+		!strings.ContainsAny(s, " \t")
+}
+
+// secretPrefixes are credential shapes that must never
+// print wherever they ride (identity label, recorded
+// method). Specific prefixes count glued anywhere;
+// bare "sk-" counts only at a field start so ordinary
+// words ("task-force") stay readable.
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "ghp_", "gho_", "github_pat_",
+	"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+	"dop_v1_", "npm_", "pypi-", "shpat_", "-----begin",
+}
+
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '/' || r == ':' || r == '\\' || r == '|' ||
+			r == ',' || r == ';' || unicode.IsSpace(r)
+	}) {
+		if strings.HasPrefix(field, "sk-") && len(field) > 8 {
+			return true
+		}
+		if (strings.HasPrefix(field, "akia") ||
+			strings.HasPrefix(field, "asia") ||
+			strings.HasPrefix(field, "aiza")) && len(field) >= 16 {
+			return true
+		}
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldLookalikes maps fullwidth ASCII and Cyrillic/
+// Greek lookalike letters to the Latin letter they
+// imitate and drops format/bidi/variation characters,
+// so a lookalike spelling aggregates with the plain
+// one instead of splitting below a threshold or
+// riding into a report. Legitimately non-Latin names
+// partially fold — the sibling-module tradeoff.
+func foldLookalikes(s string) string {
+	changed := false
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			r -= 0xfee0
+			changed = true
+		case r == 0x3000:
+			r = ' '
+			changed = true
+		case isFormatRune(r):
+			changed = true
+			continue
+		default:
+			if mapped, ok := confusableLatin[r]; ok {
+				r = mapped
+				changed = true
+			}
+		}
+		b.WriteRune(r)
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+func isFormatRune(r rune) bool {
+	return r == 0x00ad || r == 0x061c || r == 0x180e ||
+		(r >= 0x200b && r <= 0x200f) ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2060 && r <= 0x2064) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0xfeff || (r >= 0xfe00 && r <= 0xfe0f) ||
+		(r >= 0xe0000 && r <= 0xe007f)
+}
+
+var confusableLatin = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041d': 'H',
+	'\u041a': 'K', '\u041c': 'M', '\u041e': 'O', '\u0420': 'P',
+	'\u0421': 'C', '\u0422': 'T', '\u0425': 'X',
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i',
+	'\u043a': 'k', '\u0455': 's',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+	'\u0399': 'I', '\u039a': 'K', '\u039c': 'M', '\u039d': 'N',
+	'\u039f': 'O', '\u03a1': 'P', '\u03a4': 'T', '\u03a7': 'X',
+	'\u03b1': 'a', '\u03b5': 'e', '\u03b9': 'i', '\u03bf': 'o',
+	'\u03c1': 'p', '\u03c4': 't', '\u03c7': 'x',
+	'\u03ba': 'k', '\u03bd': 'v', '\u03c9': 'w',
+}
+
+// normalizeMethod upper-cases a method, folds
+// lookalike spellings and drops whitespace/control
+// characters inside it, so spellings of one verb
+// group together. A credential recorded as the
+// method, an oversized method, or one carrying
+// characters no method carries renders "{redacted}"
+// instead of printing.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
+	folded := foldLookalikes(method)
+	cleaned := strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, folded)
+	cleaned = strings.ToUpper(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+	if containsSecretShape(folded) || len(cleaned) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range cleaned {
+		if !(('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return cleaned
 }
 
 func joinStatuses(statuses []int) string {
@@ -397,14 +625,19 @@ func parseSensitive(ex models.Exchange) (*url.URL, bool) {
 		return nil, false
 	}
 	sensitive := false
+	prev := ""
 	for _, seg := range decodedSegments(parsed) {
 		for _, tok := range pathTokens(seg) {
-			if excludedTokens[tok] {
+			// sign-in / log-in spellings are the login
+			// surface too, tokenised as two tokens.
+			if excludedTokens[tok] ||
+				(tok == "in" && (prev == "sign" || prev == "log")) {
 				return nil, false
 			}
 			if sensitiveTokens[tok] {
 				sensitive = true
 			}
+			prev = tok
 		}
 	}
 	if !sensitive {
@@ -416,7 +649,10 @@ func parseSensitive(ex models.Exchange) (*url.URL, bool) {
 // decodedSegments splits the escaped path into segments,
 // percent-decoding each for comparison so an encoded
 // spelling still matches, while the template keeps the
-// escaped form.
+// escaped form. Backslash is a separator too (the
+// /api\\otp spelling is the same endpoint), and dot
+// segments resolve lexically so /api/./otp and
+// /api/x/../otp group with /api/otp.
 func decodedSegments(parsed *url.URL) []string {
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
@@ -426,7 +662,18 @@ func decodedSegments(parsed *url.URL) []string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
-		segments = append(segments, seg)
+		for _, part := range strings.Split(seg, "\\") {
+			switch part {
+			case "", ".":
+				continue
+			case "..":
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+			default:
+				segments = append(segments, part)
+			}
+		}
 	}
 	return segments
 }
@@ -436,6 +683,7 @@ func decodedSegments(parsed *url.URL) []string {
 // boundaries (lower/digit followed by upper, and the
 // tail of an acronym run: "OTPVerify" -> otp, verify).
 func pathTokens(seg string) []string {
+	seg = foldLookalikes(seg)
 	tokens := []string{}
 	start := -1
 	flush := func(end int) {
@@ -485,7 +733,11 @@ func hasRateHeader(headers []models.HeaderRecord) bool {
 		if !h.Present {
 			continue
 		}
-		name := strings.ToLower(strings.TrimSpace(h.Name))
+		name := strings.ToLower(strings.TrimSpace(foldLookalikes(h.Name)))
+		// Underscore spellings (retry_after,
+		// x_ratelimit_limit) are the same header as
+		// recorded through CGI-style capture.
+		name = strings.ReplaceAll(name, "_", "-")
 		if name == "retry-after" || name == "ratelimit" ||
 			name == "x-ratelimit" || name == "x-rate-limit" ||
 			strings.HasPrefix(name, "ratelimit-") ||
@@ -509,7 +761,7 @@ func hasBodyPhrase(body string) bool {
 	if len(body) > 256*1024 {
 		body = body[:256*1024]
 	}
-	lower := strings.ToLower(body)
+	lower := strings.ToLower(foldLookalikes(body))
 	for _, phrase := range bodyPhrases {
 		if strings.Contains(lower, phrase) {
 			return true
@@ -532,20 +784,12 @@ var (
 // Query, fragment, userinfo and host are dropped.
 func templateOf(parsed *url.URL) string {
 	decoded := decodedSegments(parsed)
-	raw := decoded
-	segments := make([]string, 0, len(raw))
-	for i, seg := range raw {
-		// Matrix parameters (;jsessionid=…) never print,
-		// and control characters cannot inject lines.
+	segments := make([]string, 0, len(decoded))
+	for _, seg := range decoded {
+		seg = foldLookalikes(seg)
 		if j := strings.Index(seg, ";"); j >= 0 {
 			seg = seg[:j]
 		}
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
-				return -1
-			}
-			return r
-		}, seg)
 		if seg == "" {
 			continue
 		}
@@ -553,10 +797,10 @@ func templateOf(parsed *url.URL) string {
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg):
 			segments = append(segments, "{id}")
-		case segmentSensitive(decoded[i]):
-			segments = append(segments, sensitiveTemplateSegment(decoded[i]))
+		case segmentSensitive(seg):
+			segments = append(segments, sensitiveTemplateSegment(seg))
 		default:
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, scrubSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")

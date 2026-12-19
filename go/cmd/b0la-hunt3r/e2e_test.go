@@ -211,7 +211,10 @@ func TestEndToEndSyntheticWorkflow(t *testing.T) {
 // crAPI; loud stays 7. Grew to 58 on 2026-12-15:
 // secondpath opaque-ID tracking added 2. Grew to 59
 // (8 loud) on 2026-12-17: adminpath now treats the
-// management segment as privileged on crAPI.
+// management segment as privileged on crAPI. Grew to
+// 60 (9 loud) on 2026-12-19: piileak sensitive-name
+// vocabulary gained pinCode, and crAPI's vehicles
+// response really serves a pincode field.
 func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	exports := []string{
 		"../../../labs/recordings/crapi-alice.har.json",
@@ -222,7 +225,7 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("signals exit=%d stderr=%s", code, errOut)
 	}
-	if !strings.Contains(out, "59 signal(s), 8 loud") {
+	if !strings.Contains(out, "60 signal(s), 9 loud") {
 		t.Fatalf("text roll-up changed:\\n%s", out)
 	}
 	code, jsonOut, errOut := runCLI(append([]string{"signals", "--json"}, exports...)...)
@@ -239,8 +242,8 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
 		t.Fatalf("decode signals JSON: %v\\n%s", err, jsonOut)
 	}
-	if len(decoded.Signals) != 59 {
-		t.Fatalf("JSON holds %d signals, text lists 59", len(decoded.Signals))
+	if len(decoded.Signals) != 60 {
+		t.Fatalf("JSON holds %d signals, text lists 60", len(decoded.Signals))
 	}
 	secondpath, loud := 0, 0
 	for _, s := range decoded.Signals {
@@ -251,8 +254,8 @@ func TestSignalsJSONMatchesTextCount(t *testing.T) {
 			loud++
 		}
 	}
-	if secondpath != 13 || loud != 8 {
-		t.Fatalf("secondpath=%d loud=%d, want 13 and 8", secondpath, loud)
+	if secondpath != 13 || loud != 9 {
+		t.Fatalf("secondpath=%d loud=%d, want 13 and 9", secondpath, loud)
 	}
 }
 

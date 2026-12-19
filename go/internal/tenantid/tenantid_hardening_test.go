@@ -50,9 +50,10 @@ func TestHardeningAllDocumentedFieldNames(t *testing.T) {
 
 func TestHardeningFieldNameNormalisationVariants(t *testing.T) {
 	// normaliseField documents that tenant_id, tenantId and
-	// Tenant-ID compare equal for detection; the entry keeps
-	// the field name as sent, so different spellings on the
-	// same template/location are separate entries.
+	// Tenant-ID compare equal for detection. Since
+	// 2026-12-19 they also aggregate into one entry:
+	// alternating spellings must not dodge the varies
+	// verdict. The recorded spelling is deterministic.
 	for _, field := range []string{"Tenant-ID", "TENANT_ID", "TenantId", "tenant-id"} {
 		if !isTenantField(field) {
 			t.Fatalf("isTenantField(%q) = false, want true", field)
@@ -65,8 +66,8 @@ func TestHardeningFieldNameNormalisationVariants(t *testing.T) {
 		ex("alice", "GET", "http://lab/api/projects?tenant_id=1", 200, ""),
 		ex("alice", "GET", "http://lab/api/projects?tenantId=1", 200, ""),
 	})
-	if len(entries) != 2 {
-		t.Fatalf("entries = %+v, want one per spelling as sent", entries)
+	if len(entries) != 1 || entries[0].Hits != 2 || entries[0].MaxDistinct != 1 {
+		t.Fatalf("entries = %+v, want spellings aggregated into one entry", entries)
 	}
 }
 

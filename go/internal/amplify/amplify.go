@@ -72,6 +72,7 @@ package amplify
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"regexp"
 	"sort"
@@ -117,6 +118,10 @@ var sensitiveFieldParts = []string{
 	"login", "signin", "otp", "verify", "token",
 	"password", "reset", "auth", "code", "pin",
 	"mfa", "2fa",
+	// 2026-12-19: credential-material and challenge
+	// spellings the alias brute-force shape also uses.
+	"passphrase", "passkey", "secret", "credential",
+	"magiclink", "challenge",
 }
 
 // Entry is one amplification signal for one (method,
@@ -141,11 +146,18 @@ type Entry struct {
 // counts and the sensitive field name only, never query
 // text, variables or body values.
 func (e Entry) Detail() string {
+	// Scrub even hand-built entries: Analyze sanitises
+	// what it records, but Detail must never print a
+	// secret-shaped identity or field name verbatim.
+	identities := make([]string, len(e.Identities))
+	for i, identity := range e.Identities {
+		identities[i] = displayIdentity(identity)
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictSensitiveAlias:
-		field := e.SensitiveField
+		field := sanitizeFieldName(e.SensitiveField)
 		if field == "" {
 			field = "a sensitive field"
 		} else {
@@ -172,36 +184,201 @@ func (e Entry) Detail() string {
 	return seen
 }
 
-// normalizeLabel folds an identity label to its first
-// field, dropping zero-width/format characters and
-// blanking controls, so padded spellings aggregate and
-// no label can inject Detail lines.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
+// secretPrefixes are credential shapes that must never
+// be recorded, wherever they appear in a label, method,
+// template segment or field name (the shadow/fieldvis
+// rule).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string: a
+// secret glued to a label or method still leaks.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || strings.ContainsRune(`/:\\|,;=`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactedLabel renders a secret-carrying label without
+// the secret; the hash keeps distinct labels distinct
+// records instead of merging them into one.
+func redactedLabel(s string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return fmt.Sprintf("{redacted}~%08x", h.Sum32())
+}
+
+// isFormatRune reports zero-width, bidi and other format
+// characters: never recorded, so they cannot split an
+// identity/method/template or spoof a report line.
+func isFormatRune(r rune) bool {
+	return r >= '\u200b' && r <= '\u200f' ||
+		r >= '\u202a' && r <= '\u202e' ||
+		r >= '\u2060' && r <= '\u2064' ||
+		r >= '\u2066' && r <= '\u2069' ||
+		r == '\ufeff' || r == '\u00ad' || r == '\u180e' ||
+		r == '\u061c'
+}
+
+// homoglyphs folds lookalike letters (Cyrillic/Greek
+// letters that render as Latin ones, common accented
+// Latin) to the letter they imitate. Same table as the
+// exposure/fieldvis modules.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
+	'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e',
+	'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o', 'ø': 'o',
+	'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u',
+	'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+	'À': 'A', 'Á': 'A', 'Â': 'A', 'Ã': 'A', 'Ä': 'A', 'Å': 'A',
+	'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E',
+	'Ì': 'I', 'Í': 'I', 'Î': 'I', 'Ï': 'I',
+	'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Õ': 'O', 'Ö': 'O', 'Ø': 'O',
+	'Ù': 'U', 'Ú': 'U', 'Û': 'U', 'Ü': 'U',
+	'Ý': 'Y', 'Ñ': 'N', 'Ç': 'C',
+}
+
+// foldLookalikes folds fullwidth ASCII and homoglyph
+// letters to the ASCII they imitate and drops format
+// characters, so alternate spellings of one method,
+// identity or path segment aggregate instead of
+// fabricating a split.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case isFormatRune(r):
+			return -1
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '　':
+			return ' '
+		default:
+			if folded, ok := homoglyphs[r]; ok {
+				return folded
+			}
+			return r
+		}
+	}, s)
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".")
+}
+
+// displayIdentity renders an identity label safely:
+// secret/email-shaped labels redact (hash keeps distinct
+// labels distinct), long labels cap with a hash suffix,
+// format characters never ride out. Already-displayed
+// forms pass through unchanged.
+func displayIdentity(label string) string {
+	label = foldLookalikes(strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	if isDisplayedLabel(label) {
+		return label // already a redacted/capped display form
+	}
+	if containsSecretShape(label) || isEmailShaped(label) {
+		return redactedLabel(label)
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(label))
+		return fmt.Sprintf("%s~%08x", string(runes[:128]), h.Sum32())
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops all
-// whitespace/control characters inside it.
+// isDisplayedLabel reports whether label is already a
+// redacted/capped display form ("{redacted}~deadbeef" or
+// a capped label with a hash suffix), so Detail does not
+// re-hash what Analyze recorded.
+func isDisplayedLabel(label string) bool {
+	if len(label) < 10 || label[len(label)-9] != '~' {
+		return false
+	}
+	for _, r := range label[len(label)-8:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return strings.HasPrefix(label, "{redacted}~") || len([]rune(label)) > 128
+}
+
+// normalizeLabel is displayIdentity: padded, fullwidth,
+// homoglyph and format-char spellings aggregate, and no
+// label can leak a secret or inject Detail lines.
+func normalizeLabel(label string) string {
+	return displayIdentity(label)
+}
+
+// sanitizeFieldName keeps an ordinary sensitive field
+// name and drops a secret-shaped or unbounded one: the
+// repeat count is the signal, the name is a label.
+func sanitizeFieldName(field string) string {
+	if len(field) > 64 || containsSecretShape(field) {
+		return ""
+	}
+	return field
+}
+
+// normalizeMethod folds lookalikes, upper-cases and
+// drops whitespace/control/format characters inside a
+// method. A secret-shaped, over-long or non-token method
+// renders {redacted} instead of leaking.
 func normalizeMethod(method string) string {
+	folded := foldLookalikes(method)
+	if containsSecretShape(folded) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, folded)
+	method = strings.ToUpper(method)
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 func joinStatuses(statuses []int) string {
@@ -249,11 +426,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// The sensitive maximum names its field. Ties go
 		// to the lexicographically smaller field name so
 		// the result does not depend on exchange order.
-		if m.sensitiveRepeats > en.MaxSensitiveRepeats ||
-			(m.sensitiveRepeats == en.MaxSensitiveRepeats && m.sensitiveRepeats > 0 &&
-				(en.SensitiveField == "" || m.sensitiveField < en.SensitiveField)) {
+		candidateField := sanitizeFieldName(m.sensitiveField)
+		switch {
+		case m.sensitiveRepeats > en.MaxSensitiveRepeats:
 			en.MaxSensitiveRepeats = m.sensitiveRepeats
-			en.SensitiveField = m.sensitiveField
+			en.SensitiveField = candidateField
+		case m.sensitiveRepeats == en.MaxSensitiveRepeats && m.sensitiveRepeats > 0 &&
+			candidateField != "" &&
+			(en.SensitiveField == "" || candidateField < en.SensitiveField):
+			en.SensitiveField = candidateField
 		}
 		if identity := normalizeLabel(e.IdentityLabel); identity != "" &&
 			!contains(en.Identities, identity) {
@@ -345,10 +526,13 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 	// worst-first, never summed.
 	var groups [][]gqlOp
 
-	if body := strings.TrimSpace(e.RequestBody); body != "" {
+	if body := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(e.RequestBody), "\ufeff")); body != "" {
 		if dupGroups, batch, ok := dupEnvelopeOps(body); ok {
 			groups = dupGroups
 			m.batch = batch
+		} else if formGroups, ok := formEnvelopeOps(body); ok {
+			groups = formGroups
 		} else {
 			var parsed any
 			if err := json.Unmarshal([]byte(body), &parsed); err == nil {
@@ -361,13 +545,16 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 	// GET ?query= is the bodyless GraphQL envelope. It is
 	// read only when no body envelope supplied queries,
 	// and only on GET: a query parameter riding on a POST
-	// is not the operation the server executed.
+	// is not the operation the server executed. Duplicate
+	// query/operationName parameters are variants judged
+	// worst-first, like duplicate JSON keys: parsers
+	// disagree on first vs last.
 	if len(groups) == 0 && normalizeMethod(e.Method) == "GET" {
 		// Some stacks also split pairs on ';', which
 		// url.ParseQuery otherwise drops whole.
 		values, _ := url.ParseQuery(strings.ReplaceAll(u.RawQuery, ";", "&"))
-		if q := values.Get("query"); q != "" {
-			groups = [][]gqlOp{{{q, values.Get("operationName")}}}
+		if anyNonEmpty(values["query"]) {
+			groups = [][]gqlOp{envelopeVariants(values["query"], values["operationName"])}
 		}
 	}
 
@@ -429,6 +616,49 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 // measure).
 type gqlOp struct{ query, opName string }
 
+// envelopeVariants cross-products duplicate query and
+// operationName values into variants of one operation,
+// judged worst-first by the caller.
+func envelopeVariants(queries, opNames []string) []gqlOp {
+	if len(queries) == 0 {
+		return nil
+	}
+	if len(opNames) == 0 {
+		opNames = []string{""}
+	}
+	variants := []gqlOp{}
+	for _, q := range queries {
+		for _, op := range opNames {
+			variants = append(variants, gqlOp{q, op})
+		}
+	}
+	return variants
+}
+
+func anyNonEmpty(values []string) bool {
+	for _, v := range values {
+		if v != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// formEnvelopeOps extracts a form-encoded GraphQL
+// envelope (query=...&operationName=...), which many
+// GraphQL servers accept beside JSON. Only a body that
+// is not JSON-shaped and carries a query field counts.
+func formEnvelopeOps(body string) ([][]gqlOp, bool) {
+	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
+		return nil, false
+	}
+	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
+	if !anyNonEmpty(values["query"]) {
+		return nil, false
+	}
+	return [][]gqlOp{envelopeVariants(values["query"], values["operationName"])}, true
+}
+
 func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 	dec := json.NewDecoder(strings.NewReader(body))
 	tok, err := dec.Token()
@@ -440,77 +670,114 @@ func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 		return nil, 0, false
 	}
 	// parseObject reads one envelope object (its opening
-	// brace already consumed when first is true).
-	parseObject := func() ([]gqlOp, bool) {
+	// brace already consumed). Envelope keys match
+	// case-insensitively: struct-decoding servers accept
+	// "Query" beside "query", so both spellings are
+	// variants. persisted reports the persisted-query
+	// shape (extensions/operationName without a query):
+	// an operation was executed, its text just was not
+	// recorded. ok is false only on malformed JSON.
+	parseObject := func() (variants []gqlOp, persisted, ok bool) {
 		var queries, opNames []string
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
-				return nil, false
+				return nil, false, false
 			}
 			key, _ := keyTok.(string)
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
-				return nil, false
+				return nil, false, false
+			}
+			switch {
+			case strings.EqualFold(key, "extensions"),
+				strings.EqualFold(key, "operationName"):
+				persisted = true
 			}
 			var str string
 			if json.Unmarshal(raw, &str) != nil {
 				continue
 			}
-			switch key {
-			case "query":
+			switch {
+			case strings.EqualFold(key, "query"):
 				queries = append(queries, str)
-			case "operationName":
+			case strings.EqualFold(key, "operationName"):
 				opNames = append(opNames, str)
 			}
 		}
 		if _, err := dec.Token(); err != nil { // closing brace
-			return nil, false
+			return nil, false, false
 		}
-		if len(queries) == 0 {
-			return nil, false
-		}
-		if len(opNames) == 0 {
-			opNames = []string{""}
-		}
-		variants := []gqlOp{}
-		for _, q := range queries {
-			for _, op := range opNames {
-				variants = append(variants, gqlOp{q, op})
-			}
-		}
-		return variants, true
+		return envelopeVariants(queries, opNames), persisted, true
 	}
 	var groups [][]gqlOp
 	batch := 0
 	if delim == '{' {
-		variants, ok := parseObject()
-		if !ok {
+		variants, _, ok := parseObject()
+		if !ok || len(variants) == 0 {
 			return nil, 0, false
 		}
 		groups = [][]gqlOp{variants}
 	} else {
+		queryGroups, persistedGroups, junkObjects := 0, 0, 0
 		for dec.More() {
 			elTok, err := dec.Token()
 			if err != nil {
 				return nil, 0, false
 			}
 			if d, isD := elTok.(json.Delim); !isD || d != '{' {
-				return nil, 0, false
+				// Junk element (scalar or nested array):
+				// skip its value; it does not unmake the
+				// batch around it. A nested array's
+				// opening bracket is already consumed.
+				if isD && d == '[' {
+					depth := 1
+					for depth > 0 {
+						tok, err := dec.Token()
+						if err != nil {
+							return nil, 0, false
+						}
+						if dd, isDD := tok.(json.Delim); isDD {
+							if dd == '[' || dd == '{' {
+								depth++
+							} else {
+								depth--
+							}
+						}
+					}
+				}
+				continue
 			}
-			variants, ok := parseObject()
+			variants, persisted, ok := parseObject()
 			if !ok {
 				return nil, 0, false
 			}
-			groups = append(groups, variants)
+			switch {
+			case len(variants) > 0:
+				groups = append(groups, variants)
+				queryGroups++
+			case persisted:
+				groups = append(groups, []gqlOp{{"", ""}})
+				persistedGroups++
+			default:
+				// An object that is neither a query nor a
+				// persisted operation is a REST sub-operation:
+				// the array is a REST pack, not a batch
+				// (pinned mixed-array semantics).
+				junkObjects++
+			}
 		}
 		if _, err := dec.Token(); err != nil { // closing bracket
 			return nil, 0, false
 		}
-		if len(groups) == 0 {
+		// A batch needs at least one query-bearing
+		// operation and no REST-shaped objects. Scalar or
+		// nested-array junk does not unmake the batch
+		// around it.
+		if queryGroups == 0 || junkObjects > 0 {
 			return nil, 0, false
 		}
-		batch = len(groups)
+		batch = queryGroups + persistedGroups
 	}
 	if dec.More() {
 		return nil, 0, false
@@ -761,12 +1028,12 @@ func templateOf(rawURL string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i] // matrix params are never recorded
 		}
-		seg = strings.Map(func(r rune) rune {
+		seg = foldLookalikes(strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
 				return -1
 			}
 			return r
-		}, seg)
+		}, seg))
 		switch seg {
 		case "", ".":
 		case "..":
@@ -774,14 +1041,35 @@ func templateOf(rawURL string) string {
 				segments = segments[:len(segments)-1]
 			}
 		default:
-			if isIDShaped(seg) {
+			switch {
+			case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
+				isColonCredential(seg):
+				segments = append(segments, "{redacted}")
+			case isIDShaped(seg):
 				segments = append(segments, "{id}")
-			} else {
+			default:
 				segments = append(segments, models.FoldPathSegment(seg))
 			}
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+// isColonCredential reports whether a segment is a
+// credential name:value pair (user:..., password:...)
+// whose value must never be recorded. Plain word pairs
+// (en:us, admin:panel) stay structure.
+func isColonCredential(seg string) bool {
+	name, _, found := strings.Cut(seg, ":")
+	if !found {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "user", "username", "password", "passwd", "root",
+		"token", "secret", "auth", "apikey", "api-key":
+		return true
+	}
+	return false
 }
 
 // isIDShaped reports whether a segment looks like an
@@ -817,8 +1105,10 @@ func containsInt(list []int, want int) bool {
 
 // expandDocument returns the executed operation's text
 // with fragment spreads expanded (each spread counts),
-// unused fragments and non-selected operations dropped,
-// and @skip(if:true)/@include(if:false) fields removed.
+// unused fragments, SDL definitions and non-selected
+// operations dropped, and @skip(if:true) /
+// @include(if:false) fields and spreads removed. An
+// operationName naming no operation executes nothing.
 func expandDocument(query, opName string) string {
 	clean := blankStringsAndComments(query)
 	type def struct {
@@ -827,7 +1117,6 @@ func expandDocument(query, opName string) string {
 	defs := []def{}
 	i := 0
 	for i < len(clean) {
-		// Find next definition header at top level.
 		rest := clean[i:]
 		trimmed := strings.TrimLeft(rest, " \t\r\n,")
 		i += len(rest) - len(trimmed)
@@ -844,76 +1133,168 @@ func expandDocument(query, opName string) string {
 		for j < len(clean) && isIdentChar(clean[j]) {
 			j++
 		}
+		if j == i {
+			i++ // stray character between definitions
+			continue
+		}
 		keyword := clean[i:j]
-		open := strings.Index(clean[j:], "{")
+		open, next := scanDefHeader(clean, j, keyword)
 		if open < 0 {
-			break
+			// Bodyless definition (scalar, directive,
+			// union, extend without a body): recorded
+			// only so the next definition starts clean.
+			defs = append(defs, def{keyword, "", ""})
+			i = next
+			continue
 		}
-		open += j
 		end := matchBrace(clean, open)
-		header := clean[j:open]
-		name := ""
-		for _, tok := range strings.FieldsFunc(header, func(r rune) bool {
-			return !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
-		}) {
-			if tok != "on" {
-				name = tok
-				break
-			}
-		}
-		defs = append(defs, def{keyword, name, clean[open:end]})
+		defs = append(defs, def{keyword, defName(clean[j:open]), clean[open:end]})
 		i = end
 	}
 	fragments := map[string]string{}
 	var ops []def
 	for _, d := range defs {
-		if d.kind == "fragment" {
+		switch d.kind {
+		case "fragment":
 			fragments[d.name] = d.body
-		} else {
+		case "query", "mutation", "subscription":
 			ops = append(ops, d)
 		}
+		// SDL definitions (type, schema, directive, ...)
+		// are not executed operations and never counted.
 	}
 	if len(ops) == 0 {
 		return ""
 	}
 	chosen := ops[0]
-	for _, d := range ops {
-		if opName != "" && d.name == opName {
-			chosen = d
-			break
-		}
-	}
-	text := chosen.kind + " " + chosen.body
-	for round := 0; round < 10; round++ {
-		// Nested fragment spreads can multiply the text
-		// each round; bound the expansion so a recorded
-		// document cannot make measuring quadratic.
-		if len(text) > 4<<20 {
-			break
-		}
-		expanded := false
-		for name, body := range fragments {
-			spread := "..." + name
-			for {
-				idx := strings.Index(text, spread)
-				if idx < 0 {
-					break
-				}
-				// Word boundary after spread name.
-				after := idx + len(spread)
-				if after < len(text) && isIdentChar(text[after]) {
-					break
-				}
-				inner := strings.TrimSpace(body[1 : len(body)-1])
-				text = text[:idx] + " " + inner + " " + text[after:]
-				expanded = true
+	if opName != "" {
+		found := false
+		for _, d := range ops {
+			if d.name == opName {
+				chosen, found = d, true
+				break
 			}
 		}
-		if !expanded {
-			break
+		if !found {
+			return ""
 		}
 	}
-	return removeSkippedFields(text)
+	// Remove skipped spreads/fields before expansion (a
+	// skipped spread must not expand), expand, then
+	// remove skipped fields that arrived via fragments.
+	body := removeSkippedFields(chosen.body)
+	budget := 4 << 20
+	body = expandSpreads(body, fragments, 0, &budget)
+	return chosen.kind + " " + removeSkippedFields(body)
+}
+
+// scanDefHeader finds a definition's selection-set brace:
+// the first '{' at parenthesis depth 0, so object
+// literals in variable defaults or directive arguments
+// ({a: 1} inside parens) are not mistaken for the body.
+// For bodyless definition kinds, a following definition
+// keyword ends the header instead. Returns open=-1 and
+// the offset where the next definition starts.
+func scanDefHeader(s string, from int, keyword string) (open, next int) {
+	bodyless := keyword == "scalar" || keyword == "directive" ||
+		keyword == "union" || keyword == "extend"
+	parenDepth := 0
+	for k := from; k < len(s); k++ {
+		switch {
+		case s[k] == '(':
+			parenDepth++
+		case s[k] == ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case s[k] == '{' && parenDepth == 0:
+			return k, k
+		case parenDepth == 0 && isIdentStart(s[k]):
+			e := k + 1
+			for e < len(s) && isIdentChar(s[e]) {
+				e++
+			}
+			if bodyless && isDefKeyword(s[k:e]) {
+				return -1, k
+			}
+			k = e - 1
+		}
+	}
+	return -1, len(s)
+}
+
+func isDefKeyword(word string) bool {
+	switch word {
+	case "query", "mutation", "subscription", "fragment",
+		"type", "schema", "directive", "scalar", "enum",
+		"input", "interface", "union", "extend":
+		return true
+	}
+	return false
+}
+
+// defName extracts a definition's name from its header:
+// directive names and parenthesised variable definitions
+// are stripped first, so "mutation @auth" is anonymous
+// and "query Q($x: Int)" is Q.
+func defName(header string) string {
+	var kept strings.Builder
+	for i := 0; i < len(header); i++ {
+		switch {
+		case header[i] == '@':
+			i++
+			for i < len(header) && isIdentChar(header[i]) {
+				i++
+			}
+			i--
+		case header[i] == '(':
+			i = matchParen(header, i) - 1
+		default:
+			kept.WriteByte(header[i])
+		}
+	}
+	for _, tok := range strings.FieldsFunc(kept.String(), func(r rune) bool {
+		return !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
+	}) {
+		if tok != "on" {
+			return tok
+		}
+	}
+	return ""
+}
+
+// expandSpreads replaces fragment spreads with the
+// fragment body, each spread counting once. Depth and a
+// total expansion budget bound cyclic or exponentially
+// multiplying fragments: a recorded document cannot make
+// measuring hang or blow up.
+func expandSpreads(text string, fragments map[string]string, depth int, budget *int) string {
+	if depth >= 10 || len(fragments) == 0 {
+		return text
+	}
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] == '.' && strings.HasPrefix(text[i:], "...") {
+			j := skipSpace(text, i+3)
+			k := j
+			for k < len(text) && isIdentChar(text[k]) {
+				k++
+			}
+			name := text[j:k]
+			if body, ok := fragments[name]; ok && name != "on" && *budget > 0 {
+				inner := strings.TrimSpace(body[1 : len(body)-1])
+				*budget -= len(inner)
+				out.WriteString(" ")
+				out.WriteString(expandSpreads(inner, fragments, depth+1, budget))
+				out.WriteString(" ")
+				i = k
+				continue
+			}
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	return out.String()
 }
 
 func matchBrace(s string, open int) int {
@@ -931,14 +1312,163 @@ func matchBrace(s string, open int) int {
 	return len(s)
 }
 
-// A skipped field may be aliased or not, carry nested
-// argument parentheses and a nested selection set, and
-// carry other directives before the skip/include.
-var skippedFieldRe = regexp.MustCompile(
-	`(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?[A-Za-z_][A-Za-z0-9_]*\s*(\((?:[^()]|\([^()]*\))*\))?\s*(?:@[A-Za-z_][A-Za-z0-9_]*(\((?:[^()]|\([^()]*\))*\))?\s*)*?@(?:skip\s*\(\s*if\s*:\s*true\s*\)|include\s*\(\s*if\s*:\s*false\s*\))(\s*\{(?:[^{}]|\{[^{}]*\})*\})?`)
+func matchParen(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(s)
+}
 
+var (
+	skipTrueRe     = regexp.MustCompile(`if\s*:\s*true\b`)
+	includeFalseRe = regexp.MustCompile(`if\s*:\s*false\b`)
+)
+
+// removeSkippedFields removes @skip(if:true) and
+// @include(if:false) units — fields, fragment spreads
+// and inline fragments, at any selection depth — from
+// the first selection set in text. Malformed tails are
+// copied verbatim.
 func removeSkippedFields(text string) string {
-	return skippedFieldRe.ReplaceAllString(text, " ")
+	open := strings.Index(text, "{")
+	if open < 0 {
+		return text
+	}
+	end := matchBrace(text, open)
+	if end <= open+1 {
+		return text
+	}
+	inner, suffix := text[open+1:end], ""
+	if text[end-1] == '}' {
+		inner, suffix = text[open+1:end-1], text[end-1:]
+	}
+	return text[:open+1] + removeSkippedInSet(inner) + suffix
+}
+
+func removeSkippedInSet(s string) string {
+	var out strings.Builder
+	i := 0
+	for i < len(s) {
+		i = skipSeparators(s, i)
+		if i >= len(s) {
+			break
+		}
+		unit, next, skipped, ok := parseSelectionUnit(s, i)
+		if !ok {
+			out.WriteString(s[i:])
+			break
+		}
+		if !skipped {
+			out.WriteString(unit)
+			out.WriteString(" ")
+		}
+		i = next
+	}
+	return out.String()
+}
+
+func skipSeparators(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
+		s[i] == '\r' || s[i] == ',') {
+		i++
+	}
+	return i
+}
+
+// parseSelectionUnit parses one field, fragment spread or
+// inline fragment starting at i, returning its text (with
+// skipped children already removed), the offset after it,
+// and whether a skip/include directive removes it.
+func parseSelectionUnit(s string, i int) (unit string, next int, skipped, ok bool) {
+	start := i
+	if strings.HasPrefix(s[i:], "...") {
+		i = skipSeparators(s, i+3)
+		// Spread name, or "on" + type condition, or bare
+		// inline fragment.
+		if i < len(s) && isIdentStart(s[i]) {
+			j := i
+			for j < len(s) && isIdentChar(s[j]) {
+				j++
+			}
+			i = j
+			if s[start+3:j] != "" && strings.TrimSpace(s[start+3:j]) == "on" {
+				i = skipSeparators(s, i)
+				j = i
+				for j < len(s) && isIdentChar(s[j]) {
+					j++
+				}
+				i = j
+			}
+		}
+	} else {
+		if i >= len(s) || !isIdentStart(s[i]) {
+			return "", i, false, false
+		}
+		j := i
+		for j < len(s) && isIdentChar(s[j]) {
+			j++
+		}
+		i = skipSeparators(s, j)
+		if i < len(s) && s[i] == ':' { // alias: field
+			i = skipSeparators(s, i+1)
+			j = i
+			for j < len(s) && isIdentChar(s[j]) {
+				j++
+			}
+			if j == i {
+				return "", start, false, false
+			}
+			i = j
+		}
+		// Argument list.
+		i = skipSeparators(s, i)
+		if i < len(s) && s[i] == '(' {
+			i = matchParen(s, i)
+		}
+	}
+	// Directives.
+	for {
+		i = skipSeparators(s, i)
+		if i >= len(s) || s[i] != '@' {
+			break
+		}
+		j := i + 1
+		for j < len(s) && isIdentChar(s[j]) {
+			j++
+		}
+		name := s[i+1 : j]
+		i = skipSeparators(s, j)
+		args := ""
+		if i < len(s) && s[i] == '(' {
+			end := matchParen(s, i)
+			args = s[i:end]
+			i = end
+		}
+		if name == "skip" && skipTrueRe.MatchString(args) ||
+			name == "include" && includeFalseRe.MatchString(args) {
+			skipped = true
+		}
+	}
+	// Optional selection set, processed recursively.
+	i = skipSeparators(s, i)
+	if i < len(s) && s[i] == '{' {
+		end := matchBrace(s, i)
+		if end > i+1 && s[end-1] == '}' {
+			unit = s[start:i+1] + removeSkippedInSet(s[i+1:end-1]) + "}"
+		} else {
+			unit = s[start:end]
+		}
+		return unit, end, skipped, true
+	}
+	return s[start:i], i, skipped, true
 }
 
 // sensitiveFieldPresent reports whether any field name in
@@ -951,25 +1481,26 @@ func removeSkippedFields(text string) string {
 // execution.
 func sensitiveFieldPresent(expanded string) bool {
 	parenDepth := 0
-	prevWord := ""
+	afterSpread := false // just saw "..."
+	expectType := false  // just saw "... on"
 	for i := 0; i < len(expanded); i++ {
 		switch expanded[i] {
 		case '(':
 			parenDepth++
-			prevWord = ""
 			continue
 		case ')':
 			if parenDepth > 0 {
 				parenDepth--
 			}
-			prevWord = ""
+			continue
+		case '.':
+			if strings.HasPrefix(expanded[i:], "...") {
+				afterSpread = true
+				i += 2
+			}
 			continue
 		}
 		if !isIdentStart(expanded[i]) {
-			if expanded[i] != ' ' && expanded[i] != '\t' &&
-				expanded[i] != '\n' && expanded[i] != '\r' && expanded[i] != ',' {
-				prevWord = ""
-			}
 			continue
 		}
 		j := i + 1
@@ -991,11 +1522,19 @@ func sensitiveFieldPresent(expanded string) bool {
 		// paren depth 0 makes this an alias name.
 		k := skipSpace(expanded, j)
 		isAliasName := parenDepth == 0 && k < len(expanded) && expanded[k] == ':'
-		if parenDepth == 0 && !isAliasName && prevChar != '@' && prevChar != '$' &&
-			prevWord != "on" && isSensitiveField(word) {
+		// A spread name ("...VerifyOtp") and a type
+		// condition ("... on Login") are not field
+		// executions; a field literally named "on" does
+		// not hide the field after it.
+		isSpreadName := afterSpread && word != "on"
+		isTypeCondition := expectType
+		expectType = afterSpread && word == "on"
+		afterSpread = false
+		if parenDepth == 0 && !isAliasName && !isSpreadName && !isTypeCondition &&
+			prevChar != '@' && prevChar != '$' && prevChar != '.' &&
+			isSensitiveField(word) {
 			return true
 		}
-		prevWord = word
 		i = j - 1
 	}
 	return false

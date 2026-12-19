@@ -22,11 +22,17 @@
 //     password_over_http when a password field is
 //     present; this verdict covers any form).
 //   - loginform_cross_origin_action (loud): password
-//     form posting to a different host than the page —
+//     form posting to a different host than the page (or
+//     a different port on the same scheme) —
 //     credential-harvesting / misconfigured-SSO shape
-//     (panel review 2026-12-12).
+//     (panel review 2026-12-12). A scheme change to the
+//     same host (http page, https action, or the reverse
+//     downgrade) is not cross-origin.
 //   - loginform_script_action (loud): password form whose
-//     action is a javascript:/data:/vbscript: URI.
+//     action is a non-http(s) URI (javascript:/data:/
+//     vbscript:, mailto:, ftp:, file:, blob:, …) —
+//     credentials leave the page origin for a handler or
+//     another protocol.
 //   - loginform_autocomplete_on (quiet): password input
 //     without autocomplete="off"/"new-password"/
 //     "current-password".
@@ -40,10 +46,14 @@
 package loginform
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -75,30 +85,48 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	hosts := strings.Join(e.Hosts, ", ")
+	// Scrub every rendered field through the same display
+	// rules Analyze applies, so a hand-built entry cannot
+	// leak a secret-shaped method, identity, host or
+	// template segment either.
+	method := displayMethod(normalizeMethod(e.Method))
+	template := scrubTemplate(e.Template)
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if d := displayLabel(id); d != "" {
+			ids = append(ids, d)
+		}
+	}
+	hosts := make([]string, 0, len(e.Hosts))
+	for _, h := range e.Hosts {
+		if d := displayHost(cleanHostField(h)); d != "" {
+			hosts = append(hosts, d)
+		}
+	}
+	idsJoined := strings.Join(ids, ", ")
+	hostsJoined := strings.Join(hosts, ", ")
 	switch e.Verdict {
 	case VerdictPasswordOverHTTP:
 		return fmt.Sprintf("%s %s carries a password form whose action resolves to http (%s) — credentials in cleartext; %d hit(s), identities %s, statuses %v — signal only: loopback labs are deliberate; fix if confirmed: serve and post the form over https only",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hostsJoined, e.Hits, ids, e.Statuses)
 	case VerdictPasswordViaGET:
 		return fmt.Sprintf("%s %s carries a password form submitted via GET — credentials land in URLs, logs and history; %d hit(s), identities %s, statuses %v — signal only: confirm the field is really a credential; fix if confirmed: POST over https",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, idsJoined, e.Statuses)
 	case VerdictActionDowngrade:
 		return fmt.Sprintf("%s %s is https but a form action downgrades to http (%s); %d hit(s), identities %s, statuses %v — signal only: confirm production scheme; fix if confirmed: https form actions and upgrade-insecure-requests",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hostsJoined, e.Hits, ids, e.Statuses)
 	case VerdictCrossOriginAction:
 		return fmt.Sprintf("%s %s carries a password form posting cross-origin (%s) — credential-harvesting or misconfigured-SSO shape; %d hit(s), identities %s, statuses %v — signal only: federated login may be deliberate; fix if not: post credentials only to the page origin",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hostsJoined, e.Hits, ids, e.Statuses)
 	case VerdictScriptAction:
-		return fmt.Sprintf("%s %s carries a password form whose action is a script/data URI — submission executes attacker-chosen script in page origin instead of posting to a server; %d hit(s), identities %s, statuses %v — signal only: confirm the handler is first-party; fix if confirmed: post to an https endpoint and bind handlers in script",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+		return fmt.Sprintf("%s %s carries a password form whose action is a non-http(s) URI — submission hands credentials to a handler or another protocol instead of posting to the page origin; %d hit(s), identities %s, statuses %v — signal only: confirm the handler is first-party; fix if confirmed: post to an https endpoint and bind handlers in script",
+			method, template, e.Hits, idsJoined, e.Statuses)
 	case VerdictAutocompleteOn:
 		return fmt.Sprintf("%s %s has a password field without autocomplete restrictions; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, idsJoined, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s carries a password form with no downgrade shapes observed; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, idsJoined, e.Statuses)
 	}
 }
 
@@ -113,8 +141,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		hosts      map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, host string) {
-		method := normalizeMethod(ex.Method)
+	add := func(ex models.Exchange, template, verdict string, loud bool, hosts ...string) {
+		method := displayMethod(normalizeMethod(ex.Method))
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -127,10 +155,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if id := displayLabel(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
-		if host != "" {
-			g.hosts[host] = true
+		for _, host := range hosts {
+			if host != "" {
+				g.hosts[host] = true
+			}
 		}
 	}
 
@@ -143,8 +175,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		page, err := parsePageURL(ex.URL)
-		if err != nil || page.Host == "" {
+		if err != nil || page.Host == "" || !validPort(page) {
 			continue
+		}
+		if scheme := strings.ToLower(page.Scheme); scheme != "http" &&
+			scheme != "https" {
+			continue // recorded traffic is http(s); other
+			// schemes are not a judged page
+		}
+		if !judgeableContentType(ex) {
+			continue // a form shape in JSON/plain text is
+			// data, not a page
 		}
 		template := templateOf(ex.URL)
 		httpsPage := strings.EqualFold(page.Scheme, "https")
@@ -182,7 +223,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					autocompleteOn = true
 				}
 			}
-			verdicts := map[string]string{} // verdict -> host
+			verdicts := map[string]map[string]bool{} // verdict -> hosts
+			mark := func(verdict, host string) {
+				if verdicts[verdict] == nil {
+					verdicts[verdict] = map[string]bool{}
+				}
+				if host != "" {
+					verdicts[verdict][host] = true
+				}
+			}
 			anySubmission := false
 			for _, sub := range subs {
 				method := formMethod(sub.method)
@@ -191,42 +240,46 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				anySubmission = true
 				action := resolveAction(page, form.base, sub.action)
-				if action == nil {
-					continue
+				if action == nil || !validPort(action) {
+					// A browser cannot parse the action
+					// (e.g. port out of range) and falls
+					// back to the document URL.
+					action = page
 				}
-				actionHost := canonicalHostname(action.Hostname())
+				actionHost := displayHost(canonicalHostname(action.Hostname()))
 				scheme := strings.ToLower(action.Scheme)
 				// Loopback http is a secure context and never
 				// leaves the machine: not cleartext/downgrade
 				// loud (cross-origin below still applies).
-				loopbackHTTP := scheme == "http" && isLoopbackHostname(actionHost)
+				loopbackHTTP := scheme == "http" &&
+					isLoopbackHostname(canonicalHostname(action.Hostname()))
 				if httpsPage && scheme == "http" && !loopbackHTTP {
-					verdicts[VerdictActionDowngrade] = actionHost
+					mark(VerdictActionDowngrade, actionHost)
 				}
 				if !hasPassword {
 					continue
 				}
 				switch {
-				case scheme == "javascript" || scheme == "data" || scheme == "vbscript":
-					verdicts[VerdictScriptAction] = ""
+				case scheme != "http" && scheme != "https":
+					mark(VerdictScriptAction, actionHost)
 				case scheme == "http" && !loopbackHTTP:
-					verdicts[VerdictPasswordOverHTTP] = actionHost
+					mark(VerdictPasswordOverHTTP, actionHost)
 				}
 				if method == "GET" {
-					if _, ok := verdicts[VerdictPasswordViaGET]; !ok {
-						verdicts[VerdictPasswordViaGET] = actionHost
-					}
+					mark(VerdictPasswordViaGET, actionHost)
 				}
-				if action.Host != "" && !sameHostPort(page, action) {
-					verdicts[VerdictCrossOriginAction] = actionHost
+				if (scheme == "http" || scheme == "https") &&
+					action.Host != "" && crossOrigin(page, action) {
+					mark(VerdictCrossOriginAction, actionHost)
 				}
 			}
 			if !anySubmission {
 				continue
 			}
 			if !hasPassword {
-				if host, ok := verdicts[VerdictActionDowngrade]; ok {
-					add(ex, template, VerdictActionDowngrade, true, host)
+				if hosts, ok := verdicts[VerdictActionDowngrade]; ok {
+					add(ex, template, VerdictActionDowngrade, true,
+						sortedKeys(hosts)...)
 				}
 				continue
 			}
@@ -236,18 +289,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				VerdictActionDowngrade, VerdictCrossOriginAction,
 				VerdictScriptAction,
 			} {
-				if host, ok := verdicts[verdict]; ok {
-					add(ex, template, verdict, true, host)
+				if hosts, ok := verdicts[verdict]; ok {
+					add(ex, template, verdict, true, sortedKeys(hosts)...)
 					flagged = true
 				}
 			}
 			if autocompleteOn {
-				add(ex, template, VerdictAutocompleteOn, false, "")
+				add(ex, template, VerdictAutocompleteOn, false)
 			}
 			if !flagged {
-				host := canonicalHostname(page.Hostname())
-				if action := resolveAction(page, form.base, form.attrs["action"]); action != nil {
-					host = canonicalHostname(action.Hostname())
+				host := displayHost(canonicalHostname(page.Hostname()))
+				if action := resolveAction(page, form.base, form.attrs["action"]); action != nil && validPort(action) {
+					host = displayHost(canonicalHostname(action.Hostname()))
 				}
 				add(ex, template, VerdictPasswordForm, false, host)
 			}
@@ -300,8 +353,12 @@ func resolveAction(page *url.URL, base, action string) *url.URL {
 		return page
 	}
 	if base != "" {
-		if baseURL := resolve(page, base); baseURL != nil {
-			return resolve(baseURL, action)
+		if baseURL := resolve(page, base); baseURL != nil && validPort(baseURL) {
+			// A script/data base cannot retarget relative
+			// actions in a browser; only http(s) bases do.
+			if s := strings.ToLower(baseURL.Scheme); s == "http" || s == "https" {
+				return resolve(baseURL, action)
+			}
 		}
 	}
 	return resolve(page, action)
@@ -323,20 +380,42 @@ func formMethod(raw string) string {
 	}
 }
 
-// sameHostPort compares canonical hostnames and effective
-// ports, so an explicit default port or trailing dot is
-// the same origin host.
-func sameHostPort(page, action *url.URL) bool {
+// crossOrigin reports whether the action posts to a
+// different host than the page, or to a different port on
+// the same scheme. A scheme change to the same host
+// (upgrade or downgrade) is judged by the scheme
+// verdicts, not as credential harvesting. Canonical
+// hostnames compare, so an explicit default port,
+// trailing dot or punycode spelling is the same host.
+func crossOrigin(page, action *url.URL) bool {
 	if canonicalHostname(page.Hostname()) != canonicalHostname(action.Hostname()) {
+		return true
+	}
+	if !strings.EqualFold(page.Scheme, action.Scheme) {
 		return false
 	}
-	return effectivePort(page) == effectivePort(action)
+	return effectivePort(page) != effectivePort(action)
+}
+
+// validPort reports whether a URL's port is in range; a
+// browser URL parser rejects ports above 65535 outright.
+func validPort(u *url.URL) bool {
+	p := u.Port()
+	if p == "" {
+		return true
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n <= 65535
 }
 
 func effectivePort(u *url.URL) string {
 	if p := u.Port(); p != "" {
-		// Strip leading zeros: :0443 is port 443.
-		return strings.TrimLeft(p, "0")
+		// Strip leading zeros: :0443 is port 443, and :0
+		// is port 0, not the scheme default.
+		if trimmed := strings.TrimLeft(p, "0"); trimmed != "" {
+			return trimmed
+		}
+		return "0"
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -383,6 +462,7 @@ type collectedForm struct {
 func collectForms(body string) []*collectedForm {
 	var forms []*collectedForm
 	byID := map[string]*collectedForm{}
+	idSeen := map[string]bool{}
 	var open *collectedForm
 	base := ""
 	baseSet := false
@@ -443,6 +523,16 @@ func collectForms(body string) []*collectedForm {
 		}
 	}
 	scanTags(body, func(tag htmlTag) {
+		// The first element in tree order with an id is
+		// the form= owner candidate; a non-form element
+		// shadowing the id leaves controls ownerless.
+		firstWithID := false
+		if !tag.closing {
+			if id := tag.attrs["id"]; id != "" && !idSeen[id] {
+				idSeen[id] = true
+				firstWithID = true
+			}
+		}
 		if tag.closing {
 			for i := len(stack) - 1; i >= 0; i-- {
 				if stack[i].name == tag.name {
@@ -489,10 +579,8 @@ func collectForms(body string) []*collectedForm {
 			}
 			open = &collectedForm{attrs: tag.attrs}
 			forms = append(forms, open)
-			if id := tag.attrs["id"]; id != "" {
-				if _, dup := byID[id]; !dup {
-					byID[id] = open
-				}
+			if id := tag.attrs["id"]; id != "" && firstWithID {
+				byID[id] = open
 			}
 		case tag.name == "input":
 			attach(tag, false)
@@ -545,19 +633,19 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = strings.Map(func(r rune) rune {
+		seg = foldLookalikes(strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
 				return -1
 			}
 			return r
-		}, seg)
+		}, seg))
 		if seg == "" {
 			continue
 		}
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, scrubSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -612,29 +700,290 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// normalizeLabel trims an identity label and drops control
-// characters, so padded spellings aggregate together and a
-// label cannot inject lines into a rendered detail.
+// normalizeLabel folds an identity label for aggregation:
+// lookalike/fullwidth spellings and case fold to one
+// identity, format characters drop, controls drop.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, label)
-	return strings.TrimSpace(label)
+	}, foldLookalikes(label))
+	return strings.ToLower(strings.TrimSpace(label))
 }
 
-// normalizeMethod upper-cases a method and drops whitespace
-// and control characters inside it.
+// displayLabel renders an identity label for output: a
+// secret-shaped, email-shaped or over-long label renders
+// as {redacted}~hash so distinct labels stay distinct
+// records without printing the value. An empty or
+// invisible-only label renders empty (no identity minted).
+func displayLabel(label string) string {
+	normalised := normalizeLabel(label)
+	if normalised == "" || strings.HasPrefix(normalised, "{redacted}") {
+		return normalised
+	}
+	if containsSecretShape(normalised) ||
+		models.IsTokenPathSegment(normalised) ||
+		len([]rune(normalised)) > 128 {
+		return "{redacted}~" + shortHash(normalised)
+	}
+	return normalised
+}
+
+// normalizeMethod folds a method for aggregation:
+// lookalikes fold, whitespace and controls drop, upper case.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
+	}, foldLookalikes(method))
 	return strings.ToUpper(method)
+}
+
+// displayMethod renders a normalised method for output: a
+// secret-shaped, over-long or non-method-shaped recorded
+// "method" (a credential, an email) redacts with a hash
+// suffix; real methods are short letter/digit/hyphen
+// tokens (VERSION-CONTROL is the long end).
+func displayMethod(method string) string {
+	if method == "" || strings.HasPrefix(method, "{redacted}") {
+		return method
+	}
+	if containsSecretShape(method) || len(method) > 32 ||
+		strings.IndexFunc(method, func(r rune) bool {
+			return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) >= 0 {
+		return "{redacted}~" + shortHash(method)
+	}
+	return method
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled. The bare-letter
+// prefixes (AKIA/ASIA/AIza key IDs) only count at key
+// length, so asia-pacific stays a route word.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isAlnumByte(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
+// homoglyphs folds lookalike letters (Cyrillic/Greek
+// letters that render as Latin ones, common accented
+// Latin) to the letter they imitate, so alternate
+// spellings of one identity, method or path segment
+// aggregate instead of fabricating a split. Same table
+// as the exposure module. Hostnames deliberately do not
+// use it: a Cyrillic host label is a different domain.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
+	'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e',
+	'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o', 'ø': 'o',
+	'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u',
+	'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+	'À': 'A', 'Á': 'A', 'Â': 'A', 'Ã': 'A', 'Ä': 'A', 'Å': 'A',
+	'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E',
+	'Ì': 'I', 'Í': 'I', 'Î': 'I', 'Ï': 'I',
+	'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Õ': 'O', 'Ö': 'O', 'Ø': 'O',
+	'Ù': 'U', 'Ú': 'U', 'Û': 'U', 'Ü': 'U',
+	'Ý': 'Y', 'Ñ': 'N', 'Ç': 'C',
+}
+
+func isFormatRune(r rune) bool {
+	return r >= '\u200b' && r <= '\u200f' ||
+		r >= '\u202a' && r <= '\u202e' ||
+		r >= '\u2060' && r <= '\u2064' ||
+		r >= '\u2066' && r <= '\u2069' ||
+		r == '\ufeff' || r == '\u00ad' || r == '\u180e' ||
+		r == '\u061c'
+}
+
+// foldLookalikes folds fullwidth ASCII and homoglyph
+// letters to the ASCII they imitate and drops format
+// characters.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case isFormatRune(r):
+			return -1
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '　':
+			return ' '
+		default:
+			if folded, ok := homoglyphs[r]; ok {
+				return folded
+			}
+			return r
+		}
+	}, s)
+}
+
+// scrubSegment renders one template segment for output:
+// credential name=value/name:value pairs keep only the
+// name, secret-shaped and over-long segments redact, and
+// the shared token folding applies to the rest. Ordinary
+// route words (password-reset, login) stay readable.
+func scrubSegment(seg string) string {
+	if seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	if len([]rune(seg)) > 128 || containsSecretShape(seg) {
+		return "{redacted}"
+	}
+	for _, sep := range []string{"=", ":"} {
+		if i := strings.Index(seg, sep); i > 0 && i+1 < len(seg) {
+			name := strings.ToLower(seg[:i])
+			if isCredentialName(name) {
+				return seg[:i] + sep + "{redacted}"
+			}
+		}
+	}
+	return models.FoldPathSegment(seg)
+}
+
+func isCredentialName(name string) bool {
+	name = strings.NewReplacer("-", "", "_", "").Replace(name)
+	switch name {
+	case "password", "passwd", "pwd", "passphrase", "passcode",
+		"token", "accesstoken", "refreshtoken", "idtoken",
+		"secret", "clientsecret", "apikey", "apisecret",
+		"session", "sessionid", "auth", "authorization",
+		"credential", "credentials", "privatekey", "otp",
+		"totp", "pin", "pincode", "user", "username", "root":
+		return true
+	}
+	return false
+}
+
+// scrubTemplate scrubs every segment of a rendered
+// template (Detail's hand-built-entry path).
+func scrubTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		parts[i] = scrubSegment(foldLookalikes(part))
+	}
+	return strings.Join(parts, "/")
+}
+
+// cleanHostField strips userinfo, path, query and port
+// from a hand-built host field before display.
+func cleanHostField(host string) string {
+	host = strings.TrimSpace(host)
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if at := strings.LastIndex(host, "@"); at >= 0 {
+		host = host[at+1:]
+	}
+	if strings.HasPrefix(host, "[") {
+		if end := strings.Index(host, "]"); end >= 0 {
+			return host[1:end]
+		}
+		return host
+	}
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		if _, err := strconv.Atoi(host[i+1:]); err == nil {
+			host = host[:i]
+		}
+	}
+	return canonicalHostname(host)
+}
+
+// displayHost renders a canonical hostname for output:
+// secret- or token-shaped labels redact, ordinary labels
+// (asia-pacific, bucket) stay readable. Comparison uses
+// the canonical form, never this display form.
+func displayHost(host string) string {
+	if host == "" || strings.Contains(host, ":") {
+		return host // empty or an IP literal
+	}
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if label == "{redacted}" {
+			continue
+		}
+		if containsSecretShape(label) ||
+			models.IsTokenPathSegment(label) ||
+			len([]rune(label)) > 63 {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// judgeableContentType reports whether the recorded
+// content type (when captured) is a document type. An
+// uncaptured or empty content type is unjudgeable and
+// the body is scanned as before.
+func judgeableContentType(ex models.Exchange) bool {
+	for _, h := range ex.ResponseHeaders {
+		if strings.EqualFold(h.Name, "content-type") && h.Present {
+			ct := strings.ToLower(strings.TrimSpace(h.Value))
+			return ct == "" || strings.Contains(ct, "html") ||
+				strings.Contains(ct, "xml")
+		}
+	}
+	return true
 }
 
 // isLoopbackHostname reports whether a canonical hostname is

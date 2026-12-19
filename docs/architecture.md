@@ -20,11 +20,13 @@ live BFLA CONFIRMED 2026-12-17 — Juice Shop
 `GET /api/Users` as a regular user against the
 seeded-admin baseline, see
 [`../labs/verification/live-proof-2026-12-17.md`](../labs/verification/live-proof-2026-12-17.md).
-Live delete and GraphQL confirmation and the live
-Autorize benchmark are still pending).
+GraphQL read+delete are proven in the controlled
+local lab (2026-12-19, `gql-live`); third-party
+delete/GraphQL and the live Autorize benchmark are
+still pending).
 
-The Go tree has **197 internal packages**
-(`go/internal/<package>`, counted 2026-12-16) plus the
+The Go tree has **202 internal packages**
+(`go/internal/<package>`, counted 2026-12-19) plus the
 `cmd/b0la-hunt3r` dispatch package. Most internal
 packages are offline signal inventories; the proof
 core and its supporting packages are described below.
@@ -36,7 +38,7 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **187 named
+The binary's dispatch table has **189 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version` (counted from the built binary's usage
 output 2026-12-16: 184 usage lines including
@@ -45,7 +47,7 @@ output 2026-12-16: 184 usage lines including
 `similarity-bench` (182nd) and `client-report`
 (183rd), all 2026-12-16; `ml-export` (184th) and
 `ml-rank` (185th) joined 2026-12-17, `gql-paths`
-(186th) and `bench-manifest` (187th) on 2026-12-18. (Historical dev-log ordinals call
+(186th) and `bench-manifest` (187th) on 2026-12-18; `gql-live` (188th) and `autorize-import` (189th) joined 2026-12-19. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -71,11 +73,11 @@ output and `cli-catalogue.md` by
 | Signals & reports | 1 | `signals` (text / `--json` / `--sarif` / `--md` / `--html`) |
 | Calibration | 1 | `calibrate` |
 | Proof contract | 1 | `proof-contract` |
-| Bench | 3 | `bench`, `similarity-bench`, `bench-manifest` |
+| Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
-| Proof core (live, scope-guarded) | 5 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix` |
+| Proof core (live, scope-guarded) | 6 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab) |
 | Proof-core offline tools | 8 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths` |
-| **Total** | **187** | |
+| **Total** | **189** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).

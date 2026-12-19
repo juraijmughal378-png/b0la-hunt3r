@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -174,19 +175,31 @@ func Build(in Input) (Pack, error) {
 	if proofHash == "" {
 		return Pack{}, fmt.Errorf("evidence pack requires a canary marker hash (private-value-only proof cannot bind a pack yet)")
 	}
+	if in.Function != nil && d.Class != oracle.ClassFunctionLevel {
+		// Function detail on an object-level decision would
+		// ship a contradictory title/mapping pair; refuse
+		// rather than mislabel the finding class.
+		return Pack{}, fmt.Errorf("evidence pack: function evidence requires a function_level decision, got class %q", d.Class)
+	}
+	// A function-level decision is BFLA even when the
+	// caller supplied no Function detail block.
+	isFunction := in.Function != nil || d.Class == oracle.ClassFunctionLevel
+	values := redactValuesFor(in)
 	severity := in.Severity
 	if severity == "" {
 		severity = "high"
 	}
+	severity = redactValues(severity, values)
 	remediation := in.Remediation
 	if remediation == "" {
 		remediation = DefaultRemediation
-		if in.Function != nil {
+		if isFunction {
 			remediation = DefaultFunctionRemediation
 		}
 	}
+	remediation = redactValues(remediation, values)
 	owasp, cwe := "API1:2023", "CWE-639"
-	if in.Function != nil {
+	if isFunction {
 		owasp, cwe = "API5:2023", "CWE-863"
 	}
 
@@ -196,13 +209,9 @@ func Build(in Input) (Pack, error) {
 		contractExchange(proofcontract.RoleReproduction, in.Second.Exchange),
 	}
 	for i := range exchanges {
-		exchanges[i].Identity = replay.MaskCanaries(exchanges[i].Identity)
-	}
-	if in.Function != nil {
-		for i := range exchanges {
-			exchanges[i].URL = redactValues(exchanges[i].URL, in.Function.RedactValues)
-			exchanges[i].Identity = redactValues(exchanges[i].Identity, in.Function.RedactValues)
-		}
+		exchanges[i].Identity = redactValues(exchanges[i].Identity, values)
+		exchanges[i].URL = redactValues(exchanges[i].URL, values)
+		exchanges[i].Method = strings.ToUpper(redactValues(exchanges[i].Method, values))
 	}
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
@@ -225,18 +234,18 @@ func Build(in Input) (Pack, error) {
 		SchemaVersion: proofcontract.SchemaVersion,
 		Tool:          proofcontract.Tool{Name: ToolName, Version: ToolVersion},
 		Finding: proofcontract.Finding{
-			Title:    replay.MaskCanaries(findingTitle(d)),
+			Title:    redactValues(findingTitle(d), values),
 			Severity: severity,
 			OWASP:    owasp,
 			CWE:      cwe,
 		},
-		Identities: proofcontract.Identities{Owner: replay.MaskCanaries(d.OwnerLabel), AccessedAs: replay.MaskCanaries(d.AccessedAs)},
+		Identities: proofcontract.Identities{Owner: redactValues(d.OwnerLabel, values), AccessedAs: redactValues(d.AccessedAs, values)},
 		Canary:     proofcontract.Canary{MarkerSHA256: proofHash},
 		Exchanges:  exchanges,
 		Oracle: proofcontract.Oracle{
 			Verdict: proofcontract.VerdictConfirmed,
-			Rule:    d.Rule,
-			Detail:  replay.MaskCanaries(d.Reason),
+			Rule:    redactValues(d.Rule, values),
+			Detail:  redactValues(d.Reason, values),
 		},
 		Reproduction: proofcontract.Reproduction{Runs: 2, SecondRunConfirmed: true},
 		Safety: proofcontract.Safety{
@@ -290,9 +299,12 @@ func findingTitle(d oracle.Decision) string {
 
 func contractExchange(role string, ex models.Exchange) proofcontract.Exchange {
 	return proofcontract.Exchange{
-		Role:           role,
-		Identity:       ex.IdentityLabel,
-		Method:         strings.ToUpper(ex.Method),
+		Role:     role,
+		Identity: ex.IdentityLabel,
+		// Raw here: Build redacts proof values before
+		// upper-casing, so a value riding in the method
+		// cannot survive in transformed case.
+		Method:         ex.Method,
 		URL:            scrubEvidenceURL(ex.URL),
 		Status:         ex.Status,
 		RequestSHA256:  hashOf(replay.MaskCanaries(ex.Method + " " + ex.URL + "\n" + ex.RequestBody)),
@@ -312,46 +324,47 @@ func markdown(in Input, pack proofcontract.Pack) string {
 	}
 	d := in.Decision
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s\n\n", mdText(pack.Finding.Title))
-	fmt.Fprintf(&b, "- Severity: %s\n- OWASP: %s\n- CWE: %s\n", pack.Finding.Severity, pack.Finding.OWASP, pack.Finding.CWE)
-	fmt.Fprintf(&b, "- Owner identity: %s\n- Accessed as: %s\n", mdText(d.OwnerLabel), mdText(d.AccessedAs))
+	fmt.Fprintf(&b, "# %s\n\n", mdRedacted(in, pack.Finding.Title))
+	fmt.Fprintf(&b, "- Severity: %s\n- OWASP: %s\n- CWE: %s\n",
+		mdRedacted(in, pack.Finding.Severity), mdRedacted(in, pack.Finding.OWASP), mdRedacted(in, pack.Finding.CWE))
+	fmt.Fprintf(&b, "- Owner identity: %s\n- Accessed as: %s\n", mdRedacted(in, d.OwnerLabel), mdRedacted(in, d.AccessedAs))
 	fmt.Fprintf(&b, "- Oracle verdict: %s (rule: %s)\n- Reproductions: %d (second clean run confirmed)\n",
-		d.Verdict, d.Rule, d.Reproductions)
+		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), d.Reproductions)
 	if d.Class != "" {
-		fmt.Fprintf(&b, "- Finding class: %s\n", d.Class)
+		fmt.Fprintf(&b, "- Finding class: %s\n", mdRedacted(in, string(d.Class)))
 	}
-	fmt.Fprintf(&b, "- Canary marker SHA-256: `%s`\n\n", d.MarkerHash)
+	fmt.Fprintf(&b, "- Canary marker SHA-256: `%s`\n\n", mdRedacted(in, d.MarkerHash))
 	b.WriteString("## What happened\n\n")
-	fmt.Fprintf(&b, "%s\n\n", mdText(replay.MaskCanaries(d.Reason)))
+	fmt.Fprintf(&b, "%s\n\n", mdRedacted(in, d.Reason))
 	b.WriteString("## Identity manifest\n\n")
-	fmt.Fprintf(&b, "- Owner (victim): %s — credentials redacted, distinct provisioned account\n", mdText(d.OwnerLabel))
-	fmt.Fprintf(&b, "- Accessed as (attacker): %s — credentials redacted, distinct provisioned account\n", mdText(d.AccessedAs))
+	fmt.Fprintf(&b, "- Owner (victim): %s — credentials redacted, distinct provisioned account\n", mdRedacted(in, d.OwnerLabel))
+	fmt.Fprintf(&b, "- Accessed as (attacker): %s — credentials redacted, distinct provisioned account\n", mdRedacted(in, d.AccessedAs))
 	b.WriteString("- Unauthenticated control: no credentials sent\n\n")
 	b.WriteString("## Comparison matrix\n\n")
 	b.WriteString("| Leg | Request | Status | Canary present |\n|---|---|---|---|\n")
 	fmt.Fprintf(&b, "| A -> A (owner baseline) | %s %s | %d | yes (planted) |\n",
-		strings.ToUpper(in.Baseline.Method), mdText(scrubEvidenceURL(in.Baseline.URL)), in.Baseline.Status)
+		mdText(upperRedacted(in, in.Baseline.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.Baseline.URL, redactValuesFor(in)))), in.Baseline.Status)
 	fmt.Fprintf(&b, "| B -> A (cross-identity, run 1) | %s %s | %d | yes at %s |\n",
-		strings.ToUpper(in.First.Exchange.Method), mdText(scrubEvidenceURL(in.First.Exchange.URL)), in.First.Exchange.Status, mdText(fieldPathOr(d)))
+		mdText(upperRedacted(in, in.First.Exchange.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.First.Exchange.URL, redactValuesFor(in)))), in.First.Exchange.Status, mdRedacted(in, fieldPathOr(d)))
 	fmt.Fprintf(&b, "| B -> A (cross-identity, run 2) | %s %s | %d | yes |\n",
-		strings.ToUpper(in.Second.Exchange.Method), mdText(scrubEvidenceURL(in.Second.Exchange.URL)), in.Second.Exchange.Status)
+		mdText(upperRedacted(in, in.Second.Exchange.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.Second.Exchange.URL, redactValuesFor(in)))), in.Second.Exchange.Status)
 	if in.AccessedBaseline != nil {
 		fmt.Fprintf(&b, "| B -> B (accessed-as baseline) | %s %s | %d | no (own object) |\n",
-			strings.ToUpper(in.AccessedBaseline.Method), mdText(scrubEvidenceURL(in.AccessedBaseline.URL)), in.AccessedBaseline.Status)
+			mdText(upperRedacted(in, in.AccessedBaseline.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.AccessedBaseline.URL, redactValuesFor(in)))), in.AccessedBaseline.Status)
 	} else {
 		b.WriteString("| B -> B (accessed-as baseline) | not captured | - | - |\n")
 	}
 	if in.NegativeControl != nil {
 		fmt.Fprintf(&b, "| Negative control (junk param) | %s %s | %d | no (no reflection) |\n",
-			mdText(in.NegativeControl.Trace.Method), mdText(scrubEvidenceURL(in.NegativeControl.Trace.URL)), in.NegativeControl.Exchange.Status)
+			mdRedacted(in, in.NegativeControl.Trace.Method), mdRedacted(in, scrubEvidenceURL(redactValues(in.NegativeControl.Trace.URL, redactValuesFor(in)))), in.NegativeControl.Exchange.Status)
 	}
 	if in.Unauthenticated != nil {
 		fmt.Fprintf(&b, "| Unauthenticated | %s %s | %d | no (not public) |\n",
-			mdText(in.Unauthenticated.Trace.Method), mdText(scrubEvidenceURL(in.Unauthenticated.Trace.URL)), in.Unauthenticated.Exchange.Status)
+			mdRedacted(in, in.Unauthenticated.Trace.Method), mdRedacted(in, scrubEvidenceURL(redactValues(in.Unauthenticated.Trace.URL, redactValuesFor(in)))), in.Unauthenticated.Exchange.Status)
 	}
 	if in.BaselineBodyCount != nil {
 		if *in.BaselineBodyCount == 0 {
-			fmt.Fprintf(&b, "\n**Caveat: no accessed-as baseline bodies were judged against (0), so shared-by-design access was not ruled out by the baseline control. Record %s's own traffic (feeds/lists included) and re-run with --baseline-export before reporting.**\n", mdText(d.AccessedAs))
+			fmt.Fprintf(&b, "\n**Caveat: no accessed-as baseline bodies were judged against (0), so shared-by-design access was not ruled out by the baseline control. Record %s's own traffic (feeds/lists included) and re-run with --baseline-export before reporting.**\n", mdRedacted(in, d.AccessedAs))
 		} else {
 			fmt.Fprintf(&b, "\nAccessed-as baseline bodies judged against: %d (shared-object downgrade armed).\n", *in.BaselineBodyCount)
 		}
@@ -360,28 +373,44 @@ func markdown(in Input, pack proofcontract.Pack) string {
 	b.WriteString("| Role | Identity | Request | Status | Response SHA-256 |\n|---|---|---|---|---|\n")
 	for _, ex := range pack.Exchanges {
 		fmt.Fprintf(&b, "| %s | %s | %s %s | %d | `%s` |\n",
-			mdText(ex.Role), mdText(ex.Identity), mdText(ex.Method), mdText(ex.URL), ex.Status, ex.ResponseSHA256)
+			mdRedacted(in, ex.Role), mdRedacted(in, ex.Identity), mdRedacted(in, ex.Method), mdRedacted(in, ex.URL), ex.Status, mdRedacted(in, ex.ResponseSHA256))
 	}
 	b.WriteString("\nAuth values and the raw canary marker are never stored in this pack; ")
 	b.WriteString("hashes let a reviewer verify captures offline.\n\n")
 	b.WriteString("## Reproduce\n\n")
 	b.WriteString("Run `replay.sh` with the accessed-as credential in the environment ")
 	b.WriteString("(`B0LA_ACCESSED_AS_AUTH`), against the authorised lab target only. ")
-	b.WriteString("A vulnerable target returns the owner's object (canary marker present); ")
-	b.WriteString("a fixed target returns 403/404 without it.\n\n")
+	switch d.Class {
+	case oracle.ClassObjectDelete:
+		b.WriteString("WARNING: this replays a state-changing delete against the canary ")
+		b.WriteString("object — re-plant it first and restore/clean up after. A vulnerable ")
+		b.WriteString("target deletes the owner's object; a fixed target refuses ")
+		b.WriteString("(403/404) and the owner's object remains.\n\n")
+	case oracle.ClassObjectWrite, oracle.ClassStateTransition:
+		b.WriteString("WARNING: this replays a state-changing write against the canary ")
+		b.WriteString("object — restore/clean up after. A vulnerable target alters the ")
+		b.WriteString("owner's object; a fixed target refuses (403/404) and the owner's ")
+		b.WriteString("object is unchanged.\n\n")
+	case oracle.ClassFunctionLevel:
+		b.WriteString("A vulnerable target serves the privileged function to the ")
+		b.WriteString("low-privilege identity; a fixed target refuses it (401/403/404).\n\n")
+	default:
+		b.WriteString("A vulnerable target returns the owner's object (canary marker present); ")
+		b.WriteString("a fixed target returns 403/404 without it.\n\n")
+	}
 	if in.Write != nil {
 		w := in.Write
 		b.WriteString("## State verification (write/delete)\n\n")
-		fmt.Fprintf(&b, "- Write replayed as %s: %s (canary object only, allow-writes opt-in)\n", mdText(d.AccessedAs), mdText(w.Method))
-		fmt.Fprintf(&b, "- Owner pre-state: status %d, canonical hash `%s`\n", w.PreStatus, w.PreStateHash)
-		fmt.Fprintf(&b, "- Owner post-state: status %d, canonical hash `%s`\n", w.PostStatus, w.PostStateHash)
-		fmt.Fprintf(&b, "- Cleanup verified: %v — %s\n\n", w.CleanupVerified, mdText(w.CleanupDetail))
+		fmt.Fprintf(&b, "- Write replayed as %s: %s (canary object only, allow-writes opt-in)\n", mdRedacted(in, d.AccessedAs), mdRedacted(in, w.Method))
+		fmt.Fprintf(&b, "- Owner pre-state: status %d, canonical hash `%s`\n", w.PreStatus, mdRedacted(in, w.PreStateHash))
+		fmt.Fprintf(&b, "- Owner post-state: status %d, canonical hash `%s`\n", w.PostStatus, mdRedacted(in, w.PostStateHash))
+		fmt.Fprintf(&b, "- Cleanup verified: %v — %s\n\n", w.CleanupVerified, mdRedacted(in, w.CleanupDetail))
 		if !w.CleanupVerified {
 			b.WriteString("**WARNING: cleanup was not verified; the canary object may be left altered in the target environment.**\n\n")
 		}
 	}
 	b.WriteString("## Fix\n\n")
-	fmt.Fprintf(&b, "%s\n", pack.Remediation)
+	fmt.Fprintf(&b, "%s\n", mdRemediation(in, pack.Remediation))
 	return b.String()
 }
 
@@ -393,32 +422,55 @@ func replayScript(in Input) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# B0LA-HUNT3R evidence replay — authorised lab targets only.\n")
-	if in.Write != nil {
+	if stateChangingReplay(in) {
 		b.WriteString("# WARNING: this replays a state-changing write against the canary\n")
 		b.WriteString("# object. Re-plant the canary first and restore/clean up after.\n")
 	}
 	b.WriteString("# Set B0LA_ACCESSED_AS_AUTH to the accessed-as identity's Authorization header value.\n")
 	b.WriteString("set -eu\n")
 	b.WriteString(": \"${B0LA_ACCESSED_AS_AUTH:?set B0LA_ACCESSED_AS_AUTH}\"\n")
-	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n", shellMethod(ex.Method), shellQuote(scrubEvidenceURL(ex.URL)))
+	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n",
+		shellMethod(redactValues(ex.Method, redactValuesFor(in))),
+		shellQuote(scrubEvidenceURL(redactValues(ex.URL, redactValuesFor(in)))))
 	b.WriteString("  -H \"Authorization: $B0LA_ACCESSED_AS_AUTH\"")
 	if ex.RequestBody != "" {
-		fmt.Fprintf(&b, " \\\n  --data %s", shellQuote(replay.MaskCanaries(ex.RequestBody)))
+		fmt.Fprintf(&b, " \\\n  --data %s", shellQuote(redactValues(ex.RequestBody, redactValuesFor(in))))
 	}
 	b.WriteString("\n")
 	return b.String()
 }
 
+// stateChangingReplay reports whether replaying the first
+// exchange can change state — derived from the finding
+// class, write evidence/opt-in and the recorded method,
+// never trusted from WritesUsed alone. A GraphQL delete
+// (POST mutation, class object_delete) and a bare DELETE
+// without write evidence both warn.
+func stateChangingReplay(in Input) bool {
+	if in.Write != nil || in.WritesUsed {
+		return true
+	}
+	switch in.Decision.Class {
+	case oracle.ClassObjectWrite, oracle.ClassObjectDelete, oracle.ClassStateTransition:
+		return true
+	}
+	switch strings.ToUpper(strings.TrimSpace(in.First.Exchange.Method)) {
+	case "PUT", "PATCH", "DELETE":
+		return true
+	}
+	return false
+}
+
 // shellMethod renders a recorded method for the replay
-// script: a plain HTTP token stays bare (readable
-// scripts), anything else is shell-quoted data, never
-// shell syntax.
+// script: only a shell-inert method ([A-Z0-9_-]) stays
+// bare (readable scripts); anything else — including
+// RFC token characters that are shell operators such as
+// | & ` ' $ * — is shell-quoted data, never shell syntax.
 func shellMethod(method string) string {
 	m := strings.ToUpper(strings.TrimSpace(method))
 	for i := 0; i < len(m); i++ {
 		c := m[i]
-		ok := 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' ||
-			strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+		ok := 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '_'
 		if !ok {
 			return shellQuote(m)
 		}
@@ -449,16 +501,98 @@ func fieldPathOr(d oracle.Decision) string {
 	return "response body"
 }
 
+// redactValuesFor returns the raw proof values Build
+// must mask in every artefact (nil for object-level
+// packs, where only canary markers are masked).
+func redactValuesFor(in Input) []string {
+	if in.Function != nil {
+		return in.Function.RedactValues
+	}
+	return nil
+}
+
+// mdRedacted renders a dynamic value for Markdown with
+// proof values masked first, then Markdown escaping.
+func mdRedacted(in Input, s string) string {
+	return mdText(redactValues(s, redactValuesFor(in)))
+}
+
+// upperRedacted redacts before upper-casing so a proof
+// value riding in a method cannot survive transformed.
+func upperRedacted(in Input, s string) string {
+	return strings.ToUpper(redactValues(s, redactValuesFor(in)))
+}
+
 // redactValues masks canary markers and every raw proof
 // value in s. Proof values are replaced by their hash
-// form so a reviewer can still correlate legs.
+// form so a reviewer can still correlate legs. Encoded
+// forms (query/path escaping, percent-encoded punctuation)
+// are masked too, and credential-shaped text (auth
+// headers, bearer tokens, sensitive JSON/form fields)
+// is scrubbed wherever it rides.
 func redactValues(s string, values []string) string {
 	s = replay.MaskCanaries(s)
 	for _, v := range values {
-		if v != "" {
-			s = strings.ReplaceAll(s, v, "proof-sha256:"+hashOf(v))
+		if v == "" {
+			continue
+		}
+		replacement := "proof-sha256:" + hashOf(v)
+		for _, form := range encodedForms(v) {
+			s = strings.ReplaceAll(s, form, replacement)
 		}
 	}
+	return scrubCredentialText(s)
+}
+
+// encodedForms returns v plus the encodings it may carry
+// inside a URL or form body.
+func encodedForms(v string) []string {
+	forms := []string{v, url.QueryEscape(v), url.PathEscape(v)}
+	var upper, lower strings.Builder
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+			upper.WriteByte(c)
+			lower.WriteByte(c)
+		} else {
+			fmt.Fprintf(&upper, "%%%02X", c)
+			fmt.Fprintf(&lower, "%%%02x", c)
+		}
+	}
+	forms = append(forms, upper.String(), lower.String())
+	seen := map[string]bool{}
+	out := forms[:0]
+	for _, f := range forms {
+		if f != "" && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+var (
+	credentialHeaderRe = regexp.MustCompile(
+		`(?im)^([ \t]*(?:authorization|cookie|set-cookie|x-api-key|api-key)[ \t]*:)[^\r\n]*`)
+	credentialBearerRe = regexp.MustCompile(
+		`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+`)
+	credentialJSONRe = regexp.MustCompile(
+		`(?i)("[^"]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[^"]*"[ \t]*:[ \t]*")[^"]*(")`)
+	credentialFormRe = regexp.MustCompile(
+		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*)=[^&\s"']+`)
+)
+
+// scrubCredentialText redacts credential-shaped values in
+// free text (traces, request bodies, reasons): auth and
+// cookie headers, bearer/basic tokens, and sensitive
+// JSON or form fields such as a GraphQL accessToken
+// variable. Ordinary prose mentioning authorization is
+// untouched — a value shape is required.
+func scrubCredentialText(s string) string {
+	s = credentialHeaderRe.ReplaceAllString(s, "$1 REDACTED")
+	s = credentialBearerRe.ReplaceAllString(s, "$1 REDACTED")
+	s = credentialJSONRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	s = credentialFormRe.ReplaceAllString(s, "$1=REDACTED")
 	return s
 }
 
@@ -469,37 +603,37 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 	d := in.Decision
 	f := in.Function
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s\n\n", mdText(pack.Finding.Title))
+	fmt.Fprintf(&b, "# %s\n\n", mdRedacted(in, pack.Finding.Title))
 	fmt.Fprintf(&b, "- Severity: %s\n- OWASP: %s (Broken Function Level Authorization)\n- CWE: %s\n",
-		pack.Finding.Severity, pack.Finding.OWASP, pack.Finding.CWE)
-	fmt.Fprintf(&b, "- Admin identity (privileged baseline): %s\n", mdText(f.AdminLabel))
-	fmt.Fprintf(&b, "- Low-privilege identity: %s\n", mdText(f.LowLabel))
+		mdRedacted(in, pack.Finding.Severity), mdRedacted(in, pack.Finding.OWASP), mdRedacted(in, pack.Finding.CWE))
+	fmt.Fprintf(&b, "- Admin identity (privileged baseline): %s\n", mdRedacted(in, f.AdminLabel))
+	fmt.Fprintf(&b, "- Low-privilege identity: %s\n", mdRedacted(in, f.LowLabel))
 	fmt.Fprintf(&b, "- Oracle verdict: %s (rule: %s)\n- Reproductions: %d (second clean run confirmed)\n",
-		d.Verdict, d.Rule, d.Reproductions)
+		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), d.Reproductions)
 	fmt.Fprintf(&b, "- Finding class: %s\n- Proof kind: %s\n- Proof value SHA-256: `%s`\n\n",
-		d.Class, f.ProofKind, pack.Canary.MarkerSHA256)
+		mdRedacted(in, string(d.Class)), mdRedacted(in, f.ProofKind), mdRedacted(in, pack.Canary.MarkerSHA256))
 	b.WriteString("## What happened\n\n")
-	fmt.Fprintf(&b, "%s\n\n", mdText(redactValues(d.Reason, f.RedactValues)))
+	fmt.Fprintf(&b, "%s\n\n", mdRedacted(in, d.Reason))
 	b.WriteString("Status, body-size or timing similarity never confirms this finding: ")
 	b.WriteString("confirmation required the proof value itself (or the admin-verified state ")
 	b.WriteString("effect) under the low-privilege identity, absent unauthenticated and absent ")
 	b.WriteString("from the reflection control, reproduced on a second clean run.\n\n")
 	b.WriteString("## Identity manifest\n\n")
-	fmt.Fprintf(&b, "- Admin (privileged): %s — credentials redacted, distinct provisioned account\n", mdText(f.AdminLabel))
-	fmt.Fprintf(&b, "- Low-privilege: %s — credentials redacted, distinct provisioned account\n", mdText(f.LowLabel))
+	fmt.Fprintf(&b, "- Admin (privileged): %s — credentials redacted, distinct provisioned account\n", mdRedacted(in, f.AdminLabel))
+	fmt.Fprintf(&b, "- Low-privilege: %s — credentials redacted, distinct provisioned account\n", mdRedacted(in, f.LowLabel))
 	b.WriteString("- Unauthenticated control: no credentials sent\n\n")
 	b.WriteString("## Comparison matrix\n\n")
 	b.WriteString("| Leg | Identity | Request | Status | Proof present |\n|---|---|---|---|---|\n")
 	for _, leg := range f.Legs {
 		fmt.Fprintf(&b, "| %s | %s | %s %s | %d | %s |\n",
-			mdText(leg.Name), mdText(leg.Identity), mdText(strings.ToUpper(leg.Method)),
-			mdText(scrubEvidenceURL(redactValues(leg.URL, f.RedactValues))), leg.Status, mdText(leg.ProofPresent))
+			mdRedacted(in, leg.Name), mdRedacted(in, leg.Identity), mdText(upperRedacted(in, leg.Method)),
+			mdRedacted(in, scrubEvidenceURL(redactValues(leg.URL, f.RedactValues))), leg.Status, mdRedacted(in, leg.ProofPresent))
 	}
 	b.WriteString("\n## Evidence (redacted)\n\n")
 	b.WriteString("| Role | Identity | Request | Status | Response SHA-256 |\n|---|---|---|---|---|\n")
 	for _, ex := range pack.Exchanges {
 		fmt.Fprintf(&b, "| %s | %s | %s %s | %d | `%s` |\n",
-			mdText(ex.Role), mdText(ex.Identity), mdText(ex.Method), mdText(ex.URL), ex.Status, ex.ResponseSHA256)
+			mdRedacted(in, ex.Role), mdRedacted(in, ex.Identity), mdRedacted(in, ex.Method), mdRedacted(in, ex.URL), ex.Status, mdRedacted(in, ex.ResponseSHA256))
 	}
 	b.WriteString("\nAuth values and raw proof values are never stored in this pack; ")
 	b.WriteString("hashes let a reviewer verify captures offline.\n\n")
@@ -509,7 +643,7 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 			continue
 		}
 		fmt.Fprintf(&b, "### %s (%s)\n\n```text\n%s\n```\n\n",
-			mdText(leg.Name), mdText(leg.Identity),
+			mdRedacted(in, leg.Name), mdRedacted(in, leg.Identity),
 			strings.ReplaceAll(redactValues(leg.Trace, f.RedactValues), "```", "` ` `"))
 	}
 	b.WriteString("## Reproduce\n\n")
@@ -520,13 +654,13 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 	b.WriteString("(401/403/404, no proof, no effect).\n\n")
 	if f.CleanupApplicable {
 		b.WriteString("## Cleanup\n\n")
-		fmt.Fprintf(&b, "- Cleanup verified: %v — %s\n\n", f.CleanupVerified, mdText(f.CleanupDetail))
+		fmt.Fprintf(&b, "- Cleanup verified: %v — %s\n\n", f.CleanupVerified, mdRedacted(in, f.CleanupDetail))
 		if !f.CleanupVerified {
 			b.WriteString("**WARNING: cleanup was not verified; state created by this probe may be left in the target environment.**\n\n")
 		}
 	}
 	b.WriteString("## Fix\n\n")
-	fmt.Fprintf(&b, "%s\n", pack.Remediation)
+	fmt.Fprintf(&b, "%s\n", mdRemediation(in, pack.Remediation))
 	return b.String()
 }
 
@@ -539,14 +673,14 @@ func functionReplayScript(in Input) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# B0LA-HUNT3R BFLA evidence replay — authorised lab targets only.\n")
-	if in.WritesUsed {
+	if stateChangingReplay(in) {
 		b.WriteString("# WARNING: this replays a state-changing privileged action.\n")
 		b.WriteString("# Use a disposable target object and clean up afterwards.\n")
 	}
 	b.WriteString("# Set B0LA_LOW_PRIV_AUTH to the low-privilege identity's Authorization header value.\n")
 	b.WriteString("set -eu\n")
 	b.WriteString(": \"${B0LA_LOW_PRIV_AUTH:?set B0LA_LOW_PRIV_AUTH}\"\n")
-	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n", shellMethod(ex.Method),
+	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n", shellMethod(redactValues(ex.Method, f.RedactValues)),
 		shellQuote(scrubEvidenceURL(redactValues(ex.URL, f.RedactValues))))
 	b.WriteString("  -H \"Authorization: $B0LA_LOW_PRIV_AUTH\"")
 	if ex.RequestBody != "" {
@@ -556,11 +690,19 @@ func functionReplayScript(in Input) string {
 	return b.String()
 }
 
+// mdRemediation renders the fix text for Markdown:
+// proof values masked and raw HTML neutralised, while
+// ordinary remediation prose stays verbatim.
+func mdRemediation(in Input, s string) string {
+	s = redactValues(s, redactValuesFor(in))
+	return strings.NewReplacer("<", `\<`, ">", `\>`).Replace(s)
+}
+
 // mdText makes a dynamic value safe for Markdown: line
 // structure cannot be forged (controls/bidi folded to
 // spaces) and table/link/code syntax is escaped.
 func mdText(s string) string {
-	s = replay.MaskCanaries(s)
+	s = scrubCredentialText(replay.MaskCanaries(s))
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return ' '
@@ -575,16 +717,17 @@ func mdText(s string) string {
 }
 
 // sensitiveParam reports whether a query/matrix
-// parameter name names credential material (whole-word
-// match, so "monkey" and "author" stay readable).
+// parameter name names credential material. The name is
+// split into words on separators, brackets and camelCase
+// boundaries (accessToken, token[], sessionId,
+// userPassword all match), then whole-word matched, so
+// "monkey" and "author" stay readable.
 func sensitiveParam(name string) bool {
-	for _, w := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
-		return r == '-' || r == '_' || r == '.'
-	}) {
+	for _, w := range paramWords(name) {
 		switch w {
-		case "token", "auth", "password", "passwd", "secret",
-			"session", "cookie", "credential", "credentials",
-			"signature", "sig", "jwt", "bearer", "otp",
+		case "token", "auth", "authorization", "password", "passwd", "pwd",
+			"secret", "session", "cookie", "credential", "credentials",
+			"signature", "sig", "jwt", "bearer", "otp", "csrf", "xsrf",
 			"apikey", "key", "private", "canary", "marker":
 			return true
 		}
@@ -592,31 +735,81 @@ func sensitiveParam(name string) bool {
 	return false
 }
 
+// paramWords splits a parameter name into lowercase words
+// on non-alphanumeric separators and camelCase humps,
+// including acronym boundaries (APIKey -> api, key).
+func paramWords(name string) []string {
+	runes := []rune(name)
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := cur[len(cur)-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+				(unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
+}
+
 // scrubEvidenceURL makes a recorded URL safe for every
-// artefact: canary markers hashed, userinfo and the
-// fragment dropped, credential-shaped query/matrix
-// values redacted. The object reference stays readable
-// so the pack still proves what was reached.
+// artefact: canary markers hashed (including
+// percent-encoded forms that decode to a marker),
+// userinfo and the fragment dropped, credential-shaped
+// query/matrix values redacted. The object reference
+// stays readable so the pack still proves what was
+// reached. An unparseable URL still loses its query,
+// fragment and any userinfo before the authority ends.
 func scrubEvidenceURL(raw string) string {
 	raw = replay.MaskCanaries(strings.TrimSpace(raw))
 	u, err := url.Parse(raw)
 	if err != nil {
 		if i := strings.IndexAny(raw, "?#"); i >= 0 {
-			return raw[:i]
+			raw = raw[:i]
 		}
-		return raw
+		return stripURLUserinfo(raw)
 	}
 	u.User = nil
 	u.Fragment = ""
 	u.RawFragment = ""
+	u.Host = replay.MaskCanaries(u.Host)
+	if u.Opaque != "" {
+		u.Opaque = stripURLUserinfo(replay.MaskCanaries(u.Opaque))
+	}
 	if q := u.Query(); len(q) > 0 {
-		for name := range q {
-			if sensitiveParam(name) {
-				q.Set(name, "REDACTED")
+		clean := url.Values{}
+		for name, vals := range q {
+			name = replay.MaskCanaries(name)
+			for _, v := range vals {
+				if sensitiveParam(name) {
+					clean.Add(name, "REDACTED")
+				} else {
+					clean.Add(name, replay.MaskCanaries(v))
+				}
 			}
 		}
-		u.RawQuery = q.Encode()
+		u.RawQuery = clean.Encode()
 	}
+	// Path is decoded by url.Parse, so a percent-encoded
+	// marker appears literally here; mask it and drop
+	// RawPath so the encoded form cannot be re-emitted.
+	u.Path = replay.MaskCanaries(u.Path)
+	u.RawPath = ""
 	if strings.Contains(u.Path, ";") {
 		segs := strings.Split(u.Path, "/")
 		for i, seg := range segs {
@@ -632,4 +825,24 @@ func scrubEvidenceURL(raw string) string {
 		u.Path = strings.Join(segs, "/")
 	}
 	return u.String()
+}
+
+// stripURLUserinfo removes user:password@ from the
+// authority of a URL-shaped string that url.Parse
+// rejected (or an opaque part), keeping scheme and path.
+func stripURLUserinfo(raw string) string {
+	rest := raw
+	prefix := ""
+	if i := strings.Index(raw, "://"); i >= 0 {
+		prefix, rest = raw[:i+3], raw[i+3:]
+	}
+	authority := rest
+	tail := ""
+	if i := strings.Index(rest, "/"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		authority = authority[i+1:]
+	}
+	return prefix + authority + tail
 }

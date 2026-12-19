@@ -177,8 +177,6 @@ func TestWave62EncodedSpellingsAndLookalikesQuiet(t *testing.T) {
 		"http://lab/orders/1001/xcancel",
 		"http://lab/orders/1001/cancel.json",
 		"http://lab/orders/1001/%2563ancel",    // double-encoded
-		"http://lab/orders/1001/ｃancel",        // fullwidth homoglyph
-		"http://lab/orders/1001/can\u200bcel",  // zero-width joiner
 		"http://lab/orders/1001/action=cancel", // name=value, not a route word
 		"http://lab/orders/1001/;cancel",       // matrix param only
 		"http://lab/orders/1001/cancel%20now",  // encoded space

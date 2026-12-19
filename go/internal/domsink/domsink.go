@@ -34,11 +34,15 @@
 package domsink
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -98,15 +102,15 @@ func receiverOK(code string, start int) bool {
 }
 
 var (
-	innerHTMLRe   = regexp.MustCompile(`\.innerHTML\s*\+?=([^=>]|$)`)
-	outerHTMLRe   = regexp.MustCompile(`\.outerHTML\s*\+?=([^=>]|$)`)
+	innerHTMLRe   = regexp.MustCompile(`\.innerHTML\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
+	outerHTMLRe   = regexp.MustCompile(`\.outerHTML\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
 	insertAdjRe   = regexp.MustCompile(`\.insertAdjacentHTML\s*\(`)
 	evalRe        = regexp.MustCompile(`\beval\s*(?:\(|\)\s*\()`)
 	functionRe    = regexp.MustCompile(`\bFunction\s*\(`)
 	timerRe       = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*\\(\\s*\x01")
 	docWriteRe    = regexp.MustCompile(`\bdocument\s*\.\s*(write|writeln)\s*\(`)
 	locationRe    = regexp.MustCompile(`\blocation\s*\.\s*(hash|search|href)\b`)
-	documentSrcRe = regexp.MustCompile(`\bdocument\s*\.\s*(URL|referrer|documentURI)\b`)
+	documentSrcRe = regexp.MustCompile(`\bdocument\s*\.\s*(URL|referrer|documentURI|cookie)\b`)
 	windowNameRe  = regexp.MustCompile(`\bwindow\s*\.\s*name\b`)
 	eventDataRe   = regexp.MustCompile(`\b(event|e)\s*\.\s*data\b`)
 )
@@ -233,7 +237,7 @@ func executableCodeDepth(body string, depth int) (code string, jsURI bool) {
 	}
 	var parts []string
 	scanTags(body, func(tag htmlTag) {
-		for _, attr := range []string{"href", "src", "action", "formaction"} {
+		for _, attr := range []string{"href", "xlink:href", "src", "action", "formaction"} {
 			if v, ok := tag.attrs[attr]; ok && isJavaScriptURI(v) {
 				jsURI = true
 			}
@@ -280,22 +284,35 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	sinks := strings.Join(e.Sinks, ", ")
-	sources := strings.Join(e.Sources, ", ")
+	// Scrub even hand-built entries: a secret-shaped
+	// method, identity, template segment or sink/source
+	// name must never print.
+	method := normalizeMethod(e.Method)
+	template := scrubTemplate(e.Template)
+	seenID := map[string]bool{}
+	var cleanIDs []string
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" && !seenID[label] {
+			seenID[label] = true
+			cleanIDs = append(cleanIDs, label)
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	sinks := strings.Join(scrubNames(e.Sinks), ", ")
+	sources := strings.Join(scrubNames(e.Sources), ", ")
 	switch e.Verdict {
 	case VerdictSourceAndSink:
 		return fmt.Sprintf("%s %s serves a body with DOM source(s) %s and sink(s) %s — possible DOM XSS flow; %d hit(s), identities %s, statuses %v — signal only: co-occurrence does not prove data flow or absence of sanitisation; fix if confirmed: prefer textContent, sanitise with DOMPurify before any HTML sink, and validate source data",
-			e.Method, e.Template, sources, sinks, e.Hits, ids, e.Statuses)
+			method, template, sources, sinks, e.Hits, ids, e.Statuses)
 	case VerdictJavaScriptURI:
 		return fmt.Sprintf("%s %s serves a javascript: URI in a link/frame attribute — script runs in page origin on activation; %d hit(s), identities %s, statuses %v — signal only: confirm the URI is first-party and deliberate; fix if not: remove javascript: URIs and bind click handlers in script under CSP",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, ids, e.Statuses)
 	case VerdictEvalFamily:
 		return fmt.Sprintf("%s %s serves a body with code-execution sink(s) %s — any data reaching them runs as code; %d hit(s), identities %s, statuses %v — signal only: confirm no untrusted data reaches them; fix if confirmed: remove eval/new Function/string timers, pass functions instead of strings, and enforce a CSP without unsafe-eval",
-			e.Method, e.Template, sinks, e.Hits, ids, e.Statuses)
+			method, template, sinks, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s serves a body with DOM sink(s) %s and no known source in the same body; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, sinks, e.Hits, ids, e.Statuses)
+			method, template, sinks, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -418,20 +435,11 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, seg)
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, displaySegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"
@@ -485,36 +493,226 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters drop, first field wins, so a
-// padded spelling aggregates with the clean one and can
-// never inject a detail line.
+// normalizeLabel folds an identity label for aggregation
+// and display: lookalike/format spellings aggregate with
+// the plain form, secret/email-shaped labels render
+// {redacted}~hash (distinct labels stay distinct), and
+// long labels cap with a hash suffix. First field wins,
+// so padding can never inject a detail line.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
+	cleaned := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLookalike(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || emailShaped(label) {
+		return "{redacted}~" + hashSuffix(label)
+	}
+	if utf8.RuneCountInString(label) > 128 {
+		return string([]rune(label)[:128]) + "~" + hashSuffix(label)
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod canonicalises a recorded method:
+// lookalike/format spellings aggregate with the plain
+// form; secret-shaped, oversized or non-method-shaped
+// values render {redacted} instead of printing.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+	folded := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLookalike(r)
 	}, method)
-	return strings.ToUpper(method)
+	folded = strings.ToUpper(folded)
+	if folded == "" {
+		return ""
+	}
+	if containsSecretShape(folded) || len(folded) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range folded {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return folded
+}
+
+// cleanSegment strips control/format characters from a
+// path segment and folds lookalikes, so bidi/fullwidth
+// spellings aggregate with the plain route.
+func cleanSegment(seg string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, seg)
+}
+
+var credentialSegmentNames = map[string]bool{
+	"user": true, "username": true, "password": true,
+	"passwd": true, "pwd": true, "token": true,
+	"secret": true, "auth": true, "session": true,
+	"api-key": true, "apikey": true, "access-token": true,
+}
+
+// displaySegment renders one template segment: credential
+// name=value/name:value pairs keep the name only, secret
+// shapes and oversized segments redact, ID shapes fold.
+func displaySegment(seg string) string {
+	if i := strings.IndexAny(seg, "=:"); i > 0 &&
+		credentialSegmentNames[strings.ToLower(seg[:i])] {
+		return strings.ToLower(seg[:i]) + "={redacted}"
+	}
+	if containsSecretShape(seg) || utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	if isIDShaped(seg) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// scrubTemplate applies displaySegment to a stored
+// template (hand-built entries included).
+func scrubTemplate(template string) string {
+	parts := []string{}
+	for _, seg := range strings.Split(template, "/") {
+		if seg = cleanSegment(seg); seg != "" {
+			parts = append(parts, displaySegment(seg))
+		}
+	}
+	if len(parts) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+// scrubNames drops secret/format material from sink and
+// source names (fixed vocabulary from Analyze; hand-built
+// entries are not trusted).
+func scrubNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		name = cleanSegment(name)
+		if containsSecretShape(name) || utf8.RuneCountInString(name) > 64 {
+			name = "{redacted}"
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+func emailShaped(s string) bool {
+	at := strings.Index(s, "@")
+	return at > 0 && at < len(s)-1 && strings.Contains(s[at:], ".")
+}
+
+func hashSuffix(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// isFormatRune reports Unicode format/bidi/variation
+// characters that must never ride into a report or split
+// an identity/route spelling.
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad, r == 0x061c, r == 0x180e, r == 0xfeff:
+		return true
+	case r >= 0x200b && r <= 0x200f, r >= 0x202a && r <= 0x202e,
+		r >= 0x2060 && r <= 0x2064, r >= 0x2066 && r <= 0x206f,
+		r >= 0xfe00 && r <= 0xfe0f:
+		return true
+	}
+	return unicode.Is(unicode.Cf, r)
+}
+
+func foldLookalike(r rune) rune {
+	if r >= '！' && r <= '～' {
+		return r - 0xFEE0
+	}
+	if folded, ok := lookalikes[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var lookalikes = map[rune]rune{
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
+	'с': 'c', 'х': 'x', 'у': 'y', 'к': 'k', 'і': 'i',
+	'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I',
+	'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'α': 'a', 'ε': 'e',
+	'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x', 'ω': 'w',
+}
+
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			// Bare "sk-" inside a word (task-force) is
+			// route vocabulary, not a credential.
+			if prefix != "sk-" || i == 0 ||
+				!(lowered[i-1] >= 'a' && lowered[i-1] <= 'z') {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isASCIIAlnum(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\\|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 // eventHandlerAttrs is the standard HTML event-handler

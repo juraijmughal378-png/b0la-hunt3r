@@ -141,6 +141,8 @@ error this section exists to prevent:
 | `client-report` | **None — offline** aggregation of evidence packs + optional matrix JSON | n/a | n/a | n/a |
 | `gql-paths` | **None — offline** GraphQL multi-path probe plan from recordings; mutations planned, never rendered into the read query | n/a | n/a | n/a |
 | `bench-manifest` | **None — offline** benchmark manifest seal/score; stores nothing, verdict labels only | n/a | n/a | n/a |
+| `autorize-import` | **None — offline** verdict normalisation; credential-named columns/keys refuse the file, errors never echo verdict/URL/secret text | n/a | n/a | n/a |
+| `gql-live` | Loopback only, against its own in-process GraphQL lab (vulnerable/defended/partial); canary documents planted and replanted in memory | Internal (lab fixture) | Hard-coded loopback scope; refuses non-loopback | In-memory only; cleanup verified per run |
 
 ### Scope allowlist: what it does and does not decide
 

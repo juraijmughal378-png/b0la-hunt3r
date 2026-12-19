@@ -66,6 +66,10 @@ var SensitiveNameTokens = map[string]bool{
 	"cvc": true, "pincode": true, "pin": true, "otp": true,
 	"hash": true, "salt": true, "privatekey": true,
 	"creditcard": true, "cardnumber": true, "iban": true,
+	"authorization": true, "credential": true,
+	"passphrase": true, "passcode": true, "sessionid": true,
+	"accesskey": true, "totp": true, "seedphrase": true,
+	"mnemonic": true,
 }
 
 // homoglyphs folds lookalike letters (Cyrillic and Greek
@@ -76,9 +80,11 @@ var SensitiveNameTokens = map[string]bool{
 // non-Latin name keeps its separators and stays unmatched.
 var homoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
 	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
 	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
@@ -227,8 +233,9 @@ func fieldNameTokens(name string, acronym bool) []string {
 }
 
 // maxSensitiveTokenLen bounds the concatenation window in
-// IsSensitiveName ("privatekey" / "creditcard" / "cardnumber").
-const maxSensitiveTokenLen = 10
+// IsSensitiveName (the longest sensitive token,
+// "authorization").
+const maxSensitiveTokenLen = 13
 
 // tokenForms returns the spellings a token is checked under:
 // as-is, with a trailing digit suffix stripped ("password1"),
@@ -654,42 +661,82 @@ func (c *declaredChecker) declared(pair FieldPair) bool {
 // programmatically terminates instead of recursing forever.
 func ResponseFieldPairs(body any) []FieldPair {
 	pairs := []FieldPair{}
-	responseFieldPairsEach(body, func(pair FieldPair) {
+	responseFieldPairsEach(body, func(pair FieldPair, _ string) {
 		pairs = append(pairs, pair)
 	})
 	return pairs
 }
 
+// redactFieldComponent renders one JSON key safe to store on
+// a finding. A dynamic key is data, not a field name — a map
+// keyed by session token, email or SSN would otherwise print
+// the secret verbatim in the field path. Token- and
+// email-shaped keys fold to "{redacted}", ID- and SSN-shaped
+// keys to "{id}"; ordinary field names pass through.
+func redactFieldComponent(name string) string {
+	if isIDSegment(name) || isSSNSegment(name) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(name)
+}
+
+// isSSNSegment reports the 3-2-4 digit SSN shape.
+func isSSNSegment(segment string) bool {
+	if len(segment) != 11 || segment[3] != '-' || segment[6] != '-' {
+		return false
+	}
+	for i := 0; i < len(segment); i++ {
+		if i == 3 || i == 6 {
+			continue
+		}
+		if segment[i] < '0' || segment[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // responseFieldPairsEach streams ResponseFieldPairs without
 // materialising the slice, so the scan can deduplicate per
-// exchange as it goes.
-func responseFieldPairsEach(body any, fn func(FieldPair)) {
-	var walk func(node any, path string, depth int)
-	walk = func(node any, path string, depth int) {
+// exchange as it goes. The second argument is the display
+// field path: the raw path with every key passed through
+// redactFieldComponent, so findings never carry a dynamic
+// key's secret value. Matching always uses the raw pair.
+func responseFieldPairsEach(body any, fn func(FieldPair, string)) {
+	var walk func(node any, path, display string, depth int)
+	walk = func(node any, path, display string, depth int) {
 		if depth > maxResponseDepth {
 			return
 		}
 		switch v := node.(type) {
 		case *jsonx.Object:
 			for _, name := range v.Keys {
-				fn(FieldPair{path, name})
 				child := name
 				if path != "" {
 					child = path + "." + name
 				}
-				walk(v.Values[name], child, depth+1)
+				childDisplay := redactFieldComponent(name)
+				if display != "" {
+					childDisplay = display + "." + childDisplay
+				}
+				fn(FieldPair{path, name}, childDisplay)
+				walk(v.Values[name], child, childDisplay, depth+1)
 			}
 		case []any:
 			child := "[*]"
 			if path != "" {
 				child = path + "[*]"
 			}
+			childDisplay := "[*]"
+			if display != "" {
+				childDisplay = display + "[*]"
+			}
 			for _, item := range v {
-				walk(item, child, depth+1)
+				walk(item, child, childDisplay, depth+1)
 			}
 		}
 	}
-	walk(body, "", 0)
+	walk(body, "", "", 0)
 }
 
 // ExposureReport is the outcome of scanning a set of exchanges.
@@ -910,26 +957,33 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 		}
 
 		// One occurrence per exchange per field, however
-		// many array elements repeat it.
-		seen := make(map[FieldPair]bool)
-		responseFieldPairsEach(body, func(pair FieldPair) {
-			if seen[pair] {
-				return
-			}
-			seen[pair] = true
-			fieldPath := pair.Name
-			if pair.Path != "" {
-				fieldPath = pair.Path + "." + pair.Name
+		// many array elements repeat it — and however many
+		// distinct dynamic keys fold to the same display
+		// path. The declared flag is part of the dedup key
+		// so a folded pair cannot hide an undeclared twin.
+		seen := make(map[[3]string]bool)
+		responseFieldPairsEach(body, func(pair FieldPair, fieldPath string) {
+			addOnce := func(kind string, declaredFlag *bool) {
+				flag := "unknown"
+				if declaredFlag != nil {
+					flag = strconv.FormatBool(*declaredFlag)
+				}
+				key := [3]string{fieldPath, kind, flag}
+				if seen[key] {
+					return
+				}
+				seen[key] = true
+				addFinding(dedup, exchange, opLabel, fieldPath, kind, declaredFlag)
 			}
 			if declared != nil && !declared.declared(pair) {
-				addFinding(dedup, exchange, opLabel, fieldPath, "undeclared_field", boolPtr(false))
+				addOnce("undeclared_field", boolPtr(false))
 			}
 			if IsSensitiveName(pair.Name) {
 				var declaredFlag *bool
 				if declared != nil {
 					declaredFlag = boolPtr(declared.declared(pair))
 				}
-				addFinding(dedup, exchange, opLabel, fieldPath, "sensitive_field", declaredFlag)
+				addOnce("sensitive_field", declaredFlag)
 			}
 		})
 	}

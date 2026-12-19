@@ -131,7 +131,108 @@ func ParseIdentities(data any) ([]models.Identity, error) {
 		}
 		identities = append(identities, id)
 	}
+	if err := checkDistinctCredentials(identities); err != nil {
+		return nil, err
+	}
 	return identities, nil
+}
+
+// checkDistinctCredentials refuses identities that are
+// one principal wearing two labels (2026-12-19): a
+// cross-identity replay between them reaches the
+// owner's own data, which the oracle would read as a
+// confirmed BOLA. Two shapes are refused: sharing a
+// principal credential (Authorization /
+// Proxy-Authorization / Cookie header value), and one
+// identity's whole auth material being contained in
+// another's (identical sets included). Sharing a
+// non-principal header or cookie while the principal
+// credential differs — one app API key, two sessions —
+// stays allowed. Error text names labels only, never
+// credential values.
+func checkDistinctCredentials(ids []models.Identity) error {
+	principalOwner := make(map[string]string)
+	// pairOwners maps a canonical credential pair to the
+	// identities carrying it, for the containment check.
+	// Recording is capped per pair: a pair carried by
+	// very many identities is a shared app key, not a
+	// principal, and the cap keeps a crafted file from
+	// making the pairwise counting quadratic.
+	const maxPairOwners = 128
+	pairOwners := make(map[string][]int)
+	pairCounts := make([]int, len(ids))
+	for j, id := range ids {
+		pairs := canonicalCredentialPairs(id)
+		pairCounts[j] = len(pairs)
+		shared := make(map[int]int)
+		for _, p := range pairs {
+			if name, ok := principalPair(p); ok {
+				if owner, dup := principalOwner[p]; dup {
+					return configError(
+						"Identities '%s' and '%s' share the same %s credential; cross-identity testing between them would test one account against itself — provision distinct accounts.",
+						owner, id.Label, name)
+				}
+				principalOwner[p] = id.Label
+			}
+			for _, i := range pairOwners[p] {
+				shared[i]++
+				if shared[i] == pairCounts[j] || shared[i] == pairCounts[i] {
+					return configError(
+						"Identities '%s' and '%s' carry the same auth material (one identity's credentials are contained in the other's); cross-identity testing between them would test one account against itself — provision distinct accounts.",
+						ids[i].Label, id.Label)
+				}
+			}
+		}
+		for _, p := range pairs {
+			if len(pairOwners[p]) < maxPairOwners {
+				pairOwners[p] = append(pairOwners[p], j)
+			}
+		}
+	}
+	return nil
+}
+
+// canonicalCredentialPairs renders an identity's auth
+// material as comparable strings: header names folded
+// to lower case (HTTP field names are
+// case-insensitive), header values whitespace-collapsed
+// with the auth scheme folded (schemes are
+// case-insensitive, tokens are not), cookie names
+// exact (cookie names are case-sensitive).
+func canonicalCredentialPairs(id models.Identity) []string {
+	pairs := make([]string, 0, len(id.AuthHeaders)+len(id.Cookies))
+	for name, value := range id.AuthHeaders {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		v := strings.Join(strings.Fields(value), " ")
+		if lower == "authorization" || lower == "proxy-authorization" {
+			if scheme, rest, ok := strings.Cut(v, " "); ok {
+				v = strings.ToLower(scheme) + " " + rest
+			}
+		}
+		pairs = append(pairs, "h\x00"+lower+"\x00"+v)
+	}
+	for name, value := range id.Cookies {
+		pairs = append(pairs, "c\x00"+strings.TrimSpace(name)+"\x00"+strings.TrimSpace(value))
+	}
+	return pairs
+}
+
+// principalPair reports whether a canonical pair is a
+// principal-bearing header, returning its display name.
+func principalPair(p string) (string, bool) {
+	parts := strings.SplitN(p, "\x00", 3)
+	if len(parts) != 3 || parts[0] != "h" {
+		return "", false
+	}
+	switch parts[1] {
+	case "authorization":
+		return "Authorization", true
+	case "proxy-authorization":
+		return "Proxy-Authorization", true
+	case "cookie":
+		return "Cookie", true
+	}
+	return "", false
 }
 
 func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identity, error) {
@@ -149,15 +250,29 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 		return models.Identity{}, configError("%s has a missing or empty 'label'.", where)
 	}
 	for _, r := range label {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		// Combining marks (NFD spellings, variation
+		// selectors), non-ASCII spaces and fullwidth
+		// forms render identically to another label
+		// while comparing unequal byte-wise — the same
+		// report-versus-reality gap as controls/format
+		// characters, so they are refused the same way.
+		// Precomposed unicode labels stay allowed.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) ||
+			(r != ' ' && unicode.Is(unicode.Zs, r)) ||
+			(r >= '\uff01' && r <= '\uff5e') {
 			return models.Identity{}, configError(
-				"%s label contains control or format characters; refusing a label that would look different in reports than it acts.", where)
+				"%s label contains control, format or visually ambiguous characters; refusing a label that would look different in reports than it acts.", where)
 		}
 	}
-	if seenLabels[strings.ToLower(label)] {
+	// Whitespace runs collapse for duplicate detection:
+	// "alice bob" and "alice  bob" are one label in a
+	// report, so they cannot be two identities.
+	labelKey := strings.ToLower(strings.Join(strings.Fields(label), " "))
+	if seenLabels[labelKey] {
 		return models.Identity{}, configError("Duplicate identity label '%s' in %s.", label, where)
 	}
-	seenLabels[strings.ToLower(label)] = true
+	seenLabels[labelKey] = true
 
 	role, err := parseRole(m, where, label)
 	if err != nil {
@@ -204,9 +319,12 @@ func parseRole(m map[any]any, where, label string) (string, error) {
 	}
 	role := strings.ToLower(strings.TrimSpace(s))
 	if !models.ValidRole(role) {
+		// The rejected value is not echoed: a token
+		// pasted into the role slot must not land in
+		// error output or logs.
 		return "", configError(
-			"Identity '%s' has unknown role %q in %s; want admin, user or anonymous (or omit 'role').",
-			label, s, where)
+			"Identity '%s' has unknown role in %s; want admin, user or anonymous (or omit 'role').",
+			label, where)
 	}
 	return role, nil
 }
@@ -220,17 +338,55 @@ func parseRole(m map[any]any, where, label string) (string, error) {
 // operator's --admin/--as designation trusted as
 // before. Callers run this before any traffic.
 func CheckFunctionRoles(admin, low models.Identity) error {
-	if admin.Role != "" && admin.Role != models.RoleAdmin {
+	// Do not trust that callers built identities
+	// through the loader: normalise declared roles the
+	// same way parseRole does, refuse unknown declared
+	// roles on either side (a low identity declared
+	// "ADMIN", " admin " or an unrecognised word must
+	// not slip past), and refuse the same identity on
+	// both sides. Labels are folded before echoing so a
+	// hostile label cannot forge log lines; role values
+	// are never echoed.
+	adminRole := strings.ToLower(strings.TrimSpace(admin.Role))
+	lowRole := strings.ToLower(strings.TrimSpace(low.Role))
+	if adminRole != "" && !models.ValidRole(adminRole) {
 		return configError(
-			"admin identity '%s' is declared role %q, not \"admin\"; refusing before traffic (fix the role tag or pick the admin identity)",
-			admin.Label, admin.Role)
+			"admin identity '%s' has an unknown declared role; refusing before traffic (fix the role tag or pick the admin identity)",
+			safeLabel(admin.Label))
 	}
-	if low.Role == models.RoleAdmin {
+	if lowRole != "" && !models.ValidRole(lowRole) {
+		return configError(
+			"low-privilege identity '%s' has an unknown declared role; refusing before traffic (fix the role tag or pick a non-admin identity)",
+			safeLabel(low.Label))
+	}
+	if a, l := strings.TrimSpace(admin.Label), strings.TrimSpace(low.Label); a != "" && strings.EqualFold(a, l) {
+		return configError(
+			"admin and low-privilege identities are the same identity '%s'; a function-level check of an account against itself proves nothing, refusing before traffic",
+			safeLabel(admin.Label))
+	}
+	if adminRole != "" && adminRole != models.RoleAdmin {
+		return configError(
+			"admin identity '%s' is declared a non-admin role, not \"admin\"; refusing before traffic (fix the role tag or pick the admin identity)",
+			safeLabel(admin.Label))
+	}
+	if lowRole == models.RoleAdmin {
 		return configError(
 			"low-privilege identity '%s' is declared role \"admin\"; a function-level check against an admin proves nothing, refusing before traffic (fix the role tag or pick a non-admin identity)",
-			low.Label)
+			safeLabel(low.Label))
 	}
 	return nil
+}
+
+// safeLabel folds control/format characters to spaces
+// so an unvalidated label cannot forge log lines or
+// terminal escapes when echoed in an error.
+func safeLabel(label string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(label))
 }
 
 // parseStrMap coerces a YAML mapping to map[string]string; absent
@@ -360,8 +516,11 @@ func (w *nodeWalker) walk(n *yaml.Node, depth int) (any, error) {
 				return nil, err
 			}
 			if _, dup := m[k]; dup {
+				// The key is not echoed: a credential
+				// pasted into key position must not land
+				// in error output or logs.
 				return nil, fmt.Errorf(
-					"duplicate YAML key %q; refusing to silently keep only the last value", k)
+					"duplicate YAML key; refusing to silently keep only the last value")
 			}
 			m[k] = v
 		}
@@ -403,8 +562,18 @@ func checkTypoFields(m map[any]any, where string) error {
 		}
 		lower := strings.ToLower(ks)
 		for _, k := range known {
-			if lower == k {
+			if ks == k {
 				goto next
+			}
+			if lower == k {
+				// A case variant ('Role:') is not read
+				// by the loader, so treating it as known
+				// would silently drop the declaration —
+				// for role that fails open. Refuse it
+				// and name the exact field instead.
+				return configError(
+					"%s contains field %q; field names are case-sensitive — use '%s'.",
+					where, ks, k)
 			}
 		}
 		for _, k := range known {
@@ -412,8 +581,11 @@ func checkTypoFields(m map[any]any, where string) error {
 				editDistance(strings.ReplaceAll(lower, "-", "_"), k) <= 1 ||
 				strings.TrimSuffix(lower, "s") == k ||
 				lower == k+"s" {
+				// %q, not '%s': a field name carrying
+				// terminal escapes must come back
+				// escaped, never raw.
 				return configError(
-					"%s contains field '%s', which looks like a misspelling of '%s'; refusing to silently ignore it.",
+					"%s contains field %q, which looks like a misspelling of '%s'; refusing to silently ignore it.",
 					where, ks, k)
 			}
 		}

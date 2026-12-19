@@ -62,8 +62,12 @@
 package corspreflight
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -108,22 +112,32 @@ type Entry struct {
 // template, identity labels, hit count and statuses —
 // an origin parameter value is never interpolated.
 func (e Entry) Detail() string {
+	// Hand-built entries get the same scrubbing Analyze
+	// applies: a secret-shaped method/identity or a
+	// query/userinfo-carrying endpoint never prints.
+	method := displayMethod(e.Method)
+	endpoint := displayEndpoint(e.Endpoint)
+	identities := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		identities = append(identities, displayLabel(id))
+	}
+	joined := strings.Join(identities, ", ")
 	switch e.Verdict {
 	case VerdictPreflightServedMultiIdentity:
 		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to multiple identities (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: headers are not judged by this module, so Access-Control-Allow-Origin/-Credentials are judged by header-policy, not here, and this may be a deliberate public CORS policy; confirm live with an Origin header before calling it exposure",
-			e.Method, e.Endpoint, strings.Join(e.Identities, ", "), e.Hits, joinStatuses(e.Statuses))
+			method, endpoint, joined, e.Hits, joinStatuses(e.Statuses))
 	case VerdictPreflightServed:
 		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to a single identity (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: headers are not judged by this module, so which origins are allowed cannot be told from the recording",
-			e.Method, e.Endpoint, strings.Join(e.Identities, ", "), e.Hits, joinStatuses(e.Statuses))
+			method, endpoint, joined, e.Hits, joinStatuses(e.Statuses))
 	case VerdictOriginParamReflected:
 		return fmt.Sprintf("%s %s: an origin parameter value from the query/body (value not recorded) appears verbatim in the response body (%d hit(s), identities %s, statuses %s) — body echo only: headers are not judged by this module, so this does not prove reflection in Access-Control-Allow-Origin; check the live response headers",
-			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+			method, endpoint, e.Hits, joined, joinStatuses(e.Statuses))
 	case VerdictPreflightRefused:
 		return fmt.Sprintf("%s %s: every recorded OPTIONS exchange was refused 4xx (%d hit(s), identities %s, statuses %s) — consistent with no CORS preflight handling on this route, though the unrecorded headers are what would prove it",
-			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+			method, endpoint, e.Hits, joined, joinStatuses(e.Statuses))
 	default:
 		return fmt.Sprintf("%s %s: preflight shape (%d hit(s), identities %s, statuses %s) could not be judged from the recording",
-			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+			method, endpoint, e.Hits, joined, joinStatuses(e.Statuses))
 	}
 }
 
@@ -146,6 +160,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		reflected  bool // origin-reflection group, not preflight
 		identities map[string]bool
 		servedTo   map[string]bool // identities answered 2xx (preflight groups)
+		servedHits int             // 2xx answers, labelled or not
 		statuses   map[int]bool
 	}
 	groups := map[string]*groupAgg{}
@@ -171,8 +186,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
-		if ex.Status >= 200 && ex.Status < 300 && label != "" {
-			agg.servedTo[label] = true
+		if ex.Status >= 200 && ex.Status < 300 {
+			agg.servedHits++
+			if label != "" {
+				agg.servedTo[label] = true
+			}
 		}
 	}
 
@@ -181,18 +199,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if err != nil {
 			continue
 		}
-		// Method token characters only: whitespace and
-		// punctuation drop (no detail injection), but
-		// digits survive so OPTIONS2 stays OPTIONS2 and
-		// never poses as a preflight.
-		method := strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
-				r >= '0' && r <= '9' || r == '-' {
-				return r
+		if port := parsed.Port(); port != "" {
+			if n, err := strconv.Atoi(port); err != nil || n > 65535 {
+				continue // malformed recording
 			}
-			return -1
-		}, ex.Method)
-		method = strings.ToUpper(method)
+		}
+		method := normalizeMethod(ex.Method)
 		if method == "" {
 			continue
 		}
@@ -215,7 +227,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entry.Verdict = VerdictOriginParamReflected
 		case len(agg.servedTo) >= 2:
 			entry.Verdict = VerdictPreflightServedMultiIdentity
-		case len(agg.servedTo) == 1:
+		case agg.servedHits > 0:
+			// Served to one labelled identity, or only
+			// to unlabelled exchanges: still served,
+			// never silently dropped.
 			entry.Verdict = VerdictPreflightServed
 		case only4xx(entry.Statuses):
 			entry.Verdict = VerdictPreflightRefused
@@ -277,13 +292,20 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 	}
 	body := strings.NewReplacer(`\/`, "/", "&amp;", "&").Replace(ex.ResponseBody)
 	body = decodeUnicodeEscapes(body)
+	body = decodeNumericEntities(body)
+	lowerBody := strings.ToLower(body)
 	for _, value := range originValues(parsed, ex.RequestBody) {
 		value = strings.TrimSpace(value)
 		if !meaningfulOrigin(value) {
 			continue
 		}
-		if reflectedWithBoundary(body, value) {
-			return true
+		// The same origin echoed with a trailing slash
+		// dropped, host case folded, or percent-encoded
+		// for transport is still the value reflected.
+		for _, variant := range reflectionVariants(value) {
+			if reflectedWithBoundary(lowerBody, strings.ToLower(variant)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -305,14 +327,15 @@ func originValues(parsed *url.URL, requestBody string) []string {
 			}
 		}
 	}
-	trimmed := strings.TrimSpace(requestBody)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(requestBody), "\ufeff"))
 	if trimmed == "" {
 		return values
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		var decoded any
-		if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil {
-			collectJSONOriginValues(decoded, "", 64, &values)
+		// Token-stream walk, not Unmarshal: duplicate
+		// keys keep every value instead of last-wins.
+		if collectJSONStreamOriginValues(trimmed, &values) {
 			return values
 		}
 	}
@@ -333,7 +356,11 @@ func collectJSONOriginValues(value any, key string, depth int, values *[]string)
 	switch v := value.(type) {
 	case map[string]any:
 		for name, item := range v {
-			collectJSONOriginValues(item, name, depth-1, values)
+			if isOriginParam(key) && isOriginValueKey(name) {
+				collectJSONOriginValues(item, "origin", depth-1, values)
+			} else {
+				collectJSONOriginValues(item, name, depth-1, values)
+			}
 		}
 	case []any:
 		for _, item := range v {
@@ -355,7 +382,7 @@ func collectJSONOriginValues(value any, key string, depth int, values *[]string)
 // lowercased and a trailing slash is dropped.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	for _, seg := range strings.Split(strings.ReplaceAll(parsed.Path, "\\", "/"), "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -371,12 +398,18 @@ func endpointTemplate(parsed *url.URL) string {
 		if seg == "" {
 			continue
 		}
-		seg = strings.ToLower(seg)
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+		seg = strings.ToLower(foldLookalikes(seg))
+		switch {
+		case len([]rune(seg)) > 128:
+			segments = append(segments, "{redacted}")
+		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg) || shortIDSegment(seg) ||
-			strings.ContainsAny(seg, ":.") {
+			strings.ContainsAny(seg, ":."):
 			segments = append(segments, "{id}")
-		} else {
+		case strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") &&
+			containsSecretShape(seg[1:len(seg)-1]):
+			segments = append(segments, "{id}")
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
@@ -392,7 +425,33 @@ func endpointTemplate(parsed *url.URL) string {
 // scheme's default port (only that scheme's), including
 // bracketed IPv6 spellings.
 func normaliseHost(scheme, host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.ToLower(foldLookalikes(strings.TrimSpace(host)))
+	hostname, port := host, ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		hostname, port = h, p
+	} else {
+		hostname = strings.Trim(host, "[]")
+	}
+	hostname = strings.TrimSuffix(hostname, ".")
+	if ip := net.ParseIP(hostname); ip != nil {
+		if ip.IsLoopback() {
+			hostname = "localhost"
+		} else {
+			hostname = ip.String()
+		}
+	} else {
+		labels := strings.Split(hostname, ".")
+		for i, label := range labels {
+			if len(label) > 63 || containsSecretShape(label) ||
+				models.IsTokenPathSegment(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		hostname = strings.Join(labels, ".")
+	}
+	// Leading-zero ports canonicalise before the
+	// default-port drop (:0443 is :443).
+	port = strings.TrimLeft(port, "0")
 	defaultPort := ""
 	switch strings.ToLower(scheme) {
 	case "http", "ws":
@@ -400,15 +459,16 @@ func normaliseHost(scheme, host string) string {
 	case "https", "wss":
 		defaultPort = "443"
 	}
-	if defaultPort != "" {
-		if strings.HasSuffix(host, "]:"+defaultPort) {
-			host = host[:len(host)-len(defaultPort)-1]
-		} else if i := strings.LastIndex(host, ":"); i >= 0 &&
-			!strings.Contains(host[i:], "]") && host[i+1:] == defaultPort {
-			host = host[:i]
+	if port == "" || port == defaultPort {
+		if strings.Contains(hostname, ":") {
+			return "[" + hostname + "]"
 		}
+		return hostname
 	}
-	return strings.TrimSuffix(host, ".")
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]:" + port
+	}
+	return hostname + ":" + port
 }
 
 func shortIDSegment(seg string) bool {
@@ -431,14 +491,40 @@ func shortIDSegment(seg string) bool {
 }
 
 func isOriginParam(name string) bool {
-	norm := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			return r
+	// Bracket carriers (data[origin], origin[]) judge
+	// by the bracketed name as well as the whole name.
+	candidates := []string{name}
+	for {
+		i := strings.Index(name, "[")
+		j := strings.Index(name, "]")
+		if i < 0 || j <= i {
+			break
 		}
-		return -1
-	}, strings.ToLower(strings.TrimSpace(name)))
-	switch norm {
-	case "origin", "originurl", "corsorigin", "allowedorigin":
+		candidates = append(candidates, name[i+1:j])
+		name = name[j+1:]
+	}
+	for _, cand := range candidates {
+		norm := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				return r
+			}
+			return -1
+		}, strings.ToLower(foldLookalikes(strings.TrimSpace(cand))))
+		switch norm {
+		case "origin", "origins", "originurl", "corsorigin",
+			"corsorigins", "allowedorigin", "allowedorigins",
+			"accesscontrolalloworigin", "httporigin", "xorigin":
+			return true
+		}
+	}
+	return false
+}
+
+// isOriginValueKey: keys carrying the URL inside an
+// origin object ({"origin":{"url": ...}}).
+func isOriginValueKey(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "url", "href", "value", "origin":
 		return true
 	}
 	return false
@@ -456,8 +542,18 @@ func meaningfulOrigin(value string) bool {
 		if j := strings.IndexAny(host, "/?#"); j >= 0 {
 			host = host[:j]
 		}
-		return host == "localhost" || strings.Contains(host, ".") ||
-			strings.HasPrefix(host, "[")
+		if at := strings.LastIndex(host, "@"); at >= 0 {
+			host = host[at+1:]
+		}
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		return strings.EqualFold(host, "localhost") ||
+			strings.Contains(host, ".") || strings.HasPrefix(host, "[")
+	}
+	if strings.EqualFold(value, "localhost") ||
+		strings.HasPrefix(strings.ToLower(value), "localhost:") {
+		return true
 	}
 	return strings.Contains(value, ".") && !strings.ContainsAny(value, " \t")
 }
@@ -519,24 +615,55 @@ func decodeUnicodeEscapes(body string) string {
 	})
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters drop, first field wins, so a
-// padded spelling aggregates with the clean one and can
-// never inject a detail line.
+// normalizeLabel folds identity spellings: case,
+// fullwidth/homoglyph lookalikes and format characters
+// aggregate with the clean spelling; secret-shaped and
+// email labels render as a distinct hashed placeholder
+// so they never print and never merge with each other.
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	return displayLabel(fields[0])
+}
+
+// displayLabel is normalizeLabel's rendering half, also
+// applied to hand-built entries in Detail.
+func displayLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, foldLookalikes(label))
+	if fields := strings.Fields(label); len(fields) > 0 {
+		label = fields[0]
+	} else {
+		return ""
+	}
+	label = strings.ToLower(label)
+	if containsSecretShape(label) || isEmailShaped(label) {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		sum := sha256.Sum256([]byte(label))
+		return string(runes[:96]) + "~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".")
 }
 
 // decodePercentHost percent-decodes plain host
@@ -576,4 +703,251 @@ func decodePercentHost(raw string) string {
 		return raw
 	}
 	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+}
+
+// --- 2026-12-19 hardening helpers ---
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/
+// Greek lookalike letters to the Latin letter they
+// imitate and drops format/bidi characters, so a
+// spelling variant aggregates with the plain form and
+// cannot spoof a report line.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case isFormatRune(r):
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+func isFormatRune(r rune) bool {
+	switch {
+	case r == 0x00ad || r == 0x034f || r == 0x061c ||
+		r == 0x115f || r == 0x1160 || r == 0x17b4 || r == 0x17b5 ||
+		r == 0x180e || r == 0xfeff || r == 0xffa0:
+		return true
+	case r >= 0x200b && r <= 0x200f,
+		r >= 0x202a && r <= 0x202e,
+		r >= 0x2060 && r <= 0x2064,
+		r >= 0x2066 && r <= 0x206f,
+		r >= 0xfe00 && r <= 0xfe0f,
+		r >= 0xe0020 && r <= 0xe007f,
+		r >= 0xe0100 && r <= 0xe01ef:
+		return true
+	}
+	return false
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'α': 'a', 'κ': 'k', 'ι': 'i', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
+	'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+}
+
+var credentialPrefixes = []string{
+	"sk-live-", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_", "ghs_",
+	"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
+	"akia", "asia", "aiza", "bearer ", "basic ",
+}
+
+// containsSecretShape: credential prefixes count as
+// substrings anywhere; each separator-delimited field
+// is also judged token-shaped.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(foldLookalikes(s))
+	for _, prefix := range credentialPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(lower, func(r rune) bool {
+		return strings.ContainsRune(" \t/\\:|,;@{}()[]<>\"'", r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeMethod folds lookalike spellings of a method
+// (fullwidth/homoglyph OPTIONS is OPTIONS), keeps token
+// characters only (digits survive, so OPTIONS2 never
+// poses as a preflight) and redacts secret-shaped or
+// unbounded methods.
+func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' {
+			return r
+		}
+		return -1
+	}, foldLookalikes(method))
+	cleaned = strings.ToUpper(cleaned)
+	if len(cleaned) > 32 {
+		return "{redacted}"
+	}
+	return cleaned
+}
+
+func displayMethod(method string) string {
+	if m := normalizeMethod(method); m != "" {
+		return m
+	}
+	return "{redacted}"
+}
+
+// displayEndpoint scrubs a hand-built endpoint for
+// Detail: query, fragment and userinfo drop, token
+// segments and hosts fold. Analyze-built endpoints pass
+// through unchanged.
+func displayEndpoint(endpoint string) string {
+	parsed, err := url.Parse(decodePercentHost(
+		strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, endpoint)))
+	if err != nil || (parsed.Host == "" && parsed.Path == "") {
+		if containsSecretShape(endpoint) {
+			return "{redacted}"
+		}
+		return foldLookalikes(endpoint)
+	}
+	return endpointTemplate(parsed)
+}
+
+// reflectionVariants: the value as sent, without a
+// trailing slash, and percent-encoded for transport
+// (upper- and lower-case hex).
+func reflectionVariants(value string) []string {
+	variants := []string{value}
+	if trimmed := strings.TrimRight(value, "/"); trimmed != value && trimmed != "" {
+		variants = append(variants, trimmed)
+	}
+	for _, base := range append([]string{}, variants...) {
+		variants = append(variants,
+			percentEncodeOrigin(base, true),
+			percentEncodeOrigin(base, false))
+	}
+	return variants
+}
+
+func percentEncodeOrigin(value string, upper bool) string {
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if strings.ContainsRune(":/?&#=+", rune(c)) {
+			if upper {
+				fmt.Fprintf(&b, "%%%02X", c)
+			} else {
+				fmt.Fprintf(&b, "%%%02x", c)
+			}
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+var numericEntityRe = regexp.MustCompile(`&#(x[0-9a-fA-F]+|\d+);`)
+
+// decodeNumericEntities decodes &#47; / &#x2f; style
+// entities for ASCII so an entity-escaped reflection
+// still counts.
+func decodeNumericEntities(body string) string {
+	if !strings.Contains(body, "&#") {
+		return body
+	}
+	return numericEntityRe.ReplaceAllStringFunc(body, func(m string) string {
+		inner := m[2 : len(m)-1]
+		var n uint64
+		var err error
+		if strings.HasPrefix(inner, "x") {
+			n, err = strconv.ParseUint(inner[1:], 16, 32)
+		} else {
+			n, err = strconv.ParseUint(inner, 10, 32)
+		}
+		if err != nil || n >= 0x80 {
+			return m
+		}
+		return string(rune(n))
+	})
+}
+
+// collectJSONStreamOriginValues walks a JSON document
+// with the token decoder so duplicate keys keep every
+// value. Returns false when the body is not one whole
+// JSON document (caller falls back to form parsing).
+func collectJSONStreamOriginValues(body string, values *[]string) bool {
+	dec := json.NewDecoder(strings.NewReader(body))
+	if !walkJSONValue(dec, "", 64, values) {
+		return false
+	}
+	// Exactly one document: only whitespace may follow.
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return true
+}
+
+func walkJSONValue(dec *json.Decoder, key string, depth int, values *[]string) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			for dec.More() {
+				nameTok, err := dec.Token()
+				if err != nil {
+					return false
+				}
+				name, _ := nameTok.(string)
+				childKey := name
+				if isOriginParam(key) && isOriginValueKey(name) {
+					childKey = "origin"
+				}
+				if !walkJSONValue(dec, childKey, depth-1, values) {
+					return false
+				}
+			}
+			_, err := dec.Token() // closing }
+			return err == nil
+		case '[':
+			for dec.More() {
+				if !walkJSONValue(dec, key, depth-1, values) {
+					return false
+				}
+			}
+			_, err := dec.Token() // closing ]
+			return err == nil
+		}
+		return false
+	case string:
+		if depth > 0 && isOriginParam(key) {
+			*values = append(*values, t)
+		}
+		return true
+	default: // number, bool, nil
+		return true
+	}
 }

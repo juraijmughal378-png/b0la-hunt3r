@@ -189,13 +189,14 @@ func TestCoverageMultipleCallbackParams(t *testing.T) {
 		!reflect.DeepEqual(entries[0].Params, []string{"callback", "jsonp"}) {
 		t.Fatalf("entries = %+v", entries)
 	}
-	// A repeated parameter keeps its first value for the
-	// reflection check.
+	// A repeated parameter judges every value for the
+	// reflection check: last-wins frameworks reflect the
+	// second (hardening 2026-12-19; was first-value-only).
 	entries = Analyze([]models.Exchange{
 		exchange("https://app.example.test/api/widgets?callback=first&callback=second",
 			"text/plain", `second({"ok":true})`),
 	})
-	if len(entries) != 0 {
+	if len(entries) != 1 || entries[0].Verdict != VerdictCallbackReflected {
 		t.Fatalf("second-value reflection entries = %+v", entries)
 	}
 }
@@ -231,7 +232,9 @@ func TestCoverageTemplateShapes(t *testing.T) {
 		exchange("https://app.example.test/items/fedcba9876543210fedcba98?callback=cb1",
 			"application/javascript", `cb1({})`),
 	})
-	if len(entries) != 2 {
+	// 3 since 2026-12-19: /users is a sensitive plural
+	// route, so the sensitive verdict co-fires.
+	if len(entries) != 3 {
 		t.Fatalf("entries = %+v", entries)
 	}
 	for _, e := range entries {
@@ -325,7 +328,7 @@ func TestCoverageVerdictPrecedenceAndNoShape(t *testing.T) {
 	for path, sensitive := range map[string]bool{
 		"/api/me": true, "/api/ME": true, "/api/foo-me": false,
 		"/api/me-foo": false, "/api/ACCOUNT": true,
-		"/api/my_account": true, "/api/accounts": false,
+		"/api/my_account": true, "/api/accounts": true, // plural sensitive since 2026-12-19
 		"/api/user2": false,
 	} {
 		entries = Analyze([]models.Exchange{
