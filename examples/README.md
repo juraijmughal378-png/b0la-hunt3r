@@ -84,21 +84,34 @@ alice's thing 42 content).
   alice and bob, answered introspection, one quiet
   mutation; gql-paths renders the multi-path probe plan.
 - `bench-manifest-sample.json` — the `bench-manifest`
-  subcommand: sealed-shape Week 6 case manifest
-  (sample labels only, no result claimed).
+  subcommand: sealed-shape Week 6 case manifest,
+  6 sample cases mirroring the live-lab shapes
+  (read/write/function-level vulnerable; delete,
+  shared-data and dashboard defended — sample labels
+  only, no result claimed).
 - `bench-verdicts-sample.json` — illustrative arm
   verdicts for `bench-manifest ... arm=<file>`
   scoring shape only; not a benchmark result.
 - `authz-matrix-graphql-plan.json` — GraphQL matrix
-  plan shape: document/node read checks plus a
-  delete-mutation write check (`read_method: POST`
-  query snapshot; plan-lint refuses mutations in read
-  legs). IDs are illustrative global IDs.
+  plan shape: document/node/nodes-bulk/alias read
+  checks plus second-identifier update (with owner
+  restore) and delete-mutation write checks
+  (`read_method: POST` query snapshot; plan-lint
+  refuses mutations/batch in read legs). IDs are the
+  controlled lab's global IDs — run it against
+  `gql-live --serve --mode partial --port 4000`
+  (document/nodes NOT_CONFIRMED, node/alias CONFIRMED,
+  delete candidate; verified 2026-12-20).
 - `autorize-verdicts-sample.csv` — the
   `autorize-import` subcommand: Autorize-style verdicts
   (Bypassed! / Is Enforced???) normalised to
   bench-manifest labels; indeterminate stays
   indeterminate. Sample only; Autorize not run.
+- `autorize-ground-truth-sample.json` — sealed-label
+  shape for `autorize-import --truth`: scores the sample
+  verdicts as TP 1 / FP 1 (shared-data) / uncertain 1
+  (delete) / missing 1 (soft-200). Sample labels only;
+  scoring them proves nothing about any tool.
 - `websocket-sample-export.json` — the `websocket`
   subcommand: token in a wss URL served to two identities,
   one plaintext ws endpoint.

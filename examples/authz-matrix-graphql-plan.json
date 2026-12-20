@@ -15,6 +15,33 @@
       "read_body": "{\"query\":\"query($id: ID!) { node(id: $id) { id body } }\",\"variables\":{\"id\":\"RG9jdW1lbnQ6MQ==\"}}"
     },
     {
+      "name": "graphql nodes bulk read",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:4000/graphql",
+      "read_method": "POST",
+      "read_body": "{\"query\": \"query($ids: [ID!]!) { nodes(ids: $ids) { id body } }\", \"variables\": {\"ids\": [\"RG9jdW1lbnQ6Mg==\", \"RG9jdW1lbnQ6MQ==\", \"RG9jdW1lbnQ6OTk=\"]}}"
+    },
+    {
+      "name": "graphql alias node read",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:4000/graphql",
+      "read_method": "POST",
+      "read_body": "{\"query\": \"query($own: ID!, $victim: ID!) { mine: node(id: $own) { id body } theirs: node(id: $victim) { id body } }\", \"variables\": {\"own\": \"RG9jdW1lbnQ6Mg==\", \"victim\": \"RG9jdW1lbnQ6MQ==\"}}"
+    },
+    {
+      "name": "graphql update mutation (second identifier)",
+      "kind": "write",
+      "read_url": "http://127.0.0.1:4000/graphql",
+      "read_method": "POST",
+      "read_body": "{\"query\":\"query($id: ID!) { node(id: $id) { id body } }\",\"variables\":{\"id\":\"RG9jdW1lbnQ6MQ==\"}}",
+      "write_method": "POST",
+      "write_url": "http://127.0.0.1:4000/graphql",
+      "write_body": "{\"query\":\"mutation($input: UpdateDocumentInput!) { updateDocument(input: $input) { id body } }\",\"variables\":{\"input\":{\"id\":\"RG9jdW1lbnQ6MQ==\",\"ownerId\":\"bob\",\"body\":\"overwritten-by-bob\"}}}",
+      "restore_method": "POST",
+      "restore_url": "http://127.0.0.1:4000/graphql",
+      "restore_body": "{\"query\":\"mutation($input: UpdateDocumentInput!) { updateDocument(input: $input) { id body } }\",\"variables\":{\"input\":{\"id\":\"RG9jdW1lbnQ6MQ==\",\"ownerId\":\"alice\",\"body\":\"{{marker}}\"}}}"
+    },
+    {
       "name": "graphql delete mutation",
       "kind": "write",
       "read_url": "http://127.0.0.1:4000/graphql",
