@@ -592,7 +592,7 @@ ADDR_ID=<id printed by plant-canary in §15.1>
   --write-body '{"streetAddress":"pwned by bob"}' \
   --restore-method PUT \
   --restore-url http://127.0.0.1:3000/api/Addresss/$ADDR_ID \
-  --restore-body '{"streetAddress":"{{marker}}"}' \
+  --restore-body '{"country":"Labland","fullName":"Alice {{marker}}","mobileNum":3001234567,"zipCode":"12345","streetAddress":"1 {{marker}} Street","city":"Lab City","state":"Lab State"}' \
   --out-dir /tmp/tutorial-write-evidence
 echo "exit: $?"
 ```
@@ -909,12 +909,18 @@ Protocol: `docs/autorize-benchmark-protocol.md`.
 `autorize-import` (CLI 189, 2026-12-19) normalises an
 Autorize-style CSV/JSON export into the arm-label JSON
 above, indeterminate preserved, ambiguous or
-credential-carrying exports refused whole.
+credential-carrying exports refused whole. With
+`--truth examples/autorize-ground-truth-sample.json`
+(2026-12-20) it also scores verdicts against sealed
+labels — uncertain neither correct nor a false
+positive, missing never-judged, extra excluded.
 
-GraphQL live judging (2026-12-19) is proven in the
-controlled local lab — `gql-live --mode partial`
-shows the direct field defended while `node(id:)` and
-`deleteDocument` still confirm. Self-built lab: engine
+GraphQL live judging (2026-12-19, extended 2026-12-20)
+is proven in the controlled local lab —
+`gql-live --mode partial` shows document/viewer/nodes
+defended while `node(id:)`, aliased/batch node reads,
+`deleteDocument` and the second-identifier
+`updateDocument` still confirm. Self-built lab: engine
 proof, not a third-party result. Detail:
 `docs/graphql-live-lab.md`.
 
@@ -925,15 +931,16 @@ plainly so nobody over-claims from it:
 
 - **Proven live:** read BOLA on crAPI (private-value,
   §16.1, 2026-12-16), write BOLA on Juice Shop (PUT,
-  §17, 2026-12-16 and re-confirmed 2026-12-17), and
+  §17, 2026-12-16, re-confirmed 2026-12-17/18/20), and
   BFLA on Juice Shop (`GET /api/Users` as a regular
   user against the seeded-admin baseline, §19,
-  2026-12-17). GraphQL read+delete are proven in the
-  controlled local lab only (2026-12-19). **Not proven
-  on a third-party lab:** delete confirmation (Juice
-  address DELETE and crAPI community-post PUT/DELETE
-  all defended), GraphQL confirmation, and the live
-  Autorize benchmark (§21 is an offline
+  2026-12-17, re-confirmed 2026-12-20). GraphQL
+  read/write/delete judging is proven in the controlled
+  local lab only (2026-12-19/20). **Not proven on a
+  third-party lab:** delete confirmation (Juice address
+  DELETE defended 16–20 Dec, crAPI community-post
+  PUT/DELETE defended), GraphQL confirmation, and the
+  live Autorize benchmark (§21 is an offline
   reimplementation baseline).
 - **The oracle is mechanical.** It cannot know an
   object's intended audience (§16.2 shared forum post),

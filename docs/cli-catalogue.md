@@ -192,8 +192,8 @@ Usage:
   b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
   b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]
   b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]
-  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json]
-  b0la-hunt3r autorize-import [--json|--csv] <verdicts.csv|verdicts.json>
+  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]
+  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>] <verdicts.csv|verdicts.json>
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```

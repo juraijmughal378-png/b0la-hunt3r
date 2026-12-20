@@ -60,6 +60,16 @@ b0la-hunt3r verify-write \
   --out-dir ./evidence
 ```
 
+Restore must reproduce the canary object's original
+fields, not just the marker field: cleanup is verified
+hash-identical to the pre-state, so a partial restore
+(marker back, other fields altered) fails cleanup and
+blocks the second clean run. Found live 2026-12-20 on
+Juice Shop: a streetAddress-only restore left the
+object altered (cleanup FAILED, candidate only); the
+full original address body restored hash-identical
+and both runs confirmed with cleanup verified.
+
 Exit codes: `0` not confirmed, `1` reportable finding
 (confirmed twice, evidence pack in `--out-dir`), `2`
 usage/safety refusal, `3` confirmed once (candidate) or

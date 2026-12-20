@@ -33,13 +33,14 @@ decision are the remaining v1.0 blockers.
       runs, cleanup verified). Juice address read and
       DELETE were defended (NOT_CONFIRMED).
 - [ ] Live delete BOLA confirmation on a third-party
-      lab (Juice address DELETE defended 2026-12-16/17;
-      crAPI community-post PUT/DELETE as bob refused/
-      no-op 2026-12-17). Engine half closed 2026-12-19:
-      `gql-live` deleteDocument CONFIRMED twice in the
-      controlled local GraphQL lab, defended mode
-      NOT_CONFIRMED — self-built lab, not a product
-      result.
+      lab (Juice address DELETE defended 2026-12-16/17
+      and again 2026-12-20; crAPI community-post
+      PUT/DELETE as bob refused/no-op 2026-12-17).
+      Engine half closed 2026-12-19, extended
+      2026-12-20: `gql-live` deleteDocument CONFIRMED
+      twice in the controlled local GraphQL lab,
+      defended mode NOT_CONFIRMED — self-built lab,
+      not a product result.
 - [x] Live BFLA confirmation (2026-12-17,
       `labs/verification/live-proof-2026-12-17.md`):
       Juice Shop seeded admin as baseline, bob's
@@ -48,15 +49,19 @@ decision are the remaining v1.0 blockers.
       clean run, evidence pack written). Write BOLA
       re-confirmed the same day on the fresh lab DB.
 - [ ] Live GraphQL confirmation on a third-party lab.
-      Engine half closed 2026-12-19: `gql-live` (CLI
-      188) proves direct/node/viewer/delete judging
-      over HTTP in vulnerable/defended/partial modes
+      Engine half closed 2026-12-19, extended
+      2026-12-20: `gql-live` (CLI 188) proves 9 read
+      paths (document/node/viewer/nodes/alias/batch/
+      fragment/literal/connection) plus delete and
+      second-identifier update mutations over HTTP in
+      vulnerable/defended/partial modes, reviewer-
+      hardened against manufactured proof
       (`docs/graphql-live-lab.md`); `gql-paths` planning
       shipped 2026-12-18 (CLI 186).
 
 Live claims may cover exactly the confirmed proofs
 above (read, write, BFLA), labelled as local-lab
-results, plus GraphQL read+delete labelled
+results, plus GraphQL read/write/delete labelled
 "controlled local lab (self-built)". The Autorize
 benchmark may not be claimed until Autorize itself
 has run.

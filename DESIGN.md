@@ -3150,3 +3150,36 @@ pincode field; pin updated with dated comment).
 Final: 6,330 test functions, 163 fuzz targets, CLI
 189, 202 internal packages, full suite green after
 the pin fix (203 packages), Python 158 passed.
+
+Daily build 2026-12-20 (Week 3; GraphQL path matrix +
+live re-proofs + reviewer hardening): research first
+(OWASP APIT-02, GraphQL resolver-inheritance and
+alias/batch research, Autorize soft-200 FPs; Gemini
+panel review, OpenRouter key expired). Controlled
+GraphQL lab extended to 9 read paths (nodes, alias,
+batch, fragment, literal, Relay connection) + delete
++ second-identifier update mutation, directives,
+variable defaults, introspection, gql-live --serve
+demo mode, autorize-import --truth scoring reconciled
+with benchmanifest. Live: Juice write/BFLA re-CONFIRMED,
+delete defended; crAPI read re-CONFIRMED, community
+downgraded. Live-found bugs fixed: replay pack
+overwrite, client-report prose redaction.
+Independent reviewer found manufactured-proof shapes
+(variable fallback into delete, operation-type
+confusion, selection-set marker return, directive
+holes, ownerId omission) — all fixed failing-first.
+Recording-dependent test pins converted to invariant
+pins after crAPI re-seed broke them.
+Second reviewer pass (delete lab/scoring/ML/CLI):
+no high findings; synonym/negation/echo/null fixes
+landed. Third pass (replay/matrix/scrub) and fourth
+(gqllab re-review: selection fallback, mutation
+atomicity, nested validation, defined variables,
+envelope dup keys) fixed; root fragment spreads,
+inline fragments without type, unicode escapes and
+numeric-ID coercion then built. Final: 6,405 test functions, 164 fuzz
+targets, CLI 189, 202 internal packages, full suite
+203 packages PASS, Python 158 passed. Local only,
+0 contributions, push pending his word (10 merged
+pieces incl. 19 Dec evening extra).

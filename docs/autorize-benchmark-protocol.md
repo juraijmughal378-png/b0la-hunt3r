@@ -237,3 +237,19 @@ merged). Ambiguous/duplicate/credential-carrying
 exports are refused whole. This changes no protocol
 rule, threshold or scoring definition above; Autorize
 itself still has not been run.
+
+## Version note — 2026-12-20 (scoring CLI, protocol unchanged)
+
+`autorize-import --truth <ground-truth.json>` now wires
+the 2026-12-19-evening `ScoreVerdicts` library to the
+CLI (text Markdown or `--json`): TP/FP/TN/FN with
+uncertain counted as neither correct nor a false
+positive, missing as never-judged, extra verdicts
+excluded and listed, per-class breakdown, denominators
+shown. Ground truth is strict JSON labels
+(`case_id`/`vulnerable`/`class`); credential-bearing or
+unknown fields refuse the file. Sample pair:
+`examples/autorize-verdicts-sample.csv` +
+`examples/autorize-ground-truth-sample.json`. Still
+preparation only — no Autorize run, no benchmark
+result, protocol unchanged.

@@ -20,8 +20,10 @@ live BFLA CONFIRMED 2026-12-17 — Juice Shop
 `GET /api/Users` as a regular user against the
 seeded-admin baseline, see
 [`../labs/verification/live-proof-2026-12-17.md`](../labs/verification/live-proof-2026-12-17.md).
-GraphQL read+delete are proven in the controlled
-local lab (2026-12-19, `gql-live`); third-party
+GraphQL read/write/delete judging (9 read paths incl.
+nodes/alias/batch, delete + second-identifier update)
+is proven in the controlled local lab (2026-12-19/20,
+`gql-live`, also `--serve` demo mode); third-party
 delete/GraphQL and the live Autorize benchmark are
 still pending).
 

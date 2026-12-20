@@ -231,3 +231,40 @@ this VM (machine-local). `BenchmarkRunProofsVulnerable`
 ≈4.7 ms/op in a quiet run (30 iterations). Timing proves the
 engine is not the bottleneck; it is not a benchmark
 against Autorize or any third-party product.
+
+2026-12-20 extension (9 read paths incl. nodes/alias/
+batch/fragment/literal + delete + second-identifier
+update, each twice): CLI total 6–12 ms per mode;
+`BenchmarkRunProofsVulnerable` ≈9.9 ms/op (20
+iterations, same VM, labs also running). Still
+machine-local engine timing, not a product benchmark.
+
+After the 2026-12-20 reviewer hardening (validation +
+selection-set filtering) and connection path:
+`BenchmarkRunProofsVulnerable` ≈8.6 ms/op (30
+iterations, same VM). CLI per-mode totals remain
+single-digit ms per path.
+
+Signals roll-up re-measured 2026-12-20 on the fresh
+crAPI recordings (36 exchanges, 36 signals, 7 loud):
+`bench --iterations 30` ≈139 ms/iteration
+(≈3.87 ms/exchange) on this 1.5-CPU VM;
+`BenchmarkCollectCrAPI` ≈141.7 ms/op. CPU profile is
+regexp-dominated spread across ~151 sequential module
+`Analyze` calls — no single culprit module (top
+cumulative ≈6%). Per-exchange cost is not comparable
+with the richer-recording rows above (fixed module
+cost over fewer exchanges). Parallelising `Collect`
+module blocks into ordered slots is the candidate
+speed wave (Week 5); not done today — deterministic
+output order must be preserved and proven first.
+
+After the second gqllab re-review hardening
+(selection validation, mutation atomicity):
+`BenchmarkRunProofsVulnerable` ≈7.9 ms/op (30
+iterations). Validation cost is not measurable at
+this scale.
+
+Final 2026-12-20: `BenchmarkRunProofsVulnerable`
+≈6.4 ms/op (30 iterations) after all five reviewer
+passes.

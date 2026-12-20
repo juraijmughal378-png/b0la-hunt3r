@@ -91,7 +91,7 @@ b0la verify-write \
   --write-body '{"streetAddress":"pwned by bob"}' \
   --restore-method PUT \
   --restore-url http://127.0.0.1:3000/api/Addresss/$ADDR_ID \
-  --restore-body '{"streetAddress":"{{marker}}"}' \
+  --restore-body '{"country":"Labland","fullName":"Alice {{marker}}","mobileNum":3001234567,"zipCode":"12345","streetAddress":"1 {{marker}} Street","city":"Lab City","state":"Lab State"}' \
   --out-dir /tmp/demo-write-evidence
 echo "exit: $?"
 ```
@@ -167,10 +167,18 @@ Optional 30-second add-on (2026-12-18): `gql-paths`
 on the GraphQL sample (multi-path probe plan, aliased
 read query, planning only) and `bench-manifest` on the
 sample manifest (seal hash + arm scoring; preparation
-only, Autorize not run). Add-on (2026-12-19):
-`gql-live --mode partial` — direct field fixed,
-`node(id:)` and `deleteDocument` still CONFIRMED in
-the controlled local GraphQL lab. Close with the
+only, Autorize not run). Add-on (2026-12-19, extended
+2026-12-20): `gql-live --mode partial` — document,
+viewer, nodes, fragment, literal and connection paths
+fixed; `node(id:)`, aliased/batch node reads,
+`deleteDocument` and second-identifier `updateDocument`
+still CONFIRMED in the controlled local GraphQL lab
+(9 read paths + 2 mutations, each reproduced twice).
+Optional: `gql-live --serve --mode partial` plus
+`authz-matrix` with
+`examples/authz-matrix-graphql-plan.json` shows the
+same partial-fix shape through the matrix (node+alias
+reportable, delete candidate). Close with the
 honesty line: read BOLA (crAPI), write BOLA and BFLA
 (Juice Shop) are proven live; GraphQL read+delete are
 proven in the self-built local lab only (not a
