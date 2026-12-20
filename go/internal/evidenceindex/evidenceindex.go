@@ -153,7 +153,25 @@ func Scan(root string) ([]Entry, error) {
 			truncated = true
 			break
 		}
-		entries = append(entries, scanDir(filepath.Join(root, de.Name())))
+		sub := filepath.Join(root, de.Name())
+		if _, err := os.Lstat(filepath.Join(sub, PackFile)); os.IsNotExist(err) {
+			// Replay writes one finding-*/ subdir per
+			// pack under its out-dir (2026-12-20), so
+			// an out-dir parent holds packs one level
+			// deeper. Index those grandchildren
+			// instead of reporting the parent invalid.
+			if grandchildren := packGrandchildren(sub); len(grandchildren) > 0 {
+				for _, gc := range grandchildren {
+					if len(entries) >= maxEntries {
+						truncated = true
+						break
+					}
+					entries = append(entries, scanDir(gc))
+				}
+				continue
+			}
+		}
+		entries = append(entries, scanDir(sub))
 	}
 	if truncated {
 		entries = append(entries, redactEntry(Entry{
@@ -168,6 +186,28 @@ func Scan(root string) ([]Entry, error) {
 		return lessEntry(entries[i], entries[j])
 	})
 	return entries, nil
+}
+
+// packGrandchildren returns sub's immediate
+// subdirectories that contain a pack file, sorted by
+// ReadDir order. Symlinks and dot-dirs are skipped,
+// matching Scan's own rules.
+func packGrandchildren(sub string) []string {
+	entries, err := os.ReadDir(sub)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, de := range entries {
+		if strings.HasPrefix(de.Name(), ".") || !de.IsDir() {
+			continue
+		}
+		gc := filepath.Join(sub, de.Name())
+		if _, err := os.Lstat(filepath.Join(gc, PackFile)); err == nil {
+			out = append(out, gc)
+		}
+	}
+	return out
 }
 
 // lessEntry is the canonical entry order: Dir first, then

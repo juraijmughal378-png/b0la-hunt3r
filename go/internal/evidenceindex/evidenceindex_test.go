@@ -318,3 +318,32 @@ func TestMarkdownEscapesCells(t *testing.T) {
 		}
 	}
 }
+
+func TestScanIndexesReplayFindingSubdirs(t *testing.T) {
+	// Replay out-dir layout: parent/finding-1-*/pack,
+	// parent/finding-2-*/pack. Indexing the grandparent
+	// must find both packs, not report parent invalid.
+	root := t.TempDir()
+	for _, name := range []string{"finding-1-get-a", "finding-2-get-b"} {
+		dir := filepath.Join(root, "crapi-evidence", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, PackFile),
+			[]byte(`{"title":"t","severity":"high"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries=%d, want 2: %+v", len(entries), entries)
+	}
+	for _, e := range entries {
+		if !strings.Contains(e.Dir, "finding-") {
+			t.Fatalf("entry dir not a finding subdir: %s", e.Dir)
+		}
+	}
+}
