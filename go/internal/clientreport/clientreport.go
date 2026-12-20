@@ -52,6 +52,7 @@ type Input struct {
 	AccessedAs string
 	Packs      []proofcontract.Pack
 	Matrix     []matrixreport.Row
+	MLRanking  *MLRankingSummary // optional; synthetic-labelled ranking summary
 }
 
 // Finding is one confirmed, contract-valid pack,
@@ -72,6 +73,7 @@ type Report struct {
 	Excluded   []proofcontract.Pack
 	Duplicates int
 	Matrix     []matrixreport.Row
+	MLRanking  *MLRankingSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -103,11 +105,17 @@ func Build(in Input) (Report, error) {
 		Owner:      strings.TrimSpace(in.Owner),
 		AccessedAs: strings.TrimSpace(in.AccessedAs),
 		Matrix:     append([]matrixreport.Row(nil), in.Matrix...),
+		MLRanking:  in.MLRanking,
 		BySeverity: map[string]int{},
 		ByClass:    map[string]int{},
 	}
 	if r.Title == "" {
 		r.Title = "Access-control security assessment"
+	}
+	if r.MLRanking != nil {
+		if err := r.MLRanking.Validate(); err != nil {
+			return Report{}, err
+		}
 	}
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
@@ -365,11 +373,11 @@ var (
 	// first token.
 	headerRe = regexp.MustCompile(`(?i)\b(authorization|cookie)(\s*[:=]\s*)[^\r\n]+`)
 	// JSON/quoted labelled secrets: {"password": "..."}.
-	jsonLabelRe = regexp.MustCompile("(?i)([\"'](?:authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)[\"']\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,}]+)")
+	jsonLabelRe = regexp.MustCompile("(?i)([\"'](?:authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)[\"']\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,}]+)")
 	// Labelled secrets, including underscore-prefixed
 	// labels (client_secret, aws_secret_access_key)
 	// where a word boundary before the label fails.
-	labelledRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+	labelledRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
@@ -412,11 +420,67 @@ func scrub(s string) string {
 	s = jwtRe.ReplaceAllString(s, "[redacted-jwt]")
 	s = tokenShapeRe.ReplaceAllString(s, "[redacted-token]")
 	s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
-	s = labelledRe.ReplaceAllString(s, "$1$2$3[redacted]")
+	s = labelledRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := labelledRe.FindStringSubmatch(m)
+		if len(parts) != 5 {
+			return m
+		}
+		sep, value := parts[3], parts[4]
+		label := strings.ToLower(parts[2])
+		// Explicit label syntax (authorization: X,
+		// token=X) always redacts. A bare whitespace
+		// separator is usually prose — "object-level
+		// authorization in the data layer", "token
+		// never stored" — and redacting the next word
+		// mangled client-report remediation text
+		// (found 2026-12-20 generating a report from
+		// live packs). Whitespace-labelled values
+		// redact only when credential-shaped.
+		// Password-family labels always redact: in
+		// free text "password <word>" is far more
+		// likely a credential than prose (third
+		// review, 2026-12-20); the cost is prose
+		// like "password policy" losing one word.
+		passwordLabel := label == "password" || label == "passwd" || label == "pwd"
+		if strings.ContainsAny(sep, ":=") || passwordLabel || credentialShaped(value) {
+			return parts[1] + parts[2] + sep + "[redacted]"
+		}
+		return m
+	})
 	s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
 	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	return s
+}
+
+// credentialShaped reports whether a bare
+// whitespace-labelled value looks like a credential
+// rather than the next word of a sentence: quoted
+// values, digit-bearing tokens, symbol-bearing
+// tokens, or long unbroken strings. Short plain
+// words ("in", "never", "is") are prose.
+func credentialShaped(v string) bool {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') {
+		return true // quoted value after a label
+	}
+	v = strings.Trim(v, `"'`)
+	if len(v) >= 16 {
+		return true
+	}
+	hasDigit, hasSymbol := false, false
+	for _, r := range v {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+		default:
+			hasSymbol = true
+		}
+	}
+	if hasDigit && len(v) >= 5 {
+		return true
+	}
+	return hasSymbol && len(v) >= 6
 }
 
 // sanitizePack returns a copy of pack with every
@@ -697,6 +761,19 @@ func Markdown(r Report) string {
 		b.WriteString("\n")
 	}
 
+	if r.MLRanking != nil {
+		sec, err := RenderMLRankingSection(r.MLRanking)
+		if err != nil {
+			// Never silently drop: a hand-built Report
+			// bypassing Build must show the omission.
+			b.WriteString("## Candidate ranking (ML, test-order only)\n\n")
+			b.WriteString("ML ranking summary omitted: it failed validation " +
+				"and was not rendered. No ranking claim is made.\n\n")
+		} else {
+			b.WriteString(sec)
+			b.WriteString("\n")
+		}
+	}
 	b.WriteString(limitationsMD)
 	return b.String()
 }
