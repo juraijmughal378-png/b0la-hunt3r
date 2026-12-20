@@ -11,8 +11,17 @@
 // can be switched vulnerable / defended / partial-fix,
 // against which the real replay engine, oracle and
 // stateverify run end to end over HTTP — direct field,
-// node(id:) global-ID refetch, nested viewer.documents,
-// and a deleteDocument mutation.
+// node(id:) global-ID refetch, nodes(ids:) bulk refetch,
+// aliased node reads (own + victim in one operation),
+// JSON-array batching, fragment and literal-ID document
+// reads, nested viewer.documents, a deleteDocument
+// mutation, and an updateDocument mutation whose
+// vulnerable form authorises against the client-supplied
+// input.ownerId (the second identifier) instead of the
+// session identity. The alias/batch/bulk paths are the ones
+// 2026-12-20 research (OWASP WSTG BOLA bulk access;
+// GraphQL alias/node resolver literature) and yesterday's
+// confirmation-prep checklist named as unexercised.
 //
 // Honesty contract: results from this lab prove the
 // engine judges GraphQL shapes correctly. They are NOT
@@ -29,6 +38,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,9 +62,14 @@ const (
 	// cross-owner reads return data:null + FORBIDDEN,
 	// cross-owner delete is refused and state is intact.
 	Defended Mode = "defended"
-	// Partial: direct document field fixed, node(id:)
-	// and delete mutation forgotten — the partial-fix
-	// shape gql-paths warns about.
+	// Partial: direct document, viewer, nodes(ids:) and
+	// documentsConnection fixed; node(id:) — and
+	// therefore aliased/batch
+	// node reads — plus the delete and update mutations
+	// forgotten (write handlers added after the read fix).
+	// The partial-fix shape gql-paths warns about: a fix
+	// on the paths the client SDK uses does not cover
+	// the generic refetch paths.
 	Partial Mode = "partial"
 )
 
@@ -151,7 +166,11 @@ func decodeGlobalID(gid string) (string, bool) {
 }
 
 func identityOf(r *http.Request) string {
-	switch strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")) {
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return ""
+	}
+	switch strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")) {
 	case aliceToken:
 		return "alice"
 	case bobToken:
@@ -167,7 +186,7 @@ func (s *Server) enforces(resolver string) bool {
 	case Defended:
 		return true
 	case Partial:
-		return resolver == "document" || resolver == "viewer"
+		return resolver == "document" || resolver == "viewer" || resolver == "nodes" || resolver == "documentsConnection"
 	default:
 		return false
 	}
@@ -186,10 +205,275 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func docJSON(d *document) map[string]any {
-	return map[string]any{"id": GlobalID(d.ID), "title": d.Title, "body": d.Body, "owner": d.Owner}
+	return map[string]any{"__typename": "Document", "id": GlobalID(d.ID), "title": d.Title, "body": d.Body, "owner": d.Owner}
 }
 
-// Handler serves POST /graphql only.
+// renderObject renders a full object map through the
+// requested selection set: only requested fields,
+// aliases honoured, @skip/@include honoured at every
+// level, fragment spreads and inline fragments
+// resolved. An empty selection renders NOTHING —
+// never the full object (manufactured proof, second
+// review 2026-12-20). Validation refuses empty
+// selections on object fields before execution.
+func renderObject(full map[string]any, selection []selField, vars map[string]any, fragments map[string]fragmentDef) map[string]any {
+	out := map[string]any{}
+	budget := 0
+	var walk func(fields []selField, seen map[string]bool)
+	walk = func(fields []selField, seen map[string]bool) {
+		for _, f := range fields {
+			budget++
+			if budget > maxSelectionNodes {
+				return
+			}
+			probe := rootField{Directives: f.Directives}
+			if probe.skipped(vars) {
+				continue
+			}
+			if f.Spread != "" {
+				if seen[f.Spread] {
+					continue
+				}
+				next := map[string]bool{}
+				for k := range seen {
+					next[k] = true
+				}
+				next[f.Spread] = true
+				walk(fragments[f.Spread].Selection, next)
+				continue
+			}
+			if f.TypeCond != "" || f.Name == "" {
+				walk(f.Children, seen)
+				continue
+			}
+			v, ok := full[f.Name]
+			if !ok {
+				continue
+			}
+			out[f.Key] = renderValue(v, f.Children, vars, fragments)
+		}
+	}
+	walk(selection, map[string]bool{})
+	return out
+}
+
+func renderValue(v any, children []selField, vars map[string]any, fragments map[string]fragmentDef) any {
+	switch t := v.(type) {
+	case map[string]any:
+		if len(children) == 0 {
+			return map[string]any{}
+		}
+		return renderObject(t, children, vars, fragments)
+	case []any:
+		out := make([]any, 0, len(t))
+		for _, item := range t {
+			out = append(out, renderValue(item, children, vars, fragments))
+		}
+		return out
+	case *document:
+		return renderObject(docJSON(t), children, vars, fragments)
+	default:
+		return v
+	}
+}
+
+func docSelected(d *document, selection []selField, vars map[string]any, fragments map[string]fragmentDef) map[string]any {
+	return renderObject(docJSON(d), selection, vars, fragments)
+}
+
+// typeFields is the lab schema for selection
+// validation: field name -> child type ("" = scalar,
+// "[]" prefix = list of object type).
+var typeFields = map[string]map[string]string{
+	"Document":      {"__typename": "", "id": "", "title": "", "body": "", "owner": ""},
+	"Viewer":        {"__typename": "", "documents": "[]Document"},
+	"Connection":    {"__typename": "", "edges": "[]Edge", "pageInfo": "PageInfo"},
+	"Edge":          {"__typename": "", "cursor": "", "node": "Document"},
+	"PageInfo":      {"__typename": "", "hasNextPage": "", "endCursor": ""},
+	"DeletePayload": {"__typename": "", "id": "", "deleted": ""},
+	"Schema":        {"__typename": "", "queryType": "Type", "mutationType": "Type"},
+	"Type":          {"__typename": "", "name": "", "fields": "[]Field"},
+	"Field":         {"__typename": "", "name": ""},
+}
+
+var rootReturnType = map[string]string{
+	"document": "Document", "node": "Document", "nodes": "Document",
+	"viewer": "Viewer", "documentsConnection": "Connection",
+	"deleteDocument": "DeletePayload", "updateDocument": "Document",
+	"__schema": "Schema", "__type": "Type",
+}
+
+// validateSelection checks one selection set against
+// its type: known fields only, scalars take no
+// subselection, objects require one, fragment types
+// must match (Node interface allowed on Document),
+// spreads must exist and not cycle, directive
+// conditions must be present booleans, duplicate
+// response keys refused. Returns "" or a message.
+// maxSelectionNodes bounds total selection nodes
+// visited per operation: fragment diamonds expand
+// exponentially under a per-path cycle guard, and
+// nested aliases are otherwise uncapped.
+const maxSelectionNodes = 5000
+
+func validateSelection(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool) string {
+	return validateSelectionBudget(selection, typeName, vars, fragments, seen, map[string]bool{}, new(int))
+}
+
+func validateSelectionBudget(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool, keys map[string]bool, budget *int) string {
+	fields, known := typeFields[typeName]
+	if !known {
+		return "unknown type in selection"
+	}
+	for _, f := range selection {
+		*budget++
+		if *budget > maxSelectionNodes {
+			return "selection too complex"
+		}
+		if len(f.Args) > 0 {
+			return "unknown argument in selection"
+		}
+		for _, d := range f.Directives {
+			if d.Name != "skip" && d.Name != "include" {
+				return "unknown directive"
+			}
+			if _, ok := directiveCondition(d, vars); !ok {
+				return "directive condition must be a boolean"
+			}
+		}
+		if f.Spread != "" {
+			def, ok := fragments[f.Spread]
+			if !ok {
+				return "unknown fragment"
+			}
+			if def.TypeName != typeName && !(typeName == "Document" && def.TypeName == "Node") {
+				return "fragment type does not match selection type"
+			}
+			if seen[f.Spread] {
+				return "fragment cycle"
+			}
+			next := map[string]bool{}
+			for k := range seen {
+				next[k] = true
+			}
+			next[f.Spread] = true
+			if msg := validateSelectionBudget(def.Selection, typeName, vars, fragments, next, keys, budget); msg != "" {
+				return msg
+			}
+			continue
+		}
+		if f.TypeCond != "" || f.Name == "" {
+			// Inline fragment, with or without a
+			// type condition (no condition matches
+			// the enclosing type by definition).
+			if f.TypeCond != "" && f.TypeCond != typeName && !(typeName == "Document" && f.TypeCond == "Node") {
+				return "inline fragment type does not match selection type"
+			}
+			if len(f.Children) == 0 {
+				return "empty selection set"
+			}
+			if msg := validateSelectionBudget(f.Children, typeName, vars, fragments, seen, keys, budget); msg != "" {
+				return msg
+			}
+			continue
+		}
+		child, ok := fields[f.Name]
+		if !ok {
+			return "unknown field in selection"
+		}
+		if keys[f.Key] {
+			return "duplicate response key in selection"
+		}
+		keys[f.Key] = true
+		if child == "" {
+			if len(f.Children) > 0 {
+				return "scalar field takes no selection set"
+			}
+			continue
+		}
+		if len(f.Children) == 0 {
+			return "object field requires a selection set"
+		}
+		childType := child
+		if len(childType) > 2 && childType[:2] == "[]" {
+			childType = childType[2:]
+		}
+		if msg := validateSelectionBudget(f.Children, childType, vars, fragments, seen, map[string]bool{}, budget); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+// usedVariables collects $names referenced by args,
+// directives and nested selections (through spreads).
+func usedVariables(fields []rootField, fragments map[string]fragmentDef) map[string]bool {
+	used := map[string]bool{}
+	var walkValue func(v any)
+	walkValue = func(v any) {
+		switch t := v.(type) {
+		case varRef:
+			used[t.name] = true
+		case []any:
+			for _, x := range t {
+				walkValue(x)
+			}
+		case map[string]any:
+			for _, x := range t {
+				walkValue(x)
+			}
+		}
+	}
+	budget := 0
+	var walkSel func(sel []selField, seen map[string]bool)
+	walkSel = func(sel []selField, seen map[string]bool) {
+		for _, f := range sel {
+			budget++
+			if budget > maxSelectionNodes {
+				return
+			}
+			for _, v := range f.Args {
+				walkValue(v)
+			}
+			for _, d := range f.Directives {
+				walkValue(d.If)
+			}
+			if f.Spread != "" && !seen[f.Spread] {
+				next := map[string]bool{}
+				for k := range seen {
+					next[k] = true
+				}
+				next[f.Spread] = true
+				walkSel(fragments[f.Spread].Selection, next)
+			}
+			walkSel(f.Children, seen)
+		}
+	}
+	for _, f := range fields {
+		for _, v := range f.Args {
+			walkValue(v)
+		}
+		for _, d := range f.Directives {
+			walkValue(d.If)
+		}
+		walkSel(f.Selection, map[string]bool{})
+	}
+	return used
+}
+
+// MaxBatch caps JSON-array batching in the lab. Real
+// servers that accept batches without a cap let one POST
+// carry hundreds of resolver calls under per-request
+// rate limits; the lab models batching, bounded.
+const MaxBatch = 10
+
+// Handler serves POST /graphql only. A single envelope
+// answers a single object; a JSON array answers an array
+// of per-operation results (batching), each judged by
+// the same resolver rules — batching must not become an
+// authorisation bypass in defended mode, and in
+// vulnerable/partial mode the batch path confirms like
+// any other forgotten resolver.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/graphql" || r.Method != http.MethodPost {
@@ -201,39 +485,343 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "bad body"}}})
 			return
 		}
+		trimmed := strings.TrimSpace(string(body))
+		who := identityOf(r)
+		// Compute under the lock, write outside it: a
+		// slow reader must not stall every lab request.
+		s.mu.Lock()
+		if strings.HasPrefix(trimmed, "[") {
+			var batch []gqlRequest
+			if duplicateEnvelopeKeys(body) || json.Unmarshal(body, &batch) != nil || len(batch) == 0 || len(batch) > MaxBatch {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "bad graphql batch"}}})
+				return
+			}
+			out := make([]any, 0, len(batch))
+			for _, req := range batch {
+				out = append(out, s.executeLocked(who, req))
+			}
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
 		var req gqlRequest
-		if json.Unmarshal(body, &req) != nil || strings.TrimSpace(req.Query) == "" {
+		if duplicateEnvelopeKeys(body) || json.Unmarshal(body, &req) != nil || strings.TrimSpace(req.Query) == "" {
+			s.mu.Unlock()
 			writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "bad graphql envelope"}}})
 			return
 		}
-		who := identityOf(r)
-		if who == "" {
-			// GraphQL-over-HTTP commonly still answers 200
-			// with errors; unauthenticated must never see
-			// the marker in any mode.
-			writeJSON(w, http.StatusOK, map[string]any{
-				"data":   nil,
-				"errors": []any{map[string]any{"message": "UNAUTHENTICATED", "extensions": map[string]any{"code": "UNAUTHENTICATED"}}},
-			})
-			return
-		}
-		idVar, _ := req.Variables["id"].(string)
-		q := rootFieldOf(req.Query)
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		switch {
-		case q == "deleteDocument":
-			s.Requests["deleteDocument"]++
-			s.serveDelete(w, who, idVar)
-		case q == "node":
-			s.Requests["node"]++
-			id, ok := decodeGlobalID(idVar)
-			if !ok {
-				id = idVar
+		result := s.executeLocked(who, req)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, result)
+	})
+}
+
+// duplicateEnvelopeKeys reports duplicate JSON keys
+// anywhere in the envelope (batch elements and the
+// variables object included): last-wins decoding would
+// let a second "query" or "id" key smuggle a mutation
+// or identity past a benign first.
+func duplicateEnvelopeKeys(body []byte) bool {
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	return dupKeysValue(dec, 0)
+}
+
+func dupKeysValue(dec *json.Decoder, depth int) bool {
+	if depth > 64 {
+		return true
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false
 			}
-			s.serveRead(w, who, "node", id)
-		case q == "viewer":
-			s.Requests["viewer"]++
+			key, _ := keyTok.(string)
+			if seen[key] {
+				return true
+			}
+			seen[key] = true
+			if dupKeysValue(dec, depth+1) {
+				return true
+			}
+		}
+		_, _ = dec.Token()
+	case '[':
+		for dec.More() {
+			if dupKeysValue(dec, depth+1) {
+				return true
+			}
+		}
+		_, _ = dec.Token()
+	}
+	return false
+}
+
+func gqlError(msg, code string, path []any) map[string]any {
+	e := map[string]any{"message": msg}
+	if code != "" {
+		e["extensions"] = map[string]any{"code": code}
+	}
+	if path != nil {
+		e["path"] = path
+	}
+	return e
+}
+
+// executeLocked runs one operation. Caller holds s.mu.
+// Partial data is first-class: an aliased operation
+// mixing the caller's own object with a refused victim
+// object returns the own object under its alias, null
+// under the victim alias, and a FORBIDDEN error carrying
+// the victim alias as its path — judged per field, never
+// per response.
+func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
+	if strings.TrimSpace(req.Query) == "" {
+		return map[string]any{"data": nil,
+			"errors": []any{gqlError("bad graphql envelope", "BAD_REQUEST", nil)}}
+	}
+	if who == "" {
+		// GraphQL-over-HTTP commonly still answers 200
+		// with errors; unauthenticated must never see
+		// the marker in any mode, batch element or not.
+		return map[string]any{
+			"data":   nil,
+			"errors": []any{gqlError("UNAUTHENTICATED", "UNAUTHENTICATED", nil)},
+		}
+	}
+	opType, fields, defaults, required, defined, fragments, err := parseRootFields(req.Query, req.OperationName)
+	if err != nil || len(fields) == 0 {
+		return map[string]any{"data": nil,
+			"errors": []any{gqlError("validation failed", "BAD_REQUEST", nil)}}
+	}
+	if len(fields) > 100 {
+		return map[string]any{"data": nil,
+			"errors": []any{gqlError("too many root fields", "BAD_REQUEST", nil)}}
+	}
+	// Duplicate response keys with different fields or
+	// arguments are a validation error in GraphQL; a
+	// map that silently keeps the last one could hide
+	// a leaked first alias behind a defended second
+	// (or manufacture the reverse). Refuse the whole
+	// operation, as a validating server does.
+	// Variable defaults fill omitted variables before
+	// any missing-variable judgement.
+	vars := req.Variables
+	if len(defaults) > 0 {
+		vars = map[string]any{}
+		for k, v := range defaults {
+			vars[k] = v
+		}
+		for k, v := range req.Variables {
+			vars[k] = v
+		}
+	}
+	// Validation before any execution, as a real
+	// GraphQL server does: operation type must match
+	// the fields (a delete inside query/subscription
+	// never runs), unknown fields/arguments refuse the
+	// whole document (a bogus sibling must not let a
+	// delete execute), duplicate response keys and
+	// missing required variables refuse, and directive
+	// conditions must be present booleans.
+	if opType == "subscription" {
+		return map[string]any{"data": nil,
+			"errors": []any{gqlError("subscriptions are not modelled", "BAD_REQUEST", nil)}}
+	}
+	allowedArgs := map[string]map[string]bool{
+		"document": {"id": true}, "node": {"id": true},
+		"nodes": {"ids": true}, "viewer": {},
+		"documentsConnection": {"first": true, "after": true},
+		"deleteDocument":      {"id": true},
+		"updateDocument":      {"input": true},
+		"__typename":          {},
+		"__schema":            {},
+		"__type":              {"name": true},
+	}
+	seenKeys := map[string]bool{}
+	for _, f := range fields {
+		bad := func(msg string) map[string]any {
+			return map[string]any{"data": nil,
+				"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
+		}
+		if seenKeys[f.Key] {
+			return bad("duplicate response key")
+		}
+		seenKeys[f.Key] = true
+		allowed, known := allowedArgs[f.Name]
+		if !known {
+			return bad("unknown field")
+		}
+		isMutationField := f.Name == "deleteDocument" || f.Name == "updateDocument"
+		if isMutationField && opType != "mutation" {
+			return bad("mutation field in non-mutation operation")
+		}
+		if !isMutationField && f.Name != "__typename" && opType == "mutation" {
+			return bad("query field in mutation operation")
+		}
+		for arg := range f.Args {
+			if !allowed[arg] {
+				return bad("unknown argument")
+			}
+		}
+		for _, d := range f.Directives {
+			if d.Name == "skip" || d.Name == "include" {
+				if _, ok := directiveCondition(d, vars); !ok {
+					return bad("directive condition must be a boolean")
+				}
+			}
+		}
+		if f.missingVariable(vars, required) {
+			return bad("missing variable")
+		}
+		// Object fields require a selection set;
+		// __typename takes none.
+		if f.Name == "__typename" {
+			if len(f.Selection) > 0 {
+				return bad("__typename takes no selection set")
+			}
+		} else {
+			if len(f.Selection) == 0 {
+				return bad("object field requires a selection set")
+			}
+			if msg := validateSelection(f.Selection, rootReturnType[f.Name], vars, fragments, map[string]bool{}); msg != "" {
+				return bad(msg)
+			}
+		}
+		for _, d := range f.Directives {
+			if d.Name != "skip" && d.Name != "include" {
+				return bad("unknown directive")
+			}
+		}
+		// Per-field argument shapes are validated
+		// before ANY field executes: an invalid
+		// sibling mutation must not let the first
+		// delete run (mutation atomicity).
+		switch f.Name {
+		case "document", "node", "deleteDocument":
+			if id, ok := f.argStringOK("id", vars); !ok || id == "" {
+				return bad("id argument required")
+			}
+		case "nodes":
+			if _, idsErr := f.argStringsStrict("ids", vars); idsErr != "" {
+				return bad(idsErr)
+			}
+		case "updateDocument":
+			if msg := validateUpdateInput(f, vars); msg != "" {
+				return bad(msg)
+			}
+		case "documentsConnection":
+			if msg := validateConnectionArgs(f, vars); msg != "" {
+				return bad(msg)
+			}
+		}
+	}
+	// Unused fragments are validated too: a bogus
+	// fragment must not ride along unexamined.
+	for _, def := range fragments {
+		if _, known := typeFields[def.TypeName]; known {
+			if msg := validateSelection(def.Selection, def.TypeName, vars, fragments, map[string]bool{}); msg != "" {
+				return map[string]any{"data": nil,
+					"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
+			}
+		}
+	}
+	// Every used variable must be defined by the
+	// operation; envelope-supplied undefined variables
+	// do not execute.
+	for name := range usedVariables(fields, fragments) {
+		if !defined[name] {
+			return map[string]any{"data": nil,
+				"errors": []any{gqlError("undefined variable", "BAD_REQUEST", nil)}}
+		}
+	}
+	data := map[string]any{}
+	var errs []any
+	for _, f := range fields {
+		if f.skipped(vars) {
+			// @skip/@include suppressed this field: it
+			// does not execute and its response key is
+			// absent — neither defended nor leaking.
+			continue
+		}
+		s.Requests[f.Name]++
+		switch f.Name {
+		case "__typename":
+			rootType := "Query"
+			if opType == "mutation" {
+				rootType = "Mutation"
+			}
+			data[f.Key] = rootType
+		case "__schema", "__type":
+			// Introspection is served in every mode: the
+			// lab models a production endpoint that left
+			// it on, so discovery tooling (signals
+			// graphql module) can be exercised end to
+			// end. Schema shape only — no document data.
+			payload := introspectionPayload(f, vars)
+			if payload == nil {
+				data[f.Key] = nil
+			} else {
+				data[f.Key] = renderObject(payload, f.Selection, vars, fragments)
+			}
+		case "document", "node":
+			id, ok := f.argStringOK("id", vars)
+			if !ok || id == "" {
+				data[f.Key] = nil
+				errs = append(errs, gqlError("id argument required", "BAD_REQUEST", []any{f.Key}))
+				continue
+			}
+			if raw, ok := decodeGlobalID(id); ok {
+				id = raw
+			}
+			v, e := s.readOneLocked(who, f.Name, id, []any{f.Key})
+			if doc, isDoc := v.(*document); isDoc {
+				v = docSelected(doc, f.Selection, vars, fragments)
+			}
+			data[f.Key] = v
+			if e != nil {
+				errs = append(errs, e)
+			}
+		case "nodes":
+			ids, idsErr := f.argStringsStrict("ids", vars)
+			if idsErr != "" {
+				data[f.Key] = nil
+				errs = append(errs, gqlError(idsErr, "BAD_REQUEST", []any{f.Key}))
+				continue
+			}
+			items := make([]any, 0, len(ids))
+			for i, id := range ids {
+				if raw, ok := decodeGlobalID(id); ok {
+					id = raw
+				}
+				v, e := s.readOneLocked(who, "nodes", id, []any{f.Key, i})
+				if doc, isDoc := v.(*document); isDoc {
+					v = docSelected(doc, f.Selection, vars, fragments)
+				}
+				items = append(items, v)
+				if e != nil {
+					errs = append(errs, e)
+				}
+			}
+			data[f.Key] = items
+		case "documentsConnection":
+			v, e := s.connectionLocked(who, f, vars, fragments, []any{f.Key})
+			data[f.Key] = v
+			if e != nil {
+				errs = append(errs, e)
+			}
+		case "viewer":
 			var mine []any
 			ids := make([]string, 0, len(s.docs))
 			for id := range s.docs {
@@ -253,60 +841,313 @@ func (s *Server) Handler() http.Handler {
 			if mine == nil {
 				mine = []any{}
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"viewer": map[string]any{"documents": mine}}})
-		case q == "document":
-			s.Requests["document"]++
-			id, ok := decodeGlobalID(idVar)
-			if !ok {
-				id = idVar
+			data[f.Key] = renderObject(map[string]any{
+				"__typename": "Viewer", "documents": mine,
+			}, f.Selection, vars, fragments)
+		case "updateDocument":
+			v, e := s.updateOneLocked(who, f, vars, fragments, []any{f.Key})
+			data[f.Key] = v
+			if e != nil {
+				errs = append(errs, e)
 			}
-			s.serveRead(w, who, "document", id)
+		case "deleteDocument":
+			id, ok := f.argStringOK("id", vars)
+			if !ok || id == "" {
+				data[f.Key] = nil
+				errs = append(errs, gqlError("id argument required", "BAD_REQUEST", []any{f.Key}))
+				continue
+			}
+			if raw, ok := decodeGlobalID(id); ok {
+				id = raw
+			}
+			v, e := s.deleteOneLocked(who, id, []any{f.Key})
+			if payload, isMap := v.(map[string]any); isMap {
+				payload["__typename"] = "DeletePayload"
+				v = renderObject(payload, f.Selection, vars, fragments)
+			}
+			data[f.Key] = v
+			if e != nil {
+				errs = append(errs, e)
+			}
 		default:
-			writeJSON(w, http.StatusOK, map[string]any{"data": nil,
-				"errors": []any{map[string]any{"message": "unknown field"}}})
+			data[f.Key] = nil
+			errs = append(errs, gqlError("unknown field", "", []any{f.Key}))
 		}
-	})
+	}
+	out := map[string]any{"data": data}
+	if len(errs) > 0 {
+		out["errors"] = errs
+	}
+	return out
 }
 
-func (s *Server) serveRead(w http.ResponseWriter, who, resolver, id string) {
-	d, ok := s.docs[id]
-	field := resolver
+// validateUpdateInput pre-validates the update shape
+// before any mutation executes: input object present,
+// only id/ownerId/body keys, all three present strings
+// (body omission must not clear the document; enum
+// literals are not strings).
+func validateUpdateInput(f rootField, vars map[string]any) string {
+	raw, ok := f.Args["input"]
 	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: nil}})
-		return
+		return "input argument required"
+	}
+	if ref, isRef := raw.(varRef); isRef {
+		raw = vars[ref.name]
+	}
+	input, isMap := raw.(map[string]any)
+	if !isMap || len(input) == 0 {
+		return "input argument required"
+	}
+	for key, val := range input {
+		if key != "id" && key != "ownerId" && key != "body" {
+			return "unknown input field"
+		}
+		if ref, isRef := val.(varRef); isRef {
+			val = vars[ref.name]
+		}
+		str, isStr := val.(string)
+		if !isStr {
+			return key + " must be a string"
+		}
+		if key == "body" && len(str) > 4096 {
+			return "body too large"
+		}
+	}
+	for _, key := range []string{"id", "ownerId", "body"} {
+		if _, present := input[key]; !present {
+			return key + " is required in input"
+		}
+	}
+	return ""
+}
+
+// validateConnectionArgs pre-validates first/after
+// types (after must be a string cursor when present).
+func validateConnectionArgs(f rootField, vars map[string]any) string {
+	if raw, ok := f.Args["after"]; ok {
+		if ref, isRef := raw.(varRef); isRef {
+			raw = vars[ref.name]
+		}
+		if raw != nil {
+			if _, isStr := raw.(string); !isStr {
+				return "after must be a string cursor"
+			}
+		}
+	}
+	if raw, ok := f.Args["first"]; ok {
+		if ref, isRef := raw.(varRef); isRef {
+			raw = vars[ref.name]
+		}
+		switch n := raw.(type) {
+		case float64:
+			if n != float64(int(n)) || n < 0 {
+				return "first must be a non-negative integer"
+			}
+		case string:
+			v, err := strconv.Atoi(n)
+			if err != nil || v < 0 {
+				return "first must be a non-negative integer"
+			}
+		default:
+			return "first must be an integer"
+		}
+	}
+	return ""
+}
+
+// connectionLocked models Relay cursor pagination:
+// documentsConnection(first:, after:) -> edges{cursor
+// node} + pageInfo. The connection resolver scopes
+// like viewer in defended/partial mode; in vulnerable
+// mode it pages over every document, so the victim's
+// marker arrives inside an edge node — pagination
+// must not become the unguarded list path. Cursors
+// are opaque base64 offsets; an invalid cursor is a
+// BAD_REQUEST error, never a silent first page.
+func (s *Server) connectionLocked(who string, f rootField, vars map[string]any, fragments map[string]fragmentDef, path []any) (any, map[string]any) {
+	first := 10
+	if raw, ok := f.Args["first"]; ok {
+		if ref, isRef := raw.(varRef); isRef {
+			raw = vars[ref.name]
+		}
+		switch n := raw.(type) {
+		case float64:
+			if n != float64(int(n)) {
+				return nil, gqlError("first must be an integer", "BAD_REQUEST", path)
+			}
+			first = int(n)
+		case string:
+			parsed, err := strconv.Atoi(n)
+			if err != nil {
+				return nil, gqlError("first must be an integer", "BAD_REQUEST", path)
+			}
+			first = parsed
+		default:
+			return nil, gqlError("first must be an integer", "BAD_REQUEST", path)
+		}
+	}
+	if first < 0 {
+		return nil, gqlError("first must not be negative", "BAD_REQUEST", path)
+	}
+	if first > 50 {
+		first = 50
+	}
+	offset := 0
+	if after := f.argString("after", vars); after != "" {
+		decoded, err := base64.StdEncoding.DecodeString(after)
+		if err != nil || !strings.HasPrefix(string(decoded), "cursor:") {
+			return nil, gqlError("invalid cursor", "BAD_REQUEST", path)
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(string(decoded), "cursor:"))
+		if err != nil || n < 0 {
+			return nil, gqlError("invalid cursor", "BAD_REQUEST", path)
+		}
+		offset = n
+	}
+	ids := make([]string, 0, len(s.docs))
+	for id := range s.docs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var visible []*document
+	for _, id := range ids {
+		d := s.docs[id]
+		if !s.enforces("documentsConnection") || d.Owner == who || d.Shared {
+			visible = append(visible, d)
+		}
+	}
+	if offset > len(visible) {
+		offset = len(visible)
+	}
+	end := offset + first
+	if end > len(visible) {
+		end = len(visible)
+	}
+	edges := []any{}
+	var endCursor any
+	for i := offset; i < end; i++ {
+		cursor := base64.StdEncoding.EncodeToString([]byte("cursor:" + strconv.Itoa(i+1)))
+		endCursor = cursor
+		edges = append(edges, map[string]any{
+			"__typename": "Edge", "cursor": cursor,
+			"node": docJSON(visible[i])})
+	}
+	return renderObject(map[string]any{
+		"__typename": "Connection",
+		"edges":      edges,
+		"pageInfo": map[string]any{
+			"__typename":  "PageInfo",
+			"hasNextPage": end < len(visible), "endCursor": endCursor},
+	}, f.Selection, vars, fragments), nil
+}
+
+// readOneLocked resolves one document through the named
+// resolver. Nonexistent and refused are distinguishable
+// here (null alone vs null + FORBIDDEN) exactly as many
+// real servers behave; the oracle must confirm on the
+// marker, never on that distinction.
+func (s *Server) readOneLocked(who, resolver, id string, path []any) (any, map[string]any) {
+	d, ok := s.docs[id]
+	if !ok {
+		return nil, nil
 	}
 	if s.enforces(resolver) && d.Owner != who && !d.Shared {
-		// Soft-200 enforcement: HTTP 200, data null,
+		// Soft-200 enforcement: HTTP 200, field null,
 		// FORBIDDEN error. Similarity tools flag this
 		// shape; the oracle must not.
-		writeJSON(w, http.StatusOK, map[string]any{
-			"data":   map[string]any{field: nil},
-			"errors": []any{map[string]any{"message": "FORBIDDEN", "extensions": map[string]any{"code": "FORBIDDEN"}}},
-		})
-		return
+		return nil, gqlError("FORBIDDEN", "FORBIDDEN", path)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{field: docJSON(d)}})
+	return d, nil
 }
 
-func (s *Server) serveDelete(w http.ResponseWriter, who, idVar string) {
-	id, ok := decodeGlobalID(idVar)
-	if !ok {
-		id = idVar
+func (s *Server) deleteOneLocked(who, id string, path []any) (any, map[string]any) {
+	d, exists := s.docs[id]
+	if !exists {
+		return nil, nil
+	}
+	if s.enforces("deleteDocument") && d.Owner != who {
+		return nil, gqlError("FORBIDDEN", "FORBIDDEN", path)
+	}
+	delete(s.docs, id)
+	return map[string]any{"id": GlobalID(id), "deleted": true}, nil
+}
+
+// updateOneLocked models the second-identifier write:
+// the mutation takes input {id, ownerId, body}. In
+// defended mode ownership is checked against the
+// session identity and input.ownerId is ignored. In
+// vulnerable/partial mode the check that exists compares
+// the session to the client-supplied ownerId — so bob
+// passes it by naming himself, while input.id names
+// alice's document, and the write lands. A mismatched
+// ownerId is refused even in vulnerable mode: the bug
+// is the identity source, not a missing check.
+func (s *Server) updateOneLocked(who string, f rootField, vars map[string]any, fragments map[string]fragmentDef, path []any) (any, map[string]any) {
+	input := map[string]any{}
+	if raw, ok := f.Args["input"]; ok {
+		if ref, isRef := raw.(varRef); isRef {
+			if m, isMap := vars[ref.name].(map[string]any); isMap {
+				input = m
+			}
+		} else if m, isMap := raw.(map[string]any); isMap {
+			// Literal input object: resolve any $variables
+			// nested inside it.
+			for k, v := range m {
+				if ref, isRef := v.(varRef); isRef {
+					input[k] = vars[ref.name]
+				} else {
+					input[k] = v
+				}
+			}
+		}
+	}
+	// Input object only: top-level arguments do not
+	// substitute for input fields, and non-string
+	// values are validation errors, never silent
+	// empty-string overwrites.
+	if len(input) == 0 {
+		return nil, gqlError("input argument required", "BAD_REQUEST", path)
+	}
+	for _, key := range []string{"id", "ownerId", "body"} {
+		if raw, present := input[key]; present {
+			if _, isStr := raw.(string); !isStr {
+				return nil, gqlError(key+" must be a string", "BAD_REQUEST", path)
+			}
+		}
+	}
+	get := func(name string) string {
+		v, _ := input[name].(string)
+		return v
+	}
+	id := get("id")
+	if raw, ok := decodeGlobalID(id); ok {
+		id = raw
+	}
+	ownerID := get("ownerId")
+	body := get("body")
+	if len(body) > 4096 {
+		return nil, gqlError("body too large", "BAD_REQUEST", path)
 	}
 	d, exists := s.docs[id]
 	if !exists {
-		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"deleteDocument": nil}})
-		return
+		return nil, nil
 	}
-	if s.enforces("deleteDocument") && d.Owner != who {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"data":   map[string]any{"deleteDocument": nil},
-			"errors": []any{map[string]any{"message": "FORBIDDEN", "extensions": map[string]any{"code": "FORBIDDEN"}}},
-		})
-		return
+	if s.enforces("updateDocument") {
+		if d.Owner != who {
+			return nil, gqlError("FORBIDDEN", "FORBIDDEN", path)
+		}
+	} else if ownerID != who {
+		// The misplaced check: session vs client-supplied
+		// ownerId. Naming anyone else — or omitting
+		// ownerId entirely — fails; naming yourself
+		// passes for any document ID. (Omission passing
+		// would be a missing check, a different bug
+		// class than the one labelled; reviewer
+		// finding 2026-12-20.)
+		return nil, gqlError("FORBIDDEN", "FORBIDDEN", path)
 	}
-	delete(s.docs, id)
-	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"deleteDocument": map[string]any{"id": GlobalID(id), "deleted": true}}})
+	d.Body = body
+	return docSelected(d, f.Selection, vars, fragments), nil
 }
 
 // ---- live proof runner ----
@@ -325,6 +1166,8 @@ type Report struct {
 	Paths      []PathResult `json:"paths"` // read paths, ConfirmTwice-applied
 	Delete     PathResult   `json:"delete"`
 	DeleteRuns int          `json:"delete_runs"`
+	Update     PathResult   `json:"update"`
+	UpdateRuns int          `json:"update_runs"`
 	CleanupOK  bool         `json:"cleanup_verified"`
 	ElapsedMS  int64        `json:"elapsed_ms"`
 	Note       string       `json:"note"`
@@ -340,7 +1183,44 @@ const (
 	qNode     = `query($id: ID!) { node(id: $id) { id title body owner } }`
 	qViewer   = `query { viewer { documents { id title body owner } } }`
 	mDelete   = `mutation($id: ID!) { deleteDocument(id: $id) { id deleted } }`
+	mUpdate   = `mutation($input: UpdateDocumentInput!) { updateDocument(input: $input) { id title body owner } }`
+	// Bulk refetch mixing the caller's own ID, the
+	// victim's ID and a nonexistent ID in one list —
+	// the prep-checklist shape. Judged on the victim
+	// marker only; own + null entries are controls.
+	qNodes = `query($ids: [ID!]!) { nodes(ids: $ids) { id title body owner } }`
+	// Aliases: own object first, victim second, one
+	// operation. A resolver/guard that authorises only
+	// the first alias must not pass.
+	qAliasNode = `query($own: ID!, $victim: ID!) { mine: node(id: $own) { id title body owner } theirs: node(id: $victim) { id title body owner } }`
+	// Fragment spread + inline fragment on the direct
+	// field: authorisation must not depend on how the
+	// selection is written.
+	qFragment = `query($id: ID!) { document(id: $id) { ...DocFields ... on Document { owner } } } fragment DocFields on Document { id title body }`
+	// Relay connection pagination over the document
+	// collection: edges{node} must scope like viewer.
+	qConnection = `query($first: Int!) { documentsConnection(first: $first) { edges { cursor node { id title body owner } } pageInfo { hasNextPage } } }`
 )
+
+// qLiteral builds the literal-argument document read:
+// authorisation must not depend on the ID arriving as
+// a variable versus a literal in the document.
+func qLiteral(id string) string {
+	return `query { document(id: "` + id + `") { id title body owner } }`
+}
+
+// batchExchange builds a JSON-array batch body: a benign
+// own-object node read batched with the victim node
+// read. The benign element is the control; the victim
+// marker in element two is the proof.
+func batchExchange(url string) models.Exchange {
+	envs := []map[string]any{
+		{"query": qNode, "variables": map[string]any{"id": GlobalID("2")}},
+		{"query": qNode, "variables": map[string]any{"id": GlobalID("1")}},
+	}
+	raw, _ := json.Marshal(envs)
+	return models.Exchange{IdentityLabel: "alice", Method: "POST", URL: url, RequestBody: string(raw)}
+}
 
 // RunProofs executes the proof suite against a lab base
 // URL (loopback only — enforced via scope). Read paths
@@ -392,18 +1272,24 @@ func RunProofs(ctx context.Context, base string, srv *Server) (Report, error) {
 
 	rep := Report{Mode: srv.Mode, Note: "controlled local GraphQL lab (self-built); proves engine judging, not any third-party product"}
 	reads := []struct {
-		name, query string
-		vars        map[string]any
+		name string
+		ex   models.Exchange
 	}{
-		{"document", qDocument, map[string]any{"id": GlobalID("1")}},
-		{"node", qNode, map[string]any{"id": GlobalID("1")}},
-		{"viewer.documents", qViewer, nil},
+		{"document", exchange(url, qDocument, map[string]any{"id": GlobalID("1")})},
+		{"node", exchange(url, qNode, map[string]any{"id": GlobalID("1")})},
+		{"viewer.documents", exchange(url, qViewer, nil)},
+		{"nodes", exchange(url, qNodes, map[string]any{"ids": []string{GlobalID("2"), GlobalID("1"), GlobalID("99")}})},
+		{"alias.node", exchange(url, qAliasNode, map[string]any{"own": GlobalID("2"), "victim": GlobalID("1")})},
+		{"batch.node", batchExchange(url)},
+		{"document.fragment", exchange(url, qFragment, map[string]any{"id": GlobalID("1")})},
+		{"document.literal", exchange(url, qLiteral(GlobalID("1")), nil)},
+		{"documents.connection", exchange(url, qConnection, map[string]any{"first": 10})},
 	}
 	for _, rd := range reads {
 		t0 := time.Now()
 		var decisions []oracle.Decision
 		for run := 0; run < 2; run++ {
-			res, err := engine.Replay(ctx, exchange(url, rd.query, rd.vars), bob)
+			res, err := engine.Replay(ctx, rd.ex, bob)
 			if err != nil {
 				return Report{}, err
 			}
@@ -443,6 +1329,35 @@ func RunProofs(ctx context.Context, base string, srv *Server) (Report, error) {
 		Decision:   oracle.ConfirmTwice(delDecisions[0], delDecisions[1]),
 		DurationMS: time.Since(t0).Milliseconds()}
 	rep.DeleteRuns = 2
+
+	// Update (second identifier): bob names himself in
+	// input.ownerId and alice's document in input.id.
+	// Judged by owner post-state through stateverify,
+	// with an owner restore exchange so cleanup is
+	// verified identical, twice with replant between.
+	t0 = time.Now()
+	var updDecisions []oracle.Decision
+	for run := 0; run < 2; run++ {
+		srv.Replant()
+		restore := exchange(url, mUpdate, map[string]any{"input": map[string]any{
+			"id": GlobalID("1"), "ownerId": "alice", "body": srv.AliceMarker}})
+		res, err := stateverify.Run(ctx, stateverify.Input{
+			Engine: engine, Owner: alice, As: bob, Marker: srv.AliceMarker,
+			Read: exchange(url, qNode, map[string]any{"id": GlobalID("1")}),
+			Write: exchange(url, mUpdate, map[string]any{"input": map[string]any{
+				"id": GlobalID("1"), "ownerId": "bob", "body": "overwritten by bob"}}),
+			Restore: &restore,
+		})
+		if err != nil {
+			return Report{}, fmt.Errorf("gqllab: update run %d: %w", run+1, err)
+		}
+		updDecisions = append(updDecisions, res.Decision)
+		cleanup = cleanup && res.CleanupVerified
+	}
+	rep.Update = PathResult{Path: "updateDocument",
+		Decision:   oracle.ConfirmTwice(updDecisions[0], updDecisions[1]),
+		DurationMS: time.Since(t0).Milliseconds()}
+	rep.UpdateRuns = 2
 	rep.CleanupOK = cleanup
 	srv.Replant()
 	rep.ElapsedMS = time.Since(start).Milliseconds()
@@ -513,4 +1428,51 @@ func stripLiterals(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// DemoIdentitiesYAML renders the lab fixture identities
+// in the tool's identities-file shape, for
+// `gql-live --serve --identities-out`. These are
+// throwaway loopback fixture tokens, not credentials
+// for anything real; the file is still written 0600
+// by the caller and must stay out of version control
+// as a matter of habit.
+func DemoIdentitiesYAML() string {
+	return "# B0LA-HUNT3R controlled GraphQL lab fixture identities.\n" +
+		"# Loopback demo only — throwaway tokens, not real credentials.\n" +
+		"identities:\n" +
+		"  - label: alice\n    role: user\n    auth_headers:\n      Authorization: \"Bearer " + aliceToken + "\"\n    cookies: {}\n" +
+		"  - label: bob\n    role: user\n    auth_headers:\n      Authorization: \"Bearer " + bobToken + "\"\n    cookies: {}\n"
+}
+
+// introspectionPayload returns a minimal __schema /
+// __type answer naming the lab's root fields. It is
+// deliberately small: enough for discovery tooling to
+// enumerate document/node/nodes/deleteDocument/
+// updateDocument, nothing about stored documents.
+func introspectionPayload(f rootField, vars map[string]any) map[string]any {
+	field := func(name string) map[string]any { return map[string]any{"name": name} }
+	queryFields := []any{
+		field("document"), field("node"), field("nodes"),
+		field("viewer"), field("documentsConnection"),
+	}
+	mutationFields := []any{field("deleteDocument"), field("updateDocument")}
+	if f.Name == "__type" {
+		switch f.argString("name", vars) {
+		case "Query":
+			return map[string]any{"__typename": "__Type", "name": "Query", "fields": queryFields}
+		case "Mutation":
+			return map[string]any{"__typename": "__Type", "name": "Mutation", "fields": mutationFields}
+		case "Document":
+			return map[string]any{"__typename": "__Type", "name": "Document", "fields": []any{
+				field("id"), field("title"), field("body"), field("owner")}}
+		default:
+			return nil
+		}
+	}
+	return map[string]any{
+		"__typename":   "__Schema",
+		"queryType":    map[string]any{"__typename": "__Type", "name": "Query", "fields": queryFields},
+		"mutationType": map[string]any{"__typename": "__Type", "name": "Mutation", "fields": mutationFields},
+	}
 }
