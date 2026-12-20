@@ -29,7 +29,7 @@ func runMode(t *testing.T, mode Mode) (Report, *Server) {
 
 func TestVulnerableLabConfirmsReadAndDeleteTwice(t *testing.T) {
 	rep, srv := runMode(t, Vulnerable)
-	if len(rep.Paths) != 3 {
+	if len(rep.Paths) != 9 {
 		t.Fatalf("paths=%d", len(rep.Paths))
 	}
 	for _, p := range rep.Paths {
@@ -41,6 +41,13 @@ func TestVulnerableLabConfirmsReadAndDeleteTwice(t *testing.T) {
 	if rep.Delete.Decision.Verdict != oracle.Confirmed || !rep.Delete.Decision.Reportable ||
 		rep.Delete.Decision.Class != oracle.ClassObjectDelete {
 		t.Errorf("delete: %+v, want reportable CONFIRMED object_delete", rep.Delete.Decision)
+	}
+	if rep.Update.Decision.Verdict != oracle.Confirmed || !rep.Update.Decision.Reportable ||
+		rep.Update.Decision.Class != oracle.ClassStateTransition {
+		// POST mutation: the oracle classifies by
+		// transport shape (state_transition), not by
+		// GraphQL field name — recorded honestly.
+		t.Errorf("update: %+v, want reportable CONFIRMED state_transition", rep.Update.Decision)
 	}
 	if !rep.CleanupOK {
 		t.Error("cleanup not verified")
@@ -60,6 +67,9 @@ func TestDefendedLabNotConfirmedEverywhere(t *testing.T) {
 	}
 	if rep.Delete.Decision.Verdict != oracle.NotConfirmed {
 		t.Errorf("delete: %+v, want NOT_CONFIRMED", rep.Delete.Decision)
+	}
+	if rep.Update.Decision.Verdict != oracle.NotConfirmed || rep.Update.Decision.Reportable {
+		t.Errorf("update: %+v, want NOT_CONFIRMED", rep.Update.Decision)
 	}
 	if !rep.CleanupOK {
 		t.Error("defended delete must leave state intact / cleanup verified")
@@ -81,8 +91,23 @@ func TestPartialFixNodeAndDeleteStillConfirm(t *testing.T) {
 	if byPath["viewer.documents"].Verdict != oracle.NotConfirmed {
 		t.Errorf("viewer (fixed): %+v", byPath["viewer.documents"])
 	}
+	// 2026-12-20 paths: nodes/fragment/literal ride the
+	// fixed resolvers; alias/batch ride forgotten node.
+	for _, fixed := range []string{"nodes", "document.fragment", "document.literal", "documents.connection"} {
+		if byPath[fixed].Verdict != oracle.NotConfirmed || byPath[fixed].Reportable {
+			t.Errorf("%s (fixed in partial): %+v", fixed, byPath[fixed])
+		}
+	}
+	for _, forgotten := range []string{"alias.node", "batch.node"} {
+		if byPath[forgotten].Verdict != oracle.Confirmed || !byPath[forgotten].Reportable {
+			t.Errorf("%s (forgotten node in partial): %+v", forgotten, byPath[forgotten])
+		}
+	}
 	if rep.Delete.Decision.Verdict != oracle.Confirmed {
 		t.Errorf("delete (forgotten): %+v", rep.Delete.Decision)
+	}
+	if rep.Update.Decision.Verdict != oracle.Confirmed || !rep.Update.Decision.Reportable {
+		t.Errorf("update (forgotten): %+v", rep.Update.Decision)
 	}
 }
 
