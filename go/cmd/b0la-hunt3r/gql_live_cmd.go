@@ -2,10 +2,19 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/gqllab"
@@ -13,30 +22,93 @@ import (
 )
 
 // cmdGQLLive runs the controlled local GraphQL lab
-// proof suite (CLI 188, 2026-12-19): direct document,
-// node(id:) global-ID refetch, nested viewer.documents
-// and deleteDocument, each judged by the deterministic
-// oracle / stateverify and reproduced twice. Loopback
+// proof suite (CLI 188, 2026-12-19; paths extended
+// 2026-12-20): direct document, node(id:) global-ID
+// refetch, nodes(ids:) bulk, aliased and batched node
+// reads, fragment/literal-ID reads, nested
+// viewer.documents, deleteDocument and the
+// second-identifier updateDocument mutation, each
+// judged by the deterministic oracle / stateverify
+// and reproduced twice. Loopback
 // only, self-built lab — it proves engine judging of
 // GraphQL shapes, not any third-party product.
+const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]"
+
 func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	mode := gqllab.Vulnerable
 	asJSON := false
+	serve := false
+	port := 4000
+	markerFile, identitiesOut := "", ""
+	seenFlag := map[string]bool{}
+	value := func(i int) (string, bool) {
+		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+			return "", false
+		}
+		return argv[i+1], true
+	}
 	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--mode" && i+1 < len(argv) {
+		if seenFlag[argv[i]] {
+			fmt.Fprintln(stderr, gqlLiveUsage)
+			return 2
+		}
+		seenFlag[argv[i]] = true
+		switch argv[i] {
+		case "--mode":
+			if _, ok := value(i); !ok {
+				fmt.Fprintln(stderr, gqlLiveUsage)
+				return 2
+			}
 			mode = gqllab.Mode(argv[i+1])
 			i++
-			continue
-		}
-		if argv[i] == "--json" {
+		case "--json":
 			asJSON = true
-			continue
+		case "--serve":
+			serve = true
+		case "--port":
+			if _, ok := value(i); !ok {
+				fmt.Fprintln(stderr, gqlLiveUsage)
+				return 2
+			}
+			n, err := strconv.Atoi(argv[i+1])
+			if err != nil || n < 0 || n > 65535 {
+				fmt.Fprintf(stderr, "ERROR: invalid --port %q\n", argv[i+1])
+				return 2
+			}
+			port = n
+			i++
+		case "--marker-file":
+			if _, ok := value(i); !ok {
+				fmt.Fprintln(stderr, gqlLiveUsage)
+				return 2
+			}
+			markerFile = argv[i+1]
+			i++
+		case "--identities-out":
+			if _, ok := value(i); !ok {
+				fmt.Fprintln(stderr, gqlLiveUsage)
+				return 2
+			}
+			identitiesOut = argv[i+1]
+			i++
+		default:
+			fmt.Fprintln(stderr, gqlLiveUsage)
+			return 2
 		}
-		fmt.Fprintln(stderr, "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json]")
-		return 2
 	}
 	if !gqllab.ValidMode(mode) {
 		fmt.Fprintf(stderr, "ERROR: unknown mode %q (vulnerable|defended|partial)\n", mode)
+		return 2
+	}
+	if serve {
+		if asJSON {
+			fmt.Fprintln(stderr, "ERROR: --json does not combine with --serve")
+			return 2
+		}
+		return serveGQLLab(mode, port, markerFile, identitiesOut, stdout, stderr)
+	}
+	if markerFile != "" || identitiesOut != "" {
+		fmt.Fprintln(stderr, "ERROR: --marker-file/--identities-out need --serve")
 		return 2
 	}
 	srv, err := gqllab.New(mode)
@@ -71,6 +143,9 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  %-18s %s class=%s reportable=%v runs=%d cleanup_verified=%v (%d ms)\n",
 		rep.Delete.Path, rep.Delete.Decision.Verdict, gqlClassOrDash(rep.Delete.Decision),
 		rep.Delete.Decision.Reportable, rep.DeleteRuns, rep.CleanupOK, rep.Delete.DurationMS)
+	fmt.Fprintf(stdout, "  %-18s %s class=%s reportable=%v runs=%d cleanup_verified=%v (%d ms)\n",
+		rep.Update.Path, rep.Update.Decision.Verdict, gqlClassOrDash(rep.Update.Decision),
+		rep.Update.Decision.Reportable, rep.UpdateRuns, rep.CleanupOK, rep.Update.DurationMS)
 	fmt.Fprintf(stdout, "  total %d ms; note: %s\n", rep.ElapsedMS, rep.Note)
 	return 0
 }
@@ -84,4 +159,118 @@ func gqlClassOrDash(d oracle.Decision) string {
 		return "-"
 	}
 	return string(d.Class)
+}
+
+// startGQLLab binds the controlled lab on loopback
+// only (127.0.0.1, never 0.0.0.0 — a vulnerable demo
+// service must not become a LAN service) and serves in
+// the background. Port 0 picks a free port (tests).
+func startGQLLab(mode gqllab.Mode, port int) (*gqllab.Server, string, func(), error) {
+	srv, err := gqllab.New(mode)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	base, shutdown, err := listenGQLLab(srv, port)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return srv, base, shutdown, nil
+}
+
+func listenGQLLab(srv *gqllab.Server, port int) (string, func(), error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return "", nil, err
+	}
+	httpSrv := &http.Server{Handler: srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second}
+	go func() { _ = httpSrv.Serve(ln) }()
+	shutdown := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+	}
+	return "http://" + ln.Addr().String(), shutdown, nil
+}
+
+// writeLabFile0600 writes a demo file refusing to
+// overwrite: clobbering an operator's marker or
+// identities file would silently break their run.
+func writeLabFile0600(path, content string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// serveGQLLab runs the lab as a standalone loopback
+// service so the operator-facing commands
+// (authz-matrix with examples/authz-matrix-graphql-plan.json,
+// verify-write, replay) can be exercised against it
+// exactly as against a client GraphQL API. The marker
+// and fixture identities are written to 0600 files on
+// request; only the marker hash prints.
+func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, stdout, stderr io.Writer) int {
+	// Files first, listen second: a file failure must
+	// not leave a live lab (or a marker file for a dead
+	// one blocking the rerun via O_EXCL).
+	srv, err := gqllab.New(mode)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	// Roll back files we created if a later step
+	// fails: a marker file for a dead lab blocks the
+	// rerun via O_EXCL with a mismatched marker.
+	var created []string
+	rollback := func() {
+		for _, path := range created {
+			_ = os.Remove(path)
+		}
+	}
+	if markerFile != "" {
+		if err := writeLabFile0600(markerFile, srv.AliceMarker+"\n"); err != nil {
+			fmt.Fprintf(stderr, "ERROR: marker file: %v\n", err)
+			return 2
+		}
+		created = append(created, markerFile)
+	}
+	if identitiesOut != "" {
+		if err := writeLabFile0600(identitiesOut, gqllab.DemoIdentitiesYAML()); err != nil {
+			rollback()
+			fmt.Fprintf(stderr, "ERROR: identities file: %v\n", err)
+			return 2
+		}
+		created = append(created, identitiesOut)
+	}
+	base, shutdown, err := listenGQLLab(srv, port)
+	if err != nil {
+		rollback()
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	defer shutdown()
+	sum := sha256.Sum256([]byte(srv.AliceMarker))
+	fmt.Fprintf(stdout, "GraphQL controlled lab serving (mode=%s) at %s/graphql — loopback only, self-built demo, not a third-party product\n", mode, base)
+	fmt.Fprintf(stdout, "  alice document global ID: %s (marker sha256 %s)\n", gqllab.GlobalID("1"), hex.EncodeToString(sum[:]))
+	if markerFile != "" {
+		fmt.Fprintf(stdout, "  marker file: %s (mode 0600)\n", markerFile)
+	}
+	if identitiesOut != "" {
+		fmt.Fprintf(stdout, "  identities file: %s (mode 0600, fixture tokens)\n", identitiesOut)
+	}
+	fmt.Fprintln(stdout, "  Ctrl-C to stop")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	fmt.Fprintln(stdout, "lab stopped")
+	return 0
 }

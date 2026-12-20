@@ -458,8 +458,8 @@
 //	ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
 //	gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]  GraphQL multi-path probe plan (planning only)
 //	bench-manifest <manifest.json> [arm=verdicts.json ...]  benchmark manifest seal/score
-//	gql-live [--mode vulnerable|defended|partial] [--json]  controlled local GraphQL lab proof (loopback)
-//	autorize-import [--json|--csv] <verdicts.csv|verdicts.json>  normalise Autorize verdicts for bench-manifest
+//	gql-live [--mode M] [--json] | --serve [--port N]  controlled local GraphQL lab proof/demo (loopback)
+//	autorize-import [--json|--csv] [--truth <ground-truth.json>] <verdicts.csv|verdicts.json>  normalise/score Autorize verdicts
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -1282,8 +1282,8 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] <verdicts.csv|verdicts.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>] <verdicts.csv|verdicts.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1851,7 +1851,7 @@ func cmdXloc(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  exchanges scanned: %d\n", len(exchanges))
 	fmt.Fprintf(stdout, "  conflicts: %d\n", len(found))
 	for _, c := range found {
-		fmt.Fprintf(stdout, "  [%s] %s %s (%s)\n", c.Kind, c.Method, c.URL, c.IdentityLabel)
+		fmt.Fprintf(stdout, "  [%s] %s %s (%s)\n", c.Kind, c.Method, models.RedactURL(c.URL), c.IdentityLabel)
 		fmt.Fprintf(stdout, "    parameter %q\n", c.Parameter)
 		for _, loc := range []string{"path", "query", "body"} {
 			if values, ok := c.Locations[loc]; ok {
