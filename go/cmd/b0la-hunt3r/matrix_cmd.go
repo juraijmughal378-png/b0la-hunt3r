@@ -414,6 +414,11 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	}
 	row.Verdict = string(res.Decision.Verdict)
 	row.Class = string(res.Decision.Class)
+	if res.Decision.Verdict == oracle.NotConfirmed {
+		// No finding class beside NOT_CONFIRMED
+		// (same rule as verify-write/gql-live).
+		row.Class = ""
+	}
 	row.CleanupVerified = res.CleanupVerified
 	row.Detail = res.Decision.Reason + " | cleanup: " + res.CleanupDetail
 	if res.Decision.Verdict != oracle.Confirmed {
@@ -546,6 +551,9 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 	}
 	row.Verdict = string(decision.Verdict)
 	row.Class = string(decision.Class)
+	if decision.Verdict == oracle.NotConfirmed {
+		row.Class = ""
+	}
 	row.Reportable = decision.Reportable
 	row.Candidate = decision.Verdict == oracle.Confirmed && !decision.Reportable
 	row.CleanupVerified = true
@@ -630,6 +638,9 @@ func runMatrixFunctionCheck(engine *replay.Engine, owner, as models.Identity, ch
 	d := res.Decision
 	row.Verdict = string(d.Verdict)
 	row.Class = string(d.Class)
+	if d.Verdict == oracle.NotConfirmed {
+		row.Class = ""
+	}
 	row.Reportable = d.Reportable
 	row.Candidate = d.Verdict == oracle.Confirmed && !d.Reportable
 	row.CleanupVerified = res.CleanupVerified

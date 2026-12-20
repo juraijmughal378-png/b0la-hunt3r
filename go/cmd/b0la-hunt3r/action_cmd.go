@@ -157,7 +157,11 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 			leg.Result.Exchange.Status, leg.ProofPresent)
 	}
 	d := res.Decision
-	fmt.Fprintf(stdout, "  %s (%s, rule %s) — %s\n", d.Verdict, d.Class, d.Rule, d.Reason)
+	classStr := string(d.Class)
+	if d.Verdict == oracle.NotConfirmed {
+		classStr = "" // no finding class beside NOT_CONFIRMED
+	}
+	fmt.Fprintf(stdout, "  %s (%s, rule %s) — %s\n", d.Verdict, classOrDash(classStr), d.Rule, d.Reason)
 	if res.CleanupApplicable {
 		fmt.Fprintf(stdout, "  cleanup verified: %v — %s\n", res.CleanupVerified, res.CleanupDetail)
 	}
@@ -166,7 +170,7 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 	if out := fs.values["--json-out"]; out != "" {
 		row := matrixRow{
 			Name: method + " " + maskProof(fs.values["--url"], fs, marker), Kind: "function", Method: method,
-			Verdict: string(d.Verdict), Class: string(d.Class),
+			Verdict: string(d.Verdict), Class: classStr,
 			Reportable:      d.Reportable,
 			Candidate:       d.Verdict == oracle.Confirmed && !d.Reportable,
 			CleanupVerified: res.CleanupVerified,

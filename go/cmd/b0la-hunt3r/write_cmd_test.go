@@ -206,7 +206,8 @@ func TestVerifyWriteDefendedAndDeleteCandidate(t *testing.T) {
 		"--allow-writes", "--marker-file", markerFile, "--read-url", noteURL,
 		"--write-method", "PUT", "--write-url", noteURL, "--write-body", `{"body":"pwned"}`},
 		&stdout, &stderr)
-	if code != 0 || !strings.Contains(stdout.String(), "NOT_CONFIRMED") {
+	if code != 0 || !strings.Contains(stdout.String(), "NOT_CONFIRMED (-)") ||
+		strings.Contains(stdout.String(), "NOT_CONFIRMED (object_") {
 		t.Fatalf("defended exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 

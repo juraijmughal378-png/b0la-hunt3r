@@ -216,13 +216,13 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 		first, err := engine.Replay(context.Background(), ex, *as)
 		if err != nil {
 			skipped++
-			fmt.Fprintf(stdout, "  SKIP %s %s — %v\n", ex.Method, ex.URL, err)
+			fmt.Fprintf(stdout, "  SKIP %s %s — %v\n", ex.Method, models.RedactURL(ex.URL), err)
 			continue
 		}
 		second, err := engine.Replay(context.Background(), ex, *as)
 		if err != nil {
 			skipped++
-			fmt.Fprintf(stdout, "  SKIP %s %s — %v\n", ex.Method, ex.URL, err)
+			fmt.Fprintf(stdout, "  SKIP %s %s — %v\n", ex.Method, models.RedactURL(ex.URL), err)
 			continue
 		}
 		decision := oracle.ConfirmTwice(judge(first, "", ""), judge(second, "", ""))
@@ -278,10 +278,14 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		fmt.Fprintf(stdout, "  %s %s %s — %s\n", decision.Verdict, ex.Method, ex.URL, decision.Reason)
+		fmt.Fprintf(stdout, "  %s %s %s — %s\n", decision.Verdict, ex.Method, models.RedactURL(ex.URL), decision.Reason)
+		class := string(decision.Class)
+		if decision.Verdict == oracle.NotConfirmed {
+			class = "" // no finding class beside NOT_CONFIRMED
+		}
 		rows = append(rows, matrixRow{
-			Name: ex.Method + " " + ex.URL, Method: ex.Method,
-			Verdict: string(decision.Verdict), Class: string(decision.Class),
+			Name: ex.Method + " " + models.RedactURL(ex.URL), Method: ex.Method,
+			Verdict: string(decision.Verdict), Class: class,
 			Reportable: decision.Reportable,
 			Candidate:  decision.Verdict == oracle.Confirmed && !decision.Reportable,
 			Detail:     decision.Reason,
@@ -300,11 +304,18 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 					fmt.Fprintf(stderr, "ERROR: evidence pack: %v\n", err)
 					return 1
 				}
-				if err := writeEvidencePack(outDir, pack); err != nil {
+				// One subdir per finding: writing every
+				// pack into outDir itself let finding 2
+				// silently overwrite finding 1 (found
+				// live 2026-12-20, crAPI replay with 2
+				// reportable findings — only the last
+				// pack survived).
+				packDir := filepath.Join(outDir, evidencePackDirName(confirmed, ex))
+				if err := writeEvidencePack(packDir, pack); err != nil {
 					fmt.Fprintf(stderr, "ERROR: %v\n", err)
 					return 1
 				}
-				fmt.Fprintf(stdout, "    evidence pack written to %s\n", outDir)
+				fmt.Fprintf(stdout, "    evidence pack written to %s\n", packDir)
 			}
 		case decision.Verdict == oracle.Inconclusive:
 			inconclusive++
@@ -333,6 +344,21 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 }
 
 func writeEvidencePack(dir string, pack evidence.Pack) error {
+	// Never silently overwrite an earlier run's pack
+	// (counter resets per run) and never follow a
+	// pre-existing symlink at the pack path.
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("evidence pack dir %s is a symlink; refusing", dir)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("evidence pack dir %s already exists and is not empty; refusing to overwrite", dir)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -381,4 +407,78 @@ func decidingProbe(decision oracle.Decision, body string, values []oracle.Privat
 		return values[0].Value
 	}
 	return ""
+}
+
+// evidencePackDirName names one finding's pack
+// directory: finding-<n>-<method>-<path slug>. The
+// counter guarantees uniqueness even when two findings
+// share a path; the slug keeps the directory
+// recognisable without carrying query strings or IDs
+// longer than a path segment.
+func evidencePackDirName(n int, ex models.Exchange) string {
+	// Method sanitised like segments: a hostile method
+	// string must not traverse out of the pack dir.
+	var methodClean strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(ex.Method)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			methodClean.WriteRune(r)
+		} else {
+			methodClean.WriteByte('-')
+		}
+	}
+	slug := strings.Trim(methodClean.String(), "-")
+	if u, err := url.Parse(ex.URL); err == nil {
+		for _, seg := range strings.Split(u.Path, "/") {
+			if seg == "" {
+				continue
+			}
+			// Fold ID/token segments first: a pack
+			// directory name must not carry the object
+			// ID (or a token-shaped segment) verbatim.
+			seg = models.FoldPathSegment(seg)
+			// FoldPathSegment leaves UUID/ObjectId/
+			// numeric IDs to the caller's own rule;
+			// here that rule is: digit-bearing long or
+			// all-digit segments are IDs, not route.
+			if seg != "{id}" && seg != "{redacted}" {
+				digits, letters := 0, 0
+				for _, r := range seg {
+					switch {
+					case r >= '0' && r <= '9':
+						digits++
+					case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+						letters++
+					}
+				}
+				if digits > 0 && (letters == 0 || len(seg) >= 4) {
+					// Short alphanumeric IDs (abc123)
+					// fold too; version segments
+					// (v2) are shorter than 4.
+					seg = "{id}"
+				}
+			}
+			var clean strings.Builder
+			for _, r := range strings.ToLower(seg) {
+				if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+					clean.WriteRune(r)
+				} else {
+					clean.WriteByte('-')
+				}
+			}
+			part := strings.Trim(clean.String(), "-")
+			if len(part) > 24 {
+				part = part[:24]
+			}
+			if part != "" {
+				slug += "-" + part
+			}
+			if len(slug) > 72 {
+				break
+			}
+		}
+	}
+	if slug == "" {
+		slug = "finding"
+	}
+	return fmt.Sprintf("finding-%d-%s", n, slug)
 }

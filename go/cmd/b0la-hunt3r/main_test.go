@@ -497,14 +497,19 @@ func TestIdsCommandOnSampleExport(t *testing.T) {
 }
 
 func TestIdsEntropyMatchesPythonFloat(t *testing.T) {
-	// Pins the `ids` entropy line to Python's float repr: 122.0,
-	// not Go's %v 122.
+	// Pins the `ids` entropy line to Python's float
+	// repr (one decimal, e.g. ~122.0), not Go's %v
+	// integer form. The exact value depends on the
+	// gitignored lab recordings and changes on every
+	// re-seed, so the FORMAT is pinned, not the number
+	// (2026-12-20: re-seeding crAPI broke the exact
+	// value pin twice in one day).
 	code, out, _ := runCLI("ids", "../../../labs/recordings/crapi-alice.har.json", "../../../labs/recordings/crapi-bob.har.json")
 	if code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
-	if !strings.Contains(out, "entropy (rough): ~122.0 bits") {
-		t.Fatalf("stdout missing 'entropy (rough): ~122.0 bits':\n%s", out)
+	if !regexp.MustCompile(`entropy \(rough\): ~[0-9]+\.[0-9] bits`).MatchString(out) {
+		t.Fatalf("stdout missing entropy line in Python float format:\n%s", out)
 	}
 }
 

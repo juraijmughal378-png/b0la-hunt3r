@@ -413,9 +413,13 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 		if out == "" {
 			return
 		}
+		classStr := string(class)
+		if verdict == oracle.NotConfirmed {
+			classStr = "" // no finding class beside NOT_CONFIRMED, JSON included
+		}
 		row := matrixRow{
 			Name: writeMethod + " " + models.RedactURL(fs.values["--write-url"]), Method: writeMethod,
-			Verdict: string(verdict), Class: string(class), Reportable: reportable,
+			Verdict: string(verdict), Class: classStr, Reportable: reportable,
 			Candidate: candidate, CleanupVerified: cleanup, Detail: detail,
 			DurationMillis: time.Since(start).Milliseconds(),
 		}
@@ -463,6 +467,11 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 	decision := oracle.ConfirmTwice(first.Decision, second.Decision)
 	if !decision.Reportable {
 		fmt.Fprintf(stdout, "  NOT REPORTABLE: %s — %s\n", decision.Verdict, decision.Reason)
+		// Write JSON here too: a stale --json-out from
+		// an earlier run must not look current.
+		writeJSON(decision.Verdict, decision.Class, false,
+			decision.Verdict == oracle.Confirmed, second.CleanupVerified,
+			decision.Reason+" | not reportable")
 		return 3
 	}
 	fmt.Fprintf(stdout, "  REPORTABLE FINDING: %s (%s) — %s\n", decision.Class, decision.Rule, decision.Reason)
@@ -496,7 +505,12 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 }
 
 func printWriteResult(stdout io.Writer, label string, res stateverify.Result) {
-	fmt.Fprintf(stdout, "  %s: %s (%s) — %s\n", label, res.Decision.Verdict, res.Decision.Class, res.Decision.Reason)
+	// Only CONFIRMED earns a finding class in print: a
+	// defended DELETE carrying object_delete beside
+	// NOT_CONFIRMED reads like a finding (same rule as
+	// gql-live output, applied here 2026-12-20 after the
+	// live Juice delete printed that shape).
+	fmt.Fprintf(stdout, "  %s: %s (%s) — %s\n", label, res.Decision.Verdict, gqlClassOrDash(res.Decision), res.Decision.Reason)
 	fmt.Fprintf(stdout, "  %s cleanup verified: %v — %s\n", label, res.CleanupVerified, res.CleanupDetail)
 }
 

@@ -76,7 +76,7 @@ func TestAuthzMatrixFunctionChecks(t *testing.T) {
 			code, out, stderr.String())
 	}
 	if !strings.Contains(out, "admin-users-vuln | GET | CONFIRMED | function_level | true") ||
-		!strings.Contains(out, "admin-users-safe | GET | NOT_CONFIRMED | function_level | false") ||
+		!strings.Contains(out, "admin-users-safe | GET | NOT_CONFIRMED | - | false") ||
 		!strings.Contains(out, "reportable findings: 1") {
 		t.Fatalf("unexpected matrix output:\n%s", out)
 	}
