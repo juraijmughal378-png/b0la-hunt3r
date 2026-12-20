@@ -1,0 +1,6 @@
+[
+  {"case_id": "sample-read-1", "vulnerable": true, "class": "read-bola"},
+  {"case_id": "sample-delete-1", "vulnerable": true, "class": "delete-bola"},
+  {"case_id": "sample-function-1", "vulnerable": false, "class": "shared-data"},
+  {"case_id": "sample-soft200-1", "vulnerable": false, "class": "soft-200"}
+]

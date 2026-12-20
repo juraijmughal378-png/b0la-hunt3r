@@ -1,0 +1,629 @@
+package autorizeimport
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+// Scoring imported Autorize verdicts against sealed
+// ground truth, for the real Autorize benchmark
+// preparation. This file runs no tool and claims no
+// result; it only compares labels the operator
+// already imported (Parse) with labels authored
+// before the run.
+//
+// Honest accounting, by design:
+//
+//   - "Bypassed!" (positive) on a vulnerable case is a
+//     TP; on a safe case an FP. The classic Autorize
+//     FPs land here unchanged: a soft-200 error page
+//     or intentionally shared data that looks like a
+//     bypass is still an FP, however understandable.
+//   - "Is enforced!" (negative) on a safe case is a
+//     TN; on a vulnerable case an FN.
+//   - "Is enforced??" (indeterminate/uncertain) is
+//     NEITHER correct NOR an FP NOR a TN/FN. It is
+//     counted in its own bucket, split by ground
+//     truth, and reported as an uncertain rate. It
+//     must never be silently folded into either side
+//     to flatter precision or recall.
+//   - A ground-truth case with no verdict is Missing,
+//     not "enforced": the tool never judged it.
+//   - A verdict for a case with no ground truth is
+//     Extra: listed, counted, and excluded from every
+//     confusion count (scoring it would invent truth).
+//
+// Two recalls are reported so the uncertain/missing
+// handling cannot hide: Recall is TP over ALL
+// vulnerable ground-truth cases (uncertain and
+// missing vulnerable cases were not found, so they
+// stay in the denominator without being mislabelled
+// FN), and DecidedRecall is TP/(TP+FN) over decided
+// verdicts only. F1 pairs Precision with Recall.
+// This deliberately differs from
+// benchmanifest.Manifest.ScoreExternal, which folds
+// uncertain/missing vulnerable cases into FN; the
+// numbers reconcile as
+// ScoreExternal.FN == FN + UncertainVulnerable +
+// MissingVulnerable.
+//
+// Ground truth carries no credential fields: the
+// struct has none, ParseGroundTruth refuses unknown
+// and credential-bearing keys, and errors never echo
+// field names or values.
+
+const (
+	// MaxGroundTruth caps the label set, matching
+	// MaxVerdicts: a benchmark arm is hundreds of
+	// cases, not millions.
+	MaxGroundTruth = 10000
+	// MaxClassLen caps a ground-truth class label
+	// ("read-bola", "soft-200", "shared-data", ...).
+	MaxClassLen = 64
+	// NoClass groups cases whose label carries no
+	// class when other cases do.
+	NoClass = "(no class)"
+)
+
+// GroundTruth is one sealed label. Vulnerable is the
+// reportable-exploitable-private truth authored
+// before either tool ran. Class is optional
+// ("read-bola", "write-bola", "soft-200",
+// "shared-data", "function-level", ...); when any
+// label carries one, ScoreVerdicts reports a
+// per-class breakdown.
+type GroundTruth struct {
+	CaseID     string `json:"case_id"`
+	Vulnerable bool   `json:"vulnerable"`
+	Class      string `json:"class,omitempty"`
+}
+
+// Confusion is the decided-verdict confusion matrix
+// plus the buckets that must not be folded into it.
+// Invariants (checked in tests):
+//
+//	TP+FP+TN+FN+Uncertain == Matched
+//	Matched+Missing == Total
+//	Uncertain == UncertainVulnerable+UncertainSafe
+//	Missing == MissingVulnerable+MissingSafe
+//	Total == Vulnerable+Safe
+type Confusion struct {
+	TP int `json:"tp"`
+	FP int `json:"fp"`
+	TN int `json:"tn"`
+	// FN counts decided negatives ("Is enforced!")
+	// on vulnerable cases only. Uncertain and
+	// missing vulnerable cases are separate fields,
+	// not FN.
+	FN int `json:"fn"`
+
+	Uncertain           int `json:"uncertain"`
+	UncertainVulnerable int `json:"uncertain_vulnerable"`
+	UncertainSafe       int `json:"uncertain_safe"`
+
+	Missing           int `json:"missing"`
+	MissingVulnerable int `json:"missing_vulnerable"`
+	MissingSafe       int `json:"missing_safe"`
+
+	// Matched is ground-truth cases with a verdict;
+	// Total is all ground-truth cases in scope.
+	Matched    int `json:"matched"`
+	Total      int `json:"total"`
+	Vulnerable int `json:"vulnerable"`
+	Safe       int `json:"safe"`
+}
+
+// Metrics derived from a Confusion. A nil pointer
+// means the denominator was zero: the metric is
+// undefined, not 0 and not 1. Precision with no
+// positive claims is undefined; precision with
+// positive claims that are all wrong is exactly 0,
+// and F1 then is exactly 0 too — the worst score
+// must not hide behind "n/a".
+type Metrics struct {
+	// Precision = TP/(TP+FP). Uncertain verdicts are
+	// not positive claims, so they enter neither
+	// side; their cost is UncertainRate and triage,
+	// not precision.
+	Precision *float64 `json:"precision"`
+	// Recall = TP/Vulnerable over ALL vulnerable
+	// ground truth (uncertain/missing included in
+	// the denominator: not found is not found).
+	Recall *float64 `json:"recall"`
+	// DecidedRecall = TP/(TP+FN), decided verdicts
+	// only. Reported alongside Recall, never instead
+	// of it.
+	DecidedRecall *float64 `json:"decided_recall"`
+	// F1 is the harmonic mean of Precision and
+	// Recall; nil when Precision or Recall is undefined
+	// (JSON null, never omitted: absent must not read
+	// as 0 downstream).
+	F1 *float64 `json:"f1"`
+	// Specificity = TN/(TN+FP), decided safe cases.
+	Specificity *float64 `json:"specificity"`
+	// AccuracyDecided = (TP+TN)/(TP+FP+TN+FN).
+	// Uncertain and missing are excluded, which is
+	// exactly why it is labelled "decided" and never
+	// reported alone.
+	AccuracyDecided *float64 `json:"accuracy_decided"`
+	// UncertainRate = Uncertain/Matched.
+	UncertainRate *float64 `json:"uncertain_rate"`
+	// Coverage = Matched/Total.
+	Coverage *float64 `json:"coverage"`
+}
+
+// ClassScore is one class's confusion + metrics.
+// Extra verdicts have no ground truth and therefore
+// no class; they appear only in the overall score.
+type ClassScore struct {
+	Class string `json:"class"`
+	Confusion
+	Metrics
+}
+
+// BenchmarkScore is the full comparison. MissingIDs
+// and ExtraIDs are sorted; Extra verdicts are
+// excluded from Confusion. ByClass is sorted by
+// class and is empty when no label carries a class.
+type BenchmarkScore struct {
+	Confusion
+	Metrics
+	Extra      int          `json:"extra"`
+	MissingIDs []string     `json:"missing_ids,omitempty"`
+	ExtraIDs   []string     `json:"extra_ids,omitempty"`
+	ByClass    []ClassScore `json:"by_class,omitempty"`
+}
+
+func scoreRatio(num, den int) *float64 {
+	if den == 0 {
+		return nil
+	}
+	r := float64(num) / float64(den)
+	return &r
+}
+
+func metricsFor(c Confusion) Metrics {
+	m := Metrics{
+		Precision:       scoreRatio(c.TP, c.TP+c.FP),
+		Recall:          scoreRatio(c.TP, c.Vulnerable),
+		DecidedRecall:   scoreRatio(c.TP, c.TP+c.FN),
+		Specificity:     scoreRatio(c.TN, c.TN+c.FP),
+		AccuracyDecided: scoreRatio(c.TP+c.TN, c.TP+c.FP+c.TN+c.FN),
+		UncertainRate:   scoreRatio(c.Uncertain, c.Matched),
+		Coverage:        scoreRatio(c.Matched, c.Total),
+	}
+	if m.Precision != nil && m.Recall != nil {
+		f1 := 0.0
+		if *m.Precision+*m.Recall > 0 {
+			f1 = 2 * *m.Precision * *m.Recall / (*m.Precision + *m.Recall)
+		}
+		m.F1 = &f1
+	}
+	return m
+}
+
+// validClass restricts class labels to the same safe
+// charset as case IDs, so a class is always safe to
+// print in Markdown/CSV and can never smuggle a URL,
+// an email, or a pasted token into a report.
+func validClass(class string) bool {
+	if class == "" || len(class) > MaxClassLen {
+		return false
+	}
+	for i, r := range class {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case i > 0 && (r == '.' || r == '_' || r == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateGroundTruth checks the label set strictly:
+// non-empty, capped, valid unique case IDs (exact or
+// case-folded duplicates refused), valid classes,
+// no credential-shaped class, and no two class
+// spellings that differ only by letter case (a
+// spreadsheet fold would merge them silently).
+func validateGroundTruth(truth []GroundTruth) error {
+	if len(truth) == 0 {
+		return fmt.Errorf("autorizeimport: no ground-truth labels to score against")
+	}
+	if len(truth) > MaxGroundTruth {
+		return fmt.Errorf("%w: more than %d ground-truth labels", ErrTooLarge, MaxGroundTruth)
+	}
+	byID := map[string]bool{}
+	byFold := map[string]string{}
+	classFold := map[string]string{}
+	for i, g := range truth {
+		if !validCaseID(g.CaseID) {
+			return fmt.Errorf("autorizeimport: ground-truth entry %d: %w", i+1, ErrBadCaseID)
+		}
+		if byID[g.CaseID] {
+			return fmt.Errorf("autorizeimport: %w %q in ground truth", ErrDuplicate, g.CaseID)
+		}
+		if prev, clash := byFold[strings.ToLower(g.CaseID)]; clash {
+			return fmt.Errorf("autorizeimport: %w: ground-truth case IDs %q and %q differ only by letter case",
+				ErrAmbiguous, prev, g.CaseID)
+		}
+		byID[g.CaseID] = true
+		byFold[strings.ToLower(g.CaseID)] = g.CaseID
+		if g.Class == "" {
+			continue
+		}
+		if isCredentialField(normaliseFieldName(g.Class)) {
+			return fmt.Errorf("autorizeimport: ground-truth entry %d: %w", i+1, ErrCredentialField)
+		}
+		if !validClass(g.Class) {
+			return fmt.Errorf("autorizeimport: ground-truth entry %d: invalid class (want 1-%d chars of [A-Za-z0-9._-], starting alphanumeric)",
+				i+1, MaxClassLen)
+		}
+		if prev, clash := classFold[strings.ToLower(g.Class)]; clash && prev != g.Class {
+			return fmt.Errorf("autorizeimport: %w: classes %q and %q differ only by letter case",
+				ErrAmbiguous, prev, g.Class)
+		}
+		classFold[strings.ToLower(g.Class)] = g.Class
+	}
+	return nil
+}
+
+// validateVerdicts re-checks a Result that may have
+// been built by hand instead of by Parse: capped,
+// valid unique case IDs, labels in the known
+// vocabulary, and any recorded Source must normalise
+// to the same label (an inconsistent row is refused,
+// not scored on trust).
+func validateVerdicts(res Result) error {
+	if len(res.Verdicts) > MaxVerdicts {
+		return fmt.Errorf("%w: more than %d verdicts", ErrTooLarge, MaxVerdicts)
+	}
+	byID := map[string]bool{}
+	byFold := map[string]string{}
+	for i, v := range res.Verdicts {
+		if !validCaseID(v.CaseID) {
+			return fmt.Errorf("autorizeimport: verdict entry %d: %w", i+1, ErrBadCaseID)
+		}
+		if byID[v.CaseID] {
+			return fmt.Errorf("autorizeimport: %w %q in verdicts", ErrDuplicate, v.CaseID)
+		}
+		if prev, clash := byFold[strings.ToLower(v.CaseID)]; clash {
+			return fmt.Errorf("autorizeimport: %w: verdict case IDs %q and %q differ only by letter case",
+				ErrAmbiguous, prev, v.CaseID)
+		}
+		byID[v.CaseID] = true
+		byFold[strings.ToLower(v.CaseID)] = v.CaseID
+		switch v.Label {
+		case Positive, Negative, Indeterminate:
+		default:
+			return fmt.Errorf("autorizeimport: verdict for case %q: %w", v.CaseID, ErrUnknownVerdict)
+		}
+		if strings.TrimSpace(v.Source) != "" {
+			label, _, err := NormaliseVerdict(v.Source)
+			if err != nil || label != v.Label {
+				return fmt.Errorf("autorizeimport: verdict for case %q: source text disagrees with its label; re-import instead of hand-editing",
+					v.CaseID)
+			}
+		}
+	}
+	return nil
+}
+
+// ScoreVerdicts compares imported verdicts with
+// ground-truth labels per case ID. Missing and extra
+// cases are reported, never silently dropped or
+// scored. An empty verdict set is scorable (every
+// case missing, precision undefined); empty ground
+// truth is refused.
+func ScoreVerdicts(res Result, truth []GroundTruth) (BenchmarkScore, error) {
+	if err := validateGroundTruth(truth); err != nil {
+		return BenchmarkScore{}, err
+	}
+	if err := validateVerdicts(res); err != nil {
+		return BenchmarkScore{}, err
+	}
+
+	verdictByID := make(map[string]string, len(res.Verdicts))
+	for _, v := range res.Verdicts {
+		verdictByID[v.CaseID] = v.Label
+	}
+	truthIDs := make(map[string]bool, len(truth))
+	anyClass := false
+	for _, g := range truth {
+		truthIDs[g.CaseID] = true
+		if g.Class != "" {
+			anyClass = true
+		}
+	}
+
+	var out BenchmarkScore
+	byClass := map[string]*Confusion{}
+	classOf := func(g GroundTruth) *Confusion {
+		if !anyClass {
+			return nil
+		}
+		name := g.Class
+		if name == "" {
+			name = NoClass
+		}
+		c, ok := byClass[name]
+		if !ok {
+			c = &Confusion{}
+			byClass[name] = c
+		}
+		return c
+	}
+	// add applies one case to the overall confusion
+	// and, when classes exist, to its class bucket,
+	// through the same code so they cannot diverge.
+	add := func(g GroundTruth, apply func(*Confusion)) {
+		apply(&out.Confusion)
+		if c := classOf(g); c != nil {
+			apply(c)
+		}
+	}
+
+	for _, g := range truth {
+		add(g, func(c *Confusion) {
+			c.Total++
+			if g.Vulnerable {
+				c.Vulnerable++
+			} else {
+				c.Safe++
+			}
+		})
+		label, ok := verdictByID[g.CaseID]
+		if !ok {
+			out.MissingIDs = append(out.MissingIDs, g.CaseID)
+			add(g, func(c *Confusion) {
+				c.Missing++
+				if g.Vulnerable {
+					c.MissingVulnerable++
+				} else {
+					c.MissingSafe++
+				}
+			})
+			continue
+		}
+		add(g, func(c *Confusion) {
+			c.Matched++
+			switch {
+			case label == Indeterminate:
+				// Neither correct nor FP/TN/FN.
+				c.Uncertain++
+				if g.Vulnerable {
+					c.UncertainVulnerable++
+				} else {
+					c.UncertainSafe++
+				}
+			case label == Positive && g.Vulnerable:
+				c.TP++
+			case label == Positive:
+				c.FP++
+			case g.Vulnerable: // Negative on vulnerable
+				c.FN++
+			default: // Negative on safe
+				c.TN++
+			}
+		})
+	}
+	for _, v := range res.Verdicts {
+		if !truthIDs[v.CaseID] {
+			out.ExtraIDs = append(out.ExtraIDs, v.CaseID)
+		}
+	}
+	sort.Strings(out.MissingIDs)
+	sort.Strings(out.ExtraIDs)
+	out.Extra = len(out.ExtraIDs)
+	out.Metrics = metricsFor(out.Confusion)
+
+	if anyClass {
+		names := make([]string, 0, len(byClass))
+		for name := range byClass {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			c := *byClass[name]
+			out.ByClass = append(out.ByClass, ClassScore{
+				Class: name, Confusion: c, Metrics: metricsFor(c),
+			})
+		}
+	}
+	return out, nil
+}
+
+// ParseGroundTruth parses a JSON array of labels:
+//
+//	[{"case_id": "...", "vulnerable": true, "class": "read-bola"}]
+//
+// Strict: size/verdict caps as in Parse, unknown
+// fields refused, credential-bearing keys refused
+// with ErrCredentialField, "vulnerable" must be
+// present and boolean (an absent label must not
+// default to safe), duplicate keys in an object
+// refused, trailing data refused. Field names and
+// values are never echoed in errors.
+func ParseGroundTruth(r io.Reader) ([]GroundTruth, error) {
+	raw, err := readCapped(r)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, jsonErr(err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return nil, fmt.Errorf("autorizeimport: ground truth must be a JSON array of label objects")
+	}
+	var out []GroundTruth
+	for dec.More() {
+		if len(out) >= MaxGroundTruth {
+			return nil, fmt.Errorf("%w: more than %d ground-truth labels", ErrTooLarge, MaxGroundTruth)
+		}
+		entry := len(out) + 1
+		where := fmt.Sprintf("ground-truth entry %d", entry)
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, jsonErr(err)
+		}
+		if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+			return nil, fmt.Errorf("autorizeimport: %s: label must be a JSON object", where)
+		}
+		var g GroundTruth
+		haveID, haveVuln, haveClass := false, false, false
+		seen := map[string]bool{}
+		for dec.More() {
+			key, err := nextKey(dec)
+			if err != nil {
+				return nil, err
+			}
+			n := normaliseFieldName(key)
+			if seen[n] {
+				return nil, fmt.Errorf("autorizeimport: %s: duplicate key in label object", where)
+			}
+			seen[n] = true
+			switch {
+			case classifyField(key) == fieldCredential:
+				return nil, fmt.Errorf("autorizeimport: %s: %w", where, ErrCredentialField)
+			case n == "caseid":
+				s, err := nextString(dec, where, "case ID")
+				if err != nil {
+					return nil, err
+				}
+				g.CaseID, haveID = s, true
+			case n == "vulnerable":
+				var v any
+				if err := dec.Decode(&v); err != nil {
+					return nil, jsonErr(err)
+				}
+				b, ok := v.(bool)
+				if !ok {
+					return nil, fmt.Errorf("autorizeimport: %s: vulnerable must be true or false", where)
+				}
+				g.Vulnerable, haveVuln = b, true
+			case n == "class":
+				s, err := nextString(dec, where, "class")
+				if err != nil {
+					return nil, err
+				}
+				g.Class, haveClass = s, true
+			default:
+				return nil, fmt.Errorf("autorizeimport: %s: unknown field in label object (want case_id, vulnerable, class)", where)
+			}
+		}
+		if _, err := dec.Token(); err != nil { // '}'
+			return nil, jsonErr(err)
+		}
+		if !haveID {
+			return nil, fmt.Errorf("autorizeimport: %s: label has no case_id", where)
+		}
+		if !haveVuln {
+			return nil, fmt.Errorf("autorizeimport: %s: label has no vulnerable field; an absent label is not \"safe\"", where)
+		}
+		_ = haveClass // class is optional
+		out = append(out, g)
+	}
+	if _, err := dec.Token(); err != nil { // ']'
+		return nil, jsonErr(err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("autorizeimport: trailing data after ground-truth JSON")
+		}
+		return nil, jsonErr(err)
+	}
+	if err := validateGroundTruth(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func fmtMetric(m *float64) string {
+	if m == nil {
+		return "n/a (undefined: denominator 0)"
+	}
+	return fmt.Sprintf("%.3f", *m)
+}
+
+func fmtRate(m *float64) string {
+	if m == nil {
+		return "n/a (undefined: denominator 0)"
+	}
+	return fmt.Sprintf("%.3f (%.1f%%)", *m, *m*100)
+}
+
+// Markdown renders the score as a deterministic
+// summary for the benchmark report. Uncertain is
+// labelled as neither correct nor a false positive,
+// missing as never judged, and extra verdicts as
+// excluded; denominators are shown so no metric can
+// be quoted without its base.
+func (s BenchmarkScore) Markdown() string {
+	c := s.Confusion
+	var b strings.Builder
+	b.WriteString("## Autorize verdicts vs ground truth\n\n")
+	fmt.Fprintf(&b, "Ground truth: %d case(s) (%d vulnerable, %d safe). "+
+		"Matched verdicts: %d. Missing: %d. Extra (no ground truth, excluded): %d.\n\n",
+		c.Total, c.Vulnerable, c.Safe, c.Matched, c.Missing, s.Extra)
+
+	b.WriteString("| Outcome | Count | Meaning |\n")
+	b.WriteString("|---|---:|---|\n")
+	fmt.Fprintf(&b, "| TP | %d | \"Bypassed!\" on a vulnerable case |\n", c.TP)
+	fmt.Fprintf(&b, "| FP | %d | \"Bypassed!\" on a safe case (incl. soft-200 / shared-data look-alikes) |\n", c.FP)
+	fmt.Fprintf(&b, "| TN | %d | \"Is enforced!\" on a safe case |\n", c.TN)
+	fmt.Fprintf(&b, "| FN | %d | \"Is enforced!\" on a vulnerable case |\n", c.FN)
+	fmt.Fprintf(&b, "| Uncertain | %d | \"Is enforced??\" — neither correct nor a false positive, and not a TN/FN either (%d on vulnerable, %d on safe) |\n",
+		c.Uncertain, c.UncertainVulnerable, c.UncertainSafe)
+	fmt.Fprintf(&b, "| Missing | %d | no verdict — never judged, not counted as enforced (%d vulnerable, %d safe) |\n",
+		c.Missing, c.MissingVulnerable, c.MissingSafe)
+	fmt.Fprintf(&b, "| Extra | %d | verdict with no ground-truth case — listed below, excluded from all counts above |\n\n", s.Extra)
+
+	b.WriteString("| Metric | Value | Denominator |\n")
+	b.WriteString("|---|---:|---|\n")
+	fmt.Fprintf(&b, "| Precision | %s | TP/(TP+FP) = %d/%d |\n",
+		fmtMetric(s.Precision), c.TP, c.TP+c.FP)
+	fmt.Fprintf(&b, "| Recall | %s | TP/all vulnerable = %d/%d (uncertain and missing vulnerable cases stay in the denominator: not found) |\n",
+		fmtMetric(s.Recall), c.TP, c.Vulnerable)
+	fmt.Fprintf(&b, "| Decided recall | %s | TP/(TP+FN) = %d/%d (decided verdicts only; report alongside recall, never instead of it) |\n",
+		fmtMetric(s.DecidedRecall), c.TP, c.TP+c.FN)
+	fmt.Fprintf(&b, "| F1 | %s | harmonic mean of precision and recall |\n", fmtMetric(s.F1))
+	fmt.Fprintf(&b, "| Specificity | %s | TN/(TN+FP) = %d/%d |\n",
+		fmtMetric(s.Specificity), c.TN, c.TN+c.FP)
+	fmt.Fprintf(&b, "| Accuracy (decided only) | %s | (TP+TN)/(TP+FP+TN+FN) = %d/%d; uncertain/missing excluded |\n",
+		fmtMetric(s.AccuracyDecided), c.TP+c.TN, c.TP+c.FP+c.TN+c.FN)
+	fmt.Fprintf(&b, "| Uncertain rate | %s | uncertain/matched = %d/%d |\n",
+		fmtRate(s.UncertainRate), c.Uncertain, c.Matched)
+	fmt.Fprintf(&b, "| Coverage | %s | matched/ground truth = %d/%d |\n\n",
+		fmtRate(s.Coverage), c.Matched, c.Total)
+
+	if len(s.ByClass) > 0 {
+		b.WriteString("### Per class\n\n")
+		b.WriteString("| Class | Total | Vuln | TP | FP | TN | FN | Uncertain | Missing | Precision | Recall | F1 |\n")
+		b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+		for _, cs := range s.ByClass {
+			fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %s | %s | %s |\n",
+				cs.Class, cs.Total, cs.Vulnerable, cs.TP, cs.FP, cs.TN, cs.FN,
+				cs.Uncertain, cs.Missing,
+				fmtMetric(cs.Precision), fmtMetric(cs.Recall), fmtMetric(cs.F1))
+		}
+		b.WriteString("\nPer-class uncertain/missing follow the same rule: neither correct nor a false positive, and never judged respectively.\n\n")
+	}
+
+	if len(s.MissingIDs) > 0 {
+		fmt.Fprintf(&b, "Missing case IDs: %s\n\n", strings.Join(s.MissingIDs, ", "))
+	}
+	if len(s.ExtraIDs) > 0 {
+		fmt.Fprintf(&b, "Extra case IDs (excluded): %s\n\n", strings.Join(s.ExtraIDs, ", "))
+	}
+	b.WriteString("Uncertain verdicts are counted as neither correct nor false positives anywhere above; " +
+		"they lower recall only by remaining in its denominator, and their triage cost is the uncertain rate.\n")
+	return b.String()
+}
