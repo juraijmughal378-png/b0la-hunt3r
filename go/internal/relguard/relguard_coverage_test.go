@@ -42,7 +42,9 @@ func TestCoverageRelShapes(t *testing.T) {
 			VerdictCrossOriginPreload, "preload:image:http:cross-origin", false},
 		{"modulepreload https cross no crossorigin quiet", covURL,
 			`<link rel="modulepreload" href="https://cdn.example.test/m.js">`,
-			VerdictPreloadNoCrossorigin, "modulepreload:script:https:cross-origin", false},
+			// Module fetches are CORS-mode by default
+			// (wave 40): no mismatch without crossorigin.
+			VerdictCrossOriginPreload, "modulepreload:script:https:cross-origin", false},
 		{"modulepreload https cross with crossorigin quiet", covURL,
 			`<link rel="modulepreload" href="https://cdn.example.test/m.js" crossorigin="anonymous">`,
 			VerdictCrossOriginPreload, "modulepreload:script:https:cross-origin", false},
@@ -329,7 +331,9 @@ func TestCoverageClassifyTargetDirect(t *testing.T) {
 		{"https://cdn.example.test/x.js", "https", "https", "cross-origin"},
 		{"https://app.example.test:8443/x.js", "https", "https", "cross-origin"},
 		{"http://app.example.test/x.js", "http", "http", "cross-origin"},
-		{"http:///no-host", "malformed", "http", "malformed"},
+		// Extra slashes are ignored for special schemes
+		// (wave 40): http:///no-host names that host.
+		{"http:///no-host", "http", "http", "cross-origin"},
 		{"https://exa mple.test/x.js", "malformed", "https", "malformed"},
 		{"//cdn.example.test/x.js", "protocol-relative", "https", "cross-origin"},
 		{"//app.example.test/x.js", "protocol-relative", "https", "same-origin"},

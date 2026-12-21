@@ -82,10 +82,16 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // Verdicts, loudest first.
 const (
@@ -164,6 +170,9 @@ var sensitiveNames = map[string]bool{
 	"auth": true, "session": true, "sessionkey": true,
 	"passphrase": true, "jwt": true, "remembertoken": true,
 	"confirmationtoken": true, "invitationtoken": true,
+	"privatetoken": true, "apisecret": true, "xauthtoken": true,
+	"sessioncookie": true, "bearertoken": true, "secrettoken": true,
+	"authcode": true,
 }
 
 func normalise(name string) string {
@@ -194,14 +203,14 @@ func canonicalHost(host, scheme string) string {
 			host, port = host[:i], p
 		}
 	}
-	host = strings.TrimSuffix(host, ".")
+	host = strings.TrimRight(host, ".")
 	if decoded, err := url.PathUnescape(host); err == nil &&
 		validHostChars(decoded) {
 		// Only a decoding that stays host-shaped is
 		// folded; %0a/%2f/%20 spellings keep their
 		// encoded form so no control, slash or space
 		// can ride into a subject, host list or Detail.
-		host = strings.ToLower(decoded)
+		host = strings.TrimRight(strings.ToLower(decoded), ".")
 	}
 	if !validHostChars(host) {
 		// A spelling that arrived already decoded
@@ -298,12 +307,27 @@ func isOverrideName(name string) bool {
 	return false
 }
 
+// isKnownMethod reports whether an override value names a
+// real HTTP method. A garbage _method value is not a method
+// the server acted on and must not downgrade a recorded
+// write out of the write verdicts.
+func isKnownMethod(method string) bool {
+	switch method {
+	case "GET", "POST", "PUT", "PATCH", "DELETE",
+		"HEAD", "OPTIONS", "TRACE":
+		return true
+	}
+	return false
+}
+
 var redirectParams = map[string]bool{
 	"next": true, "returnto": true, "returnurl": true,
 	"redirect": true, "redirecturi": true, "redirecturl": true,
 	"url": true, "goto": true, "continue": true,
 	"destination": true, "back": true, "target": true,
 	"callback": true, "forward": true, "redir": true,
+	"redirectto": true, "nexturl": true, "callbackurl": true,
+	"continueurl": true, "targeturl": true,
 }
 
 var (
@@ -376,7 +400,9 @@ func bodyScan(body string) (map[string][]string, bool, string) {
 				idem = true
 			}
 			if isOverrideName(name) && value != "" {
-				override = normalizeMethod(value)
+				if m := normalizeMethod(value); isKnownMethod(m) {
+					override = m
+				}
 			}
 			if value != "" && isSensitive(name) {
 				out[n] = append(out[n], value)
@@ -415,7 +441,9 @@ func bodyScan(body string) (map[string][]string, bool, string) {
 				}
 				if isOverrideName(key) {
 					if value, ok := child.(string); ok && value != "" {
-						override = normalizeMethod(value)
+						if m := normalizeMethod(value); isKnownMethod(m) {
+							override = m
+						}
 					}
 				}
 				if isSensitive(key) {
@@ -448,7 +476,7 @@ func bodyScan(body string) (map[string][]string, bool, string) {
 // never leak into the recorded host.
 func externalHost(value, ownHost string) string {
 	trimmed := strings.TrimSpace(value)
-	trimmed = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(trimmed)
+	trimmed = wsStripReplacer.Replace(trimmed)
 	authority := ""
 	switch {
 	case strings.HasPrefix(trimmed, "//") ||
@@ -463,7 +491,7 @@ func externalHost(value, ownHost string) string {
 		} else if i := strings.Index(trimmed, ":"); i > 0 {
 			// https:evil.example/x names that host.
 			scheme := strings.ToLower(trimmed[:i])
-			rest := strings.TrimLeft(trimmed[i+1:], "/")
+			rest := strings.TrimLeft(trimmed[i+1:], "/\\")
 			if scheme == "http" || scheme == "https" {
 				authority = rest
 			}
@@ -472,7 +500,7 @@ func externalHost(value, ownHost string) string {
 	if authority == "" {
 		return ""
 	}
-	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+	if j := strings.IndexAny(authority, "/\\?#"); j >= 0 {
 		authority = authority[:j]
 	}
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
@@ -496,6 +524,7 @@ var destructiveWords = []string{
 	"transfer", "payment", "pay", "withdraw", "refund",
 	"charge", "checkout", "purchase", "payout",
 	"reset", "revoke", "terminate", "cancel",
+	"drop", "disable", "suspend",
 }
 
 func isDestructive(method, path string) bool {
@@ -512,8 +541,16 @@ func isDestructive(method, path string) bool {
 	path = cleanSegment(path)
 	// Split camel humps too: deleteUser is a delete.
 	var spaced strings.Builder
-	for i, r := range path {
-		if i > 0 && r >= 'A' && r <= 'Z' {
+	runes := []rune(path)
+	for i, r := range runes {
+		// Split deleteUser and DELETEUser alike: before an
+		// uppercase letter that starts a new word (previous
+		// is lowercase/digit, or next is lowercase after an
+		// acronym run).
+		if i > 0 && r >= 'A' && r <= 'Z' &&
+			((runes[i-1] >= 'a' && runes[i-1] <= 'z') ||
+				(runes[i-1] >= '0' && runes[i-1] <= '9') ||
+				(i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z')) {
 			spaced.WriteByte('/')
 		}
 		spaced.WriteRune(r)
@@ -615,7 +652,7 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 	}
 	secretUses := map[string]*secretUse{}
 	noteSecret := func(value, host, identity string) {
-		if len(value) < 4 || isPlaceholderSecret(value) {
+		if utf8.RuneCountInString(value) < 4 || isPlaceholderSecret(value) {
 			return // too short / placeholder: not a credential
 		}
 		h := hashValue(value)
@@ -698,7 +735,9 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 					idem = true
 				}
 				if isQuery && isOverrideName(name) && v != "" {
-					override = normalizeMethod(v)
+					if m := normalizeMethod(v); isKnownMethod(m) {
+						override = m
+					}
 				}
 				if v == "" {
 					continue
@@ -749,12 +788,17 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 			}
 		}
 	}
+	crossHits := map[string]int{}
 	for _, use := range secretUses {
 		if len(use.hosts) < 2 {
 			continue
 		}
 		hosts := sortedKeys(use.hosts)
 		subject := "secret sent to " + strings.Join(hosts, ", ")
+		// Distinct secrets sent to the same host pair share
+		// one subject; Hits is the total across all of them,
+		// never whichever secret was visited last.
+		crossHits[subject] += use.hits
 		if len(use.identities) == 0 {
 			add(VerdictCredentialCrossHost, subject, "", "")
 		}
@@ -762,7 +806,7 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 			add(VerdictCredentialCrossHost, subject, identity, "")
 		}
 		acc := accs[VerdictCredentialCrossHost+"\x00"+subject]
-		acc.entry.Hits = use.hits
+		acc.entry.Hits = crossHits[subject]
 		for _, h := range hosts {
 			acc.hosts[h] = true
 		}
@@ -815,12 +859,39 @@ func sortedKeys(m map[string]bool) []string {
 // well-known placeholder rather than a real credential;
 // the same placeholder on two hosts proves nothing.
 func isPlaceholderSecret(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
+	lower := strings.ToLower(strings.TrimSpace(v))
+	switch lower {
 	case "changeme", "change-me", "password", "secret",
 		"example", "placeholder", "redacted", "null",
 		"true", "false", "undefined", "none", "test",
 		"your-token", "your_token", "xxxxxxxx", "12345678":
 		return true
+	}
+	// Template spellings (${TOKEN}, {{token}}, <token>) and
+	// your-* placeholders are documentation, not credentials.
+	if strings.HasPrefix(lower, "your-") ||
+		strings.HasPrefix(lower, "your_") ||
+		(strings.HasPrefix(lower, "${") && strings.HasSuffix(lower, "}")) ||
+		(strings.HasPrefix(lower, "{{") && strings.HasSuffix(lower, "}}")) ||
+		(strings.HasPrefix(lower, "<") && strings.HasSuffix(lower, ">")) {
+		return true
+	}
+	// A run of one repeated filler character (xxxx, ****,
+	// 0000) is a redaction shape, not a secret value.
+	if len(lower) >= 4 {
+		filler := true
+		for _, r := range lower[1:] {
+			if byte(r) != lower[0] {
+				filler = false
+				break
+			}
+		}
+		if filler {
+			switch lower[0] {
+			case 'x', '*', '0', '-', '.', '_':
+				return true
+			}
+		}
 	}
 	return false
 }

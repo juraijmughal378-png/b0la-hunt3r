@@ -2,9 +2,15 @@ package relguard
 
 import (
 	"html"
+	"net"
 	"strconv"
 	"strings"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // This file is the hardening-wave HTML surface shared in
 // shape with the other HTML guards: only real elements
@@ -27,6 +33,9 @@ var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
 	"noembed": true, "noframes": true,
+	// With scripting enabled noscript content is text,
+	// so a fallback <link> inside it loads nothing.
+	"noscript": true,
 }
 
 // scanTags calls fn for every start tag outside comments
@@ -41,11 +50,21 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			// Abruptly closed empty comments <!--> and
+			// <!---> end at once; --!> also closes.
+			if strings.HasPrefix(body[i:], "<!-->") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(body[i:], "<!--->") {
+				i += 6
+				continue
+			}
+			end, term := commentEnd(body[i+4:])
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
-			i += 4 + end + 3
+			i += 4 + end + term
 			continue
 		}
 		k := i + 1
@@ -59,15 +78,34 @@ func scanTags(body string, fn func(htmlTag)) {
 			k++
 		}
 		if start == k {
-			// <!doctype, <?pi, stray "<": bogus comment to ">".
-			if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
-				i += gt + 1
+			if i+1 < len(body) && (body[i+1] == '!' ||
+				body[i+1] == '?' || body[i+1] == '/') {
+				// <!doctype, <?pi, </>: bogus comment to ">",
+				// so markup quoted inside it stays inert.
+				if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
+					i += gt + 1
+				} else {
+					return
+				}
 			} else {
-				return
+				i++ // stray "<" is text, not a comment
 			}
 			continue
 		}
 		name := lower[start:k]
+		if k < len(body) && !isHTMLSpace(body[k]) &&
+			body[k] != '/' && body[k] != '>' {
+			// The tag name continues past the ASCII
+			// run (<link:foo>, <a.foo>): an unknown
+			// element, not the element it prefixes.
+			// Skip the whole tag, quoted values whole.
+			_, end := parseTagAttrs(body, k)
+			if end < 0 {
+				return
+			}
+			i = end
+			continue
+		}
 		attrs, end := parseTagAttrs(body, k)
 		if end < 0 {
 			return // unterminated tag
@@ -112,9 +150,80 @@ func scanTags(body string, fn func(htmlTag)) {
 	}
 }
 
+// commentEnd returns the offset and length of the
+// earliest comment terminator ("-->" or "--!>") in s.
+func commentEnd(s string) (int, int) {
+	end, term := strings.Index(s, "-->"), 3
+	if bang := strings.Index(s, "--!>"); bang >= 0 &&
+		(end < 0 || bang < end) {
+		end, term = bang, 4
+	}
+	return end, term
+}
+
+// scriptClose finds the </script> that really ends a
+// script element, honouring the script-data escaped and
+// double-escaped states: inside <!-- <script> ... the
+// first </script> only exits double-escape, so markup
+// quoted after it is still script text.
+func scriptClose(lower string, from int) int {
+	escaped, double := false, false
+	for i := from; i < len(lower); i++ {
+		switch {
+		case strings.HasPrefix(lower[i:], "<!-->"):
+			// Abrupt comment close exits escape at once.
+			if escaped && !double {
+				escaped = false
+			}
+			i += 4
+		case strings.HasPrefix(lower[i:], "<!--->"):
+			if escaped && !double {
+				escaped = false
+			}
+			i += 5
+		case strings.HasPrefix(lower[i:], "<!--"):
+			if !double {
+				escaped = true
+			}
+			i += 3
+		case strings.HasPrefix(lower[i:], "-->"):
+			if escaped && !double {
+				escaped = false
+			}
+			i += 2
+		case strings.HasPrefix(lower[i:], "</script") &&
+			tagNameBoundary(lower, i+8):
+			if double {
+				double = false
+				i += 7
+				continue
+			}
+			return i
+		case strings.HasPrefix(lower[i:], "<script") &&
+			tagNameBoundary(lower, i+7):
+			if escaped && !double {
+				double = true
+			}
+			i += 6
+		}
+	}
+	return -1
+}
+
+// tagNameBoundary reports whether the byte at i ends a
+// tag name the way the HTML tokenizer ends it.
+func tagNameBoundary(s string, i int) bool {
+	return i >= len(s) || s[i] == ' ' || s[i] == '\t' ||
+		s[i] == '\n' || s[i] == '\f' || s[i] == '\r' ||
+		s[i] == '/' || s[i] == '>'
+}
+
 // rawTextClose finds a real </name close tag (name
 // followed by whitespace, / or >) at or after from.
 func rawTextClose(lower, name string, from int) int {
+	if name == "script" {
+		return scriptClose(lower, from)
+	}
 	needle := "</" + name
 	for {
 		i := strings.Index(lower[from:], needle)
@@ -210,7 +319,7 @@ func cleanURLRef(raw string) string {
 	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
 		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	if scheme := urlSchemeOf(raw); scheme != "" &&
 		scheme != "http" && scheme != "https" {
 		return raw // opaque scheme: backslashes are data
@@ -243,9 +352,24 @@ func urlSchemeOf(raw string) string {
 // trailing dot dropped, and IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
 func canonicalHostname(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.ToLower(host)
+	if strings.HasSuffix(host, "..") {
+		// A double trailing dot is a distinct domain,
+		// not the IPv4 or single-dot origin.
+		return host
+	}
+	host = strings.TrimSuffix(host, ".")
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		// IPv6 spellings fold ([0:0::1] == [::1]); an
+		// IPv4-mapped address stays distinct from the
+		// plain IPv4 origin.
+		if v4 := ip.To4(); v4 != nil && strings.Contains(host, ":") {
+			return "::ffff:" + v4.String()
+		}
+		return ip.String()
 	}
 	return host
 }
@@ -293,7 +417,7 @@ func parseIPv4Part(part string) (uint64, bool) {
 	base := 10
 	digits := part
 	switch {
-	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+	case len(part) >= 2 && (part[:2] == "0x" || part[:2] == "0X"):
 		base, digits = 16, part[2:]
 	case len(part) > 1 && part[0] == '0':
 		base, digits = 8, part[1:]

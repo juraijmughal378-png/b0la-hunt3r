@@ -1,0 +1,9 @@
+go test fuzz v1
+string("0")
+string("0")
+string("%00")
+int(416)
+string("0")
+string("0")
+string("0")
+int(200)

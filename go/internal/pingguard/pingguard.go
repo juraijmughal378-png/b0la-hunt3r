@@ -45,6 +45,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictPingDowngrade   = "pingguard_ping_downgrade"
 	VerdictPingBadScheme   = "pingguard_ping_bad_scheme"
@@ -440,7 +445,7 @@ func isASCIIAlnum(c byte) bool {
 // read as slashes in special-scheme and protocol-relative
 // references (https:\\host, \\host).
 func normalizeRef(ref string) string {
-	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = wsStripReplacer.Replace(ref)
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
 	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")

@@ -59,6 +59,11 @@ func HTMLWithCalibration(found []signals.Signal, meta Meta, calibration []Calibr
 	var b strings.Builder
 	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
 	b.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+	// Defence in depth for a file handed to a client: even
+	// if a downstream tool injects markup, nothing loads,
+	// runs, or submits anywhere.
+	b.WriteString("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n")
+	b.WriteString("<meta name=\"referrer\" content=\"no-referrer\">\n")
 	b.WriteString("<title>B0LA-HUNT3R access-control triage report</title>\n<style>\n")
 	b.WriteString(htmlCSS)
 	b.WriteString("</style>\n</head>\n<body>\n")
@@ -213,5 +218,18 @@ footer{padding-bottom:0}
 h2,h3{break-after:avoid;page-break-after:avoid}
 a{color:#000000;text-decoration:none}
 }
-@media (prefers-color-scheme: dark){body{background:#111418;color:#e6e9ee}main{background:#1a1e24;color:#e6e9ee}a{color:#8ab4ff}code{background:#262c34}}
+@media (prefers-color-scheme: dark){
+body{background:#111418;color:#e6e9ee}
+a{color:#8ab4ff}
+.skip-link{background:#1a1e24;color:#8ab4ff;border-color:#8ab4ff}
+.banner{background:#3a2f10;color:#f5e6b8;border-color:#c9a227;border-left-color:#c9a227}
+.counts li,table,.signal,.empty{background:#1a1e24;color:#e6e9ee;border-color:#5b6672}
+th{background:#262c34;color:#e6e9ee}
+th,td{border-color:#5b6672}
+.signal{border-left-color:#8a94a0}
+.signal.loud{border-left-color:#ff8a75}
+.loud-marker{color:#ff8a75}
+code{background:#262c34;color:#e6e9ee}
+h2{border-bottom-color:#5b6672}
+}
 `

@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // DefaultAllowedHosts is the default allowlist: local lab targets.
@@ -27,6 +29,9 @@ type OutOfScopeError struct {
 }
 
 func (e *OutOfScopeError) Error() string {
+	if e == nil {
+		return "target is not in scope"
+	}
 	return fmt.Sprintf(
 		"Target host '%s' is not in scope. "+
 			"B0LA-HUNT3R only tests allowlisted targets (default: local labs). "+
@@ -81,7 +86,44 @@ func NewScope(hosts ...string) *Scope {
 
 // Check returns the target unchanged when its host is allowlisted,
 // or an *OutOfScopeError otherwise.
+// hasUnsafeRune reports whitespace, control or invisible
+// format/bidi characters anywhere in the target. The
+// approved string is handed downstream unchanged: browsers
+// strip tab/newline and trim spaces (parser differential),
+// and bidi/format bytes spoof logs and evidence. A target
+// needing them must percent-encode them (wave4). Wave31
+// second pass: the enumerated list missed the rest of
+// Unicode category Cf (tag characters U+E0020-E007F,
+// U+0600, U+070F, interlinear annotation, ...), C1
+// controls (U+0080-U+009F, incl. CSI U+009B), variation
+// selectors supplement, U+034F/U+17B4/U+17B5, and invalid
+// UTF-8 bytes (range yields U+FFFD, which matched no
+// listed rune) — all were approved verbatim.
+func hasUnsafeRune(target string) bool {
+	if !utf8.ValidString(target) {
+		return true
+	}
+	for _, r := range target {
+		switch {
+		case r < 0x20 || r >= 0x7f && r <= 0x9f || unicode.IsSpace(r):
+			return true
+		case unicode.Is(unicode.Cf, r):
+			return true
+		case r == 0x034f || r == 0x17b4 || r == 0x17b5:
+			return true
+		case r >= 0xfe00 && r <= 0xfe0f:
+			return true
+		case r >= 0xe0100 && r <= 0xe01ef:
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scope) Check(target string) (string, error) {
+	if hasUnsafeRune(target) {
+		return "", &OutOfScopeError{Host: ""}
+	}
 	raw := target
 	if !strings.Contains(raw, "://") {
 		raw = "http://" + raw
@@ -111,10 +153,16 @@ func (s *Scope) Check(target string) (string, error) {
 		}
 	}
 	host := strings.ToLower(parsed.Hostname())
+	// A '%' or '*' hostname is never a plain concrete
+	// host: '%' means an IPv6 zone or a double-encoded
+	// spelling, '*' a wildcard that wildcard DNS could
+	// resolve to an unlisted machine. Refuse even if an
+	// entry exact-matches it (hardening 2026-12-19).
 	// A hostless target is never in scope, even if a
 	// caller hand-built AllowedHosts with an empty key,
 	// and a nil Scope refuses rather than panicking.
-	if host == "" || s == nil || !s.AllowedHosts[host] {
+	if host == "" || strings.ContainsAny(host, "*%") ||
+		s == nil || !s.AllowedHosts[host] {
 		return "", &OutOfScopeError{Host: host}
 	}
 	return target, nil

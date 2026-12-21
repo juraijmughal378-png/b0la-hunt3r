@@ -116,6 +116,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Verdicts emitted by Analyze.
 const (
 	VerdictVariantServedCanonicalRefused = "pathnorm_variant_served_canonical_refused"
@@ -141,6 +146,19 @@ const (
 	// strip from URLs) or a percent-encoded control
 	// character in the spelling.
 	ShapeControlChar = "control_char"
+	// ShapeLookalikeChar: a fullwidth, homoglyph or
+	// format character spelling a plain letter
+	// (ａdmin, аdmin, adm<ZWSP>in), raw or
+	// percent-encoded. The template folds it to the
+	// plain route, so without a shape the variant
+	// was invisible and canonical-refused evidence
+	// never promoted it.
+	ShapeLookalikeChar = "lookalike_char"
+	// ShapeEncodedDelimiter: an encoded ? or #
+	// (%3f/%23) inside a segment, which a decoding
+	// layer may read as the query/fragment boundary
+	// the edge never saw.
+	ShapeEncodedDelimiter = "encoded_delimiter"
 )
 
 // loudShapes are the served shapes that make a
@@ -192,17 +210,21 @@ func (e Entry) Detail() string {
 		ShapeDotDotSegment, ShapeEncodedSlash, ShapeEncodedBackslash,
 		ShapeRawBackslash, ShapeEncodedDot, ShapeDoubleEncoded,
 		ShapeMatrixParam, ShapeTrailingSlash, ShapeCaseVariant,
-		ShapeEncodedUnreserved, ShapeControlChar} {
+		ShapeEncodedUnreserved, ShapeControlChar,
+		ShapeLookalikeChar, ShapeEncodedDelimiter} {
 		known[s] = true
 	}
 	var shapeNames, identities []string
+	seenShape, seenID := map[string]bool{}, map[string]bool{}
 	for _, s := range e.Shapes {
-		if known[s] {
+		if known[s] && !seenShape[s] {
+			seenShape[s] = true
 			shapeNames = append(shapeNames, s)
 		}
 	}
 	for _, id := range e.Identities {
-		if d := normalizeLabel(id); d != "" {
+		if d := normalizeLabel(id); d != "" && !seenID[d] {
+			seenID[d] = true
 			identities = append(identities, d)
 		}
 	}
@@ -240,7 +262,7 @@ func isFormatRune(r rune) bool {
 
 var homoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
-	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd', 'ӏ': 'l',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
 	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
 	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
@@ -334,7 +356,11 @@ func normalizeLabel(label string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	name := fields[0]
+	// Identity labels fold case (isolationguard
+	// precedent): "Alice" and "alice" are one account,
+	// so same-identity evidence cannot be dodged — or
+	// split — by respelling the label's case.
+	name := strings.ToLower(fields[0])
 	if containsSecretShape(name) {
 		return "{redacted}~" + hashSuffix(name)
 	}
@@ -370,9 +396,14 @@ func normalizeMethod(method string) string {
 }
 
 func joinStatuses(statuses []int) string {
-	parts := make([]string, len(statuses))
-	for i, s := range statuses {
-		parts[i] = strconv.Itoa(s)
+	seen := map[int]bool{}
+	var parts []string
+	for _, s := range statuses {
+		if s < 100 || s > 599 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		parts = append(parts, strconv.Itoa(s))
 	}
 	return strings.Join(parts, ",")
 }
@@ -667,7 +698,10 @@ func rawPath(rawURL string) (string, bool) {
 // its path as written and no host; an empty URL yields
 // ok=false.
 func rawPathHost(rawURL string) (string, string, bool) {
-	s := strings.TrimSpace(rawURL)
+	// Browsers strip leading/trailing C0 controls and
+	// spaces from a URL before parsing it.
+	s := strings.TrimFunc(rawURL, func(r rune) bool { return r <= 0x20 })
+	s = stripTabsInAuthority(s)
 	if s == "" {
 		return "", "", false
 	}
@@ -713,6 +747,49 @@ func rawPathHost(rawURL string) (string, string, bool) {
 		return prefix + "/", authorityHost(scheme, rest), true
 	}
 	return s, "", true
+}
+
+// stripTabsInAuthority removes raw tab/CR/LF from the
+// scheme and authority of s, as a browser's URL parser
+// removes them everywhere, so "ht\ttps://exam\tple.com"
+// scopes to the same host as the plain spelling instead
+// of splitting evidence or mangling the template into a
+// relative path. Tabs in the path itself are preserved:
+// there they are the control_char variant shape.
+func stripTabsInAuthority(s string) string {
+	if !strings.ContainsAny(s, "\t\r\n") {
+		return s
+	}
+	// stripped is s without tab/CR/LF; orig maps each
+	// stripped offset back to its offset in s.
+	var stripped strings.Builder
+	orig := make([]int, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\t' || s[i] == '\r' || s[i] == '\n' {
+			continue
+		}
+		stripped.WriteByte(s[i])
+		orig = append(orig, i)
+	}
+	t := stripped.String()
+	restStart := -1
+	if i := schemeAuthorityEnd(t); i >= 0 {
+		restStart = i
+	} else if len(t) >= 2 && isSlashByte(t[0]) && isSlashByte(t[1]) &&
+		(t[0] == '\\' || t[1] == '\\' || looksLikeHost(firstSegment(t[2:]))) {
+		restStart = 2
+	}
+	if restStart < 0 {
+		return s // relative path: every tab is path text
+	}
+	pathStart := len(t)
+	if j := strings.IndexAny(t[restStart:], `/\`); j >= 0 {
+		pathStart = restStart + j
+	}
+	if pathStart >= len(t) {
+		return t
+	}
+	return t[:pathStart] + s[orig[pathStart]:]
 }
 
 func isSlashByte(b byte) bool { return b == '/' || b == '\\' }
@@ -771,6 +848,10 @@ func schemeAuthorityEnd(s string) int {
 const malformedHost = "\x00malformed"
 
 func authorityHost(scheme, authority string) string {
+	// Fullwidth separators (user＠host, host：443) fold
+	// before the userinfo/port split, or one authority
+	// scopes as two hosts and evidence splits.
+	authority = foldLookalikes(authority)
 	if i := strings.LastIndex(authority, "@"); i >= 0 {
 		authority = authority[i+1:]
 	}
@@ -799,12 +880,21 @@ func authorityHost(scheme, authority string) string {
 	}
 	if strings.HasPrefix(host, "[") {
 		if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
-			if ip.IsLoopback() {
+			if v4 := ip.To4(); v4 != nil {
+				// An IPv4-mapped spelling ([::ffff:8.8.8.8])
+				// is the dotted-quad host, one scope.
+				host = v4.String()
+			} else if ip.IsLoopback() {
 				host = "localhost"
 			} else {
 				host = "[" + ip.String() + "]"
 			}
 		}
+	} else if n, ok := parseAtonIPv4(host); ok {
+		// inet_aton spellings (0x08080808, 8.8.2056, octal)
+		// name the same host as the dotted quad; folding
+		// only loopback left other hosts' evidence split.
+		host = net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)).String()
 	} else if strings.Contains(host, "xn--") {
 		labels := strings.Split(host, ".")
 		for i, label := range labels {
@@ -815,6 +905,10 @@ func authorityHost(scheme, authority string) string {
 			}
 		}
 		host = strings.Join(labels, ".")
+		// A punycode label may decode to homoglyphs
+		// (xn--80ak6aa92e is аррӏе); fold after decoding
+		// so it scopes with the plain spelling.
+		host = foldLookalikes(host)
 	}
 	if isLoopbackHost(host) {
 		host = "localhost"
@@ -982,7 +1076,7 @@ func parseAtonIPv4(s string) (uint32, bool) {
 func canonicalPath(raw string) string {
 	// Browsers strip raw tab/newline from URLs before
 	// resolving them.
-	decoded := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	decoded := wsStripReplacer.Replace(raw)
 	for pass := 0; pass < 3; pass++ {
 		next := percentDecode(decoded)
 		if next == decoded {
@@ -998,8 +1092,23 @@ func canonicalPath(raw string) string {
 	decoded = strings.ReplaceAll(decoded, "\xc1\xaf", "/")
 	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", "/")
 	decoded = strings.ReplaceAll(decoded, "\xc1\x9c", "/")
+	// Overlong UTF-8 for '.' and ';' (%c0%ae, %c0%bb):
+	// the same fold some stacks apply to the slash forms
+	// above; without it %c0%ae%c0%ae was invisible here.
+	decoded = strings.ReplaceAll(decoded, "\xc0\xae", ".")
+	decoded = strings.ReplaceAll(decoded, "\xc0\xbb", ";")
 	decoded = replaceUnicodeSlashes(decoded)
 	decoded = strings.ReplaceAll(decoded, "．", ".")
+	// Lookalike spellings fold to the plain route the
+	// template already renders (ａdmin is /admin), and
+	// an encoded ?/# cuts where a decoding layer may
+	// read the query/fragment boundary. After the
+	// overlong replacements above: folding first would
+	// mangle their invalid-UTF-8 bytes to U+FFFD.
+	decoded = foldLookalikes(decoded)
+	if i := strings.IndexAny(decoded, "?#"); i >= 0 {
+		decoded = decoded[:i]
+	}
 	var stack []string
 	for _, seg := range strings.Split(decoded, "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
@@ -1044,6 +1153,14 @@ func percentDecode(s string) string {
 				continue
 			case "002e":
 				b.WriteByte('.')
+				i += 5
+				continue
+			case "003f":
+				b.WriteByte('?')
+				i += 5
+				continue
+			case "0023":
+				b.WriteByte('#')
 				i += 5
 				continue
 			}
@@ -1097,13 +1214,15 @@ func intrinsicShapes(raw string) map[string]bool {
 	if strings.Contains(lower, "%5c") {
 		shapes[ShapeEncodedBackslash] = true
 	}
-	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%u002e") {
+	if strings.Contains(lower, "%2e") || strings.Contains(lower, "%u002e") ||
+		strings.Contains(lower, "%c0%ae") {
 		shapes[ShapeEncodedDot] = true
 	}
 	if hasDoubleEncoding(lower) {
 		shapes[ShapeDoubleEncoded] = true
 	}
-	if strings.Contains(raw, ";") || strings.Contains(lower, "%3b") {
+	if strings.Contains(raw, ";") || strings.Contains(lower, "%3b") ||
+		strings.Contains(lower, "%c0%bb") {
 		shapes[ShapeMatrixParam] = true
 	}
 	if strings.Contains(lower, "%c0%af") || strings.Contains(lower, "%c1%af") ||
@@ -1122,6 +1241,13 @@ func intrinsicShapes(raw string) map[string]bool {
 	if hasEncodedUnreserved(lower) {
 		shapes[ShapeEncodedUnreserved] = true
 	}
+	if strings.Contains(lower, "%3f") || strings.Contains(lower, "%23") ||
+		strings.Contains(lower, "%u003f") || strings.Contains(lower, "%u0023") {
+		shapes[ShapeEncodedDelimiter] = true
+	}
+	if hasLookalikeChar(raw) {
+		shapes[ShapeLookalikeChar] = true
+	}
 	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == '/' || r == '\\' || r == '／' || r == '∕' || r == '＼'
 	}) {
@@ -1131,10 +1257,14 @@ func intrinsicShapes(raw string) map[string]bool {
 		if i := strings.Index(strings.ToLower(seg), "%3b"); i >= 0 {
 			seg = seg[:i]
 		}
+		if i := strings.Index(strings.ToLower(seg), "%c0%bb"); i >= 0 {
+			seg = seg[:i]
+		}
 		// Encoded dots spell the same segment: %2e%2e and
 		// .%2e are dotdot segments, not a quieter shape.
 		decodedSeg := strings.ReplaceAll(strings.ToLower(seg), "%2e", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "%u002e", ".")
+		decodedSeg = strings.ReplaceAll(decodedSeg, "%c0%ae", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "．", ".")
 		switch decodedSeg {
 		case ".":
@@ -1144,6 +1274,29 @@ func intrinsicShapes(raw string) map[string]bool {
 		}
 	}
 	return shapes
+}
+
+// hasLookalikeChar reports a fullwidth, homoglyph or
+// format character in the raw spelling or its
+// percent-decoded form, excluding the fullwidth
+// slash/dot spellings that carry their own shapes.
+func hasLookalikeChar(raw string) bool {
+	for _, s := range []string{raw, percentDecode(raw)} {
+		for _, r := range s {
+			switch r {
+			case '／', '∕', '＼', '．':
+				continue
+			}
+			if isFormatRune(r) || r >= 0xff01 && r <= 0xff5e ||
+				r == 0x3000 {
+				return true
+			}
+			if _, ok := homoglyphs[r]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasEncodedControl reports whether the (lowercased)
@@ -1257,7 +1410,15 @@ func templateOf(canonical string) string {
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
-	return "/" + strings.Join(segments, "/")
+	template := "/" + strings.Join(segments, "/")
+	// Bound the rendered template (isolationguard
+	// precedent): many short segments otherwise mint an
+	// unbounded report string; the hash keeps distinct
+	// long routes distinct groups.
+	if runes := []rune(template); len(runes) > 512 {
+		template = string(runes[:512]) + "~" + hashSuffix(template)
+	}
+	return template
 }
 
 var credentialNames = map[string]bool{
@@ -1266,6 +1427,13 @@ var credentialNames = map[string]bool{
 	"session": true, "sessionid": true, "access_token": true,
 	"client_secret": true, "user": true, "username": true,
 	"root": true, "admin": true,
+	// Hyphenated/compound spellings of the same names:
+	// "private_key:<value>" rode into templates verbatim.
+	"api-key": true, "x-api-key": true, "private_key": true,
+	"private-key": true, "refresh_token": true, "refresh-token": true,
+	"id_token": true, "access-token": true, "client-secret": true,
+	"auth_token": true, "session_id": true, "session-id": true,
+	"csrf_token": true, "xsrf_token": true, "bearer": true,
 }
 
 // scrubSegment keeps recorded secrets out of templates:

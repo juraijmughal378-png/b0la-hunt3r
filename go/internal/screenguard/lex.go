@@ -38,7 +38,7 @@ func extractJS(body string) []string {
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -53,6 +53,16 @@ func extractJS(body string) []string {
 				break
 			}
 			i += 4 + end + 3
+			sawMarkup = true
+			continue
+		}
+		if strings.HasPrefix(body[i:], "<![CDATA[") {
+			// Foreign-content CDATA: quoted markup is text.
+			end := strings.Index(body[i+9:], "]]>")
+			if end < 0 {
+				break
+			}
+			i += 9 + end + 3
 			sawMarkup = true
 			continue
 		}
@@ -112,9 +122,14 @@ func extractJS(body string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if isEventHandlerAttr(attr) {
-				out = append(out, value)
+		// Only event-handler attributes on opening tags
+		// are executable; attributes on a close tag are
+		// inert markup.
+		if body[i+1] != '/' {
+			for attr, value := range attrs {
+				if isEventHandlerAttr(attr) {
+					out = append(out, value)
+				}
 			}
 		}
 		opening := body[i+1] != '/'
@@ -366,6 +381,20 @@ func parseAttrs(s string) map[string]string {
 		}
 	}
 	return attrs
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices into the result align with the
+// original (strings.ToLower can change byte length for
+// runes like İ and misalign tag scans).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }
 
 func isHTMLSpace(c byte) bool {

@@ -43,6 +43,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -59,7 +61,7 @@ const (
 // maxBodyScan bounds bodies and parameter values scanned.
 const maxBodyScan = 256 * 1024
 
-var metadataPathRe = regexp.MustCompile(`(?i)/saml/metadata(?:[./;]|$)`)
+var metadataPathRe = regexp.MustCompile(`(?i)/(?:saml[2p]?/metadata|saml/descriptor|federationmetadata|metadata/saml)(?:[./;]|$)`)
 
 // Entry is one aggregated samlguard signal.
 type Entry struct {
@@ -76,27 +78,28 @@ type Entry struct {
 // Detail renders the human sentence for the entry. It
 // never contains assertion content or parameter values.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	hosts := strings.Join(e.Hosts, ", ")
+	ids := cleanDetail(strings.Join(e.Identities, ", "))
+	hosts := cleanDetail(strings.Join(e.Hosts, ", "))
+	method, template := cleanDetail(e.Method), cleanDetail(e.Template)
 	switch e.Verdict {
 	case VerdictUnsignedAssertionShape:
 		return fmt.Sprintf("%s %s carried a SAMLResponse whose decoded assertion has no Signature element — signature-stripping shape if the SP does not verify; %d hit(s), identities %s, statuses %v — signal only: the SP may still reject it; fix if confirmed: require and verify signed assertions (and reject unsigned ones) at the SP, sign assertions at the IdP",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, ids, e.Statuses)
 	case VerdictRelayStateExternal:
 		return fmt.Sprintf("%s %s carried a RelayState pointing at an external host (%s) — post-login open-redirect shape; %d hit(s), identities %s, statuses %v — signal only: cross-domain federation may be deliberate; fix if not: allowlist RelayState to same-host relative paths",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	case VerdictPlaintextHTTP:
 		return fmt.Sprintf("%s %s exchanged a SAML parameter over plaintext http (%s) — assertions exposed to the network; %d hit(s), identities %s, statuses %v — signal only: confirm production scheme; fix if confirmed: https-only ACS/SSO endpoints with HSTS",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, e.Hits, ids, e.Statuses)
 	case VerdictSignedAssertionShape:
 		return fmt.Sprintf("%s %s carried a SAMLResponse with a Signature element present; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, ids, e.Statuses)
 	case VerdictMetadataServed:
 		return fmt.Sprintf("%s %s served SAML metadata (EntityDescriptor shape); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s carried a SAMLResponse that is not base64-decodable — shape unjudgeable (encrypted/deflated or malformed); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			method, template, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -145,6 +148,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			decoded, ok := decodeSAML(resp)
+			if !ok && strings.Contains(resp, "<") {
+				// Raw (unencoded) XML is not the POST
+				// binding shape, but an SP that accepts it
+				// accepts the assertion in it: judge the
+				// markup directly instead of filing it
+				// quiet as undecodable (wave38).
+				decoded, ok = resp, true
+				if len(decoded) > maxBodyScan {
+					decoded = decoded[:maxBodyScan]
+				}
+			}
 			if !ok {
 				add(ex, template, VerdictUndecodable, false, "")
 				continue
@@ -163,11 +177,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictSignedAssertionShape, false, "")
 			case assertions > 0:
 				add(ex, template, VerdictUnsignedAssertionShape, true, "")
+			case counts["EncryptedAssertion"] > 0:
+				// Encrypted-only: inventoried, shape
+				// unjudgeable — not silently absent
+				// (wave10).
+				add(ex, template, VerdictUndecodable, false, "")
+			case !strings.Contains(decoded, "<") && binaryShape(decoded):
+				// Decoded but not XML at all — deflated,
+				// compressed or binary payload: shape
+				// unjudgeable, inventoried quiet rather
+				// than silently absent (wave38). Plain
+				// printable text stays no-entry, as pinned.
+				add(ex, template, VerdictUndecodable, false, "")
 			}
 		}
 		for _, relay := range params["relaystate"] {
 			if relay != "" {
-				if ext := externalHost(relay, page.Hostname()); ext != "" {
+				if ext := externalHostFor(relay, page.Scheme, page.Host, 0); ext != "" {
 					add(ex, template, VerdictRelayStateExternal, true, ext)
 				}
 			}
@@ -255,7 +281,7 @@ func samlParamValues(page *url.URL, requestBody string) map[string][]string {
 			return keys[i] < keys[j]
 		})
 		for _, name := range keys {
-			lower := strings.ToLower(name)
+			lower := strings.ToLower(normalizeParamName(name))
 			switch lower {
 			case "samlresponse", "samlrequest", "relaystate":
 				for _, v := range values[name] {
@@ -265,7 +291,10 @@ func samlParamValues(page *url.URL, requestBody string) map[string][]string {
 							seen = true
 						}
 					}
-					if !seen && len(out[lower]) < 8 {
+					// Cap raised 8 -> 32 (wave10): eight
+					// distinct signed values hid a ninth
+					// unsigned one. Still bounded.
+					if !seen && len(out[lower]) < 32 {
 						out[lower] = append(out[lower], v)
 					}
 				}
@@ -314,6 +343,7 @@ func parseParams(raw string, semicolon bool) url.Values {
 // instructions, declarations and quoted attribute values —
 // markup quoted in any of those is not carried markup.
 func countXMLElements(s string) map[string]int {
+	s = xmlText(s)
 	counts := map[string]int{}
 	for i := 0; i < len(s); {
 		lt := strings.IndexByte(s[i:], '<')
@@ -342,11 +372,38 @@ func countXMLElements(s string) map[string]int {
 			}
 			i += 2 + end + 2
 		case strings.HasPrefix(rest, "<!"):
-			end := strings.IndexByte(rest, '>')
-			if end < 0 {
-				return counts
+			// Declaration / DOCTYPE: skip quote-aware, and
+			// a DOCTYPE internal subset ([ ... ]) whole —
+			// markup quoted in an entity value or comment
+			// inside it is not carried markup (wave10:
+			// <!ENTITY x "a>b <Signature/>"> credited a
+			// signature an unsigned assertion lacked).
+			j := i + 2
+			var quote byte
+			depth := 0
+			for j < len(s) {
+				c := s[j]
+				switch {
+				case quote != 0:
+					if c == quote {
+						quote = 0
+					}
+				case c == '"' || c == '\'':
+					quote = c
+				case c == '[':
+					depth++
+				case c == ']':
+					if depth > 0 {
+						depth--
+					}
+				case c == '>' && depth == 0:
+					j++
+					goto declarationDone
+				}
+				j++
 			}
-			i += end + 1
+		declarationDone:
+			i = j
 		default:
 			j := i + 1
 			closing := false
@@ -370,7 +427,8 @@ func countXMLElements(s string) map[string]int {
 				}
 				// Known SAML names match case-insensitively
 				// (lenient parsers; prior regex behaviour).
-				for _, known := range []string{"Assertion", "Signature", "SignedInfo"} {
+				for _, known := range []string{"Assertion", "Signature", "SignedInfo",
+					"EncryptedAssertion"} {
 					if strings.EqualFold(name, known) {
 						name = known
 						break
@@ -398,6 +456,45 @@ func countXMLElements(s string) map[string]int {
 		}
 	}
 	return counts
+}
+
+// xmlText transcodes UTF-16 XML (BOM-marked, or the NUL
+// pattern of a leading '<') to UTF-8 text: UTF-16 is a
+// legal XML encoding, and counting elements in the raw
+// bytes found none, so a UTF-16 unsigned assertion was
+// silently absent (wave38). UTF-8 input is returned
+// unchanged apart from a stripped BOM.
+func xmlText(s string) string {
+	le := strings.HasPrefix(s, "\xff\xfe") ||
+		strings.HasPrefix(s, "<\x00")
+	be := strings.HasPrefix(s, "\xfe\xff") ||
+		strings.HasPrefix(s, "\x00<")
+	if !le && !be {
+		return strings.TrimPrefix(s, "\xef\xbb\xbf")
+	}
+	units := make([]uint16, 0, len(s)/2)
+	for i := 0; i+1 < len(s); i += 2 {
+		if le {
+			units = append(units, uint16(s[i])|uint16(s[i+1])<<8)
+		} else {
+			units = append(units, uint16(s[i])<<8|uint16(s[i+1]))
+		}
+	}
+	return strings.TrimPrefix(string(utf16.Decode(units)), "\ufeff")
+}
+
+// binaryShape reports whether a decoded payload is binary
+// (control bytes or invalid UTF-8) rather than text.
+func binaryShape(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 && r != '\t' && r != '\r' && r != '\n' || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // decodeSAML base64-decodes a SAML parameter value,
@@ -450,9 +547,40 @@ func decodeSAML(value string) (string, bool) {
 // tab/LF/CR stripped, leading C0/space trimmed, backslashes
 // read as slashes in authority position.
 func externalHost(relay, targetHost string) string {
-	ref := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(relay)
+	return externalHostFor(relay, "", targetHost, 0)
+}
+
+// externalHostFor is externalHost against a target scheme
+// and host:port: a non-default port on the same host is a
+// different origin (wave38: RelayState to
+// sp.example.com:8443 read as same-host), while the
+// scheme's own default port folds away. A javascript:,
+// data: or vbscript: RelayState is reported by scheme —
+// a post-login redirect to it is script execution, not a
+// host. A percent-encoded absolute target is unwrapped
+// (bounded) so a double-encoded //evil.com is judged as
+// the URL a double-decoding SP would follow.
+func externalHostFor(relay, targetScheme, targetHostPort string, depth int) string {
+	ref := wsStripReplacer.Replace(relay)
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
+	for _, scheme := range []string{"javascript:", "data:", "vbscript:"} {
+		if strings.HasPrefix(lower, scheme) {
+			return "(" + scheme + " scheme)"
+		}
+	}
+	if depth < 3 && strings.Contains(ref, "%") {
+		if unescaped, err := url.PathUnescape(ref); err == nil && unescaped != ref {
+			uLower := strings.ToLower(strings.TrimSpace(unescaped))
+			if strings.HasPrefix(uLower, "//") || strings.HasPrefix(uLower, "\\\\") ||
+				strings.HasPrefix(uLower, "http:") || strings.HasPrefix(uLower, "https:") ||
+				strings.HasPrefix(uLower, "javascript:") ||
+				strings.HasPrefix(uLower, "data:") ||
+				strings.HasPrefix(uLower, "vbscript:") {
+				return externalHostFor(unescaped, targetScheme, targetHostPort, depth+1)
+			}
+		}
+	}
 	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
 		head, tail := ref, ""
 		if i := strings.IndexAny(ref, "?#"); i >= 0 {
@@ -467,8 +595,12 @@ func externalHost(relay, targetHost string) string {
 	if err != nil || parsed.Host == "" {
 		return ""
 	}
-	host := canonicalHostPort("", parsed.Hostname())
-	target := canonicalHostPort("", targetHost)
+	scheme := parsed.Scheme
+	if scheme == "" {
+		scheme = targetScheme
+	}
+	host := canonicalHostPort(scheme, parsed.Host)
+	target := canonicalHostPort(targetScheme, targetHostPort)
 	if host == target {
 		return ""
 	}

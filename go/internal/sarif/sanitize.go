@@ -35,32 +35,62 @@ import (
 )
 
 const (
-	maxLabelLen    = 256
-	maxDetailLen   = 2048
-	maxMessageLen  = 4096
-	maxPropertyLen = 1024
-	maxIdentities  = 32
-	maxIdentityIn  = 4096
+	maxResultsPerRun = 10000
+	maxRulesPerRun   = 10000
+	maxLabelLen      = 256
+	maxDetailLen     = 2048
+	maxMessageLen    = 4096
+	maxPropertyLen   = 1024
+	maxIdentities    = 32
+	maxIdentityIn    = 4096
+	// maxScanResults bounds normalisation work for a
+	// hand-built log / oversized input before the output
+	// cap applies: output semantics are unchanged up to
+	// this many results, work stays bounded beyond it.
+	maxScanResults = 50000
+	maxScanRules   = 50000
 	redacted       = "{redacted}"
 )
 
 var (
-	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)`)
-	urlInTextRe  = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
-	opaqueURIRe  = regexp.MustCompile(`(?i)\b(?:javascript|data|file|vbscript):[^\s"'<>]+`)
-	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	bearerRe     = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]+`)
-	cookieHdrRe  = regexp.MustCompile(`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s=;]+=[^\r\n]*`)
-	authHdrRe    = regexp.MustCompile(`(?i)\b(proxy-authorization|authorization)(\s*:\s*)[^\r\n]+`)
+	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [^-]*PRIVATE KEY(?: BLOCK)?-----|$)`)
+	urlInTextRe  = regexp.MustCompile(
+		`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+` +
+			`|//(?:[^\s/"'<>@]+@)?[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}` +
+			`(?::[0-9]+)?(?:/[^\s"'<>]*)?`)
+	opaqueURIRe = regexp.MustCompile(
+		`(?i)\b(?:javascript|data|file|vbscript|tel|mailto|sms|blob|view-source):[^\s"'<>]+`)
+	userinfoRe = regexp.MustCompile(
+		`\b[A-Za-z0-9._%+-]+:[^\s@/"'<>]{3,}@(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?:/[^\s"'<>]*)?`)
+	cardRe      = regexp.MustCompile(`\b\d(?:[ .-]?\d){12,18}\b`)
+	ssnRe       = regexp.MustCompile(`\b\d{3}[- .]\d{2}[- .]\d{4}\b`)
+	ibanRe      = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,3})?\b`)
+	cnicRe      = regexp.MustCompile(`\b\d{5}[- ]\d{7}[- ]\d\b`)
+	phoneRe     = regexp.MustCompile(`\+\d{1,3}(?:[ -]\d{2,7}){1,4}\b`)
+	emailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	bearerRe    = regexp.MustCompile(`(?i)\b(Bearer|Basic|Digest|Negotiate|NTLM|Token|ApiKey|api[-_ ]?key)(?:\s*[:=]\s*|\s+)[A-Za-z0-9._~+/=\-]+`)
+	cookieHdrRe = regexp.MustCompile(`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s=;]+=[^\r\n]*`)
+	authHdrRe   = regexp.MustCompile(`(?i)\b(proxy-authorization|authorization|www-authenticate|proxy-authenticate)(\s*:\s*)[^\r\n]+`)
 	// Credential key=value in every spelling a recorded
 	// exchange carries: bare, JSON-quoted (including
 	// backslash-escaped), compound (auth_token, csrf-token,
 	// x-api-key) and spaced (api key). The key and separator
 	// survive; only the value is redacted.
-	sensitiveKVRe = regexp.MustCompile(`(?i)((?:\\?["'])?(?:[A-Za-z0-9]+[-_])*(?:password|passwd|pwd|secret|token|api[-_ ]?key|client[-_ ]?secret|private[-_ ]?key|authorization|cookie|session(?:id)?|credential|auth)(?:[-_][A-Za-z0-9]+)*(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)[^\s,;}\]"']+`)
+	// Wave4: passphrase/pin/cvv/signature/otp/signing-key
+	// labels, "password is …" form, and quoted values
+	// with spaces (a quoted passphrase is one value).
+	// Wave30 (second pass): glued prefixes (userPassword,
+	// csrfmiddlewaretoken), camel/separator suffixes
+	// (passwordHash, password_hash — suffix binds the whole
+	// alternation, lowercase suffixes like secretary/author
+	// still cannot match), session-cookie names (sid,
+	// JSESSIONID, PHPSESSID, connect.sid), one-time /
+	// verification / backup codes, account/license/
+	// encryption/master keys, remember-me, nonce, Digest
+	// response and PII labels.
+	sensitiveKVRe = regexp.MustCompile(`(?i)((?:\\?["'])?(?:[A-Za-z0-9]+[-_.])*(?:[A-Za-z]+)?(?:www-authenticate|proxy-authenticate|authorization|cookie|verification[-_. ]?code|one[-_. ]?time[-_. ]?(?:code|password|pin)|backup[-_. ]?code|recovery[-_. ]?code|auth[-_. ]?code|mfa[-_. ]?code|passphrase|pass[-_. ]?word|password|passwd|pwd|secret|token|api[-_. ]?key|client[-_. ]?secret|private[-_. ]?key|signing[-_. ]?key|encryption[-_. ]?key|account[-_. ]?key|license[-_. ]?key|activation[-_. ]?key|product[-_. ]?key|master[-_. ]?key|ssh[-_. ]?key|access[-_. ]?key|secret[-_. ]?key|session[-_. ]?id|jsessionid|phpsessid|sessid|sid|session|csrf(?:[-_. ]?token)?|remember[-_. ]?me|credentials?|auth|otp|totp|hotp|pin|cvv|cvc|signature|sig|nonce|response|phone|mobile|telephone|passport|cnic|ssn|iban)(?:(?-i:[A-Z])[A-Za-z0-9]*|[-_.][A-Za-z0-9]+|hash|value|cookie|header|field|key)*(?:\\?["'])?(?:\s*[:=]\s*|\s+is\s+))(\\?"[^"\r\n]*\\?"|\\?'[^'\r\n]*\\?'|[^\s,;}\]"']+)`)
+	xmlSecretRe   = regexp.MustCompile(`(?i)<\s*((?:[A-Za-z0-9]+:)?[A-Za-z]*(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|access[-_]?token|client[-_]?secret|private[-_]?key|account[-_]?key|session[-_]?id|sid|credential|signature|otp|totp|pin|cvv|nonce|verification[-_]?code)[A-Za-z]*)\s*(?:\s[^>]*)?>[^<]+</\s*[^>]+>`)
 	b64SlashRe    = regexp.MustCompile(`[A-Za-z0-9+]{8,}(?:/[A-Za-z0-9+]{4,})+={0,2}`)
-	unicodeEscRe  = regexp.MustCompile(`[A-Za-z0-9_\-]*(?:\\u[0-9a-fA-F]{4}[A-Za-z0-9_\-]*)+`)
-	htmlEntityRe  = regexp.MustCompile(`[A-Za-z0-9_\-]*(?:&#(?:x[0-9a-fA-F]+|[0-9]+);[A-Za-z0-9_\-]*)+`)
 	candidateRe   = regexp.MustCompile(`[A-Za-z0-9%_~+=\-]{4,}(?:\.[A-Za-z0-9%_~+=\-]{1,})*`)
 	canaryRe      = regexp.MustCompile(`(?i)(?:canary[-_][A-Za-z0-9]{4,}|[A-Za-z0-9]{2,}canary|canary[A-Za-z0-9]{4,})`)
 	methodRe      = regexp.MustCompile(`^[A-Z][A-Z0-9\-]{0,15}$`)
@@ -80,9 +110,22 @@ func foldRunes(s string) string {
 		switch {
 		case r >= '！' && r <= '～':
 			return r - '！' + '!'
-		case r == '　':
+		case r == '　' || r == '\u00a0' || r == '\u202f' ||
+			r == '\u2007' || (r >= '\u2000' && r <= '\u200a'):
+			// Unicode spaces are separators a reader sees;
+			// "password\u00a0is\u00a0…" is the prose form.
 			return ' '
+		case (r >= 0x0300 && r <= 0x036f) ||
+			(r >= 0x1ab0 && r <= 0x1aff) ||
+			(r >= 0x1dc0 && r <= 0x1dff) ||
+			(r >= 0x20d0 && r <= 0x20ff) ||
+			(r >= 0xfe20 && r <= 0xfe2f):
+			// Combining diacritical spliced into a label.
+			return -1
 		case r == '\u00ad' || r == '\u034f' || r == '\u061c' ||
+			r == '\u2800' || (r >= '\ufff9' && r <= '\ufffc') ||
+			(r >= '\U0001bca0' && r <= '\U0001bca3') ||
+			(r >= '\U0001d173' && r <= '\U0001d17a') ||
 			(r >= '\u115f' && r <= '\u1160') ||
 			(r >= '\u17b4' && r <= '\u17b5') ||
 			(r >= '\u180b' && r <= '\u180f') ||
@@ -103,36 +146,67 @@ func foldRunes(s string) string {
 // {redacted}, leaving ordinary prose untouched.
 func scrubText(s string) string {
 	s = foldRunes(s)
-	s = privateKeyRe.ReplaceAllString(s, redacted)
-	s = urlInTextRe.ReplaceAllStringFunc(s, func(m string) string {
-		trimmed := strings.TrimRight(m, ".,;:!?)]}\"'")
-		return artifactURI(trimmed) + m[len(trimmed):]
-	})
-	s = opaqueURIRe.ReplaceAllString(s, redacted)
-	s = emailRe.ReplaceAllString(s, redacted)
+	// Wave4: encoded spellings are judged decoded, as in
+	// the report scrubber — %70assword=, &#112;assword=
+	// and \u0070assword= are the label, not prose. Space
+	// spellings stay encoded so URL boundaries survive.
+	for i := 0; i < 4; i++ {
+		decoded := decodeEncodedASCII(s)
+		if decoded == s {
+			break
+		}
+		s = decoded
+	}
+	s = foldIfSensitive(s)
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "private key") {
+		s = privateKeyRe.ReplaceAllString(s, redacted)
+	}
+	if strings.Contains(s, "<") {
+		s = xmlSecretRe.ReplaceAllString(s, "<$1>"+redacted+"</$1>")
+		lower = strings.ToLower(s)
+	}
+	if strings.Contains(s, "://") || strings.Contains(s, "//") {
+		s = urlInTextRe.ReplaceAllStringFunc(s, func(m string) string {
+			trimmed := strings.TrimRight(m, ".,;:!?)]}\"'")
+			return artifactURI(trimmed) + m[len(trimmed):]
+		})
+	}
+	if strings.Contains(s, ":") {
+		s = opaqueURIRe.ReplaceAllString(s, redacted)
+	}
+	if strings.Contains(s, "@") {
+		s = userinfoRe.ReplaceAllString(s, redacted)
+		s = emailRe.ReplaceAllString(s, redacted)
+	}
+	s = scrubPII(s)
+	lower = strings.ToLower(s)
 	// Whole headers: every Cookie pair and every
 	// Authorization parameter is as secret as the first.
-	s = cookieHdrRe.ReplaceAllString(s, "$1$2"+redacted)
-	s = authHdrRe.ReplaceAllString(s, "$1$2"+redacted)
-	s = bearerRe.ReplaceAllString(s, "$1 "+redacted)
-	s = sensitiveKVRe.ReplaceAllString(s, "$1"+redacted)
-	s = unicodeEscRe.ReplaceAllStringFunc(s, func(m string) string {
-		if secretish(decodeUnicodeEscapes(m), 0) {
-			return redacted
-		}
-		return m
-	})
-	s = htmlEntityRe.ReplaceAllStringFunc(s, func(m string) string {
-		if secretish(decodeHTMLEntities(m), 0) {
-			return redacted
-		}
-		return m
-	})
+	if strings.Contains(lower, "cookie") {
+		s = cookieHdrRe.ReplaceAllString(s, "$1$2"+redacted)
+	}
+	if strings.Contains(lower, "authorization") ||
+		strings.Contains(lower, "authenticate") {
+		s = authHdrRe.ReplaceAllString(s, "$1$2"+redacted)
+	}
+	if strings.Contains(lower, "bearer") || strings.Contains(lower, "basic") ||
+		strings.Contains(lower, "digest") || strings.Contains(lower, "negotiate") ||
+		strings.Contains(lower, "ntlm") ||
+		strings.Contains(lower, "token") || strings.Contains(lower, "api") {
+		s = bearerRe.ReplaceAllStringFunc(s, scrubBearerMatch)
+	}
+	if strings.ContainsAny(s, "=:") || strings.Contains(lower, " is ") {
+		s = sensitiveKVRe.ReplaceAllStringFunc(s, scrubSensitiveKV)
+	}
 	// A base64 secret whose encoding contains '/' (the AWS
 	// secret-key shape) must not slip past by being split
 	// at the slashes. All three character classes, a
 	// secret-sized length and a successful decode keep
 	// ordinary routes in prose untouched.
+	if !strings.Contains(s, "/") {
+		return candidateRe.ReplaceAllStringFunc(s, scrubCandidate)
+	}
 	s = b64SlashRe.ReplaceAllStringFunc(s, func(m string) string {
 		trimmed := strings.TrimRight(m, "=")
 		if len(trimmed) < 32 || !hasUpperAndLower(trimmed) ||
@@ -151,40 +225,142 @@ func scrubText(s string) string {
 	return candidateRe.ReplaceAllStringFunc(s, scrubCandidate)
 }
 
-func decodeUnicodeEscapes(s string) string {
+// scrubSensitiveKV redacts a labelled value, keeping
+// stoplist prose ("token=missing"), an already-redacted
+// placeholder, and a numeric Digest/status response.
+func scrubSensitiveKV(match string) string {
+	parts := sensitiveKVRe.FindStringSubmatch(match)
+	if parts == nil {
+		return match
+	}
+	bare := strings.Trim(parts[2], "\\\"'")
+	if strings.HasPrefix(bare, redacted) {
+		return match
+	}
+	switch strings.ToLower(bare) {
+	case "missing", "absent", "none", "null", "nil", "true",
+		"false", "present", "observed", "required", "invalid",
+		"expired", "redacted", "unknown", "empty", "unset",
+		"n/a", "yes", "no", "verified", "valid", "checked",
+		"ok", "bearer", "basic":
+		return match
+	}
+	if strings.Contains(strings.ToLower(parts[1]), "response") &&
+		isAllDigits(bare) {
+		return match
+	}
+	return parts[1] + redacted
+}
+
+func isAllDigits(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeEncodedASCII decodes one pass of percent, numeric
+// entity and JSON/JS escape spellings of printable ASCII.
+// Space spellings decode too (password%20is%20… is the
+// prose form); a %20 inside a URL then splits it, and the
+// remainder is still judged by the labelled/URL passes.
+func decodeEncodedASCII(s string) string {
+	if !strings.ContainsAny(s, "%&\\") {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); {
-		if i+6 <= len(s) && s[i] == '\\' && s[i+1] == 'u' {
-			if n, err := strconv.ParseInt(s[i+2:i+6], 16, 32); err == nil {
-				b.WriteRune(rune(n))
-				i += 6
+		c := s[i]
+		if c == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseInt(s[i+1:i+3], 16, 32); err == nil &&
+				v >= 0x20 && v <= 0x7e {
+				b.WriteByte(byte(v))
+				i += 3
 				continue
 			}
 		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
-}
-
-func decodeHTMLEntities(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if i+2 < len(s) && s[i] == '&' && s[i+1] == '#' {
-			if end := strings.IndexByte(s[i:], ';'); end > 0 {
+		if c == '&' && i+2 < len(s) && s[i+1] == '#' {
+			end := strings.IndexByte(s[i:], ';')
+			if end < 0 || end > 10 {
+				// Numeric references parse without the
+				// semicolon in HTML text: &#112assword.
+				end = 2
+				for end < len(s)-i && end <= 10 &&
+					(('0' <= s[i+end] && s[i+end] <= '9') ||
+						('a' <= s[i+end] && s[i+end] <= 'f') ||
+						('A' <= s[i+end] && s[i+end] <= 'F') ||
+						s[i+end] == 'x' || s[i+end] == 'X') {
+					end++
+				}
+				// A trailing letter that is not a hex
+				// digit belongs to the label, not the
+				// reference; the value check below
+				// rejects overlong digit runs.
+				for end > 2 {
+					body := s[i+2 : i+end]
+					base := 10
+					if strings.HasPrefix(body, "x") || strings.HasPrefix(body, "X") {
+						body, base = body[1:], 16
+					}
+					if v, err := strconv.ParseInt(body, base, 32); err == nil &&
+						v >= 0x20 && v <= 0x7e {
+						break
+					}
+					end--
+				}
+			}
+			if end > 2 && end <= 10 {
 				body := s[i+2 : i+end]
 				base := 10
 				if strings.HasPrefix(body, "x") || strings.HasPrefix(body, "X") {
 					body, base = body[1:], 16
 				}
-				if n, err := strconv.ParseInt(body, base, 32); err == nil {
-					b.WriteRune(rune(n))
+				if v, err := strconv.ParseInt(body, base, 32); err == nil &&
+					v >= 0x20 && v <= 0x7e {
+					b.WriteByte(byte(v))
+					i += end
+					if i < len(s) && s[i] == ';' {
+						i++
+					}
+					continue
+				}
+			}
+		}
+		if c == '\\' && i+2 < len(s) && s[i+1] == 'u' && s[i+2] == '{' {
+			if end := strings.IndexByte(s[i:], '}'); end > 3 && end <= 10 {
+				if v, err := strconv.ParseInt(s[i+3:i+end], 16, 32); err == nil &&
+					v >= 0x20 && v <= 0x7e {
+					b.WriteByte(byte(v))
 					i += end + 1
 					continue
 				}
 			}
 		}
-		b.WriteByte(s[i])
+		if c == '\\' && i+1 < len(s) &&
+			(s[i+1] == 'u' || s[i+1] == 'x' || s[i+1] == 'U') {
+			n := 4
+			if s[i+1] == 'x' {
+				n = 2
+			}
+			if s[i+1] == 'U' {
+				n = 8
+			}
+			if i+2+n <= len(s) {
+				if v, err := strconv.ParseInt(s[i+2:i+2+n], 16, 32); err == nil &&
+					v >= 0x20 && v <= 0x7e {
+					b.WriteByte(byte(v))
+					i += 2 + n
+					continue
+				}
+			}
+		}
+		b.WriteByte(c)
 		i++
 	}
 	return b.String()
@@ -216,9 +392,14 @@ func scrubCandidate(candidate string) string {
 }
 
 var secretPrefixes = []string{
-	"sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+	"sk-", "sk_live", "sk_test", "rk_live", "rk_test",
+	"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 	"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
-	"akia", "aiza", "-----begin",
+	"xapp-", "hf_", "npm_", "pypi-", "dop_v1_", "gsk_",
+	"sg.", "ya29.", "gocspx-",
+	"akia", "asia", "abia", "acca", "aiza", "-----begin",
+	"age-secret-key-", "shpat_", "sq0atp-", "xai-",
+	"lin_api_", "pplx-", "tvly-",
 }
 
 // secretish reports whether s is shaped like a secret, token
@@ -229,6 +410,23 @@ func secretish(s string, depth int) bool {
 	}
 	lower := strings.ToLower(s)
 	if canaryRe.MatchString(s) {
+		return true
+	}
+	// Unsigned JWT (header.payload, empty signature) and
+	// PASETO shapes: candidate splitting drops the trailing
+	// dot, so judge the two-part form here.
+	if strings.HasPrefix(s, "eyJ") && strings.Count(s, ".") >= 1 &&
+		len(s) >= 24 {
+		return true
+	}
+	if len(s) > 24 && (strings.HasPrefix(lower, "v1.local.") ||
+		strings.HasPrefix(lower, "v2.local.") ||
+		strings.HasPrefix(lower, "v3.local.") ||
+		strings.HasPrefix(lower, "v4.local.") ||
+		strings.HasPrefix(lower, "v1.public.") ||
+		strings.HasPrefix(lower, "v2.public.") ||
+		strings.HasPrefix(lower, "v3.public.") ||
+		strings.HasPrefix(lower, "v4.public.")) {
 		return true
 	}
 	for _, prefix := range secretPrefixes {
@@ -435,6 +633,13 @@ func cleanPath(path string) string {
 			b.WriteString("{truncated}")
 			break
 		}
+		if segment == "." || segment == ".." {
+			// Dot segments in a machine-consumed artifact
+			// URI traverse out of the scanned tree.
+			segment = "{redacted}"
+			b.WriteString(encodePathSegment(segment))
+			continue
+		}
 		segment = models.FoldPathSegment(segment)
 		segment = scrubText(preBound(segment, 1024))
 		segment = truncateRunes(segment, 128)
@@ -483,12 +688,29 @@ func cleanHost(host string) string {
 	}
 	labels := strings.Split(name, ".")
 	for i, label := range labels {
-		if label == "" || len(label) > 63 || secretish(label, 0) ||
-			strings.ContainsAny(label, " \t\r\n\"<>@/?#%") {
+		if !validHostLabel(label) || secretish(label, 0) {
+			// Only LDH labels survive: a label carrying
+			// "=value", an underscore or a lookalike
+			// unicode letter is not a host a reader can
+			// trust, and may be a secret in host position.
 			labels[i] = "redacted"
 		}
 	}
 	return strings.Join(labels, ".") + cleanPort(port)
+}
+
+func validHostLabel(label string) bool {
+	if label == "" || len(label) > 63 ||
+		label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !(('a' <= c && c <= 'z') || ('0' <= c && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func cleanPort(port string) string {
@@ -508,7 +730,11 @@ func cleanPort(port string) string {
 // encoded, bounded. Anything else renders its cleaned
 // path or "/".
 func artifactURI(rawURL string) string {
-	rawURL = strings.TrimSpace(preBound(rawURL, 8192))
+	// Browsers read backslashes as slashes in special
+	// schemes: https:\\user:pass@host is an authority,
+	// not a path segment carrying the password.
+	rawURL = strings.ReplaceAll(
+		strings.TrimSpace(preBound(rawURL, 8192)), "\\", "/")
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/"
@@ -531,7 +757,8 @@ func artifactURI(rawURL string) string {
 // artifactPath is the cleaned path component of a URL,
 // always rooted, for logical locations.
 func artifactPath(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(preBound(rawURL, 8192)))
+	parsed, err := url.Parse(strings.ReplaceAll(
+		strings.TrimSpace(preBound(rawURL, 8192)), "\\", "/"))
 	if err != nil {
 		return "/"
 	}
@@ -658,6 +885,7 @@ func sortAndDedupeResults(results []Result) []Result {
 // level, empty message/URI or non-hex fingerprint).
 
 func cleanRuleID(id string) string {
+	id = preBound(id, 4096)
 	if canaryRe.MatchString(id) {
 		return "REDACTED"
 	}
@@ -704,8 +932,39 @@ func sanitizePropertyValue(value any, depth int) (any, bool) {
 		return v, true
 	case int:
 		return v, true
+	case int8:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int32:
+		return int64(v), true
 	case int64:
 		return v, true
+	case uint:
+		return uint64(v), true
+	case uint8:
+		return uint64(v), true
+	case uint16:
+		return uint64(v), true
+	case uint32:
+		return uint64(v), true
+	case uint64:
+		return v, true
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, true
+		}
+		return f, true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := v.Float64(); err == nil &&
+			!math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+		return nil, false
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, true
@@ -770,12 +1029,27 @@ func sensitiveKeyName(key string) bool {
 	flush()
 	for i, p := range parts {
 		switch p {
-		case "password", "passwd", "pwd", "secret", "token",
+		case "password", "passwd", "pwd", "passphrase", "secret", "token",
 			"authorization", "cookie", "session", "credential",
-			"credentials", "auth", "apikey", "privatekey":
+			"credentials", "auth", "apikey", "privatekey",
+			"otp", "totp", "hotp", "pin", "cvv", "cvc", "signature", "sig",
+			"sid", "sessid", "jsessionid", "phpsessid", "sessionid",
+			"nonce", "remember", "phone", "mobile", "telephone",
+			"passport", "cnic", "ssn", "iban",
+			"accountkey", "accesskey", "secretkey", "signingkey",
+			"encryptionkey", "licensekey", "masterkey",
+			"verificationcode", "backupcode", "recoverycode",
+			"authtoken", "clientsecret", "accesstoken",
+			"refreshtoken", "idtoken", "sessiontoken", "csrftoken":
 			return true
-		case "api", "private":
+		case "api", "private", "signing", "access", "encryption",
+			"account", "license", "activation", "product",
+			"master", "ssh":
 			if i+1 < len(parts) && parts[i+1] == "key" {
+				return true
+			}
+		case "verification", "backup", "recovery", "mfa":
+			if i+1 < len(parts) && parts[i+1] == "code" {
 				return true
 			}
 		}
@@ -828,13 +1102,21 @@ func normalizeResult(result Result) Result {
 	}
 	for i := range result.Locations {
 		location := &result.Locations[i]
-		uri := strings.TrimSpace(location.PhysicalLocation.ArtifactLocation.URI)
+		uri := strings.TrimSpace(preBound(
+			location.PhysicalLocation.ArtifactLocation.URI, 8192))
 		switch {
 		case uri == "":
 			uri = "/"
+		case strings.HasPrefix(uri, "\\\\"):
+			uri = artifactURI("//" + strings.TrimLeft(uri, "\\"))
 		case strings.Contains(uri, "://") || strings.HasPrefix(uri, "/") ||
 			strings.HasPrefix(uri, "//"):
 			uri = artifactURI(uri)
+		case isAuthorityLike(uri):
+			// user:pass@host/x with no scheme is an
+			// authority, not a relative path: the
+			// password must not ride through encoded.
+			uri = artifactURI("//" + uri)
 		case strings.Contains(uri, " "):
 			uri, _ = subjectParts(uri)
 		default:
@@ -873,8 +1155,12 @@ func normalizeResult(result Result) Result {
 			continue
 		}
 		if !hex64Re.MatchString(value) {
-			sum := sha256.Sum256([]byte(value))
-			value = hex.EncodeToString(sum[:])
+			// Derive from cleaned fields only: hashing
+			// the supplied value would publish a
+			// brute-forceable hash of a possible secret.
+			value = fingerprint(result.RuleID, result.Message.Text,
+				result.Locations[0].PhysicalLocation.ArtifactLocation.URI,
+				cleanedKey)
 		}
 		fingerprints[cleanedKey] = value
 	}
@@ -885,6 +1171,16 @@ func normalizeResult(result Result) Result {
 	result.Fingerprints = fingerprints
 	result.Properties = sanitizeProperties(result.Properties, 0)
 	return result
+}
+
+// isAuthorityLike reports whether a scheme-less URI
+// carries userinfo in its first segment.
+func isAuthorityLike(uri string) bool {
+	first := uri
+	if i := strings.Index(uri, "/"); i >= 0 {
+		first = uri[:i]
+	}
+	return strings.Contains(first, "@")
 }
 
 var pascalNameRe = regexp.MustCompile(`^[A-Z][a-z]+(?:[A-Z][a-z]+|[0-9]+)*$`)
@@ -929,14 +1225,27 @@ func normalizeLog(log *Log) *Log {
 		runs = runs[:16]
 	}
 	for _, run := range runs {
-		results := make([]Result, 0, len(run.Results))
-		for _, result := range run.Results {
+		scanResults := run.Results
+		if len(scanResults) > maxScanResults {
+			scanResults = scanResults[:maxScanResults]
+		}
+		results := make([]Result, 0, len(scanResults))
+		for _, result := range scanResults {
 			results = append(results, normalizeResult(result))
 		}
 		results = sortAndDedupeResults(results)
+		if len(results) > maxResultsPerRun {
+			// Bounded output even for a hand-built log;
+			// sort order makes the kept set deterministic.
+			results = results[:maxResultsPerRun]
+		}
 
 		ruleByID := map[string]Rule{}
-		for _, rule := range run.Tool.Driver.Rules {
+		scanRules := run.Tool.Driver.Rules
+		if len(scanRules) > maxScanRules {
+			scanRules = scanRules[:maxScanRules]
+		}
+		for _, rule := range scanRules {
 			normalized := normalizeRule(rule)
 			if existing, ok := ruleByID[normalized.ID]; ok {
 				// Order-independent choice among duplicates.
@@ -963,6 +1272,27 @@ func normalizeLog(log *Log) *Log {
 			rules = append(rules, rule)
 		}
 		sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
+		if len(rules) > maxRulesPerRun {
+			// Keep every rule a kept result references
+			// first, then declared rules in ID order.
+			used := map[string]bool{}
+			for _, result := range results {
+				used[result.RuleID] = true
+			}
+			kept := make([]Rule, 0, maxRulesPerRun)
+			for _, rule := range rules {
+				if used[rule.ID] && len(kept) < maxRulesPerRun {
+					kept = append(kept, rule)
+				}
+			}
+			for _, rule := range rules {
+				if !used[rule.ID] && len(kept) < maxRulesPerRun {
+					kept = append(kept, rule)
+				}
+			}
+			sort.Slice(kept, func(i, j int) bool { return kept[i].ID < kept[j].ID })
+			rules = kept
+		}
 
 		out.Runs = append(out.Runs, Run{
 			Tool: Tool{Driver: Driver{
@@ -976,4 +1306,324 @@ func normalizeLog(log *Log) *Log {
 		})
 	}
 	return out
+}
+
+// scrubPII folds payment-card, SSN and IBAN shapes that
+// validate (Luhn / SSA ranges / mod-97), so ordinary
+// order numbers, dates and slugs survive.
+func scrubPII(s string) string {
+	if strings.ContainsAny(s, "0123456789") {
+		s = cardRe.ReplaceAllStringFunc(s, func(m string) string {
+			if validCard(m) {
+				return redacted
+			}
+			return m
+		})
+		s = ssnRe.ReplaceAllStringFunc(s, func(m string) string {
+			if validSSN(m) {
+				return redacted
+			}
+			return m
+		})
+		s = ibanRe.ReplaceAllStringFunc(s, func(m string) string {
+			if validIBAN(m) {
+				return redacted
+			}
+			return m
+		})
+		s = cnicRe.ReplaceAllString(s, redacted)
+	}
+	if strings.Contains(s, "+") {
+		s = phoneRe.ReplaceAllStringFunc(s, func(m string) string {
+			digits := 0
+			for i := 0; i < len(m); i++ {
+				if m[i] >= '0' && m[i] <= '9' {
+					digits++
+				}
+			}
+			if digits >= 10 && digits <= 15 {
+				return redacted
+			}
+			return m
+		})
+	}
+	return s
+}
+
+func validCard(m string) bool {
+	var digits []int
+	for i := 0; i < len(m); i++ {
+		if m[i] >= '0' && m[i] <= '9' {
+			digits = append(digits, int(m[i]-'0'))
+		}
+	}
+	if len(digits) < 13 || len(digits) > 19 ||
+		digits[0] < 2 || digits[0] > 6 {
+		return false
+	}
+	sum := 0
+	for i := len(digits) - 1; i >= 0; i-- {
+		d := digits[i]
+		if (len(digits)-i)%2 == 0 {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+	}
+	return sum%10 == 0
+}
+
+func validSSN(m string) bool {
+	area := int(m[0]-'0')*100 + int(m[1]-'0')*10 + int(m[2]-'0')
+	group := int(m[4]-'0')*10 + int(m[5]-'0')
+	serial := int(m[7]-'0')*1000 + int(m[8]-'0')*100 +
+		int(m[9]-'0')*10 + int(m[10]-'0')
+	return area != 0 && area != 666 && area < 900 &&
+		group != 0 && serial != 0
+}
+
+func validIBAN(m string) bool {
+	m = strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(m))
+	if len(m) < 15 || len(m) > 34 {
+		return false
+	}
+	rem := 0
+	for _, c := range m[4:] + m[:4] {
+		if c >= '0' && c <= '9' {
+			rem = (rem*10 + int(c-'0')) % 97
+		} else {
+			v := int(c-'A') + 10
+			rem = (rem*10 + v/10) % 97
+			rem = (rem*10 + v%10) % 97
+		}
+	}
+	return rem == 1
+}
+
+// foldIfSensitive folds lookalike spellings (Cyrillic/
+// Greek confusables, circled and mathematical letters,
+// small caps) to ASCII, word by word, but only for a
+// word whose folded form carries a sensitive label or
+// marker — ordinary non-Latin prose in the same field
+// is never mangled.
+func foldIfSensitive(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	runes := []rune(s)
+	for i := 0; i < len(runes); {
+		if !isWordRuneForFold(runes[i]) {
+			b.WriteRune(runes[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(runes) && isWordRuneForFold(runes[j]) {
+			j++
+		}
+		word := string(runes[i:j])
+		if folded, ok := sensitiveFold(word); ok {
+			b.WriteString(folded)
+		} else {
+			b.WriteString(word)
+		}
+		i = j
+	}
+	return b.String()
+}
+
+func isWordRuneForFold(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) ||
+		r == '-' || r == '_' || r == '.' || r == '@' || r == '$'
+}
+
+// sensitiveFold returns the ASCII form of a word when
+// that form carries a sensitive label: lookalike folding,
+// separator stripping to an exact label (pass-word,
+// session.id) and leetspeak (passw0rd, p@ssword, $ecret).
+// Ordinary compound labels keep their spelling, and a
+// canary marker is never mangled past the canary pass.
+func sensitiveFold(word string) (string, bool) {
+	folded, changed := foldLookalikes(word)
+	if changed && sensitiveFoldedWord(folded) {
+		return folded, true
+	}
+	if strings.Contains(strings.ToLower(folded), "canary") {
+		return word, false
+	}
+	stripped := strings.NewReplacer("-", "", "_", "", ".", "").Replace(folded)
+	leet := strings.NewReplacer(
+		"0", "o", "1", "i", "3", "e", "4", "a",
+		"5", "s", "7", "t", "@", "a", "$", "s").Replace(stripped)
+	if leet != stripped && sensitiveFoldedWord(leet) {
+		return leet, true
+	}
+	if stripped != word && exactSensitiveLabel(stripped) &&
+		!compoundLabelSpelling(word) {
+		return stripped, true
+	}
+	return word, false
+}
+
+func exactSensitiveLabel(s string) bool {
+	switch strings.ToLower(s) {
+	case "password", "passwd", "passphrase", "secret", "token",
+		"apikey", "sessionid", "authorization", "cookie",
+		"credential", "credentials", "signature", "bearer",
+		"privatekey", "secretkey", "accesskey", "authtoken",
+		"accesstoken", "refreshtoken", "clientsecret", "canary":
+		return true
+	}
+	return false
+}
+
+// compoundLabelSpelling reports whether a separated
+// word is already a normal compound label (api_key,
+// auth-token, session.id, pass-word): the labelled pass
+// owns those spellings, folding must not mangle them.
+// Arbitrary splits (sec-ret, tok-en) are not compound
+// spellings and still fold to the exact label.
+func compoundLabelSpelling(word string) bool {
+	parts := strings.FieldsFunc(strings.ToLower(word), func(r rune) bool {
+		return r == '-' || r == '_' || r == '.'
+	})
+	if len(parts) < 2 {
+		return false
+	}
+	for _, part := range parts {
+		switch part {
+		case "api", "key", "auth", "token", "client", "secret",
+			"session", "id", "pass", "word", "private", "access",
+			"refresh", "signing", "encryption", "account",
+			"license", "master", "verification", "code",
+			"backup", "recovery", "remember", "me", "csrf",
+			"credential", "credentials", "signature", "bearer",
+			"password", "passwd", "passphrase", "cookie",
+			"authorization", "sid", "nonce", "otp", "totp":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func sensitiveFoldedWord(folded string) bool {
+	lower := strings.ToLower(folded)
+	switch lower {
+	case "api", "otp", "totp", "pin", "cvv", "cvc", "sig", "auth",
+		"sid", "nonce", "iban", "cnic", "ssn", "phone":
+		return true
+	}
+	for _, w := range []string{"password", "passwd", "passphrase",
+		"secret", "token", "canary", "authorization", "cookie",
+		"credential", "session", "private", "bearer", "apikey",
+		"api-key", "api_key", "signature", "verification",
+		"accountkey", "licensekey", "encryptionkey", "remember",
+		"passport", "middleware", "jsessionid", "phpsessid"} {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
+	return false
+}
+
+var confusableLatin = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041d': 'H',
+	'\u041a': 'K', '\u041c': 'M', '\u041e': 'O', '\u0420': 'P',
+	'\u0421': 'C', '\u0422': 'T', '\u0425': 'X',
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+	'\u0399': 'I', '\u039a': 'K', '\u039c': 'M', '\u039d': 'N',
+	'\u039f': 'O', '\u03a1': 'P', '\u03a4': 'T', '\u03a7': 'X',
+	'\u03b1': 'a', '\u03b5': 'e', '\u03b9': 'i', '\u03bf': 'o',
+	'\u03c1': 'p', '\u03c4': 't', '\u03c7': 'x',
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+	'\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+	'\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+	'\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+	'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u0405': 'S', '\u0455': 's', '\u0408': 'J', '\u0458': 'j',
+	'\u04ba': 'H', '\u04bb': 'h', '\u0585': 'o', '\u03b2': 'B',
+	'\u03ba': 'k', '\u03bd': 'v', '\u03c5': 'u', '\u03c9': 'w',
+	'\u0433': 'r', '\u0454': 'e',
+}
+
+func foldLookalikes(s string) (string, bool) {
+	changed := false
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		mapped := r
+		switch {
+		case r >= 0x24b6 && r <= 0x24cf: // circled A-Z
+			mapped = 'A' + (r - 0x24b6)
+		case r >= 0x24d0 && r <= 0x24e9: // circled a-z
+			mapped = 'a' + (r - 0x24d0)
+		default:
+			if m, ok := confusableLatin[r]; ok {
+				mapped = m
+			} else if m, ok := mathAlphanumeric(r); ok {
+				mapped = m
+			}
+		}
+		if mapped != r {
+			changed = true
+		}
+		b.WriteRune(mapped)
+	}
+	return b.String(), changed
+}
+
+func mathAlphanumeric(r rune) (rune, bool) {
+	for _, start := range []rune{0x1d400, 0x1d434, 0x1d468,
+		0x1d49c, 0x1d504, 0x1d538, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670} {
+		if r >= start && r < start+26 {
+			return 'A' + (r - start), true
+		}
+		if r >= start+26 && r < start+52 {
+			return 'a' + (r - start - 26), true
+		}
+	}
+	for _, start := range []rune{0x1d7ce, 0x1d7d8, 0x1d7e2,
+		0x1d7ec, 0x1d7f6} {
+		if r >= start && r < start+10 {
+			return '0' + (r - start), true
+		}
+	}
+	return r, false
+}
+
+// scrubBearerMatch redacts an auth-scheme value. Bearer/
+// Basic values always go; Token/ApiKey space forms keep
+// stoplist prose ("token missing", "api key expired").
+func scrubBearerMatch(match string) string {
+	parts := bearerRe.FindStringSubmatch(match)
+	if parts == nil {
+		return match
+	}
+	scheme := strings.ToLower(parts[1])
+	rest := match[len(parts[1]):]
+	if scheme != "bearer" && scheme != "basic" &&
+		scheme != "digest" && scheme != "negotiate" && scheme != "ntlm" {
+		trimmed := strings.TrimSpace(rest)
+		if strings.HasPrefix(trimmed, ":") || strings.HasPrefix(trimmed, "=") {
+			// "Token: …" / "apiKey=…" is a labelled value.
+			return match
+		}
+	}
+	value := strings.Trim(rest, " \t:=")
+	if scheme != "bearer" && scheme != "basic" &&
+		scheme != "digest" && scheme != "negotiate" && scheme != "ntlm" {
+		switch strings.ToLower(value) {
+		case "missing", "absent", "none", "present", "expired",
+			"invalid", "required", "observed", "unknown",
+			"empty", "unset", "redacted", "verified", "valid":
+			return match
+		}
+	}
+	return parts[1] + " " + redacted
 }

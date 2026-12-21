@@ -67,6 +67,8 @@
 package sensitivefile
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -74,6 +76,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -111,14 +115,18 @@ var lockfiles = map[string]bool{
 	"yarn.lock": true, "pnpm-lock.yaml": true,
 	"gemfile.lock": true, "pipfile.lock": true,
 	"poetry.lock": true, "cargo.lock": true,
+	"bun.lockb": true, "bun.lock": true, "uv.lock": true,
+	"deno.lock": true, "flake.lock": true, "mix.lock": true,
+	"pubspec.lock": true, "podfile.lock": true, "pdm.lock": true,
+	"cartfile.resolved": true,
 }
 
 // backupSuffixes mark editor/backup copies of any file.
-var backupSuffixes = []string{".bak", ".old", ".swp"}
+var backupSuffixes = []string{".bak", ".old", ".swp", ".swo", ".orig", ".backup", ".save", ".tmp", "~"}
 
 // archiveSuffixes may wrap a named file (backup.sql.gz);
 // the wrapped name still names the kind.
-var archiveSuffixes = []string{".gz", ".zip"}
+var archiveSuffixes = []string{".gz", ".zip", ".tar", ".tgz", ".bz2", ".xz", ".rar", ".7z"}
 
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -142,30 +150,81 @@ type Entry struct {
 // value-free: endpoint template, kind, identity labels
 // and statuses only, never a query, body or file content.
 func (e Entry) Detail() string {
-	subject := strings.TrimSpace(e.Method + " " + e.Endpoint)
+	// Sanitise every rendered component, not only entries
+	// Analyze built: a hand-built Entry must not print a
+	// query secret, userinfo, injected lines or a
+	// token-shaped identity (wave9).
+	subject := strings.TrimSpace(normalizeMethod(e.Method) + " " + safeEndpoint(e.Endpoint))
+	kind := e.Kind
+	switch kind {
+	case KindDotEnv, KindGit, KindSQLDump, KindBackup, KindPHPConfig,
+		KindCredentials, KindPrivateKey, KindAWSCredentials,
+		KindDockerCompose, KindLockfile, KindDSStore, KindWebConfig,
+		KindAppSettings:
+	default:
+		kind = "unknown"
+	}
+	identities := []string{}
+	seen := map[string]bool{}
+	for _, label := range e.Identities {
+		if clean := normalizeLabel(label); clean != "" && !seen[clean] {
+			seen[clean] = true
+			identities = append(identities, clean)
+		}
+	}
+	sort.Strings(identities)
 	lower := ""
-	if e.Kind == KindLockfile {
+	if kind == KindLockfile {
 		lower = " (lower sensitivity: exact dependency versions, no secret by itself)"
 	}
 	switch e.Verdict {
 	case VerdictServed:
 		return fmt.Sprintf("%s: sensitive file (%s)%s served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module and bodies are not inspected, so confirm the file content was disclosed and who may reach it live; fix if confirmed: remove the file from the web root or deny it at the server, and rotate anything it contained",
-			subject, e.Kind, lower, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+			subject, kind, lower, max(e.Hits, 0), strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	case VerdictRefused:
 		return fmt.Sprintf("%s: sensitive file (%s)%s refused every recorded attempt (%s) — consistent with the file being denied or gated",
-			subject, e.Kind, lower, joinStatuses(e.Statuses))
+			subject, kind, lower, joinStatuses(e.Statuses))
 	case VerdictInconclusive:
 		return fmt.Sprintf("%s: sensitive file (%s)%s showed no 2xx serve and not only 401/403 refusals in the recordings (statuses %s) — cannot be judged from the recording alone",
-			subject, e.Kind, lower, joinStatuses(e.Statuses))
+			subject, kind, lower, joinStatuses(e.Statuses))
 	default:
 		return fmt.Sprintf("%s: sensitive file (%s)%s unknown shape (statuses %s) could not be judged from the recording",
-			subject, e.Kind, lower, joinStatuses(e.Statuses))
+			subject, kind, lower, joinStatuses(e.Statuses))
 	}
 }
 
+// safeEndpoint re-renders an endpoint for Detail through
+// the same template rule Analyze uses, so query, fragment
+// and userinfo never print and token segments fold. An
+// unparseable or non-http(s) endpoint renders {redacted}.
+func safeEndpoint(endpoint string) string {
+	parsed, err := parseBrowserURL(endpoint)
+	if err != nil || parsed.Host == "" {
+		return "{redacted}"
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+	default:
+		return "{redacted}"
+	}
+	return endpointTemplate(parsed, decodedSegments(parsed))
+}
+
 func joinStatuses(statuses []int) string {
-	parts := make([]string, 0, len(statuses))
+	// Distinct and sorted, on a copy: a hand-built Entry
+	// must render canonically without mutating its slice
+	// (wave38).
+	seen := map[int]bool{}
+	distinct := []int{}
 	for _, status := range statuses {
+		if !seen[status] {
+			seen[status] = true
+			distinct = append(distinct, status)
+		}
+	}
+	sort.Ints(distinct)
+	parts := make([]string, 0, len(distinct))
+	for _, status := range distinct {
 		parts = append(parts, strconv.Itoa(status))
 	}
 	return strings.Join(parts, ", ")
@@ -237,7 +296,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Endpoint != out[j].Endpoint {
 			return out[i].Endpoint < out[j].Endpoint
 		}
-		return out[i].Method < out[j].Method
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		// Two kinds can fold to one endpoint template
+		// (long final segments redact); without this the
+		// order is map-iteration noise (wave38).
+		return out[i].Kind < out[j].Kind
 	})
 	return out
 }
@@ -316,13 +381,23 @@ func decodedSegments(parsed *url.URL) []string {
 			if i := strings.Index(part, ";"); i >= 0 {
 				part = part[:i]
 			}
-			if i := strings.Index(part, "::$"); i >= 0 {
+			// NTFS alternate data stream (name:stream,
+			// name::$DATA): the stream half is not the
+			// file name (wave9).
+			if i := strings.Index(part, ":"); i >= 0 {
 				part = part[:i]
 			}
 			if i := strings.Index(part, "\x00"); i >= 0 {
 				part = part[:i]
 			}
 			part = strings.TrimSpace(part)
+			if part != "." && part != ".." {
+				// Windows strips trailing dots and spaces
+				// from a component, repeatedly:
+				// "config.php . ." is config.php (wave38).
+				part = strings.TrimRight(part, ". \t")
+			}
+			part = foldSegmentLookalikes(part)
 			if part == "." {
 				continue
 			}
@@ -352,9 +427,18 @@ func fileKind(segments []string) (string, bool) {
 		return "", false
 	}
 	base := strings.ToLower(segments[len(segments)-1])
-	parent := ""
+	parent, grandparent := "", ""
 	if len(segments) >= 2 {
 		parent = strings.ToLower(segments[len(segments)-2])
+	}
+	if len(segments) >= 3 {
+		grandparent = strings.ToLower(segments[len(segments)-3])
+	}
+	// Emacs autosave spellings (#config.php#,
+	// .#config.php) are backup copies of the named file.
+	base = strings.TrimPrefix(base, ".#")
+	if strings.HasPrefix(base, "#") && strings.HasSuffix(base, "#") && len(base) > 2 {
+		base = base[1 : len(base)-1]
 	}
 	if isShareable(base) {
 		return "", false
@@ -370,7 +454,7 @@ func fileKind(segments []string) (string, bool) {
 		}
 		core, suffixed = next, true
 	}
-	if kind, ok := namedKind(parent, core); ok {
+	if kind, ok := namedKind(parent, grandparent, core); ok {
 		return kind, true
 	}
 	if suffixed && hasBackupSuffix(base) {
@@ -392,11 +476,11 @@ func isShareable(base string) bool {
 		core = next
 	}
 	if strings.HasPrefix(core, "id_") && strings.HasSuffix(core, ".pub") ||
-		core == "wp-config-sample.php" {
+		core == "wp-config-sample.php" || strings.HasPrefix(core, "public.") {
 		return true
 	}
 	for _, marker := range []string{".example", ".sample", ".template"} {
-		if strings.HasSuffix(core, marker) {
+		if strings.HasSuffix(core, marker) || strings.Contains(core, marker+".") {
 			return true
 		}
 	}
@@ -406,6 +490,21 @@ func isShareable(base string) bool {
 // stripSuffix removes one trailing backup or archive
 // suffix, reporting whether one was present.
 func stripSuffix(base string) (string, bool) {
+	// Numbered backups: config.php.bak2, dump.sql.old1.
+	for _, suffix := range []string{".bak", ".old"} {
+		if i := strings.LastIndex(base, suffix); i > 0 {
+			tail := base[i+len(suffix):]
+			numbered := tail != ""
+			for _, r := range tail {
+				if r < '0' || r > '9' {
+					numbered = false
+				}
+			}
+			if numbered {
+				return base[:i], true
+			}
+		}
+	}
 	for _, suffix := range backupSuffixes {
 		if strings.HasSuffix(base, suffix) && len(base) > len(suffix) {
 			return base[:len(base)-len(suffix)], true
@@ -430,6 +529,11 @@ func hasBackupSuffix(base string) bool {
 				return true
 			}
 		}
+		// Numbered backup (.bak2) stripped above.
+		if trimmed := strings.TrimRight(base, "0123456789"); trimmed != base &&
+			(strings.HasSuffix(trimmed, ".bak") || strings.HasSuffix(trimmed, ".old")) {
+			return true
+		}
 		base = next
 	}
 }
@@ -437,12 +541,22 @@ func hasBackupSuffix(base string) bool {
 // namedKind classifies a lowercased file name (backup or
 // archive suffix already stripped) with its parent
 // segment.
-func namedKind(parent, base string) (string, bool) {
+func namedKind(parent, grandparent, base string) (string, bool) {
 	switch {
-	case parent == ".git" && (base == "config" || base == "head" || base == "credentials"):
+	case parent == ".git" && (base == "config" || base == "head" || base == "credentials" ||
+		base == "index" || base == "packed-refs"):
+		return KindGit, true
+	case grandparent == ".git" && parent == "logs" && base == "head":
 		return KindGit, true
 	case parent == ".aws" && base == "credentials":
 		return KindAWSCredentials, true
+	case parent == ".svn" && base == "entries":
+		return KindGit, true
+	case parent == ".hg" && base == "hgrc":
+		return KindGit, true
+	case (parent == ".docker" && base == "config.json") ||
+		(parent == ".kube" && base == "config"):
+		return KindCredentials, true
 	case base == ".env" || strings.HasPrefix(base, ".env.") || base == ".envrc":
 		return KindDotEnv, true
 	case base == "backup.sql" || base == "dump.sql":
@@ -450,16 +564,19 @@ func namedKind(parent, base string) (string, bool) {
 	case base == "wp-config.php" || base == "config.php":
 		return KindPHPConfig, true
 	case base == "credentials" || base == "credentials.json" || base == ".htpasswd" ||
-		base == ".npmrc" || base == ".pypirc":
+		base == ".npmrc" || base == ".pypirc" || base == ".git-credentials" ||
+		base == ".netrc" || base == ".credentials" ||
+		base == "database.yml" || base == "database.yaml" ||
+		base == "secrets.yml" || base == "secrets.yaml" ||
+		strings.HasSuffix(base, ".tfstate"):
 		return KindCredentials, true
-	case base == "private.key" || base == "id_rsa" || base == "id_ed25519" ||
+	case strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".pem") ||
+		strings.HasSuffix(base, ".p12") || strings.HasSuffix(base, ".pfx") ||
+		base == "id_rsa" || base == "id_ed25519" ||
 		base == "id_ecdsa" || base == "id_dsa" ||
 		base == "id_ed25519_sk" || base == "id_ecdsa_sk":
 		return KindPrivateKey, true
-	case base == "docker-compose.yml" || base == "docker-compose.yaml" ||
-		base == "compose.yml" || base == "compose.yaml" ||
-		base == "docker-compose.override.yml" || base == "docker-compose.override.yaml" ||
-		base == "compose.override.yml" || base == "compose.override.yaml":
+	case isComposeName(base):
 		return KindDockerCompose, true
 	case lockfiles[base]:
 		return KindLockfile, true
@@ -475,6 +592,26 @@ func namedKind(parent, base string) (string, bool) {
 	return "", false
 }
 
+// isComposeName matches compose.yml and per-environment
+// spellings (docker-compose.prod.yml) (wave9).
+func isComposeName(base string) bool {
+	for _, prefix := range []string{"docker-compose", "compose"} {
+		rest, ok := strings.CutPrefix(base, prefix)
+		if !ok {
+			continue
+		}
+		if rest == ".yml" || rest == ".yaml" {
+			return true
+		}
+		if strings.HasPrefix(rest, ".") &&
+			(strings.HasSuffix(rest, ".yml") || strings.HasSuffix(rest, ".yaml")) &&
+			len(rest) > len(".yml")+1 {
+			return true
+		}
+	}
+	return false
+}
+
 // endpointTemplate renders scheme://host/path from the
 // decoded segments, with numeric and UUID segments
 // folded to {id}. The query string, fragment and any
@@ -488,7 +625,10 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 	for _, seg := range segments {
 		lower := strings.ToLower(seg)
 		switch {
-		case models.IsTokenPathSegment(seg) || tokenInName(lower):
+		case seg == "{id}" || seg == "{redacted}":
+			parts = append(parts, seg)
+		case models.IsTokenPathSegment(seg) || tokenInName(lower) ||
+			strings.Contains(seg, "=") || len(seg) > 64 || !utf8.ValidString(seg):
 			parts = append(parts, "{redacted}")
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg):
 			parts = append(parts, "{id}")
@@ -532,6 +672,26 @@ func shortIDSegment(seg string) bool {
 	if !hasDigit {
 		return false
 	}
+	// A route word with a single trailing digit
+	// (oauth2, html5) or a version spelling (v2, api2026)
+	// is structure, not an identifier value (wave38).
+	lower := strings.ToLower(seg)
+	digits := 0
+	for _, r := range seg {
+		if r >= '0' && r <= '9' {
+			digits++
+		}
+	}
+	if digits == 1 && seg[len(seg)-1] >= '0' && seg[len(seg)-1] <= '9' &&
+		!strings.ContainsAny(seg, "_.") {
+		return false
+	}
+	for _, prefix := range []string{"v", "api"} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok && rest != "" &&
+			strings.Trim(rest, "0123456789") == "" {
+			return false
+		}
+	}
 	if strings.HasPrefix(seg, "-") || (strings.ContainsAny(seg, "_.") && hasLetter) {
 		return true
 	}
@@ -560,21 +720,109 @@ func tokenInName(lower string) bool {
 // controls into field breaks, so padded spellings of one
 // identity aggregate and a label cannot inject lines into
 // a rendered detail (wave-34 sibling pattern).
+var confusableLatin = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041d': 'H',
+	'\u041a': 'K', '\u041c': 'M', '\u041e': 'O', '\u0420': 'P',
+	'\u0421': 'C', '\u0422': 'T', '\u0425': 'X',
+	'\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0443': 'y', '\u0445': 'x', '\u0456': 'i',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H',
+	'\u0399': 'I', '\u039a': 'K', '\u039c': 'M', '\u039d': 'N',
+	'\u039f': 'O', '\u03a1': 'P', '\u03a4': 'T', '\u03a7': 'X',
+	'\u03b1': 'a', '\u03b5': 'e', '\u03b9': 'i', '\u03bf': 'o',
+	'\u03c1': 'p', '\u03c4': 't', '\u03c7': 'x',
+}
+
+// foldLookalikes maps fullwidth/confusable spellings to
+// the ASCII they render as and drops format characters,
+// so an obfuscated label or method is judged as the text
+// it spells (wave9).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case unicode.Is(unicode.Cf, r) || r == utf8.RuneError:
+			return -1
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		default:
+			if mapped, ok := confusableLatin[r]; ok {
+				return mapped
+			}
+			return r
+		}
+	}, s)
+}
+
+// foldSegmentLookalikes folds a path segment spelled
+// with fullwidth/confusable/zero-width characters to the
+// ASCII it renders as (．ｅｎｖ, .еnv, .e<zwsp>nv), so it
+// classifies and groups with the plain spelling. A
+// segment carrying genuine non-Latin letters keeps its
+// spelling — only an obfuscated ASCII name folds
+// (wave38).
+func foldSegmentLookalikes(part string) string {
+	folded := foldLookalikes(part)
+	if folded == part {
+		return part
+	}
+	for _, r := range part {
+		if r < 0x80 || unicode.Is(unicode.Cf, r) ||
+			(r >= 0xff01 && r <= 0xff5e) || r == 0x3000 {
+			continue
+		}
+		if _, ok := confusableLatin[r]; ok {
+			continue
+		}
+		return part
+	}
+	return folded
+}
+
+// secretShapedLabel reports credential material used as
+// an identity label: known provider prefixes, a token
+// shape, or an email address (wave9).
+func secretShapedLabel(label string) bool {
+	lower := strings.ToLower(label)
+	for _, prefix := range []string{
+		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
+		"xoxr-", "xoxs-", "akia", "asia", "aiza",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if models.IsTokenPathSegment(label) {
+		return true
+	}
+	if at := strings.Index(label, "@"); at > 0 && strings.Contains(label[at:], ".") {
+		return true
+	}
+	return false
+}
+
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
-			r == 0xfeff {
-			return -1
-		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, foldLookalikes(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	if secretShapedLabel(label) {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 64 {
+		label = string(runes[:64]) + "…"
+	}
+	return label
 }
 
 // normalizeMethod takes the first field of a method,
@@ -582,11 +830,19 @@ func normalizeLabel(label string) string {
 // stay: GET2 is a different method from GET, not a padded
 // spelling of it.
 func normalizeMethod(method string) string {
-	fields := strings.Fields(method)
+	fields := strings.Fields(foldLookalikes(method))
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.Map(func(r rune) rune {
+	if fields[0] == "{redacted}" {
+		return "{redacted}"
+	}
+	// Credential material recorded as a method must not
+	// print uppercased in the entry or Detail (wave38).
+	if secretShapedLabel(fields[0]) || models.FoldPathSegment(fields[0]) != fields[0] {
+		return "{redacted}"
+	}
+	method = strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z':
 			return r - ('a' - 'A')
@@ -595,6 +851,10 @@ func normalizeMethod(method string) string {
 		}
 		return -1
 	}, fields[0])
+	if len(method) > 32 {
+		method = method[:32]
+	}
+	return method
 }
 
 // parseBrowserURL parses a recorded URL the way a browser
@@ -604,12 +864,29 @@ func normalizeMethod(method string) string {
 // rejects escapes in the host). The decoded host must be
 // plain host characters.
 func parseBrowserURL(raw string) (*url.URL, error) {
+	// Browsers strip leading C0 controls and spaces.
+	raw = strings.TrimLeft(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	clean := strings.Map(func(r rune) rune {
 		if r == '\t' || r == '\n' || r == '\r' {
 			return -1
 		}
 		return r
 	}, strings.TrimSpace(raw))
+	// A special scheme without its slashes
+	// (https:example.test/.env, https:/example.test/.env)
+	// still resolves to that host in a browser (wave9).
+	if i := strings.Index(clean, ":"); i > 0 {
+		if scheme := strings.ToLower(clean[:i]); scheme == "http" || scheme == "https" {
+			rest := strings.TrimLeft(clean[i+1:], "/\\")
+			authority := rest
+			if end := strings.IndexAny(rest, "/?#\\"); end >= 0 {
+				authority = rest[:end]
+			}
+			if authority != "" && !strings.HasPrefix(authority, ".") {
+				clean = scheme + "://" + rest
+			}
+		}
+	}
 	if i := strings.Index(clean, ":"); i > 0 {
 		scheme := strings.ToLower(clean[:i])
 		if scheme == "http" || scheme == "https" {
@@ -660,11 +937,25 @@ func canonicalHostPort(scheme, hostport string) string {
 	} else {
 		host = strings.Trim(hostport, "[]")
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = foldLookalikes(strings.ToLower(strings.TrimRight(host, ".")))
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	} else if v4, ok := parseWHATWGIPv4(host); ok {
 		host = v4
+	} else {
+		// A token riding in a subdomain label is a value,
+		// not host structure (wave9).
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) ||
+				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	if n, err := strconv.Atoi(port); err == nil {
+		port = strconv.Itoa(n)
 	}
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"

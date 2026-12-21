@@ -59,6 +59,7 @@
 package searchfilter
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -91,14 +92,17 @@ const (
 // substring, so "research" does not match "search".
 var searchTokens = map[string]bool{
 	"search": true, "query": true, "filter": true,
-	"lookup": true, "find": true,
+	"lookup": true, "find": true, "fulltext": true,
+	"autocomplete": true,
 }
 
 // searchParams are query parameter names that carry a
 // search term.
 var searchParams = map[string]bool{
 	"q": true, "search": true, "query": true, "keyword": true,
-	"term": true,
+	"keywords": true, "term": true, "search_term": true,
+	"searchterm": true, "search_query": true,
+	"search_text": true, "searchtext": true,
 }
 
 // filterParams are query parameter names that carry a
@@ -112,6 +116,8 @@ var filterParams = map[string]bool{
 var sortParams = map[string]bool{
 	"sort": true, "sort_by": true, "sortby": true,
 	"order_by": true, "orderby": true, "order": true,
+	"ordering": true, "sort_field": true,
+	"sort_fields": true, "sorted_by": true,
 }
 
 var (
@@ -258,7 +264,8 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
+			r >= 0x2066 && r <= 0x2069 || r == 0x00ad || r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
@@ -273,7 +280,10 @@ func normalizeLabel(label string) string {
 // whitespace/control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
+			r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
+			r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
@@ -294,11 +304,23 @@ func parseQuery(raw string) url.Values {
 		if err != nil {
 			continue
 		}
+		// Bounded extra passes on the NAME only, so a
+		// double-encoded filter%255Ba%255D... still shows
+		// its bracket nesting (some stacks decode twice);
+		// values keep single decoding, so q=%252A stays
+		// the literal term %2A, not a wildcard.
+		for pass := 0; pass < 2; pass++ {
+			again, err := url.QueryUnescape(decodedName)
+			if err != nil || again == decodedName {
+				break
+			}
+			decodedName = again
+		}
 		decodedValue, err := url.QueryUnescape(value)
 		if err != nil {
 			continue
 		}
-		out[decodedName] = append(out[decodedName], decodedValue)
+		out[stripControls(decodedName)] = append(out[stripControls(decodedName)], decodedValue)
 	}
 	return out
 }
@@ -314,39 +336,59 @@ func paramBase(name string) string {
 }
 
 // foldParam renders a parameter name without leaking a
-// token/ID-shaped bracket segment or control characters:
-// filter[spec][gt] stays, filter[<token>][x] folds.
+// token/ID-shaped segment or control characters:
+// filter[spec][gt] and filter.spec.gt stay, while
+// filter[<token>][x] and filter.<token>.x fold. Dot
+// segments fold exactly like bracket segments — the
+// first plain chunk is the matched base name (schema),
+// every later chunk is a caller-chosen key.
 func foldParam(name string) string {
 	if name == "" {
 		return ""
 	}
 	var b strings.Builder
+	first := true
 	rest := name
-	for {
-		i := strings.Index(rest, "[")
-		if i < 0 {
-			b.WriteString(stripControls(rest))
-			break
+	for rest != "" {
+		switch rest[0] {
+		case '[':
+			j := strings.Index(rest, "]")
+			if j < 0 {
+				b.WriteString("[{redacted}]")
+				return b.String()
+			}
+			inner := stripControls(rest[1:j])
+			if inner != "" {
+				inner = models.FoldPathSegment(inner)
+			}
+			b.WriteString("[" + inner + "]")
+			rest = rest[j+1:]
+		case '.':
+			b.WriteString(".")
+			rest = rest[1:]
+		default:
+			i := strings.IndexAny(rest, "[.")
+			if i < 0 {
+				i = len(rest)
+			}
+			chunk := stripControls(rest[:i])
+			if !first && chunk != "" {
+				chunk = models.FoldPathSegment(chunk)
+			}
+			b.WriteString(chunk)
+			rest = rest[i:]
 		}
-		b.WriteString(stripControls(rest[:i]))
-		j := strings.Index(rest[i:], "]")
-		if j < 0 {
-			b.WriteString("[{redacted}]")
-			break
-		}
-		inner := stripControls(rest[i+1 : i+j])
-		if inner != "" {
-			inner = models.FoldPathSegment(inner)
-		}
-		b.WriteString("[" + inner + "]")
-		rest = rest[i+j+1:]
+		first = false
 	}
 	return b.String()
 }
 
 func stripControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 ||
+			r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
+			r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
+			r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
@@ -357,7 +399,15 @@ func stripControls(s string) string {
 // search: a search token in the path, or a search /
 // filter / sort parameter in the query.
 func isSearchShaped(u *url.URL, q url.Values) bool {
-	for _, seg := range strings.Split(u.Path, "/") {
+	for _, seg := range strings.FieldsFunc(u.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		seg = stripControls(seg)
+		// The whole segment too: fulltext/autocomplete
+		// are one token, not a camelCase split.
+		if searchTokens[strings.ToLower(seg)] {
+			return true
+		}
 		for _, tok := range tokens(seg) {
 			if searchTokens[tok] {
 				return true
@@ -425,7 +475,35 @@ func deepestFilter(q url.Values) (int, string) {
 		if !filterParams[strings.ToLower(paramBase(name))] {
 			continue
 		}
-		if d := strings.Count(name, "["); d > best {
+		// Bracket, dot and JSON-value nesting ADD:
+		// filter[a].b.c, filter.a[b][c] and
+		// filter[a]={"b":{"c":1}} are all depth 3.
+		// Dots inside brackets are one key, not nesting.
+		d := strings.Count(name, "[")
+		depthBracket := 0
+		for _, r := range name {
+			switch r {
+			case '[':
+				depthBracket++
+			case ']':
+				if depthBracket > 0 {
+					depthBracket--
+				}
+			case '.':
+				if depthBracket == 0 {
+					d++
+				}
+			}
+		}
+		// Only the JSON shape is measured, never recorded.
+		bestValue := 0
+		for _, value := range q[name] {
+			if jd := jsonDepth(value); jd > bestValue {
+				bestValue = jd
+			}
+		}
+		d += bestValue
+		if d > best {
 			best, bestName = d, name
 		}
 	}
@@ -437,11 +515,62 @@ func deepestFilter(q url.Values) (int, string) {
 func distinctFilterKeys(q url.Values) int {
 	seen := map[string]bool{}
 	for name := range q {
-		if filterParams[strings.ToLower(paramBase(name))] {
+		if !filterParams[strings.ToLower(paramBase(name))] {
+			continue
+		}
+		// A JSON filter object carries its keys in the
+		// value: filter={"a":1,...,"e":5} is five
+		// distinct filter keys in one request. The
+		// container name itself is not a sixth key.
+		jsonKeys := 0
+		for _, value := range q[name] {
+			for _, k := range jsonTopKeys(value) {
+				seen["json\x00"+k] = true
+				jsonKeys++
+			}
+		}
+		if jsonKeys == 0 {
 			seen[name] = true
 		}
 	}
 	return len(seen)
+}
+
+// jsonTopKeys returns the top-level keys of a JSON
+// object filter value (or the union over an array of
+// objects), bounded like jsonDepth. Key names are
+// schema, counted only, never recorded.
+func jsonTopKeys(value string) []string {
+	value = strings.TrimSpace(value)
+	if len(value) == 0 || len(value) > 1<<20 ||
+		value[0] != '{' && value[0] != '[' {
+		return nil
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(value), &parsed); err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	addObj := func(m map[string]any) {
+		for k := range m {
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, k)
+			}
+		}
+	}
+	switch v := parsed.(type) {
+	case map[string]any:
+		addObj(v)
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				addObj(m)
+			}
+		}
+	}
+	return out
 }
 
 // firstParam returns the first (alphabetically lowest)
@@ -465,13 +594,59 @@ func isWildcardSearch(q url.Values) bool {
 			continue
 		}
 		for _, raw := range q[name] {
-			trimmed := strings.TrimSpace(raw)
-			if trimmed == "" || trimmed == "*" || trimmed == "%" {
+			trimmed := stripControls(strings.TrimSpace(raw))
+			// Lone wildcard, empty, or a regex
+			// match-all (.* / .+): none bounds the
+			// result set. ** stays a real term, per
+			// the established lone-wildcard rule.
+			if trimmed == "" || trimmed == "*" || trimmed == "%" ||
+				trimmed == ".*" || trimmed == ".+" ||
+				trimmed == "^.*$" || trimmed == "^.+$" {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// jsonDepth measures the object/array nesting of a
+// JSON filter value, capped in size and depth so a
+// hostile value stays cheap. 0 when not JSON.
+func jsonDepth(value string) int {
+	value = strings.TrimSpace(value)
+	if len(value) == 0 || len(value) > 1<<20 ||
+		value[0] != '{' && value[0] != '[' {
+		return 0
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(value), &parsed); err != nil {
+		return 0
+	}
+	var depth func(v any, cap int) int
+	depth = func(v any, cap int) int {
+		if cap <= 0 {
+			return 0
+		}
+		best := 0
+		switch v := v.(type) {
+		case map[string]any:
+			for _, item := range v {
+				if d := depth(item, cap-1); d > best {
+					best = d
+				}
+			}
+			return best + 1
+		case []any:
+			for _, item := range v {
+				if d := depth(item, cap-1); d > best {
+					best = d
+				}
+			}
+			return best + 1
+		}
+		return 0
+	}
+	return depth(parsed, 64)
 }
 
 // templateOf collapses ID-shaped segments of a URL path
@@ -483,12 +658,20 @@ func templateOf(rawURL string) string {
 		return "/"
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
 		seg = stripControls(seg)
-		if seg == "" {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
 		if isIDShaped(seg) {

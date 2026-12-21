@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -189,6 +190,12 @@ func rules() []Rule {
 // (rule, URL, object/field) so the same analysis always renders
 // the same log.
 func BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log {
+	if len(flagged) > maxScanResults {
+		flagged = flagged[:maxScanResults]
+	}
+	if len(findings) > maxScanResults {
+		findings = findings[:maxScanResults]
+	}
 	results := []Result{}
 	for _, item := range flagged {
 		results = append(results, verdictResult(item))
@@ -219,11 +226,50 @@ func BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log 
 // marshals to a structurally valid, secret-free SARIF
 // document, never "null".
 func (l *Log) Marshal() ([]byte, error) {
-	return json.MarshalIndent(normalizeLog(l), "", "  ")
+	if l == nil {
+		l = &Log{}
+	}
+	return json.MarshalIndent(l, "", "  ")
 }
 
-// WriteLog builds the log and writes it to path (0644).
-// The Marshal error branch is unreachable by design:
+// MarshalJSON makes encoding/json itself safe (wave30):
+// json.Marshal(log) normalises exactly like Marshal, so
+// a hand-built Log cannot bypass the scrub by choosing
+// the standard entry point. The alias prevents recursion.
+func (l Log) MarshalJSON() ([]byte, error) {
+	type logAlias Log
+	return json.Marshal((*logAlias)(normalizeLog(&l)))
+}
+
+// writeLogFile writes via a same-directory temp file and
+// rename at 0600: a SARIF log is client data at rest, a
+// crash must not tear it, an existing file's loose mode
+// must not survive, and a planted symlink at path must
+// not redirect the write onto its target.
+func writeLogFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".sarif-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// WriteLog builds the log and writes it to path (0600,
+// atomic). The Marshal error branch is unreachable by design:
 // json.MarshalIndent of a plain struct of strings/ints
 // cannot fail. It is kept as a defensive return, not
 // faked with a test.
@@ -232,7 +278,7 @@ func WriteLog(path string, flagged []FlaggedVerdict, findings []models.ExposureF
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0644)
+	return writeLogFile(path, append(data, '\n'))
 }
 
 func verdictResult(item FlaggedVerdict) Result {

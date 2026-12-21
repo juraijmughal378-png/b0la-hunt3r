@@ -13,15 +13,33 @@ import (
 	"unicode"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
+// cleanDetail folds control and format characters (bidi
+// controls, zero-width, C1) in a recorded string so it
+// cannot forge report lines or spoof reading order in a
+// Detail sentence (wave10: bidi in identity/template rode
+// through verbatim).
+func cleanDetail(value string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return '�'
+		}
+		return r
+	}, value)
+}
+
 // normalizeLabel folds identity padding: controls become
-// field breaks, zero-width characters drop, first field
-// wins.
+// field breaks, format characters drop, first field wins.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -37,8 +55,8 @@ func normalizeLabel(label string) string {
 // "P OST" aggregates with "POST" while "GET2" stays itself.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
-			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if r <= 0x20 || unicode.IsControl(r) || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -53,7 +71,7 @@ func normalizeMethod(method string) string {
 // parser rejects escapes there outright, which would drop
 // the exchange entirely).
 func browserURLSpelling(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "http:\\\\") || strings.HasPrefix(lower, "https:\\\\") {
@@ -63,11 +81,18 @@ func browserURLSpelling(raw string) string {
 }
 
 func decodePercentHost(raw string) string {
-	i := strings.Index(raw, "://")
-	if i < 0 {
+	// Absolute (scheme://authority) and protocol-relative
+	// (//authority) spellings alike (wave10: a RelayState
+	// of //evil%2ecom parsed as no host and was missed).
+	prefix := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		prefix = i + 3
+	} else if strings.HasPrefix(raw, "//") {
+		prefix = 2
+	} else {
 		return raw
 	}
-	rest := raw[i+3:]
+	rest := raw[prefix:]
 	end := len(rest)
 	for j := 0; j < len(rest); j++ {
 		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
@@ -78,23 +103,25 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		// Byte-preserving: string(byte) would mojibake a
+		// UTF-8 host (wave10).
+		decoded.WriteByte(hostport[j])
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:prefix] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // parseAton parses an inet_aton IPv4 spelling (127.1,
@@ -151,7 +178,10 @@ func isLoopbackHost(host string) bool {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
+		// The unspecified address (0.0.0.0 / ::) reaches
+		// the local host in recorded dev traffic, like
+		// loopback (wave38).
+		return ip.IsLoopback() || ip.IsUnspecified()
 	}
 	if addr, ok := parseAton(host); ok {
 		return addr>>24 == 127
@@ -164,6 +194,19 @@ func isLoopbackHost(host string) bool {
 // (only that scheme's), IPv6 literal spellings and loopback
 // spellings (rendered localhost; *.localhost keeps its name).
 func canonicalHostPort(scheme, host string) string {
+	// Browsers IDNA-map ideographic/fullwidth dots and
+	// fullwidth ASCII in a host (wave10: sp。example。com
+	// read as external to sp.example.com).
+	host = strings.Map(func(r rune) rune {
+		switch r {
+		case '。', '．', '｡':
+			return '.'
+		}
+		if r >= '！' && r <= '～' {
+			return r - 0xFEE0
+		}
+		return r
+	}, host)
 	host = strings.ToLower(strings.TrimSpace(host))
 	name, port := host, ""
 	if h, p, err := net.SplitHostPort(host); err == nil {
@@ -209,9 +252,26 @@ func cleanSegment(seg string) string {
 		seg = seg[:i]
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
 	}, seg)
+}
+
+// normalizeParamName folds a parameter-name spelling:
+// surrounding/inner whitespace, control and format
+// characters drop, and a trailing "[]" array marker
+// (the PHP/Rails form convention) is stripped, so a
+// padded, zero-width-joined or array-spelled
+// SAMLResponse is still inventoried (wave38).
+func normalizeParamName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, name)
+	return strings.TrimSuffix(name, "[]")
 }

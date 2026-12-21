@@ -1,6 +1,6 @@
 // Package jsonpguard inventories JSONP shapes in
 // recorded traffic: callback parameters
-// (callback/jsonp/cb/_callback) and whether the
+// (callback/jsonp/cb/_callback/jsoncallback) and whether the
 // response honours them as executable script.
 //
 // Why it matters: JSONP is a pre-CORS cross-origin data
@@ -71,6 +71,9 @@ const maxBodyScan = 256 * 1024
 var callbackParams = map[string]bool{
 	"callback": true, "jsonp": true, "cb": true,
 	"_callback": true,
+	// jsoncallback is the legacy jQuery-era name
+	// (wave45).
+	"jsoncallback": true,
 }
 
 var sensitiveSegments = map[string]bool{
@@ -83,6 +86,12 @@ var sensitiveSegments = map[string]bool{
 	"accounts": true, "profiles": true, "orders": true,
 	"invoices": true, "users": true, "wallet": true,
 	"billing": true, "payment": true, "payments": true,
+	// Customer/member/session routes and remaining
+	// plurals carry the same authenticated data (wave14).
+	"customer": true, "customers": true, "member": true,
+	"members": true, "session": true, "sessions": true,
+	"wallets": true, "admins": true,
+	"administrator": true, "administrators": true,
 }
 
 // callbackNameRe is the identifier shape a reflected
@@ -92,7 +101,7 @@ var sensitiveSegments = map[string]bool{
 // cb1. and cb1..x are not call shapes (hardening
 // 2026-12-16).
 var callbackNameRe = regexp.MustCompile(
-	`^[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)*$`)
+	`^[\p{L}_$][\p{L}\p{N}\p{Mn}\p{Mc}\p{Pc}_$\x{200c}\x{200d}]*(?:\.[\p{L}_$][\p{L}\p{N}\p{Mn}\p{Mc}\p{Pc}_$\x{200c}\x{200d}]*)*$`)
 
 // Entry is one aggregated jsonpguard signal.
 type Entry struct {
@@ -117,17 +126,23 @@ func (e Entry) Detail() string {
 	e.Method = cleanMethod(e.Method)
 	e.Template = scrubTemplate(e.Template)
 	cleanIDs := make([]string, 0, len(e.Identities))
+	seenID := map[string]bool{}
 	for _, id := range e.Identities {
-		if c := cleanIdentity(id); c != "" {
+		if c := cleanIdentity(id); c != "" && !seenID[c] {
+			seenID[c] = true
 			cleanIDs = append(cleanIDs, c)
 		}
 	}
 	cleanParams := make([]string, 0, len(e.Params))
+	seenParam := map[string]bool{}
 	for _, param := range e.Params {
+		clean := "{redacted}"
 		if callbackParams[strings.ToLower(param)] {
-			cleanParams = append(cleanParams, strings.ToLower(param))
-		} else {
-			cleanParams = append(cleanParams, "{redacted}")
+			clean = strings.ToLower(param)
+		}
+		if !seenParam[clean] {
+			seenParam[clean] = true
+			cleanParams = append(cleanParams, clean)
 		}
 	}
 	ids := strings.Join(cleanIDs, ", ")
@@ -162,7 +177,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		params     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, param string) {
+	add := func(ex models.Exchange, template, verdict string, loud bool, params []string) {
 		method := cleanMethod(ex.Method)
 		// Origin-scoped grouping: the same path on two
 		// hosts is two endpoints, not one merged signal
@@ -187,8 +202,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			g.identities[id] = true
 		}
 		g.statuses[ex.Status] = true
-		if param != "" {
-			g.params[param] = true
+		for _, param := range params {
+			if param != "" {
+				g.params[param] = true
+			}
 		}
 	}
 
@@ -209,23 +226,44 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		ct, _ := models.HeaderValue(ex.ResponseHeaders, "content-type")
 		// The media-type essence decides: a parameter
 		// mentioning javascript/html/json, text/htmlx or
 		// application/jsonp must not invent a verdict
-		// (hardening 2026-12-16).
-		essence, _, _ := strings.Cut(ct, ";")
-		essence = strings.ToLower(strings.TrimSpace(essence))
-		jsCT := essence == "text/javascript" ||
-			essence == "application/javascript" ||
-			essence == "text/ecmascript" ||
-			essence == "application/ecmascript" ||
-			essence == "application/x-javascript" ||
-			essence == "text/x-javascript"
-		jsonCT := essence == "application/json" ||
-			essence == "text/json" ||
-			strings.HasSuffix(essence, "+json")
-		htmlCT := essence == "text/html"
+		// (hardening 2026-12-16). Every recorded
+		// content-type header is judged, comma-joined
+		// duplicates included: which one a browser
+		// honours varies, the loudest shape wins
+		// (wave45).
+		jsCT, jsonCT, htmlCT := false, false, false
+		for _, ct := range models.HeaderValues(
+			ex.ResponseHeaders, "content-type") {
+			for _, part := range strings.Split(ct, ",") {
+				essence, _, _ := strings.Cut(part, ";")
+				essence = strings.ToLower(
+					strings.TrimSpace(essence))
+				switch essence {
+				case "text/javascript",
+					"application/javascript",
+					"text/ecmascript",
+					"application/ecmascript",
+					"application/x-javascript",
+					"text/x-javascript",
+					"application/x-ecmascript",
+					"text/x-ecmascript",
+					"text/jscript":
+					jsCT = true
+				case "application/json", "text/json",
+					"application/x-json", "text/x-json":
+					jsonCT = true
+				case "text/html", "application/xhtml+xml":
+					htmlCT = true
+				default:
+					if strings.HasSuffix(essence, "+json") {
+						jsonCT = true
+					}
+				}
+			}
+		}
 
 		reflected := false
 		for _, p := range params {
@@ -239,21 +277,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 
+		// One hit per distinct parameter name, and
+		// reflection by any parameter marks the response
+		// reflected (coverage review 2026-12-13).
 		for _, p := range params {
 			switch {
 			case htmlCT:
 				// Panel 2026-12-13: callback answered
 				// as HTML executes as a page.
-				add(ex, template, VerdictCallbackHTML, true, p.name)
+				add(ex, template, VerdictCallbackHTML,
+					true, []string{p.name})
 			case jsCT:
-				add(ex, template, VerdictCallbackJavaScript, true, p.name)
+				add(ex, template,
+					VerdictCallbackJavaScript,
+					true, []string{p.name})
 			case reflected:
-				add(ex, template, VerdictCallbackReflected, true, p.name)
+				add(ex, template,
+					VerdictCallbackReflected,
+					true, []string{p.name})
 			case jsonCT || looksJSON(body):
-				add(ex, template, VerdictCallbackJSON, false, p.name)
+				add(ex, template, VerdictCallbackJSON,
+					false, []string{p.name})
 			}
 			if pathSensitive(u.Path) {
-				add(ex, template, VerdictCallbackSensitive, true, p.name)
+				add(ex, template,
+					VerdictCallbackSensitive,
+					true, []string{p.name})
 			}
 		}
 	}
@@ -275,7 +324,25 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		// Origin-scoped groups can tie on every key
+		// above; break ties on content so output order
+		// never depends on map iteration (wave45).
+		if out[i].Hits != out[j].Hits {
+			return out[i].Hits > out[j].Hits
+		}
+		if a, b := strings.Join(out[i].Identities, ","),
+			strings.Join(out[j].Identities, ","); a != b {
+			return a < b
+		}
+		if a, b := strings.Join(out[i].Params, ","),
+			strings.Join(out[j].Params, ","); a != b {
+			return a < b
+		}
+		return fmt.Sprint(out[i].Statuses) <
+			fmt.Sprint(out[j].Statuses)
 	})
 	return out
 }
@@ -358,32 +425,182 @@ func callbackParamsOf(u *url.URL) []callbackParam {
 // identifier spellings (\u0063b1 is cb1 to a JS engine).
 // A semicolon after the name ends the statement —
 // cb1;({}) is not a call (wave 40).
+// jsKeywords cannot be a bare callback name: a reflected
+// typeof({...}) is an operator expression, not a call.
+var jsKeywords = map[string]bool{
+	"typeof": true, "void": true, "delete": true,
+	"new": true, "in": true, "instanceof": true,
+	"return": true, "throw": true, "case": true,
+	"do": true, "else": true, "yield": true,
+	"await": true, "function": true, "var": true,
+	"let": true, "const": true, "if": true,
+	"for": true, "while": true, "switch": true,
+	"class": true, "extends": true, "super": true,
+	"this": true, "null": true, "true": true,
+	"false": true,
+}
+
 func reflectsCallback(body, value string) bool {
 	if !callbackNameRe.MatchString(value) {
 		return false
 	}
+	if !strings.Contains(value, ".") && jsKeywords[value] {
+		return false
+	}
 	rest := stripJSGuards(body, true)
+	// A leading --> is a legacy line comment only at
+	// the start of the script (wave45); mid-expression
+	// it is decrement/greater-than, so it is stripped
+	// here and nowhere else.
+	if strings.HasPrefix(rest, "-->") {
+		if end := strings.IndexAny(rest, "\n\r\u2028\u2029"); end >= 0 {
+			rest = stripJSGuards(rest[end:], true)
+		} else {
+			return false
+		}
+	}
+	// Prefix operators still call the callback:
+	// !cb1({...}), void cb1({...}), typeof cb1({...}).
+	for {
+		switch {
+		case strings.HasPrefix(rest, "!"),
+			strings.HasPrefix(rest, "~"),
+			strings.HasPrefix(rest, "+"),
+			strings.HasPrefix(rest, "-"):
+			rest = stripJSGuards(rest[1:], false)
+		case strings.HasPrefix(rest, "void "),
+			strings.HasPrefix(rest, "void\t"),
+			strings.HasPrefix(rest, "void("),
+			strings.HasPrefix(rest, "typeof "),
+			strings.HasPrefix(rest, "typeof\t"),
+			strings.HasPrefix(rest, "typeof("):
+			rest = stripJSGuards(
+				strings.TrimPrefix(
+					strings.TrimPrefix(rest, "void"),
+					"typeof"), false)
+		default:
+			goto prefixed
+		}
+	}
+prefixed:
+	// Parenthesised callee: (cb1)({...}), ((cb1))({...}).
+	opens := 0
+	for strings.HasPrefix(rest, "(") {
+		opens++
+		rest = stripJSGuards(rest[1:], false)
+	}
 	name, rest, ok := parseJSIdentifier(rest)
 	if !ok {
 		return false
 	}
 	for {
-		rest = stripJSGuards(rest, false)
-		if !strings.HasPrefix(rest, ".") {
-			break
-		}
-		seg, after, ok := parseJSIdentifier(
-			stripJSGuards(rest[1:], false))
-		if !ok {
+		// The built name only ever needs to match the
+		// value, optionally behind a global prefix;
+		// past that length it cannot match, and growing
+		// it segment by segment is quadratic on a body
+		// of a.a.a... (wave45).
+		if len(name) > len(value)+len("globalThis.") {
 			return false
 		}
-		name += "." + seg
-		rest = after
+		r := stripJSGuards(rest, false)
+		switch {
+		case strings.HasPrefix(r, "["):
+			seg, after, ok := parseBracketSegment(r)
+			if !ok {
+				return false
+			}
+			name += "." + seg
+			rest = after
+		case strings.HasPrefix(r, ".") ||
+			strings.HasPrefix(r, "?.") &&
+				!strings.HasPrefix(stripJSGuards(r[2:], false), "("):
+			prefix := 1
+			if strings.HasPrefix(r, "?.") {
+				prefix = 2
+			}
+			seg, after, ok := parseJSIdentifier(
+				stripJSGuards(r[prefix:], false))
+			if !ok {
+				return false
+			}
+			name += "." + seg
+			rest = after
+		default:
+			rest = r
+			goto named
+		}
 	}
+named:
 	if name != value {
-		return false
+		// window.cb1 / globalThis["cb1"] call the same
+		// global callback (wave14 AK); foo.cb1 does not.
+		matched := false
+		for _, prefix := range []string{
+			"window.", "self.", "globalThis.", "top.",
+			"parent.", "frames.", "opener.",
+		} {
+			if strings.HasPrefix(name, prefix) &&
+				name[len(prefix):] == value {
+				matched = true
+			}
+		}
+		if !matched {
+			return false
+		}
 	}
-	return strings.HasPrefix(stripJSGuards(rest, false), "(")
+	rest = stripJSGuards(rest, false)
+	for opens > 0 {
+		if !strings.HasPrefix(rest, ")") {
+			return false
+		}
+		opens--
+		rest = stripJSGuards(rest[1:], false)
+	}
+	// Optional call: cb1?.({...}).
+	if strings.HasPrefix(rest, "?.") {
+		rest = stripJSGuards(rest[2:], false)
+	}
+	return strings.HasPrefix(rest, "(")
+}
+
+// parseBracketSegment reads a ["name"] / ['name'] member
+// segment at the start of s, decoding simple escapes.
+func parseBracketSegment(s string) (string, string, bool) {
+	rest := stripJSGuards(s[1:], false)
+	if rest == "" || rest[0] != '"' && rest[0] != '\'' {
+		return "", s, false
+	}
+	quote := rest[0]
+	rest = rest[1:]
+	var name strings.Builder
+	for len(rest) > 0 {
+		c := rest[0]
+		if c == quote {
+			rest = stripJSGuards(rest[1:], false)
+			if !strings.HasPrefix(rest, "]") {
+				return "", s, false
+			}
+			seg := name.String()
+			if !callbackNameRe.MatchString(seg) ||
+				strings.Contains(seg, ".") {
+				return "", s, false
+			}
+			return seg, rest[1:], true
+		}
+		if c == '\\' && len(rest) > 1 {
+			if r, size := decodeJSIdentRune(rest); r >= 0 {
+				name.WriteRune(r)
+				rest = rest[size:]
+				continue
+			}
+			name.WriteByte(rest[1])
+			rest = rest[2:]
+			continue
+		}
+		name.WriteByte(c)
+		rest = rest[1:]
+	}
+	return "", s, false
 }
 
 // stripJSGuards removes leading whitespace, BOMs and
@@ -401,12 +618,16 @@ func stripJSGuards(s string, allowSemicolon bool) string {
 				return ""
 			}
 			s = s[2+end+2:]
-		case strings.HasPrefix(s, "//"):
-			end := strings.IndexByte(s, '\n')
+		case strings.HasPrefix(s, "//") ||
+			strings.HasPrefix(s, "<!--"):
+			// JS line terminators are LF, CR, U+2028
+			// and U+2029; <!-- is a legacy line comment
+			// in script code (wave14 AK).
+			end := strings.IndexAny(s, "\n\r\u2028\u2029")
 			if end < 0 {
 				return ""
 			}
-			s = s[end+1:]
+			s = s[end:]
 		case allowSemicolon && strings.HasPrefix(s, ";"):
 			s = s[1:]
 		default:
@@ -433,6 +654,7 @@ func parseJSIdentifier(s string) (string, string, bool) {
 			}
 			first = false
 		} else if !unicode.IsLetter(r) && !unicode.IsDigit(r) &&
+			!unicode.In(r, unicode.Mn, unicode.Mc, unicode.Pc) &&
 			r != '_' && r != '$' && r != '\u200c' && r != '\u200d' {
 			break
 		}
@@ -483,7 +705,27 @@ func decodeJSIdentRune(s string) (rune, int) {
 // object or array (used when no content-type was
 // captured).
 func looksJSON(body string) bool {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	// The XSSI prefixes servers put in front of JSON
+	// ()]}', while(1);) do not change what the payload
+	// is (wave45). Comment/semicolon guards are JS
+	// shapes, not plain JSON, and stay unjudged.
+	trimmed := body
+	for {
+		trimmed = strings.TrimSpace(trimmed)
+		if !strings.HasPrefix(trimmed, "\ufeff") {
+			break
+		}
+		trimmed = trimmed[len("\ufeff"):]
+	}
+	for _, prefix := range []string{
+		")]}'", "while(1);", "while (1);", "for(;;);",
+	} {
+		if strings.HasPrefix(trimmed, prefix) {
+			trimmed = strings.TrimSpace(strings.TrimPrefix(
+				trimmed[len(prefix):], ","))
+			break
+		}
+	}
 	return strings.HasPrefix(trimmed, "{") ||
 		strings.HasPrefix(trimmed, "[")
 }

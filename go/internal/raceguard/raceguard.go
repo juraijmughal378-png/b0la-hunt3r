@@ -93,6 +93,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Verdicts emitted by Analyze.
 const (
 	VerdictDuplicateSuccess   = "raceguard_duplicate_success"
@@ -170,8 +175,12 @@ type Entry struct {
 // counts, identity labels and statuses only — never a
 // request body, a header value or a URL value.
 func (e Entry) Detail() string {
+	ids := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		ids[i] = displayLabel(id)
+	}
 	seen := fmt.Sprintf("%d hit(s), %d success(es), identities %s, statuses %s",
-		e.Hits, e.Successes, strings.Join(e.Identities, ", "),
+		e.Hits, e.Successes, strings.Join(ids, ", "),
 		joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictDuplicateSuccess:
@@ -245,16 +254,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[key]*group{}
 
 	for _, e := range exchanges {
-		method := normalizeMethod(e.Method)
-		if !mutatingMethods[method] {
-			continue
-		}
 		parsed, err := url.Parse(cleanURL(e.URL))
 		if err != nil || !isRaceProne(parsed.Path) {
 			continue
 		}
+		method := effectiveMethod(e, parsed)
+		if !mutatingMethods[method] {
+			continue
+		}
 		template := templateOf(parsed.Path)
-		host := canonicalAuthority(parsed)
+		host, ok := canonicalAuthority(parsed)
+		if !ok {
+			continue
+		}
 		k := key{host, method, template}
 		g, ok := groups[k]
 		if !ok {
@@ -361,33 +373,58 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // normalizeLabel folds identity-label padding: format
-// characters (zero-width, bidi) drop, controls and
-// whitespace break fields, first field wins. Case is
-// preserved (Alice and alice stay distinct) and the
-// empty label stays its own identity.
+// characters (zero-width, bidi, variation selectors)
+// drop, fullwidth/homoglyph lookalikes fold to the
+// Latin letter they imitate, controls and whitespace
+// break fields, first field wins. Case is preserved
+// (Alice and alice stay distinct) and the empty label
+// stays its own identity. Secret- or email-shaped
+// labels, and labels over 128 runes, render as
+// {redacted}~hash so distinct labels stay distinct
+// records without printing the value.
 func normalizeLabel(label string) string {
 	cleaned := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
+		if isFormatRune(r) {
 			return -1
 		}
 		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return ' '
 		}
-		return r
+		return foldLookalikeRune(r)
 	}, label)
 	if fields := strings.Fields(cleaned); len(fields) > 0 {
-		return fields[0]
+		return displayLabel(fields[0])
 	}
 	return ""
 }
 
+// displayLabel redacts a label that is secret- or
+// email-shaped or overlong; ordinary labels pass
+// through with format/control characters stripped.
+func displayLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if isFormatRune(r) || unicode.IsControl(r) {
+			return -1
+		}
+		return foldLookalikeRune(r)
+	}, label)
+	if containsSecretShape(label) || isEmailShaped(label) ||
+		len([]rune(label)) > 128 {
+		sum := sha256.Sum256([]byte(label))
+		return fmt.Sprintf("{redacted}~%x", sum[:4])
+	}
+	return label
+}
+
 // normalizeMethod upper-cases and drops whitespace and
 // controls, keeping token characters: " post " and
-// "P OST" are POST, "POST2" stays POST2.
+// "P OST" are POST, "POST2" stays POST2. Fullwidth and
+// homoglyph spellings fold first.
 func normalizeMethod(method string) string {
 	var b strings.Builder
 	for _, r := range strings.ToUpper(method) {
-		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		r = foldLookalikeRune(r)
+		if unicode.IsSpace(r) || unicode.IsControl(r) || isFormatRune(r) {
 			continue
 		}
 		b.WriteRune(r)
@@ -395,11 +432,127 @@ func normalizeMethod(method string) string {
 	return b.String()
 }
 
+// effectiveMethod applies method tunnelling: a safe
+// recorded verb carrying _method/method_override (or
+// the override headers) naming a mutating verb is
+// that verb, and POST tunnelling PUT/PATCH/DELETE
+// groups under the tunnelled verb. Safe or junk
+// overrides change nothing.
+func effectiveMethod(e models.Exchange, parsed *url.URL) string {
+	method := normalizeMethod(e.Method)
+	override := ""
+	for _, pair := range strings.FieldsFunc(parsed.RawQuery,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		k, v, found := strings.Cut(pair, "=")
+		if !found {
+			continue
+		}
+		key, err := url.QueryUnescape(k)
+		if err != nil {
+			continue
+		}
+		if strings.EqualFold(key, "_method") ||
+			strings.EqualFold(key, "method_override") {
+			if val, err := url.QueryUnescape(v); err == nil {
+				override = normalizeMethod(val)
+			}
+		}
+	}
+	if override == "" {
+		for _, h := range e.RequestHeaders {
+			if h.Present && (asciiEqualFold(h.Name, "x-http-method-override") ||
+				asciiEqualFold(h.Name, "x-method-override")) {
+				override = normalizeMethod(h.Value)
+			}
+		}
+	}
+	if !mutatingMethods[override] {
+		return method
+	}
+	if method == "GET" || method == "HEAD" || method == "POST" {
+		return override
+	}
+	return method
+}
+
+// isFormatRune reports format/bidi/variation
+// characters that never carry route or identity
+// meaning and only split aggregation or spoof reports.
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		(r >= 0xfe00 && r <= 0xfe0f) || r == 0x034f
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x',
+}
+
+// foldLookalikeRune folds fullwidth ASCII and
+// Cyrillic/Greek lookalikes to the Latin letter they
+// imitate (the shadow/exposure anti-spoof direction).
+func foldLookalikeRune(r rune) rune {
+	if r >= 0xff01 && r <= 0xff5e {
+		return r - 0xfee0
+	}
+	if r == 0x3000 {
+		return ' '
+	}
+	if folded, ok := homoglyphs[r]; ok {
+		return folded
+	}
+	return r
+}
+
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldLookalikeRune(r)
+	}, s)
+}
+
+var secretPrefixes = []string{
+	"sk-live-", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+	"xoxp-", "xoxa-", "xoxs-", "AIza", "AKIA", "ASIA",
+}
+
+// containsSecretShape reports whether s carries a
+// credential prefix anywhere, or a token-shaped field
+// (split on whitespace and /:\|,;).
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, strings.ToLower(prefix)) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/\:|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmailShaped(s string) bool {
+	at := strings.Index(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".")
+}
+
 // cleanURL applies browser URL spelling rules that
 // affect path identity: tabs/newlines strip, and
 // backslashes are path separators for special schemes.
 func cleanURL(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	if i := strings.Index(raw, "://"); i >= 0 {
 		raw = raw[:i+3] + strings.ReplaceAll(raw[i+3:], `\`, "/")
 	}
@@ -407,33 +560,50 @@ func cleanURL(raw string) string {
 }
 
 // canonicalAuthority renders scheme://host with the
-// host lower-cased, percent-decoded, trailing dot
-// dropped, loopback spellings folded and only the
-// scheme's default port dropped. Relative recordings
-// yield "".
-func canonicalAuthority(u *url.URL) string {
+// host lower-cased, percent-decoded, lookalikes
+// folded, trailing dots dropped, loopback spellings
+// folded, token-shaped host labels redacted and only
+// the scheme's default port dropped (ports compare
+// numerically, so :0443 is :443). Relative recordings
+// yield "". An out-of-range port is a malformed
+// recording: ok is false and the exchange is skipped.
+func canonicalAuthority(u *url.URL) (string, bool) {
 	if u.Host == "" {
-		return ""
+		return "", true
 	}
 	host := u.Hostname()
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = foldLookalikes(strings.TrimRight(strings.ToLower(host), "."))
 	if isLoopbackHost(host) {
 		host = "localhost"
+	} else if !strings.Contains(host, ":") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if containsSecretShape(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
 	authority := host
 	if strings.Contains(host, ":") {
 		authority = "[" + host + "]"
 	}
-	if port := u.Port(); port != "" && !isDefaultPort(u.Scheme, port) {
-		authority += ":" + port
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n > 65535 {
+			return "", false
+		}
+		if !isDefaultPort(u.Scheme, strconv.Itoa(n)) {
+			authority += ":" + strconv.Itoa(n)
+		}
 	}
 	if u.Scheme == "" {
-		return "//" + authority
+		return "//" + authority, true
 	}
-	return strings.ToLower(u.Scheme) + "://" + authority
+	return strings.ToLower(u.Scheme) + "://" + authority, true
 }
 
 func isDefaultPort(scheme, port string) bool {
@@ -563,29 +733,71 @@ func isRaceProne(path string) bool {
 }
 
 // tokens splits a path segment into matchable tokens
-// on "-" and "_", lowercased.
+// on "-", "_" and ":" (the Google colon custom-method
+// shape /coupons/42:redeem), lookalikes folded,
+// lowercased.
 func tokens(segment string) []string {
-	return strings.FieldsFunc(strings.ToLower(segment), func(r rune) bool {
-		return r == '-' || r == '_'
-	})
+	return strings.FieldsFunc(
+		strings.ToLower(foldLookalikes(segment)), func(r rune) bool {
+			return r == '-' || r == '_' || r == ':'
+		})
 }
 
 // templateOf collapses ID-shaped segments of a URL
 // path to {id} and folds token-shaped segments, so
 // one entry covers every object of a race-prone
-// endpoint.
+// endpoint. Control/format characters strip first
+// (percent-encoded newline or bidi in a segment is
+// report injection, not route structure), credential
+// colon/name=value pairs fold, and segments over 128
+// runes fold whole.
 func templateOf(path string) string {
 	segments := []string{}
 	for _, seg := range cleanSegments(path) {
-		if models.IsTokenPathSegment(seg) {
+		seg = strings.Map(func(r rune) rune {
+			if isFormatRune(r) || unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, seg)
+		switch {
+		case len([]rune(seg)) > 128:
 			segments = append(segments, "{redacted}")
-		} else if isIDShaped(seg) {
+		case credentialPairSegment(seg):
+			segments = append(segments, "{redacted}")
+		case models.IsTokenPathSegment(seg):
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
 			segments = append(segments, "{id}")
-		} else {
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+var credentialNames = map[string]bool{
+	"user": true, "username": true, "password": true,
+	"passwd": true, "root": true, "token": true,
+	"secret": true, "auth": true, "session": true,
+	"apikey": true, "api_key": true, "access_token": true,
+}
+
+// credentialPairSegment reports a "name:value" or
+// "name=value" segment whose name is credential-
+// bearing or whose value is secret-shaped. Plain word
+// pairs (en:us, admin:panel) stay structure.
+func credentialPairSegment(seg string) bool {
+	for _, sep := range []byte{':', '='} {
+		if i := strings.IndexByte(seg, sep); i > 0 {
+			name := strings.ToLower(seg[:i])
+			value := seg[i+1:]
+			if credentialNames[name] || containsSecretShape(value) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isIDShaped reports whether a segment looks like an

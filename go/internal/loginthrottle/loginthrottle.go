@@ -78,6 +78,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Verdicts, in reporting (severity) order.
 const (
 	VerdictNoThrottleObserved = "no_throttle_observed"
@@ -535,7 +540,7 @@ func normalizeLabel(label string) string {
 // decoded (Go's parser rejects escapes there outright,
 // which would drop the exchange entirely).
 func browserURLSpelling(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		raw = strings.ReplaceAll(raw, "\\", "/")

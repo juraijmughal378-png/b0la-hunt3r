@@ -24,13 +24,15 @@
 //     the shape records scheme and whether crossorigin
 //     is set (fonts need it, plain hints do not).
 //   - relguard_preload_no_crossorigin (quiet): https
-//     cross-origin preload/modulepreload without a
-//     crossorigin attribute — the preload is fetched in
-//     a different CORS mode than the eventual use, so
-//     it is typically downloaded twice.
+//     cross-origin preload without a crossorigin
+//     attribute — the preload is fetched in a different
+//     CORS mode than the eventual use, so it is
+//     typically downloaded twice. Modulepreload is
+//     exempt: module fetches are CORS-mode by default.
 //   - relguard_cross_origin_preload (quiet): https
-//     cross-origin preload/modulepreload with
-//     crossorigin — supply-chain inventory, reusable.
+//     cross-origin preload with crossorigin, or any
+//     cross-origin modulepreload — supply-chain
+//     inventory, reusable.
 //   - relguard_canonical_mismatch (quiet): canonical
 //     pointing cross-origin, or to http from an https
 //     page — indexation and trust signal, not code.
@@ -185,7 +187,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		page, err := url.Parse(decodePercentHost(ex.URL))
-		if err != nil || page.Host == "" {
+		if err != nil || page.Host == "" || !validPort(page) {
 			continue
 		}
 		template := templateOf(ex.URL)
@@ -201,8 +203,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			if href, ok := tag.attrs["href"]; ok {
-				if ref, err := url.Parse(decodePercentHost(cleanURLRef(href))); err == nil {
-					base = page.ResolveReference(ref)
+				if resolved, ok := resolveBaseHref(page, href); ok {
+					base = resolved
 				}
 				break // first base with href wins, even empty
 			}
@@ -254,7 +256,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					switch {
 					case t.Scheme == "http" && codeLike && !isLoopbackHost(t.Host):
 						add(ex, template, VerdictHTTPCodePreload, true, shape)
-					case t.Relation == "cross-origin" && !crossorigin:
+					case t.Relation == "cross-origin" && !crossorigin &&
+						token != "modulepreload":
+						// Module fetches are CORS-mode by
+						// default, so a modulepreload
+						// without crossorigin is still
+						// reusable; a classic preload
+						// without it is not.
 						add(ex, template, VerdictPreloadNoCrossorigin, false, shape)
 					case t.Relation == "cross-origin":
 						add(ex, template, VerdictCrossOriginPreload, false, shape)
@@ -339,39 +347,60 @@ func classifyTargetBase(page, base *url.URL, raw string) target {
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
 		rest := raw[len(m[0]):]
-		if !strings.HasPrefix(rest, "//") || strings.HasPrefix(rest, "///") {
-			// WHATWG special-scheme slash recovery:
-			// http:/host and http:///host name that host;
-			// http:host names it too when the scheme
-			// differs from the base, and is a relative
-			// path when it matches.
-			trimmed := strings.TrimLeft(rest, "/")
-			slashes := len(rest) - len(trimmed)
-			authority := trimmed
-			if j := strings.IndexAny(authority, "/?#"); j >= 0 {
-				authority = authority[:j]
+		// WHATWG special-scheme slash recovery is
+		// scheme-aware: two or more slashes always name
+		// an authority (dotless intranet hosts included);
+		// zero or one slash is a relative path when the
+		// scheme matches the base, and names an
+		// authority when it differs.
+		trimmed := strings.TrimLeft(rest, "/")
+		slashes := len(rest) - len(trimmed)
+		switch {
+		case slashes >= 2:
+			raw = scheme + "://" + trimmed
+		case strings.EqualFold(scheme, base.Scheme):
+			refStr := trimmed
+			if slashes == 1 {
+				refStr = "/" + trimmed
 			}
-			hostlike := strings.Contains(authority, ".") ||
-				strings.Contains(authority, ":") ||
-				isLoopbackHost(authority)
-			if slashes == 1 || slashes >= 3 && hostlike ||
-				slashes == 0 && !strings.EqualFold(scheme, base.Scheme) && hostlike {
-				raw = scheme + "://" + trimmed
-			} else if slashes == 0 {
-				// Same-scheme opaque spelling: relative.
-				return target{Form: "relative", Scheme: scheme,
-					Relation: originRelation(page, base), Host: base.Host}
+			ref, err := url.Parse(decodePercentHost(refStr))
+			if err != nil {
+				return target{Form: "malformed", Scheme: scheme,
+					Relation: "malformed"}
 			}
+			resolved := base.ResolveReference(ref)
+			if !validPort(resolved) {
+				return target{Form: "malformed", Scheme: scheme,
+					Relation: "malformed"}
+			}
+			return target{Form: "relative", Scheme: scheme,
+				Relation: originRelation(page, resolved),
+				Host:     resolved.Host}
+		case trimmed == "" || strings.HasPrefix(trimmed, "?") ||
+			strings.HasPrefix(trimmed, "#"):
+			// Differing scheme with no authority at all
+			// (http:, http:?q) is invalid, not relative.
+			return target{Form: "malformed", Scheme: scheme,
+				Relation: "malformed"}
+		default:
+			raw = scheme + "://" + trimmed
 		}
 		ref, err := url.Parse(decodePercentHost(raw))
-		if err != nil || ref.Host == "" {
+		if err != nil || ref.Host == "" || !validPort(ref) {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
 		return target{Form: scheme, Scheme: scheme,
 			Relation: originRelation(page, ref), Host: ref.Host}
 	}
-	ref, err := url.Parse(raw)
-	if err != nil {
+	protocolRelative := strings.HasPrefix(raw, "//")
+	if protocolRelative {
+		// Extra leading slashes are ignored for special
+		// schemes: ///host and ////host name that host
+		// (cleanURLRef already folded /\/host to ///host).
+		raw = "//" + strings.TrimLeft(raw, "/")
+	}
+	ref, err := url.Parse(decodePercentHost(raw))
+	if err != nil || protocolRelative && (ref.Host == "" || !validPort(ref)) {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
 	if ref.Host != "" {
@@ -383,9 +412,72 @@ func classifyTargetBase(page, base *url.URL, raw string) target {
 			Relation: originRelation(page, &resolved), Host: ref.Host}
 	}
 	resolved := base.ResolveReference(ref)
+	if !validPort(resolved) {
+		return target{Form: "malformed", Relation: "malformed"}
+	}
 	return target{Form: "relative",
 		Scheme:   strings.ToLower(resolved.Scheme),
 		Relation: originRelation(page, resolved), Host: resolved.Host}
+}
+
+// resolveBaseHref resolves a <base href> against the
+// page the way a browser freezes the document base URL:
+// special-scheme slash spellings follow the same
+// scheme-aware rule as link hrefs, and a base a browser
+// rejects (bad port, non-http(s) scheme, authority-less
+// differing scheme) leaves the page as its own base.
+func resolveBaseHref(page *url.URL, href string) (*url.URL, bool) {
+	raw := cleanURLRef(href)
+	if m := schemeRe.FindStringSubmatch(raw); m != nil {
+		scheme := strings.ToLower(m[1])
+		if scheme != "http" && scheme != "https" {
+			return nil, false
+		}
+		rest := raw[len(m[0]):]
+		trimmed := strings.TrimLeft(rest, "/")
+		slashes := len(rest) - len(trimmed)
+		switch {
+		case slashes >= 2:
+			raw = scheme + "://" + trimmed
+		case strings.EqualFold(scheme, page.Scheme):
+			raw = trimmed
+			if slashes == 1 {
+				raw = "/" + trimmed
+			}
+		case trimmed == "" || strings.HasPrefix(trimmed, "?") ||
+			strings.HasPrefix(trimmed, "#"):
+			return nil, false
+		default:
+			raw = scheme + "://" + trimmed
+		}
+	}
+	ref, err := url.Parse(decodePercentHost(raw))
+	if err != nil || !validPort(ref) {
+		return nil, false
+	}
+	if ref.Scheme != "" && ref.Host == "" {
+		return nil, false
+	}
+	resolved := page.ResolveReference(ref)
+	if resolved.Host == "" || !validPort(resolved) ||
+		!strings.EqualFold(resolved.Scheme, "http") &&
+			!strings.EqualFold(resolved.Scheme, "https") {
+		return nil, false
+	}
+	return resolved, true
+}
+
+// validPort reports whether u's port, if any, is one a
+// browser accepts: digits naming at most 65535. Go's
+// parser accepts 99999, which browsers reject outright,
+// so such a reference loads nothing.
+func validPort(u *url.URL) bool {
+	p := u.Port()
+	if p == "" {
+		return true
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n <= 65535
 }
 
 // originRelation classifies ref against page. A scheme
@@ -457,7 +549,7 @@ func tagAttrs(tag string) map[string]string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(decodePercentHost(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}

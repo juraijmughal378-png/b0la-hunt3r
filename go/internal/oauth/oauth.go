@@ -84,6 +84,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Verdicts, in reporting (severity) order.
 const (
 	VerdictImplicitFlowServed        = "implicit_flow_served"
@@ -951,7 +956,7 @@ func redirectCategory(value string) string {
 }
 
 func redirectCategoryOnce(value string) string {
-	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	trimmed := wsStripReplacer.Replace(value)
 	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
 	trimmed = strings.TrimSpace(trimmed)
 	// Browser spellings: https:host, https:/\host,

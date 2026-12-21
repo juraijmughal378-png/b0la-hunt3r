@@ -16,7 +16,8 @@ var knownShapes = map[string]bool{
 	ShapeEncodedDot: true, ShapeDoubleEncoded: true,
 	ShapeMatrixParam: true, ShapeTrailingSlash: true,
 	ShapeCaseVariant:       true,
-	ShapeEncodedUnreserved: true,
+	ShapeEncodedUnreserved: true, ShapeControlChar: true,
+	ShapeLookalikeChar: true, ShapeEncodedDelimiter: true,
 }
 
 func FuzzAnalyze(f *testing.F) {

@@ -1,7 +1,6 @@
 package sarif
 
 import (
-	"os"
 	"sort"
 	"strings"
 )
@@ -60,6 +59,9 @@ func signalRuleID(module, verdict string) string {
 // secret-shaped material, padding and input ordering
 // cannot reach or change the output.
 func BuildSignalLog(inputs []SignalInput) *Log {
+	if len(inputs) > maxScanResults {
+		inputs = inputs[:maxScanResults]
+	}
 	ruleByID := map[string]Rule{}
 	results := []Result{}
 	for _, in := range inputs {
@@ -149,7 +151,7 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 }
 
 // WriteSignalLog builds the signal log and writes it to
-// path (0644). The Marshal error branch is unreachable
+// path (0600, atomic). The Marshal error branch is unreachable
 // by design: json.MarshalIndent of a plain struct of
 // strings/ints cannot fail. It is kept as a defensive
 // return, not faked with a test.
@@ -158,5 +160,5 @@ func WriteSignalLog(path string, inputs []SignalInput) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0644)
+	return writeLogFile(path, append(data, '\n'))
 }

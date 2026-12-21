@@ -32,6 +32,7 @@ type Row struct {
 	Method          string `json:"method"`
 	Verdict         string `json:"verdict"`
 	Class           string `json:"class,omitempty"`
+	Rule            string `json:"rule,omitempty"`
 	Reportable      bool   `json:"reportable"`
 	Candidate       bool   `json:"candidate,omitempty"`
 	CleanupVerified bool   `json:"cleanup_verified"`
@@ -144,7 +145,7 @@ func canonicalClass(class string) (canonical string, known bool) {
 func classLabel(row Row) string {
 	canonical, known := canonicalClass(row.Class)
 	kind := strings.ToLower(strings.TrimSpace(row.Kind))
-	kindKnown := kind == "read" || kind == "write" || kind == "function"
+	kindKnown := kind == "read" || kind == "write" || kind == "function" || kind == "markerless-delete"
 	kindSuffix := ""
 	if kind != "" && !kindKnown {
 		kindSuffix = " (kind: unclassified)"
@@ -178,6 +179,8 @@ func kindMatchesClass(kind, class string) bool {
 			class == "state_transition"
 	case "function":
 		return class == "function_level"
+	case "markerless-delete":
+		return class == "object_delete"
 	}
 	return false
 }
@@ -257,6 +260,9 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 		fmt.Fprintf(&b, "### %s — %s\n\n", inline(row.Name), inline(row.Method))
 		fmt.Fprintf(&b, "- Verdict: %s\n", inline(row.Verdict))
 		fmt.Fprintf(&b, "- Class: %s\n", inline(classLabel(row)))
+		if strings.TrimSpace(row.Rule) != "" {
+			fmt.Fprintf(&b, "- Rule: %s\n", inline(row.Rule))
+		}
 		if strings.TrimSpace(row.Detail) != "" {
 			fmt.Fprintf(&b, "- Evidence: %s\n", inline(row.Detail))
 		}

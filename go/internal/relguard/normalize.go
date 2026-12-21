@@ -1,6 +1,7 @@
 package relguard
 
 import (
+	"net"
 	"net/url"
 	"strings"
 	"unicode"
@@ -67,12 +68,12 @@ func isLoopbackHost(host string) bool {
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return strings.HasPrefix(ip, "127.")
 	}
-	if u, err := url.Parse("//[" + host + "]"); err == nil {
-		if ip := u.Hostname(); ip == "::1" || ip == "::ffff:127.0.0.1" {
-			return true
-		}
+	// Expanded and IPv4-mapped spellings fold too:
+	// 0:0:0:0:0:0:0:1 and ::ffff:7f00:1 are loopback.
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
 	}
-	return host == "::1"
+	return false
 }
 
 // decodePercentHost percent-decodes the authority host

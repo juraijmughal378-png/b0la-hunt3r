@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -60,18 +61,50 @@ type Entry struct {
 }
 
 // Detail renders the human sentence for the entry.
+// Fields are scrubbed at render time so a hand-built
+// entry cannot inject lines/control junk or fake a
+// second identity; Analyze-produced entries render
+// unchanged.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	method := normalizeMethod(e.Method)
+	template := cleanDetailField(e.Template)
+	identities := []string{}
+	for _, identity := range e.Identities {
+		if identity = normalizeLabel(identity); identity != "" {
+			identities = append(identities, identity)
+		}
+	}
+	ids := strings.Join(identities, ", ")
+	cleanShapes := []string{}
+	for _, shape := range e.Shapes {
+		if shape = cleanDetailField(shape); shape != "" {
+			cleanShapes = append(cleanShapes, shape)
+		}
+	}
+	shapes := strings.Join(cleanShapes, ", ")
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Fullscreen (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	}
 	return fmt.Sprintf("%s %s uses Fullscreen (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		method, template, shapes, e.Hits, ids, e.Statuses)
 }
 
-// Analyze inventories Vibration shapes in served responses,
+// cleanDetailField drops control/format runes from a
+// string about to be printed in a detail line and
+// collapses whitespace runs, so no field can inject a
+// second line.
+func cleanDetailField(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// Analyze inventories Fullscreen shapes in served responses,
 // loud first, then method, template and verdict.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
@@ -108,7 +141,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -141,18 +176,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 var (
 	// screenReqRe needs an element receiver: a bare
 	// requestFullscreen() is not a global and throws.
+	// .call/.apply/.bind and a parenthesised reference
+	// ((el.requestFullscreen)()) name the same method.
 	screenReqRe = regexp.MustCompile(
-		`\.\s*(requestFullscreen|webkitRequestFullscreen|webkitRequestFullScreen|mozRequestFullScreen|msRequestFullscreen)\s*\(`)
+		`\.\s*(requestFullscreen|webkitRequestFullscreen|webkitRequestFullScreen|mozRequestFullScreen|msRequestFullscreen)(?:\s*\.\s*(?:call|apply|bind))?\s*\)?\s*\(`)
 	// screenExitRe needs the document: el.exitFullscreen
 	// is not the API, and foo.document stays inert via
 	// the boundary check. Group 1 is the global qualifier.
 	screenExitRe = regexp.MustCompile(
-		`((?:window|globalThis|self)\s*\.\s*)?document\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)\s*\(`)
+		`\(?\s*((?:window|globalThis|self)\s*\.\s*)?\(?\s*document\s*\)?\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)(?:\s*\.\s*(?:call|apply|bind))?\s*\)?\s*\(`)
+	// The .call/.apply spellings carry the event name as
+	// the second argument (apply: first array element).
 	screenEventRe = regexp.MustCompile(
-		`((?:window|globalThis|self)\s*\.\s*)?(document\s*\.\s*)?addEventListener\s*\(\s*` +
+		`((?:window|globalThis|self)\s*\.\s*)?(\(?\s*document\s*\)?\s*\.\s*)?addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*)` +
 			"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	screenHandlerRe = regexp.MustCompile(
-		`((?:window|globalThis|self)\s*\.\s*)?(document\s*\.\s*)?on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
+		`((?:window|globalThis|self)\s*\.\s*)?(\(?\s*document\s*\)?\s*\.\s*)?on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
 	// screenDocAliasRe tracks `const doc = document` so a
 	// later `doc.exitFullscreen()` still inventories.
 	screenDocAliasRe = regexp.MustCompile(
@@ -197,7 +236,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if shadowed && m[2] < 0 {
 				continue
 			}
-			if boundaryBefore(code, m[0]) {
+			// A match opening with '(' is a parenthesised
+			// document reference, evaluated wherever it
+			// sits (foo(document.exitFullscreen()) calls
+			// it); a bare match must not be glued to a
+			// preceding identifier or dot (foo.document).
+			if code[m[0]] == '(' || boundaryBefore(code, m[0]) {
 				emit(VerdictExit, code[m[4]:m[5]])
 			}
 		}
@@ -263,15 +307,15 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 				return false
 			}
-			exitRe := regexp.MustCompile(q +
-				`\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)\s*\(`)
+			exitRe := regexp.MustCompile(`\(?\s*` + q +
+				`\s*\)?\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)(?:\s*\.\s*(?:call|apply|bind))?\s*\)?\s*\(`)
 			for _, m := range exitRe.FindAllStringSubmatchIndex(code, -1) {
 				if valid(m[0]) {
 					emit(VerdictExit, code[m[2]:m[3]])
 				}
 			}
-			handlerRe := regexp.MustCompile(q +
-				`\s*\.\s*on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
+			handlerRe := regexp.MustCompile(`\(?\s*` + q +
+				`\s*\)?\s*\.\s*on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
 			for _, m := range handlerRe.FindAllStringSubmatchIndex(code, -1) {
 				if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
 					continue
@@ -280,8 +324,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					emitEvent(code[m[2]:m[3]])
 				}
 			}
-			eventRe := regexp.MustCompile(q +
-				`\s*\.\s*addEventListener\s*\(\s*` +
+			eventRe := regexp.MustCompile(`\(?\s*` + q +
+				`\s*\)?\s*\.\s*addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*)` +
 				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 			for _, m := range eventRe.FindAllStringSubmatchIndex(code, -1) {
 				if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "+") {
@@ -371,25 +415,32 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings of one
-// identity aggregate together and a label cannot
-// inject lines into a rendered detail.
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines (or fake a
+// second identity) into a rendered detail:
+// control/format characters drop, commas and every
+// unicode space fold to one ASCII space.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsSpace(r) || r == ',' {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod upper-cases a method and drops every
+// whitespace/control/format character inside it, so
+// padded spellings aggregate together.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -406,7 +457,7 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.TrimSuffix(strings.ToLower(foldHost(host)), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -414,6 +465,22 @@ func isLoopbackHost(host string) bool {
 		return ip.IsLoopback()
 	}
 	return isAtonLoopback(host)
+}
+
+// foldHost maps fullwidth ASCII and ideographic /
+// fullwidth dots to ASCII, as browser host parsing
+// (UTS-46) does before resolving: ｌocalhost and
+// app。localhost are loopback spellings.
+func foldHost(host string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '！' && r <= '～':
+			return r - 0xfee0
+		case r == '。' || r == '｡':
+			return '.'
+		}
+		return r
+	}, host)
 }
 
 func isAtonLoopback(host string) bool {
@@ -470,8 +537,10 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		// A percent-decoded control/format character in a
+		// segment must not inject lines into a Detail.
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 				return -1
 			}
 			return r
@@ -479,7 +548,13 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if len(parts) >= 24 {
+			// Bound the template: a path with thousands
+			// of segments must not print unbounded.
+			parts = append(parts, "{id}")
+			break
+		}
+		if isIDShaped(seg) || len(seg) > 48 {
 			parts = append(parts, "{id}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
