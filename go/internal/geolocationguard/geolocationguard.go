@@ -59,8 +59,11 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// One entry, one line: control/format characters in
+	// any field must not inject fake detail lines (wave 21).
+	ids := normalizeLabel(strings.Join(e.Identities, ", "))
+	shapes := normalizeLabel(strings.Join(e.Shapes, ", "))
+	e.Method, e.Template = normalizeMethod(e.Method), normalizeLabel(e.Template)
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Geolocation (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -106,7 +109,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -138,7 +143,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 var (
 	geoDirectRe = regexp.MustCompile(
-		navigatorQualifier + `\s*\.\s*geolocation\s*\.\s*(getCurrentPosition|watchPosition|clearWatch)\s*\(`)
+		navigatorQualifier + `\s*\.\s*geolocation\s*\.\s*(getCurrentPosition|watchPosition|clearWatch)(?:\s*\.\s*(?:call|apply)\s*)?\s*\(`)
 	// geoAliasRe tracks `const x = navigator.geolocation` (or a
 	// destructured spelling) so a later x.method() still
 	// inventories, while an untracked receiver stays inert.
@@ -157,6 +162,11 @@ var (
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*geolocation\s*\.\s*(getCurrentPosition|watchPosition|clearWatch)\b`)
 	geoMethodDestructureRe = regexp.MustCompile(
 		`\{\s*(getCurrentPosition|watchPosition|clearWatch)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\s*\.\s*geolocation\b`)
+	// geoNestedDestructureRe is a method destructured
+	// through the geolocation object in one pattern:
+	// const {geolocation: {watchPosition: wp}} = navigator.
+	geoNestedDestructureRe = regexp.MustCompile(
+		`\{\s*geolocation\s*:\s*\{\s*(getCurrentPosition|watchPosition|clearWatch)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -239,7 +249,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		for alias := range aliases {
 			aliasRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
-				`\s*\.\s*(getCurrentPosition|watchPosition|clearWatch)\s*\(`)
+				`\s*\.\s*(getCurrentPosition|watchPosition|clearWatch)(?:\s*\.\s*(?:call|apply)\s*)?\s*\(`)
 			for _, m := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {
 					emitMethod(code[m[2]:m[3]])
@@ -257,32 +267,34 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 			methodAliases[code[m[2]:m[3]]] = code[m[4]:m[5]]
 		}
-		for _, m := range geoMethodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
-			if !receiverEndsHere(code, m[1]) {
-				continue
-			}
-			nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
-			if nav < 0 {
-				continue
-			}
-			start := m[0] + nav
-			prefix := strings.TrimSpace(code[:start])
-			for _, q := range []string{"window.", "globalThis.", "self."} {
-				if strings.HasSuffix(prefix, q) {
-					start = strings.LastIndex(code[:start], strings.TrimSuffix(q, "."))
+		for _, re := range []*regexp.Regexp{geoMethodDestructureRe, geoNestedDestructureRe} {
+			for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+				if !receiverEndsHere(code, m[1]) {
+					continue
 				}
+				nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
+				if nav < 0 {
+					continue
+				}
+				start := m[0] + nav
+				prefix := strings.TrimSpace(code[:start])
+				for _, q := range []string{"window.", "globalThis.", "self."} {
+					if strings.HasSuffix(prefix, q) {
+						start = strings.LastIndex(code[:start], strings.TrimSuffix(q, "."))
+					}
+				}
+				if !boundaryBefore(code, start) {
+					continue
+				}
+				alias := code[m[2]:m[3]]
+				if m[4] >= 0 {
+					alias = code[m[4]:m[5]]
+				}
+				methodAliases[alias] = code[m[2]:m[3]]
 			}
-			if !boundaryBefore(code, start) {
-				continue
-			}
-			alias := code[m[2]:m[3]]
-			if m[4] >= 0 {
-				alias = code[m[4]:m[5]]
-			}
-			methodAliases[alias] = code[m[2]:m[3]]
 		}
 		for alias, method := range methodAliases {
-			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `(?:\s*\.\s*(?:call|apply)\s*)?\s*\(`)
 			for _, m := range callRe.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {
 					emitMethod(method)
@@ -545,7 +557,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 				return -1
 			}
 			return r

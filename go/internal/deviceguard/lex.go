@@ -2,6 +2,7 @@ package deviceguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -10,10 +11,16 @@ import (
 	"unicode/utf8"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // This file is the hardening-wave JS surface shared in
 // shape with the other JS guards: only executable code is
-// scanned (script elements with a JS type and no src, plus
-// inline event-handler attributes; a body that is not HTML
+// scanned (script elements with a JS type and no src,
+// inline event-handler attributes, javascript: URLs and
+// iframe srcdoc documents; a body that is not HTML
 // is one script), comments are blanked, string/template
 // literals become placeholders with decoded values in a
 // table, regex literals are skipped, unicode whitespace is
@@ -23,9 +30,12 @@ import (
 // real call, and escape-spelled identifiers still match.
 
 var (
-	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	bracketConcatRe = regexp.MustCompile(
-		"\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	// A computed member name built only from literals:
+	// ['blue'+'tooth'], [('bluetooth')], ['blue'+('tooth')]
+	// and template interpolation [`blue${'tooth'}`] (adjacent
+	// placeholders) all fold to one dot member.
+	bracketMemberRe = regexp.MustCompile(
+		"\\[\\s*\\(*\\s*(\x01[0-9]+\x02(?:\\s*\\+?\\s*\\(*\\s*\x01[0-9]+\x02\\s*\\)*)*)\\s*\\)*\\s*\\]")
 	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	optionalBracketRe = regexp.MustCompile(`\?\.\s*\[`)
 	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
@@ -34,7 +44,9 @@ var (
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
+func extractJS(body string) []string { return extractJSAt(body, 0) }
+
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -49,12 +61,29 @@ func extractJS(body string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				break
-			}
-			i += 4 + end + 3
+			// Abrupt closings <!--> and <!---> are complete
+			// comments; --!> also closes one. An
+			// unterminated comment swallows the rest.
+			rest := body[i+4:]
 			sawMarkup = true
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i += 5
+			case strings.HasPrefix(rest, "->"):
+				i += 6
+			default:
+				end := strings.Index(rest, "-->")
+				if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+					(end < 0 || bang < end) {
+					i += 4 + bang + 4
+					continue
+				}
+				if end < 0 {
+					i = len(body)
+					continue
+				}
+				i += 4 + end + 3
+			}
 			continue
 		}
 		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
@@ -127,13 +156,36 @@ func extractJS(body string) []string {
 			// Sorted for deterministic snippet order.
 			names := make([]string, 0, len(attrs))
 			for attr := range attrs {
-				if isEventHandlerAttr(attr) {
+				// ononline/onoffline are window
+				// handlers: only body/frameset
+				// carry them.
+				if isEventHandlerAttr(attr) &&
+					!((attr == "ononline" || attr == "onoffline") &&
+						name != "body" && name != "frameset") {
 					names = append(names, attr)
 				}
 			}
 			sort.Strings(names)
 			for _, attr := range names {
 				out = append(out, attrs[attr])
+			}
+			// javascript: URLs execute on activation
+			// for links, forms, submit buttons and
+			// frames (not e.g. a div href).
+			for _, attr := range []string{"href", "xlink:href", "action", "formaction", "src"} {
+				if value, ok := attrs[attr]; ok && javascriptURLAttr(name, attr) {
+					if code, ok := javascriptURLCode(value); ok {
+						out = append(out, code)
+					}
+				}
+			}
+			// An iframe srcdoc is an inline document;
+			// a sandbox without allow-scripts keeps
+			// it inert. Depth-bounded recursion.
+			if name == "iframe" && depth < 8 {
+				if srcdoc, ok := attrs["srcdoc"]; ok && srcdocScriptsAllowed(attrs) {
+					out = append(out, extractJSAt(srcdoc, depth+1)...)
+				}
 			}
 		}
 		if name == "script" && opening {
@@ -326,6 +378,55 @@ func isEventHandlerAttr(attr string) bool {
 	return eventHandlerAttrs[attr]
 }
 
+// javascriptURLAttr reports whether this element/attribute
+// pair runs a javascript: URL.
+func javascriptURLAttr(tag, attr string) bool {
+	switch attr {
+	case "href", "xlink:href":
+		return tag == "a" || tag == "area"
+	case "action":
+		return tag == "form"
+	case "formaction":
+		return tag == "button" || tag == "input"
+	case "src":
+		return tag == "iframe" || tag == "frame"
+	}
+	return false
+}
+
+// javascriptURLCode extracts the code of a javascript: URL
+// as a browser reads it: tab/LF/CR stripped anywhere,
+// leading C0/space trimmed, scheme case-insensitive, and
+// the remainder percent-decoded before execution.
+func javascriptURLCode(value string) (string, bool) {
+	value = wsStripReplacer.Replace(value)
+	value = strings.TrimLeftFunc(value, func(r rune) bool { return r <= 0x20 })
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
+}
+
+// srcdocScriptsAllowed reports whether an iframe's sandbox
+// (if any) permits scripts in its srcdoc.
+func srcdocScriptsAllowed(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.Fields(strings.ToLower(sandbox)) {
+		if token == "allow-scripts" {
+			return true
+		}
+	}
+	return false
+}
+
 var eventHandlerAttrs = map[string]bool{
 	"onabort": true, "onafterprint": true,
 	"onanimationcancel": true, "onanimationend": true,
@@ -381,7 +482,17 @@ var eventHandlerAttrs = map[string]bool{
 	"ontransitionrun": true, "ontransitionstart": true,
 	"onunhandledrejection": true, "onunload": true,
 	"onvolumechange": true, "onwaiting": true,
-	"onwheel": true,
+	"onwheel":    true,
+	"onactivate": true, "onbegin": true,
+	"ondevicemotion": true, "ondeviceorientation": true,
+	"ondeviceorientationabsolute": true, "onend": true,
+	"onfreeze": true, "ongamepadconnected": true,
+	"ongamepaddisconnected": true, "onmousewheel": true,
+	"onpagereveal": true, "onpageswap": true,
+	"onrepeat": true, "onresume": true,
+	"onscrollsnapchange": true, "onscrollsnapchanging": true,
+	"onselectionchange": true, "onselectstart": true,
+	"onvisibilitychange": true, "onbeforexrselect": true,
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -492,24 +603,18 @@ func lexJS(src string) (string, []string) {
 	// yields one dot, not two.
 	code = optionalBracketRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
-	// window['Na'+'me'] is window['Name']: fold a
-	// concatenated literal member name into one
-	// placeholder before bracket normalisation.
-	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
-		var value strings.Builder
-		for _, sub := range placeholderScanRe.FindAllStringSubmatch(m, -1) {
-			value.WriteString(literalValue(literals, sub[1]))
-		}
-		literals = append(literals, value.String())
-		return "[\x01" + strconv.Itoa(len(literals)-1) + "\x02]"
-	})
+	// Fold a literal-only computed member name (concat,
+	// parenthesised or template-interpolated) to dot form.
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
-		n, err := strconv.Atoi(sub[1])
-		if err != nil || n < 0 || n >= len(literals) || !identRe.MatchString(literals[n]) {
+		var value strings.Builder
+		for _, ph := range placeholderScanRe.FindAllStringSubmatch(sub[1], -1) {
+			value.WriteString(literalValue(literals, ph[1]))
+		}
+		if !identRe.MatchString(value.String()) {
 			return m
 		}
-		return "." + literals[n]
+		return "." + value.String()
 	})
 	return code, literals
 }
@@ -763,8 +868,20 @@ func decodeEscape(src string, i int) (string, int) {
 		return "\f", i + 2
 	case 'v':
 		return "\v", i + 2
-	case '0':
-		return "\x00", i + 2
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		// Legacy octal escape (sloppy-mode string):
+		// '\164' is 't', '\102' is 'B'. A leading
+		// 0-3 allows three digits, 4-7 allows two.
+		max := 2
+		if c <= '3' {
+			max = 3
+		}
+		n, j := 0, i+1
+		for j < len(src) && j < i+1+max && src[j] >= '0' && src[j] <= '7' {
+			n = n*8 + int(src[j]-'0')
+			j++
+		}
+		return string(rune(n)), j
 	case '\n':
 		return "", i + 2
 	case '\r':

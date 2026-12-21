@@ -37,6 +37,8 @@
 package frameguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"net"
@@ -45,9 +47,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 const (
 	VerdictCrossOriginUnsandboxed = "frameguard_cross_origin_unsandboxed"
@@ -64,7 +73,7 @@ const maxBodyScan = 256 * 1024
 var (
 	// Quote-aware tag span: a '>' inside a quoted value
 	// does not end the tag (hardening 2026-12-16).
-	iframeTagRe = regexp.MustCompile(`(?is)<iframe\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+	frameTagRe = regexp.MustCompile(`(?is)<(?:iframe|base)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
 )
 
 // Entry is one aggregated frameguard signal.
@@ -81,27 +90,40 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	hosts := strings.Join(e.Hosts, ", ")
+	// Scrub every rendered field so a hand-built entry
+	// cannot leak a secret-shaped method, template,
+	// identity or host (2026-12-19).
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplate(e.Template)
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		ids = append(ids, displayLabel(normalizeLabel(id)))
+	}
+	hosts := make([]string, 0, len(e.Hosts))
+	for _, host := range e.Hosts {
+		hosts = append(hosts, displayHost(host))
+	}
+	idsJoined := strings.Join(ids, ", ")
+	hostsJoined := strings.Join(hosts, ", ")
 	switch e.Verdict {
 	case VerdictCrossOriginUnsandboxed:
 		return fmt.Sprintf("%s %s frames cross-origin content without a sandbox (%s) — framed origin keeps script/form/popup/top-navigation capabilities; %d hit(s), identities %s, statuses %v — signal only: payment/embed widgets may be deliberate; fix if not: sandbox with the minimum allow-* tokens",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictSandboxEscapeCombo:
 		return fmt.Sprintf("%s %s frames cross-origin content with allow-scripts + allow-same-origin (%s) — the self-defeating sandbox combination; %d hit(s), identities %s, statuses %v — signal only: confirm the framed origin is fully trusted; fix if not: drop one of the two tokens",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictHTTPFrame:
 		return fmt.Sprintf("%s %s is https but frames an http origin (%s) — mixed framing downgrade; %d hit(s), identities %s, statuses %v — signal only: confirm production scheme; fix if confirmed: frame over https only",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictOpaqueSrc:
 		return fmt.Sprintf("%s %s frames an unsandboxed data:/blob: document — opaque-origin treatment varies by browser; %d hit(s), identities %s, statuses %v — signal only: confirm the content is first-party; fix if not: sandbox it or serve it from a real origin",
-			e.Method, e.Template, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
 	case VerdictSandboxed:
 		return fmt.Sprintf("%s %s frames cross-origin content with a restrictive sandbox (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s frames same-origin content (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	}
 }
 
@@ -130,7 +152,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		g.identities[displayLabel(normalizeLabel(ex.IdentityLabel))] = true
 		g.statuses[ex.Status] = true
 		if host != "" {
 			g.hosts[host] = true
@@ -155,9 +177,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		httpsPage := strings.EqualFold(page.Scheme, "https")
+		// A browser resolves relative frame srcs against
+		// the document base URL: the first <base href>
+		// before the iframe retargets it (2026-12-19).
+		base := page
+		baseSet := false
 
-		for _, tag := range iframeTagRe.FindAllString(body, -1) {
+		for _, loc := range frameTagRe.FindAllStringIndex(body, -1) {
+			tag := body[loc[0]:loc[1]]
 			attrs := parseAttrs(tag)
+			if isBaseTag(tag) {
+				if !baseSet {
+					if href, ok := attrs["href"]; ok &&
+						strings.TrimSpace(href) != "" {
+						if resolved := resolve(page,
+							normalizeRef(href, page.Scheme)); resolved != nil &&
+							resolved.Host != "" &&
+							(strings.EqualFold(resolved.Scheme, "http") ||
+								strings.EqualFold(resolved.Scheme, "https")) {
+							base, baseSet = resolved, true
+						}
+					}
+				}
+				continue
+			}
 			if _, hasSrcdoc := attrs["srcdoc"]; hasSrcdoc {
 				continue // srcdoc takes precedence over src
 			}
@@ -165,7 +208,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !ok || strings.TrimSpace(src) == "" {
 				continue // about:blank-equivalent: no framed origin
 			}
-			normalized := normalizeRef(src, page.Scheme)
+			normalized := normalizeRef(src, base.Scheme)
 			lowerSrc := strings.ToLower(normalized)
 			sandboxValue, hasSandbox := attrs["sandbox"]
 			if strings.HasPrefix(lowerSrc, "data:") ||
@@ -175,7 +218,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				continue
 			}
-			resolved := resolve(page, normalized)
+			resolved := resolve(base, normalized)
 			if resolved == nil || resolved.Host == "" {
 				continue
 			}
@@ -183,19 +226,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			host := canonicalHost(resolved.Hostname())
+			recordedHost := displayHost(host)
 			crossOrigin := !sameOrigin(page, resolved)
 			// Loopback http is a secure context: framing it
 			// from https is not mixed content.
 			if httpsPage && strings.EqualFold(resolved.Scheme, "http") &&
 				!isLoopbackHost(host) {
-				add(ex, template, VerdictHTTPFrame, true, host)
+				add(ex, template, VerdictHTTPFrame, true, recordedHost)
 			}
 			if !crossOrigin {
-				add(ex, template, VerdictSameOrigin, false, host)
+				add(ex, template, VerdictSameOrigin, false, recordedHost)
 				continue
 			}
 			if !hasSandbox {
-				add(ex, template, VerdictCrossOriginUnsandboxed, true, host)
+				add(ex, template, VerdictCrossOriginUnsandboxed, true, recordedHost)
 				continue
 			}
 			tokens := map[string]bool{}
@@ -205,9 +249,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				tokens[tok] = true
 			}
 			if tokens["allow-scripts"] && tokens["allow-same-origin"] {
-				add(ex, template, VerdictSandboxEscapeCombo, true, host)
+				add(ex, template, VerdictSandboxEscapeCombo, true, recordedHost)
 			} else {
-				add(ex, template, VerdictSandboxed, false, host)
+				add(ex, template, VerdictSandboxed, false, recordedHost)
 			}
 		}
 	}
@@ -258,16 +302,13 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, seg)
+		seg = cleanSegment(seg)
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if utf8.RuneCountInString(seg) > 128 {
+			parts = append(parts, "{redacted}")
+		} else if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
@@ -405,6 +446,11 @@ func maskRange(buf []byte, orig, lower string, from, to, depth int) {
 			continue
 		}
 		switch name {
+		case "base":
+			// Kept: Analyze reads the first href as the
+			// document base URL. Base is void; content
+			// after it is ordinary markup.
+			i = tagEnd
 		case "iframe":
 			end := skipRawText(lower, tagEnd, to, "iframe")
 			blankRange(buf, tagEnd, end)
@@ -625,18 +671,40 @@ func integrationSpans(lower string, from, to int) [][2]int {
 		if tagEnd < 0 {
 			break
 		}
+		tagStart := i
 		i = tagEnd
 		if closing {
 			continue
 		}
+		if isBreakoutTag(name, lower[tagStart:tagEnd]) {
+			// A breakout start tag inside foreign content
+			// pops back to HTML: everything from here is
+			// ordinary markup (2026-12-19).
+			spans = append(spans, [2]int{tagStart, to})
+			break
+		}
 		switch name {
-		case "foreignobject", "annotation-xml":
+		case "foreignobject", "desc", "title",
+			"mi", "mo", "mn", "ms", "mtext", "mglyph", "malignmark":
 			end := skipElement(lower, i, to, name)
 			contentEnd := end
 			if close := strings.LastIndex(lower[i:end], "</"+name); close >= 0 {
 				contentEnd = i + close
 			}
 			spans = append(spans, [2]int{i, contentEnd})
+			i = end
+		case "annotation-xml":
+			// An HTML integration point only with an HTML
+			// encoding; otherwise its content is MathML.
+			end := skipElement(lower, i, to, name)
+			encoding := strings.TrimSpace(parseAttrs(lower[tagStart:tagEnd])["encoding"])
+			if encoding == "text/html" || encoding == "application/xhtml+xml" {
+				contentEnd := end
+				if close := strings.LastIndex(lower[i:end], "</"+name); close >= 0 {
+					contentEnd = i + close
+				}
+				spans = append(spans, [2]int{i, contentEnd})
+			}
 			i = end
 		case "template":
 			i = skipTemplate(lower, i, to)
@@ -672,7 +740,7 @@ func asciiFields(s string) []string {
 // names a host only when its scheme differs from the
 // page's; with the same scheme it is a relative path.
 func normalizeRef(ref, pageScheme string) string {
-	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = wsStripReplacer.Replace(ref)
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
 	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
@@ -729,30 +797,227 @@ func effectivePort(u *url.URL) string {
 	return ""
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings of one
-// identity aggregate together and a label cannot
-// inject lines into a rendered detail.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+// foldLookalike folds fullwidth ASCII and Cyrillic/Greek
+// letters that render as Latin ones to the Latin letter
+// they imitate (sibling shadow/fieldvis rule, 2026-12-19).
+func foldLookalike(r rune) rune {
+	if r >= '\uff01' && r <= '\uff5e' {
+		return r - 0xFEE0
+	}
+	if folded, ok := lookalikes[r]; ok {
+		return folded
+	}
+	return r
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+var lookalikes = map[rune]rune{
+	'\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u041a': 'K', '\u041c': 'M',
+	'\u041d': 'H', '\u041e': 'O', '\u0420': 'P', '\u0421': 'C', '\u0422': 'T',
+	'\u0425': 'X', '\u0430': 'a', '\u0435': 'e', '\u043e': 'o', '\u0440': 'p',
+	'\u0441': 'c', '\u0445': 'x', '\u0443': 'y', '\u043a': 'k', '\u0456': 'i',
+	'\u0455': 's', '\u0458': 'j', '\u04bb': 'h',
+	'\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0397': 'H', '\u0399': 'I',
+	'\u039a': 'K', '\u039c': 'M', '\u039d': 'N', '\u039f': 'O', '\u03a1': 'P',
+	'\u03a4': 'T', '\u03a7': 'X', '\u0396': 'Z', '\u03b1': 'a', '\u03b5': 'e',
+	'\u03b9': 'i', '\u03ba': 'k', '\u03bd': 'v', '\u03bf': 'o', '\u03c1': 'p',
+	'\u03c4': 't', '\u03c7': 'x', '\u03c9': 'w',
+}
+
+// isFormatRune reports Unicode format/bidi/variation
+// characters that must never ride into a report or split
+// an identity, method, host or route spelling.
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		(r >= 0xFE00 && r <= 0xFE0F) || r == 0x034F
+}
+
+// cleanSegment folds lookalikes and drops control/format
+// characters from one template segment.
+func cleanSegment(seg string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLookalike(r)
+	}, seg)
+}
+
+// scrubTemplate cleans a (possibly hand-built) template
+// segment by segment for Detail().
+func scrubTemplate(template string) string {
+	parts := strings.Split(template, "/")
+	for i, seg := range parts {
+		seg = cleanSegment(seg)
+		if utf8.RuneCountInString(seg) > 128 || containsSecretShape(seg) {
+			seg = "{redacted}"
+		}
+		parts[i] = seg
+	}
+	return strings.Join(parts, "/")
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (sibling shadow rule).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s: known prefixes as substrings,
+// AKIA/ASIA/AIza key IDs at key length, and token-shaped
+// fields judged individually.
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isAlnumByte(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\\|,;`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmailShaped(s string) bool {
+	for _, field := range strings.Fields(s) {
+		at := strings.LastIndex(field, "@")
+		if at > 0 && strings.Contains(field[at:], ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel canonicalises an identity label: lookalike
+// and case folding, format characters dropped, whitespace
+// collapsed, so padded/confusable spellings of one
+// identity aggregate together.
+func normalizeLabel(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ' '
+		}
+		return foldLookalike(r)
+	}, label)
+	return strings.ToLower(strings.Join(strings.Fields(cleaned), " "))
+}
+
+// displayLabel renders a normalised label for a report:
+// secret/email-shaped or over-long labels redact with a
+// hash suffix so distinct labels stay distinct records.
+func displayLabel(label string) string {
+	if label == "" {
+		return label
+	}
+	if containsSecretShape(label) || isEmailShaped(label) ||
+		utf8.RuneCountInString(label) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+// normalizeMethod canonicalises a recorded method:
+// lookalikes fold, whitespace/control/format characters
+// drop, upper case. A credential-shaped, over-long or
+// non-method-shaped value redacts whole; ordinary methods
+// (PROPFIND, GET2) stay readable and distinct.
+func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
 	}, method)
-	return strings.ToUpper(method)
+	cleaned = strings.ToUpper(cleaned)
+	if len(cleaned) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range cleaned {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return cleaned
+}
+
+// displayHost redacts secret/token-shaped host labels for
+// recording; origin comparison uses the raw canonical
+// host, never this form.
+func displayHost(host string) string {
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		label = cleanSegment(label)
+		if containsSecretShape(label) || models.IsTokenPathSegment(label) {
+			label = "{redacted}"
+		}
+		labels[i] = label
+	}
+	return strings.Join(labels, ".")
+}
+
+// isBaseTag reports whether a frameTagRe match is a
+// <base> tag rather than an <iframe>.
+func isBaseTag(tag string) bool {
+	return len(tag) >= 5 && strings.EqualFold(tag[1:5], "base")
+}
+
+// isBreakoutTag reports HTML breakout start tags that pop
+// out of foreign (svg/math) content in a browser parser.
+// font breaks out only with a color/face/size attribute.
+func isBreakoutTag(name, tag string) bool {
+	switch name {
+	case "b", "big", "blockquote", "body", "br", "center",
+		"code", "dd", "div", "dl", "dt", "em", "embed",
+		"h1", "h2", "h3", "h4", "h5", "h6", "head", "hr",
+		"i", "img", "li", "listing", "menu", "meta", "nobr",
+		"ol", "p", "pre", "ruby", "s", "small", "span",
+		"strong", "strike", "sub", "sup", "table", "tt",
+		"u", "ul", "var":
+		return true
+	case "font":
+		attrs := parseAttrs(tag)
+		_, color := attrs["color"]
+		_, face := attrs["face"]
+		_, size := attrs["size"]
+		return color || face || size
+	}
+	return false
 }
 
 // parsePage parses a recorded page URL; parseRef an
@@ -813,9 +1078,20 @@ func decodeAuthorityHost(raw string) (string, bool) {
 // inet_aton IPv4 spellings (127.1, 0x7f000001) expanded
 // to dotted quad. A public name is left as-is.
 func canonicalHost(host string) string {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = foldHost(host)
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = strings.TrimSuffix(strings.ToLower(decoded), ".")
+		host = foldHost(decoded)
+	}
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip4 := ip.To4(); ip4 != nil {
@@ -891,4 +1167,107 @@ func isLoopbackHost(host string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+// foldHost applies the browser IDNA-ish folds origin
+// comparison needs: case, fullwidth/lookalike letters,
+// unicode full stops as label separators, format
+// characters dropped, trailing dots dropped.
+func foldHost(host string) string {
+	host = strings.Map(func(r rune) rune {
+		switch r {
+		case '\u3002', '\uff0e', '\uff61':
+			return '.'
+		}
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, host)
+	return strings.TrimRight(strings.ToLower(host), ".")
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

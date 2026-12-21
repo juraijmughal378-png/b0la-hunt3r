@@ -50,9 +50,9 @@ const (
 const maxBodyScan = 256 * 1024
 
 var (
-	indexOfRe      = regexp.MustCompile(`(?i)\bIndex of /`)
-	apacheFooterRe = regexp.MustCompile(`(?i)Apache Server at`)
-	lastModifiedRe = regexp.MustCompile(`(?i)Last modified`)
+	indexOfRe      = regexp.MustCompile(`(?i)\bIndex\s+of\s+/`)
+	apacheFooterRe = regexp.MustCompile(`(?i)Apache\s+Server\s+at`)
+	lastModifiedRe = regexp.MustCompile(`(?i)Last\s+modified`)
 	tagStripRe     = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
@@ -61,7 +61,20 @@ var (
 // collapsed.
 func innerText(content string) string {
 	text := html.UnescapeString(tagStripRe.ReplaceAllString(content, " "))
-	return strings.Join(strings.Fields(text), " ")
+	return strings.Join(strings.Fields(stripFormatChars(text)), " ")
+}
+
+// stripFormatChars turns zero-width/format characters
+// into word breaks so "Index\u200bof" reads as the
+// heading it renders as (wave 36).
+func stripFormatChars(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+			r == 0xfeff || r == 0x00ad {
+			return ' '
+		}
+		return r
+	}, text)
 }
 
 // listingTitle reports whether title/h1 text is a known
@@ -69,8 +82,19 @@ func innerText(content string) string {
 // http.server / Tomcat "Directory listing for /…".
 func listingTitle(text string) bool {
 	lower := strings.ToLower(text)
-	return strings.HasPrefix(lower, "index of /") ||
-		strings.HasPrefix(lower, "directory listing for /")
+	if strings.HasPrefix(lower, "index of /") ||
+		strings.HasPrefix(lower, "directory listing for /") ||
+		strings.HasPrefix(lower, "directory: /") ||
+		strings.HasPrefix(lower, "listing directory /") {
+		return true
+	}
+	// A format character inside a word ("In\u200bdex
+	// of /") splits it above; the compact spelling is
+	// the same heading (wave 36).
+	compact := strings.ReplaceAll(lower, " ", "")
+	return strings.HasPrefix(compact, "indexof/") ||
+		strings.HasPrefix(compact, "directorylistingfor/") ||
+		strings.HasPrefix(compact, "listingdirectory/")
 }
 
 type anchor struct{ href, text string }
@@ -94,6 +118,12 @@ func shapeOf(body string) pageShape {
 			if listingTitle(innerText(tag.content)) {
 				shape.titleMarkers = append(shape.titleMarkers, "h1-index-of")
 			}
+		case "h2":
+			// Themed listings demote the autoindex
+			// heading to h2 (wave 36).
+			if listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, "h2-index-of")
+			}
 		case "a":
 			if href, ok := tag.attrs["href"]; ok {
 				shape.anchors = append(shape.anchors,
@@ -112,6 +142,7 @@ func visibleText(body string) string {
 	lower := asciiLower(body)
 	var out strings.Builder
 	templateDepth := 0
+	foreignDepth := 0 // inside svg/math: title text is a tooltip
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -120,17 +151,17 @@ func visibleText(body string) string {
 			}
 			break
 		}
-		if templateDepth == 0 {
+		if templateDepth == 0 && foreignDepth == 0 {
 			out.WriteString(body[i : i+j])
 			out.WriteByte(' ')
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				break
 			}
-			i += 4 + end + 3
+			i = end
 			continue
 		}
 		k := i + 1
@@ -156,12 +187,19 @@ func visibleText(body string) string {
 		if end < 0 {
 			break
 		}
+		selfClosing := end >= 2 && body[end-2] == '/'
 		i = end
 		if closing {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if (name == "svg" || name == "math") && foreignDepth > 0 {
+				foreignDepth--
+			}
 			continue
+		}
+		if (name == "svg" || name == "math") && !selfClosing {
+			foreignDepth++
 		}
 		if name == "plaintext" {
 			break
@@ -184,7 +222,7 @@ func visibleText(body string) string {
 			templateDepth++
 		}
 	}
-	text := html.UnescapeString(out.String())
+	text := stripFormatChars(html.UnescapeString(out.String()))
 	// NBSP and friends are word separators in a rendered
 	// listing ("Index\u00a0of", "Last\u00a0modified").
 	return strings.Map(func(r rune) rune {
@@ -258,9 +296,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
-		if isJSONBody(ex) {
-			// A JSON payload quoting listing markup is
-			// data, not a served listing.
+		if normalizeMethod(ex.Method) == "" {
+			continue
+		}
+		if isNonHTMLBody(ex) {
+			// A JSON/plain/JS payload quoting listing
+			// markup is data, not a served listing.
 			continue
 		}
 		body := ex.ResponseBody
@@ -298,8 +339,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if href == "../" && a.text == "../" {
 				nginxParent = true
 			}
-			if (href == "../" || href == ".." || href == "./" || href == ".") &&
-				strings.EqualFold(a.text, "Parent Directory") {
+			// Apache names the parent by absolute path
+			// and IIS brackets the label; the exact
+			// label plus a path-like href (never a
+			// scheme or fragment) is the shape (wave 8).
+			if isParentLabel(a.text) && isPathHref(href) {
 				parentLink = true
 			}
 		}
@@ -379,7 +423,13 @@ func canonicalSegments(parsed *url.URL) []string {
 			if i := strings.Index(part, ";"); i >= 0 {
 				part = part[:i]
 			}
-			part = strings.TrimSpace(part)
+			part = strings.TrimSpace(strings.Map(func(r rune) rune {
+				if r < 0x20 || r == 0x7f || r == 0xfeff ||
+					r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e {
+					return -1
+				}
+				return r
+			}, part))
 			if part == "" || part == "." {
 				continue
 			}
@@ -398,29 +448,57 @@ func canonicalSegments(parsed *url.URL) []string {
 // canonicalHref percent-decodes an anchor href and folds
 // backslash separators, so ..%2f names the parent
 // directory it navigates to.
+func isParentLabel(text string) bool {
+	// Themed listings decorate the label with arrows
+	// or brackets (wave 36).
+	text = strings.Trim(text, " \t[]()<>\u2190\u2191\u2192\u21a9\u00ab\u00bb")
+	return strings.EqualFold(text, "Parent Directory") ||
+		strings.EqualFold(text, "To Parent Directory")
+}
+
+func isPathHref(href string) bool {
+	if href == "" || strings.HasPrefix(href, "#") {
+		return false
+	}
+	if colon := strings.Index(href, ":"); colon >= 0 {
+		if cut := strings.IndexAny(href, "/?#"); cut < 0 || colon < cut {
+			return false // scheme href (javascript:, mailto:, …)
+		}
+	}
+	return true
+}
+
 func canonicalHref(href string) string {
-	href = strings.TrimSpace(href)
+	href = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(href))
 	if decoded, err := url.PathUnescape(href); err == nil {
 		href = decoded
 	}
 	return strings.ReplaceAll(href, "\\", "/")
 }
 
-// isJSONBody reports whether a response is JSON data
-// rather than an HTML page: an explicit JSON content
-// type, or (with no HTML content type recorded) a body
-// that opens as a JSON object/array.
-func isJSONBody(ex models.Exchange) bool {
+// isNonHTMLBody reports whether a response is data
+// rather than an HTML page: an explicit non-HTML content
+// type (JSON, plain text, JavaScript, CSV, XML, SVG, … —
+// a payload quoting listing markup is not a served
+// listing; real autoindex serves text/html), or (with no
+// content type recorded) a body that opens as a JSON
+// object/array (wave 36).
+func isNonHTMLBody(ex models.Exchange) bool {
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
 		essence := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
-		if essence == "application/json" || strings.HasSuffix(essence, "+json") {
-			return true
-		}
 		if strings.Contains(essence, "html") {
 			return false
 		}
+		if strings.Contains(essence, "/") {
+			return true
+		}
 	}
-	trimmed := strings.TrimSpace(ex.ResponseBody)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ex.ResponseBody), "\ufeff"))
 	return strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
 }
 
@@ -492,24 +570,28 @@ func normalizeLabel(label string) string {
 	return ""
 }
 
-// normalizeMethod takes the first field of a method,
-// upper-cases it and keeps token characters only. Digits
-// stay: GET2 is a different method from GET, not a padded
-// spelling of it.
+// normalizeMethod takes the leading token run of the
+// first field of a method, upper-cased. Digits stay:
+// GET2 is a different method from GET, not a padded
+// spelling of it; joining across punctuation would forge
+// one ("GET,POST" becoming GETPOST) (wave 36).
 func normalizeMethod(method string) string {
 	fields := strings.Fields(method)
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.Map(func(r rune) rune {
+	var b strings.Builder
+	for _, r := range fields[0] {
 		switch {
 		case r >= 'a' && r <= 'z':
-			return r - ('a' - 'A')
+			b.WriteRune(r - ('a' - 'A'))
 		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
-			return r
+			b.WriteRune(r)
+		default:
+			return b.String()
 		}
-		return -1
-	}, fields[0])
+	}
+	return b.String()
 }
 
 // parseBrowserURL parses a recorded URL the way a browser

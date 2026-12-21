@@ -60,12 +60,18 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 const (
 	VerdictHTTPEndpoint           = "cspreport_http_endpoint"
@@ -86,6 +92,12 @@ const (
 	maxHeaderScan = 64 * 1024
 )
 
+// Anchored HTML sniff (wave15, cspguard parity): a
+// "<html" spelled inside JSON/text is data, not a page,
+// and head/body fragments are pages. Comments and an
+// XML prolog may interleave before the root element.
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?(?:\s*(?:<!--.*?-->|<\?xml[^>]*\?>))*\s*(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|$))`)
+
 // Entry is one aggregated cspreportguard signal. Shapes
 // carries "source:directive:category" only — never
 // endpoint URLs, hosts or group names.
@@ -102,8 +114,34 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrub every rendered field (wave15): a hand-built
+	// entry gets the same treatment as Analyze output,
+	// so a credential recorded as method/template/
+	// identity/shape cannot leak through Detail.
+	seen := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if cleaned := cleanIdentity(id); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			cleanIDs = append(cleanIDs, cleaned)
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	seen = map[string]bool{}
+	cleanShapes := []string{}
+	for _, shape := range e.Shapes {
+		if cleaned := cleanShape(shape); !seen[cleaned] {
+			seen[cleaned] = true
+			cleanShapes = append(cleanShapes, cleaned)
+		}
+	}
+	shapes := strings.Join(cleanShapes, ", ")
+	if method := cleanMethod(e.Method); method != "" {
+		e.Method = method
+	} else {
+		e.Method = "{redacted}"
+	}
+	e.Template = displayTemplate(e.Template)
 	switch e.Verdict {
 	case VerdictHTTPEndpoint:
 		return fmt.Sprintf("%s %s names a CSP reporting endpoint over plaintext http (%s) — violation reports (blocked/page URLs) leak in transit and the channel can be stripped; %d hit(s), identities %s, statuses %v — signal only: a meta-delivered shape is ignored by browsers and may be dead config, a header shape is live; fix if live: https endpoint on an origin you control",
@@ -183,7 +221,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		// Browser URL spellings of the page itself:
+		// backslash separators, tab/CR/LF bytes removed,
+		// leading/trailing C0/space stripped. Without
+		// this a backslash-spelled page URL has no host
+		// to url.Parse and the exchange was skipped
+		// whole (wave15).
+		pageRaw := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+			Replace(strings.ReplaceAll(ex.URL, "\\", "/"))
+		pageRaw = strings.Trim(pageRaw,
+			"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+				"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
+				"\x1c\x1d\x1e\x1f ")
+		page, err := url.Parse(pageRaw)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -365,11 +415,26 @@ func reportingHeaderEndpoints(name, value string) []string {
 	return structuredFieldEndpoints(value)
 }
 
+// structuredFieldEndpoints parses a Reporting-Endpoints
+// value as the structured-fields dictionary browsers
+// parse (wave15 grammar fidelity): keys are lower-case
+// SF keys (an upper-case or otherwise invalid key fails
+// the whole dictionary), only a quoted-string member
+// value is an endpoint (a token/number value is ignored
+// by the Reporting API, not fetched), a duplicate key's
+// last member wins, and an unterminated or badly escaped
+// string fails the whole value. Parameters are skipped,
+// honouring quotes, so a URL spelled there is a
+// lookalike.
 func structuredFieldEndpoints(value string) []string {
-	var out []string
+	type member struct {
+		ep    string
+		hasEP bool
+	}
+	byKey := map[string]member{}
+	var order []string
 	i := 0
 	for i < len(value) {
-		// Skip separators between dictionary members.
 		for i < len(value) && (value[i] == ' ' || value[i] == '\t' ||
 			value[i] == ',') {
 			i++
@@ -378,58 +443,84 @@ func structuredFieldEndpoints(value string) []string {
 			break
 		}
 		start := i
-		for i < len(value) && isSFTokenChar(value[i]) {
+		for i < len(value) && isSFKeyChar(value[i]) {
 			i++
 		}
-		if start == i {
-			break // not a dictionary; nothing parseable
+		if start == i || i < len(value) && isSFTokenChar(value[i]) ||
+			!(value[start] >= 'a' && value[start] <= 'z' ||
+				value[start] == '*') {
+			return nil // not a dictionary; parse failure
 		}
+		key := value[start:i]
 		for i < len(value) && (value[i] == ' ' || value[i] == '\t') {
 			i++
 		}
+		var m member
 		if i < len(value) && value[i] == '=' {
 			i++
 			for i < len(value) && (value[i] == ' ' || value[i] == '\t') {
 				i++
 			}
-			var ep string
 			if i < len(value) && value[i] == '"' {
 				i++
 				var b strings.Builder
-				for i < len(value) && value[i] != '"' {
-					if value[i] == '\\' && i+1 < len(value) {
-						i++ // SF escape: \" and \\
+				closed := false
+				for i < len(value) {
+					c := value[i]
+					if c == '"' {
+						closed = true
+						i++
+						break
 					}
-					b.WriteByte(value[i])
+					if c == '\\' {
+						if i+1 >= len(value) ||
+							(value[i+1] != '"' && value[i+1] != '\\') {
+							return nil // bad SF escape
+						}
+						i++
+						c = value[i]
+					}
+					if c < 0x20 || c == 0x7f {
+						return nil
+					}
+					b.WriteByte(c)
 					i++
 				}
-				if i < len(value) {
-					i++ // closing quote
+				if !closed {
+					return nil
 				}
-				ep = b.String()
+				m = member{ep: b.String(), hasEP: true}
 			} else {
-				vstart := i
+				// Non-string member value: consumed,
+				// never an endpoint.
 				for i < len(value) && value[i] != ';' &&
 					value[i] != ',' && value[i] != ' ' &&
 					value[i] != '\t' {
 					i++
 				}
-				ep = value[vstart:i]
-			}
-			if strings.TrimSpace(ep) != "" {
-				out = append(out, ep)
 			}
 		}
+		if _, dup := byKey[key]; !dup {
+			order = append(order, key)
+		}
+		byKey[key] = m // duplicate key: last member wins
 		// Skip parameters / rest of this member: up to
 		// the next top-level comma, honouring quotes.
 		for i < len(value) && value[i] != ',' {
 			if value[i] == '"' {
 				i++
-				for i < len(value) && value[i] != '"' {
+				closed := false
+				for i < len(value) {
 					if value[i] == '\\' {
 						i++
+					} else if value[i] == '"' {
+						closed = true
+						break
 					}
 					i++
+				}
+				if !closed {
+					return nil
 				}
 			}
 			if i < len(value) {
@@ -437,7 +528,19 @@ func structuredFieldEndpoints(value string) []string {
 			}
 		}
 	}
+	var out []string
+	for _, key := range order {
+		if m := byKey[key]; m.hasEP &&
+			strings.TrimSpace(m.ep) != "" {
+			out = append(out, m.ep)
+		}
+	}
 	return out
+}
+
+func isSFKeyChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+		c == '_' || c == '-' || c == '.' || c == '*'
 }
 
 func isSFTokenChar(c byte) bool {
@@ -446,36 +549,46 @@ func isSFTokenChar(c byte) bool {
 		strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
 }
 
+// reportToEndpoints extracts endpoints[].url from a
+// Report-To value: a group object, or an array of group
+// objects. Only the direct endpoints of a top-level
+// group count — an endpoints array nested inside an
+// endpoint or another field is a lookalike browsers do
+// not fetch (wave15; the recursive walk invented loud
+// endpoints from nested spellings).
 func reportToEndpoints(value string) []string {
 	var root any
 	if err := json.Unmarshal([]byte(value), &root); err != nil {
 		return nil
 	}
+	var groups []map[string]any
+	switch n := root.(type) {
+	case map[string]any:
+		groups = []map[string]any{n}
+	case []any:
+		for _, item := range n {
+			if m, ok := item.(map[string]any); ok {
+				groups = append(groups, m)
+			}
+		}
+	default:
+		return nil
+	}
 	var out []string
-	var walk func(node any)
-	walk = func(node any) {
-		switch n := node.(type) {
-		case map[string]any:
-			if eps, ok := n["endpoints"].([]any); ok {
-				for _, item := range eps {
-					if m, ok := item.(map[string]any); ok {
-						if u, ok := m["url"].(string); ok &&
-							strings.TrimSpace(u) != "" {
-							out = append(out, u)
-						}
-					}
+	for _, group := range groups {
+		eps, ok := group["endpoints"].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range eps {
+			if m, ok := item.(map[string]any); ok {
+				if u, ok := m["url"].(string); ok &&
+					strings.TrimSpace(u) != "" {
+					out = append(out, u)
 				}
-			}
-			for _, v := range n {
-				walk(v)
-			}
-		case []any:
-			for _, item := range n {
-				walk(item)
 			}
 		}
 	}
-	walk(root)
 	return out
 }
 
@@ -496,12 +609,19 @@ func judgeEndpoint(ex models.Exchange, template string, page *url.URL,
 		add(ex, template, VerdictOtherSchemeEndpoint, false,
 			shapePrefix+":unparseable")
 	}
-	raw = strings.TrimSpace(raw)
+	// The URL parser strips leading/trailing C0/space
+	// before anything else: a control byte glued to an
+	// http endpoint does not make it a relative path
+	// (wave15).
+	raw = strings.Trim(raw,
+		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"+
+			"\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18"+
+			"\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	if raw == "" || raw[0] == '\'' || raw[0] == '"' {
 		unparseable()
 		return
 	}
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	pageScheme := strings.ToLower(page.Scheme)
 
 	// Protocol-relative: //host, \\host, \/host, /\host.
@@ -602,13 +722,90 @@ func parseAuthority(scheme, rest string) (*url.URL, bool) {
 	if err != nil || u.Hostname() == "" {
 		return nil, false
 	}
+	// A host no browser URL parser accepts (empty DNS
+	// label, ends-in-a-number but not an IPv4 address,
+	// bracketed non-IP, forbidden byte) or port 0 is
+	// never fetched: quiet unparseable, never loud
+	// (wave15).
+	authority := rest
+	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+		authority = authority[:j]
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if !validEndpointHost(u.Hostname(),
+		strings.HasPrefix(authority, "[")) {
+		return nil, false
+	}
 	if p := u.Port(); p != "" {
 		n, err := strconv.Atoi(p)
-		if err != nil || n > 65535 {
+		if err != nil || n == 0 || n > 65535 {
 			return nil, false
 		}
 	}
 	return u, true
+}
+
+// validEndpointHost reports whether a hostname is one
+// the browser host parser accepts. Bracketed hosts must
+// be IP literals; reg-names must have no empty label
+// (one trailing root dot aside), no forbidden byte, and
+// a last label that ends in a number must parse as an
+// IPv4 address in some inet_aton spelling.
+func validEndpointHost(host string, bracketed bool) bool {
+	if host == "" {
+		return false
+	}
+	if bracketed {
+		return net.ParseIP(host) != nil
+	}
+	if strings.HasPrefix(host, ".") ||
+		strings.Contains(host, "..") {
+		return false
+	}
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || len(trimmed) > 253 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f ||
+			strings.ContainsRune("#/:<>?@[\\]^|%", rune(c)) {
+			return false
+		}
+	}
+	labels := strings.Split(trimmed, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+	}
+	last := labels[len(labels)-1]
+	if endsInNumber(last) {
+		_, ok := parseAton(trimmed)
+		return ok
+	}
+	return true
+}
+
+// endsInNumber reports whether a host's last label is a
+// number spelling (decimal, or 0x-prefixed hex), the
+// WHATWG trigger for IPv4 parsing.
+func endsInNumber(label string) bool {
+	if label == "" {
+		return false
+	}
+	if len(label) >= 2 && (label[:2] == "0x" || label[:2] == "0X") {
+		for _, c := range label[2:] {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+				c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return isAllDigits(label)
 }
 
 // decodeHostEscapes percent-decodes host bytes that
@@ -634,7 +831,8 @@ func decodeHostEscapes(raw string) string {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
-					n >= '0' && n <= '9' || n == '-' || n == '.') {
+					n >= '0' && n <= '9' || n == '-' || n == '.' ||
+					n >= 0x80) {
 				decoded += string(rune(n))
 				j += 2
 				continue
@@ -707,10 +905,14 @@ func classifyEndpoint(ex models.Exchange, template string, page *url.URL,
 // spellings (rendered localhost; *.localhost keeps its
 // own name, as it is a different origin).
 func canonicalHost(host string) string {
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	// At most one trailing root dot folds (wave15:
+	// trimming before and after unescaping folded
+	// "example.test.." onto "example.test").
+	host = strings.ToLower(strings.TrimSpace(host))
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = strings.TrimSuffix(strings.ToLower(decoded), ".")
+		host = strings.ToLower(decoded)
 	}
+	host = strings.TrimSuffix(host, ".")
 	if isLoopbackHost(host) && !strings.HasSuffix(host, ".localhost") {
 		return "localhost"
 	}
@@ -731,10 +933,11 @@ func canonicalHost(host string) string {
 // name that merely resolves to loopback is not loopback
 // here — offline, the name is all the recording proves.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	host = strings.ToLower(strings.TrimSpace(host))
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = strings.TrimSuffix(strings.ToLower(decoded), ".")
+		host = strings.ToLower(decoded)
 	}
+	host = strings.TrimSuffix(host, ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -814,35 +1017,18 @@ func effectivePortOf(scheme, port string) string {
 	return ""
 }
 
-// explicitNonHTML reports whether a captured content
-// type says this body is not an HTML document. The
-// media-type essence decides: a parameter mentioning
-// text/html, or text/htmlx, is not an HTML page.
-func explicitNonHTML(ex models.Exchange) bool {
-	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
-	if !ok {
-		return false
-	}
-	essence, _, _ := strings.Cut(ct, ";")
-	essence = strings.TrimSpace(essence)
-	return essence != "" &&
-		!strings.EqualFold(essence, "text/html")
-}
-
-func isHTML(ex models.Exchange, body string) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
-		essence, _, _ := strings.Cut(ct, ";")
-		if essence = strings.TrimSpace(essence); essence != "" {
-			return strings.EqualFold(essence, "text/html")
-		}
-	}
-	return containsFold(body, "<html") ||
-		containsFold(body, "<!doctype html")
-}
-
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
+	// Browsers treat backslash as a path separator in
+	// special-scheme URLs; the recorded spelling must
+	// template as the route it served (wave15).
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		Replace(strings.ReplaceAll(raw, "\\", "/"))
+	raw = strings.Trim(raw,
+		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
+			"\x1c\x1d\x1e\x1f ")
 	u, err := url.Parse(raw)
 	if err != nil || u.Path == "" {
 		return "/"
@@ -858,11 +1044,7 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
-		}
+		parts = append(parts, displaySegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"

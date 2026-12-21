@@ -37,6 +37,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -54,7 +55,7 @@ const maxBodyScan = 256 * 1024
 // percent suffix are values, not formulas (hardening
 // 2026-12-16: -5e-3 and -1,000 were flagged).
 var numberRe = regexp.MustCompile(
-	`^(?:[0-9][0-9,]*(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?%?$`)
+	`^(?:[0-9][0-9,]*(?:\.[0-9]*)?|\.[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+(?:,[0-9]+)?)(?:[eE][+-]?[0-9]+)?%?$`)
 
 // Entry is one aggregated csvguard signal. Leading holds
 // leading-character classes only — never cell contents.
@@ -106,7 +107,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if leading != "" {
 			g.leading[leading] = true
@@ -125,6 +128,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
+		// Excel's UTF-16 CSV export carries a BOM; decode
+		// it or every formula cell hides behind NULs
+		// (wave 12 AD). UTF-16 without a BOM (strict
+		// alternating-NUL pattern) and a UTF-8 BOM hide
+		// the export from shape recognition the same way
+		// (wave 41 CU).
+		body = decodeUTF16(body)
+		body = strings.TrimPrefix(body, "\ufeff")
 		if !isCSV(ex, page, body) {
 			continue
 		}
@@ -168,12 +179,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // isCSV recognises a CSV response by content type, .csv
 // path, or body shape.
 func isCSV(ex models.Exchange, page *url.URL, body string) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
+	// Duplicate Content-Type records are judged each:
+	// which duplicate a stack reads is stack-dependent
+	// (wave 12 AD).
+	for _, ct := range models.HeaderValues(ex.ResponseHeaders, "Content-Type") {
 		// The media-type essence decides: a parameter
 		// mentioning text/csv, or text/csvx, is not a
 		// CSV export (hardening 2026-12-16).
 		essence, _, _ := strings.Cut(ct, ";")
-		switch strings.ToLower(strings.TrimSpace(essence)) {
+		// BOM/zero-width padding around the essence is
+		// padding, as in contenttypeguard (wave 41 CU).
+		essence = strings.Trim(essence, " \t\r\n\uFEFF\u200B")
+		switch strings.ToLower(essence) {
 		case "text/csv", "application/csv",
 			"text/x-csv", "application/x-csv",
 			"application/vnd.ms-excel",
@@ -182,14 +199,15 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 			return true
 		}
 	}
-	// .csv path spellings: trailing slash and matrix
-	// parameters still name the export (wave 39).
+	// .csv path spellings: trailing slashes and matrix
+	// parameters still name the export (wave 39/12 AD).
 	path := strings.ToLower(page.Path)
-	path = strings.TrimSuffix(path, "/")
+	path = strings.TrimRight(path, "/")
 	if i := strings.Index(path, ";"); i >= 0 {
 		path = path[:i]
 	}
-	if strings.HasSuffix(path, ".csv") {
+	if strings.HasSuffix(path, ".csv") ||
+		strings.HasSuffix(path, ".tsv") {
 		return true
 	}
 	trimmed := strings.TrimSpace(body)
@@ -207,28 +225,47 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 		return false
 	}
 	// Delimiter by header shape: comma, semicolon
-	// (European Excel) or tab (TSV) exports all count
-	// (wave 39).
-	delim := byte(0)
-	for _, cand := range []byte{',', ';', '\t'} {
-		if strings.ContainsRune(lines[0], rune(cand)) {
-			delim = cand
-			break
-		}
-	}
+	// (European Excel), tab (TSV) or pipe exports all
+	// count (wave 39/12 AD); the majority delimiter
+	// outside quotes in the header wins.
+	delim := pickDelimiter(lines[0])
 	if delim == 0 {
 		return false
 	}
-	// Header-ish first line: mostly letters, digits,
-	// underscores, spaces and the delimiter.
+	// Header-ish first line: mostly letters (any script),
+	// digits, underscores, spaces and the delimiter.
+	// Characters inside a quoted header field are exempt:
+	// "last, first";note is a semicolon header carrying a
+	// comma, while an unquoted foreign delimiter
+	// (name;note,extra) still rejects (wave 12 AD).
 	header := lines[0]
 	letters := 0
+	inQuotes := false
 	for _, r := range header {
+		if r == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if inQuotes {
+			if unicode.IsLetter(r) {
+				letters++
+			}
+			continue
+		}
 		switch {
-		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		case unicode.IsLetter(r):
 			letters++
 		case r >= '0' && r <= '9' || r == '_' || r == ' ' ||
-			r == rune(delim) || r == '"' || r == '-' || r == '.':
+			r == rune(delim) || r == '-' || r == '.' ||
+			// Common header punctuation ("price (usd)",
+			// "email (work)") and a formula leader in a
+			// header cell must not blind shape
+			// recognition (wave 41 CU). $/% stay rejected:
+			// a prior FP guard pins "note$field" as prose.
+			r == '(' || r == ')' ||
+			r == '/' || r == ':' || r == '#' || r == '\'' ||
+			r == '[' || r == ']' || r == '=' || r == '+' ||
+			r == '@':
 		default:
 			return false
 		}
@@ -249,16 +286,25 @@ func isCSV(ex models.Exchange, page *url.URL, body string) bool {
 // quoted input; falls back to naive line/comma splitting.
 func csvRows(body string) [][]string {
 	reader := csv.NewReader(strings.NewReader(body))
-	// Semicolon-delimited exports (European Excel) parse
-	// with ';' when the header line carries no comma;
-	// otherwise a formula cell hides inside a comma cell
-	// (hardening 2026-12-16).
-	if first, _, _ := strings.Cut(body, "\n"); strings.Contains(first, ";") &&
-		!strings.Contains(first, ",") {
-		reader.Comma = ';'
-	} else if first, _, _ := strings.Cut(body, "\n"); strings.Contains(first, "\t") &&
-		!strings.Contains(first, ",") && !strings.Contains(first, ";") {
-		reader.Comma = '\t'
+	// Semicolon/tab/pipe-delimited exports parse with
+	// their delimiter — the majority one outside quotes
+	// in the header line, so a quoted comma in a
+	// semicolon header ("last, first";note) cannot flip
+	// the parse and hide a formula cell inside a comma
+	// cell (hardening 2026-12-16, wave 12 AD). Leading
+	// blank lines are skipped: judging the empty first
+	// line defaulted to comma and hid every formula in
+	// a semicolon export (wave 41 CU).
+	first := ""
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) != "" {
+			first = line
+			break
+		}
+	}
+	delim := pickDelimiter(first)
+	if delim != 0 && delim != ',' {
+		reader.Comma = rune(delim)
 	}
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
@@ -267,14 +313,101 @@ func csvRows(body string) [][]string {
 		return rows
 	}
 	rows := [][]string{}
+	sep := ","
+	if delim != 0 {
+		sep = string(delim)
+	}
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
 			continue
 		}
-		rows = append(rows, strings.Split(line, ","))
+		rows = append(rows, strings.Split(line, sep))
 	}
 	return rows
+}
+
+// pickDelimiter returns the majority delimiter outside
+// quotes in a header line (comma wins ties, preserving
+// the historical precedence), or 0 for none.
+func pickDelimiter(line string) byte {
+	counts := map[byte]int{}
+	inQuotes := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			if inQuotes && i+1 < len(line) && line[i+1] == '"' {
+				i++ // doubled quote inside a quoted field
+			} else {
+				inQuotes = !inQuotes
+			}
+		case ',', ';', '\t', '|':
+			if !inQuotes {
+				counts[line[i]]++
+			}
+		}
+	}
+	best, bestCount := byte(0), 0
+	for _, cand := range []byte{',', ';', '\t', '|'} {
+		if counts[cand] > bestCount {
+			best, bestCount = cand, counts[cand]
+		}
+	}
+	return best
+}
+
+// decodeUTF16 decodes a UTF-16LE/BE body (Excel's
+// Unicode CSV export), with a BOM or with the strict
+// alternating-NUL pattern of BOM-less UTF-16 text
+// (wave 41 CU, aligned with contenttypeguard); anything
+// else is returned unchanged.
+func decodeUTF16(body string) string {
+	var littleEndian bool
+	switch {
+	case strings.HasPrefix(body, "\xff\xfe"):
+		littleEndian, body = true, body[2:]
+	case strings.HasPrefix(body, "\xfe\xff"):
+		body = body[2:]
+	case isUTF16NoBOM(body, true):
+		littleEndian = true
+	case isUTF16NoBOM(body, false):
+	default:
+		return body
+	}
+	var b strings.Builder
+	b.Grow(len(body) / 2)
+	for i := 0; i+1 < len(body); i += 2 {
+		var unit uint16
+		if littleEndian {
+			unit = uint16(body[i]) | uint16(body[i+1])<<8
+		} else {
+			unit = uint16(body[i])<<8 | uint16(body[i+1])
+		}
+		if unit >= 0xD800 && unit <= 0xDFFF {
+			continue
+		}
+		b.WriteRune(rune(unit))
+	}
+	return b.String()
+}
+
+// isUTF16NoBOM reports the alternating-NUL pattern of
+// UTF-16 text without a BOM: printable ASCII in one byte
+// lane, NUL in the other, for the first pairs.
+func isUTF16NoBOM(body string, littleEndian bool) bool {
+	if len(body) < 8 {
+		return false
+	}
+	for i := 0; i < 8; i += 2 {
+		lo, hi := body[i], body[i+1]
+		if !littleEndian {
+			lo, hi = hi, lo
+		}
+		if hi != 0 || lo < 0x09 || lo > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // formulaClass reports whether a cell is formula-leading
@@ -300,7 +433,10 @@ func formulaClass(cell string) (string, bool) {
 			continue
 		}
 		switch rest[0] {
-		case ' ':
+		case ' ', '\n', '\v', '\f':
+			// LF/VT/FF in the prefix run are trimmed with
+			// the rest (wave 41 CU: "\r\n=2+5" hid behind
+			// the LF after the CR).
 		case '\t':
 			if prefixClass == "" {
 				prefixClass = "tab"
@@ -332,22 +468,33 @@ func formulaCore(rest string) (string, bool) {
 	case '=':
 		// Spreadsheets accept "= 2+5" (space after the
 		// equals) as a formula too (coverage review
-		// 2026-12-13), and a sign chain behind the equals
-		// ("=+2+5", "=-A1", "=@SUM(A1)", wave 39). A bare
-		// signed number or name ("=+5", "=+alice") is not
+		// 2026-12-13), a sign chain behind the equals
+		// ("=+2+5", "=-A1", "=@SUM(A1)", wave 39; repeated
+		// signs "=--A1", wave 12 AD), and quoted/bracketed
+		// references ("='My Sheet'!A1", `="a"&A1`,
+		// "=[Book1]Sheet1!A1"). A bare signed number or
+		// name ("=+5", "=+alice", "=--alice") is not
 		// flagged, matching the +/- rules below.
 		body := strings.TrimLeft(rest[1:], " \t")
-		if body != "" && (body[0] == '+' || body[0] == '-' ||
-			body[0] == '@') {
-			inner := strings.TrimLeft(body[1:], " \t")
-			if inner != "" && (isAlphaNum(inner[0]) || inner[0] == '(') &&
-				(strings.ContainsAny(inner, "+-*/^&(),") ||
-					isCellRef(inner)) {
+		if body == "" || isParenNumber(body) {
+			return "", false
+		}
+		inner, signs := body, 0
+		for inner != "" && (inner[0] == '+' || inner[0] == '-' ||
+			inner[0] == '@') {
+			signs++
+			inner = strings.TrimLeft(inner[1:], " \t")
+		}
+		if signs > 0 {
+			if inner != "" && formulaOperand(inner) {
 				return "equals", true
 			}
 			return "", false
 		}
-		if body != "" && (isAlphaNum(body[0]) || body[0] == '(') &&
+		if isCellRef(body) || isSheetRef(body) || quotedRef(body) {
+			return "equals", true
+		}
+		if (isAlphaNum(body[0]) || body[0] == '(') &&
 			(strings.ContainsAny(body, "+-*/^&(),") || isLetter(body[0])) {
 			return "equals", true
 		}
@@ -357,15 +504,24 @@ func formulaCore(rest string) (string, bool) {
 		if rest[0] == '-' {
 			class = "minus"
 		}
-		if body == "" || numberRe.MatchString(body) {
+		if body == "" || numberRe.MatchString(body) ||
+			isParenNumber(body) {
 			return "", false
 		}
+		if isCellRef(body) || isSheetRef(body) || quotedRef(body) {
+			return class, true
+		}
 		if (isAlphaNum(body[0]) || body[0] == '(') &&
-			(strings.ContainsAny(body, "+-*/^(),") || isCellRef(body)) {
+			strings.ContainsAny(body, "+-*/^(),") {
 			return class, true
 		}
 	case '@':
 		body := rest[1:]
+		// Implicit intersection: a bare @A1 / @Sheet1!A1
+		// evaluates too (wave 41 CU).
+		if isCellRef(body) || isSheetRef(body) {
+			return "at", true
+		}
 		if body != "" && isLetter(body[0]) &&
 			strings.ContainsAny(body, "(+-*/") {
 			return "at", true
@@ -374,23 +530,139 @@ func formulaCore(rest string) (string, bool) {
 	return "", false
 }
 
-// isCellRef reports whether body is a bare spreadsheet
-// cell reference (A1, AA100): "+A1" and "-B2" evaluate as
-// formulas, while "+alice" is a name (wave 39).
-func isCellRef(body string) bool {
-	i := 0
-	for i < len(body) && isLetter(body[i]) {
-		i++
-	}
-	if i == 0 || i > 3 || i == len(body) {
+// formulaOperand reports whether the operand behind an
+// equals sign chain is formula-shaped: an operator/call
+// expression, a cell/sheet reference, or a quoted
+// reference — not a bare number or name.
+func formulaOperand(inner string) bool {
+	if isParenNumber(inner) {
 		return false
 	}
-	for j := i; j < len(body); j++ {
-		if body[j] < '0' || body[j] > '9' {
+	if isCellRef(inner) || isSheetRef(inner) || quotedRef(inner) {
+		return true
+	}
+	return (isAlphaNum(inner[0]) || inner[0] == '(') &&
+		strings.ContainsAny(inner, "+-*/^&(),")
+}
+
+// isParenNumber reports a parenthesised plain number
+// ("(5)", "(1,000.50)") — an accounting value behind a
+// sign/equals, not a formula (wave 41 CU).
+func isParenNumber(body string) bool {
+	if len(body) < 3 || body[0] != '(' || body[len(body)-1] != ')' {
+		return false
+	}
+	return numberRe.MatchString(strings.TrimSpace(body[1 : len(body)-1]))
+}
+
+// quotedRef reports a quoted sheet reference
+// ('My Sheet'!A1), a string literal continued by an
+// operator ("a"&A1), or a bracketed external reference
+// ([Book1]Sheet1!A1). A bare quoted constant ("a+b",
+// 'a+b') is not a reference (wave 12 AD).
+func quotedRef(body string) bool {
+	if body == "" {
+		return false
+	}
+	if body[0] == '[' {
+		return isSheetRef(body)
+	}
+	if body[0] != '\'' && body[0] != '"' {
+		return false
+	}
+	quote := body[0]
+	for i := 1; i < len(body); i++ {
+		if body[i] != quote {
+			continue
+		}
+		if i+1 < len(body) && body[i+1] == quote {
+			i++ // doubled quote inside the quoted part
+			continue
+		}
+		rest := strings.TrimSpace(body[i+1:])
+		if rest == "" {
+			return false
+		}
+		if quote == '\'' {
+			return len(rest) > 1 && rest[0] == '!' &&
+				(isLetter(rest[1]) || rest[1] == '$')
+		}
+		return strings.ContainsRune("+-*/^&<>=(),", rune(rest[0]))
+	}
+	return false
+}
+
+// isSheetRef reports a sheet-qualified reference
+// (Sheet1!A1, Sheet1!$A$1, [Book1]Sheet1!A1:B2). The
+// part after '!' must be a cell reference/range, so
+// "+hello!world" stays text (wave 12 AD).
+func isSheetRef(body string) bool {
+	i := strings.Index(body, "!")
+	if i <= 0 || !isCellRef(body[i+1:]) {
+		return false
+	}
+	left := body[:i]
+	hasLetter := false
+	for j := 0; j < len(left); j++ {
+		switch {
+		case isLetter(left[j]):
+			hasLetter = true
+		case left[j] >= '0' && left[j] <= '9' ||
+			left[j] == '_' || left[j] == '.' ||
+			left[j] == '[' || left[j] == ']':
+		default:
 			return false
 		}
 	}
-	return true
+	return hasLetter
+}
+
+// isCellRef reports whether body is a bare spreadsheet
+// cell reference or range (A1, AA100, $A$1, A1:B2):
+// "+A1" and "-B2" evaluate as formulas, while "+alice"
+// is a name (wave 39/12 AD).
+func isCellRef(body string) bool {
+	n, ok := scanCellRef(body)
+	if !ok {
+		return false
+	}
+	if n == len(body) {
+		return true
+	}
+	if body[n] != ':' {
+		return false
+	}
+	m, ok := scanCellRef(body[n+1:])
+	return ok && n+1+m == len(body)
+}
+
+// scanCellRef scans [$]letters[$]digits at the start of
+// s, returning bytes consumed.
+func scanCellRef(s string) (int, bool) {
+	i := 0
+	if i < len(s) && s[i] == '$' {
+		i++
+	}
+	letters := 0
+	for i < len(s) && isLetter(s[i]) {
+		i++
+		letters++
+	}
+	if letters == 0 || letters > 3 {
+		return 0, false
+	}
+	if i < len(s) && s[i] == '$' {
+		i++
+	}
+	digits := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+		digits++
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	return i, true
 }
 
 func isLetter(b byte) bool {
@@ -416,6 +688,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = stripControls(seg)
 		if seg == "" {
 			continue
 		}
@@ -477,28 +750,51 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// normalizeLabel strips control characters (detail-line
-// injection) and surrounding padding from an identity
-// label so padding variants aggregate together.
+// normalizeLabel folds identity padding: control and
+// zero-width characters cannot split aggregation or
+// inject detail lines; only the first field is kept
+// (aligned with contenttypeguard, wave 12 AD).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
 // normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it, so padded
+// whitespace and control characters inside it, including
+// Unicode spaces, separators and zero-widths, so padded
 // spellings aggregate and cannot inject detail lines.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || r == 0x85 || r == 0xa0 ||
+			r == 0x1680 || r >= 0x2000 && r <= 0x200d ||
+			r == 0x2028 || r == 0x2029 || r == 0x202f ||
+			r == 0x205f || r == 0x3000 || r == 0xfeff {
 			return -1
 		}
 		return r
 	}, method)
 	return strings.ToUpper(method)
+}
+
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, s)
 }

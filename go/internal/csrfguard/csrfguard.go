@@ -165,6 +165,20 @@ var tokenHeaders = map[string]bool{
 	"x-xsrf":           true,
 	// ASP.NET anti-forgery header spelling (2026-12-19).
 	"requestverificationtoken": true,
+	// Wave7: hyphenated / dunder ASP.NET spellings and the
+	// generic anti-forgery name.
+	"x-request-verification-token": true,
+	"--requestverificationtoken":   true,
+	"x-anti-forgery-token":         true,
+	// Wave35: token spellings without the x- prefix are
+	// still a token defence, not no defence at all.
+	"anti-forgery-token":        true,
+	"antiforgery-token":         true,
+	"x-antiforgery-token":       true,
+	"authenticity-token":        true,
+	"csrf":                      true,
+	"xsrf":                      true,
+	"-requestverificationtoken": true,
 }
 
 // Entry is one CSRF-defence signal for one (method,
@@ -278,6 +292,20 @@ type cookiePosture struct {
 	weakShapes     map[string]bool
 }
 
+// sameSiteValue normalises a recorded SameSite value:
+// case and surrounding space fold, and one matched pair
+// of quotes (a recorder artefact, wave7) is stripped.
+// Doubly-quoted or mismatched-quote spellings stay as
+// they are and judge invalid, as a browser would
+// (wave35).
+func sameSiteValue(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(foldLookalikes(raw)))
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		v = v[1 : len(v)-1]
+	}
+	return v
+}
+
 // Analyze inventories CSRF defences in exchanges.
 func Analyze(exchanges []models.Exchange) []Entry {
 	// Pass 1: session-cookie posture per template, from
@@ -304,7 +332,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					p = &cookiePosture{weakShapes: map[string]bool{}}
 					postures[template] = p
 				}
-				switch strings.ToLower(strings.TrimSpace(foldLookalikes(c.SameSite))) {
+				switch sameSiteValue(c.SameSite) {
 				case "lax", "strict":
 					p.strongSameSite = true
 				case "none":
@@ -392,7 +420,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// flagging them loud floods triage. They count
 		// as a named low-risk surface, not a defence
 		// the server enforced.
-		if len(defences) == 0 && isLowRiskPath(template) {
+		if len(defences) == 0 && isLowRiskPath(template, e.URL) {
 			defences = append(defences, "low-risk-path")
 		}
 		sort.Strings(defences)
@@ -486,9 +514,57 @@ func requestDefences(headers []models.HeaderRecord) []string {
 // as the path separators browsers treat them as in
 // special-scheme URLs: https://host\v1\transfer is the
 // /v1/transfer route, not an unparseable recording
-// (2026-12-19).
+// (2026-12-19). Percent-encoded plain host characters
+// decode first, as browsers do: Go's url.Parse rejects
+// https://api%2eexample.test outright, which used to
+// collapse the template to "/" (wave35).
 func parseURL(rawURL string) (*url.URL, error) {
-	return url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
+	return url.Parse(decodePercentHost(strings.ReplaceAll(rawURL, `\`, "/")))
+}
+
+// decodePercentHost percent-decodes plain host
+// characters in the authority of a raw URL (scheme://
+// or scheme-relative // form).
+func decodePercentHost(raw string) string {
+	start := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		start = i + 3
+	} else if strings.HasPrefix(raw, "//") {
+		start = 2
+	} else {
+		return raw
+	}
+	rest := raw[start:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	// WriteByte, not string(byte): the latter re-encodes
+	// bytes >= 0x80 as runes and mangles a multibyte host
+	// (unicode-dot spellings) even with no % present.
+	var decoded strings.Builder
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded.WriteByte(byte(n))
+				j += 2
+				continue
+			}
+		}
+		decoded.WriteByte(hostport[j])
+	}
+	if decoded.String() == hostport {
+		return raw
+	}
+	return raw[:start] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // templateOf collapses ID-shaped segments of a URL path
@@ -534,16 +610,28 @@ func templateOf(rawURL string) string {
 
 // isCredentialPairSegment reports whether a segment is a
 // credential name=value / name:value pair whose value
-// must not print (user:huntersecret, password=…).
+// must not print (user:huntersecret, password=…). The
+// name judges separator-insensitively, so api_key,
+// access-token and client_secret count too (wave35).
 func isCredentialPairSegment(seg string) bool {
 	i := strings.IndexAny(seg, ":=")
 	if i <= 0 {
 		return false
 	}
-	switch strings.ToLower(seg[:i]) {
+	name := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, strings.ToLower(seg[:i]))
+	switch name {
 	case "user", "username", "password", "passwd", "pwd",
-		"root", "token", "secret", "auth", "session",
-		"api-key", "apikey", "credential", "credentials":
+		"pass", "passphrase", "root", "token", "secret",
+		"auth", "authtoken", "session", "sessionid", "sid",
+		"apikey", "accesstoken", "refreshtoken",
+		"clientsecret", "privatekey", "credential",
+		"credentials", "key", "jwt", "bearer", "cookie",
+		"otp", "pin":
 		return true
 	}
 	return false
@@ -583,8 +671,31 @@ func containsInt(list []int, want int) bool {
 // isLowRiskPath reports whether a template is a logout
 // or telemetry/beacon surface whose CSRF impact is
 // negligible (forced logout is a nuisance, not account
-// takeover; beacons carry no authority).
-func isLowRiskPath(template string) bool {
+// takeover; beacons carry no authority). A dangerous
+// action named in an action/op/operation/do query
+// parameter defeats the reading just as one in the path
+// does: /analytics/events?action=delete-user is not a
+// beacon (wave35).
+func isLowRiskPath(template, rawURL string) bool {
+	if parsed, err := parseURL(rawURL); err == nil {
+		if query, _ := url.ParseQuery(
+			strings.ReplaceAll(parsed.RawQuery, ";", "&")); query != nil {
+			for name, vals := range query {
+				switch strings.ToLower(name) {
+				case "action", "op", "operation", "do":
+				default:
+					continue
+				}
+				for _, v := range vals {
+					for _, tok := range pathTokens(v) {
+						if isDangerousToken(tok) {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
 	segments := []string{}
 	for _, seg := range strings.Split(template, "/") {
 		if seg != "" {
@@ -663,19 +774,27 @@ func pathTokens(seg string) []string {
 
 // isDangerousToken reports whether one path token names
 // a dangerous action, glued spellings included
-// (deleteuser, changepassword). "pay" is exact-only so
-// payday stays a word, not a payment.
+// (deleteuser, changepassword). Short verbs are
+// exact-only so address, sender and banner stay words,
+// not actions (wave35).
 func isDangerousToken(tok string) bool {
 	switch tok {
-	case "transfer", "delete", "withdraw", "payment", "pay",
-		"refund", "password", "admin", "settings", "email":
+	case "pay", "add", "edit", "send", "ban", "block",
+		"unblock", "charge", "assign", "promote", "demote",
+		"disable", "enable", "activate", "deactivate",
+		"cancel", "close", "reject", "suspend", "terminate",
+		"lock", "unlock", "unlink", "change", "modify":
 		return true
 	}
 	for _, word := range []string{
 		"transfer", "delete", "withdraw", "payment",
 		"refund", "password", "admin", "settings", "email",
+		"remove", "create", "update", "grant", "revoke",
+		"checkout", "purchase", "reset", "invite", "upload",
+		"destroy", "approve",
 	} {
-		if strings.HasPrefix(tok, word) || strings.HasSuffix(tok, word) {
+		if tok == word || strings.HasPrefix(tok, word) ||
+			strings.HasSuffix(tok, word) {
 			return true
 		}
 	}
@@ -695,11 +814,20 @@ func isInfraHeader(name string) bool {
 		"x-original-host", "x-client-ip", "x-cluster-client-ip",
 		"x-request-id", "x-correlation-id",
 		"x-cloud-trace-context",
-		"x-http-method-override", "x-method-override":
+		"x-http-method-override", "x-method-override",
+		// Wave35: CDN/cache and browser-added headers.
+		"x-cache", "x-served-by", "x-client-data",
+		"x-request-start", "x-queue-start":
 		return true
 	}
 	for _, prefix := range []string{
 		"x-forwarded-", "x-envoy-", "x-b3-", "x-datadog-", "x-amzn-",
+		// Wave7: CDN/cloud proxies add these to the origin
+		// request on any request, forged or not.
+		"x-amz-", "x-azure-", "x-fd-", "x-goog-", "x-ms-",
+		// Wave35: more CDN/hosting proxies, same reasoning.
+		"x-vercel-", "x-netlify-", "x-akamai-", "x-fastly-",
+		"x-railway-", "x-cache-",
 	} {
 		if strings.HasPrefix(name, prefix) {
 			return true
@@ -709,12 +837,14 @@ func isInfraHeader(name string) bool {
 }
 
 // hostOf is the origin key for posture and aggregation:
-// hostname lower-cased with one trailing dot dropped and
-// a default port (https :443, http :80, leading zeros
-// included) folded away, so spellings of one origin group
-// together — while a non-default port stays a different
-// origin whose cookie posture must not leak across
-// (wave 40).
+// scheme plus hostname lower-cased with trailing dots
+// dropped and a default port (https :443, http :80,
+// leading zeros included) folded away, so spellings of
+// one origin group together — while a different scheme
+// or a non-default port stays a different origin whose
+// cookie posture must not leak across (wave 40; scheme
+// added wave35, so http posture no longer defends the
+// https endpoint).
 func hostOf(rawURL string) string {
 	parsed, err := parseURL(rawURL)
 	if err != nil {
@@ -722,10 +852,18 @@ func hostOf(rawURL string) string {
 	}
 	host := strings.TrimRight(strings.ToLower(foldLookalikes(parsed.Hostname())), ".")
 	// IP literals canonicalise (expanded IPv6, IPv4-mapped
-	// forms) and every loopback spelling is one origin,
-	// so posture recorded on [::1] governs localhost and
-	// 127.0.0.1 alike (2026-12-19).
+	// forms, and the inet_aton spellings browsers accept:
+	// 127.1, 0x7f.0.0.1, 0177.0.0.1, 2130706433) and every
+	// loopback spelling is one origin, so posture recorded
+	// on [::1] governs localhost and 127.0.0.1 alike
+	// (2026-12-19; inet_aton forms wave35).
 	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	} else if ip, ok := parseBrowserIPv4(host); ok {
 		if ip.IsLoopback() {
 			host = "localhost"
 		} else {
@@ -749,7 +887,59 @@ func hostOf(rawURL string) string {
 	if port != "" {
 		host += "|" + port
 	}
-	return host
+	return strings.ToLower(parsed.Scheme) + "|" + host
+}
+
+// parseBrowserIPv4 parses the inet_aton IPv4 spellings
+// browsers accept in a host (1-4 parts, decimal, octal
+// with a leading zero, or hex with 0x; the last part
+// fills the remaining bytes). Ordinary hostnames and
+// out-of-range parts do not parse.
+func parseBrowserIPv4(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		base := 10
+		digits := part
+		switch {
+		case strings.HasPrefix(part, "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base = 8
+		}
+		if digits == "" {
+			return nil, false
+		}
+		v, err := strconv.ParseUint(digits, base, 32)
+		if err != nil {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	for _, v := range vals[:len(vals)-1] {
+		if v > 255 {
+			return nil, false
+		}
+	}
+	last := vals[len(vals)-1]
+	if last >= uint64(1)<<(8*(5-len(vals))) {
+		return nil, false
+	}
+	ip := make(net.IP, 4)
+	for i, v := range vals[:len(vals)-1] {
+		ip[i] = byte(v)
+	}
+	for i := 3; i >= len(vals)-1; i-- {
+		ip[i] = byte(last)
+		last >>= 8
+	}
+	return ip, true
 }
 
 func hostTemplateKey(rawURL string) string {
@@ -832,6 +1022,9 @@ func validHeaderName(name string) bool {
 // records, the value never prints — and long labels cap
 // at 128 runes with a hash suffix (2026-12-19).
 func cleanIdentity(label string) string {
+	// Commas/semicolons would let one label forge a
+	// multi-identity list in Detail (wave35).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	cleaned := strings.Join(strings.Fields(foldLookalikes(label)), " ")
 	if cleaned == "" {
 		return ""

@@ -16,9 +16,11 @@
 //
 //   - Masking is by NAME for bookkeeping/session/secret fields
 //     (the same volatile-key rule ownership's core projection
-//     uses, plus sessionvalues' session-field names and a
-//     conservative secret-field list: password, api_key,
-//     access_token, authorization, …) and by SHAPE for string
+//     uses, plus sessionvalues' session-field names, known
+//     session-cookie names — session, sid, PHPSESSID,
+//     connect.sid — and a conservative secret-field list:
+//     password, api_key, access_token, authorization, …) and
+//     by SHAPE for string
 //     values (ISO-8601 timestamps, JWTs, epoch strings, long hex
 //     tokens) — but shape masking never applies under an
 //     ID-shaped key: object identifiers are the signal this tool
@@ -42,7 +44,17 @@
 //     "view-count" is a counter. Lookalikes stay content:
 //     "account", "discount" and "format" are not counters or
 //     timestamps, "secret_question" and "token_type" are not
-//     secrets.
+//     secrets. Metadata about a secret (csrf_token_type,
+//     nonce_length, token_issuer, cookie_domain) is content,
+//     and identifier/integrity fields (account_number,
+//     file_hash, etag) keep their shape signal: an epoch-shaped
+//     account number or a hex file hash is not a rotating
+//     timestamp/token just because of its shape. Secrets
+//     embedded in prose are masked in place, including
+//     Authorization schemes beyond Bearer/Basic, Digest
+//     response hashes, session cookie pairs in any position,
+//     token-only URL userinfo, signed-URL parameters and HTML
+//     meta/hidden-input CSRF values.
 //   - Masking erases a rotating VALUE, never a state: null,
 //     bool and empty-string values under a volatile/session/
 //     secret key are preserved, so {"deleted_at":null} never
@@ -81,6 +93,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -132,14 +145,58 @@ type Result struct {
 var (
 	isoTimeRe = regexp.MustCompile(
 		`^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?$`)
-	longHexRe   = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
-	epochRe     = regexp.MustCompile(`^\d{10}$|^\d{13}$`)
-	camelAcro   = regexp.MustCompile(`([A-Z]+)([A-Z][a-z])`)
-	camelSplit  = regexp.MustCompile(`([a-z0-9])([A-Z])`)
-	canaryRe    = regexp.MustCompile(`b0la-canary-[0-9a-fA-F]{32,}`)
-	bearerRe    = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
-	userinfoRe  = regexp.MustCompile(`://[^\s/@:]+:[^\s/@]+@`)
-	secretKeyRe = regexp.MustCompile(`(?i)(["']?(?:passwords?|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|authorization|set[_-]?cookie|cookies?|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|tokens?|secrets?)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
+	longHexRe  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+	epochRe    = regexp.MustCompile(`^\d{10}$|^\d{13}$|^\d{16}$|^\d{19}$|^\d{10}\.\d{1,9}$`)
+	camelAcro  = regexp.MustCompile(`([A-Z]+)([A-Z][a-z])`)
+	camelSplit = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+	canaryRe   = regexp.MustCompile(`b0la-canary-[0-9a-fA-F]{32,}`)
+	bearerRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s,;&}\]<"']+`)
+	// Userinfo runs to the LAST @ before the path: a
+	// password may itself contain @, and masking only to
+	// the first @ leaked the tail. The relative form
+	// covers protocol-relative //user:pass@host URLs.
+	userinfoRe    = regexp.MustCompile(`://[^\s/]*@`)
+	userinfoRelRe = regexp.MustCompile(`(^|[\s"'(=\[])//[^\s/]*@`)
+	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|mfa[_-]?code|verification[_-]?code|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|authorization|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
+
+	// Authorization schemes beyond Bearer/Basic (Token, ApiKey,
+	// Digest, Hawk, AWS SigV4): mask scheme + first credential
+	// token; Digest's response hash and SigV4's Signature= are
+	// masked by digestResponseRe / secretKeyRe respectively.
+	authHeaderRe = regexp.MustCompile(
+		`(?i)\b(authorization\s*[:=]\s*(?:bearer|basic|token|apikey|api-key|digest|hawk|aws4-hmac-sha256))\s+[^\s,;&}\]<]+`)
+	digestResponseRe = regexp.MustCompile(
+		`(?i)(\bresponse\s*=\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
+	hawkMacRe = regexp.MustCompile(
+		`(?i)(\bmac\s*=\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
+	// Signed-URL / token-claim epoch parameters.
+	epochParamRe = regexp.MustCompile(
+		`(?i)(\b(?:expires|expiry|exp|iat|nbf)\s*=\s*)\d{10}(?:\d{3})?\b`)
+	isoParamRe = regexp.MustCompile(
+		`(?i)(\b(?:expires|expiry)\s*=\s*)(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?)`)
+	// A bare Cookie/Set-Cookie value (no name= pair) is session
+	// material; named pairs are masked by name via secretKeyRe
+	// so a theme pair next to a session pair stays content. A
+	// quoted cookie value (JSON-in-string) is masked whole.
+	cookieBareRe   = regexp.MustCompile(`(?i)(\b(?:set-)?cookie\s*:\s*)([^\s;=]+)($|[;\s])`)
+	cookieQuotedRe = regexp.MustCompile(
+		`(?i)(["']?(?:set[_-]?)?cookies?["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
+	// HTML meta/hidden-input secret values: the field name is in
+	// a name= attribute and the rotating value in a sibling
+	// value=/content= attribute, in either order. The open-ended
+	// form covers a value split by a canary marker (the segment
+	// before the marker has no closing quote) and truncated tags.
+	htmlNameValueRe = regexp.MustCompile(
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
+	htmlValueNameRe = regexp.MustCompile(
+		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^"']*["'])`)
+	htmlNameValueUnquotedRe = regexp.MustCompile(
+		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
+	htmlNameValueOpenRe = regexp.MustCompile(
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
+	// HTTP-date (RFC 1123), the Date-header timestamp spelling.
+	rfc1123Re     = regexp.MustCompile(`^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} [A-Z]{2,5}$`)
+	textRFC1123Re = regexp.MustCompile(`[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} [A-Z]{2,5}`)
 
 	// Text-level shapes, for non-JSON bodies: the same classes,
 	// found inside prose/HTML instead of as whole scalars. Epoch
@@ -152,7 +209,7 @@ var (
 	textISOTimeRe = regexp.MustCompile(
 		`\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}(:?\d{2})?)?`)
 	textJWTRe = regexp.MustCompile(
-		`eyJ[A-Za-z0-9_-]+={0,2}(?:\.[A-Za-z0-9_-]*={0,2}){2,}`)
+		`eyJ[A-Za-z0-9_+/=-]+(?:\.[A-Za-z0-9_+/=-]*){2,}`)
 	textHexRe = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
 )
 
@@ -249,11 +306,74 @@ func isIDSnake(snake string) bool {
 
 func isIDKey(key string) bool { return isIDSnake(snakeKey(key)) }
 
-// isSessionIDSnake: session_id names a credential, not a mere
-// identifier, so it is masked as a secret despite the _id
-// suffix. token_id / api_key_id stay identifiers.
-func isSessionIDSnake(snake string) bool {
-	return strings.HasSuffix(compactKey(snake), "sessionid")
+// isSessionCredentialSnake: session_id and the known
+// session-cookie names (session, sid, PHPSESSID, connect.sid,
+// laravel_session, session_value, …) name a credential, not a
+// mere identifier, so they are masked as a secret despite any
+// _id suffix. token_id / api_key_id stay identifiers.
+func isSessionCredentialSnake(snake string) bool {
+	compact := compactKey(snake)
+	if strings.HasSuffix(compact, "sessionid") ||
+		compact == "phpsessid" || compact == "connectsid" {
+		return true
+	}
+	switch snake {
+	case "session", "sid", "session_value", "session_id_value":
+		return true
+	}
+	return strings.HasSuffix(snake, "_session") ||
+		strings.HasSuffix(snake, "_sid") ||
+		strings.HasSuffix(snake, "_session_value") ||
+		strings.HasSuffix(snake, "_session_id_value")
+}
+
+// isMetadataSnake reports whether the last segment describes a
+// secret/session field rather than carrying its value:
+// token_type, csrf_mode, nonce_length, cookie_domain and
+// friends are content.
+func isMetadataSnake(snake string) bool {
+	segments := strings.Split(snake, "_")
+	switch segments[len(segments)-1] {
+	case "type", "count", "hint", "policy", "length", "required",
+		"question", "enabled", "format", "pattern", "expires",
+		"expiry", "id", "uuid", "status", "state", "owner",
+		"issuer", "domain", "path", "scheme", "mode", "name",
+		"algorithm", "alg", "version", "samesite", "secure",
+		"httponly", "provider", "source":
+		return true
+	}
+	return false
+}
+
+// isContentShapeSnake reports whether a field name marks an
+// identifier/integrity value whose shape is signal, not
+// rotation: an epoch-shaped account_number and a hex file_hash
+// must stay different. Embedded secrets inside such a value are
+// still masked; only whole-value shape masking is suppressed.
+func isContentShapeSnake(snake string) bool {
+	// checksum_value / reference_code carry the same
+	// identifier/integrity value as checksum / reference.
+	for _, trim := range []string{"_value", "_code", "_val"} {
+		if strings.HasSuffix(snake, trim) {
+			return isContentShapeSnake(strings.TrimSuffix(snake, trim))
+		}
+	}
+	switch snake {
+	case "phone", "etag", "checksum", "hash", "digest",
+		"fingerprint", "reference", "serial", "account",
+		"username", "email":
+		return true
+	}
+	for _, suffix := range []string{
+		"_number", "_hash", "_checksum", "_digest",
+		"_fingerprint", "_reference", "_serial", "_etag",
+		"_username", "_email", "_phone", "_account",
+	} {
+		if strings.HasSuffix(snake, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // isSecretSnake reports whether a field name marks a secret
@@ -261,38 +381,51 @@ func isSessionIDSnake(snake string) bool {
 // token_type, password_hint and secretary are not secrets.
 func isSecretSnake(snake string) bool {
 	segments := strings.Split(snake, "_")
-	// Adjacent-segment pairs first (secret_key must win over
-	// the metadata-suffix rule below).
+	// Metadata suffixes describe a secret, they are not one —
+	// checked first so api_key_name / token_issuer stay content
+	// (secret_key itself ends in "key", never a metadata word).
+	if isMetadataSnake(snake) {
+		return false
+	}
 	for i := 0; i+1 < len(segments); i++ {
 		switch segments[i] + "_" + segments[i+1] {
 		case "api_key", "private_key", "secret_key", "access_key",
 			"signing_key", "encryption_key", "master_key",
-			"session_key", "auth_key", "mfa_code",
-			"verification_code":
+			"session_key", "auth_key", "ssh_key", "account_key",
+			"client_key", "api_keys", "private_keys", "secret_keys",
+			"access_keys", "signing_keys", "encryption_keys",
+			"session_keys", "auth_keys", "ssh_keys", "account_keys",
+			"client_keys", "mfa_code", "verification_code",
+			"pass_word", "auth_code",
+			"login_code", "security_code", "verify_code",
+			"card_number":
 			return true
 		}
 	}
-	switch compactKey(snake) {
-	case "apikey", "accesstoken", "refreshtoken", "authtoken",
-		"idtoken", "privatekey", "secretkey", "clientsecret",
-		"sessiontoken":
+	if strings.HasSuffix(compactKey(snake), "onetimecode") {
 		return true
 	}
-	// Metadata suffixes describe a secret, they are not one.
-	switch segments[len(segments)-1] {
-	case "type", "count", "hint", "policy", "length", "required",
-		"question", "enabled", "format", "pattern", "expires",
-		"expiry", "id", "uuid":
-		return false
+	switch compactKey(snake) {
+	case "apikey", "apikeys", "accesstoken", "refreshtoken", "authtoken",
+		"idtoken", "privatekey", "secretkey", "clientsecret",
+		"sessiontoken", "password", "passphrase", "onetimecode",
+		"authcode", "securitycode", "cardnumber":
+		return true
 	}
 	for _, seg := range segments {
 		switch seg {
 		case "password", "passwords", "passwd", "passphrase",
 			"pwd", "secret", "secrets", "authorization",
 			"cookie", "cookies", "credential", "credentials",
-			"token", "tokens", "bearer", "jwt", "otp", "totp":
+			"token", "tokens", "bearer", "jwt", "otp", "totp",
+			"cvv", "cvc", "signature":
 			return true
 		}
+	}
+	if snake == "remember_me" ||
+		strings.HasSuffix(snake, "_remember_me") ||
+		compactKey(snake) == "rememberme" {
+		return true
 	}
 	return snake == "auth"
 }
@@ -398,6 +531,30 @@ func validISOTime(s string) bool {
 			return false
 		}
 	}
+	// A UTC offset must be a real offset too: "+99:99"
+	// is a lookalike, not a timestamp (wave 14). The
+	// bound is generous (real zones stay within ±14h);
+	// it only rejects impossible spellings.
+	for i := 16; i < len(s); i++ {
+		if s[i] != '+' && s[i] != '-' {
+			continue
+		}
+		off := strings.Replace(s[i+1:], ":", "", 1)
+		if len(off) != 2 && len(off) != 4 {
+			return false
+		}
+		hours, err := strconv.Atoi(off[:2])
+		if err != nil || hours > 23 {
+			return false
+		}
+		if len(off) == 4 {
+			minutes, err := strconv.Atoi(off[2:])
+			if err != nil || minutes > 59 {
+				return false
+			}
+		}
+		break
+	}
 	return true
 }
 
@@ -408,32 +565,66 @@ func validISOTime(s string) bool {
 // prose) are masked in place; embedded UUID/hex/ISO shapes are
 // not — in structured bodies those are signal.
 func maskString(s string, idKey bool) string {
-	if idKey {
-		return s
+	return maskStringCtx(s, normCtx{id: idKey})
+}
+
+func maskStringCtx(s string, ctx normCtx) string {
+	if ctx.id {
+		// The identifier itself is signal and stays
+		// verbatim — including a JWT-shaped ID — but a
+		// secret explicitly embedded in it
+		// ("password=…", a Bearer credential, URL
+		// userinfo) is still masked so it cannot leak
+		// into a diff excerpt (wave 14).
+		if looksLikeJWT(strings.TrimSpace(s)) {
+			return s
+		}
+		return maskEmbeddedSecretsKeepJWT(s)
 	}
-	trimmed := strings.TrimSpace(s)
-	switch {
-	case looksLikeJWT(trimmed):
-		return MaskJWT
-	case isoTimeRe.MatchString(trimmed) && validISOTime(trimmed):
-		return MaskTime
-	case epochRe.MatchString(trimmed) && plausibleEpoch(trimmed):
-		return MaskEpoch
-	case longHexRe.MatchString(trimmed):
-		return MaskHex
+	if !ctx.noShape {
+		trimmed := strings.TrimSpace(s)
+		switch {
+		case looksLikeJWT(trimmed):
+			return MaskJWT
+		case isoTimeRe.MatchString(trimmed) && validISOTime(trimmed):
+			return MaskTime
+		case rfc1123Re.MatchString(trimmed) && validRFC1123(trimmed):
+			return MaskTime
+		case epochRe.MatchString(trimmed) && plausibleEpoch(trimmed):
+			return MaskEpoch
+		case longHexRe.MatchString(trimmed):
+			return MaskHex
+		}
 	}
 	return maskEmbeddedSecrets(s)
 }
 
+// validRFC1123 range-checks an HTTP-date-shaped string so a
+// lookalike ("Sat, 99 Dec 2026 25:00:00 GMT") stays content.
+func validRFC1123(s string) bool {
+	_, err := time.Parse(time.RFC1123, s)
+	return err == nil
+}
+
 // plausibleEpoch keeps the epoch mask honest: the digits must
-// name a time between 2001 and 2100 (seconds or milliseconds).
+// name a time between 2001 and 2100 (seconds, milliseconds,
+// microseconds, nanoseconds, or fractional seconds).
 func plausibleEpoch(s string) bool {
-	n, err := strconv.ParseInt(s, 10, 64)
+	intPart := s
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart = s[:i]
+	}
+	n, err := strconv.ParseInt(intPart, 10, 64)
 	if err != nil {
 		return false
 	}
-	if len(s) == 13 {
+	switch len(intPart) {
+	case 13:
 		n /= 1000
+	case 16:
+		n /= 1000000
+	case 19:
+		n /= 1000000000
 	}
 	return n >= 978307200 && n <= 4102444800
 }
@@ -460,21 +651,80 @@ func mapCanarySegments(s string, fn func(string) string) string {
 }
 
 // maskEmbeddedSegment masks secret material embedded in prose:
-// JWTs, Bearer/Basic credentials, URL userinfo passwords and
-// secret-named assignments (password=…, "api_key": "…").
+// HTML meta/hidden-input values, Authorization schemes, JWTs,
+// Bearer/Basic credentials, URL userinfo, signed-URL epoch
+// parameters, HTTP-dates and secret-named assignments
+// (password=…, "api_key": "…"). keepJWT leaves a bare JWT
+// shape alone (an identifier under an ID key); explicit
+// credentials around one are still masked.
 func maskEmbeddedSegment(s string) string {
-	out := textJWTRe.ReplaceAllString(s, MaskJWT)
+	return maskEmbeddedSegmentKeep(s, false)
+}
+
+func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
+	out := htmlNameValueRe.ReplaceAllStringFunc(s, func(match string) string {
+		groups := htmlNameValueRe.FindStringSubmatch(match)
+		if groups == nil || groups[2] != groups[4] {
+			return match
+		}
+		return groups[1] + groups[2] + MaskSecret + groups[4]
+	})
+	out = htmlValueNameRe.ReplaceAllStringFunc(out, func(match string) string {
+		groups := htmlValueNameRe.FindStringSubmatch(match)
+		if groups == nil || groups[2] != groups[4] {
+			return match
+		}
+		return groups[1] + groups[2] + MaskSecret + groups[4] + groups[5]
+	})
+	out = htmlNameValueUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	out = htmlNameValueOpenRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	out = authHeaderRe.ReplaceAllString(out, "$1 "+MaskSecret)
+	if strings.Contains(strings.ToLower(out), "digest") {
+		out = digestResponseRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	}
+	if strings.Contains(strings.ToLower(out), "hawk") {
+		out = hawkMacRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	}
+	if !keepJWT {
+		out = textJWTRe.ReplaceAllString(out, MaskJWT)
+	}
 	out = bearerRe.ReplaceAllString(out, "$1 "+MaskSecret)
 	out = userinfoRe.ReplaceAllString(out, "://"+MaskSecret+"@")
+	out = userinfoRelRe.ReplaceAllString(out, "${1}//"+MaskSecret+"@")
+	out = epochParamRe.ReplaceAllString(out, "${1}"+MaskEpoch)
+	out = isoParamRe.ReplaceAllStringFunc(out, func(match string) string {
+		groups := isoParamRe.FindStringSubmatch(match)
+		if groups == nil || !validISOTime(groups[2]) {
+			return match
+		}
+		return groups[1] + MaskTime
+	})
+	out = textRFC1123Re.ReplaceAllStringFunc(out, func(match string) string {
+		if validRFC1123(match) {
+			return MaskTime
+		}
+		return match
+	})
+	out = cookieQuotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	out = cookieBareRe.ReplaceAllString(out, "${1}"+MaskSecret+"${3}")
 	out = secretKeyRe.ReplaceAllStringFunc(out, func(match string) string {
 		groups := secretKeyRe.FindStringSubmatch(match)
 		if groups == nil {
 			return match
 		}
 		value := strings.Trim(groups[2], `"'`)
-		if value == MaskSecret || strings.EqualFold(value, "bearer") ||
-			strings.EqualFold(value, "basic") {
-			return match // already masked / scheme word, not a value
+		if value == MaskSecret {
+			return match // already masked, not a value
+		}
+		// Scheme words after Authorization: are not values;
+		// the credential after them is masked above.
+		for _, scheme := range []string{
+			"bearer", "basic", "token", "apikey", "api-key",
+			"digest", "hawk", "aws4-hmac-sha256",
+		} {
+			if strings.EqualFold(value, scheme) {
+				return match
+			}
 		}
 		return groups[1] + MaskSecret
 	})
@@ -489,6 +739,18 @@ func maskEmbeddedSecrets(s string) string {
 		return s
 	}
 	return mapCanarySegments(s, maskEmbeddedSegment)
+}
+
+// maskEmbeddedSecretsKeepJWT is maskEmbeddedSecrets for ID
+// values: explicit embedded secrets mask, a JWT shape does
+// not (it is the identifier).
+func maskEmbeddedSecretsKeepJWT(s string) string {
+	if !strings.ContainsAny(s, "=:") && !bearerRe.MatchString(s) {
+		return s
+	}
+	return mapCanarySegments(s, func(segment string) string {
+		return maskEmbeddedSegmentKeep(segment, true)
+	})
 }
 
 // normalizeText masks the recognisable shapes inside a non-JSON
@@ -516,14 +778,28 @@ func normalizeText(body string) string {
 // while distinct keys stay distinct. Literal keys that merely
 // look like a placeholder are escaped so the renaming cannot
 // merge two different keys.
-func maskedKeyName(key string) string {
+// secretShapedKey reports whether an object key itself carries
+// secret material: a long hex/JWT value, an embedded JWT, a
+// secret assignment, an Authorization/Bearer credential, URL
+// userinfo or an HTML secret field. A bare field name
+// ("password", "token_type") is not secret-shaped.
+func secretShapedKey(key string) bool {
 	trimmed := strings.TrimSpace(key)
-	if (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
+	return (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
 		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) ||
+		textJWTRe.MatchString(key) ||
 		(strings.ContainsAny(key, "=:") && secretKeyRe.MatchString(key)) ||
-		bearerRe.MatchString(key) {
-		sum := sha256.Sum256([]byte(key))
-		return "<masked-key:" + hex.EncodeToString(sum[:8]) + ">"
+		bearerRe.MatchString(key) ||
+		authHeaderRe.MatchString(key) ||
+		userinfoRe.MatchString(key) ||
+		userinfoRelRe.MatchString(key) ||
+		htmlNameValueRe.MatchString(key) ||
+		htmlValueNameRe.MatchString(key)
+}
+
+func maskedKeyName(key string) string {
+	if secretShapedKey(key) {
+		return hashKeyName(key)
 	}
 	if strings.HasPrefix(key, "<masked-key:") {
 		return "<masked-key:literal:" + key + ">"
@@ -531,12 +807,48 @@ func maskedKeyName(key string) string {
 	return key
 }
 
+func hashKeyName(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return "<masked-key:" + hex.EncodeToString(sum[:8]) + ">"
+}
+
+// maskedKeyNameCtx additionally masks a key inside a
+// session/secret container when the key itself carries
+// identity/secret material (a credentials map keyed by
+// email, a token-shaped key): short labels (prod, dev,
+// role) stay, so structure is preserved, and a canary
+// marker key stays verbatim as proof material.
+func maskedKeyNameCtx(key string, ctx normCtx) string {
+	if ctx.mask != "" && !canaryRe.MatchString(key) &&
+		(strings.Contains(key, "@") || tokenShapedKey(key)) {
+		return hashKeyName(key)
+	}
+	return maskedKeyName(key)
+}
+
+func tokenShapedKey(key string) bool {
+	if len(key) < 32 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '-' || c == '_' ||
+			c == '+' || c == '/' || c == '=') {
+			return false
+		}
+	}
+	return true
+}
+
 // normCtx is the masking context inherited through containers:
-// id preserves scalar leaves verbatim, mask replaces them with
-// the given placeholder.
+// id preserves scalar leaves verbatim, noShape suppresses only
+// whole-value shape masking (embedded secrets still mask), and
+// mask replaces scalar leaves with the given placeholder.
 type normCtx struct {
-	id   bool
-	mask string
+	id      bool
+	noShape bool
+	mask    string
 }
 
 // maxNormalizeDepth aligns with jsonx's parse cap, so a
@@ -562,7 +874,7 @@ func normalize(value any, ctx normCtx, depth int) any {
 		out := &jsonx.Object{Values: make(map[string]any, len(v.Keys))}
 		seen := make(map[string]bool, len(v.Keys))
 		for _, key := range v.Keys {
-			outKey := maskedKeyName(key)
+			outKey := maskedKeyNameCtx(key, ctx)
 			if seen[outKey] {
 				continue // duplicate Keys: last value wins, once
 			}
@@ -582,7 +894,7 @@ func normalize(value any, ctx normCtx, depth int) any {
 		sort.Strings(keys)
 		out := &jsonx.Object{Values: make(map[string]any, len(v))}
 		for _, key := range keys {
-			outKey := maskedKeyName(key)
+			outKey := maskedKeyNameCtx(key, ctx)
 			out.Keys = append(out.Keys, outKey)
 			out.Values[outKey] = normalizeField(key, v[key], ctx, depth)
 		}
@@ -594,13 +906,13 @@ func normalize(value any, ctx normCtx, depth int) any {
 		}
 		return out
 	case string:
-		if v == "" {
-			return v // empty is a state, not a rotating value
+		if strings.TrimSpace(v) == "" {
+			return v // empty/blank is a state, not a rotating value
 		}
 		if ctx.mask != "" {
 			return maskedScalar(v, ctx.mask)
 		}
-		return maskString(v, ctx.id)
+		return maskStringCtx(v, ctx)
 	case json.Number:
 		if ctx.mask != "" {
 			return ctx.mask
@@ -628,29 +940,46 @@ func maskedScalar(s, placeholder string) string {
 }
 
 // normalizeField classifies one object field and normalises its
-// value. Precedence: session_id (credential) > ID-shaped
-// (signal) > volatile > session > secret > inherited context.
+// value. Precedence: session credential > ID-shaped (signal) >
+// volatile > session > secret > content-shape > inherited
+// context. Session/secret metadata (csrf_token_type,
+// nonce_length) is content, not a rotating value.
 func normalizeField(key string, child any, ctx normCtx, depth int) any {
 	snake := snakeKey(key)
 	switch {
-	case isSessionIDSnake(snake):
+	case isSessionCredentialSnake(snake):
 		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
 	case isIDSnake(snake):
+		if ctx.mask != "" {
+			// An inherited session/secret mask wins: an
+			// id-shaped field inside credentials is part
+			// of the secret, not signal to preserve.
+			return normalize(child, ctx, depth+1)
+		}
 		return normalize(child, normCtx{id: true}, depth+1)
 	case isVolatileSnake(snake):
 		if isMaskableScalar(child) {
-			if s, ok := child.(string); ok {
-				return maskedScalar(s, MaskVolatile)
+			placeholder := MaskVolatile
+			if ctx.mask != "" {
+				placeholder = ctx.mask
 			}
-			return MaskVolatile
+			if s, ok := child.(string); ok {
+				return maskedScalar(s, placeholder)
+			}
+			return placeholder
 		}
 		// Container/null/bool/empty: structure and state are
 		// content; recurse with the inherited context.
 		return normalize(child, ctx, depth+1)
-	case sessionvalues.IsSessionField(key):
+	case sessionvalues.IsSessionField(key) && !isMetadataSnake(snake):
 		return normalize(child, normCtx{mask: MaskSession}, depth+1)
 	case isSecretSnake(snake):
 		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
+	case isContentShapeSnake(snake):
+		if ctx.mask != "" {
+			return normalize(child, ctx, depth+1)
+		}
+		return normalize(child, normCtx{noShape: true}, depth+1)
 	default:
 		return normalize(child, ctx, depth+1)
 	}
@@ -661,7 +990,7 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 func isMaskableScalar(value any) bool {
 	switch v := value.(type) {
 	case string:
-		return v != ""
+		return strings.TrimSpace(v) != ""
 	case json.Number, float64, float32, int, int8, int16,
 		int32, int64, uint, uint8, uint16, uint32, uint64:
 		return true
@@ -935,9 +1264,7 @@ func escapeKey(key string) string {
 	if key == "" {
 		return `""`
 	}
-	trimmed := strings.TrimSpace(key)
-	if (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
-		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) {
+	if secretShapedKey(key) {
 		return "<masked-key>"
 	}
 	var out strings.Builder

@@ -54,6 +54,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictHTTPTarget        = "importmapguard_http_target"
 	VerdictOpaqueTarget      = "importmapguard_opaque_target"
@@ -297,7 +302,7 @@ var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 // removed everywhere.
 func cleanURLReference(raw string) string {
 	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	return strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	return wsStripReplacer.Replace(raw)
 }
 
 // normalizeAuthority rewrites a special-scheme or

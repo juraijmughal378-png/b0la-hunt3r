@@ -33,6 +33,7 @@ var rawTextElements = map[string]bool{
 func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
+	foreignDepth := 0 // inside svg/math: titles are tooltips
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -40,11 +41,11 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
-			i += 4 + end + 3
+			i = end
 			continue
 		}
 		k := i + 1
@@ -71,12 +72,19 @@ func scanTags(body string, fn func(htmlTag)) {
 		if end < 0 {
 			return // unterminated tag
 		}
+		selfClosing := end >= 2 && body[end-2] == '/'
 		i = end
 		if closing {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if (name == "svg" || name == "math") && foreignDepth > 0 {
+				foreignDepth--
+			}
 			continue
+		}
+		if (name == "svg" || name == "math") && !selfClosing {
+			foreignDepth++
 		}
 		if name == "plaintext" {
 			return
@@ -97,21 +105,45 @@ func scanTags(body string, fn func(htmlTag)) {
 				}
 			}
 		}
-		if templateDepth == 0 && (name == "a" || name == "h1") {
+		if templateDepth == 0 && foreignDepth == 0 &&
+			(name == "a" || name == "h1" || name == "h2") {
 			// Capture inner markup so callers can read the
 			// link/heading text (nested spans included).
-			if close := rawTextClose(lower, name, i); close >= 0 {
-				content = body[i:close]
+			// An unclosed element runs to the next anchor
+			// (browsers auto-close <a> there) or to EOF,
+			// never swallowing sibling links (wave 36).
+			close := rawTextClose(lower, name, i)
+			limit := len(body)
+			if close >= 0 {
+				limit = close
+			}
+			if name == "a" {
+				if next := nextStartTag(lower, "a", i); next >= 0 && next < limit {
+					content = body[i:next]
+					i = next
+					fn(htmlTag{name: name, attrs: attrs, content: content})
+					continue
+				}
+			}
+			content = body[i:limit]
+			if close >= 0 {
 				gt := strings.IndexByte(body[close:], '>')
 				if gt >= 0 {
 					i = close + gt + 1
+				} else {
+					i = len(body)
 				}
+			} else {
+				i = len(body)
 			}
 		}
 		if templateDepth > 0 {
 			if name == "template" {
 				templateDepth++
 			}
+			continue
+		}
+		if foreignDepth > 0 {
 			continue
 		}
 		if name == "template" {
@@ -224,4 +256,45 @@ func asciiLower(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// commentEnd returns the index just past the comment
+// starting at i ("<!--"), or -1 if it never closes. The
+// abrupt closings <!--> and <!---> are complete comments
+// in HTML, and --!> also closes one (wave 36).
+func commentEnd(body string, i int) int {
+	if strings.HasPrefix(body[i:], "<!-->") {
+		return i + 5
+	}
+	if strings.HasPrefix(body[i:], "<!--->") {
+		return i + 6
+	}
+	best := -1
+	for _, closer := range []string{"-->", "--!>"} {
+		if j := strings.Index(body[i+4:], closer); j >= 0 {
+			if end := i + 4 + j + len(closer); best < 0 || end < best {
+				best = end
+			}
+		}
+	}
+	return best
+}
+
+// nextStartTag finds the next <name start tag at or after
+// from (name followed by whitespace, / or >), or -1.
+func nextStartTag(lower, name string, from int) int {
+	needle := "<" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
 }

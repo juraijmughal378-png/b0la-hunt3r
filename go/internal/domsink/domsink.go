@@ -47,6 +47,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictSourceAndSink = "domsink_source_and_sink"
 	VerdictEvalFamily    = "domsink_eval_family"
@@ -61,6 +66,9 @@ const maxBodyScan = 256 * 1024
 // changing what it resolves to.
 var globalReceivers = map[string]bool{
 	"window": true, "self": true, "globalThis": true, "top": true,
+	// Frame receivers are windows too (wave14 AK):
+	// parent.eval / opener.location.hash are real shapes.
+	"parent": true, "opener": true, "frames": true,
 }
 
 // receiverOK reports whether the identifier match at
@@ -72,16 +80,31 @@ func receiverOK(code string, start int) bool {
 		return true
 	}
 	c := code[start-1]
+	// A private name (#eval) is a class member, never
+	// the global (wave45).
+	if c == '#' {
+		return false
+	}
 	if c == '$' || c == '_' || c >= 'a' && c <= 'z' ||
 		c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80 {
 		return false
 	}
-	if c != '.' {
+	// Whitespace/comments (lexed to spaces) between a dot
+	// and the member name do not detach it: foo. eval is
+	// still foo's eval, not the global (wave14 AK). An
+	// identifier before the whitespace is a separate
+	// statement (ASI), so only a dot binds.
+	j := start - 1
+	for j >= 0 && (code[j] == ' ' || code[j] == '\t' ||
+		code[j] == '\n' || code[j] == '\r' ||
+		code[j] == '\v' || code[j] == '\f') {
+		j--
+	}
+	if j < 0 || code[j] != '.' {
 		return true
 	}
 	// Member access: only global receivers count. Also
 	// allow a further global prefix (window.top.eval).
-	j := start - 1
 	for j > 0 {
 		k := j
 		for k > 0 && (code[k-1] >= 'a' && code[k-1] <= 'z' ||
@@ -93,26 +116,46 @@ func receiverOK(code string, start int) bool {
 		if !globalReceivers[code[k:j]] {
 			return false
 		}
-		if k == 0 || code[k-1] != '.' {
-			return receiverOK(code, k)
+		// Skip whitespace before the receiver too, so
+		// foo . window.eval stays foo's.
+		m := k - 1
+		for m >= 0 && (code[m] == ' ' || code[m] == '\t' ||
+			code[m] == '\n' || code[m] == '\r' ||
+			code[m] == '\v' || code[m] == '\f') {
+			m--
 		}
-		j = k - 1
+		if m < 0 || code[m] != '.' {
+			return true
+		}
+		j = m
 	}
 	return true
 }
 
 var (
-	innerHTMLRe   = regexp.MustCompile(`\.innerHTML\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
-	outerHTMLRe   = regexp.MustCompile(`\.outerHTML\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
-	insertAdjRe   = regexp.MustCompile(`\.insertAdjacentHTML\s*\(`)
-	evalRe        = regexp.MustCompile(`\beval\s*(?:\(|\)\s*\()`)
-	functionRe    = regexp.MustCompile(`\bFunction\s*\(`)
-	timerRe       = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*\\(\\s*\x01")
+	innerHTMLRe = regexp.MustCompile(`\.innerHTML\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
+	outerHTMLRe = regexp.MustCompile(`\.outerHTML\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
+	insertAdjRe = regexp.MustCompile(`\.insertAdjacentHTML\s*\(`)
+	// Assigning srcdoc replaces the frame document with
+	// attacker markup; createContextualFragment parses
+	// its argument as HTML (wave45).
+	srcdocRe   = regexp.MustCompile(`\.srcdoc\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
+	fragmentRe = regexp.MustCompile(`\.createContextualFragment\s*\(`)
+	// Tagged-template calls (eval`...`) lex to the name
+	// directly followed by a literal placeholder.
+	evalRe     = regexp.MustCompile(`\beval\s*(?:\(|\)\s*\(|\x01)`)
+	functionRe = regexp.MustCompile(`\bFunction\s*(?:\(|\x01)`)
+	// A parenthesised string is still a string timer:
+	// setTimeout(("tick()")) (wave45).
+	timerRe       = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*(?:\\(\\s*(?:\\(\\s*)*)?\x01")
 	docWriteRe    = regexp.MustCompile(`\bdocument\s*\.\s*(write|writeln)\s*\(`)
-	locationRe    = regexp.MustCompile(`\blocation\s*\.\s*(hash|search|href)\b`)
+	locationRe    = regexp.MustCompile(`\blocation\s*\.\s*(hash|search|href|pathname)\b`)
 	documentSrcRe = regexp.MustCompile(`\bdocument\s*\.\s*(URL|referrer|documentURI|cookie)\b`)
 	windowNameRe  = regexp.MustCompile(`\bwindow\s*\.\s*name\b`)
-	eventDataRe   = regexp.MustCompile(`\b(event|e)\s*\.\s*data\b`)
+	storageRe     = regexp.MustCompile(`\b(localStorage|sessionStorage)\b`)
+	// msg/evt are the other conventional message-event
+	// parameter names (wave45).
+	eventDataRe = regexp.MustCompile(`\b(event|e|msg|evt)\s*\.\s*data\b`)
 )
 
 // findGlobal returns true if re matches at a position
@@ -151,6 +194,12 @@ func detect(code string) (sinks, evalSinks, sources []string) {
 	}
 	if insertAdjRe.MatchString(code) {
 		sinks = append(sinks, "insertAdjacentHTML")
+	}
+	if srcdocRe.MatchString(code) {
+		sinks = append(sinks, "srcdoc")
+	}
+	if fragmentRe.MatchString(code) {
+		sinks = append(sinks, "createContextualFragment")
 	}
 	if findGlobal(code, evalRe) {
 		sinks = append(sinks, "eval")
@@ -192,6 +241,11 @@ func detect(code string) (sinks, evalSinks, sources []string) {
 	if findGlobal(code, windowNameRe) {
 		addSrc("window.name")
 	}
+	for _, loc := range storageRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			addSrc(code[loc[2]:loc[3]])
+		}
+	}
 	for _, loc := range eventDataRe.FindAllStringSubmatchIndex(code, -1) {
 		if receiverOK(code, loc[0]) {
 			addSrc("event.data")
@@ -215,7 +269,7 @@ func documentPrefixed(code string, start int) bool {
 // and reports a javascript: scheme.
 func isJavaScriptURI(raw string) bool {
 	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	return len(raw) >= len("javascript:") &&
 		strings.EqualFold(raw[:len("javascript:")], "javascript:")
 }
@@ -237,8 +291,24 @@ func executableCodeDepth(body string, depth int) (code string, jsURI bool) {
 	}
 	var parts []string
 	scanTags(body, func(tag htmlTag) {
+		if tag.name == "template" {
+			// Only the element's own handlers run; its
+			// href/srcdoc attributes are inert (wave45).
+			for attr, value := range tag.attrs {
+				if eventHandlerAttrs[attr] {
+					parts = append(parts, value)
+				}
+			}
+			return
+		}
 		for _, attr := range []string{"href", "xlink:href", "src", "action", "formaction"} {
 			if v, ok := tag.attrs[attr]; ok && isJavaScriptURI(v) {
+				jsURI = true
+			}
+		}
+		// <object data="javascript:..."> loads as a document.
+		if tag.name == "object" {
+			if v, ok := tag.attrs["data"]; ok && isJavaScriptURI(v) {
 				jsURI = true
 			}
 		}
@@ -246,6 +316,13 @@ func executableCodeDepth(body string, depth int) (code string, jsURI bool) {
 			if _, hasSrc := tag.attrs["src"]; !hasSrc &&
 				executableScriptType(tag.attrs["type"]) {
 				parts = append(parts, tag.content)
+			}
+			// A script element's own click handler is
+			// live even though its content is code.
+			for attr, value := range tag.attrs {
+				if eventHandlerAttrs[attr] {
+					parts = append(parts, value)
+				}
 			}
 			return
 		}

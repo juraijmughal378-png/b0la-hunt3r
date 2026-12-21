@@ -32,8 +32,8 @@
 // full-field tie-breaking, problems sorted and
 // deduplicated). The index must never become the leak:
 // raw canary markers — including uppercase, separator,
-// fullwidth, percent-encoded, HTML-entity, base64 and hex
-// spellings (chunked and 0x-prefixed included) —
+// fullwidth, percent-encoded, HTML-entity, base64, base32
+// and hex spellings (chunked and 0x-prefixed included) —
 // and ordinary secrets/tokens (bearer/basic credentials,
 // credential assignments, URL userinfo and sensitive
 // query parameters, JWTs, known token shapes, PEM
@@ -46,6 +46,7 @@
 package evidenceindex
 
 import (
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -160,8 +161,12 @@ func Scan(root string) ([]Entry, error) {
 			// an out-dir parent holds packs one level
 			// deeper. Index those grandchildren
 			// instead of reporting the parent invalid.
-			if grandchildren := packGrandchildren(sub); len(grandchildren) > 0 {
-				for _, gc := range grandchildren {
+			if grandchildren, others := packGrandchildren(sub); len(grandchildren) > 0 {
+				// Non-pack siblings under a replay parent
+				// are indexed as invalid too: an incomplete
+				// finding directory must not hide just
+				// because its siblings completed.
+				for _, gc := range append(grandchildren, others...) {
 					if len(entries) >= maxEntries {
 						truncated = true
 						break
@@ -189,25 +194,26 @@ func Scan(root string) ([]Entry, error) {
 }
 
 // packGrandchildren returns sub's immediate
-// subdirectories that contain a pack file, sorted by
-// ReadDir order. Symlinks and dot-dirs are skipped,
-// matching Scan's own rules.
-func packGrandchildren(sub string) []string {
+// subdirectories split into those that contain a pack
+// file and the rest, each in ReadDir order. Symlinks and
+// dot-dirs are skipped, matching Scan's own rules.
+func packGrandchildren(sub string) (packs, others []string) {
 	entries, err := os.ReadDir(sub)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	var out []string
 	for _, de := range entries {
 		if strings.HasPrefix(de.Name(), ".") || !de.IsDir() {
 			continue
 		}
 		gc := filepath.Join(sub, de.Name())
 		if _, err := os.Lstat(filepath.Join(gc, PackFile)); err == nil {
-			out = append(out, gc)
+			packs = append(packs, gc)
+		} else {
+			others = append(others, gc)
 		}
 	}
-	return out
+	return packs, others
 }
 
 // lessEntry is the canonical entry order: Dir first, then
@@ -364,7 +370,13 @@ func jsonDepthExceeded(data []byte, max int) bool {
 				return true
 			}
 		case '}', ']':
-			depth--
+			// Clamp at zero: leading closers must not buy
+			// headroom for deeper nesting later in the file
+			// ("]]]…[[[…"), or the bound is bypassed by
+			// exactly the hostile shape it exists for.
+			if depth > 0 {
+				depth--
+			}
 		}
 	}
 	return false
@@ -382,7 +394,16 @@ func jsonDepthExceeded(data []byte, max int) bool {
 // carrying a live secret in its summary is not valid
 // evidence, however the rest checks out.
 func redactEntry(entry Entry) Entry {
-	entry.Dir, _ = cleanField(entry.Dir, maxDirBytes, false, false)
+	dirCleaned, dirSecret := cleanField(entry.Dir, maxDirBytes, false, false)
+	entry.Dir = dirCleaned
+	if dirSecret {
+		// A pack directory named with a raw marker or secret
+		// is not valid evidence either, however clean the
+		// pack itself is; the name is redacted above.
+		entry.Problems = append(entry.Problems,
+			"directory contained a raw canary marker or secret; redacted in index")
+		entry.Valid = false
+	}
 
 	fields := []struct {
 		name     string
@@ -406,8 +427,14 @@ func redactEntry(entry Entry) Entry {
 			secretFields = append(secretFields, f.name)
 		}
 	}
-	if !isHash(entry.MarkerSHA256) {
+	if entry.MarkerSHA256 != "" && !isHash(entry.MarkerSHA256) {
+		// Dropped, never copied through — and invalid,
+		// matching Markdown's manual-entry rule, even if
+		// validation upstream somehow let it pass.
 		entry.MarkerSHA256 = ""
+		entry.Problems = append(entry.Problems,
+			"marker_sha256 is not a SHA-256 hash")
+		entry.Valid = false
 	}
 	if len(secretFields) > 0 {
 		entry.Problems = append(entry.Problems, fmt.Sprintf(
@@ -486,7 +513,14 @@ func cleanField(s string, maxBytes int, trim, collapse bool) (string, bool) {
 		case unicode.IsSpace(r):
 			return ' '
 		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
-			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r):
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) ||
+			invisibleFillerRune(r):
+			// Combining marks are removed too: b+U+0301+0…
+			// would otherwise split a marker past the
+			// redactor with its hex body readable. A
+			// decomposed accent in a title loses the
+			// accent, never the letter.
 			return -1
 		}
 		return r
@@ -501,6 +535,19 @@ func cleanField(s string, maxBytes int, trim, collapse bool) (string, bool) {
 		s += " [truncated]"
 	}
 	return capField(s, maxBytes), secret
+}
+
+// invisibleFillerRune reports blank-rendering fillers that
+// are neither control nor format characters (Hangul/Braille
+// fillers). Left in, one splits a marker past the redactor
+// ("b0la<U+3164>-canary-…") with its hex body readable —
+// the same set canary refuses in registry labels.
+func invisibleFillerRune(r rune) bool {
+	switch r {
+	case 0x115f, 0x1160, 0x2800, 0x3164, 0xffa0:
+		return true
+	}
+	return false
 }
 
 // truncateBytes cuts s to at most n bytes without
@@ -572,13 +619,16 @@ var (
 	// Raw marker in any case, with separator variants
 	// between the prefix parts and inside the hex body.
 	markerRe = regexp.MustCompile(
-		`(?i)b0la[-_ .:/]+canary[-_ .:/]+(?:[0-9a-f][-_ .:/]?){31}[0-9a-f]`)
+		`(?i)b0la[-_ .:/\\|]+canary[-_ .:/\\|]+(?:[0-9a-f][-_ .:/\\|]?){31}[0-9a-f]`)
 	encodedMarkerRe = regexp.MustCompile(encodedMarkerPattern())
 
 	cookieRe = regexp.MustCompile(
 		`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s;]+(?:\s*;\s*[^\s;=]+=[^;\s]*)*`)
+	// The scheme word must be consumed with the credential:
+	// "Authorization: Token <secret>" otherwise redacts only
+	// the word Token and leaves the secret standing.
 	authHeaderRe = regexp.MustCompile(
-		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic)\s+)?[^\s,;]+`)
+		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|token|apikey|api-key|digest|hmac|negotiate|ntlm|aws4-hmac-sha256)\s+)?[^\s,;]+(?:\s*,\s*[a-z][a-z0-9_-]*=(?:"[^"]*"|[^\s,;]+))*`)
 	bearerRe = regexp.MustCompile(
 		`(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=-]{4,})`)
 	userinfoRe = regexp.MustCompile(
@@ -587,15 +637,25 @@ var (
 		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+%40`)
 	schemeRelativeUserinfoRe = regexp.MustCompile(
 		`(//)[^/\s@:]+:[^/\s@]+@`)
+	// A credential word as the last component of a prefixed
+	// name (oauth_token, csrf_token, webhook_secret,
+	// encryption_key) is the same secret; the separator may
+	// be percent-encoded too (%26token%3d…). A credential
+	// word as a mere prefix (token_count) stays readable:
+	// the name must end at the credential word.
 	querySecretRe = regexp.MustCompile(
-		`(?i)([?&#;](?:access_token|refresh_token|id_token|api[_-]?key|apikey|` +
+		`(?i)((?:[?&#;]|%26|%3f|%23)(?:access_token|refresh_token|id_token|api[_-]?key|apikey|` +
 			`client[_-]?secret|private[_-]?key|authorization|password|passwd|pwd|` +
-			`token|secret|auth|sessionid|session|cookie|signature|sig|key)` +
+			`token|secret|auth|jsessionid|phpsessid|asp\.net_sessionid|` +
+			`connect\.sid|sessionid|session|cookie|signature|sig|key|hmac|` +
+			`(?:[a-z0-9]+[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session|auth|signature))` +
 			`(?:=|%3d))[^&\s#;]*`)
 	assignRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
-			`private[_-]?key|secret[_-]?key|session[_-]?id|token|secret|session|cookie)` +
+			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
+			`session[_-]?id|token|secret|session|cookie|hmac|` +
+			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
 			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	passwordIsRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
@@ -620,8 +680,14 @@ var (
 	// hex bytes (62:30:6c:… / 62 30 6c …) and base64 in
 	// space-separated groups. Candidates are only
 	// redacted when they actually decode to a marker.
-	hexBytesRe   = regexp.MustCompile(`\b(?:[0-9a-fA-F]{2}[-: ]){43,}[0-9a-fA-F]{2}\b`)
-	chunkedB64Re = regexp.MustCompile(`(?:[A-Za-z0-9+/=_-]{4} ){10,}[A-Za-z0-9+/=_-]{2,}`)
+	hexBytesRe = regexp.MustCompile(`\b(?:[0-9a-fA-F]{2}[-: ]){43,}[0-9a-fA-F]{2}\b`)
+	// A run of space-separated token chunks: base64/hex of
+	// a marker wrapped at any width (4, 16, 32…), possibly
+	// preceded by ordinary long words. redactChunkedEncoded
+	// tries contiguous chunk subsequences, so prose before
+	// the encoding cannot swallow it.
+	chunkedRunRe = regexp.MustCompile(`(?:[A-Za-z0-9+/=_-]{4,} )+[A-Za-z0-9+/=_-]{2,}`)
+	chunkRe      = regexp.MustCompile(`[A-Za-z0-9+/=_-]+`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling
@@ -753,13 +819,7 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		}
 		return m
 	})
-	s = chunkedB64Re.ReplaceAllStringFunc(s, func(m string) string {
-		joined := strings.ReplaceAll(m, " ", "")
-		if redacted := redactEncodedToken(joined); redacted != joined {
-			return redacted
-		}
-		return m
-	})
+	s = redactChunkedEncoded(s)
 	s = tokenRe.ReplaceAllStringFunc(s, redactEncodedToken)
 
 	if truncatedInput {
@@ -768,6 +828,72 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		s = partialEncodedEndRe.ReplaceAllString(s, "[redacted]")
 	}
 	return s, s != orig
+}
+
+// chunkedMarkerFragments are substrings every base64 or
+// hex encoding of a canary marker must contain, whatever
+// the alignment or separator spelling: the encodings of
+// "canary" at the three base64 alignments, and its hex.
+// They prefilter chunked runs so ordinary prose is never
+// decode-checked subsequence by subsequence (a repeated-
+// word field would otherwise be quadratic work).
+var chunkedMarkerFragments = []string{
+	"Y2FuYXJ5", "NhbmFye", "jYW5hcn", "63616e617279",
+}
+
+// redactChunkedEncoded redacts a space-chunked base64 or
+// hex encoding of a marker (wrapped at any width) inside
+// a run of token chunks. Contiguous subsequences whose
+// joined length could be such an encoding (40–160 chars:
+// a marker is 60 base64 / 88 hex) are decode-checked;
+// only a subsequence that actually decodes to a marker or
+// credential is replaced, so ordinary prose runs pass
+// through untouched. The fragment prefilter and the
+// joined-length cap bound the work on hostile input.
+func redactChunkedEncoded(s string) string {
+	return chunkedRunRe.ReplaceAllStringFunc(s, func(m string) string {
+		joinedAll := strings.ReplaceAll(m, " ", "")
+		found := false
+		for _, frag := range chunkedMarkerFragments {
+			if strings.Contains(joinedAll, frag) ||
+				strings.Contains(strings.ToLower(joinedAll), frag) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return m
+		}
+		spans := chunkRe.FindAllStringIndex(m, -1)
+		var b strings.Builder
+		pos := 0 // byte offset in m already written
+		for start := 0; start < len(spans); start++ {
+			joined := ""
+			redacted := ""
+			end := start
+			for ; end < len(spans); end++ {
+				joined += m[spans[end][0]:spans[end][1]]
+				if len(joined) > 160 {
+					break
+				}
+				if end > start && len(joined) >= 40 {
+					if r := redactEncodedToken(joined); r != joined {
+						redacted = r
+						break
+					}
+				}
+			}
+			if redacted == "" {
+				continue
+			}
+			b.WriteString(m[pos:spans[start][0]])
+			b.WriteString(redacted)
+			pos = spans[end][1]
+			start = end // loop increment moves past the redacted span
+		}
+		b.WriteString(m[pos:])
+		return b.String()
+	})
 }
 
 // redactEncodedToken replaces a long token that is the
@@ -795,7 +921,36 @@ func redactEncodedToken(token string) string {
 			return "[redacted]"
 		}
 	}
+	if decoded, ok := decodeBase32Token(token); ok {
+		if m := markerRe.FindString(decoded); m != "" {
+			return markerHashForm(m)
+		}
+		if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
+			return "[redacted]"
+		}
+	}
 	return token
+}
+
+// decodeBase32Token decodes a base32 token (padded or raw).
+// A whole marker is 72 base32 characters; shorter tokens
+// cannot carry one, so ordinary identifiers are untouched
+// unless they actually decode to a marker or credential.
+func decodeBase32Token(token string) (string, bool) {
+	core := strings.TrimRight(token, "=")
+	if len(core) < 70 {
+		return "", false
+	}
+	for _, c := range core {
+		if !(('A' <= c && c <= 'Z') || ('2' <= c && c <= '7')) {
+			return "", false
+		}
+	}
+	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(core)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
 }
 
 func decodeHexToken(token string) (string, bool) {
@@ -853,6 +1008,7 @@ func Markdown(entries []Entry) string {
 		// already redacted/invalid, so this adds nothing
 		// for them.
 		for _, field := range []string{
+			rows[i].Dir,
 			rows[i].Title, rows[i].Severity, rows[i].OWASP,
 			rows[i].CWE, rows[i].Owner, rows[i].AccessedAs,
 			rows[i].Verdict, rows[i].Rule,

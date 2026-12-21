@@ -32,7 +32,9 @@ func executableScriptType(typ string) bool {
 	}
 	switch typ {
 	case "", "module", "text/javascript", "application/javascript",
-		"text/ecmascript", "application/ecmascript", "text/jscript":
+		"text/ecmascript", "application/ecmascript", "text/jscript",
+		"text/x-javascript", "application/x-javascript",
+		"text/x-ecmascript", "application/x-ecmascript":
 		return true
 	}
 	return false
@@ -46,7 +48,7 @@ func executableScriptType(typ string) bool {
 func lexJS(src string) (string, []string) {
 	var out strings.Builder
 	var literals []string
-	lexInto(src, &out, &literals)
+	lexInto(src, &out, &literals, 0)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
@@ -79,11 +81,44 @@ var regexKeywords = map[string]bool{
 	"else": true, "do": true, "yield": true, "await": true,
 }
 
-func lexInto(src string, out *strings.Builder, literals *[]string) {
+// maxTemplateDepth caps template-interpolation
+// recursion: matchingBrace rescans the tail at every
+// level, so unbounded nesting is quadratic in body
+// size (25 KB of nested templates took ~3 s; wave45).
+// Past the cap the literal is skipped whole.
+const maxTemplateDepth = 64
+
+func lexInto(src string, out *strings.Builder, literals *[]string, depth int) {
 	prevSignificant := byte(0)
 	prevWord := ""
+	inWord := false
+	// Only keyword-length words are ever matched, so
+	// prevWord stops growing past 16 bytes: appending
+	// per character made a 256 KB run of identifier
+	// characters quadratic (wave45).
+	appendWord := func(w string) {
+		if len(prevWord) < 16 {
+			prevWord += w
+		}
+	}
 	wordBefore := byte(0) // significant byte before prevWord
 	lineStart := true     // only whitespace since last newline
+	// Paren frames: a statement after a control head
+	// (if/for/while/with/switch/catch (...)) may start
+	// with a regex literal, and `of` inside a for head
+	// introduces the iterated value, regex included.
+	// Without this, if(x) /eval(y)/.test(z) and
+	// for (x of /eval(y)/) lex the regex as code and
+	// report a phantom eval (wave45).
+	type parenFrame struct{ control, forHead bool }
+	var parens []parenFrame
+	controlParen := func() bool {
+		switch prevWord {
+		case "if", "for", "while", "with", "switch", "catch":
+			return wordBefore != '.'
+		}
+		return false
+	}
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
@@ -99,11 +134,13 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			}
 			out.WriteByte(' ')
 			prevWord = ""
+			inWord = false
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
 			out.WriteByte(' ')
+			inWord = false
 		case c == '/' && i+1 < len(src) && src[i+1] == '*':
 			end := strings.Index(src[i+2:], "*/")
 			if end < 0 {
@@ -112,28 +149,34 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				i += 2 + end + 2
 			}
 			out.WriteByte(' ')
+			inWord = false
 		case c == '\'' || c == '"':
 			value, next := scanQuoted(src, i)
 			emitLiteral(value)
 			i = next
 			lineStart = false
 		case c == '`':
-			i = scanTemplate(src, i, out, literals, emitLiteral)
+			i = scanTemplate(src, i, out, literals, emitLiteral, depth)
 			prevSignificant = '"'
 			lineStart = false
 		case c == '/' && prevSignificant >= 'a' && prevSignificant <= 'z' &&
-			regexKeywords[prevWord] && wordBefore != '.':
+			wordBefore != '.' &&
+			(regexKeywords[prevWord] ||
+				prevWord == "of" && len(parens) > 0 &&
+					parens[len(parens)-1].forHead):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
 			prevWord = ""
+			inWord = false
 			lineStart = false
 		case c == '/' && regexAllowed(prevSignificant) &&
-			!(i >= 2 && (src[i-1] == '+' && src[i-2] == '+' ||
-				src[i-1] == '-' && src[i-2] == '-')):
+			!postfixBefore(src, i):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
+			inWord = false
 			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			lineStart = false
@@ -142,6 +185,12 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				if decoded == "_" || decoded == "$" ||
 					len(decoded) == 1 && isASCIIAlnum(decoded[0]) {
 					out.WriteString(decoded)
+					if !inWord {
+						prevWord = ""
+						wordBefore = prevSignificant
+						inWord = true
+					}
+					appendWord(decoded)
 					prevSignificant = 'a'
 				} else {
 					out.WriteByte(' ')
@@ -157,22 +206,56 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				out.WriteByte(' ')
 			} else {
 				out.WriteString(src[i : i+size])
+				if !inWord {
+					prevWord = ""
+					wordBefore = prevSignificant
+					inWord = true
+				}
+				appendWord(src[i : i+size])
 				prevSignificant = 'a'
 				lineStart = false
 			}
 			i += size
 		default:
 			out.WriteByte(c)
-			if isASCIIAlnum(c) || c == '_' || c == '$' {
-				if prevWord == "" {
+			closedControl := false
+			switch {
+			case isASCIIAlnum(c) || c == '_' || c == '$':
+				if !inWord {
+					prevWord = ""
 					wordBefore = prevSignificant
+					inWord = true
 				}
-				prevWord += string(c)
-			} else if !isHTMLSpace(c) && c != '\v' {
+				appendWord(string(c))
+			case isHTMLSpace(c) || c == '\v':
+				// Whitespace ends a word but keeps it
+				// as prevWord: `return /re/` and
+				// `x of /re/` need the last word, and
+				// the next word must not glue onto it.
+				inWord = false
+			default:
+				if c == '(' {
+					parens = append(parens, parenFrame{
+						control: controlParen(),
+						forHead: prevWord == "for" &&
+							wordBefore != '.',
+					})
+				}
+				if c == ')' && len(parens) > 0 {
+					closedControl =
+						parens[len(parens)-1].control
+					parens = parens[:len(parens)-1]
+				}
 				prevWord = ""
+				inWord = false
 			}
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+			}
+			if closedControl {
+				// Sentinel: a regex may start the
+				// statement after a control head.
+				prevSignificant = 1
 			}
 			if c == '\n' || c == '\r' {
 				lineStart = true
@@ -184,9 +267,55 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 	}
 }
 
+// postfixBefore reports whether the slash at i follows a
+// postfix ++/-- (x++ / 2, x-- /*c*/ / 2): that slash is
+// division, and lexing it as a regex would swallow the
+// rest of the line, sinks included (wave14 AK). A binary
+// + before a regex (a + /re/, x++ + /re/) is not postfix.
+func postfixBefore(src string, i int) bool {
+	j := trimBack(src, i)
+	if j < 2 || src[j-1] != '+' && src[j-1] != '-' {
+		return false
+	}
+	op := src[j-1]
+	n := 0
+	for j-n-1 >= 0 && src[j-n-1] == op {
+		n++
+	}
+	if n != 2 {
+		return false
+	}
+	k := trimBack(src, j-2)
+	if k == 0 {
+		return false
+	}
+	c := src[k-1]
+	return isASCIIAlnum(c) || c == '_' || c == '$' ||
+		c == ')' || c == ']' || c >= 0x80
+}
+
+// trimBack moves j left past whitespace and block
+// comments.
+func trimBack(src string, j int) int {
+	for {
+		for j > 0 && (isHTMLSpace(src[j-1]) || src[j-1] == '\v') {
+			j--
+		}
+		if j >= 2 && src[j-2:j] == "*/" {
+			open := strings.LastIndex(src[:j-2], "/*")
+			if open < 0 {
+				return j
+			}
+			j = open
+			continue
+		}
+		return j
+	}
+}
+
 func regexAllowed(prev byte) bool {
 	switch prev {
-	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
+	case 0, 1, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
 		return true
 	}
@@ -245,7 +374,11 @@ func scanQuoted(src string, i int) (string, int) {
 // becomes one placeholder; interpolated expressions are
 // real code and are lexed in place between placeholders.
 func scanTemplate(src string, i int, out *strings.Builder,
-	literals *[]string, emitLiteral func(string)) int {
+	literals *[]string, emitLiteral func(string), depth int) int {
+	if depth >= maxTemplateDepth {
+		emitLiteral("\x00")
+		return skipTemplate(src, i)
+	}
 	var value strings.Builder
 	j := i + 1
 	for j < len(src) {
@@ -258,7 +391,7 @@ func scanTemplate(src string, i int, out *strings.Builder,
 			emitLiteral(value.String())
 			value.Reset()
 			end := matchingBrace(src, j+1)
-			lexInto(src[j+2:end], out, literals)
+			lexInto(src[j+2:end], out, literals, depth+1)
 			out.WriteByte(' ')
 			j = end + 1
 			continue

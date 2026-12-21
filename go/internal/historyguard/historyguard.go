@@ -56,6 +56,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictCrossOriginURL    = "historyguard_cross_origin_url"
 	VerdictJavascriptURL     = "historyguard_javascript_url"
@@ -386,7 +391,7 @@ func literalConcat(raw string, literals []string) (string, bool) {
 // different special scheme = that host).
 func classifyURL(literal string, page *url.URL) (string, bool, string) {
 	trimmed := strings.Trim(literal, " \t\r\n\x00")
-	trimmed = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(trimmed)
+	trimmed = wsStripReplacer.Replace(trimmed)
 	if trimmed == "" {
 		return VerdictSameOriginURL, false, "same-origin:empty"
 	}

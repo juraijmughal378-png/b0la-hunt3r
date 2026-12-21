@@ -89,16 +89,20 @@ func foldLookalikes(s string) string {
 	return b.String()
 }
 
-// normalise lowercases a name and drops `_`/`-`: `vehicleId` ->
-// `vehicleid`, `order_id` -> `orderid`, `uuid` -> `uuid`.
-// Lookalike spellings fold first, a trailing version digit is
-// dropped (`noteId2` -> `noteid`), and an `identifier` suffix
+// normalise lowercases a name and drops `_`/`-`/space/dot
+// separators: `vehicleId` -> `vehicleid`, `order_id` ->
+// `orderid`, `post id`/`post.id` -> `postid` (wave 20:
+// without this, "va lid" manufactured an id field and
+// "post id" never matched {postId}). Lookalike spellings
+// fold first, a trailing version digit is dropped
+// (`noteId2` -> `noteid`), and an `identifier` suffix
 // canonicalises to `id` (`postIdentifier` -> `postid`).
 func normalise(name string) string {
 	// Padding around a spec name ("{ noteId }", " noteId ")
 	// is the same name, not a different one (wave 38).
 	name = foldLookalikes(strings.TrimSpace(name))
-	name = strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
+	name = strings.NewReplacer("_", "", "-", "", " ", "", ".", "",
+		"\t", "", "\r", "", "\n", "").Replace(strings.ToLower(name))
 	name = strings.TrimRight(name, "0123456789")
 	if strings.HasSuffix(name, "identifier") {
 		name = strings.TrimSuffix(name, "identifier") + "id"
@@ -215,12 +219,18 @@ func producerPathOK(path string) bool {
 	// is still the produced object; any non-envelope
 	// segment (data.author.id) is a nested relation.
 	for _, segment := range strings.Split(path, ".") {
-		if strings.TrimSpace(segment) == "[*]" {
-			// A list of envelopes: [*].data.id.
+		// Strip every list marker: [*].data.id (list of
+		// envelopes), data[*][*].id and [*][*].id (nested
+		// lists, wave 20) are still the produced object;
+		// author[*][*].id keeps its non-envelope name.
+		name := strings.TrimSpace(segment)
+		for strings.HasSuffix(name, "[*]") {
+			name = strings.TrimSpace(strings.TrimSuffix(name, "[*]"))
+		}
+		if name == "" {
 			continue
 		}
-		name := strings.TrimSuffix(strings.TrimSpace(segment), "[*]")
-		if !envelopeSegments[strings.ToLower(foldLookalikes(strings.TrimSpace(name)))] {
+		if !envelopeSegments[strings.ToLower(foldLookalikes(name))] {
 			return false
 		}
 	}
@@ -249,12 +259,22 @@ func secretShaped(s string) bool {
 	return models.IsTokenPathSegment(s)
 }
 
-// displayName redacts a secret-shaped field/operation name.
+// displayName redacts a secret-shaped field/operation
+// name and strips control/format/separator characters:
+// returned names are printed verbatim by the CLI, so a
+// field named "evil\nFAKE LOG postId" must not forge log
+// lines (wave 20).
 func displayName(s string) string {
 	if secretShaped(s) {
 		return "{redacted}"
 	}
-	return s
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+			r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // displayOperation returns the operation with secret-shaped
@@ -269,13 +289,22 @@ func displayOperation(operation models.Operation) models.Operation {
 				if secretShaped(inner) {
 					return "{redacted}"
 				}
-				return match
+				return "{" + displayName(inner) + "}"
 			})
+			// Literal text around the parameter gets the
+			// same control stripping (displayName on the
+			// whole segment would redact it if the
+			// parameter name alone looked secret-shaped).
+			segs[i] = strings.Map(func(r rune) rune {
+				if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+					r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
+					return -1
+				}
+				return r
+			}, segs[i])
 			continue
 		}
-		if secretShaped(segment) {
-			segs[i] = "{redacted}"
-		}
+		segs[i] = displayName(segment)
 	}
 	operation.Path = strings.Join(segs, "/")
 	operation.OperationID = displayName(operation.OperationID)
@@ -405,13 +434,24 @@ func responseSchemas(spec map[string]any, operation models.Operation) []map[stri
 }
 
 // jsonContentSchemas picks every JSON schema from a response
-// node, resolving a local response $ref first.
+// node, resolving local response $refs first — including a
+// chain (response -> response -> content, wave 20),
+// bounded and cycle-safe so a self-referencing pair
+// terminates with no schemas instead of hanging.
 func jsonContentSchemas(spec map[string]any, response any) []map[string]any {
 	entry, _ := response.(map[string]any)
-	if ref, ok := entry["$ref"].(string); ok {
-		if resolved := resolveLocalRef(spec, ref); resolved != nil {
-			entry = resolved
+	seen := map[string]bool{}
+	for range 8 {
+		ref, ok := entry["$ref"].(string)
+		if !ok || seen[ref] {
+			break
 		}
+		seen[ref] = true
+		resolved := resolveLocalRef(spec, ref)
+		if resolved == nil {
+			break
+		}
+		entry = resolved
 	}
 	content, _ := entry["content"].(map[string]any)
 	keys := make([]string, 0, len(content))
@@ -442,6 +482,13 @@ func resolveLocalRef(spec map[string]any, ref string) map[string]any {
 	}
 	node := any(spec)
 	for _, part := range strings.Split(ref[2:], "/") {
+		// URI-fragment pointers percent-encode part
+		// characters ("Doc%20Created", wave 20); decode
+		// each part after splitting so %2F stays inside
+		// one key name.
+		if decoded, err := url.PathUnescape(part); err == nil {
+			part = decoded
+		}
 		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
 		m, ok := node.(map[string]any)
 		if !ok {
@@ -476,19 +523,26 @@ func canonicalSegment(segment string) string {
 }
 
 func canonicalPrefix(segs []string) string {
+	// Quote each segment: a decoded slash inside one
+	// segment (/api%2Fposts, or a fullwidth ／ folded to
+	// /) must not collide with a real two-segment prefix
+	// (/api/posts) — they are different collections
+	// (wave 20).
 	parts := make([]string, len(segs))
 	for i, segment := range segs {
-		parts[i] = canonicalSegment(segment)
+		parts[i] = strconv.Quote(canonicalSegment(segment))
 	}
 	return strings.Join(parts, "/")
 }
 
 // templateSignature erases parameter names, for same-template
-// comparison between a producer and a consumer.
+// comparison between a producer and a consumer. Segments
+// are quoted for the same encoded-slash reason as
+// canonicalPrefix.
 func templateSignature(path string) string {
 	segs := segments(path)
 	for i, segment := range segs {
-		segs[i] = paramRe.ReplaceAllString(canonicalSegment(segment), "{}")
+		segs[i] = strconv.Quote(paramRe.ReplaceAllString(canonicalSegment(segment), "{}"))
 	}
 	return strings.Join(segs, "/")
 }
@@ -633,5 +687,26 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 		}
 		return edges[i].IDField < edges[j].IDField
 	})
-	return DependencyGraph{Edges: edges, Unresolved: unresolved}
+	// Redaction can make distinct producers/consumers
+	// display identically (differing only in a
+	// secret-shaped segment); the returned graph must
+	// not list the same displayed edge or unresolved
+	// consumer twice (wave 20).
+	dedupedEdges := edges[:0]
+	seenEdge := map[models.DependencyEdge]bool{}
+	for _, edge := range edges {
+		if !seenEdge[edge] {
+			seenEdge[edge] = true
+			dedupedEdges = append(dedupedEdges, edge)
+		}
+	}
+	dedupedUnresolved := unresolved[:0]
+	seenUnresolved := map[models.Operation]bool{}
+	for _, operation := range unresolved {
+		if !seenUnresolved[operation] {
+			seenUnresolved[operation] = true
+			dedupedUnresolved = append(dedupedUnresolved, operation)
+		}
+	}
+	return DependencyGraph{Edges: dedupedEdges, Unresolved: dedupedUnresolved}
 }

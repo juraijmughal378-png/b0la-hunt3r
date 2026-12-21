@@ -19,8 +19,9 @@
 // decoder rebuilds arbitrary types: Java serialization
 // (a base64 token starting rO0AB…, hex aced0005…, or the
 // raw AC ED 00 05 magic), a well-formed PHP serialized
-// object (O:<len>:"<class>":<count>:{…} with the length
-// matching the class name), .NET BinaryFormatter (a
+// object (O:<len>:"<class>":<count>:{…} or the
+// Serializable C: form, with the length matching the
+// class name), .NET BinaryFormatter (a
 // base64 token starting AAEAAAD/////…, the raw/hex header
 // bytes, or its fully qualified type name at a token
 // boundary), a YAML !!python/object, /name or /module tag
@@ -28,10 +29,11 @@
 // protocol-0 text with a strong opcode prefix, raw
 // protocol 2–5 bytes, or a contiguous base64-ish token
 // that decodes to a protocol 0–5 pickle stream ending
-// in the STOP opcode. One percent-decoding pass is
-// tried as well as the body as recorded, so a
-// form-encoded serialized field is not invisible merely
-// for being encoded.
+// in the STOP opcode. Encodings a receiving stack may
+// unwrap first are read too (UTF-16, up to two
+// percent-decoding passes, JSON escapes and HTML
+// entities), so an encoded serialized field is not
+// invisible merely for being encoded.
 //
 // Entries are grouped by (method, endpoint template,
 // marker kind) — the endpoint is scheme://host/path
@@ -75,8 +77,10 @@
 package deserial
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -111,30 +115,35 @@ var (
 	// at a token boundary (a quote, '=', whitespace, …),
 	// so aced inside a longer hex identifier is ignored
 	// while a hex stream continuing past the magic counts.
-	javaHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])aced0005`)
+	javaHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z_])(?:0x)?aced0005`)
 	// .NET BinaryFormatter header bytes in hex, likewise
-	// at a token boundary.
-	dotNetHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])0001000000ffffffff`)
+	// at a token boundary (an underscore glues an
+	// identifier together, so _aced0005… is a name, not
+	// a stream).
+	dotNetHexRe = regexp.MustCompile(`(?i)(?:^|[^0-9a-z_])(?:0x)?0001000000ffffffff`)
 
 	// PHP serialized object: O:<class-name length>:"<class>":
-	// <property count>:{…, with the quotes optionally
+	// <property count>:{… (or the Serializable C: form
+	// with its data length), with the quotes optionally
 	// JSON-escaped, at a token boundary so the tail of a
 	// longer word cannot match. The declared length is
 	// checked against the class name in hasPHPObject, so a
 	// prose mention with a lying length does not inventory.
-	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])O:(\d+):\\?"([A-Za-z_\\][A-Za-z0-9_\\]*)\\?":\d+:\{`)
+	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])[OC]:(\d+):\\?"([A-Za-z_\\][A-Za-z0-9_\\]*)\\?":\d+:\{`)
 
 	// YAML unsafe construction tags: !!python/object and
 	// its /apply and /new forms, plus the expanded
-	// tag:yaml.org spelling. RE2 has no lookahead, so the
-	// following delimiter is consumed.
-	yamlTagRe = regexp.MustCompile(`(?:!!python/(?:object(?:/(?:apply|new))?|name|module)(?:$|[\s:\]\},\"'])|!<tag:yaml\.org,2002:python/(?:object(?:/(?:apply|new))?|name|module)(?::[^>\s]+)?>)`)
+	// tag:yaml.org spelling, at a tag boundary (a tag
+	// glued to a plain scalar, x!!python/object, is scalar
+	// text a YAML parser does not read as a tag). RE2 has
+	// no lookahead, so the following delimiter is consumed.
+	yamlTagRe = regexp.MustCompile(`(?:^|[\s:\[\{,\-?"'=])(?:!!python/(?:object(?:/(?:apply|new))?|name|module)(?:$|[\s:\]\},\"'])|!<tag:yaml\.org,2002:python/(?:object(?:/(?:apply|new))?|name|module)(?::[^>\s]+)?>)`)
 
 	// Pickle protocol 0 in raw text: only strong opcode
 	// prefixes (dict/list memo, GLOBAL of a module whose
 	// reconstruction is the classic payload shape, INST),
 	// with real or JSON-escaped newlines.
-	pickleTextRe = regexp.MustCompile(`(?:^|[\s"':=(\[{,;])(?:\(dp\d+|\(lp\d+|c(?:__builtin__|__main__|builtins|posix|os|subprocess)(?:\r\n|\n|\\r\\n|\\n)|\(i[\w.]+(?:\r\n|\n|\\r\\n|\\n)[\w]+(?:\r\n|\n|\\r\\n|\\n))`)
+	pickleTextRe = regexp.MustCompile(`(?:^|[\s"':=(\[{,;])(?:\(dp\d+|\(lp\d+|c(?:__builtin__|__main__|builtins|posix|os|nt|subprocess|codecs|commands|pty|webbrowser)(?:\r\n|\n|\\r\\n|\\n)|\(i[\w.]+(?:\r\n|\n|\\r\\n|\\n)[\w]+(?:\r\n|\n|\\r\\n|\\n))`)
 
 	// Contiguous base64-ish tokens (standard or URL-safe
 	// alphabet) long enough to hold a pickle stream.
@@ -289,24 +298,54 @@ func onlyRefused(statuses []int) bool {
 
 // detectMarkers returns the marker kinds present in one
 // request body, in a fixed order, each at most once.
-// The body as recorded and one percent-decoded pass are
-// both read; the body itself is never retained.
+// Encodings a receiving stack may unwrap before a decoder
+// are read as well as the body as recorded: UTF-16, up
+// to two percent-decoding passes, JSON escapes and HTML
+// entities, in any order, bounded by depth. The body
+// itself is never retained; the seen-set keeps hashes,
+// not copies.
 func detectMarkers(body string) []string {
 	if body == "" {
 		return nil
 	}
 	found := map[string]bool{}
-	scanBody(body, found)
-	if strings.Contains(body, "%") || strings.Contains(body, "+") {
-		// Tolerant one-pass decoding: an invalid escape elsewhere
-		// in the body must not blind the pass (url.PathUnescape
-		// fails the whole string on one %zz).
-		for _, plusAsSpace := range []bool{false, true} {
-			if decoded := tolerantUnescape(body, plusAsSpace); decoded != body {
-				scanBody(decoded, found)
+	seen := map[[32]byte]bool{}
+	var scan func(string, int)
+	scan = func(text string, depth int) {
+		if text == "" || depth > 3 || len(found) == 5 {
+			return
+		}
+		key := sha256.Sum256([]byte(text))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		scanBody(text, found)
+		if decoded, ok := decodeUTF16(text); ok {
+			scan(decoded, depth+1)
+		}
+		if strings.ContainsAny(text, "%+") {
+			// Tolerant decoding: an invalid escape elsewhere
+			// in the body must not blind the pass (url
+			// unescaping fails the whole string on one %zz).
+			for _, plusAsSpace := range []bool{false, true} {
+				if decoded := tolerantUnescape(text, plusAsSpace); decoded != text {
+					scan(decoded, depth+1)
+				}
+			}
+		}
+		if hasJSONEscape(text) {
+			if decoded := decodeJSONEscapes(text); decoded != text {
+				scan(decoded, depth+1)
+			}
+		}
+		if strings.Contains(text, "&") && hasHTMLEntity(text) {
+			if decoded := html.UnescapeString(text); decoded != text {
+				scan(decoded, depth+1)
 			}
 		}
 	}
+	scan(body, 0)
 	out := []string{}
 	for _, marker := range []string{
 		MarkerJavaSerialized,
@@ -320,6 +359,95 @@ func detectMarkers(body string) []string {
 		}
 	}
 	return out
+}
+
+// hasJSONEscape reports whether the text carries a JSON
+// string escape a JSON decoder would unwrap: \uXXXX or
+// one of the simple escapes (\/ hides the slashes of a
+// base64 or YAML marker, \t/\n the whitespace of an XML
+// declaration, \" its quotes).
+func hasJSONEscape(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == '\\' && strings.IndexByte(`"\/bfnrtu`, s[i+1]) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeJSONEscapes decodes JSON string escapes in one
+// pass — \uXXXX with surrogate pairs and the simple
+// escapes — so a JSON-carried marker spelled with them
+// reads as the marker it carries. An invalid escape is
+// left literal instead of failing the whole body.
+func decodeJSONEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch s[i+1] {
+		case '"', '\\', '/':
+			b.WriteByte(s[i+1])
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case 'u':
+			r, ok := 0, false
+			if i+5 < len(s) {
+				r, ok = hex4(s[i+2 : i+6])
+			}
+			if !ok {
+				b.WriteByte(s[i])
+				continue
+			}
+			i += 5
+			if r >= 0xd800 && r <= 0xdbff && i+6 < len(s) &&
+				s[i+1] == '\\' && s[i+2] == 'u' {
+				if lo, ok := hex4(s[i+3 : i+7]); ok && lo >= 0xdc00 && lo <= 0xdfff {
+					r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
+					i += 6
+				}
+			}
+			b.WriteRune(rune(r))
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func hex4(s string) (int, bool) {
+	v := 0
+	for i := 0; i < len(s); i++ {
+		v <<= 4
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			v |= int(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 func scanBody(body string, found map[string]bool) {
@@ -412,17 +540,20 @@ func isNameChar(c byte) bool {
 // hasPHPObject reports whether the body carries a well-formed
 // PHP serialized object: the declared class-name length matches
 // the class name as unserialize would read it (JSON-escaped
-// backslashes in a namespaced name count once).
+// backslashes in a namespaced name count once), and the
+// property block the regex opened is closed — a truncated
+// O:8:"stdClass":0:{ is a fragment unserialize rejects, not
+// an object graph.
 func hasPHPObject(body string) bool {
-	for _, match := range phpObjectRe.FindAllStringSubmatch(body, -1) {
-		declared, err := strconv.Atoi(match[1])
+	for _, loc := range phpObjectRe.FindAllStringSubmatchIndex(body, -1) {
+		declared, err := strconv.Atoi(body[loc[2]:loc[3]])
 		if err != nil {
 			continue
 		}
 		// The capture may swallow the backslash of an escaped
 		// closing quote; a class name never ends in one.
-		class := strings.ReplaceAll(strings.TrimSuffix(match[2], `\`), `\\`, `\`)
-		if len(class) == declared {
+		class := strings.ReplaceAll(strings.TrimSuffix(body[loc[4]:loc[5]], `\`), `\\`, `\`)
+		if len(class) == declared && strings.Contains(body[loc[1]:], "}") {
 			return true
 		}
 	}
@@ -546,7 +677,8 @@ func isPickleStream(b []byte) bool {
 	for _, prefix := range []string{
 		"(dp", "(lp",
 		"c__builtin__\n", "c__main__\n", "cbuiltins\n",
-		"cposix\n", "cos\n", "csubprocess\n",
+		"cposix\n", "cos\n", "cnt\n", "csubprocess\n",
+		"ccodecs\n", "ccommands\n", "cpty\n", "cwebbrowser\n",
 	} {
 		if strings.HasPrefix(s, prefix) {
 			return true
@@ -570,6 +702,92 @@ func isPickleOpcode(op byte) bool {
 		return true
 	}
 	return false
+}
+
+// hasHTMLEntity reports whether the text carries an HTML
+// entity spelling that could hide markup, its quotes or
+// its whitespace (&lt;, &quot;, &Tab;, &NewLine;, &#…;,
+// uppercase forms included).
+func hasHTMLEntity(text string) bool {
+	lower := asciiLower(text)
+	for _, entity := range []string{
+		"&lt;", "&gt;", "&quot;", "&apos;", "&amp;", "&#",
+		"&tab;", "&newline;",
+	} {
+		if strings.Contains(lower, entity) {
+			return true
+		}
+	}
+	return false
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets into the original body.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// decodeUTF16 decodes a UTF-16LE/BE body (BOM or the
+// telltale NUL pattern of ASCII markup) to UTF-8 text.
+func decodeUTF16(s string) (string, bool) {
+	bigEndian := false
+	rest := s
+	switch {
+	case strings.HasPrefix(s, "\xff\xfe"):
+		rest = s[2:]
+	case strings.HasPrefix(s, "\xfe\xff"):
+		bigEndian = true
+		rest = s[2:]
+	default:
+		if len(s) < 4 {
+			return "", false
+		}
+		// Bare UTF-16 ASCII markup: NULs on one side only.
+		le, be := 0, 0
+		for i := 0; i+1 < len(s) && i < 64; i += 2 {
+			if s[i] != 0 && s[i+1] == 0 {
+				le++
+			}
+			if s[i] == 0 && s[i+1] != 0 {
+				be++
+			}
+		}
+		if le >= 4 && be == 0 {
+		} else if be >= 4 && le == 0 {
+			bigEndian = true
+		} else {
+			return "", false
+		}
+	}
+	var b strings.Builder
+	for i := 0; i+1 < len(rest); i += 2 {
+		var r rune
+		if bigEndian {
+			r = rune(rest[i])<<8 | rune(rest[i+1])
+		} else {
+			r = rune(rest[i]) | rune(rest[i+1])<<8
+		}
+		if r >= 0xd800 && r <= 0xdbff && i+3 < len(rest) {
+			var lo rune
+			if bigEndian {
+				lo = rune(rest[i+2])<<8 | rune(rest[i+3])
+			} else {
+				lo = rune(rest[i+2]) | rune(rest[i+3])<<8
+			}
+			if lo >= 0xdc00 && lo <= 0xdfff {
+				r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
+				i += 2
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String(), true
 }
 
 // endpointTemplate renders scheme://host/path with

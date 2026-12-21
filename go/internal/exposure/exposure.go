@@ -56,6 +56,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // SensitiveNameTokens are field-name tokens that mark a value as
 // sensitive. Matched against whole tokens of a field name (split
 // on _/- and camelCase humps), never as substrings — so "author"
@@ -785,7 +790,7 @@ func normalizeIdentity(label string) string {
 // plain spelling. Host spelling, trailing dots and default vs
 // non-default ports never affect matching, which is by path.
 func normalizeURL(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	return strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 }
 

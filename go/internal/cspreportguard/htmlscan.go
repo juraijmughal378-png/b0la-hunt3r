@@ -36,8 +36,18 @@ func scanTags(body string, fn func(htmlTag)) {
 		return
 	}
 	lower := asciiLower(body)
-	templateDepth := 0
-	foreignDepth := 0
+	// Inert contexts nest on a stack, not counters: a
+	// misnested close pops everything up to its match,
+	// as the tree builder does (wave15, cspguard parity).
+	var inert []string
+	foreign := func() bool {
+		for _, n := range inert {
+			if n == "svg" || n == "math" {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -45,7 +55,21 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			rest := body[i+4:]
+			if strings.HasPrefix(rest, ">") {
+				i += 5 // abrupt closing <!-->
+				continue
+			}
+			if strings.HasPrefix(rest, "->") {
+				i += 6 // abrupt closing <!--->
+				continue
+			}
+			end := strings.Index(rest, "-->")
+			if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+				(end < 0 || bang < end) {
+				i += 4 + bang + 4 // incorrectly closed comment
+				continue
+			}
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
@@ -79,21 +103,24 @@ func scanTags(body string, fn func(htmlTag)) {
 		i = end
 		if closing {
 			switch name {
-			case "template":
-				if templateDepth > 0 {
-					templateDepth--
-				}
-			case "svg", "math":
-				if foreignDepth > 0 {
-					foreignDepth--
+			case "template", "svg", "math":
+				for d := len(inert) - 1; d >= 0; d-- {
+					if inert[d] == name {
+						inert = inert[:d]
+						break
+					}
 				}
 			}
 			continue
 		}
-		if name == "plaintext" {
+		if name == "plaintext" && !foreign() {
 			return
 		}
-		if rawTextElements[name] && foreignDepth == 0 {
+		// Script content is script-data even in foreign
+		// content (unless self-closed there): a "</svg>"
+		// spelled inside an SVG script is text (wave15).
+		if name == "script" && !(foreign() && selfClosing) ||
+			rawTextElements[name] && !foreign() {
 			close := rawTextClose(lower, name, i)
 			if close < 0 {
 				return // rest is raw text
@@ -105,26 +132,26 @@ func scanTags(body string, fn func(htmlTag)) {
 			i = close + gt + 1
 			continue
 		}
-		if templateDepth > 0 || foreignDepth > 0 {
+		if len(inert) > 0 {
 			switch name {
 			case "template":
-				if foreignDepth == 0 {
-					templateDepth++
+				if !foreign() {
+					inert = append(inert, name)
 				}
 			case "svg", "math":
 				if !selfClosing {
-					foreignDepth++
+					inert = append(inert, name)
 				}
 			}
 			continue
 		}
 		switch name {
 		case "template":
-			templateDepth = 1
+			inert = append(inert, name)
 			continue
 		case "svg", "math":
 			if !selfClosing {
-				foreignDepth = 1
+				inert = append(inert, name)
 			}
 			continue
 		}
@@ -248,28 +275,6 @@ func asciiLower(s string) string {
 		}
 	}
 	return string(b)
-}
-
-// cleanIdentity normalises an identity label for
-// aggregation and Detail: surrounding/internal whitespace
-// (including newlines) collapses, so padding cannot split
-// one identity or inject a fake detail line. An empty
-// result is not an identity.
-func cleanIdentity(label string) string {
-	return strings.Join(strings.Fields(label), " ")
-}
-
-// cleanMethod normalises a recorded method: control bytes
-// vanish (a NUL inside PO\x00ST is recording noise, not a
-// different method), whitespace collapses, upper case.
-func cleanMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
 }
 
 // cleanSegment percent-encodes control bytes in a path

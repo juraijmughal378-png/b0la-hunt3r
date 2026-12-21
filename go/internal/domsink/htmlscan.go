@@ -115,7 +115,11 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		if name == "template" {
+			// The template element itself is live DOM
+			// (its content is inert): emit it so its own
+			// event handlers are seen (wave45).
 			templateDepth = 1
+			fn(htmlTag{name: name, attrs: attrs, content: content})
 			continue
 		}
 		fn(htmlTag{name: name, attrs: attrs, content: content})

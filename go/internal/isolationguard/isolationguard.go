@@ -27,8 +27,9 @@
 // Verdicts:
 //   - isolationguard_coop_unsafe_none (loud): COOP is
 //     explicitly unsafe-none.
-//   - isolationguard_coop_missing (loud): https HTML
-//     response with no COOP at all.
+//   - isolationguard_coop_missing (loud): secure-context
+//     HTML response (https, or http on loopback) with no
+//     COOP at all.
 //   - isolationguard_coep_without_coop (loud): an
 //     embedding-restricting COEP (require-corp or
 //     credentialless; unsafe-none is no policy) while
@@ -69,6 +70,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictCOOPUnsafeNone      = "isolationguard_coop_unsafe_none"
 	VerdictCOOPMissing         = "isolationguard_coop_missing"
@@ -96,6 +102,13 @@ var sensitiveFeatures = map[string]bool{
 	"otp-credentials":           true,
 	"xr-spatial-tracking":       true, "local-fonts": true,
 	"window-management": true, "idle-detection": true,
+	// Sensor and legacy-powerful features: a wildcard
+	// grant hands motion/orientation data, same-origin
+	// document.domain relaxation or synchronous XHR to
+	// every embedded origin.
+	"accelerometer": true, "gyroscope": true,
+	"magnetometer": true, "ambient-light-sensor": true,
+	"document-domain": true, "sync-xhr": true,
 }
 
 // Entry is one aggregated isolationguard signal.
@@ -128,19 +141,30 @@ func (e Entry) Detail() string {
 		}
 	}
 	features := []string{}
+	seenFeature := map[string]bool{}
 	for _, f := range e.Features {
-		if sensitiveFeatures[f] {
+		if sensitiveFeatures[f] && !seenFeature[f] {
+			seenFeature[f] = true
 			features = append(features, f)
 		}
 	}
 	e.Features = features
+	statuses := []int{}
+	seenStatus := map[int]bool{}
+	for _, st := range e.Statuses {
+		if st >= 100 && st <= 599 && !seenStatus[st] {
+			seenStatus[st] = true
+			statuses = append(statuses, st)
+		}
+	}
+	e.Statuses = statuses
 	idsJoined := strings.Join(ids, ", ")
 	switch e.Verdict {
 	case VerdictCOOPUnsafeNone:
 		return fmt.Sprintf("%s %s sends Cross-Origin-Opener-Policy: unsafe-none — cross-origin openers keep a window handle on this page (tabnabbing/probing shape); %d hit(s), identities %s, statuses %v — signal only: some popup flows need it; fix if not: COOP same-origin (or same-origin-allow-popups)",
 			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
 	case VerdictCOOPMissing:
-		return fmt.Sprintf("%s %s is an https HTML page with no Cross-Origin-Opener-Policy — opener isolation left to browser defaults; %d hit(s), identities %s, statuses %v — signal only: confirm popup/OAuth flows tolerate it; fix: add COOP same-origin or same-origin-allow-popups",
+		return fmt.Sprintf("%s %s is a secure-context HTML page with no Cross-Origin-Opener-Policy — opener isolation left to browser defaults; %d hit(s), identities %s, statuses %v — signal only: confirm popup/OAuth flows tolerate it; fix: add COOP same-origin or same-origin-allow-popups",
 			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
 	case VerdictCOEPWithoutCOOP:
 		return fmt.Sprintf("%s %s sends Cross-Origin-Embedder-Policy without an isolating COOP — cross-origin isolation is never achieved, so the embedder restrictions buy nothing; %d hit(s), identities %s, statuses %v — signal only: confirm isolation was the intent; fix: pair COEP with COOP same-origin",
@@ -176,7 +200,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// hosts is different evidence and must not merge.
 	// The displayed template stays path-only; origin is
 	// a grouping/sort key only.
-	add := func(ex models.Exchange, origin, template, verdict string, loud bool, feature string) {
+	add := func(ex models.Exchange, origin, template, verdict string, loud bool, features ...string) {
 		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
@@ -195,8 +219,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			g.identities[label] = true
 		}
 		g.statuses[ex.Status] = true
-		if feature != "" {
-			g.features[feature] = true
+		for _, feature := range features {
+			if feature != "" {
+				g.features[feature] = true
+			}
 		}
 	}
 
@@ -215,42 +241,64 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		resp := ex.ResponseHeaders
 
+		// Every recorded value is judged, fail-closed:
+		// duplicate headers are combined by browsers, so
+		// a second COOP: unsafe-none (or CORP:
+		// cross-origin) must not hide behind a first
+		// isolating value, and isolation is claimed only
+		// when every recorded COOP value isolates.
 		coopPresent := models.HasHeader(resp, "cross-origin-opener-policy")
-		coopValue, coopKnown := firstToken(resp, "cross-origin-opener-policy")
-		coopUnsafe := coopKnown && coopValue == "unsafe-none"
-		coopIsolating := coopKnown &&
-			(coopValue == "same-origin" || coopValue == "same-origin-allow-popups" ||
-				coopValue == "noopener-allow-popups")
+		coopValues := headerTokens(resp, "cross-origin-opener-policy")
+		coopUnsafe := false
+		coopIsolating := len(coopValues) > 0
+		for _, v := range coopValues {
+			if v == "unsafe-none" {
+				coopUnsafe = true
+			}
+			if v != "same-origin" && v != "same-origin-allow-popups" &&
+				v != "noopener-allow-popups" {
+				coopIsolating = false
+			}
+		}
 
 		switch {
 		case coopUnsafe:
-			add(ex, origin, template, VerdictCOOPUnsafeNone, true, "")
+			add(ex, origin, template, VerdictCOOPUnsafeNone, true)
 		case coopIsolating:
-			add(ex, origin, template, VerdictIsolated, false, "")
-		case !coopPresent && isHTTPSHTML(ex):
-			add(ex, origin, template, VerdictCOOPMissing, true, "")
+			add(ex, origin, template, VerdictIsolated, false)
+		case !coopPresent && isSecureContextHTML(ex):
+			add(ex, origin, template, VerdictCOOPMissing, true)
 		}
 
 		if coepIsEmbedderPolicy(resp) && (!coopPresent || coopUnsafe) {
-			add(ex, origin, template, VerdictCOEPWithoutCOOP, true, "")
+			add(ex, origin, template, VerdictCOEPWithoutCOOP, true)
 		}
 
-		if corp, ok := firstToken(resp, "cross-origin-resource-policy"); ok &&
-			corp == "cross-origin" && ex.RequestHeaders != nil &&
+		corpCrossOrigin := false
+		for _, v := range headerTokens(resp, "cross-origin-resource-policy") {
+			if v == "cross-origin" {
+				corpCrossOrigin = true
+			}
+		}
+		if corpCrossOrigin && ex.RequestHeaders != nil &&
 			(models.HasHeader(ex.RequestHeaders, "authorization") ||
 				models.HasHeader(ex.RequestHeaders, "cookie")) {
-			add(ex, origin, template, VerdictCORPCrossOriginAuth, true, "")
+			add(ex, origin, template, VerdictCORPCrossOriginAuth, true)
 		}
 
-		for _, pp := range models.HeaderValues(resp, "permissions-policy") {
-			for _, feature := range wildcardFeatures(pp) {
-				add(ex, origin, template, VerdictPermissionsWildcard, true, feature)
-			}
+		// Permissions-Policy headers combine into one
+		// dictionary (later directives win), and one
+		// response is one hit however many features it
+		// grants to * — Hits counts responses, as for
+		// every other verdict.
+		if features := wildcardFeatures(strings.Join(
+			models.HeaderValues(resp, "permissions-policy"), ",")); len(features) > 0 {
+			add(ex, origin, template, VerdictPermissionsWildcard, true, features...)
 		}
 
 		if models.HasHeader(resp, "feature-policy") &&
 			!models.HasHeader(resp, "permissions-policy") {
-			add(ex, origin, template, VerdictFeaturePolicyLegacy, false, "")
+			add(ex, origin, template, VerdictFeaturePolicyLegacy, false)
 		}
 	}
 
@@ -292,10 +340,29 @@ func firstToken(headers []models.HeaderRecord, name string) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	return tokenOf(v), true
+}
+
+// tokenOf reduces one recorded header value to its
+// lower-cased first token (up to ';' or ',').
+func tokenOf(v string) string {
 	if i := strings.IndexAny(v, ";,"); i >= 0 {
 		v = v[:i]
 	}
-	return strings.ToLower(strings.Trim(v, " \t")), true
+	return strings.ToLower(strings.Trim(v, " \t"))
+}
+
+// headerTokens returns the first token of every recorded
+// value of a header, in recording order. An empty result
+// means no value was recorded (absent, or present with
+// value unknown) — never a guessed value.
+func headerTokens(headers []models.HeaderRecord, name string) []string {
+	values := models.HeaderValues(headers, name)
+	tokens := make([]string, 0, len(values))
+	for _, v := range values {
+		tokens = append(tokens, tokenOf(v))
+	}
+	return tokens
 }
 
 // coepIsEmbedderPolicy reports whether a COEP header
@@ -309,22 +376,36 @@ func coepIsEmbedderPolicy(headers []models.HeaderRecord) bool {
 	if !models.HasHeader(headers, "cross-origin-embedder-policy") {
 		return false
 	}
-	value, known := firstToken(headers, "cross-origin-embedder-policy")
-	if !known {
+	values := headerTokens(headers, "cross-origin-embedder-policy")
+	if len(values) == 0 {
 		return true
 	}
-	return value == "require-corp" || value == "credentialless"
+	for _, value := range values {
+		if value == "require-corp" || value == "credentialless" {
+			return true
+		}
+	}
+	return false
 }
 
-// isHTTPSHTML reports whether the exchange is an https
-// HTML document: the content-type essence is text/html
-// (or application/xhtml+xml) when a value was recorded —
-// a parameter merely mentioning text/html, or text/htmlx,
-// is not a page — else an anchored <html> document start
-// in the bounded body scan.
-func isHTTPSHTML(ex models.Exchange) bool {
+// isSecureContextHTML reports whether the exchange is an
+// HTML document in a secure context, where COOP applies:
+// https anywhere, or http on a loopback host (localhost
+// is potentially trustworthy, so a missing COOP there is
+// the same opener exposure). The content-type essence is
+// text/html (or application/xhtml+xml) when a value was
+// recorded — a parameter merely mentioning text/html, or
+// text/htmlx, is not a page — else an anchored <html>
+// document start in the bounded body scan.
+func isSecureContextHTML(ex models.Exchange) bool {
 	u, err := url.Parse(normaliseURL(ex.URL))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch {
+	case strings.EqualFold(u.Scheme, "https"):
+	case strings.EqualFold(u.Scheme, "http") && isLoopbackHost(u.Hostname()):
+	default:
 		return false
 	}
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
@@ -380,18 +461,24 @@ func sniffsHTMLDocument(body string) bool {
 
 // wildcardFeatures returns the sensitive features a
 // Permissions-Policy value grants to * (bare *, (*), or
-// a parenthesised list containing *).
+// a parenthesised list containing *). The value is a
+// structured-field dictionary: a repeated directive's
+// last occurrence wins, so "camera=*, camera=()" grants
+// nothing and must not read as a wildcard.
 func wildcardFeatures(value string) []string {
-	found := map[string]bool{}
+	lastAllow := map[string]string{}
 	for _, directive := range splitDirectives(value) {
 		name, allow, ok := strings.Cut(directive, "=")
 		if !ok {
 			continue
 		}
 		name = strings.ToLower(strings.Trim(name, " \t"))
-		if !sensitiveFeatures[name] {
-			continue
+		if sensitiveFeatures[name] {
+			lastAllow[name] = allow
 		}
+	}
+	found := map[string]bool{}
+	for name, allow := range lastAllow {
 		allow = strings.Trim(stripDirectiveParams(allow), " \t")
 		if len(allow) >= 2 && allow[0] == '(' && allow[len(allow)-1] == ')' {
 			allow = allow[1 : len(allow)-1]
@@ -513,23 +600,38 @@ func scrubTemplate(template string) string {
 		parts = append(parts, displaySegment(seg))
 	}
 	if len(parts) == 0 {
-		return template
+		return "/"
 	}
-	return "/" + strings.Join(parts, "/")
+	template = "/" + strings.Join(parts, "/")
+	if runes := []rune(template); len(runes) > 512 {
+		sum := sha256.Sum256([]byte(template))
+		template = string(runes[:512]) + "~" + hex.EncodeToString(sum[:4])
+	}
+	return template
 }
 
-// credentialPairSegment reports a "name:value" segment
-// whose name is a credential word (user:<value> and kin);
-// plain word pairs (en:us) stay structure.
+// credentialPairSegment reports a "name:value" or
+// "name=value" segment whose name is a credential word
+// (user:<value>, sessionid=<value> and kin — compound
+// and hyphenated spellings included, which previously
+// rode into templates verbatim); plain word pairs
+// (en:us) stay structure.
 func credentialPairSegment(seg string) bool {
-	name, _, ok := strings.Cut(seg, ":")
-	if !ok {
-		return false
-	}
-	switch strings.ToLower(name) {
-	case "user", "username", "password", "passwd", "root",
-		"token", "secret", "auth", "session", "api-key", "apikey":
-		return true
+	for _, sep := range []string{":", "="} {
+		name, _, ok := strings.Cut(seg, sep)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(name) {
+		case "user", "username", "password", "passwd", "pwd", "root",
+			"admin", "token", "secret", "auth", "session", "sessionid",
+			"session_id", "session-id", "api-key", "api_key", "apikey",
+			"x-api-key", "access_token", "access-token", "refresh_token",
+			"refresh-token", "id_token", "auth_token", "client_secret",
+			"client-secret", "private_key", "private-key",
+			"csrf_token", "xsrf_token", "bearer":
+			return true
+		}
 	}
 	return false
 }
@@ -596,12 +698,104 @@ func canonicalObjectID(segment string) (id, suffix string, ok bool) {
 // recording may need: tab/CR/LF removal and backslash
 // as slash for http/https.
 func normaliseURL(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
+	raw = foldAuthoritySpelling(raw)
 	if lower := strings.ToLower(raw); strings.HasPrefix(lower, "http:") ||
 		strings.HasPrefix(lower, "https:") {
 		raw = strings.ReplaceAll(raw, "\\", "/")
 	}
 	return raw
+}
+
+// foldAuthoritySpelling folds lookalike spellings in the
+// scheme and authority only (ｈttps://%65xample.test,
+// user＠host, host：443): a browser resolves those to the
+// plain origin, while net/url rejects or splits them, so
+// the page was invisible or grouped apart. The path is
+// left exactly as recorded. Percent-escapes in the host
+// decode after the userinfo split, as a URL parser does.
+func foldAuthoritySpelling(raw string) string {
+	rest, prefix := raw, ""
+	if i := strings.Index(raw, ":"); i > 0 {
+		scheme := foldLookalikes(raw[:i])
+		after := raw[i+1:]
+		// Authority form only: scheme, then slashes.
+		j := 0
+		for j < len(after) && (after[j] == '/' || after[j] == '\\') {
+			j++
+		}
+		if j == 0 {
+			// Fullwidth slashes after the colon.
+			folded := foldLookalikes(after)
+			k := 0
+			for k < len(folded) && folded[k] == '/' {
+				k++
+			}
+			if k == 0 {
+				return raw
+			}
+			after, j = folded, k
+		}
+		prefix = scheme + ":" + strings.Repeat("/", j)
+		rest = after[j:]
+	} else if strings.HasPrefix(raw, "//") {
+		prefix, rest = "//", raw[2:]
+	} else {
+		return raw
+	}
+	end := len(rest)
+	if i := strings.IndexAny(rest, "/\\?#"); i >= 0 {
+		end = i
+	}
+	authority := foldLookalikes(rest[:end])
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[:at+1] + percentDecodeHost(authority[at+1:])
+	} else {
+		authority = percentDecodeHost(authority)
+	}
+	return prefix + authority + rest[end:]
+}
+
+// percentDecodeHost decodes %XX escapes in a host[:port]
+// authority part; the port spelling is left alone.
+func percentDecodeHost(hostport string) string {
+	host, port := hostport, ""
+	if strings.HasPrefix(hostport, "[") {
+		if j := strings.Index(hostport, "]"); j >= 0 {
+			host, port = hostport[:j+1], hostport[j+1:]
+		}
+	} else if i := strings.LastIndex(hostport, ":"); i >= 0 {
+		host, port = hostport[:i], hostport[i:]
+	}
+	if !strings.Contains(host, "%") {
+		return hostport
+	}
+	var b strings.Builder
+	for i := 0; i < len(host); i++ {
+		if host[i] == '%' && i+2 < len(host) {
+			if hi, ok1 := hexValue(host[i+1]); ok1 {
+				if lo, ok2 := hexValue(host[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(host[i])
+	}
+	return b.String() + port
+}
+
+func hexValue(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
 }
 
 // canonicalOrigin folds origin spellings a browser treats
@@ -619,6 +813,26 @@ func canonicalOrigin(rawURL string) (string, bool) {
 		return "", true
 	}
 	host = strings.TrimRight(strings.ToLower(host), ".")
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		// Punycode and Unicode spellings of one host are
+		// one origin; a decoded homoglyph folds too.
+		host = foldLookalikes(strings.Join(labels, "."))
+	}
+	if n, ok := parseAtonIPv4(host); ok {
+		// inet_aton spellings (0x7f000001, 127.1, octal)
+		// are the dotted-quad host a browser resolves;
+		// without folding, one origin split into several
+		// evidence groups (pathnorm precedent).
+		host = net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)).String()
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
@@ -640,6 +854,146 @@ func canonicalOrigin(rawURL string) (string, bool) {
 		}
 	}
 	return origin, true
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492), bounded and total (pathnorm precedent).
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
+}
+
+// isLoopbackHost reports whether a recorded hostname is
+// a loopback spelling: localhost, *.localhost, ::1, an
+// IPv4-mapped loopback, or a 127/8 address in dotted,
+// shortened or integer inet_aton form.
+func isLoopbackHost(host string) bool {
+	host = strings.TrimRight(strings.ToLower(foldLookalikes(host)), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if n, ok := parseAtonIPv4(host); ok {
+		return n>>24 == 127
+	}
+	return false
+}
+
+// parseAtonIPv4 parses inet_aton IPv4 spellings (1-4
+// parts, decimal/octal/hex) to a 32-bit address
+// (pathnorm precedent, kept local to this package).
+func parseAtonIPv4(s string) (uint32, bool) {
+	parts := strings.Split(s, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			v, err = strconv.ParseUint(part, 10, 32)
+			if err != nil {
+				return 0, false
+			}
+		}
+		vals[i] = v
+	}
+	last := vals[len(vals)-1]
+	remaining := 4 - (len(vals) - 1)
+	if last >= 1<<(8*remaining) {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(last)
+	return addr, true
 }
 
 // stripDirectiveParams drops structured-field dictionary
@@ -680,7 +1034,7 @@ func stripDirectiveParams(allow string) string {
 
 var homoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
-	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd', 'ӏ': 'l',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
 	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
 	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
