@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -103,7 +104,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if identity := normalizeLabel(ex.IdentityLabel); identity != "" {
+				g.identities[identity] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -138,15 +141,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // or without parentheses) and Reflect.construct.
 // Matches glued to an identifier or a dot on either
 // side are lookalikes, not the global constructor.
+// Capture groups: 1 = global qualifier name (may be
+// empty), 2 = constructor name as spelled. Both are
+// checked against snippet-local shadowing in scan.
+const ctorQualifier = `(?:(window|globalThis|self)\s*\.\s*)?`
+
 var ctorPatterns = []struct {
 	re      *regexp.Regexp
 	verdict string
 	shape   string
 }{
-	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `(?:webkit)?AudioContext`), VerdictContext, "new AudioContext"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `(?:webkit)?AudioContext`), VerdictContext, "new AudioContext"},
-	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `OfflineAudioContext`), VerdictOfflineContext, "new OfflineAudioContext"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `OfflineAudioContext`), VerdictOfflineContext, "new OfflineAudioContext"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + ctorQualifier + `((?:webkit)?AudioContext)`), VerdictContext, "new AudioContext"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*(?:\?\.)?\s*\(\s*(?:\(\s*)*` + ctorQualifier + `((?:webkit)?AudioContext)`), VerdictContext, "new AudioContext"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + ctorQualifier + `(OfflineAudioContext)`), VerdictOfflineContext, "new OfflineAudioContext"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*(?:\?\.)?\s*\(\s*(?:\(\s*)*` + ctorQualifier + `(OfflineAudioContext)`), VerdictOfflineContext, "new OfflineAudioContext"},
 }
 
 // scanNeedles is the cheap prefilter: every matchable
@@ -176,13 +184,59 @@ var (
 	aliasAssignRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?|\|\||&&)?=`)
 	aliasUseRe = regexp.MustCompile(
-		`(?:new\s*(?:\(\s*)*|Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*)` +
+		`(?:new\s*(?:\(\s*)*|Reflect\s*\.\s*construct\s*(?:\?\.)?\s*\(\s*(?:\(\s*)*)` +
 			`([A-Za-z_$][A-Za-z0-9_$]*)`)
-	aliasRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*` + globalQualifier +
+	aliasRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*` + ctorQualifier +
 		`((?:webkit)?AudioContext|OfflineAudioContext)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
 	aliasCopyRHSRe = regexp.MustCompile(
 		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	// Chained assignment prefix: B = A = AudioContext.
+	aliasChainRe = regexp.MustCompile(
+		`^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=`)
+	// Destructured constructor: const {AudioContext: AC}
+	// = window; (source must be a global object spelling).
+	aliasDestructureRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{\s*((?:webkit)?AudioContext|OfflineAudioContext)\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^}]*)?\}\s*=\s*(window|globalThis|self)\b`)
 )
+
+// shadowRes are snippet-local binding shapes for the
+// names scan cares about: a declared/parameter/
+// destructured AudioContext (or window) is somebody
+// else's object, not the platform constructor. A
+// declaration from the real constructor still counts
+// through alias tracking (const AudioContext =
+// window.AudioContext), because scanAliases tracks it
+// while the direct shape is suppressed.
+var shadowRes = func() map[string][]*regexp.Regexp {
+	out := map[string][]*regexp.Regexp{}
+	for _, name := range []string{
+		"AudioContext", "webkitAudioContext",
+		"OfflineAudioContext", "window", "globalThis",
+		"self", "Reflect",
+	} {
+		out[name] = []*regexp.Regexp{
+			regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b`),
+			regexp.MustCompile(`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + name + `\b`),
+			regexp.MustCompile(`\b` + name + `\s*=>`),
+			regexp.MustCompile(`\([^)]*\b` + name + `\b[^)]*\)\s*=>`),
+			regexp.MustCompile(`\b(?:const|let|var)\s*(?:\{(?:[^}]*?,)?\s*` + name + `\s*(?:[,}=])|\{[^}]*:\s*` + name + `\s*(?:[,}=])|\[(?:[^\]]*?,)?\s*` + name + `\s*(?:[,=\]]))`),
+			regexp.MustCompile(`\bcatch\s*\(\s*\{[^}]*\b` + name + `\b`),
+		}
+	}
+	return out
+}()
+
+func shadowedName(code, name string) bool {
+	if !strings.Contains(code, name) {
+		return false
+	}
+	for _, re := range shadowRes[name] {
+		if re.MatchString(code) {
+			return true
+		}
+	}
+	return false
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
@@ -201,43 +255,106 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, _ := lexJS(snippet)
+		shadowCache := map[string]bool{}
+		shadowed := func(name string) bool {
+			if v, ok := shadowCache[name]; ok {
+				return v
+			}
+			v := shadowedName(code, name)
+			shadowCache[name] = v
+			return v
+		}
 		for _, p := range ctorPatterns {
-			for _, m := range p.re.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
-					emit(p.verdict, p.shape)
+			for _, m := range p.re.FindAllStringSubmatchIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
+					continue
 				}
+				qualifier, ctor := "", code[m[4]:m[5]]
+				if m[2] >= 0 {
+					qualifier = code[m[2]:m[3]]
+				}
+				if qualifier != "" && shadowed(qualifier) {
+					continue
+				}
+				if qualifier == "" && shadowed(ctor) {
+					continue
+				}
+				if strings.Contains(code[m[0]:m[1]], "Reflect") &&
+					shadowed("Reflect") {
+					continue
+				}
+				emit(p.verdict, p.shape)
 			}
 		}
-		scanAliases(code, emit)
+		scanAliases(code, shadowed, emit)
 	}
 }
 
-func scanAliases(code string, emit func(verdict, shape string)) {
+func scanAliases(code string, shadowed func(string) bool, emit func(verdict, shape string)) {
 	type alias struct{ verdict, shape string }
 	type event struct {
 		at     int
 		assign bool
 		name   string
 		rhs    string
-		logic  bool
+		logic  string // "", "||", "??" or "&&"
+		preset *alias // destructured constructor
 	}
 	var events []event
-	for _, m := range aliasAssignRe.FindAllStringSubmatchIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) || isCompareOrArrow(code, m[1]) {
+	// Destructured constructors first: assignment-shaped
+	// text inside one (a default value) is not a
+	// reassignment of the bound name.
+	var destructureSpans [][2]int
+	for _, m := range aliasDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed(code[m[6]:m[7]]) {
 			continue
+		}
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+		name := code[m[2]:m[3]]
+		if m[4] >= 0 {
+			name = code[m[4]:m[5]]
+		}
+		a := alias{VerdictContext, "new AudioContext"}
+		if code[m[2]:m[3]] == "OfflineAudioContext" {
+			a = alias{VerdictOfflineContext, "new OfflineAudioContext"}
+		}
+		events = append(events, event{
+			at: m[0], assign: true, name: name, preset: &a,
+		})
+	}
+	inDestructure := func(at int) bool {
+		for _, span := range destructureSpans {
+			if at >= span[0] && at < span[1] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, m := range aliasAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || isCompareOrArrow(code, m[1]) ||
+			inDestructure(m[0]) {
+			continue
+		}
+		logic := ""
+		if m[4] >= 0 {
+			logic = code[m[4]:m[5]]
 		}
 		events = append(events, event{
 			at: m[0], assign: true, name: code[m[2]:m[3]],
-			rhs: code[m[1]:], logic: m[4] >= 0,
+			rhs: code[m[1]:], logic: logic,
 		})
 	}
 	for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
 		if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
 			continue
 		}
-		switch code[m[2]:m[3]] {
+		switch name := code[m[2]:m[3]]; name {
 		case "AudioContext", "webkitAudioContext", "OfflineAudioContext":
-			continue // direct shape, already counted
+			if !shadowed(name) {
+				continue // direct shape, already counted
+			}
+			// Shadowed spelling: counts only if alias
+			// tracking proved it holds the real ctor.
 		}
 		events = append(events, event{
 			at: m[0], name: code[m[2]:m[3]],
@@ -257,21 +374,48 @@ func scanAliases(code string, emit func(verdict, shape string)) {
 			}
 			continue
 		}
-		if m := aliasRHSRe.FindStringSubmatch(e.rhs); m != nil {
-			if m[1] == "OfflineAudioContext" {
-				tracked[e.name] = alias{VerdictOfflineContext, "new OfflineAudioContext"}
-			} else {
-				tracked[e.name] = alias{VerdictContext, "new AudioContext"}
-			}
+		if e.preset != nil {
+			tracked[e.name] = *e.preset
 			continue
 		}
-		if m := aliasCopyRHSRe.FindStringSubmatch(e.rhs); m != nil {
+		// Chained assignment: B = A = AudioContext binds
+		// the same value to B as to A.
+		rhs := e.rhs
+		for range 4 {
+			loc := aliasChainRe.FindStringIndex(rhs)
+			if loc == nil || isCompareOrArrow(rhs, loc[1]) {
+				break
+			}
+			rhs = rhs[loc[1]:]
+		}
+		if m := aliasRHSRe.FindStringSubmatch(rhs); m != nil {
+			qualifier, ctor := m[1], m[2]
+			if qualifier != "" && shadowed(qualifier) {
+				// Fake global object: fall through.
+			} else if qualifier == "" && shadowed(ctor) {
+				if a, ok := tracked[ctor]; ok {
+					tracked[e.name] = a
+					continue
+				}
+				// Shadowed bare name, not proven real.
+			} else {
+				if ctor == "OfflineAudioContext" {
+					tracked[e.name] = alias{VerdictOfflineContext, "new OfflineAudioContext"}
+				} else {
+					tracked[e.name] = alias{VerdictContext, "new AudioContext"}
+				}
+				continue
+			}
+		}
+		if m := aliasCopyRHSRe.FindStringSubmatch(rhs); m != nil {
 			if a, ok := tracked[m[1]]; ok {
 				tracked[e.name] = a
 				continue
 			}
 		}
-		if !e.logic {
+		// ||= and ??= keep a truthy/non-nullish tracked
+		// constructor; plain = and &&= replace it.
+		if e.logic != "||" && e.logic != "??" {
 			delete(tracked, e.name)
 		}
 	}
@@ -308,6 +452,9 @@ func boundaryAfter(code string, i int) bool {
 		return true
 	}
 	c := code[i]
+	if c == '?' && i+1 < len(code) && code[i+1] == '.' {
+		return false // new Name?.() is not valid JS
+	}
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
@@ -355,25 +502,32 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings of one
-// identity aggregate together and a label cannot
-// inject lines into a rendered detail.
+// normalizeLabel folds an identity label to its first
+// field, dropping zero-width/format characters and
+// blanking controls (including U+2028/U+2029), so
+// padded spellings aggregate and no label can inject
+// Detail lines or fake extra identities.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// normalizeMethod upper-cases a method and drops all
+// whitespace/control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
@@ -390,6 +544,17 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
+	// Browsers IDNA-fold fullwidth spellings and read
+	// U+3002/U+FF61 as label dots before resolving.
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61:
+			return '.'
+		}
+		return r
+	}, host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
@@ -455,7 +620,10 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || r == 0x85 ||
+				r == 0x2028 || r == 0x2029 ||
+				r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+				r >= 0x202a && r <= 0x202e {
 				return -1
 			}
 			return r

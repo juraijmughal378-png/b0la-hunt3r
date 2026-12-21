@@ -84,6 +84,99 @@ func normalizeIdentityLabel(label string) string {
 	return ""
 }
 
+// usableCanary reports whether a canary marker is strong
+// enough to be content proof on its own. A whitespace, very
+// short, or low-entropy marker (" ", "a", "42", "aaaaaaaa",
+// "abababab", "123123123") appears in unrelated bodies, so
+// substring presence would fabricate a policy_violation; such
+// a marker is ignored and the ID-based content check decides
+// instead. Real canaries are long random tokens, well above
+// the floor. Surrounding padding is not part of the marker:
+// a marker recorded as "  CANARY-XYZ-99  " is searched for
+// trimmed, or the leak that carries the bare token is missed.
+func usableCanary(marker string) bool {
+	runes := []rune(strings.TrimSpace(marker))
+	if len(runes) < 8 {
+		return false
+	}
+	distinct := map[rune]bool{}
+	for _, r := range runes {
+		distinct[r] = true
+	}
+	return len(distinct) >= 4
+}
+
+// canaryNeedle is the exact string searched for in a response
+// body: the marker without recording padding.
+func canaryNeedle(marker string) string {
+	return strings.TrimSpace(marker)
+}
+
+// canonicalObjectID folds ID spellings that name the same
+// object, exactly as the ownership map keys them: numeric
+// leading zeros (signed too, so -05/-5 and -0/0 collide) and
+// UUID/ObjectId case. The map stores the raw first-seen
+// spelling, so without this a leak body naming "042" or a
+// lower-cased UUID never matched the object learned as "42"
+// or upper-case, and the violation was missed. Padding is
+// NOT folded: " 42" names no object.
+func canonicalObjectID(id string) string {
+	digits := strings.TrimPrefix(id, "-")
+	numeric := digits != ""
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			numeric = false
+			break
+		}
+	}
+	if numeric {
+		trimmed := strings.TrimLeft(digits, "0")
+		if trimmed == "" {
+			return "0"
+		}
+		if strings.HasPrefix(id, "-") {
+			return "-" + trimmed
+		}
+		return trimmed
+	}
+	if isUUIDShape(id) || isObjectIDShape(id) {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
+func isHexString(s string) bool {
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isUUIDShape(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i, r := range id {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !isHexString(string(r)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isObjectIDShape(id string) bool {
+	return len(id) == 24 && isHexString(id)
+}
+
 // AccessMatrix is the derived expected-access matrix: one
 // AccessExpectation per (identity, object) pair. Built by
 // BuildAccessMatrix; queried with Expected / ExpectationFor.
@@ -95,6 +188,9 @@ type AccessMatrix struct {
 // expectation, in first-seen order.
 func (m *AccessMatrix) Identities() []string {
 	labels := []string{}
+	if m == nil {
+		return labels
+	}
 	seen := map[string]bool{}
 	for _, exp := range m.expectations {
 		if !seen[exp.IdentityLabel] {
@@ -108,6 +204,9 @@ func (m *AccessMatrix) Identities() []string {
 // Expectations returns every cell of the matrix, in build order
 // (object by object, identity by identity).
 func (m *AccessMatrix) Expectations() []models.AccessExpectation {
+	if m == nil {
+		return []models.AccessExpectation{}
+	}
 	out := make([]models.AccessExpectation, len(m.expectations))
 	copy(out, m.expectations)
 	return out
@@ -120,10 +219,13 @@ func (m *AccessMatrix) Expectations() []models.AccessExpectation {
 // different families: genuinely ambiguous, so no expectation is
 // invented for it.
 func (m *AccessMatrix) ExpectationFor(identityLabel string, obj models.OwnedObject) *models.AccessExpectation {
+	if m == nil {
+		return nil
+	}
 	identityLabel = normalizeIdentityLabel(identityLabel)
 	var first *models.AccessExpectation
 	for i, exp := range m.expectations {
-		if exp.IdentityLabel == identityLabel && exp.ObjectID == obj.ObjectID && exp.SourceEndpoint == obj.SourceEndpoint {
+		if exp.IdentityLabel == identityLabel && canonicalObjectID(exp.ObjectID) == canonicalObjectID(obj.ObjectID) && exp.SourceEndpoint == obj.SourceEndpoint {
 			if first == nil {
 				c := m.expectations[i]
 				first = &c
@@ -141,10 +243,13 @@ func (m *AccessMatrix) ExpectationFor(identityLabel string, obj models.OwnedObje
 // source_endpoint ("<METHOD> <url>") and restricts the lookup to
 // cells for that exact object.
 func (m *AccessMatrix) Expected(identityLabel, objectID string, endpoint ...string) string {
+	if m == nil {
+		return ""
+	}
 	identityLabel = normalizeIdentityLabel(identityLabel)
 	values := map[string]bool{}
 	for _, exp := range m.expectations {
-		if exp.IdentityLabel != identityLabel || exp.ObjectID != objectID {
+		if exp.IdentityLabel != identityLabel || canonicalObjectID(exp.ObjectID) != canonicalObjectID(objectID) {
 			continue
 		}
 		if len(endpoint) > 0 && exp.SourceEndpoint != endpoint[0] {
@@ -175,8 +280,15 @@ func (m *AccessMatrix) Expected(identityLabel, objectID string, endpoint ...stri
 // holds in several families of one endpoint) are stored once.
 //
 // An error is returned for an override whose Expected is not
-// "allowed" or "denied".
+// "allowed" or "denied" or whose ObjectID is empty. ObjectID
+// matching folds canonical spellings (leading zeros, UUID
+// case; no trimming) and a
+// repeated override for one pair resolves last-wins. A nil
+// ownership map is an error, not a panic.
 func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, overrides []models.PolicyOverride) (*AccessMatrix, error) {
+	if ownership == nil {
+		return nil, fmt.Errorf("BuildAccessMatrix: ownership map is nil")
+	}
 	objects := ownership.AllObjects()
 	var labels []string
 	if identities == nil {
@@ -217,6 +329,10 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 		if identity == "" {
 			continue
 		}
+		objectID := override.ObjectID
+		if objectID == "" {
+			return nil, fmt.Errorf("PolicyOverride for %q has an empty ObjectID (use %q for every object).", identity, Wildcard)
+		}
 		found := false
 		for _, label := range labels {
 			if label == identity {
@@ -227,7 +343,7 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 		if !found {
 			labels = append(labels, identity)
 		}
-		declared[declaredKey{identity, override.ObjectID}] = override.Expected
+		declared[declaredKey{identity, canonicalObjectID(objectID)}] = override.Expected
 	}
 
 	expectations := []models.AccessExpectation{}
@@ -245,7 +361,7 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 			default:
 				expected, basis = Denied, "non-owner"
 			}
-			override, ok := declared[declaredKey{label, obj.ObjectID}]
+			override, ok := declared[declaredKey{label, canonicalObjectID(obj.ObjectID)}]
 			if !ok {
 				override, ok = declared[declaredKey{label, Wildcard}]
 			}
@@ -293,7 +409,7 @@ func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
 		}
 	}
 	for _, shared := range own.SharedObjects() {
-		if shared.ObjectID != obj.ObjectID {
+		if canonicalObjectID(shared.ObjectID) != canonicalObjectID(obj.ObjectID) {
 			continue
 		}
 		if shared.SourceEndpoint == obj.SourceEndpoint {
@@ -306,7 +422,7 @@ func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
 			return true
 		}
 		for _, segment := range endpointPathSegments(shared.SourceEndpoint) {
-			if segment == obj.ObjectID {
+			if canonicalObjectID(segment) == canonicalObjectID(obj.ObjectID) {
 				return true
 			}
 		}
@@ -342,8 +458,8 @@ func endpointPathSegments(endpoint string) []string {
 // which is exactly what makes "2xx but no content" inconclusive
 // rather than a violation in ClassifyAccess.
 func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bool {
-	if obj.CanaryMarker != "" {
-		return strings.Contains(exchange.ResponseBody, obj.CanaryMarker)
+	if usableCanary(obj.CanaryMarker) {
+		return strings.Contains(exchange.ResponseBody, canaryNeedle(obj.CanaryMarker))
 	}
 	if exchange.ResponseBody == "" {
 		return false
@@ -359,14 +475,14 @@ func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bo
 	urlHasID := false
 	if parsed, err := url.Parse(exchange.URL); err == nil {
 		for _, segment := range strings.Split(parsed.Path, "/") {
-			if segment == obj.ObjectID {
+			if canonicalObjectID(segment) == canonicalObjectID(obj.ObjectID) {
 				urlHasID = true
 				break
 			}
 		}
 	}
 	for _, ref := range ownership.ExtractObjectRefs(probe) {
-		if ref.ObjectID != obj.ObjectID {
+		if canonicalObjectID(ref.ObjectID) != canonicalObjectID(obj.ObjectID) {
 			continue
 		}
 		if strings.HasPrefix(ref.Family, family+"#") &&
@@ -379,6 +495,78 @@ func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bo
 		if collectionBridge(family, ref) {
 			return true
 		}
+		if collectionNamedField(family, ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectionNamedField recognises an aggregate/search response
+// that names the object's own collection as the field holding
+// the element: {"things":[{"id":42}]} for a thing learned from
+// api/things/{id} (or api/things), optionally under recognised
+// envelopes (data.things.id, things.items.id). The field must
+// name this collection exactly — a sibling collection reusing
+// the bare ID ({"widgets":[{"id":42}]}) and a nested owner
+// ({"things":[{"owner":{"id":42}}]}) never count. Without this,
+// an aggregate-endpoint leak of a private object was invisible
+// to the matrix even though the body names the collection.
+func collectionNamedField(family string, ref models.ObjectRef) bool {
+	_, field, hasField := strings.Cut(ref.Family, "#")
+	if !hasField {
+		return false
+	}
+	segments := strings.Split(family, "/")
+	collection := segments[len(segments)-1]
+	if collection == "{id}" {
+		if len(segments) < 2 {
+			return false // root detail has no collection name
+		}
+		collection = segments[len(segments)-2]
+	}
+	if collection == "" || collection == "{id}" {
+		return false
+	}
+	parts := strings.Split(field, ".")
+	leaf := parts[len(parts)-1]
+	if !strings.EqualFold(leaf, "id") && !strings.EqualFold(leaf, "_id") {
+		return false
+	}
+	// The chain must be recognised envelopes around exactly
+	// one occurrence of the collection name. Enumerating the
+	// collection's position (instead of stripping envelopes
+	// from both ends) keeps an envelope-named collection
+	// itself recognisable: {"data":[{"id":42}]} for an object
+	// learned from api/data/{id}, or {"items":[...]} from
+	// api/items/{id}, where stripping ate the collection.
+	chain := parts[:len(parts)-1]
+	for i, key := range chain {
+		if !strings.EqualFold(key, collection) {
+			continue
+		}
+		ok := true
+		for j, other := range chain {
+			if j != i && !isEnvelopeKey(other) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isEnvelopeKey reports whether a body field key is a
+// recognised list/response envelope (see isElementIdentityField).
+func isEnvelopeKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "items", "item", "data", "results", "result", "records", "record",
+		"entries", "entry", "list", "rows", "row", "content",
+		"payload", "response", "node", "nodes", "edges", "edge":
+		return true
 	}
 	return false
 }
@@ -419,7 +607,8 @@ func collectionBridge(family string, ref models.ObjectRef) bool {
 // isElementIdentityField reports whether a body field path
 // names the identity of an element itself: a bare "id" (or
 // "_id"), or "id" under a chain of recognised envelope keys
-// (items.id, data.items.id). Envelope and leaf spellings are
+// (items.id, data.items.id, Relay data.edges.node.id).
+// Envelope and leaf spellings are
 // case-insensitive, so PascalCase APIs (Items.Id, DATA.ID)
 // count too. Any other key in the chain — owner.id,
 // data.owner.id, thing_id — names a different object and
@@ -427,15 +616,11 @@ func collectionBridge(family string, ref models.ObjectRef) bool {
 func isElementIdentityField(field string) bool {
 	parts := strings.Split(field, ".")
 	leaf := parts[len(parts)-1]
-	if !strings.EqualFold(leaf, "id") && leaf != "_id" {
+	if !strings.EqualFold(leaf, "id") && !strings.EqualFold(leaf, "_id") {
 		return false
 	}
 	for _, envelope := range parts[:len(parts)-1] {
-		switch strings.ToLower(envelope) {
-		case "items", "item", "data", "results", "result", "records", "record",
-			"entries", "entry", "list", "rows", "row", "content",
-			"payload", "response":
-		default:
+		if !isEnvelopeKey(envelope) {
 			return false
 		}
 	}
@@ -548,12 +733,13 @@ func ClassifyAccess(matrix *AccessMatrix, obj models.OwnedObject, identityLabel 
 // refExplainsObject reports whether ref is a sighting of an
 // object from family: the exact family (path ID), an
 // element-identity field under it, the collection/detail
-// bridge, or the detail path of a list-learned object. A ref
-// no candidate explains — a sibling collection reusing the
-// bare ID, a search result, a nested owner.id — is not a
-// sighting of the object and earns no verdict: in particular
-// a sibling collection's 403 must not read as as_expected
-// for the private object.
+// bridge, a collection-named aggregate field, or the detail
+// path of a list-learned object. A ref no candidate explains
+// — a sibling collection reusing the bare ID, an aggregate
+// field naming a different collection, a nested owner.id —
+// is not a sighting of the object and earns no verdict: in
+// particular a sibling collection's 403 must not read as
+// as_expected for the private object.
 func refExplainsObject(family string, ref models.ObjectRef) bool {
 	if ref.Family == family {
 		return true
@@ -569,13 +755,15 @@ func refExplainsObject(family string, ref models.ObjectRef) bool {
 		isElementIdentityField(ref.Family[len(family)+1:]) {
 		return true
 	}
-	return collectionBridge(family, ref)
+	return collectionBridge(family, ref) || collectionNamedField(family, ref)
 }
 
 // VerdictsForExchange classifies every map-known object one
 // recorded exchange touched, for the identity that made it: one
-// verdict per distinct object ID extracted from the exchange, in
-// first-seen order. Objects the map does not know are skipped (no
+// verdict per distinct object (ID + source endpoint) extracted
+// from the exchange, in first-seen order — the same bare ID
+// leaked from two collections in one aggregate response earns
+// two verdicts, not one. Objects the map does not know are skipped (no
 // ground truth, no verdict), as are refs no known object's
 // family explains. Content presence is decided per object by
 // ResponseContainsObject. Finally, any canary object whose
@@ -584,27 +772,30 @@ func refExplainsObject(family string, ref models.ObjectRef) bool {
 // riding inside another object's element, or one hidden behind
 // a same-ID namesake must not pass unseen.
 func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exchange models.Exchange) []models.AccessVerdict {
+	if matrix == nil || own == nil {
+		return []models.AccessVerdict{}
+	}
 	objects := own.AllObjects()
 	byID := map[string][]models.OwnedObject{}
 	for _, obj := range objects {
-		byID[obj.ObjectID] = append(byID[obj.ObjectID], obj)
+		key := canonicalObjectID(obj.ObjectID)
+		byID[key] = append(byID[key], obj)
 	}
 	verdicts := []models.AccessVerdict{}
-	seen := map[string]bool{}
 	verdicted := map[string]bool{}
 	objectKey := func(obj models.OwnedObject) string {
 		return obj.ObjectID + "\x00" + obj.SourceEndpoint
 	}
 	for _, ref := range ownership.ExtractObjectRefs(exchange) {
-		if seen[ref.ObjectID] {
-			continue
-		}
-		candidates, ok := byID[ref.ObjectID]
+		candidates, ok := byID[canonicalObjectID(ref.ObjectID)]
 		if !ok {
 			continue
 		}
 		var obj *models.OwnedObject
 		for i, candidate := range candidates {
+			if verdicted[objectKey(candidate)] {
+				continue
+			}
 			family := ownership.EndpointFamily(candidate.SourceEndpoint, candidate.ObjectID)
 			// The candidate whose family actually explains
 			// this ref wins over a bare-ID namesake from
@@ -617,7 +808,6 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 		if obj == nil {
 			continue
 		}
-		seen[ref.ObjectID] = true
 		verdicted[objectKey(*obj)] = true
 		verdicts = append(verdicts, ClassifyAccess(
 			matrix, *obj,
@@ -626,10 +816,10 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 		))
 	}
 	for _, obj := range objects {
-		if obj.CanaryMarker == "" || verdicted[objectKey(obj)] {
+		if !usableCanary(obj.CanaryMarker) || verdicted[objectKey(obj)] {
 			continue
 		}
-		if !strings.Contains(exchange.ResponseBody, obj.CanaryMarker) {
+		if !strings.Contains(exchange.ResponseBody, canaryNeedle(obj.CanaryMarker)) {
 			continue
 		}
 		verdicted[objectKey(obj)] = true

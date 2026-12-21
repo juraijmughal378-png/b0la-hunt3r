@@ -51,6 +51,9 @@
 package adminpath
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -117,7 +120,22 @@ func isValidationFailure(status int) bool {
 // are normalised away before judging, and a segment carrying
 // control characters folds to {redacted} so it cannot forge
 // report lines.
+// cleanURL strips the bytes browsers strip before URL
+// resolution: tab/CR/LF anywhere (ad\tmin is the admin
+// route to a browser, wave 37, mirroring debugpath) and
+// leading C0 controls/spaces.
+func cleanURL(rawURL string) string {
+	rawURL = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, rawURL)
+	return strings.TrimLeft(rawURL, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+}
+
 func routeOf(rawURL string) (template, segment string) {
+	rawURL = cleanURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		// A backslash authority (http://lab\admin\users)
@@ -129,11 +147,26 @@ func routeOf(rawURL string) (template, segment string) {
 		}
 	}
 	segments := []string{}
-	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
+	for _, seg := range strings.FieldsFunc(foldLookalikes(parsed.Path), func(r rune) bool {
 		return r == '/' || r == '\\'
 	}) {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
+		}
+		// NTFS ADS and NUL-truncation spellings reach the
+		// same handler (admin::$DATA, admin%00.png), and
+		// Windows/IIS strips trailing dots/spaces
+		// (admin., admin%20): fold all to the plain
+		// segment so they aggregate with it (wave 9).
+		// Pure dot segments keep their meaning.
+		if i := strings.Index(seg, "::$"); i >= 0 {
+			seg = seg[:i]
+		}
+		if i := strings.Index(seg, "\x00"); i >= 0 {
+			seg = seg[:i]
+		}
+		if trimmed := strings.TrimRight(strings.TrimSpace(seg), " ."); trimmed != "" {
+			seg = trimmed
 		}
 		switch seg {
 		case "", ".":
@@ -157,8 +190,14 @@ func routeOf(rawURL string) (template, segment string) {
 	// reached the handler; only surviving segments count,
 	// and the first surviving one is recorded.
 	for _, seg := range segments {
-		if privilegedSegments[strings.ToLower(seg)] {
-			segment = strings.ToLower(seg)
+		candidate := strings.ToLower(seg)
+		if i := strings.Index(candidate, ":"); i > 0 {
+			// Colon custom-method shape (admin:reset)
+			// still invokes the privileged function.
+			candidate = candidate[:i]
+		}
+		if privilegedSegments[candidate] {
+			segment = candidate
 			break
 		}
 	}
@@ -174,37 +213,240 @@ func hasControlOrInvalid(seg string) bool {
 	return false
 }
 
-// normalizeLabel folds padded/control spellings of one
-// identity together (first field wins), so aggregation
-// cannot be split by padding and a label cannot inject
-// Detail lines.
+// foldLookalikes folds fullwidth and Cyrillic/Greek
+// lookalike letters to the Latin letter they imitate and
+// drops format/bidi characters, so a privileged segment,
+// identity or method cannot dodge aggregation or spoof a
+// report behind a swapped code point (2026-12-19).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == 0x2044 || r == 0x2215 || r == 0x29f8:
+			// Unicode slash spellings (fraction/division/
+			// big solidus) are separators to folding
+			// frameworks, like the fullwidth slash (wave 37).
+			return '/'
+		case r == 0x29f5:
+			return '\\'
+		case r == 0x3002 || r == 0xff61:
+			// Ideographic full stop is a dot to IDNA host
+			// resolution and dotted-suffix matching.
+			return '.'
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 || r >= 0x2066 && r <= 0x206f ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+}
+
+// containsSecretShape reports credential material glued
+// anywhere in a label/method: known provider prefixes as
+// substrings, or a token/email-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '\\' || r == '|' || r == ',' || r == ';'
+	}) {
+		// A credential assignment is secret-shaped whatever
+		// the value: password=hunter2 must not print just
+		// because the value carries no provider prefix
+		// (wave 37).
+		if eq := strings.Index(field, "="); eq > 0 && eq < len(field)-1 {
+			switch strings.ToLower(strings.Trim(field[:eq], "([{<\"'")) {
+			case "password", "passwd", "pwd", "token", "access_token",
+				"refresh_token", "secret", "api_key", "apikey",
+				"api-key", "auth", "authorization", "session",
+				"session_id", "cookie", "private_key":
+				return true
+			}
+		}
+		// Provider prefixes glued behind punctuation or an
+		// assignment name ((AKIA…, user=AKIA…) are still
+		// the credential (wave 37).
+		candidates := []string{field, strings.TrimLeft(field, "([{<\"'")}
+		if eq := strings.Index(field, "="); eq >= 0 {
+			candidates = append(candidates, field[eq+1:])
+		}
+		for _, candidate := range candidates {
+			if strings.HasPrefix(candidate, "AKIA") || strings.HasPrefix(candidate, "ASIA") ||
+				strings.HasPrefix(candidate, "AIza") || models.IsTokenPathSegment(candidate) {
+				return true
+			}
+		}
+		if at := strings.Index(field, "@"); at > 0 && strings.Contains(field[at:], ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeLabel folds padded/control/lookalike spellings
+// of one identity together (first field wins, case folded),
+// so aggregation cannot be split by padding and a label
+// cannot inject Detail lines. Secret/email-shaped labels
+// render {redacted}~hash so distinct labels stay distinct
+// records without printing the value.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, foldLookalikes(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	// Judge before case folding: AKIA/ASIA/AIza prefixes
+	// are case-shaped and a lowercased label would dodge
+	// them and print the key (wave 37).
+	secret := containsSecretShape(fields[0])
+	label = strings.ToLower(fields[0])
+	if secret {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		label = string(runes[:128])
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops all
 // whitespace/control characters inside it, so " post "
-// and "P OST" are the write method they spell.
+// and "P OST" are the write method they spell. Fullwidth
+// spellings fold; secret-shaped, oversized or
+// non-method-shaped values redact instead of printing.
 func normalizeMethod(method string) string {
+	// Fold and glue first, judge second: a fullwidth or
+	// spaced secret prefix (ｓｋ-…, "s k-…") must not
+	// dodge the secret check and then print folded
+	// (wave 9).
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r >= 0x200b && r <= 0x200f || r == 0xfeff {
+		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, foldLookalikes(method))
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
+	if len(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// pickOverride returns the _method value if present, else
+// method_override, scanning keys in sorted order with
+// lookalike/case folding. Map iteration must never decide
+// which verb a tunnelled write used (wave 9).
+func pickOverride(values url.Values) string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, want := range []string{"_method", "method_override"} {
+		for _, key := range keys {
+			if strings.ToLower(foldLookalikes(key)) != want {
+				continue
+			}
+			for _, value := range values[key] {
+				// An empty _method carries no verb; it must
+				// not block a real method_override (or a
+				// later duplicate) behind it (wave 37).
+				if strings.TrimSpace(foldLookalikes(value)) != "" {
+					return value
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// effectiveMethod upgrades a safe recorded verb that
+// tunnels a write through _method/method_override (query
+// or body carriers; header values are not recorded).
+func effectiveMethod(ex models.Exchange, method string) string {
+	override := ""
+	if parsed, err := url.Parse(cleanURL(ex.URL)); err == nil {
+		override = pickOverride(parsed.Query())
+	}
+	if override == "" && len(ex.RequestBody) <= 1<<20 {
+		body := strings.TrimPrefix(ex.RequestBody, "\ufeff")
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(body), &obj) == nil {
+			keys := make([]string, 0, len(obj))
+			for key := range obj {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+		jsonKeys:
+			for _, want := range []string{"_method", "method_override"} {
+				for _, key := range keys {
+					var value string
+					if strings.ToLower(foldLookalikes(key)) == want &&
+						json.Unmarshal(obj[key], &value) == nil &&
+						strings.TrimSpace(foldLookalikes(value)) != "" {
+						override = value
+						break jsonKeys
+					}
+				}
+			}
+		} else if form, err := url.ParseQuery(body); err == nil {
+			override = pickOverride(form)
+		}
+	}
+	// A fullwidth/spaced override value spells the same
+	// write verb.
+	verb := strings.ToUpper(strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, foldLookalikes(override)))
+	switch verb {
+	case "POST", "PUT", "PATCH", "DELETE":
+		return verb
+	}
+	return method
 }
 
 // Route is one privileged route's record in the recordings.
@@ -223,13 +465,41 @@ type Route struct {
 
 // Detail explains the route in one sentence.
 func (r Route) Detail() string {
+	// Scrub hand-built values too: Analyze output is
+	// already clean, but Detail must never print a
+	// secret-shaped template segment or identity.
+	segments := strings.Split(foldLookalikes(r.Template), "/")
+	for i, seg := range segments {
+		if hasControlOrInvalid(seg) {
+			segments[i] = "{redacted}"
+			continue
+		}
+		segments[i] = models.FoldPathSegment(seg)
+	}
+	template := strings.Join(segments, "/")
+	// Segment is only ever a known privileged name in
+	// Analyze output; anything else hand-built (secret,
+	// newline injection) redacts instead of printing.
+	segment := strings.ToLower(foldLookalikes(r.Segment))
+	if i := strings.Index(segment, ":"); i > 0 {
+		segment = segment[:i]
+	}
+	if !privilegedSegments[segment] {
+		segment = "{redacted}"
+	}
+	identities := make([]string, 0, len(r.Identities))
+	for _, id := range r.Identities {
+		if label := normalizeLabel(id); label != "" {
+			identities = append(identities, label)
+		}
+	}
 	switch r.Verdict {
 	case VerdictOpen:
-		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm", r.Template, r.Segment, r.Successes, strings.Join(r.Identities, ", "))
+		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, strings.Join(identities, ", "))
 	case VerdictRefused:
-		return fmt.Sprintf("%s carries a privileged segment (%s) and refused %d time(s) — some check exists on the route", r.Template, r.Segment, r.Refusals)
+		return fmt.Sprintf("%s carries a privileged segment (%s) and refused %d time(s) — some check exists on the route", template, segment, r.Refusals)
 	default:
-		return fmt.Sprintf("%s carries a privileged segment (%s) and showed neither success nor refusal — the recordings say nothing about its role check", r.Template, r.Segment)
+		return fmt.Sprintf("%s carries a privileged segment (%s) and showed neither success nor refusal — the recordings say nothing about its role check", template, segment)
 	}
 }
 
@@ -256,12 +526,14 @@ func Analyze(exchanges []models.Exchange) []Route {
 			}
 			routes[template] = agg
 		}
-		method := normalizeMethod(ex.Method)
+		method := effectiveMethod(ex, normalizeMethod(ex.Method))
 		agg.route.Hits++
 		if label := normalizeLabel(ex.IdentityLabel); label != "" {
 			agg.identities[label] = true
 		}
-		agg.methods[method] = true
+		if method != "" {
+			agg.methods[method] = true
+		}
 		if isSuccess(ex.Status) {
 			agg.route.Successes++
 			if method == "PUT" || method == "PATCH" || method == "DELETE" || method == "POST" {

@@ -21,7 +21,8 @@
 // access tokens, Slack tokens, Stripe live secret /
 // restricted keys, Google API keys and OAuth client
 // secrets, OpenAI-style secret keys, SendGrid, npm,
-// PyPI, DigitalOcean and Shopify tokens, PEM
+// PyPI, DigitalOcean, Shopify, Hugging Face and Groq
+// tokens, PEM
 // private-key headers, and labelled fields
 // (api_key, client_secret, secret_key, access_token,
 // auth_token, …) carrying a long opaque value. Stripe
@@ -87,6 +88,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -122,6 +124,8 @@ const (
 	PatternPyPIToken         = "pypi_token"
 	PatternDigitalOceanToken = "digitalocean_token"
 	PatternShopifyToken      = "shopify_token"
+	PatternHuggingFaceToken  = "huggingface_token"
+	PatternGroqAPIKey        = "groq_api_key"
 	PatternLabelledSecret    = "labelled_secret_field"
 )
 
@@ -159,20 +163,40 @@ var providerPatterns = []patternDef{
 	{PatternPyPIToken, []string{"pypi-"}, regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{32,}\b`)},
 	{PatternDigitalOceanToken, []string{"dop_v1_"}, regexp.MustCompile(`\bdop_v1_[a-f0-9]{64}\b`)},
 	{PatternShopifyToken, []string{"shp"}, regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}\b`)},
-	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[A-Za-z0-9+/=\s]{16,})?`)},
+	{PatternHuggingFaceToken, []string{"hf_"}, regexp.MustCompile(`\bhf_[A-Za-z0-9]{34,}\b`)},
+	{PatternGroqAPIKey, []string{"gsk_"}, regexp.MustCompile(`\bgsk_[A-Za-z0-9]{40,}\b`)},
+	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[ \t]*\n[A-Za-z][A-Za-z-]*:[^\n]*)*(?:[A-Za-z0-9+/=\s]{16,})?`)},
 }
 
 // labelledRe matches a secret-named field carrying a long
-// opaque value, in JSON, form or query spelling. The
-// value is captured only to hash and placeholder-check
-// it; it is never retained.
-// A version suffix (api_key_v2) or array index
-// (api_key[0]=) still names the secret; an identifier
-// suffix (api_key_id, access_token_expiry) does not and
-// stays quiet. Values may carry symbols — real secrets
-// do — but not quotes, whitespace or form delimiters.
+// opaque value, in JSON, form, query, Ruby/PHP hash
+// (=>), XML (element text or CDATA) or YAML block-scalar
+// spelling; the value may be backtick- or smart-quoted
+// as copied out of a document. The value is captured
+// only to hash and placeholder-check it; it is never
+// retained.
+// A version suffix (api_key_v2), a bare digit suffix
+// (api_key2) or array index (api_key[0]=) still names
+// the secret; an identifier suffix (api_key_id,
+// access_token_expiry) does not and stays quiet. Values
+// may carry symbols — real secrets do, including a
+// leading -/_/+/ (base64 alphabets) and an interior
+// colon (bot-token shape) — but not quotes, whitespace
+// or form delimiters.
 var labelledRe = regexp.MustCompile(
-	`(?i)(?:api[_-]?keys?|apikey|api[_-]?secret|app[_-]?secret|client[_-]?secret|consumer[_-]?secret|session[_-]?secret|shared[_-]?secret|webhook[_-]?secret|secret[_-]?key|secret[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|private[_-]?token|encryption[_-]?key|signing[_-]?key|aws[_-]?secret[_-]?access[_-]?key)(?:[_-]?v\d+)?(?:\[\d*\])?(?:["']?\s*[:=]\s*(?:\[\s*)?["']?|>\s*)([A-Za-z0-9!#$%^*~][A-Za-z0-9._\-+/=!#$%^*~@]{15,})`)
+	"(?i)(?:api[_-]?keys?|apikey|api[_-]?secret|api[_-]?token|app[_-]?secret|bearer[_-]?token|client[_-]?secret|consumer[_-]?secret|master[_-]?key|oauth[_-]?token|service[_-]?key|session[_-]?secret|session[_-]?token|shared[_-]?secret|webhook[_-]?secret|secret[_-]?key|secret[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|private[_-]?token|encryption[_-]?key|signing[_-]?key|aws[_-]?secret[_-]?access[_-]?key)(?:[_-]?v\\d+|\\d+)?(?:\\[\\d*\\])?(?:[\"'`\u201c\u201d\u2018\u2019]?\\s*(?:=>|[:=])\\s*(?:\\[\\s*)?[\"'`\u201c\u201d\u2018\u2019]?|[:=]\\s*[>|][+-]?[ \\t]*\\r?\\n[ \\t]*[\"']?|>\\s*(?:<!\\[CDATA\\[)?)([A-Za-z0-9!#$%^*~\\-+/_][A-Za-z0-9._\\-+/=:!#$%^*~@]{15,})")
+
+// arrayValueRe continues a labelled array value:
+// api_keys: ["first", "second", …] — every element is
+// the same labelled secret, not only the first.
+var arrayValueRe = regexp.MustCompile(
+	"\\A\\s*,\\s*[\"'`\u201c\u2018]?([A-Za-z0-9!#$%^*~\\-+/_][A-Za-z0-9._\\-+/=:!#$%^*~@]{15,})")
+
+// labelledArrayOpenRe distinguishes a value array
+// (api_keys: ["a", …]) from an index (api_key[0]=…):
+// only the former labels the following elements.
+var labelledArrayOpenRe = regexp.MustCompile(
+	"(?:=>|[:=])\\s*\\[\\s*[\"'`\u201c\u2018]?\\z")
 
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -232,20 +256,37 @@ func (e Entry) Detail() string {
 	// control junk; Analyze-produced entries are already
 	// clean and render unchanged.
 	endpoint := cleanDetailField(e.Endpoint)
-	if carriesKeyShape(endpoint) {
+	if strings.Contains(endpoint, " ") || carriesKeyShape(endpoint) {
 		endpoint = "{redacted}"
 	}
+	// Method and pattern print too: a key-shaped value
+	// parked in either field of a hand-built entry must
+	// not ride out through the detail line.
+	method := normaliseMethod(e.Method)
+	if carriesKeyShape(method) {
+		method = "{redacted}"
+	}
+	pattern := cleanDetailField(e.Pattern)
+	if pattern == "" || strings.Contains(pattern, " ") ||
+		carriesKeyShape(pattern) {
+		pattern = "{redacted}"
+	}
 	identities := []string{}
+	seenIdentity := map[string]bool{}
 	for _, identity := range e.Identities {
-		identity = cleanDetailField(identity)
+		// Normalise as Analyze does: one token, so a
+		// comma/space spelling cannot fake a second
+		// identity in the rendered line.
+		identity = normaliseIdentity(identity)
 		if identity == "" || strings.Contains(identity, "@") ||
-			carriesKeyShape(identity) {
+			carriesKeyShape(identity) || seenIdentity[identity] {
 			continue
 		}
+		seenIdentity[identity] = true
 		identities = append(identities, identity)
 	}
 	where := fmt.Sprintf("%s %s carried a %s-shaped value in the %s",
-		normaliseMethod(e.Method), endpoint, cleanDetailField(e.Pattern),
+		method, endpoint, pattern,
 		locationLabel(e.Location))
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; value not recorded",
 		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
@@ -471,9 +512,6 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 		return VerdictResponseUnserved
 	}
 	recipient := normaliseIdentity(ex.IdentityLabel)
-	if sentBy[recipient] && recipient != "" {
-		return VerdictOwnKeyEcho
-	}
 	realSender := false
 	anonSender := false
 	for sender := range sentBy {
@@ -483,8 +521,16 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 			realSender = true
 		}
 	}
+	// A real other sender wins over own-echo: alice and
+	// bob both sent the same value and alice is served
+	// it — the cross-identity shape must not be masked
+	// quiet just because the recipient also sent it
+	// (the error-response branch already judges so).
 	if realSender {
 		return VerdictCrossIdentityServed
+	}
+	if sentBy[recipient] && recipient != "" {
+		return VerdictOwnKeyEcho
 	}
 	if anonSender || isAnonymousIdentity(recipient) ||
 		hasPublicSegment(ex.URL) ||
@@ -517,29 +563,33 @@ func scan(text, location string) []occurrence {
 	var out []occurrence
 	add := func(pattern, value string) {
 		hash := hashValue(value)
+		comparable := true
+		if pattern == PatternPrivateKeyPEM {
+			// Ownership compares key material, not the
+			// header line every private key shares, and
+			// not prose the greedy body match swallowed
+			// after the material when no END line
+			// stopped it: the same key sent with a
+			// trailing comment and served bare is the
+			// same credential.
+			if material := pemMaterial(value); material != "" {
+				hash = hashValue(material)
+				alnum := 0
+				for _, r := range material {
+					if unicode.IsLetter(r) || unicode.IsDigit(r) {
+						alnum++
+					}
+				}
+				comparable = alnum >= 16
+			} else {
+				comparable = false
+			}
+		}
 		key := pattern + "\x00" + string(hash[:])
 		if seen[key] {
 			return
 		}
 		seen[key] = true
-		comparable := true
-		if pattern == PatternPrivateKeyPEM {
-			// Ownership compares key material, not the
-			// header line every private key shares.
-			material := value
-			if i := strings.Index(material, "-----"); i >= 0 {
-				if j := strings.Index(material[i+5:], "-----"); j >= 0 {
-					material = material[i+5+j+5:]
-				}
-			}
-			alnum := 0
-			for _, r := range material {
-				if unicode.IsLetter(r) || unicode.IsDigit(r) {
-					alnum++
-				}
-			}
-			comparable = alnum >= 16
-		}
 		out = append(out, occurrence{pattern: pattern, location: location,
 			hash: hash, comparable: comparable})
 	}
@@ -568,17 +618,100 @@ func scan(text, location string) []occurrence {
 		!strings.Contains(lowered, "token") {
 		return out
 	}
-	for _, m := range labelledRe.FindAllStringSubmatch(text, -1) {
-		value := strings.TrimRight(m[1], ".,;!")
-		if isPlaceholder(value) || isJWTShaped(value) {
-			continue
+	addLabelled := func(value string) {
+		value = strings.TrimRight(value, ".,;!")
+		// A URL parked in a secret-named field is an
+		// endpoint, not a credential (the interior
+		// colon the bot-token shape needs would
+		// otherwise capture the whole URL).
+		if isPlaceholder(value) || isJWTShaped(value) ||
+			strings.Contains(value, "://") {
+			return
 		}
 		if providerHashes[hashValue(value)] {
-			continue
+			return
 		}
 		add(PatternLabelledSecret, value)
 	}
+	for _, m := range labelledRe.FindAllStringSubmatchIndex(text, -1) {
+		addLabelled(text[m[2]:m[3]])
+		// A labelled array (api_keys: ["a", "b"]) labels
+		// every element: continue past each comma until
+		// the closing bracket, so ownership of the
+		// second key is not invisible. The opening
+		// bracket is in the match before the value.
+		if !labelledArrayOpenRe.MatchString(text[m[0]:m[2]]) {
+			continue
+		}
+		rest := text[m[3]:]
+		for {
+			// Skip the closing quote of the element just
+			// read before looking for the comma.
+			trimmed := strings.TrimLeft(rest,
+				"\"'`\u201d\u2019 \t")
+			next := arrayValueRe.FindStringSubmatchIndex(trimmed)
+			if next == nil {
+				break
+			}
+			addLabelled(trimmed[next[2]:next[3]])
+			rest = trimmed[next[3]:]
+		}
+	}
 	return out
+}
+
+// pemMaterial extracts the base64 key material from a
+// matched PEM block: the leading run of pure-base64
+// lines after the header (PEM header lines such as
+// Proc-Type: are skipped before the material starts).
+// The first prose line ends the material, so trailing
+// commentary swallowed by the body match cannot split
+// ownership. Empty when the match is a bare header.
+func pemMaterial(value string) string {
+	rest := value
+	if i := strings.Index(rest, "-----"); i >= 0 {
+		if j := strings.Index(rest[i+5:], "-----"); j >= 0 {
+			rest = rest[i+5+j+5:]
+		}
+	}
+	var material strings.Builder
+	for _, line := range strings.Split(rest, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		token := fields[0]
+		if material.Len() == 0 && strings.Contains(token, ":") {
+			continue // PEM header line, not material
+		}
+		// A material line is a base64 line: length a
+		// multiple of four, and a line carrying prose
+		// after the token only counts when the token
+		// itself is material-sized — a prose line's
+		// first word is base64-shaped too and must not
+		// be appended to the material.
+		if !isBase64Token(token) || len(token)%4 != 0 ||
+			(material.Len() == 0 && len(token) < 16) ||
+			(material.Len() > 0 && len(token) < 4) ||
+			(len(fields) > 1 && len(token) < 16) {
+			break
+		}
+		material.WriteString(token)
+		if len(fields) > 1 {
+			break // prose follows the material on this line
+		}
+	}
+	return material.String()
+}
+
+func isBase64Token(token string) bool {
+	for _, r := range token {
+		if !(unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			r == '+' || r == '/' || r == '=') {
+			return false
+		}
+	}
+	return token != ""
 }
 
 // hashValue hashes a matched value for ownership
@@ -741,6 +874,8 @@ var loweredKeyShapeRe = regexp.MustCompile(
 		`|pypi-[a-z0-9_-]{32,}` +
 		`|dop_v1_[a-f0-9]{64}` +
 		`|shp(?:at|ca|pa|ss)_[a-f0-9]{32}` +
+		`|hf_[a-z0-9]{34,}` +
+		`|gsk_[a-z0-9]{40,}` +
 		`|private[-_ ]key`)
 
 // carriesKeyShape reports whether text contains a
@@ -836,10 +971,21 @@ func normaliseIdentity(label string) string {
 		}
 	}
 	token = strings.ToLower(token[:cut])
-	if len(token) > 64 {
-		token = token[:64]
+	return capBytes(token, 64)
+}
+
+// capBytes truncates to at most n bytes without
+// splitting a multi-byte rune: a byte cap landing
+// mid-rune would print invalid UTF-8 in an entry.
+func capBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return token
+	s = s[:n]
+	for !utf8.ValidString(s) {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 // normaliseMethod folds a method to the leading
@@ -861,32 +1007,57 @@ func normaliseMethod(method string) string {
 		}
 	}
 	token = strings.ToUpper(token[:cut])
-	if len(token) > 32 {
-		token = token[:32]
-	}
-	return token
+	return capBytes(token, 32)
 }
 
 var (
-	htmlNumericRe = regexp.MustCompile(`&#(x[0-9a-fA-F]+|[0-9]+);`)
-	concatRe      = regexp.MustCompile("[\"'`]\\s*\\+\\s*[\"'`]")
+	// HTML numeric references: &#X41; and the
+	// semicolon-less &#65 spelling both decode in a
+	// browser, so both decode here.
+	htmlNumericRe = regexp.MustCompile(`&#([xX][0-9a-fA-F]+|[0-9]+);?`)
+	// A block comment between the quoted halves is
+	// whitespace to a JS parser: "sk-"/*x*/+"…" joins.
+	concatRe = regexp.MustCompile("[\"'`]\\s*(?:/\\*(?s:.*?)\\*/\\s*)?\\+\\s*(?:/\\*(?s:.*?)\\*/\\s*)?[\"'`]")
 )
+
+// htmlNamedEntities are the named references an HTML
+// parser decodes to the punctuation a key shape or a
+// labelled field name is spelled with (api&UnderBar;key).
+var htmlNamedEntities = []struct{ name, decoded string }{
+	{"&quot;", `"`}, {"&apos;", "'"}, {"&amp;", "&"},
+	{"&lt;", "<"}, {"&gt;", ">"}, {"&UnderBar;", "_"},
+	{"&lowbar;", "_"}, {"&period;", "."}, {"&hyphen;", "-"},
+	{"&sol;", "/"}, {"&colon;", ":"}, {"&equals;", "="},
+	{"&semi;", ";"}, {"&comma;", ","}, {"&plus;", "+"},
+	{"&num;", "#"}, {"&percnt;", "%"}, {"&ast;", "*"},
+	{"&dollar;", "$"}, {"&commat;", "@"}, {"&excl;", "!"},
+	{"&quest;", "?"}, {"&Hat;", "^"}, {"&tilde;", "~"},
+	{"&verbar;", "|"}, {"&lpar;", "("}, {"&rpar;", ")"},
+	{"&lsqb;", "["}, {"&rsqb;", "]"}, {"&lcub;", "{"},
+	{"&rcub;", "}"}, {"&Tab;", "\t"}, {"&NewLine;", "\n"},
+}
 
 // decodeVariants decodes the escape spellings a JSON,
 // URL or HTML parser decodes before use — percent,
 // unicode and hex escapes, HTML entities, simple backslash
 // escapes — for any character, not only underscore,
-// plus split/concatenated string joins and zero-width
-// insertions. Scan-time only; decoded text is never
-// printed. Two rounds catch double encoding.
+// plus split/concatenated string joins, zero-width
+// insertions and fullwidth/homoglyph lookalikes of the
+// ASCII a key shape is spelled with. Scan-time only;
+// decoded text is never printed. Two rounds catch
+// double encoding.
 func decodeVariants(text string) string {
-	out := text
+	out := foldLookalikes(text)
 	for round := 0; round < 2; round++ {
 		out = percentDecodeASCII(out)
+		if !strings.Contains(out, "&") {
+			out = backslashDecode(out)
+			continue
+		}
 		out = htmlNumericRe.ReplaceAllStringFunc(out, func(m string) string {
-			body := m[2 : len(m)-1]
-			n, err := strconv.ParseInt(strings.TrimPrefix(body, "x"), 16, 32)
-			if !strings.HasPrefix(body, "x") {
+			body := strings.TrimSuffix(m[2:], ";")
+			n, err := strconv.ParseInt(strings.TrimLeft(body, "xX"), 16, 32)
+			if body[0] != 'x' && body[0] != 'X' {
 				n, err = strconv.ParseInt(body, 10, 32)
 			}
 			if err != nil || n < 0x20 || n > 0x7e {
@@ -894,15 +1065,14 @@ func decodeVariants(text string) string {
 			}
 			return string(rune(n))
 		})
-		for _, pair := range [][2]string{
-			{"&quot;", `"`}, {"&apos;", "'"},
-			{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"},
-		} {
-			out = strings.ReplaceAll(out, pair[0], pair[1])
+		for _, pair := range htmlNamedEntities {
+			out = strings.ReplaceAll(out, pair.name, pair.decoded)
 		}
 		out = backslashDecode(out)
 	}
-	out = concatRe.ReplaceAllString(out, "")
+	// Zero-width insertions drop before the concat join,
+	// so a zero-width between the quoted halves cannot
+	// keep them apart.
 	out = strings.Map(func(r rune) rune {
 		switch r {
 		case '\u200b', '\u200c', '\u200d', '\ufeff', '\u00ad':
@@ -910,6 +1080,7 @@ func decodeVariants(text string) string {
 		}
 		return r
 	}, out)
+	out = concatRe.ReplaceAllString(out, "")
 	return out
 }
 
@@ -947,6 +1118,17 @@ func backslashDecode(text string) string {
 		}
 		rest := text[i+1:]
 		switch {
+		case rest[0] == 'u' && len(rest) >= 4 && rest[1] == '{':
+			// JS code-point escape \u{41}.
+			if end := strings.IndexByte(rest, '}'); end > 2 {
+				if n, err := strconv.ParseUint(rest[2:end], 16, 32); err == nil && n <= 0x7e {
+					b.WriteByte(byte(n))
+					i += end + 2
+					continue
+				}
+			}
+			b.WriteByte(text[i])
+			i++
 		case rest[0] == 'u' && len(rest) >= 5:
 			if n, err := strconv.ParseUint(rest[1:5], 16, 32); err == nil && n <= 0x7e {
 				b.WriteByte(byte(n))

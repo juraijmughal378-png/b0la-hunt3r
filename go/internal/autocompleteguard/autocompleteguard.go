@@ -47,6 +47,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -168,11 +169,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		var spans []span
 		for _, f := range scanForms(body) {
 			attrs := parseAttrs(f.attrs)
+			// A form's autocomplete is on/off only; a
+			// field token parked on the form is invalid
+			// and inherits nothing (wave 21).
+			formAC := strings.ToLower(trimASCII(attrs["autocomplete"]))
+			if formAC != "on" && formAC != "off" {
+				formAC = ""
+			}
 			spans = append(spans, span{f.start, f.end, attrs["id"],
-				strings.ToLower(trimASCII(attrs["method"])),
-				strings.ToLower(trimASCII(attrs["autocomplete"]))})
+				strings.ToLower(trimASCII(attrs["method"])), formAC})
 		}
+		disabledSpans := disabledFieldsetSpans(body)
 		for _, loc := range inputRe.FindAllStringIndex(body, -1) {
+			if inDisabledFieldset(disabledSpans, loc[0]) {
+				continue // not submitted, not autofilled
+			}
 			input := body[loc[0]:loc[1]]
 			formMethod, formAC, inForm := "", "", false
 			// The form attribute names the owner wherever
@@ -419,7 +430,8 @@ func nameHintCategory(input string) string {
 		{"national-id", []string{"ssn", "socialsecurity", "nationalid",
 			"taxid", "passportnumber", "passportno", "cnic", "aadhaar"}},
 		{"payment-card", []string{"cardnumber", "ccnumber", "creditcard",
-			"debitcard", "cardno", "cvv", "cvc", "cardcsc", "securitycode"}},
+			"debitcard", "cardno", "cvv", "cvc", "cardcsc", "securitycode",
+			"cardexpiry", "ccexpiry", "cardexp", "ccexp"}},
 		{"bank", []string{"iban", "bankaccount", "accountnumber",
 			"routingnumber", "sortcode"}},
 		{"one-time-code", []string{"otp", "onetimecode", "verificationcode",
@@ -568,7 +580,8 @@ func stripNonExecutable(body string) string {
 // cannot split aggregation by padding or inject lines.
 func cleanLabel(s string) string {
 	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
-		return r <= ' ' || r == 0x7f
+		return r <= ' ' || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r)
 	}), " ")
 }
 
@@ -630,6 +643,82 @@ func scanForms(body string) []formSpan {
 		pos = end
 	}
 	return out
+}
+
+// disabledFieldset is one disabled <fieldset> span with
+// its first-legend span (-1 when none): controls inside
+// are disabled except inside that legend (wave 21).
+type disabledFieldset struct {
+	start, end             int
+	legendStart, legendEnd int
+}
+
+var fieldsetLegendRe = regexp.MustCompile(`(?is)<(/?)(fieldset|legend)\b((?:[^>"']|"[^"]*"|'[^']*')*)>`)
+
+// disabledFieldsetSpans scans fieldset/legend nesting.
+// A legend counts as the exempt first legend when it
+// opens directly inside the fieldset frame; unclosed
+// elements extend to the end of the body.
+func disabledFieldsetSpans(body string) []disabledFieldset {
+	type frame struct {
+		name       string
+		start      int
+		disabled   bool
+		legendSeen bool
+		legend     [2]int
+		parent     *frame
+	}
+	var stack []*frame
+	var out []disabledFieldset
+	closeFrame := func(fr *frame, end int) {
+		if fr.name == "legend" && fr.parent != nil {
+			fr.parent.legend[1] = end
+		}
+		if fr.name == "fieldset" && fr.disabled {
+			out = append(out, disabledFieldset{fr.start, end, fr.legend[0], fr.legend[1]})
+		}
+	}
+	for _, m := range fieldsetLegendRe.FindAllStringSubmatchIndex(body, -1) {
+		closing := m[3] > m[2]
+		name := strings.ToLower(body[m[4]:m[5]])
+		if !closing {
+			fr := &frame{name: name, start: m[0], legend: [2]int{-1, -1}}
+			if name == "fieldset" {
+				_, fr.disabled = parseAttrs(body[m[6]:m[7]])["disabled"]
+			} else if len(stack) > 0 {
+				if top := stack[len(stack)-1]; top.name == "fieldset" && !top.legendSeen {
+					top.legendSeen = true
+					top.legend[0] = m[0]
+					fr.parent = top
+				}
+			}
+			stack = append(stack, fr)
+			continue
+		}
+		for i := len(stack) - 1; i >= 0; i-- {
+			if stack[i].name == name {
+				for _, fr := range stack[i:] {
+					closeFrame(fr, m[1])
+				}
+				stack = stack[:i]
+				break
+			}
+		}
+	}
+	for _, fr := range stack {
+		closeFrame(fr, len(body))
+	}
+	return out
+}
+
+func inDisabledFieldset(spans []disabledFieldset, pos int) bool {
+	for _, s := range spans {
+		if pos >= s.start && pos < s.end &&
+			!(s.legendStart >= 0 && pos >= s.legendStart && pos < s.legendEnd) {
+			return true
+		}
+	}
+	return false
 }
 
 // templateOf collapses ID-like path segments so the same

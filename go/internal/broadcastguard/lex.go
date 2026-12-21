@@ -2,6 +2,7 @@ package broadcastguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -9,10 +10,16 @@ import (
 	"unicode/utf8"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // This file is the hardening-wave JS surface shared in
 // shape with the other JS guards: only executable code is
-// scanned (script elements with a JS type and no src, plus
-// inline event-handler attributes; a body that is not HTML
+// scanned (script elements with a JS type and no src,
+// inline event-handler attributes, javascript: URLs and
+// iframe srcdoc documents; a body that is not HTML
 // is one script), comments are blanked, string/template
 // literals become placeholders with decoded values in a
 // table, regex literals are skipped, unicode whitespace is
@@ -22,14 +29,23 @@ import (
 // real call, and escape-spelled identifiers still match.
 
 var (
-	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
-	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
-	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	// A computed member name built only from literals:
+	// ['blue'+'tooth'], [('bluetooth')], ['blue'+('tooth')]
+	// and template interpolation [`blue${'tooth'}`] (adjacent
+	// placeholders) all fold to one dot member.
+	bracketMemberRe = regexp.MustCompile(
+		"\\[\\s*\\(*\\s*(\x01[0-9]+\x02(?:\\s*\\+?\\s*\\(*\\s*\x01[0-9]+\x02\\s*\\)*)*)\\s*\\)*\\s*\\]")
+	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	optionalBracketRe = regexp.MustCompile(`\?\.\s*\[`)
+	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
+	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
+	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
+func extractJS(body string) []string { return extractJSAt(body, 0) }
+
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -44,11 +60,52 @@ func extractJS(body string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			// Abrupt closings <!--> and <!---> are complete
+			// comments; --!> also closes one. An
+			// unterminated comment swallows the rest.
+			rest := body[i+4:]
+			sawMarkup = true
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i += 5
+			case strings.HasPrefix(rest, "->"):
+				i += 6
+			default:
+				end := strings.Index(rest, "-->")
+				if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+					(end < 0 || bang < end) {
+					i += 4 + bang + 4
+					continue
+				}
+				if end < 0 {
+					i = len(body)
+					continue
+				}
+				i += 4 + end + 3
+			}
+			continue
+		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			// Doctype, bogus comment (<?...>, <![CDATA[
+			// in HTML content) or declaration: browsers
+			// skip to the first >, so markup spelled
+			// inside is inert text.
+			end := strings.IndexByte(body[i:], '>')
 			if end < 0 {
 				break
 			}
-			i += 4 + end + 3
+			i += end + 1
+			sawMarkup = true
+			continue
+		}
+		if i+2 < len(body) && body[i+1] == '/' &&
+			!isASCIIAlnum(body[i+2]) && body[i+2] != '>' {
+			// Bogus comment (</ ...>): skipped to >.
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
 			sawMarkup = true
 			continue
 		}
@@ -87,7 +144,43 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
-		if name == "script" && body[i+1] != '/' {
+		opening := body[i+1] != '/'
+		if opening {
+			// Only a real event-handler content
+			// attribute on an opening tag runs:
+			// onbanana= is inert data and attributes
+			// on a closing tag are dropped by the
+			// parser. This includes a script
+			// element's own onload/onerror.
+			// ononline/onoffline are window handlers:
+			// only body/frameset carry them.
+			for attr, value := range attrs {
+				if isEventHandlerAttr(attr) &&
+					!((attr == "ononline" || attr == "onoffline") &&
+						name != "body" && name != "frameset") {
+					out = append(out, value)
+				}
+			}
+			// javascript: URLs execute on activation
+			// for links, forms, submit buttons and
+			// frames (not e.g. a div href).
+			for _, attr := range []string{"href", "xlink:href", "action", "formaction", "src"} {
+				if value, ok := attrs[attr]; ok && javascriptURLAttr(name, attr) {
+					if code, ok := javascriptURLCode(value); ok {
+						out = append(out, code)
+					}
+				}
+			}
+			// An iframe srcdoc is an inline document;
+			// a sandbox without allow-scripts keeps
+			// it inert. Depth-bounded recursion.
+			if name == "iframe" && depth < 8 {
+				if srcdoc, ok := attrs["srcdoc"]; ok && srcdocScriptsAllowed(attrs) {
+					out = append(out, extractJSAt(srcdoc, depth+1)...)
+				}
+			}
+		}
+		if name == "script" && opening {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
 			var content string
@@ -108,17 +201,206 @@ func extractJS(body string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
-				out = append(out, value)
-			}
-		}
 		i = end + 1
+		if opening && isInertContent(name) {
+			// Raw-text, RCDATA, template and
+			// noscript (scripting enabled) content
+			// is inert text, never markup: a
+			// <script> or handler spelled inside
+			// <textarea>/<title>/<style>/<template>
+			// does not run. The element's own
+			// handler above is real and stays.
+			i = skipInertContent(body, lower, i, name)
+		}
 	}
 	if !sawMarkup {
 		return []string{body}
 	}
 	return out
+}
+
+// isInertContent names elements whose content a browser
+// never parses as markup (raw text / RCDATA), plus
+// template and noscript (scripting enabled) content.
+func isInertContent(name string) bool {
+	switch name {
+	case "style", "textarea", "title", "xmp", "noembed",
+		"noframes", "iframe", "template", "noscript",
+		"plaintext":
+		return true
+	}
+	return false
+}
+
+// skipInertContent returns the index just past the
+// matching close tag for inert content starting at i
+// (template nesting counted; plaintext runs to EOF).
+func skipInertContent(body, lower string, i int, name string) int {
+	if name == "plaintext" {
+		return len(body)
+	}
+	depth := 1
+	for i < len(body) {
+		close := strings.Index(lower[i:], "</"+name)
+		if close < 0 {
+			return len(body)
+		}
+		close += i
+		after := close + 2 + len(name)
+		if after < len(lower) &&
+			!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			i = after // e.g. </textareax> is not a close
+			continue
+		}
+		if name == "template" {
+			// A nested <template> before this close
+			// deepens; its close is consumed first.
+			if open := strings.Index(lower[i:], "<template"); open >= 0 && i+open < close {
+				oa := i + open + len("<template")
+				if oa >= len(lower) ||
+					strings.ContainsRune(" \t\n\f\r/>", rune(lower[oa])) {
+					depth++
+					i = oa
+					continue
+				}
+			}
+		}
+		gt := strings.IndexByte(body[close:], '>')
+		if gt < 0 {
+			return len(body)
+		}
+		i = close + gt + 1
+		depth--
+		if depth == 0 {
+			return i
+		}
+	}
+	return i
+}
+
+// isEventHandlerAttr reports whether attr is a real HTML
+// event-handler content attribute name (lower-cased by
+// parseAttrs). Anything else starting with "on" is inert
+// data, however handler-shaped its value looks.
+func isEventHandlerAttr(attr string) bool {
+	return eventHandlerAttrs[attr]
+}
+
+// javascriptURLAttr reports whether this element/attribute
+// pair runs a javascript: URL.
+func javascriptURLAttr(tag, attr string) bool {
+	switch attr {
+	case "href", "xlink:href":
+		return tag == "a" || tag == "area"
+	case "action":
+		return tag == "form"
+	case "formaction":
+		return tag == "button" || tag == "input"
+	case "src":
+		return tag == "iframe" || tag == "frame"
+	}
+	return false
+}
+
+// javascriptURLCode extracts the code of a javascript: URL
+// as a browser reads it: tab/LF/CR stripped anywhere,
+// leading C0/space trimmed, scheme case-insensitive, and
+// the remainder percent-decoded before execution.
+func javascriptURLCode(value string) (string, bool) {
+	value = wsStripReplacer.Replace(value)
+	value = strings.TrimLeftFunc(value, func(r rune) bool { return r <= 0x20 })
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
+}
+
+// srcdocScriptsAllowed reports whether an iframe's sandbox
+// (if any) permits scripts in its srcdoc.
+func srcdocScriptsAllowed(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.Fields(strings.ToLower(sandbox)) {
+		if token == "allow-scripts" {
+			return true
+		}
+	}
+	return false
+}
+
+var eventHandlerAttrs = map[string]bool{
+	"onabort": true, "onafterprint": true,
+	"onanimationcancel": true, "onanimationend": true,
+	"onanimationiteration": true, "onanimationstart": true,
+	"onauxclick": true, "onbeforeinput": true,
+	"onbeforematch": true, "onbeforeprint": true,
+	"onbeforetoggle": true, "onbeforeunload": true,
+	"onblur": true, "oncancel": true, "oncanplay": true,
+	"oncanplaythrough": true, "onchange": true,
+	"onclick": true, "onclose": true,
+	"oncontentvisibilityautostatechange": true,
+	"oncontextlost":                      true, "oncontextmenu": true,
+	"oncontextrestored": true, "oncopy": true,
+	"oncuechange": true, "oncut": true, "ondblclick": true,
+	"ondrag": true, "ondragend": true, "ondragenter": true,
+	"ondragleave": true, "ondragover": true,
+	"ondragstart": true, "ondrop": true,
+	"ondurationchange": true, "onemptied": true,
+	"onended": true, "onenterpictureinpicture": true,
+	"onerror": true, "onfocus": true, "onfocusin": true,
+	"onfocusout": true, "onformdata": true,
+	"ongotpointercapture": true, "onhashchange": true,
+	"oninput": true, "oninvalid": true, "onkeydown": true,
+	"onkeypress": true, "onkeyup": true,
+	"onlanguagechange": true, "onleavepictureinpicture": true,
+	"onload": true, "onloadeddata": true,
+	"onloadedmetadata": true, "onloadstart": true,
+	"onlostpointercapture": true, "onmessage": true,
+	"onmessageerror": true, "onmousedown": true,
+	"onmouseenter": true, "onmouseleave": true,
+	"onmousemove": true, "onmouseout": true,
+	"onmouseover": true, "onmouseup": true,
+	"onoffline": true, "onpagehide": true,
+	"onpageshow": true, "onpaste": true, "onpause": true,
+	"onplay": true, "onplaying": true,
+	"onpointercancel": true, "onpointerdown": true,
+	"onpointerenter": true, "onpointerleave": true,
+	"onpointermove": true, "onpointerout": true,
+	"onpointerover": true, "onpointerrawupdate": true,
+	"onpointerup": true, "onpopstate": true,
+	"onprogress": true, "onratechange": true,
+	"onreadystatechange": true, "onrejectionhandled": true,
+	"onreset": true, "onresize": true, "onscroll": true,
+	"onscrollend": true, "onsearch": true,
+	"onsecuritypolicyviolation": true, "onseeked": true,
+	"onseeking": true, "onselect": true, "onshow": true,
+	"onslotchange": true, "onstalled": true,
+	"onstorage": true, "onsubmit": true, "onsuspend": true,
+	"ontimeupdate": true, "ontoggle": true,
+	"ontouchcancel": true, "ontouchend": true,
+	"ontouchmove": true, "ontouchstart": true,
+	"ontransitioncancel": true, "ontransitionend": true,
+	"ontransitionrun": true, "ontransitionstart": true,
+	"onunhandledrejection": true, "onunload": true,
+	"onvolumechange": true, "onwaiting": true,
+	"onwheel": true, "ononline": true,
+	"onactivate": true, "onbegin": true,
+	"ondevicemotion": true, "ondeviceorientation": true,
+	"ondeviceorientationabsolute": true, "onend": true,
+	"onfreeze": true, "ongamepadconnected": true,
+	"ongamepaddisconnected": true, "onmousewheel": true,
+	"onpagereveal": true, "onpageswap": true,
+	"onrepeat": true, "onresume": true,
+	"onscrollsnapchange": true, "onscrollsnapchanging": true,
+	"onselectionchange": true, "onselectstart": true,
+	"onvisibilitychange": true, "onbeforexrselect": true,
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -224,28 +506,57 @@ func lexJS(src string) (string, []string) {
 	lexInto(src, &out, &literals)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
+	// window?.['Name'] is window['Name']: drop the ?.
+	// before the bracket so bracket normalisation
+	// yields one dot, not two.
+	code = optionalBracketRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	// Fold a literal-only computed member name (concat,
+	// parenthesised or template-interpolated) to dot form.
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
-		n, err := strconv.Atoi(sub[1])
-		if err != nil || n < 0 || n >= len(literals) || !identRe.MatchString(literals[n]) {
+		var value strings.Builder
+		for _, ph := range placeholderScanRe.FindAllStringSubmatch(sub[1], -1) {
+			value.WriteString(literalValue(literals, ph[1]))
+		}
+		if !identRe.MatchString(value.String()) {
 			return m
 		}
-		return "." + literals[n]
+		return "." + value.String()
 	})
 	return code, literals
 }
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	// prevWord is the identifier immediately before the
+	// cursor, so a regex literal after a keyword
+	// (return /re/, typeof /re/) is not mistaken for
+	// division and its contents scanned as code.
+	prevWord := ""
+	if strings.HasPrefix(src, "#!") {
+		// Hashbang line: not code.
+		if nl := strings.IndexByte(src, '\n'); nl >= 0 {
+			src = src[nl:]
+		} else {
+			src = ""
+		}
+	}
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		prevWord = ""
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--"):
+			// Annex B HTML-like comment: to end of line.
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			out.WriteByte(' ')
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -266,10 +577,12 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
-		case c == '/' && regexAllowed(prevSignificant):
+			prevWord = ""
+		case c == '/' && regexAllowed(prevSignificant, prevWord):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
@@ -277,8 +590,10 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 					len(decoded) == 1 && isASCIIAlnum(decoded[0]) {
 					out.WriteString(decoded)
 					prevSignificant = 'a'
+					prevWord += decoded
 				} else {
 					out.WriteByte(' ')
+					prevWord = ""
 				}
 				i = next
 			} else {
@@ -292,22 +607,38 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				prevWord = "\x00"
 			}
 			i += size
 		default:
 			out.WriteByte(c)
 			if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				if isASCIIAlnum(c) || c == '_' || c == '$' {
+					if len(prevWord) < 16 {
+						prevWord += string(c)
+					}
+				} else {
+					prevWord = ""
+				}
 			}
 			i++
 		}
 	}
 }
 
-func regexAllowed(prev byte) bool {
+func regexAllowed(prev byte, prevWord string) bool {
 	switch prev {
 	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
+		return true
+	}
+	// After a keyword a slash opens a regex literal,
+	// not division: return /re/, typeof /re/, case /re/.
+	switch prevWord {
+	case "return", "typeof", "case", "delete", "void",
+		"in", "of", "instanceof", "new", "throw",
+		"yield", "await", "else", "do":
 		return true
 	}
 	return false
@@ -436,8 +767,6 @@ func decodeEscape(src string, i int) (string, int) {
 		return "\f", i + 2
 	case 'v':
 		return "\v", i + 2
-	case '0':
-		return "\x00", i + 2
 	case '\n':
 		return "", i + 2
 	case '\r':
@@ -445,6 +774,20 @@ func decodeEscape(src string, i int) (string, int) {
 			return "", i + 3
 		}
 		return "", i + 2
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		// Legacy octal escape (sloppy-mode string):
+		// '\164' is 't', '\102' is 'B'. A leading
+		// 0-3 allows three digits, 4-7 allows two.
+		max := 2
+		if c <= '3' {
+			max = 3
+		}
+		n, j := 0, i+1
+		for j < len(src) && j < i+1+max && src[j] >= '0' && src[j] <= '7' {
+			n = n*8 + int(src[j]-'0')
+			j++
+		}
+		return string(rune(n)), j
 	case 'x':
 		if i+3 < len(src) {
 			if n, err := strconv.ParseInt(src[i+2:i+4], 16, 32); err == nil {

@@ -50,6 +50,7 @@ package bfla
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -312,7 +313,10 @@ func (in Input) validate() error {
 		return fmt.Errorf("%w: admin and low-privilege identities carry the same credential; replaying the admin credential as the low identity would manufacture proof", ErrInvalidInput)
 	}
 	for _, label := range []string{in.Admin.Label, in.Low.Label} {
-		if label == UnauthenticatedLabel || label == recordedLabel {
+		// Case variants collide with the synthetic leg
+		// labels in reports just as surely as exact ones.
+		if strings.EqualFold(label, UnauthenticatedLabel) ||
+			strings.EqualFold(label, recordedLabel) {
 			return fmt.Errorf("%w: identity label %q is reserved", ErrInvalidInput, label)
 		}
 	}
@@ -400,6 +404,16 @@ func (in Input) validate() error {
 			return fmt.Errorf("%w: proof value appears in the recorded request; a response match would be reflection, not proof", ErrInvalidInput)
 		}
 	}
+	// The recorded request URL is replayed verbatim as
+	// admin, low and unauthenticated: credential material
+	// riding in it (userinfo, a token/api-key/signature
+	// query or matrix parameter) would present the
+	// admin's credential on every leg and manufacture
+	// proof. A {{marker}} value is the canary plant, not
+	// a credential, and stays allowed.
+	if err := recordedURLCredential(in.Request.URL); err != nil {
+		return err
+	}
 	// Scope pre-check for every leg URL, before traffic.
 	urls := []string{in.Request.URL}
 	if in.VerifyURL != "" {
@@ -416,13 +430,67 @@ func (in Input) validate() error {
 	return nil
 }
 
+// recordedURLCredential refuses a recorded request URL
+// carrying credential material. Parameter names are
+// judged by authShaped; values are never echoed.
+func recordedURLCredential(raw string) error {
+	u, err := url.Parse(strings.ReplaceAll(raw, "{{marker}}", "b0la-marker"))
+	if err != nil {
+		return nil // scope pre-check reports the bad URL
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: recorded request URL carries userinfo credentials; identities supply auth, the recorded URL must not", ErrInvalidInput)
+	}
+	for name, values := range u.Query() {
+		if !authShaped(name) {
+			continue
+		}
+		for _, v := range values {
+			if v != "" && v != "b0la-marker" {
+				return fmt.Errorf("%w: recorded request URL query parameter %q carries credential material; identities supply auth, the recorded URL must not", ErrInvalidInput, name)
+			}
+		}
+	}
+	// Matrix parameters (;token=...) ride in the path.
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		for _, param := range strings.Split(seg, ";")[1:] {
+			name, value, ok := strings.Cut(param, "=")
+			if !ok || value == "" || value == "b0la-marker" {
+				continue
+			}
+			if decoded, err := url.PathUnescape(name); err == nil {
+				name = decoded
+			}
+			if authShaped(name) {
+				return fmt.Errorf("%w: recorded request URL matrix parameter %q carries credential material; identities supply auth, the recorded URL must not", ErrInvalidInput, name)
+			}
+		}
+	}
+	return nil
+}
+
 // authShaped matches credential-bearing header names by
 // whole segment, so "author"/"secretary" stay ordinary
 // while x_api_key, x-password and x-credential count.
 func authShaped(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
 	switch n {
-	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer":
+	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer",
+		// Identity-assertion headers (mirrors the replay
+		// engine's strip list): a recorded X-Forwarded-User
+		// replayed as the low identity, or the same value
+		// supplied by both identities, manufactures proof
+		// on any backend that trusts the assertion.
+		"x-forwarded-user", "x-remote-user", "remote-user",
+		"x-user", "x-user-id", "x-user-email",
+		"x-authenticated-user", "x-original-user",
+		"x-forwarded-email", "x-forwarded-preferred-username",
+		"x-forwarded-groups", "x-forwarded-roles",
+		"x-remote-groups", "x-remote-email", "remote-groups",
+		"remote-email", "x-groups", "x-roles",
+		"x-auth-request-user", "x-auth-request-email",
+		"x-auth-request-groups", "x-on-behalf-of",
+		"x-impersonate", "x-impersonation":
 		return true
 	}
 	segments := strings.FieldsFunc(n, func(r rune) bool {
@@ -439,7 +507,11 @@ func authShaped(name string) bool {
 			// manufactures function-level proof.
 			"jwt", "signature", "otp", "private", "key",
 			"role", "roles", "identity", "principal",
-			"passphrase":
+			"passphrase", "pwd", "passcode", "pass",
+			"csrf", "xsrf", "oauth", "oidc", "saml",
+			"hmac", "totp", "mfa", "digest", "assertion",
+			"authenticate", "authentication", "authorisation",
+			"sid", "sess", "sig", "impersonate", "behalf":
 			return true
 		case "api":
 			if i+1 < len(segments) && segments[i+1] == "key" {
@@ -452,23 +524,108 @@ func authShaped(name string) bool {
 				strings.Contains(seg, "apikey") {
 				return true
 			}
+			// Camel-glued compounds lower-case to one
+			// segment: secretKey, passwordHash,
+			// credentialValue, tokenValue, authHeader.
+			// The remainder must be a credential-shaped
+			// suffix word, so author/secretary/tokenizer
+			// stay ordinary. Suffix compounds
+			// (userPassword, adminRole) count too, with
+			// a narrower keyword set (obsession/monkey
+			// must not match session/key).
+			for _, kw := range []string{
+				"secret", "password", "credential", "credentials",
+				"token", "auth", "bearer", "private", "role",
+				"jwt", "otp", "passphrase", "key",
+			} {
+				if strings.HasPrefix(seg, kw) {
+					switch seg[len(kw):] {
+					case "key", "token", "value", "hash", "header",
+						"id", "code", "s", "cookie", "name":
+						return true
+					}
+				}
+			}
+			for _, kw := range []string{
+				"password", "credential", "credentials",
+				"secret", "role", "auth", "jwt", "passphrase",
+			} {
+				if len(seg) > len(kw) && strings.HasSuffix(seg, kw) {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
+// stripAuthScheme removes a leading auth scheme word
+// (Bearer/Basic/Token, any case) so the same underlying
+// credential spelled under different schemes compares
+// equal. Returns v unchanged when no scheme is present.
+func stripAuthScheme(v string) string {
+	for _, scheme := range []string{"bearer", "basic", "token"} {
+		if len(v) > len(scheme) && strings.EqualFold(v[:len(scheme)], scheme) {
+			rest := v[len(scheme):]
+			if rest[0] == ' ' || rest[0] == '\t' || rest[0] == ':' {
+				return strings.TrimSpace(strings.TrimLeft(rest, " \t:"))
+			}
+		}
+	}
+	return v
+}
+
 // credentialValues collects an identity's credential
-// values, normalised (trimmed, Bearer prefix stripped),
-// from auth-shaped headers and cookies.
+// values, normalised (trimmed, surrounding quotes and
+// auth scheme stripped), from auth-shaped headers and
+// cookies. Both spellings are kept so an exact match
+// under any scheme still collides.
 func credentialValues(id models.Identity) map[string]bool {
 	out := map[string]bool{}
 	add := func(v string) {
 		v = strings.TrimSpace(v)
-		if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
-			v = strings.TrimSpace(v[7:])
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = strings.TrimSpace(v[1 : len(v)-1])
 		}
-		if v != "" {
-			out[v] = true
+		if v == "" {
+			return
+		}
+		// Every spelling of the same credential must
+		// collide: scheme word (any whitespace), cookie
+		// attributes, name=value cookie form, percent
+		// encoding, base64 padding, and a Basic payload
+		// against its decoded user:password form.
+		variants := []string{v, stripAuthScheme(v)}
+		if i := strings.Index(variants[1], ";"); i >= 0 {
+			variants = append(variants, strings.TrimSpace(variants[1][:i]))
+		}
+		for _, base := range append([]string{}, variants...) {
+			if _, after, ok := strings.Cut(base, "="); ok && after != "" {
+				variants = append(variants, strings.TrimSpace(after))
+			}
+			if un, err := url.PathUnescape(base); err == nil && un != base {
+				variants = append(variants, un)
+			}
+			if trimmed := strings.TrimRight(base, "="); trimmed != base && trimmed != "" {
+				variants = append(variants, trimmed)
+			}
+		}
+		if len(v) > 5 && strings.EqualFold(v[:5], "basic") {
+			payload := stripAuthScheme(v)
+			for _, enc := range []*base64.Encoding{
+				base64.StdEncoding, base64.RawStdEncoding,
+				base64.URLEncoding, base64.RawURLEncoding,
+			} {
+				if decoded, err := enc.DecodeString(payload); err == nil && len(decoded) > 0 {
+					variants = append(variants, string(decoded))
+				}
+			}
+		}
+		for _, variant := range variants {
+			variant = strings.TrimSpace(strings.Trim(variant, "\""))
+			if variant != "" {
+				out[variant] = true
+			}
 		}
 	}
 	for name, value := range id.AuthHeaders {
@@ -507,7 +664,11 @@ func proofInRequest(req models.Exchange, proof string) bool {
 	variants := []string{proof, url.QueryEscape(proof), url.PathEscape(proof),
 		url.QueryEscape(url.QueryEscape(proof))}
 	if raw, err := json.Marshal(proof); err == nil && len(raw) >= 2 {
-		variants = append(variants, string(raw[1:len(raw)-1]))
+		escaped := string(raw[1 : len(raw)-1])
+		variants = append(variants, escaped,
+			// JSON also allows escaping the slash, which
+			// Marshal never emits.
+			strings.ReplaceAll(escaped, "/", `\/`))
 	}
 	for _, v := range variants {
 		if v != "" && (strings.Contains(req.URL, v) ||
@@ -530,10 +691,38 @@ func proofInRequest(req models.Exchange, proof string) bool {
 		if strings.Contains(decodeUnicodeEscapes(text), proof) {
 			return true
 		}
+		if strings.Contains(strings.ReplaceAll(text, `\/`, "/"), proof) {
+			return true
+		}
 	}
 	for _, h := range req.RequestHeaders {
-		if h.Present && h.Value != "" && strings.Contains(h.Value, proof) {
-			return true
+		if !h.Present {
+			continue
+		}
+		// Header values and names get the same variant
+		// and decoded-form checks as URL/body: an encoded
+		// proof in a header echoes just as well.
+		for _, text := range []string{h.Value, h.Name} {
+			for _, v := range variants {
+				if v != "" && strings.Contains(text, v) {
+					return true
+				}
+			}
+			decoded := text
+			for i := 0; i < 2; i++ {
+				if un, err := url.PathUnescape(decoded); err == nil {
+					decoded = un
+				}
+				if strings.Contains(decoded, proof) {
+					return true
+				}
+			}
+			if strings.Contains(decodeUnicodeEscapes(text), proof) {
+				return true
+			}
+			if strings.Contains(strings.ReplaceAll(text, `\/`, "/"), proof) {
+				return true
+			}
 		}
 	}
 	return false
@@ -599,7 +788,12 @@ type probe struct {
 
 func (p *probe) redact(s string) string {
 	s = replay.MaskCanaries(s)
-	for _, v := range p.res.RedactValues {
+	// Longest first: a short redact value that is a
+	// substring of a longer proof must not break the
+	// longer mask and leak its remainder.
+	values := append([]string{}, p.res.RedactValues...)
+	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })
+	for _, v := range values {
 		if v != "" {
 			s = strings.ReplaceAll(s, v, "proof-sha256:"+hashOf(v))
 		}
@@ -630,7 +824,16 @@ func (p *probe) traceOf(res replay.Result) string {
 		if authShaped(n) {
 			value = "<redacted>"
 		}
-		fmt.Fprintf(&b, "> %s: %s\n", n, p.redact(value))
+		// Header names print too: mask proof values in
+		// them and fold control/format characters so a
+		// hostile name cannot forge a trace line.
+		name := strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return ' '
+			}
+			return r
+		}, p.redact(n))
+		fmt.Fprintf(&b, "> %s: %s\n", name, p.redact(value))
 	}
 	if res.Trace.RequestBody != "" {
 		fmt.Fprintf(&b, "> body: %s\n", truncate(p.redact(res.Trace.RequestBody), 800))
@@ -687,6 +890,7 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 		if !readable {
 			obs.VerifyUnreadable = true
 			obs.Skipped = true
+			p.cleanup = append(p.cleanup, name+": pre-action verify unreadable; action not sent, pre-existing state unknown and left untouched")
 			return obs, replay.Result{}, marker, nil
 		}
 		// Pre-state must be the un-effected state:
@@ -697,10 +901,12 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 		if in.ExpectAbsent != "" {
 			if !present {
 				obs.PreStateWrong, obs.Skipped = true, true
+				p.cleanup = append(p.cleanup, name+": pre-state already in the effected state; action not sent, pre-existing state left untouched (manual check)")
 				return obs, replay.Result{}, marker, nil
 			}
 		} else if present {
 			obs.PreStateWrong, obs.Skipped = true, true
+			p.cleanup = append(p.cleanup, name+": pre-state already shows the effect; action not sent, pre-existing state left untouched (manual check)")
 			return obs, replay.Result{}, marker, nil
 		}
 	}
@@ -884,8 +1090,8 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		for _, v := range values {
 			v = strings.TrimSpace(v)
 			variants := []string{v}
-			if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
-				variants = append(variants, strings.TrimSpace(v[7:]))
+			if stripped := stripAuthScheme(v); stripped != v {
+				variants = append(variants, stripped)
 			}
 			for _, variant := range variants {
 				if len(variant) >= oracle.MinPrivateValueLen &&
@@ -1046,7 +1252,13 @@ func (p *probe) reflection(ctx context.Context) (echo, failed bool, res replay.R
 		return false, false, replay.Result{}, err
 	}
 	echo = strings.Contains(res.Exchange.ResponseBody, value)
-	failed = res.TransportErr != "" || res.Exchange.Status >= 500
+	// A refused control (401/403) never tested echo:
+	// it is not a clean control. A 404 with no echo is
+	// clean — the server processed the junk parameter
+	// and reflected nothing.
+	failed = res.TransportErr != "" || res.Exchange.Status >= 500 ||
+		res.Exchange.Status == 401 || res.Exchange.Status == 403 ||
+		res.Exchange.Status == 0
 	mark := "no"
 	if echo {
 		mark = "yes"
@@ -1185,7 +1397,11 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 			d.Reason = "unauthenticated action also achieved the privileged effect: public access / broken authentication, not function-level authorization bypass"
 			return d
 		}
-		if unauth.Skipped || unauth.VerifyUnreadable || unauth.TransportErr != "" || unauth.Status == 0 {
+		if unauth.Skipped || unauth.VerifyUnreadable || unauth.TransportErr != "" ||
+			unauth.Status == 0 || unauth.Status >= 500 {
+			// A crashed unauthenticated leg (5xx, no
+			// effect) is not a clean control, mirroring
+			// the response-proof rule.
 			d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
 			d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
 			return d

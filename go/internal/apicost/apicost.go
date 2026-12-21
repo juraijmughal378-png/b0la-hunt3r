@@ -73,6 +73,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Deterministic thresholds. A verdict names the threshold
 // it crossed; changing one changes verdicts, so they are
 // constants, not tunables.
@@ -478,7 +483,10 @@ type param struct{ name, value string }
 // size a page and never recorded.
 func requestParams(ex models.Exchange) []param {
 	var out []param
-	if parsed, err := url.Parse(ex.URL); err == nil {
+	// WHATWG URL parsing strips ASCII tab/newline anywhere,
+	// so a recorded lim<TAB>it=5000 reached the server as
+	// limit=5000 (endpointTemplate already folds this way).
+	if parsed, err := url.Parse(wsStripReplacer.Replace(ex.URL)); err == nil {
 		// Some stacks also split pairs on ';'.
 		if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
 			for name, values := range values {
@@ -488,7 +496,7 @@ func requestParams(ex models.Exchange) []param {
 			}
 		}
 	}
-	body := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
+	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ex.RequestBody), "\ufeff"))
 	if body == "" {
 		return out
 	}
@@ -598,6 +606,15 @@ func collectDupParams(node *dupNode, depth int, out *[]param) {
 			if child.kind == 's' {
 				*out = append(*out, param{key, child.scalar})
 			}
+			if child.kind == 'a' {
+				// {"limit":[5000]} sizes a page under
+				// the same name as the scalar spelling.
+				for _, item := range child.arr {
+					if item.kind == 's' {
+						*out = append(*out, param{key, item.scalar})
+					}
+				}
+			}
 			collectDupParams(child, depth+1, out)
 		}
 	case 'a':
@@ -673,12 +690,16 @@ func listLength(body string) (int, string, bool) {
 
 // graphqlQueries extracts observable GraphQL query text:
 // a JSON envelope's "query" (single or batch array,
-// duplicate keys all read), a form body's query field, or
-// the ?query= parameter. Persisted envelopes yield none.
+// duplicate keys all read), a raw GraphQL body
+// (application/graphql, shorthand included), a form
+// body's query field, or the ?query= parameter.
+// Persisted envelopes yield none.
 func graphqlQueries(ex models.Exchange) []string {
 	var out []string
 	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ex.RequestBody), "\ufeff"))
-	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
+	if isRawGraphQL(body) {
+		out = append(out, body)
+	} else if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
 		if root, err := parseDupJSON(body); err == nil {
 			collectQuery := func(node *dupNode) {
 				if node == nil || node.kind != 'o' {
@@ -708,7 +729,7 @@ func graphqlQueries(ex models.Exchange) []string {
 			}
 		}
 	}
-	if parsed, err := url.Parse(ex.URL); err == nil {
+	if parsed, err := url.Parse(wsStripReplacer.Replace(ex.URL)); err == nil {
 		if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
 			for _, q := range values["query"] {
 				if q != "" {
@@ -718,6 +739,43 @@ func graphqlQueries(ex models.Exchange) []string {
 		}
 	}
 	return out
+}
+
+// isRawGraphQL reports whether a request body is raw
+// GraphQL text rather than a JSON envelope or form body:
+// an operation/fragment keyword (not "query=", a form
+// field) or shorthand selection set (not '{"', JSON).
+func isRawGraphQL(body string) bool {
+	// A document may open with comment lines before the
+	// operation keyword or shorthand selection set.
+	for {
+		body = strings.TrimSpace(body)
+		if !strings.HasPrefix(body, "#") {
+			break
+		}
+		end := strings.IndexAny(body, "\r\n")
+		if end < 0 {
+			return false
+		}
+		body = body[end+1:]
+	}
+	if body == "" || !strings.Contains(body, "{") {
+		return false
+	}
+	if body[0] == '{' {
+		rest := strings.TrimSpace(body[1:])
+		return rest != "" && rest[0] != '"'
+	}
+	for _, kw := range []string{"query", "mutation", "subscription", "fragment"} {
+		if strings.HasPrefix(body, kw) && len(body) > len(kw) {
+			switch c := body[len(kw)]; {
+			case c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+				c == '{' || c == '(' || c == '@':
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // stripGraphQLNoise removes string literals and comments
@@ -756,7 +814,8 @@ func stripGraphQLNoise(query string) string {
 			}
 			b.WriteByte(' ')
 		case '#':
-			for i < len(query) && query[i] != '\n' {
+			// GraphQL line terminators are LF and CR.
+			for i < len(query) && query[i] != '\n' && query[i] != '\r' {
 				i++
 			}
 			b.WriteByte(' ')
@@ -772,7 +831,7 @@ func braceDepth(query string) int {
 	// inside argument parentheses are data, not resolver
 	// depth.
 	depth, max, paren := 0, 0, 0
-	for _, r := range stripGraphQLNoise(query) {
+	for _, r := range executedGraphQL(query) {
 		switch r {
 		case '(':
 			paren++
@@ -796,50 +855,232 @@ func braceDepth(query string) int {
 	return max
 }
 
-// skippedFieldRe matches a field removed by a literal
-// @skip(if: true) / @include(if: false): it never
-// executes, so its aliases cost nothing.
-var skippedFieldRe = regexp.MustCompile(
-	`(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?[A-Za-z_][A-Za-z0-9_]*\s*(\((?:[^()]|\([^()]*\))*\))?\s*(?:@[A-Za-z_][A-Za-z0-9_]*(\((?:[^()]|\([^()]*\))*\))?\s*)*?@(?:skip\s*\(\s*if\s*:\s*true\s*\)|include\s*\(\s*if\s*:\s*false\s*\))(\s*\{(?:[^{}]|\{[^{}]*\})*\})?`)
+// skipDirectiveRe matches a literal @skip(if: true) /
+// @include(if: false): the field or fragment it rides on
+// never executes, so its depth and aliases cost nothing.
+var skipDirectiveRe = regexp.MustCompile(
+	`@(?:skip\s*\(\s*if\s*:\s*true\s*\)|include\s*\(\s*if\s*:\s*false\s*\))`)
 
-// executedGraphQL drops fragment definitions that are
-// never spread and fields removed by literal skip/include
-// directives, so alias counting judges what executes.
+var fragmentSpreadRe = regexp.MustCompile(`\.\.\.\s*([A-Za-z_][A-Za-z0-9_]*)`)
+
+// executedGraphQL judges what executes: fields/spreads
+// removed by literal skip/include are excised (selection
+// set included, any nesting), fragment definitions are
+// lifted out and each spread is expanded in place — so
+// depth sums through a spread and aliases count per
+// spread — while a never-spread fragment contributes
+// nothing. Expansion is capped (count and total size) so
+// cyclic or exponentially-spreading fragments, which a
+// server rejects, cannot blow up the inventory.
 func executedGraphQL(query string) string {
-	s := stripGraphQLNoise(query)
+	s := stripSkippedGraphQL(stripGraphQLNoise(query))
+	fragments := map[string]string{}
 	for {
 		loc := fragmentDefRe.FindStringSubmatchIndex(s)
 		if loc == nil {
 			break
 		}
 		name := s[loc[2]:loc[3]]
-		open := strings.Index(s[loc[1]:], "{")
+		// The selection set opens at the first brace
+		// outside directive argument parentheses:
+		// fragment F on T @dir(arg:{x:1}) { ... } must
+		// not lift the input object as the fragment.
+		open, paren := -1, 0
+		for i := loc[1]; i < len(s); i++ {
+			switch s[i] {
+			case '(':
+				paren++
+			case ')':
+				if paren > 0 {
+					paren--
+				}
+			case '{':
+				if paren == 0 {
+					open = i
+				}
+			}
+			if open >= 0 {
+				break
+			}
+		}
 		if open < 0 {
 			break
 		}
-		open += loc[1]
 		end := matchBrace(s, open)
-		rest := s[:loc[0]] + s[end:]
-		if strings.Contains(rest, "..."+name) {
-			// Spread somewhere: keep the definition but
-			// stop scanning past it to avoid looping.
-			head := s[:end]
-			s = head + executedGraphQLTail(s[end:])
+		if _, dup := fragments[name]; !dup && end > open+1 {
+			fragments[name] = s[open+1 : end-1]
+		}
+		s = s[:loc[0]] + " " + s[end:]
+	}
+	for expansions := 0; expansions < 256; expansions++ {
+		expanded := false
+		for _, loc := range fragmentSpreadRe.FindAllStringSubmatchIndex(s, -1) {
+			inner, ok := fragments[s[loc[2]:loc[3]]]
+			if !ok {
+				continue // inline fragment or unknown spread
+			}
+			if len(s)+len(inner) > 262144 {
+				return stripSkippedGraphQL(s)
+			}
+			s = s[:loc[0]] + " " + inner + " " + s[loc[1]:]
+			expanded = true
 			break
 		}
-		s = rest
+		if !expanded {
+			break
+		}
 	}
-	return skippedFieldRe.ReplaceAllString(s, " ")
+	return stripSkippedGraphQL(s)
 }
 
-func executedGraphQLTail(s string) string {
-	// Continue dropping unspread fragments in the tail;
-	// recursion depth is bounded by fragment count and
-	// each call consumes one definition.
-	if fragmentDefRe.FindStringIndex(s) == nil {
-		return s
+// stripSkippedGraphQL excises every field, spread or
+// inline fragment carrying a literal skip/include
+// directive, including its selection set.
+func stripSkippedGraphQL(s string) string {
+	for {
+		loc := skipDirectiveRe.FindStringIndex(s)
+		if loc == nil {
+			return s
+		}
+		start := skippedFieldStart(s, loc[0])
+		end := loc[1]
+		// Further directives, then an optional selection set.
+		for {
+			i := end
+			for i < len(s) && isGraphQLSpace(s[i]) {
+				i++
+			}
+			if i < len(s) && s[i] == '@' {
+				j := i + 1
+				for j < len(s) && isGraphQLName(s[j]) {
+					j++
+				}
+				for j < len(s) && isGraphQLSpace(s[j]) {
+					j++
+				}
+				if j < len(s) && s[j] == '(' {
+					j = matchParen(s, j)
+				}
+				end = j
+				continue
+			}
+			end = i
+			break
+		}
+		if end < len(s) && s[end] == '{' {
+			end = matchBrace(s, end)
+		}
+		s = s[:start] + " " + s[end:]
 	}
-	return executedGraphQL(s)
+}
+
+// skippedFieldStart walks back from a skip/include
+// directive over the field it rides on: arguments, other
+// directives, alias, spread dots or inline-fragment
+// header. It stops at the enclosing selection set or a
+// sibling field.
+func skippedFieldStart(s string, i int) int {
+	for {
+		for i > 0 && isGraphQLSpace(s[i-1]) {
+			i--
+		}
+		if i == 0 {
+			return 0
+		}
+		switch c := s[i-1]; {
+		case c == ')':
+			i = matchParenBackward(s, i-1)
+			if i < 0 {
+				return 0
+			}
+		case isGraphQLName(c):
+			j := i
+			for j > 0 && isGraphQLName(s[j-1]) {
+				j--
+			}
+			k := j
+			for k > 0 && isGraphQLSpace(s[k-1]) {
+				k--
+			}
+			switch {
+			case k > 0 && s[k-1] == '@': // directive name
+				i = k - 1
+			case k > 0 && s[k-1] == ':': // alias: field name
+				i = k - 1
+			case k >= 3 && s[k-3:k] == "...": // fragment spread
+				return k - 3
+			default:
+				// Inline fragment header: "... on Type".
+				if word := prevGraphQLWord(s, j); word == "on" {
+					m := j
+					for m > 0 && isGraphQLSpace(s[m-1]) {
+						m--
+					}
+					m -= len(word)
+					n := m
+					for n > 0 && isGraphQLSpace(s[n-1]) {
+						n--
+					}
+					if n >= 3 && s[n-3:n] == "..." {
+						return n - 3
+					}
+				}
+				return j
+			}
+		default:
+			return i
+		}
+	}
+}
+
+func prevGraphQLWord(s string, i int) string {
+	for i > 0 && isGraphQLSpace(s[i-1]) {
+		i--
+	}
+	j := i
+	for j > 0 && isGraphQLName(s[j-1]) {
+		j--
+	}
+	return s[j:i]
+}
+
+func isGraphQLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ','
+}
+
+func isGraphQLName(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+func matchParen(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(s)
+}
+
+func matchParenBackward(s string, close int) int {
+	depth := 0
+	for i := close; i >= 0; i-- {
+		if s[i] == ')' {
+			depth++
+		} else if s[i] == '(' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 var fragmentDefRe = regexp.MustCompile(`\bfragment\s+([A-Za-z_][A-Za-z0-9_]*)\s+on\s+[A-Za-z_][A-Za-z0-9_]*`)
@@ -964,6 +1205,9 @@ func normalise(name string) string {
 	// parameter the server almost certainly ignores, so
 	// it must not claim a page was sized (pinned).
 	lowered := strings.ToLower(name)
+	// OData/LoopBack spell the same parameters $-prefixed
+	// ($top, $skip, $limit); the $ is syntax, not name.
+	lowered = strings.TrimPrefix(lowered, "$")
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	lowered = strings.ReplaceAll(lowered, ".", "")
@@ -1017,7 +1261,11 @@ func paramCandidates(name string) []string {
 // parameter actually carries a usable value: an empty or
 // non-numeric limit/page sizes nothing and must not
 // suppress the unpaginated-list verdict, while a cursor
-// token is opaque text.
+// token is opaque text. A limit of 0 or below (the -1
+// "everything" sentinel aside, judged as a large page)
+// sizes nothing either — a large list served despite it
+// was not paginated by it; page/offset 0 is a real
+// first page, a negative one is ignored by servers.
 func meaningfulPagination(norm, value string) bool {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -1028,15 +1276,21 @@ func meaningfulPagination(norm, value string) bool {
 		"nexttoken", "continuationtoken":
 		return true
 	}
-	_, ok := parseCount(value)
-	return ok
+	n, ok := parseCount(value)
+	if !ok {
+		return false
+	}
+	if limitParams[norm] {
+		return n > 0 || n == -1
+	}
+	return n >= 0
 }
 
 // endpointTemplate renders scheme://host/path with
 // numeric and UUID segments folded to {id}; query,
 // fragment and userinfo are stripped.
 func endpointTemplate(rawURL string) string {
-	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+	rawURL = wsStripReplacer.Replace(rawURL)
 	lower := strings.ToLower(rawURL)
 	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
 		rawURL = strings.ReplaceAll(rawURL, "\\", "/")

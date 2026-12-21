@@ -96,6 +96,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -106,6 +107,11 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -144,12 +150,15 @@ var flowOf = map[string][2]string{
 	"payout": {"transfer", "money"}, "withdraw": {"transfer", "money"},
 	"reset": {"password-reset", "identity"}, "forgot": {"password-reset", "identity"},
 	"register": {"registration", "identity"}, "signup": {"registration", "identity"},
-	"invite": {"registration", "identity"}, "verify": {"verification", "identity"},
+	"invite": {"registration", "identity"}, "registration": {"registration", "identity"},
+	"verify": {"verification", "identity"}, "verification": {"verification", "identity"},
 	"otp":     {"verification", "identity"},
 	"booking": {"booking", "automation"}, "reserve": {"booking", "automation"},
 	"reservation": {"booking", "automation"}, "appointment": {"booking", "automation"},
-	"vote": {"voting", "automation"}, "review": {"review", "automation"},
+	"vote": {"voting", "automation"}, "voting": {"voting", "automation"},
+	"review": {"review", "automation"},
 	"export": {"export", "automation"}, "subscribe": {"subscription", "automation"},
+	"subscription": {"subscription", "automation"},
 }
 
 // oneTimeFlows are flows where repetition is itself the
@@ -197,10 +206,14 @@ var chains = map[string][]string{
 // no label can inject Detail lines.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+		if unicode.IsControl(r) || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
+		// Every format character (bidi overrides and
+		// isolates, word joiner, Arabic letter mark,
+		// zero-width marks) is dropped: a label must not
+		// reorder or hide Detail text when printed.
+		if unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -273,12 +286,23 @@ func tokens(segment string) []string {
 // templateOf collapses ID-shaped segments of a URL path
 // to {id} and folds token-shaped segments, so one entry
 // covers every object of a flow endpoint.
-func templateOf(rawURL string) string {
-	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+// normalizeRawURL applies the spellings browsers and
+// servers fold before routing: tab/CR/LF vanish and, for
+// http(s), backslashes are path separators. Flow
+// detection and templating must agree on the path, or a
+// flow reached as /api\checkout is templated as
+// /api/checkout yet never inventoried.
+func normalizeRawURL(rawURL string) string {
+	rawURL = wsStripReplacer.Replace(rawURL)
 	lower := strings.ToLower(rawURL)
 	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
 		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
 	}
+	return rawURL
+}
+
+func templateOf(rawURL string) string {
+	rawURL = normalizeRawURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/"
@@ -314,7 +338,7 @@ func templateOf(rawURL string) string {
 // flowTokens returns the flow tokens present in a URL
 // path, in path order, deduplicated.
 func flowTokens(rawURL string) []string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(normalizeRawURL(rawURL))
 	if err != nil {
 		return nil
 	}
@@ -345,7 +369,7 @@ func flowTokens(rawURL string) []string {
 // returned. The walk bound is 4 levels (pinned).
 func bodyKeys(body string) (prices []string, quantities map[string]string, ok bool) {
 	quantities = map[string]string{}
-	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
 	if trimmed == "" {
 		return nil, quantities, false
 	}
@@ -360,7 +384,11 @@ func bodyKeys(body string) (prices []string, quantities map[string]string, ok bo
 			prices = append(prices, lowered)
 		}
 		if isNumber && quantityKeys[lowered] {
-			if f, err := strconv.ParseFloat(strings.TrimSpace(scalar), 64); err == nil {
+			// ErrRange still yields ±Inf/0 with the right
+			// sign: -1e999 is a negative quantity even
+			// though it overflows float64.
+			if f, err := strconv.ParseFloat(strings.TrimSpace(scalar), 64); err == nil ||
+				errors.Is(err, strconv.ErrRange) {
 				if f < 0 {
 					quantities[lowered] = "negative"
 				} else if f == 0 && quantities[lowered] != "negative" {
@@ -423,6 +451,12 @@ func walkDupValue(dec *json.Decoder, depth int, record func(key, scalar string, 
 			}
 			trimmed := strings.TrimSpace(string(raw))
 			if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+				// The key itself is present even when its
+				// value is a container ({"price":{"value":5}},
+				// {"total":[4999]}): record it as a
+				// non-number so price keys count while
+				// quantity keys still require a number.
+				record(key, "", false)
 				sub := json.NewDecoder(strings.NewReader(trimmed))
 				sub.UseNumber()
 				if err := walkDupValue(sub, depth+1, record); err != nil {
@@ -430,9 +464,18 @@ func walkDupValue(dec *json.Decoder, depth int, record func(key, scalar string, 
 				}
 				continue
 			}
+			// null/true/false supply no price-shaped
+			// value at all ({"price":null} is the client
+			// declining to price, not pricing), and an
+			// empty string prices nothing either.
+			if trimmed == "null" || trimmed == "true" || trimmed == "false" {
+				continue
+			}
 			var str string
 			if json.Unmarshal(raw, &str) == nil {
-				record(key, str, false)
+				if strings.TrimSpace(str) != "" {
+					record(key, str, false)
+				}
 			} else {
 				record(key, trimmed, true)
 			}
@@ -526,14 +569,25 @@ func joinStatuses(statuses []int) string {
 // identity, loudest verdict first, then flow, then
 // template.
 func Analyze(exchanges []models.Exchange) []Entry {
+	// fieldAgg is the evidence for one price/quantity
+	// field: only the exchanges that actually carried
+	// the field, so a priced hit by one identity is not
+	// attributed to every identity that touched the flow.
+	type fieldAgg struct {
+		hits       int
+		identities map[string]bool
+		statuses   map[int]bool
+	}
 	type agg struct {
 		class      string
 		identities map[string]bool
 		statuses   map[int]bool
 		hits       int
 		perIdent   map[string]int
-		prices     map[string]bool
+		perIdentSt map[string]map[int]bool
+		prices     map[string]*fieldAgg
 		quantities map[string]string
+		qtyStats   map[string]*fieldAgg
 		bodyHashes map[string]map[string]bool // identity -> distinct request-body hashes (retry shape)
 	}
 	groups := map[string]*agg{}
@@ -550,7 +604,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		servedStatus map[string]map[int]bool
 	}
 	identSteps := map[string]*stepSeen{}
-	chainHasStep := map[string]map[string]bool{} // chain -> step -> seen by any identity
+	// chain -> step -> named identities that showed it.
+	// Step-skip proof needs another named identity: the
+	// same identity's later earlier-step, or an
+	// unlabelled trace that could be the same person,
+	// proves nothing (and Detail claims another identity).
+	chainStepIdents := map[string]map[string]map[string]bool{}
 	for traceIdx, ex := range exchanges {
 		// Chain steps are tracked for every exchange,
 		// whether or not it is a recognised flow.
@@ -590,10 +649,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 							st.servedMethod[key] = normalizeMethod(ex.Method)
 						}
 					}
-					if chainHasStep[chain] == nil {
-						chainHasStep[chain] = map[string]bool{}
+					if identity != "" {
+						if chainStepIdents[chain] == nil {
+							chainStepIdents[chain] = map[string]map[string]bool{}
+						}
+						if chainStepIdents[chain][step] == nil {
+							chainStepIdents[chain][step] = map[string]bool{}
+						}
+						chainStepIdents[chain][step][identity] = true
 					}
-					chainHasStep[chain][step] = true
 				}
 			}
 		}
@@ -622,7 +686,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !ok {
 				a = &agg{class: class, identities: map[string]bool{},
 					statuses: map[int]bool{}, perIdent: map[string]int{},
-					prices: map[string]bool{}, quantities: map[string]string{},
+					perIdentSt: map[string]map[int]bool{},
+					prices:     map[string]*fieldAgg{}, quantities: map[string]string{},
+					qtyStats:   map[string]*fieldAgg{},
 					bodyHashes: map[string]map[string]bool{}}
 				groups[key] = a
 			}
@@ -632,19 +698,45 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			a.statuses[ex.Status] = true
 			a.perIdent[identity]++
+			if a.perIdentSt[identity] == nil {
+				a.perIdentSt[identity] = map[int]bool{}
+			}
+			a.perIdentSt[identity][ex.Status] = true
 			sum := sha256.Sum256([]byte(ex.RequestBody))
 			if a.bodyHashes[identity] == nil {
 				a.bodyHashes[identity] = map[string]bool{}
 			}
 			a.bodyHashes[identity][hex.EncodeToString(sum[:])] = true
 			if class == "money" && mutatingMethods[method] {
+				seenPrice := map[string]bool{}
 				for _, p := range prices {
-					a.prices[p] = true
+					if seenPrice[p] {
+						continue // duplicate/nested key: one hit
+					}
+					seenPrice[p] = true
+					if a.prices[p] == nil {
+						a.prices[p] = &fieldAgg{identities: map[string]bool{}, statuses: map[int]bool{}}
+					}
+					fa := a.prices[p]
+					fa.hits++
+					if identity != "" {
+						fa.identities[identity] = true
+					}
+					fa.statuses[ex.Status] = true
 				}
 				for field, shape := range quantities {
 					if shape == "negative" || a.quantities[field] == "" {
 						a.quantities[field] = shape
 					}
+					if a.qtyStats[field] == nil {
+						a.qtyStats[field] = &fieldAgg{identities: map[string]bool{}, statuses: map[int]bool{}}
+					}
+					fa := a.qtyStats[field]
+					fa.hits++
+					if identity != "" {
+						fa.identities[identity] = true
+					}
+					fa.statuses[ex.Status] = true
 				}
 			}
 		}
@@ -661,10 +753,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Loudest first: client-priced, negative quantity,
 		// repeated use, then the inventory entry.
 		if len(a.prices) > 0 {
-			for _, field := range sortedKeys(a.prices) {
+			priceFields := make([]string, 0, len(a.prices))
+			for field := range a.prices {
+				priceFields = append(priceFields, field)
+			}
+			sort.Strings(priceFields)
+			for _, field := range priceFields {
 				e := cloneEntry(base)
 				e.Verdict = VerdictClientPriced
 				e.Field = field
+				fa := a.prices[field]
+				e.Hits = fa.hits
+				e.Identities = sortedKeys(fa.identities)
+				e.Statuses = sortedStatuses(fa.statuses)
 				out = append(out, e)
 			}
 		}
@@ -673,6 +774,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			e.Verdict = VerdictNegativeQty
 			e.Field = field
 			e.Shape = a.quantities[field]
+			if fa := a.qtyStats[field]; fa != nil {
+				e.Hits = fa.hits
+				e.Identities = sortedKeys(fa.identities)
+				e.Statuses = sortedStatuses(fa.statuses)
+			}
 			out = append(out, e)
 		}
 		maxRepeat := 0
@@ -691,6 +797,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			e.Verdict = VerdictRepeatedUse
 			e.Hits = maxRepeat
 			e.Identities = repeatIdentities
+			repStatuses := map[int]bool{}
+			for _, ident := range repeatIdentities {
+				for st := range a.perIdentSt[ident] {
+					repStatuses[st] = true
+				}
+			}
+			e.Statuses = sortedStatuses(repStatuses)
 			// Retry shape is judged on the repeating
 			// identities' bodies only: another identity's
 			// different body does not make a retry loop
@@ -734,12 +847,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				earlier := false
 				for i := 0; i < j; i++ {
-					// The earlier step must precede the
-					// served later step in the trace: a
-					// cart visited after checkout does
-					// not un-skip it.
+					// The earlier step must not follow
+					// the served later step in the trace:
+					// a cart visited after checkout does
+					// not un-skip it, but a nested route
+					// carrying both tokens (/cart/checkout)
+					// shows the earlier step in the same
+					// exchange and is not a skip.
 					if st.present[chain+"\x00"+steps[i]] &&
-						st.presentAt[chain+"\x00"+steps[i]] < st.servedAt[chain+"\x00"+steps[j]] {
+						st.presentAt[chain+"\x00"+steps[i]] <= st.servedAt[chain+"\x00"+steps[j]] {
 						earlier = true
 						break
 					}
@@ -747,12 +863,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if earlier {
 					continue
 				}
-				// The earlier step must exist somewhere
-				// in the recording, in another identity.
+				// The earlier step must exist in another
+				// named identity's trace.
 				proven := false
-				for i := 0; i < j; i++ {
-					if chainHasStep[chain][steps[i]] {
-						proven = true
+				for i := 0; i < j && !proven; i++ {
+					for other := range chainStepIdents[chain][steps[i]] {
+						if other != identity {
+							proven = true
+							break
+						}
 					}
 				}
 				if !proven {

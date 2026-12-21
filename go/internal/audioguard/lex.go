@@ -28,7 +28,6 @@ var (
 	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	optionalBracketRe = regexp.MustCompile(`\?\.\s*\[`)
 	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
-	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
 	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
@@ -395,7 +394,8 @@ func lexJS(src string) (string, []string) {
 	var literals []string
 	lexInto(src, &out, &literals)
 	code := out.String()
-	code = optionalCallRe.ReplaceAllString(code, "(")
+	// ?. ( is kept as-is: new Name?.() is invalid JS and
+	// must not normalise into a construction shape.
 	// window?.['Name'] is window['Name']: drop the ?.
 	// before the bracket so bracket normalisation
 	// yields one dot, not two.

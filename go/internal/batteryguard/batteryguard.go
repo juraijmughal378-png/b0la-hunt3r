@@ -106,7 +106,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -139,19 +141,41 @@ func Analyze(exchanges []models.Exchange) []Entry {
 var (
 	batteryDirectRe = regexp.MustCompile(
 		navigatorQualifier + `\s*\.\s*getBattery\s*\(`)
+	// .call/.apply execute getBattery; .bind(...)() too,
+	// while a bare .bind only makes a function (tracked
+	// as a function alias below, judged when called).
+	batteryCallApplyRe = regexp.MustCompile(
+		navigatorQualifier + `\s*\.\s*getBattery\s*\.\s*(?:call|apply)\s*\(`)
+	batteryBindCallRe = regexp.MustCompile(
+		navigatorQualifier + `\s*\.\s*getBattery\s*\.\s*bind\s*\([^()]*\)\s*\(`)
+	batteryBindAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier +
+			`\s*\.\s*getBattery\s*\.\s*bind\s*\(`)
+	// navAliasRe tracks `const nav = navigator` (or the
+	// window-qualified spelling) so nav.getBattery()
+	// still inventories.
+	navAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\b`)
 	batteryFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*` + navigatorQualifier + `\b`)
 	managerFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:window|globalThis|self)\b`)
 	// batteryFnAliasRe tracks `const gb = navigator.getBattery`
-	// (no call) and batteryDestructureRe the destructured
+	// (no call) and destructureAliases the destructured
 	// spelling, so a later gb() still inventories.
 	batteryFnAliasRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*getBattery\b`)
-	batteryDestructureRe = regexp.MustCompile(
-		`\{\s*getBattery(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
 	managerShadowRe = regexp.MustCompile(
 		`\b(?:class|function|const|let|var)\s+BatteryManager\b`)
+	// A BatteryManager parameter (function, arrow or
+	// catch) shadows the platform interface for bare
+	// references just as a declaration does; a default
+	// value referencing it does not.
+	managerParamShadowRe = regexp.MustCompile(
+		`function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\((?:[^)]*?,)?\s*BatteryManager\s*(?:,|\)|=)` +
+			`|\(\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*,\s*)*BatteryManager\b[^)]*\)\s*=>` +
+			`|\bBatteryManager\s*=>` +
+			`|catch\s*\(\s*BatteryManager\s*\)`)
 	managerTypeofRe = regexp.MustCompile(
 		`typeof\s*(?:\(\s*)?` + globalQualifier + `BatteryManager`)
 	managerInstanceofRe = regexp.MustCompile(
@@ -163,7 +187,7 @@ var (
 	// so its change-event shapes still inventory, while an
 	// untracked receiver stays inert.
 	batteryAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?\(?\s*` +
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:await\s*)?\(?\s*` +
 			navigatorQualifier + `\s*\.\s*getBattery\s*\(`)
 	batteryThenRe = regexp.MustCompile(
 		navigatorQualifier +
@@ -204,6 +228,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				emit(VerdictGetBattery, "navigator.getBattery")
 			}
 		}
+		for _, re := range []*regexp.Regexp{batteryCallApplyRe, batteryBindCallRe} {
+			for _, m := range re.FindAllStringIndex(code, -1) {
+				if boundaryBefore(code, m[0]) {
+					emit(VerdictGetBattery, "navigator.getBattery")
+				}
+			}
+		}
 		for _, m := range batteryFeatureRe.FindAllStringSubmatchIndex(code, -1) {
 			if literalName(literals, code[m[2]:m[3]]) == "getBattery" &&
 				boundaryBefore(code, m[0]) && receiverEndsHere(code, m[1]) {
@@ -220,7 +251,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// platform interface for bare references; the
 		// window-qualified and feature shapes below are
 		// still the platform's.
-		managerShadowed := managerShadowRe.MatchString(code)
+		managerShadowed := managerShadowRe.MatchString(code) ||
+			managerParamShadowRe.MatchString(code)
 		for _, re := range []*regexp.Regexp{managerTypeofRe, managerInstanceofRe} {
 			for _, m := range re.FindAllStringIndex(code, -1) {
 				qualified := strings.Contains(code[m[0]:m[1]], ".")
@@ -267,32 +299,105 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 			fnAliases[code[m[2]:m[3]]] = true
 		}
-		for _, m := range batteryDestructureRe.FindAllStringSubmatchIndex(code, -1) {
-			if !receiverEndsHere(code, m[1]) {
-				continue
-			}
-			nav := strings.LastIndex(code[m[0]:m[1]], "navigator")
-			if nav < 0 {
-				continue
-			}
-			start := m[0] + nav
-			prefix := strings.TrimSpace(code[:start])
-			for _, q := range []string{"window.", "globalThis.", "self."} {
-				if strings.HasSuffix(prefix, q) {
-					start = strings.LastIndex(code[:start], strings.TrimSuffix(q, "."))
-				}
-			}
-			if !boundaryBefore(code, start) {
-				continue
-			}
-			alias := "getBattery"
-			if m[2] >= 0 {
-				alias = code[m[2]:m[3]]
-			}
+		for _, alias := range destructureAliases(code, literals, navigatorQualifier) {
 			fnAliases[alias] = true
 		}
+		// Navigator aliases: const nav = navigator, then
+		// nav.getBattery() / 'getBattery' in nav / a
+		// destructured or assigned function from nav, and
+		// a BatteryManager bound from nav.getBattery().
+		for _, m := range navAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			nav := code[m[2]:m[3]]
+			if !boundaryBefore(code, m[0]) || nav == "navigator" ||
+				nav == "window" || nav == "globalThis" || nav == "self" {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") ||
+				strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "(") {
+				continue // nav binds a member/call result, not navigator
+			}
+			q := regexp.QuoteMeta(nav)
+			for _, re := range []*regexp.Regexp{
+				regexp.MustCompile(q + `\s*\.\s*getBattery\s*\(`),
+				regexp.MustCompile(q + `\s*\.\s*getBattery\s*\.\s*(?:call|apply)\s*\(`),
+				regexp.MustCompile(q + `\s*\.\s*getBattery\s*\.\s*bind\s*\([^()]*\)\s*\(`),
+			} {
+				for _, dm := range re.FindAllStringIndex(code, -1) {
+					if boundaryBefore(code, dm[0]) {
+						emit(VerdictGetBattery, "navigator.getBattery")
+					}
+				}
+			}
+			featureRe := regexp.MustCompile(
+				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*` + q + `\b`)
+			for _, dm := range featureRe.FindAllStringSubmatchIndex(code, -1) {
+				if literalName(literals, code[dm[2]:dm[3]]) == "getBattery" &&
+					boundaryBefore(code, dm[0]) && receiverEndsHere(code, dm[1]) {
+					emit(VerdictGetBattery, "navigator.getBattery")
+				}
+			}
+			fnRe := regexp.MustCompile(
+				`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + q + `\s*\.\s*getBattery\b`)
+			for _, dm := range fnRe.FindAllStringSubmatchIndex(code, -1) {
+				if !boundaryBefore(code, dm[0]) {
+					continue
+				}
+				if rest := strings.TrimSpace(code[dm[1]:]); strings.HasPrefix(rest, ".bind") {
+					fnAliases[code[dm[2]:dm[3]]] = true
+					continue
+				} else if strings.HasPrefix(rest, "(") ||
+					strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") {
+					continue
+				}
+				fnAliases[code[dm[2]:dm[3]]] = true
+			}
+			for _, alias := range destructureAliases(code, literals, q) {
+				fnAliases[alias] = true
+			}
+			battRe := regexp.MustCompile(
+				`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:await\s*)?\(?\s*` + q + `\s*\.\s*getBattery\s*\(`)
+			for _, dm := range battRe.FindAllStringSubmatchIndex(code, -1) {
+				if boundaryBefore(code, dm[0]) && !memberAfterCall(code, dm[1]-1) {
+					aliases[code[dm[2]:dm[3]]] = true
+				}
+			}
+			thenRe := regexp.MustCompile(q +
+				`\s*\.\s*getBattery\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)?(?:=>|\{)`)
+			for _, dm := range thenRe.FindAllStringSubmatchIndex(code, -1) {
+				if boundaryBefore(code, dm[0]) {
+					aliases[code[dm[2]:dm[3]]] = true
+				}
+			}
+		}
+		// Bound function aliases: const gb =
+		// navigator.getBattery.bind(navigator); gb().
+		for _, m := range batteryBindAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				fnAliases[code[m[2]:m[3]]] = true
+			}
+		}
+		// A BatteryManager bound through a function alias:
+		// const b = await gb(), or gb().then(b => …), so
+		// its change-event shapes still inventory.
+		for fn := range fnAliases {
+			q := regexp.QuoteMeta(fn)
+			battRe := regexp.MustCompile(
+				`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:await\s*)?\(?\s*` + q + `\s*\(`)
+			for _, dm := range battRe.FindAllStringSubmatchIndex(code, -1) {
+				if boundaryBefore(code, dm[0]) && !memberAfterCall(code, dm[1]-1) {
+					aliases[code[dm[2]:dm[3]]] = true
+				}
+			}
+			thenRe := regexp.MustCompile(q +
+				`\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)?(?:=>|\{)`)
+			for _, dm := range thenRe.FindAllStringSubmatchIndex(code, -1) {
+				if boundaryBefore(code, dm[0]) {
+					aliases[code[dm[2]:dm[3]]] = true
+				}
+			}
+		}
 		for alias := range fnAliases {
-			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 			for _, m := range callRe.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {
 					emit(VerdictGetBattery, "navigator.getBattery")
@@ -339,6 +444,106 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 		}
 	}
+}
+
+// destructureAliases returns the local names bound to
+// getBattery by destructuring the receiver named by
+// qualifier (navigator, optionally global-qualified, or a
+// tracked navigator alias): const {userAgent,
+// getBattery: gb} = navigator binds gb wherever the
+// property sits in the pattern. A renamed other property
+// ({foo: getBattery}), a nested pattern
+// ({getBattery: {level}}) and a default-value reference
+// ({x = getBattery}) bind no function and stay inert.
+func destructureAliases(code string, literals []string, qualifier string) []string {
+	rhsRe := regexp.MustCompile(`\}\s*=\s*(` + qualifier + `)\b`)
+	var out []string
+	for _, m := range rhsRe.FindAllStringSubmatchIndex(code, -1) {
+		if !receiverEndsHere(code, m[1]) || !boundaryBefore(code, m[2]) {
+			continue
+		}
+		// Walk back from the pattern's closing brace to
+		// its matching opening brace (literals and
+		// comments are already lexed away).
+		closeBrace := m[0]
+		depth, openBrace := 0, -1
+		for i := closeBrace; i >= 0; i-- {
+			switch code[i] {
+			case '}':
+				depth++
+			case '{':
+				depth--
+				if depth == 0 {
+					openBrace = i
+				}
+			}
+			if openBrace >= 0 {
+				break
+			}
+		}
+		if openBrace < 0 {
+			continue
+		}
+		for _, prop := range splitTopLevel(code[openBrace+1 : closeBrace]) {
+			if alias, ok := destructurePropAlias(strings.TrimSpace(prop), literals); ok {
+				out = append(out, alias)
+			}
+		}
+	}
+	return out
+}
+
+// splitTopLevel splits a destructuring pattern on commas
+// that are not nested in (), [] or {} (default values).
+func splitTopLevel(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
+}
+
+var (
+	destructureIdentRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*`)
+	destructureKeyRe   = regexp.MustCompile("^(?:\\[\\s*)?(\x01[0-9]+\x02)(?:\\s*\\])?\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)")
+)
+
+// destructurePropAlias judges one pattern property:
+// getBattery, getBattery: alias (either with an optional
+// default), or a quoted/computed 'getBattery': alias key.
+func destructurePropAlias(prop string, literals []string) (string, bool) {
+	if m := destructureKeyRe.FindStringSubmatch(prop); m != nil {
+		if literalName(literals, m[1]) == "getBattery" {
+			return m[2], true
+		}
+		return "", false
+	}
+	name := destructureIdentRe.FindString(prop)
+	if name != "getBattery" {
+		return "", false
+	}
+	rest := strings.TrimSpace(prop[len(name):])
+	switch {
+	case rest == "" || strings.HasPrefix(rest, "="):
+		return "getBattery", true
+	case strings.HasPrefix(rest, ":"):
+		alias := destructureIdentRe.FindString(strings.TrimSpace(rest[1:]))
+		if alias != "" {
+			return alias, true
+		}
+	}
+	return "", false
 }
 
 // literalName resolves a literal or literal-concatenated
@@ -506,6 +711,12 @@ func memberAfterCall(code string, open int) bool {
 			depth--
 			if depth == 0 {
 				rest := strings.TrimSpace(code[i+1:])
+				// (await navigator.getBattery()).level
+				// binds a member through the grouping
+				// parens, not the BatteryManager.
+				for strings.HasPrefix(rest, ")") {
+					rest = strings.TrimSpace(rest[1:])
+				}
 				return strings.HasPrefix(rest, ".") ||
 					strings.HasPrefix(rest, "[")
 			}
@@ -519,10 +730,21 @@ func memberAfterCall(code string, open int) bool {
 // cannot contain a listed shape (every escape-spelled
 // keyword carries a \u), so large benign bodies skip
 // the lexer entirely.
+// literalConcatRe spots a literal concatenation even
+// with whitespace or comments around the +, which can
+// split a keyword so no plain fragment survives
+// ('getBat' /*x*/ + 'tery', `getBat`+`tery`).
+var literalConcatRe = regexp.MustCompile(
+	"['\"`](?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\n]*\\n)*\\+" +
+		"|\\+(?:\\s|/\\*[\\s\\S]*?\\*/|//[^\\n]*\\n)*['\"`]")
+
+var octalEscapeRe = regexp.MustCompile(`\\[0-7]`)
+
 func snippetMayMatch(snippet string, fragments ...string) bool {
 	if strings.Contains(snippet, `\u`) ||
-		strings.Contains(snippet, "'+") || strings.Contains(snippet, "+'") ||
-		strings.Contains(snippet, `"+`) || strings.Contains(snippet, `+"`) {
+		strings.Contains(snippet, `\x`) ||
+		octalEscapeRe.MatchString(snippet) ||
+		literalConcatRe.MatchString(snippet) {
 		// Escape-spelled and literal-concatenated
 		// keywords carry no plain fragment.
 		return true

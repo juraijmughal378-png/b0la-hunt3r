@@ -22,8 +22,11 @@
 // sub-actions such as /documents/{id}/share), by which
 // identities, and with what outcomes. A write is
 // cross-identity when another identity also touched the same
-// object in the recordings — the offline-measurable shadow of
-// "someone else's object". The module also records whether a
+// object in the recordings without being cleanly refused —
+// the offline-measurable shadow of "someone else's object".
+// A refused touch (401/403/404) is evidence the object is
+// not that identity's, so it never makes the owner's own
+// successful write read as cross-identity. The module also records whether a
 // successful cross-identity write was ever re-read afterwards
 // by a different identity (Excession Labs' rule: verify
 // changes from the owner's account; a status code alone does
@@ -74,6 +77,7 @@ package actionlevel
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -82,9 +86,15 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -237,52 +247,193 @@ func normalizeMethod(method string) string {
 	return strings.ToUpper(method)
 }
 
-var overrideBodyRe = regexp.MustCompile(`(?i)"(?:_method|method_override)"\s*:\s*"([A-Za-z]+)"`)
-
 // effectiveMethod applies method-override tunnelling
-// (_method / method_override in query or body): a GET or
-// POST tunnelling a state-changing verb exercised that
-// verb. Override to a safe/junk verb changes nothing —
-// the recorded verb stands.
+// (_method / method_override in query or body, or an
+// X-HTTP-Method-Override / X-Method-Override / X-HTTP-Method
+// header when the recording carries its value): a GET, HEAD
+// or POST tunnelling a state-changing verb exercised that
+// verb. Candidates are considered in a fixed order — query,
+// body, header — and the first naming a state-changing verb
+// wins, so duplicate parameters (_method=GET&_method=DELETE,
+// which frameworks resolve inconsistently) and the presence
+// of both parameter spellings can neither hide a tunnelled
+// write nor make the result depend on map iteration order.
+// Override to a safe/junk verb only changes nothing — the
+// recorded verb stands.
 func effectiveMethod(ex models.Exchange, method string) string {
 	if method != "GET" && method != "HEAD" && method != "POST" {
 		return method
 	}
-	override := ""
-	if parsed, err := url.Parse(strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ex.URL)); err == nil {
-		for name, values := range parsed.Query() {
-			if strings.EqualFold(name, "_method") || strings.EqualFold(name, "method_override") {
-				if len(values) > 0 {
-					override = values[0]
-				}
+	firstWrite := func(candidates []string) (string, bool) {
+		for _, candidate := range candidates {
+			switch verb := normalizeMethod(candidate); verb {
+			case "PUT", "PATCH", "DELETE", "POST":
+				return verb, true
 			}
 		}
+		return "", false
 	}
-	if override == "" && ex.RequestBody != "" {
-		body := strings.TrimPrefix(ex.RequestBody, "\ufeff")
-		if len(body) > 1<<20 {
-			body = body[:1<<20]
-		}
-		if m := overrideBodyRe.FindStringSubmatch(body); m != nil {
-			override = m[1]
-		} else {
-			for _, pair := range strings.FieldsFunc(body, func(r rune) bool { return r == '&' || r == ';' }) {
-				name, value, found := strings.Cut(pair, "=")
-				if found && (strings.EqualFold(name, "_method") || strings.EqualFold(name, "method_override")) {
-					if decoded, err := url.QueryUnescape(value); err == nil {
-						override = decoded
-					} else {
-						override = value
+	candidates := []string{}
+	if strings.Contains(strings.ToLower(ex.URL), "method") {
+		if parsed, err := url.Parse(normalizeRawURL(ex.URL)); err == nil {
+			query := parsed.Query()
+			keys := make([]string, 0, len(query))
+			for name := range query {
+				keys = append(keys, name)
+			}
+			sort.Strings(keys)
+			for _, wanted := range []string{"_method", "method_override"} {
+				for _, name := range keys {
+					if strings.EqualFold(name, wanted) {
+						candidates = append(candidates, query[name]...)
 					}
 				}
 			}
 		}
 	}
-	switch verb := normalizeMethod(override); verb {
-	case "PUT", "PATCH", "DELETE", "POST":
+	if verb, ok := firstWrite(candidates); ok {
+		return verb
+	}
+	candidates = candidates[:0]
+	if ex.RequestBody != "" && strings.Contains(strings.ToLower(ex.RequestBody), "method") {
+		body := strings.TrimPrefix(ex.RequestBody, "\ufeff")
+		if len(body) > 1<<20 {
+			body = body[:1<<20]
+		}
+		if strings.HasPrefix(strings.TrimSpace(body), "{") {
+			candidates = append(candidates, jsonOverrideCandidates(body)...)
+		} else {
+			for _, pair := range strings.FieldsFunc(body, func(r rune) bool { return r == '&' || r == ';' }) {
+				name, value, found := strings.Cut(pair, "=")
+				if !found {
+					continue
+				}
+				// The parameter name itself may be encoded
+				// (%5Fmethod=DELETE is _method to a form
+				// parser); decode it before matching.
+				if decoded, err := url.QueryUnescape(name); err == nil {
+					name = decoded
+				}
+				if strings.EqualFold(name, "_method") || strings.EqualFold(name, "method_override") {
+					if decoded, err := url.QueryUnescape(value); err == nil {
+						candidates = append(candidates, decoded)
+					} else {
+						candidates = append(candidates, value)
+					}
+				}
+			}
+		}
+	}
+	if verb, ok := firstWrite(candidates); ok {
+		return verb
+	}
+	candidates = candidates[:0]
+	for _, name := range []string{
+		"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
+	} {
+		for _, value := range models.HeaderValues(ex.RequestHeaders, name) {
+			// A combined header line ("DELETE, GET") is a
+			// list of values, not one verb.
+			candidates = append(candidates, strings.Split(value, ",")...)
+		}
+	}
+	if verb, ok := firstWrite(candidates); ok {
 		return verb
 	}
 	return method
+}
+
+// jsonOverrideCandidates collects the values of top-level
+// _method / method_override string fields of a JSON object
+// body, in document order (duplicates kept). Parsing, not
+// pattern-matching: a note field whose text merely quotes
+// `"_method": "DELETE"` is data, not tunnelling, and a
+// nested data._method is not the parameter frameworks read.
+// A malformed body yields the candidates read before the
+// error, never invented ones.
+func jsonOverrideCandidates(body string) []string {
+	decoder := json.NewDecoder(strings.NewReader(body))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	candidates := []string{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		key, _ := keyToken.(string)
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			break
+		}
+		if strings.EqualFold(key, "_method") || strings.EqualFold(key, "method_override") {
+			if verb, ok := value.(string); ok {
+				candidates = append(candidates, verb)
+			}
+		}
+	}
+	return candidates
+}
+
+// normalizeRawURL applies the spellings a browser/server
+// pair folds before parsing: tab/newline stripped,
+// backslashes read as slashes for http(s), and a
+// percent-encoded host decoded (%6cab is lab to a browser;
+// Go's parser rejects the escape in a host outright, which
+// used to drop the whole exchange from the inventory).
+// Only the host is decoded, and only when the result is
+// plain host characters — a decoded structural character
+// (/, @, :) leaves the recording untouched.
+func normalizeRawURL(rawURL string) string {
+	rawURL = wsStripReplacer.Replace(rawURL)
+	if lower := strings.ToLower(rawURL); strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
+		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
+	}
+	// The authority must open the URL (scheme:// or //):
+	// a "://" inside a path or query value is data.
+	prefix := 0
+	if i := strings.Index(rawURL, "://"); i > 0 && !strings.ContainsAny(rawURL[:i], "/?#") {
+		prefix = i + 3
+	} else if strings.HasPrefix(rawURL, "//") {
+		prefix = 2
+	} else {
+		return rawURL
+	}
+	rest := rawURL[prefix:]
+	end := len(rest)
+	for i, r := range rest {
+		if r == '/' || r == '?' || r == '#' {
+			end = i
+			break
+		}
+	}
+	hostport := rest[:end]
+	at := strings.LastIndex(hostport, "@")
+	host := hostport[at+1:]
+	if strings.HasPrefix(host, "[") || !strings.Contains(host, "%") {
+		return rawURL
+	}
+	name, port, hasPort := strings.Cut(host, ":")
+	decoded, err := url.PathUnescape(name)
+	if err != nil || decoded == name {
+		return rawURL
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '.' || r == '_' || r > 127) {
+			return rawURL
+		}
+	}
+	rebuilt := decoded
+	if hasPort {
+		rebuilt += ":" + port
+	}
+	return rawURL[:prefix] + hostport[:at+1] + rebuilt + rest[end:]
 }
 
 // pathSegments returns the URL path segments of an
@@ -292,20 +443,25 @@ func effectiveMethod(ex models.Exchange, method string) string {
 // value is never route structure and never recorded),
 // control characters stripped, and dot segments
 // resolved so spelling variants of one family group.
+// Segments are split on the escaped path and decoded one
+// by one: an encoded separator (%2F, %3B) is segment data,
+// not route structure, so /documents%2F9 and /documents/
+// 9%3Bfoo do not fabricate the object /documents/9 — while
+// encoded digits (%39) still decode to the same object.
 func pathSegments(rawURL string) []string {
-	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
-	lower := strings.ToLower(rawURL)
-	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
-		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
-	}
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(normalizeRawURL(rawURL))
 	if err != nil {
 		return nil
 	}
 	out := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
+		}
+		if strings.Contains(seg, "%") {
+			if decoded, err := url.PathUnescape(seg); err == nil {
+				seg = decoded
+			}
 		}
 		seg = strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
@@ -327,6 +483,74 @@ func pathSegments(rawURL string) []string {
 	return out
 }
 
+// parseInetAton parses the legacy IPv4 spellings browsers
+// still resolve (127.1, 127.0.1, 2130706433, 0x7f000001,
+// 0177.0.0.1) to the dotted quad they name, so loopback
+// and intranet origins aggregate instead of splitting one
+// family per spelling. nil for anything that is not
+// exactly such a spelling: a hostname with a letter beyond
+// a 0x prefix, an out-of-range part, or a plain dotted
+// quad (net.ParseIP already owns that).
+func parseInetAton(host string) net.IP {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil
+		}
+		base := 10
+		digits := part
+		switch {
+		case strings.HasPrefix(part, "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base = 8
+		}
+		if digits == "" {
+			return nil
+		}
+		n, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return nil
+		}
+		values[i] = n
+	}
+	if len(parts) == 4 && values[0] <= 255 && values[1] <= 255 && values[2] <= 255 && values[3] <= 255 {
+		// A plain dotted quad (or its octal/hex spelling):
+		// only the non-decimal spellings need folding.
+		plain := true
+		for _, part := range parts {
+			if strings.HasPrefix(part, "0x") || len(part) > 1 && part[0] == '0' {
+				plain = false
+			}
+		}
+		if plain {
+			return nil
+		}
+	}
+	for _, n := range values[:len(values)-1] {
+		if n > 255 {
+			return nil
+		}
+	}
+	last := values[len(values)-1]
+	remaining := 4 - (len(values) - 1)
+	if last >= uint64(1)<<(8*remaining) {
+		return nil
+	}
+	ip := make(net.IP, 4)
+	for i, n := range values[:len(values)-1] {
+		ip[i] = byte(n)
+	}
+	for i := 0; i < remaining; i++ {
+		ip[3-i] = byte(last >> (8 * i))
+	}
+	return ip
+}
+
 // canonicalOrigin renders scheme://host[:port] with
 // spelling variants folded (case, fullwidth, trailing
 // dots, leading-zero/default ports, loopback and
@@ -334,11 +558,7 @@ func pathSegments(rawURL string) []string {
 // recording (out-of-range port). Hostless recordings
 // keep the empty origin.
 func canonicalOrigin(rawURL string) (string, bool) {
-	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
-	if lower := strings.ToLower(rawURL); strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") {
-		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
-	}
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(normalizeRawURL(rawURL))
 	if err != nil {
 		return "", false
 	}
@@ -347,6 +567,9 @@ func canonicalOrigin(rawURL string) (string, bool) {
 		return "", true
 	}
 	host = strings.TrimRight(strings.ToLower(host), ".")
+	if ip := parseInetAton(host); ip != nil {
+		host = ip.String()
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
@@ -356,7 +579,13 @@ func canonicalOrigin(rawURL string) (string, bool) {
 			host = ip.String()
 		}
 	}
-	origin := strings.ToLower(foldLookalikes(parsed.Scheme)) + "://" + host
+	// A scheme-relative recording (//lab/...) keeps its
+	// honest "//host" origin: distinct from both http and
+	// https, never rendered as the malformed "://host".
+	origin := "//" + host
+	if scheme := strings.ToLower(foldLookalikes(parsed.Scheme)); scheme != "" {
+		origin = scheme + "://" + host
+	}
 	if port := parsed.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n > 65535 {
@@ -373,6 +602,7 @@ var (
 	prefixedIDRe = regexp.MustCompile(`^[A-Za-z]{2,}(?:[-_]\d+)+$`)
 	hexIDRe      = regexp.MustCompile(`^0[xX][0-9a-fA-F]+$`)
 	signedIDRe   = regexp.MustCompile(`^[+-]\d+$`)
+	digitsRe     = regexp.MustCompile(`\d+`)
 )
 
 // canonicalObjectID recognises one path segment as an
@@ -435,21 +665,30 @@ func canonicalObjectID(segment string) (id, suffix string, ok bool) {
 		if n, err := strconv.ParseUint(seg[2:], 16, 64); err == nil {
 			return strconv.FormatUint(n, 10), "", true
 		}
-		return strings.ToLower(seg), "", true
+		// Beyond uint64: leading zeros still fold, so
+		// 0x000…f and 0x…f are one object.
+		digits := strings.TrimLeft(strings.ToLower(seg[2:]), "0")
+		if digits == "" {
+			digits = "0"
+		}
+		return "0x" + digits, "", true
 	case prefixedIDRe.MatchString(seg):
 		prefix := seg[:strings.IndexFunc(seg, func(r rune) bool { return r == '-' || r == '_' })]
 		if strings.EqualFold(prefix, "page") || strings.EqualFold(prefix, "pagination") {
 			return "", "", false
 		}
-		// 041 and 41 are one object under the same prefix.
-		parts := regexp.MustCompile(`\d+`).ReplaceAllStringFunc(seg, func(d string) string {
+		// 041 and 41 are one object under the same prefix;
+		// prefix case and the -/_ separator are spelling
+		// variants of one ID namespace on one route
+		// (USR_41, usr-41), as with UUID case.
+		parts := digitsRe.ReplaceAllStringFunc(seg, func(d string) string {
 			d = strings.TrimLeft(d, "0")
 			if d == "" {
 				return "0"
 			}
 			return d
 		})
-		return parts, "", true
+		return strings.ReplaceAll(strings.ToLower(parts), "-", "_"), "", true
 	case models.IsOpaqueIDSegment(seg):
 		return seg, "", true
 	}
@@ -483,18 +722,49 @@ func displaySegment(segment string) string {
 	if len([]rune(segment)) > 128 {
 		return "{redacted}"
 	}
-	return models.FoldPathSegment(segment)
+	folded := models.FoldPathSegment(segment)
+	if folded != segment {
+		return folded
+	}
+	// A decoded segment is data, not route structure: an
+	// encoded separator (%2F) must not render as a slash
+	// (which merged /api/x%2Fdocuments/9 into the real
+	// /api/x/documents/{id} family and fabricated a
+	// cross-identity write), a literal "{id}"/"{redacted}"
+	// segment must not forge the placeholder, and a
+	// matrix-parameter tail that arrived encoded
+	// (%3Bjsessionid%3D...) must not print its value.
+	if i := strings.IndexAny(segment, ";="); i >= 0 {
+		return encodeTemplateSegment(segment[:i]) + string(segment[i]) + "{redacted}"
+	}
+	return encodeTemplateSegment(segment)
+}
+
+// encodeTemplateSegment percent-encodes the characters
+// that carry template structure, so one recorded segment
+// always renders as one template segment.
+func encodeTemplateSegment(segment string) string {
+	return strings.NewReplacer(
+		"%", "%25", "/", "%2F", "\\", "%5C",
+		"{", "%7B", "}", "%7D", "?", "%3F", "#", "%23",
+		" ", "%20",
+	).Replace(segment)
 }
 
 // familyOf derives the object family from a URL: the
 // canonical origin, the template up to and including
 // the last ID-shaped segment (/api/documents/9/share →
 // /api/documents/{id}), the collection segment before
-// that ID, and the canonical object ID itself. ok is
-// false when the path names no object or the recording
-// is malformed. Same path on different origins is a
-// different family — merging would fabricate
-// cross-identity writes between unrelated objects.
+// that ID, and the canonical object identity itself. The
+// identity is the tuple of every ID-shaped segment up to
+// the last, not the last ID alone: /users/1/documents/9
+// and /users/2/documents/9 are different objects under
+// different parents, and keying on "9" alone fabricated a
+// cross-identity write between them. ok is false when the
+// path names no object or the recording is malformed.
+// Same path on different origins is a different family —
+// merging would fabricate cross-identity writes between
+// unrelated objects.
 func familyOf(rawURL string) (origin, template, collection, objectID string, ok bool) {
 	origin, originOK := canonicalOrigin(rawURL)
 	if !originOK {
@@ -502,8 +772,10 @@ func familyOf(rawURL string) (origin, template, collection, objectID string, ok 
 	}
 	segments := pathSegments(rawURL)
 	last := -1
+	canonical := make([]string, len(segments))
 	for i, seg := range segments {
-		if isIDShaped(seg) {
+		if id, _, isID := canonicalObjectID(seg); isID {
+			canonical[i] = id
 			last = i
 		}
 	}
@@ -511,15 +783,18 @@ func familyOf(rawURL string) (origin, template, collection, objectID string, ok 
 		return "", "", "", "", false
 	}
 	parts := make([]string, 0, last+1)
+	ids := []string{}
 	for i := 0; i <= last; i++ {
 		parts = append(parts, displaySegment(segments[i]))
+		if canonical[i] != "" {
+			ids = append(ids, canonical[i])
+		}
 	}
 	collection = "/"
 	if last > 0 {
 		collection = displaySegment(segments[last-1])
 	}
-	objectID, _, _ = canonicalObjectID(segments[last])
-	return origin, "/" + strings.Join(parts, "/"), collection, objectID, true
+	return origin, "/" + strings.Join(parts, "/"), collection, strings.Join(ids, "\x00"), true
 }
 
 // displayTemplate bounds a rendered template; the
@@ -529,7 +804,13 @@ func displayTemplate(template string) string {
 	if len(template) <= 512 {
 		return template
 	}
-	return template[:500] + "/{redacted}"
+	// Truncate on a rune boundary: a byte cut through a
+	// multibyte segment rendered invalid UTF-8.
+	cut := 500
+	for cut > 0 && !utf8.RuneStart(template[cut]) {
+		cut--
+	}
+	return template[:cut] + "/{redacted}"
 }
 
 // VerbStat is one state-changing verb's record within a
@@ -547,7 +828,12 @@ type VerbStat struct {
 
 // Family is one object family's action-level record: verb
 // coverage, cross-identity write evidence, and the verdict.
+// Origin is the canonical scheme://host[:port] the family was
+// recorded on (empty for hostless recordings): the same
+// template on two origins is two families, and Origin is
+// what tells their records apart.
 type Family struct {
+	Origin                string
 	Template              string
 	Collection            string
 	Objects               int
@@ -562,13 +848,38 @@ type Family struct {
 	Verdict               string
 }
 
+// detailSafe renders a caller-supplied Family field for
+// Detail: lookalikes folded, controls/newlines flattened,
+// secret shapes redacted — a hand-built Family must not be
+// able to inject lines or leak a credential through Detail
+// any more than a recorded one can.
+func detailSafe(s string) string {
+	if containsSecretShape(s) {
+		return "{redacted}"
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		return foldLookalikeRune(r)
+	}, s)
+}
+
 // Detail explains the family in one sentence.
 func (f Family) Detail() string {
 	verbs := []string{}
 	for _, v := range f.Verbs {
-		verbs = append(verbs, foldLookalikes(v.Verb))
+		// Only real verbs render; anything else in a
+		// hand-built VerbStat is not coverage evidence.
+		switch verb := normalizeMethod(v.Verb); verb {
+		case "PUT", "PATCH", "DELETE", "POST", "GET", "HEAD":
+			verbs = append(verbs, verb)
+		}
 	}
-	template := foldLookalikes(f.Template)
+	template := detailSafe(f.Template)
+	if f.Origin != "" {
+		template = detailSafe(f.Origin) + template
+	}
 	coverage := "no state-changing verb was ever exercised"
 	if len(verbs) > 0 {
 		coverage = "state-changing verbs exercised: " + strings.Join(verbs, ", ")
@@ -604,10 +915,11 @@ type touch struct {
 
 // Analyze inventories the action-level record of every object
 // family in the recordings, in verdict-severity order, then
-// template order.
+// template and origin order.
 func Analyze(exchanges []models.Exchange) []Family {
 	// First pass: reduce exchanges to anchored touches and
-	// learn which identities touched each object.
+	// learn which identities touched each object without
+	// being cleanly refused (see the package doc).
 	touches := []touch{}
 	collections := map[string]string{}
 	objectIdentities := map[string]map[string]bool{}
@@ -631,7 +943,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 			status:   ex.Status,
 		})
 		collections[familyKey] = collection
-		if identity != "" {
+		if identity != "" && !isRefusal(ex.Status) {
 			if objectIdentities[key] == nil {
 				objectIdentities[key] = map[string]bool{}
 			}
@@ -641,7 +953,8 @@ func Analyze(exchanges []models.Exchange) []Family {
 
 	// Second pass: aggregate per family. A write is
 	// cross-identity when some other identity also touched
-	// the same object anywhere in the recordings.
+	// the same object anywhere in the recordings without
+	// being cleanly refused.
 	type verbAgg struct {
 		stat       VerbStat
 		identities map[string]bool
@@ -657,9 +970,12 @@ func Analyze(exchanges []models.Exchange) []Family {
 	get := func(familyKey string) *familyAgg {
 		fa, ok := families[familyKey]
 		if !ok {
-			_, template, _ := strings.Cut(familyKey, "\x00")
+			origin, template, _ := strings.Cut(familyKey, "\x00")
+			if containsSecretShape(origin) {
+				origin = "{redacted}"
+			}
 			fa = &familyAgg{
-				family:     Family{Template: displayTemplate(template), Collection: collections[familyKey]},
+				family:     Family{Origin: origin, Template: displayTemplate(template), Collection: collections[familyKey]},
 				objects:    map[string]bool{},
 				identities: map[string]bool{},
 				verbs:      map[string]*verbAgg{},
@@ -769,12 +1085,18 @@ func Analyze(exchanges []models.Exchange) []Family {
 		VerdictOwnOnly:                3,
 		VerdictUnexercised:            4,
 	}
-	sort.Slice(out, func(i, j int) bool {
+	// Stable: families that tie on every rendered field
+	// (e.g. distinct templates truncated to one display)
+	// keep recording order instead of an arbitrary one.
+	sort.SliceStable(out, func(i, j int) bool {
 		if severity[out[i].Verdict] != severity[out[j].Verdict] {
 			return severity[out[i].Verdict] < severity[out[j].Verdict]
 		}
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
+		}
+		if out[i].Origin != out[j].Origin {
+			return out[i].Origin < out[j].Origin
 		}
 		return out[i].Collection < out[j].Collection
 	})

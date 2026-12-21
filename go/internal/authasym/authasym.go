@@ -43,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -98,7 +99,8 @@ func cleanDetail(value string) string {
 // normalised by the caller, and whitespace, control and
 // format characters inside the token are dropped, so
 // "sec ured" or a zero-width-joined spelling cannot hide
-// (or manufacture) a declared-auth state.
+// (or manufacture) a declared-auth state. Fullwidth
+// lookalikes are not the real tokens (wave26 pin).
 func normalizeToken(value string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || unicode.IsControl(r) ||
@@ -174,14 +176,135 @@ func resourceRoot(path string) string {
 }
 
 // isParamSegment reports whether a path segment carries a
-// `{param}` template, raw or percent-encoded.
+// parameter template: `{param}` raw or percent-encoded, or
+// one of the other framework spellings — Express/Rails
+// `:id`, Next.js `[id]` / `[...slug]` / `[[...slug]]`,
+// Flask `<id>` / `<int:id>`, wildcard `*path` (wave10: a
+// guarded collection read beside an unguarded `:id` write
+// grouped as two resources and was missed).
 func isParamSegment(seg string) bool {
 	if open := strings.Index(seg, "{"); open >= 0 && strings.Contains(seg[open:], "}") {
 		return true
 	}
 	lower := strings.ToLower(seg)
-	open := strings.Index(lower, "%7b")
-	return open >= 0 && strings.Contains(lower[open:], "%7d")
+	if open := strings.Index(lower, "%7b"); open >= 0 &&
+		strings.Contains(lower[open:], "%7d") {
+		return true
+	}
+	_, _, _, ok := altParamParts(seg)
+	return ok
+}
+
+// altParamParts splits a non-brace parameter segment into
+// its literal prefix, parameter name and any suffix glued
+// after it (`:id.json`, `[id].json`, `<int:id>`,
+// `file-:id`, `:id(\d+)`). ok is false for a literal
+// segment: a parameter at the segment start, or glued
+// after a '-'/'_' separator prefix, with a name-shaped
+// name — so `urn:user:1` or `v1:beta` stay literal
+// (wave38: prefix-glued and Express regex-constrained
+// parameters grouped as separate resources and were
+// missed). An Express regex constraint is not part of the
+// suffix: it does not change which resource this is.
+func altParamParts(seg string) (prefix, name, suffix string, ok bool) {
+	splitSuffix := func(rest string) (string, string) {
+		// An Express regex constraint `:id(\d+)` may sit
+		// between the name and a dot suffix.
+		if i := strings.Index(rest, "("); i >= 0 {
+			if j := strings.LastIndex(rest, ")"); j > i {
+				return rest[:i], rest[j+1:]
+			}
+			return rest[:i], ""
+		}
+		if i := strings.Index(rest, "."); i >= 0 {
+			return rest[:i], rest[i:]
+		}
+		return rest, ""
+	}
+	nameShaped := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i, r := range s {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r == '_' || i > 0 && (r >= '0' && r <= '9' || r == '-')) {
+				return false
+			}
+		}
+		return true
+	}
+	parse := func(seg string) (string, string, bool) {
+		switch {
+		case strings.HasPrefix(seg, ":"):
+			n, sfx := splitSuffix(seg[1:])
+			return n, sfx, nameShaped(n)
+		case strings.HasPrefix(seg, "*"):
+			rest := strings.TrimPrefix(seg, "**")
+			if rest == seg {
+				rest = seg[1:]
+			}
+			if rest == "" {
+				return "", "", true // bare * / ** wildcard
+			}
+			n, sfx := splitSuffix(rest)
+			return n, sfx, nameShaped(n)
+		case strings.HasPrefix(seg, "["):
+			end := strings.Index(seg, "]")
+			if end < 0 {
+				return "", "", false
+			}
+			inner := seg[1:end]
+			sfx := seg[end+1:]
+			if strings.HasSuffix(sfx, "]") { // [[...slug]]
+				sfx = sfx[:len(sfx)-1]
+				inner = strings.TrimPrefix(inner, "[")
+			}
+			n := strings.TrimPrefix(inner, "...")
+			return n, sfx, nameShaped(n)
+		case strings.HasPrefix(seg, "<"):
+			end := strings.Index(seg, ">")
+			if end < 0 {
+				return "", "", false
+			}
+			inner := seg[1:end]
+			sfx := seg[end+1:]
+			if i := strings.LastIndex(inner, ":"); i >= 0 {
+				inner = inner[i+1:] // <converter:name>
+			}
+			return inner, sfx, nameShaped(inner)
+		}
+		return "", "", false
+	}
+	if n, sfx, ok := parse(seg); ok {
+		return "", n, sfx, true
+	}
+	// Prefix-glued: file-:id, user_[id], file-<id>. The
+	// prefix must end in a glue separator and be plain
+	// route characters, so a literal colon segment such
+	// as v1:beta or urn:user:1 never becomes a parameter.
+	for i := 1; i < len(seg); i++ {
+		if seg[i-1] != '-' && seg[i-1] != '_' {
+			continue
+		}
+		if seg[i] != ':' && seg[i] != '[' && seg[i] != '<' && seg[i] != '*' {
+			continue
+		}
+		p := seg[:i]
+		plain := true
+		for _, r := range p {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+				plain = false
+			}
+		}
+		if !plain {
+			continue
+		}
+		if n, sfx, ok := parse(seg[i:]); ok && n != "" {
+			return p, n, sfx, true
+		}
+	}
+	return "", "", "", false
 }
 
 // cleanPath normalises a spec path for grouping and
@@ -203,16 +326,16 @@ func isParamSegment(seg string) bool {
 // empty or query-only path, which names no resource.
 func cleanPath(raw string) (string, bool) {
 	path := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\ue000' { // regex-backslash placeholder sentinel
 			return -1
 		}
 		switch r {
 		case '／', '∕', '＼', '⧵': // unicode slash/backslash lookalikes
 			return '/'
-		case '｛':
-			return '{'
-		case '｝':
-			return '}'
+		}
+		if r >= '！' && r <= '～' { // fullwidth ASCII spelling
+			return r - 0xFEE0
 		}
 		return r
 	}, raw)
@@ -220,9 +343,24 @@ func cleanPath(raw string) (string, bool) {
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
+	// A backslash inside a regex constraint (:id(\d+)) is
+	// pattern syntax, not a separator spelling (wave38).
+	path = protectRegexBackslashes(path)
 	path = strings.ReplaceAll(path, "\\", "/")
-	// An encoded backslash is the same separator spelling.
-	path = strings.ReplaceAll(strings.ReplaceAll(path, "%5C", "/"), "%5c", "/")
+	// Encoded slash/backslash are the same separator
+	// spelling (wave10: /api%2Fusers grouped apart from
+	// /api/users; %2e%2e%2f then collapses as ../), and
+	// encoded parameter delimiters are the same template
+	// spelling (wave38: /users/%3Aid, %5Bid%5D and
+	// %3Cid%3E grouped apart from the collection).
+	for _, esc := range [][2]string{
+		{"%5C", "/"}, {"%5c", "/"}, {"%2F", "/"}, {"%2f", "/"},
+		{"%3A", ":"}, {"%3a", ":"}, {"%5B", "["}, {"%5b", "["},
+		{"%5D", "]"}, {"%5d", "]"}, {"%3C", "<"}, {"%3c", "<"},
+		{"%3E", ">"}, {"%3e", ">"}, {"%2A", "*"}, {"%2a", "*"},
+	} {
+		path = strings.ReplaceAll(path, esc[0], esc[1])
+	}
 	path = stripAuthority(path)
 	if path == "" {
 		return "", false
@@ -256,16 +394,57 @@ func cleanPath(raw string) (string, bool) {
 	if len(parts) == 0 {
 		return "/", true
 	}
-	return "/" + strings.Join(parts, "/"), true
+	return strings.ReplaceAll("/"+strings.Join(parts, "/"), "\ue000", "\\"), true
+}
+
+// protectRegexBackslashes swaps raw and percent-encoded
+// backslashes inside parentheses for a private-use
+// placeholder, restored at the end of cleanPath, so the
+// separator folding cannot split an Express regex
+// constraint such as :id(\d+) into two segments.
+func protectRegexBackslashes(path string) string {
+	if !strings.Contains(path, "(") {
+		return path
+	}
+	var b strings.Builder
+	depth := 0
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '\\':
+			if depth > 0 {
+				b.WriteRune('\ue000')
+				continue
+			}
+		case '%':
+			if depth > 0 && i+2 < len(path) &&
+				strings.EqualFold(path[i:i+3], "%5c") {
+				b.WriteRune('\ue000')
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(path[i])
+	}
+	return b.String()
 }
 
 // stripAuthority drops scheme and authority from an
 // absolute URL (https://user:pass@host/users is /users)
 // and from a scheme-relative URL whose authority carries
 // userinfo (//user:pass@host/users). A plain double slash
-// with no userinfo stays a path spelling, as before.
+// with no userinfo stays a path spelling, as before. The
+// scheme must start the string (wave38: a "://" later in
+// the path, /api/https://internal/users, truncated the
+// route to /users and manufactured an asymmetry against
+// an unrelated resource).
 func stripAuthority(path string) string {
-	if i := strings.Index(path, "://"); i >= 0 {
+	if i := strings.Index(path, "://"); i > 0 && isScheme(path[:i]) {
 		rest := path[i+3:]
 		if j := strings.Index(rest, "/"); j >= 0 {
 			return rest[j:]
@@ -280,6 +459,20 @@ func stripAuthority(path string) string {
 		}
 	}
 	return path
+}
+
+// isScheme reports whether s is a URL scheme spelling
+// (letter, then letters/digits/+/-/.).
+func isScheme(s string) bool {
+	for i, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return s != ""
 }
 
 // stripSegmentTail cuts a segment at a matrix parameter
@@ -307,6 +500,20 @@ func stripSegmentTail(seg string) string {
 // becomes {id}, and a token-shaped or name=value suffix
 // glued outside the braces folds the whole segment.
 func sanitizeParamSegment(seg string) string {
+	if prefix, name, suffix, ok := altParamParts(seg); ok {
+		// A token-shaped prefix, name or glued suffix folds
+		// the whole segment, as with brace templates; so
+		// does a regex constraint carrying a token-shaped
+		// literal (wave38).
+		if name != "" && !validParamName(name) ||
+			strings.ContainsAny(prefix+suffix, "=@") ||
+			models.FoldPathSegment(prefix) != prefix ||
+			models.FoldPathSegment(suffix) != suffix ||
+			regexConstraintSecret(seg) {
+			return "{id}"
+		}
+		return seg
+	}
 	var out strings.Builder
 	var rest strings.Builder
 	for i := 0; i < len(seg); {
@@ -346,6 +553,25 @@ func sanitizeParamSegment(seg string) string {
 	return out.String()
 }
 
+// regexConstraintSecret reports whether an Express regex
+// constraint (`:id(...)`) carries a token-shaped literal
+// rather than a pattern such as \d+ or [0-9]+.
+func regexConstraintSecret(seg string) bool {
+	i := strings.Index(seg, "(")
+	if i < 0 {
+		return false
+	}
+	j := strings.LastIndex(seg, ")")
+	if j <= i {
+		return false
+	}
+	inner := seg[i+1 : j]
+	if strings.ContainsAny(inner, "=@") {
+		return true
+	}
+	return models.FoldPathSegment(inner) != inner
+}
+
 // validParamName reports whether a template name is a
 // plain identifier, not a value: short, identifier
 // characters only, and not token-shaped.
@@ -365,8 +591,12 @@ func validParamName(name string) bool {
 }
 
 // decodeUnreserved decodes percent-escapes of unreserved
-// characters (%75sers is /users); other escapes, such as
-// %7B for a parameter brace or %2F, stay encoded.
+// characters (%75sers is /users) and percent-encoded
+// UTF-8 (wave38: /caf%C3%A9 grouped apart from /café);
+// other escapes, such as %7B for a parameter brace or
+// %2F, stay encoded. A decoded control or format
+// character (an encoded bidi override, %E2%80%AE) is
+// dropped, never carried into a report.
 func decodeUnreserved(seg string) string {
 	if !strings.Contains(seg, "%") {
 		return seg
@@ -382,6 +612,32 @@ func decodeUnreserved(seg string) string {
 					b.WriteByte(c)
 					i += 2
 					continue
+				}
+				if c >= 0xC2 {
+					// A percent-encoded UTF-8 sequence:
+					// decode it whole when every byte is
+					// escaped and the result is a valid,
+					// printable rune. Overlong forms
+					// (%C0%AF) are not valid UTF-8 and
+					// stay encoded.
+					raw := []byte{c}
+					j := i + 3
+					for len(raw) < 4 && j+2 < len(seg) && seg[j] == '%' {
+						m, err := strconv.ParseUint(seg[j+1:j+3], 16, 8)
+						if err != nil || m < 0x80 || m > 0xBF {
+							break
+						}
+						raw = append(raw, byte(m))
+						j += 3
+					}
+					if r, size := utf8.DecodeRune(raw); size == len(raw) &&
+						r != utf8.RuneError {
+						if !unicode.IsControl(r) && !unicode.Is(unicode.Cf, r) {
+							b.WriteRune(r)
+						}
+						i = j - 1
+						continue
+					}
 				}
 			}
 		}
@@ -435,6 +691,13 @@ var (
 // {userId} (or %7Bid%7D) in another groups and dedupes
 // together; the reported path keeps its original names.
 func normalizedPath(path string) string {
+	parts := strings.Split(path, "/")
+	for i, seg := range parts {
+		if prefix, _, suffix, ok := altParamParts(seg); ok {
+			parts[i] = prefix + "{}" + suffix
+		}
+	}
+	path = strings.Join(parts, "/")
 	path = paramTemplateRe.ReplaceAllString(path, "{}")
 	return encodedParamRe.ReplaceAllString(path, "{}")
 }
@@ -517,7 +780,11 @@ func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 				*best = &op
 			}
 		}
-		if read == nil {
+		if read == nil || (strength(read.State) == 0 &&
+			head != nil && strength(head.State) > 0) {
+			// No GET, or only an unrecognised-state GET:
+			// a known-state HEAD is the better baseline
+			// (wave10: unknown GET hid a secured HEAD).
 			read = head
 		}
 		if read == nil {

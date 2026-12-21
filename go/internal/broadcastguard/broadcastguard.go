@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -132,7 +133,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 // ctorPatterns are construction shapes for
 // BroadcastChannel: a bare or global-qualified `new`
-// (with or without parentheses) and Reflect.construct.
+// (with or without parentheses), Reflect.construct and
+// Reflect.construct.call/apply/bind.
 // Matches glued to an identifier or a dot on either
 // side are lookalikes, not the global constructor,
 // and a bare BroadcastChannel() call (which throws)
@@ -144,6 +146,10 @@ var ctorPatterns = []struct {
 }{
 	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `BroadcastChannel`), VerdictChannel, "new BroadcastChannel"},
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `BroadcastChannel`), VerdictChannel, "new BroadcastChannel"},
+	// Reflect.construct.call/apply/bind(thisArg, BroadcastChannel, …)
+	// (apply wraps the arguments in an array).
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\.\s*(?:call|bind)\s*\(\s*[^,()]*,\s*` + globalQualifier + `BroadcastChannel`), VerdictChannel, "new BroadcastChannel"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*` + globalQualifier + `BroadcastChannel`), VerdictChannel, "new BroadcastChannel"},
 }
 
 // scan inventories one body: executable snippets only,
@@ -153,6 +159,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		!isLoopbackHost(page.Hostname())
 	for _, snippet := range extractJS(body) {
 		code, _ := lexJS(snippet)
+		if !strings.Contains(code, "BroadcastChannel") &&
+			!strings.Contains(code, "Reflect") {
+			continue
+		}
 		for _, p := range ctorPatterns {
 			for _, m := range p.re.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
@@ -167,10 +177,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 }
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+// globalQualifier is an optional, possibly repeated
+// global-object qualifier (window., globalThis., self.,
+// top., parent., frames., opener. or frames[N]. —
+// window.window., window.frames[0]. and frame spellings
+// reach a global); bracket access is normalised to dot
+// form by lexJS before matching.
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|frames\s*\[\s*[0-9]+\s*\]\s*\.\s*)*`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
@@ -208,6 +221,17 @@ func isIdentByte(c byte) bool {
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
 func parsePage(raw string) (*url.URL, error) {
+	// Browsers strip tab/CR/LF anywhere in a URL and
+	// trim leading/trailing C0 controls and space
+	// before parsing (WHATWG URL), so a recorded
+	// "ht\ttp://…" is still an http page.
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -232,7 +256,9 @@ func parsePage(raw string) (*url.URL, error) {
 	for _, r := range decoded {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
 			r >= '0' && r <= '9' || r == '.' || r == '-' ||
-			r == ':' || r == '[' || r == ']') {
+			r == ':' || r == '[' || r == ']' ||
+			r >= 0xff01 && r <= 0xff5e ||
+			r == 0x3002 || r == 0xff61) {
 			return page, err
 		}
 	}
@@ -245,19 +271,32 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// isFormatRune reports zero-width / bidi format
+// characters that pad a label or method invisibly.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200f || r == 0x2060 ||
+		r == 0xfeff || r == 0x00ad || r == 0x061c ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x2069
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -274,6 +313,18 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
+	// Browsers IDNA-map fullwidth host characters and
+	// ideographic dots before resolving: ｌocalhost and
+	// 127。0。0。1 are loopback spellings.
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61:
+			return '.'
+		}
+		return r
+	}, host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
@@ -339,7 +390,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || isFormatRune(r) {
 				return -1
 			}
 			return r

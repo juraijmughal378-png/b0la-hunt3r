@@ -21,10 +21,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Input caps (2026-12-19 hardening). A benchmark arm
@@ -74,8 +76,11 @@ type Case struct {
 // object ref stay case-sensitive, as URL paths and
 // object IDs are.
 func (c Case) key() string {
+	// Collapse internal whitespace runs too: "alice
+	// smith" and "alice  smith" are one identity, not
+	// two units that dodge duplicate detection.
 	fold := func(s string) string {
-		return strings.ToLower(strings.TrimSpace(s))
+		return strings.ToLower(strings.Join(strings.Fields(s), " "))
 	}
 	return strings.Join([]string{fold(c.Lab),
 		strings.ToUpper(strings.TrimSpace(c.Method)),
@@ -88,12 +93,23 @@ func (c Case) key() string {
 // and spreadsheets fold case and surrounding space,
 // so IDs differing only by those are one ID.
 func foldID(id string) string {
-	return strings.ToLower(strings.TrimSpace(id))
+	return strings.ToLower(strings.Join(strings.Fields(id), " "))
 }
 
-func hasControl(s string) bool {
+// hasBadChars reports text that must not appear in a
+// sealed manifest: control characters (line forging),
+// format characters (zero-width/bidi lookalike
+// identities that dodge duplicate and owner/attacker
+// checks), invalid UTF-8, and U+FFFD — the character
+// a lone-surrogate JSON escape collapses to, which
+// would silently merge distinct labels.
+func hasBadChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if r == utf8.RuneError || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}
@@ -117,21 +133,37 @@ type Manifest struct {
 // record it before running either tool and compare
 // after.
 func (m Manifest) SealHash() string {
-	cases := append([]Case(nil), m.Cases...)
-	sort.Slice(cases, func(i, j int) bool {
-		if cases[i].ID != cases[j].ID {
-			return cases[i].ID < cases[j].ID
+	// Precompute sort keys once: the comparator form
+	// re-marshalled both cases on every comparison,
+	// so an unvalidated oversized manifest (the CLI
+	// prints the seal before validating) cost
+	// O(n log n) marshals.
+	type decorated struct {
+		c   Case
+		key string
+		raw []byte
+	}
+	dec := make([]decorated, len(m.Cases))
+	for i, c := range m.Cases {
+		raw, _ := json.Marshal(c)
+		dec[i] = decorated{c, c.key(), raw}
+	}
+	sort.Slice(dec, func(i, j int) bool {
+		if dec[i].c.ID != dec[j].c.ID {
+			return dec[i].c.ID < dec[j].c.ID
 		}
-		if cases[i].key() != cases[j].key() {
-			return cases[i].key() < cases[j].key()
+		if dec[i].key != dec[j].key {
+			return dec[i].key < dec[j].key
 		}
 		// Full-content tie-break: even duplicate-ID
 		// cases canonicalise, so the seal is a function
 		// of the case multiset, never of input order.
-		rawI, _ := json.Marshal(cases[i])
-		rawJ, _ := json.Marshal(cases[j])
-		return bytes.Compare(rawI, rawJ) < 0
+		return bytes.Compare(dec[i].raw, dec[j].raw) < 0
 	})
+	var cases []Case // nil and empty seal identically
+	for _, d := range dec {
+		cases = append(cases, d.c)
+	}
 	sealed := m
 	sealed.Cases = cases
 	raw, _ := json.Marshal(sealed)
@@ -169,13 +201,22 @@ func (m Manifest) Validate() []string {
 			problems = append(problems, "manifest field exceeds length cap")
 			break
 		}
+		if hasBadChars(f) {
+			problems = append(problems, "manifest field contains control/format characters")
+			break
+		}
 	}
 	if len(m.Cases) == 0 {
 		problems = append(problems, "no cases")
 	}
 	if len(m.Cases) > maxCases {
+		// Refuse without walking every case: building
+		// per-case problems/maps for an unbounded slice
+		// is the DoS the cap exists to prevent.
 		problems = append(problems, fmt.Sprintf(
 			"too many cases (%d > %d cap)", len(m.Cases), maxCases))
+		sort.Strings(problems)
+		return problems
 	}
 	ids := map[string]bool{}
 	seenKeys := map[string]int{}
@@ -186,7 +227,7 @@ func (m Manifest) Validate() []string {
 		if strings.TrimSpace(c.ID) == "" {
 			problems = append(problems, at+" has empty id")
 		} else {
-			if len(c.ID) > maxCaseIDLen || hasControl(c.ID) ||
+			if len(c.ID) > maxCaseIDLen || hasBadChars(c.ID) ||
 				strings.ContainsFunc(c.ID, unicode.IsSpace) {
 				problems = append(problems, at+
 					" id exceeds length cap or contains whitespace/control characters")
@@ -226,15 +267,20 @@ func (m Manifest) Validate() []string {
 			problems = append(problems, at+
 				" missing lab/method/endpoint_template/object_ref")
 		}
+		if strings.TrimSpace(c.Method) != "" &&
+			!isMethodToken(strings.TrimSpace(c.Method)) {
+			problems = append(problems, at+
+				" method is not a single HTTP method token")
+		}
 		for _, f := range []string{c.Lab, c.Method, c.EndpointTemplate,
 			c.ObjectRef, c.Owner, c.Attacker, c.AccessType, c.Note} {
 			if len(f) > maxFieldLen {
 				problems = append(problems, at+" field exceeds length cap")
 				break
 			}
-			if hasControl(f) {
+			if hasBadChars(f) {
 				problems = append(problems, at+
-					" field contains control characters")
+					" field contains control/format characters")
 				break
 			}
 		}
@@ -268,13 +314,19 @@ func (m Manifest) Coverage() string {
 			vuln++
 		}
 	}
-	// Coverage is a one-line report: strip control
-	// characters (line injection) and cap key length,
+	// Coverage is a one-line report: neutralise control
+	// and format characters (line/bidi injection) and
+	// the structural characters of the format itself
+	// (space, =, brackets, semicolon), so a lab named
+	// "x=999] access [read" cannot forge extra strata,
+	// and cap key length and the number of keys shown,
 	// since it can be called on an unvalidated manifest.
 	sanitise := func(s string) string {
 		r := []rune(strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return '?'
+			if r == utf8.RuneError || unicode.IsControl(r) ||
+				unicode.Is(unicode.Cf, r) ||
+				strings.ContainsRune(" =[];", r) {
+				return '_'
 			}
 			return r
 		}, s))
@@ -283,14 +335,20 @@ func (m Manifest) Coverage() string {
 		}
 		return string(r)
 	}
-	parts := []string{}
-	for _, k := range sortedKeys(byLab) {
-		parts = append(parts, fmt.Sprintf("%s=%d", sanitise(k), byLab[k]))
+	render := func(counts map[string]int) []string {
+		keys := sortedKeys(counts)
+		parts := []string{}
+		for _, k := range keys {
+			if len(parts) == 32 {
+				parts = append(parts, fmt.Sprintf("+%d_more", len(keys)-32))
+				break
+			}
+			parts = append(parts, fmt.Sprintf("%s=%d", sanitise(k), counts[k]))
+		}
+		return parts
 	}
-	access := []string{}
-	for _, k := range sortedKeys(byAccess) {
-		access = append(access, fmt.Sprintf("%s=%d", sanitise(k), byAccess[k]))
-	}
+	parts := render(byLab)
+	access := render(byAccess)
 	return fmt.Sprintf("%d case(s), %d vulnerable / %d not; labs [%s]; access [%s]",
 		len(m.Cases), vuln, len(m.Cases)-vuln,
 		strings.Join(parts, " "), strings.Join(access, " "))
@@ -441,6 +499,16 @@ func Parse(raw []byte) (Manifest, error) {
 		return Manifest{}, fmt.Errorf(
 			"benchmanifest: input exceeds %d byte cap", maxInputBytes)
 	}
+	// Invalid UTF-8 would be rewritten to U+FFFD by
+	// the decoder, collapsing distinct IDs/labels.
+	if !utf8.Valid(raw) {
+		return Manifest{}, fmt.Errorf("benchmanifest: invalid UTF-8")
+	}
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 ||
+		trimmed[0] != '{' {
+		return Manifest{}, fmt.Errorf(
+			"benchmanifest: want a JSON object manifest")
+	}
 	if err := rejectDuplicateKeys(raw); err != nil {
 		return Manifest{}, err
 	}
@@ -455,10 +523,22 @@ func Parse(raw []byte) (Manifest, error) {
 		}
 		return Manifest{}, fmt.Errorf("benchmanifest: %w", err)
 	}
-	if dec.More() {
-		return Manifest{}, fmt.Errorf("benchmanifest: trailing data after manifest JSON")
+	if err := requireEOF(dec); err != nil {
+		return Manifest{}, err
 	}
 	return m, nil
+}
+
+// requireEOF refuses anything after the first JSON
+// value. dec.More() is not enough: it reports false
+// before a stray '}' or ']', so "{} }" used to parse
+// as a clean manifest.
+func requireEOF(dec *json.Decoder) error {
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("benchmanifest: trailing data after manifest JSON")
+	}
+	return nil
 }
 
 // rejectDuplicateKeys scans the JSON token stream and
@@ -472,10 +552,7 @@ func rejectDuplicateKeys(raw []byte) error {
 	if err := scanValue(dec, 0); err != nil {
 		return err
 	}
-	if dec.More() {
-		return fmt.Errorf("benchmanifest: trailing data after manifest JSON")
-	}
-	return nil
+	return requireEOF(dec)
 }
 
 func scanValue(dec *json.Decoder, depth int) error {
@@ -502,10 +579,14 @@ func scanValue(dec *json.Decoder, depth int) error {
 			if !ok {
 				return fmt.Errorf("benchmanifest: malformed JSON object")
 			}
-			if seen[strings.ToLower(key)] {
+			// The struct decoder also folds long s (ſ)
+			// onto s ("ſealed_at" binds SealedAt), so
+			// fold it here or it last-wins silently.
+			folded := strings.ReplaceAll(strings.ToLower(key), "ſ", "s")
+			if seen[folded] {
 				return fmt.Errorf("benchmanifest: duplicate key in manifest JSON")
 			}
-			seen[strings.ToLower(key)] = true
+			seen[folded] = true
 			if err := scanValue(dec, depth+1); err != nil {
 				return err
 			}
@@ -544,11 +625,20 @@ func (m Manifest) ScoreAll(arms map[string]map[string]string) (map[string]Score,
 			"benchmanifest: too many arms (%d > %d cap)", len(arms), maxArms)
 	}
 	names := make([]string, 0, len(arms))
+	seenArms := map[string]bool{}
 	for name := range arms {
 		if strings.TrimSpace(name) == "" || len(name) > maxCaseIDLen ||
-			hasControl(name) {
+			hasBadChars(name) {
 			return nil, nil, fmt.Errorf("benchmanifest: arm name is empty or invalid")
 		}
+		// "Autorize" and "autorize " are one arm in any
+		// report a human reads; scoring both forges a
+		// second fairness arm.
+		if seenArms[foldID(name)] {
+			return nil, nil, fmt.Errorf(
+				"benchmanifest: duplicate arm name (differing only by case/whitespace)")
+		}
+		seenArms[foldID(name)] = true
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -563,6 +653,25 @@ func (m Manifest) ScoreAll(arms map[string]map[string]string) (map[string]Score,
 		out[name] = sc
 	}
 	return out, names, nil
+}
+
+// isMethodToken accepts one RFC 9110 token (GET,
+// DELETE, a custom verb) but not "GET /admin" or
+// other multi-word text smuggled into the method.
+func isMethodToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z',
+			r >= '0' && r <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func isHex64(s string) bool {
@@ -588,6 +697,9 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		return nil, fmt.Errorf(
 			"benchmanifest verdicts: input exceeds %d byte cap", maxInputBytes)
 	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("benchmanifest verdicts: invalid UTF-8")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
@@ -609,7 +721,7 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		}
 		key, ok := keyTok.(string)
 		if !ok || strings.TrimSpace(key) == "" || len(key) > maxCaseIDLen ||
-			hasControl(key) || strings.ContainsFunc(key, unicode.IsSpace) {
+			hasBadChars(key) || strings.ContainsFunc(key, unicode.IsSpace) {
 			return nil, fmt.Errorf("benchmanifest verdicts: invalid case ID")
 		}
 		if seen[foldID(key)] {
@@ -628,7 +740,10 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
 	}
-	if dec.More() {
+	// Not dec.More(): it is false before a stray
+	// '}' or ']', which used to be silently accepted.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("benchmanifest verdicts: trailing data")
 	}
 	return out, nil

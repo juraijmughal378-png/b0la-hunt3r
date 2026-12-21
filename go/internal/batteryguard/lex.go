@@ -2,6 +2,7 @@ package batteryguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -120,8 +121,35 @@ func extractJS(body string) []string {
 		}
 		sort.Strings(names)
 		for _, attr := range names {
-			if !isClose && eventHandlerAttrs[attr] {
+			if isClose {
+				continue
+			}
+			if eventHandlerAttrs[attr] {
 				out = append(out, attrs[attr])
+			}
+			// javascript: URLs execute on activation;
+			// an iframe srcdoc is a nested document
+			// whose scripts run as served.
+			switch attr {
+			case "href", "xlink:href", "action", "formaction":
+				if code, ok := javascriptURL(attrs[attr]); ok {
+					out = append(out, code)
+				}
+			case "src":
+				// An iframe/frame src javascript: URL
+				// runs in the frame; a script/img src
+				// javascript: URL does not execute.
+				if name == "iframe" || name == "frame" {
+					if code, ok := javascriptURL(attrs[attr]); ok {
+						out = append(out, code)
+					}
+				}
+			case "srcdoc":
+				// Markup only: plain srcdoc text is a
+				// text node, not a script body.
+				if strings.HasPrefix(strings.TrimSpace(attrs[attr]), "<") {
+					out = append(out, extractJS(attrs[attr])...)
+				}
 			}
 		}
 		i = end + 1
@@ -141,6 +169,23 @@ func extractJS(body string) []string {
 		return []string{body}
 	}
 	return out
+}
+
+// javascriptURL returns the code of a javascript: URL
+// attribute value, percent-decoded as browsers decode it
+// before running. Leading C0 controls/space are stripped
+// by URL parsing; any other scheme is inert here.
+func javascriptURL(value string) (string, bool) {
+	value = strings.TrimLeft(value, " \t\n\f\r\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -575,7 +620,7 @@ func scanQuoted(src string, i int) (string, int) {
 			return value.String() + "\x00", j
 		}
 		if c == '\\' && j+1 < len(src) {
-			decoded, next := decodeEscape(src, j)
+			decoded, next := decodeEscape(src, j, true)
 			value.WriteString(decoded)
 			j = next
 			continue
@@ -609,7 +654,7 @@ func scanTemplate(src string, i int, out *strings.Builder,
 			continue
 		}
 		if c == '\\' && j+1 < len(src) {
-			decoded, next := decodeEscape(src, j)
+			decoded, next := decodeEscape(src, j, false)
 			value.WriteString(decoded)
 			j = next
 			continue
@@ -646,8 +691,31 @@ func matchingBrace(src string, open int) int {
 	return len(src)
 }
 
-func decodeEscape(src string, i int) (string, int) {
+func decodeEscape(src string, i int, allowOctal bool) (string, int) {
 	c := src[i+1]
+	if c >= '0' && c <= '7' {
+		// Legacy octal escape (sloppy-mode strings):
+		// '\147' is 'g'. Template literals reject octal
+		// escapes (and \0 before a digit), so there the
+		// value is marked unusable instead of decoded.
+		if !allowOctal {
+			if c == '0' && (i+2 >= len(src) || src[i+2] < '0' || src[i+2] > '9') {
+				return "\x00", i + 2
+			}
+			return "\x00", i + 2
+		}
+		maxDigits := 2
+		if c <= '3' {
+			maxDigits = 3
+		}
+		value, j := 0, i+1
+		for j < len(src) && j-(i+1) < maxDigits &&
+			src[j] >= '0' && src[j] <= '7' {
+			value = value*8 + int(src[j]-'0')
+			j++
+		}
+		return string(rune(value)), j
+	}
 	switch c {
 	case 'n':
 		return "\n", i + 2
@@ -661,8 +729,6 @@ func decodeEscape(src string, i int) (string, int) {
 		return "\f", i + 2
 	case 'v':
 		return "\v", i + 2
-	case '0':
-		return "\x00", i + 2
 	case '\n':
 		return "", i + 2
 	case '\r':

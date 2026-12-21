@@ -133,7 +133,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -197,11 +197,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 }
 
 var (
-	beaconCallRe  = regexp.MustCompile(`navigator\s*(?:(?:\?\.\s*|\.\s*)sendBeacon|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`)
-	shadowDeclRe  = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*navigator\b|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\bnavigator\b|\bimport\s*\{[^}]*\bnavigator\b`)
-	declGlobalRe  = regexp.MustCompile(`\b(?:const|let|var)\s+navigator\s*=\s*(?:window|self|globalThis)\s*\.\s*navigator\b`)
-	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b(\s*\.\s*sendBeacon|\s*\[\s*\x01([0-9]+)\x02\s*\])?`)
-	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{\s*sendBeacon\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*\}\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b`)
+	beaconCallRe = regexp.MustCompile(`navigator\s*(?:(?:\?\.\s*|\.\s*)sendBeacon|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`)
+	// Local bindings of the name navigator: declarations,
+	// parameters (function/arrow), destructuring and
+	// array-pattern bindings, catch bindings, imports.
+	shadowDeclRe = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*navigator\b|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\bnavigator\b|\bimport\s*\{[^}]*\bnavigator\b|\bnavigator\s*=>|\([^)]*\bnavigator\b[^)]*\)\s*=>|\b(?:const|let|var)\s*(?:\{(?:[^}]*?,)?\s*navigator\s*(?:[,}=])|\{[^}]*:\s*navigator\s*(?:[,}=])|\[(?:[^\]]*?,)?\s*navigator\s*(?:[,=\]]))|\bcatch\s*\(\s*\{[^}]*\bnavigator\b`)
+	// Declarations that bind the platform object itself
+	// do not shadow it.
+	declGlobalRe  = regexp.MustCompile(`\b(?:const|let|var)\s+(?:navigator\s*=\s*(?:window|self|globalThis)\s*\.\s*navigator\b|\{\s*navigator\s*(?:=[^}]*)?\}\s*=\s*(?:window|self|globalThis)\b)`)
+	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b(\s*(?:\?\.\s*|\.\s*)sendBeacon|\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])?`)
+	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{\s*sendBeacon\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^}]*)?\}\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b`)
 )
 
 // navigatorShadowed reports whether the snippet declares
@@ -210,7 +215,9 @@ var (
 // counts, and a declaration from the global does not
 // shadow).
 func navigatorShadowed(code string) bool {
-	if declGlobalRe.MatchString(code) && len(shadowDeclRe.FindAllString(code, -1)) == 1 {
+	if declGlobalRe.MatchString(code) &&
+		len(shadowDeclRe.FindAllString(code, -1)) <=
+			len(declGlobalRe.FindAllString(code, -1)) {
 		return false
 	}
 	return shadowDeclRe.MatchString(code)
@@ -331,31 +338,76 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 		aliases = append(aliases, alias{name, true, m[1]})
 	}
 	for _, a := range aliases {
-		var useRe *regexp.Regexp
-		if a.fn {
-			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\s*(?:\?\.)?\s*\(`)
-		} else {
-			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`)
+		type usePattern struct {
+			re      *regexp.Regexp
+			call    bool // .call/.apply spelling, group 1
+			bracket bool // ['sendBeacon'] spelling, group 1
 		}
-		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\s*=`)
-		for _, m := range useRe.FindAllStringIndex(code, -1) {
-			if m[0] < a.def {
-				continue // use before definition
+		name := regexp.QuoteMeta(a.name)
+		var patterns []usePattern
+		if a.fn {
+			patterns = []usePattern{
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\(`), false, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false},
 			}
-			reassigned := false
-			for _, loc := range reassignRe.FindAllStringIndex(code[a.def:m[0]], -1) {
-				after := a.def + loc[1]
-				if after < len(code) && (code[after] == '=' || code[after] == '>') {
-					continue // comparison or arrow, not assignment
+		} else {
+			patterns = []usePattern{
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`), false, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\]\s*(?:\?\.)?\s*\(`), false, true},
+			}
+		}
+		// Reassignments that replace the alias value.
+		// ||= and ??= keep a truthy/non-nullish alias, so
+		// only plain =, &&=, compound/update, destructuring
+		// and for-of/in rebinding kill it.
+		reassignRes := []*regexp.Regexp{
+			regexp.MustCompile(`\b` + name + `\s*(?:&&)?=`),
+			regexp.MustCompile(`(?:\[\s*` + name + `\s*\]|\{[^}]*:\s*` + name + `\s*\})\s*=`),
+		}
+		killRes := []*regexp.Regexp{
+			regexp.MustCompile(`\b` + name + `\s*(?:\+\+|--|[-+*/%&|^]=)`),
+			regexp.MustCompile(`(?:\+\+|--)\s*` + name + `\b`),
+			regexp.MustCompile(`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`),
+		}
+		reassignedBefore := func(useAt int) bool {
+			region := code[a.def:useAt]
+			for _, re := range reassignRes {
+				for _, loc := range re.FindAllStringIndex(region, -1) {
+					after := a.def + loc[1]
+					if after < len(code) && (code[after] == '=' || code[after] == '>') {
+						continue // comparison or arrow
+					}
+					return true
 				}
-				reassigned = true
-				break
 			}
-			if reassigned {
-				continue
+			for _, re := range killRes {
+				if re.MatchString(region) {
+					return true
+				}
 			}
-			if literal, ok := literalArg(code, m[1], literals); ok {
-				record(literal)
+			return false
+		}
+		for _, pattern := range patterns {
+			for _, m := range pattern.re.FindAllStringSubmatchIndex(code, -1) {
+				if m[0] < a.def {
+					continue // use before definition
+				}
+				if pattern.bracket {
+					if member, ok := placeholderValue(code, m[2], m[3], literals); !ok || member != "sendBeacon" {
+						continue
+					}
+				}
+				if reassignedBefore(m[0]) {
+					continue
+				}
+				if pattern.call {
+					if literal, ok := literalAfterFirstArg(code, m[1], code[m[2]:m[3]] == "apply", literals); ok {
+						record(literal)
+					}
+				} else if literal, ok := literalArg(code, m[1], literals); ok {
+					record(literal)
+				}
 			}
 		}
 	}
@@ -1088,8 +1140,45 @@ func callWindow(s string, openIdx int) string {
 
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -1101,6 +1190,15 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || r == 0x85 ||
+				r == 0x2028 || r == 0x2029 ||
+				r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+				r >= 0x202a && r <= 0x202e {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

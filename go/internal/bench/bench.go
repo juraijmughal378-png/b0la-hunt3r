@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
@@ -57,12 +58,15 @@ type Args struct {
 //	[--iterations N | --iterations=N] [--spec <spec.json> | --spec=<spec.json>] <export.json> [...]
 //
 // It returns an error for unknown flags, a missing or empty
-// flag value, a flag-like --spec value, an empty export
-// name, a non-integer or out-of-range iteration count, or
-// no export files. An empty --spec must not silently mean
-// "no spec". It performs no file I/O.
+// flag value, a flag-like --spec value, an empty, duplicate
+// or control/format-character-bearing export or spec name, a
+// non-integer or out-of-range iteration count, or no export
+// files. An empty --spec must not silently mean "no spec",
+// and a duplicated export must not silently double the
+// recording set. It performs no file I/O.
 func ParseArgs(argv []string) (Args, error) {
 	args := Args{Iterations: DefaultIterations}
+	seenExports := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		switch {
@@ -96,6 +100,9 @@ func ParseArgs(argv []string) (Args, error) {
 			if strings.TrimSpace(path) == "" {
 				return Args{}, errors.New("--spec needs a value")
 			}
+			if hasHostileChars(path) {
+				return Args{}, errors.New("--spec value carries control or format characters")
+			}
 			args.SpecPath = path
 		case strings.HasPrefix(arg, "-"):
 			// Name no operator text: a mistyped flag can
@@ -105,6 +112,13 @@ func ParseArgs(argv []string) (Args, error) {
 			if strings.TrimSpace(arg) == "" {
 				return Args{}, errors.New("export file name is empty")
 			}
+			if hasHostileChars(arg) {
+				return Args{}, errors.New("export file name carries control or format characters")
+			}
+			if seenExports[arg] {
+				return Args{}, errors.New("duplicate export file (it would be loaded twice)")
+			}
+			seenExports[arg] = true
 			args.Exports = append(args.Exports, arg)
 		}
 	}
@@ -126,7 +140,19 @@ func checkSpecPath(path string) error {
 	if strings.HasPrefix(path, "-") {
 		return errors.New("--spec value looks like a flag (use --spec=<path> for such a file name)")
 	}
+	if hasHostileChars(path) {
+		return errors.New("--spec value carries control or format characters")
+	}
 	return nil
+}
+
+// hasHostileChars reports control or bidi/zero-width format
+// characters, which can forge or reorder lines when the
+// caller echoes a path in a read error.
+func hasHostileChars(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r)
+	})
 }
 
 func parseIterations(text string) (int, error) {
@@ -152,24 +178,37 @@ type Result struct {
 	Total      time.Duration
 }
 
+// clampedIterations is the iteration count Run could have
+// produced: a hand-built Result outside [0, MaxIterations]
+// renders and divides by the clamped shape.
+func (r Result) clampedIterations() int {
+	if r.Iterations < 0 {
+		return 0
+	}
+	if r.Iterations > MaxIterations {
+		return MaxIterations
+	}
+	return r.Iterations
+}
+
 // PerIterationMs is the mean roll-up time per iteration, in
 // milliseconds.
 func (r Result) PerIterationMs() float64 {
-	if r.Iterations <= 0 || r.Total < 0 {
+	if r.clampedIterations() <= 0 || r.Total < 0 {
 		return 0
 	}
-	return float64(r.Total) / float64(time.Millisecond) / float64(r.Iterations)
+	return float64(r.Total) / float64(time.Millisecond) / float64(r.clampedIterations())
 }
 
 // PerExchangeMs is the mean roll-up time per recorded
 // exchange, in milliseconds: total divided by
 // iterations × exchanges.
 func (r Result) PerExchangeMs() float64 {
-	if r.Iterations <= 0 || r.Exchanges <= 0 || r.Total < 0 {
+	if r.clampedIterations() <= 0 || r.Exchanges <= 0 || r.Total < 0 {
 		return 0
 	}
 	return float64(r.Total) / float64(time.Millisecond) /
-		float64(r.Iterations) / float64(r.Exchanges)
+		float64(r.clampedIterations()) / float64(r.Exchanges)
 }
 
 // Text renders the result as the CLI prints it. Every line
@@ -189,7 +228,7 @@ func (r Result) Text() string {
 	}
 	var b strings.Builder
 	b.WriteString("Signals roll-up benchmark (offline, recorded traffic only)\n")
-	fmt.Fprintf(&b, "  iterations: %d\n", clamp(r.Iterations))
+	fmt.Fprintf(&b, "  iterations: %d\n", r.clampedIterations())
 	fmt.Fprintf(&b, "  exchanges per iteration: %d\n", clamp(r.Exchanges))
 	fmt.Fprintf(&b, "  signals per iteration: %d (%d loud)\n", signals, loud)
 	total := r.Total
