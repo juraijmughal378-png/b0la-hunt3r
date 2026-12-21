@@ -148,13 +148,13 @@ var ctorPatterns = []struct {
 	shape   string
 }{
 	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `Accelerometer`), VerdictAccelerometer, "new Accelerometer"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `Accelerometer`), VerdictAccelerometer, "new Accelerometer"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `Accelerometer`), VerdictAccelerometer, "new Accelerometer"},
 	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `Gyroscope`), VerdictGyroscope, "new Gyroscope"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `Gyroscope`), VerdictGyroscope, "new Gyroscope"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `Gyroscope`), VerdictGyroscope, "new Gyroscope"},
 	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `AmbientLightSensor`), VerdictAmbientLight, "new AmbientLightSensor"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `AmbientLightSensor`), VerdictAmbientLight, "new AmbientLightSensor"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `AmbientLightSensor`), VerdictAmbientLight, "new AmbientLightSensor"},
 	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `Magnetometer`), VerdictMagnetometer, "new Magnetometer"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `Magnetometer`), VerdictMagnetometer, "new Magnetometer"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `Magnetometer`), VerdictMagnetometer, "new Magnetometer"},
 }
 
 // scanNeedles is the cheap prefilter: every matchable
@@ -165,7 +165,7 @@ var ctorPatterns = []struct {
 var scanNeedles = []string{
 	"accelerometer", "gyroscope", "ambientlight",
 	"magnetometer", "sensor", "window", "globalthis",
-	"self", `\u`, "&#",
+	"self", `\u`, "&#", "javascript", "srcdoc",
 }
 
 func mayContain(body string) bool {
@@ -192,6 +192,14 @@ var (
 		`(Accelerometer|Gyroscope|AmbientLightSensor|Magnetometer)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
 	aliasCopyRHSRe = regexp.MustCompile(
 		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	// const {Accelerometer: A} = window: a renamed
+	// destructured constructor is an alias like any
+	// other; destructuring from anything but the
+	// global object itself is a lookalike.
+	destructureRe = regexp.MustCompile(
+		`\{\s*([^{}]*)\}\s*=\s*\(?\s*(?:window|globalThis|self)\s*\)?\s*(?:[;,\])|&?:]|$)`)
+	destructureEntryRe = regexp.MustCompile(
+		`^(Accelerometer|Gyroscope|AmbientLightSensor|Magnetometer)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?$`)
 )
 
 var sensorVerdicts = map[string]struct{ verdict, shape string }{
@@ -231,11 +239,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 
 func scanAliases(code string, emit func(verdict, shape string)) {
 	type event struct {
-		at     int
-		assign bool
-		name   string
-		rhs    string
-		logic  bool
+		at      int
+		assign  bool
+		name    string
+		rhs     string
+		logic   bool
+		verdict string // destructured alias target
+		shape   string
 	}
 	var events []event
 	for _, m := range aliasAssignRe.FindAllStringSubmatchIndex(code, -1) {
@@ -246,6 +256,26 @@ func scanAliases(code string, emit func(verdict, shape string)) {
 			at: m[0], assign: true, name: code[m[2]:m[3]],
 			rhs: code[m[1]:], logic: m[4] >= 0,
 		})
+	}
+	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		for _, entry := range strings.Split(code[m[2]:m[3]], ",") {
+			em := destructureEntryRe.FindStringSubmatch(strings.TrimSpace(entry))
+			if em == nil {
+				continue // default/rest/computed entry
+			}
+			name := em[2]
+			if name == "" {
+				name = em[1]
+			}
+			a := sensorVerdicts[em[1]]
+			events = append(events, event{
+				at: m[0], assign: true, name: name,
+				verdict: a.verdict, shape: a.shape,
+			})
+		}
 	}
 	for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
 		if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
@@ -272,6 +302,10 @@ func scanAliases(code string, emit func(verdict, shape string)) {
 			}
 			continue
 		}
+		if e.verdict != "" {
+			tracked[e.name] = struct{ verdict, shape string }{e.verdict, e.shape}
+			continue
+		}
 		if m := aliasRHSRe.FindStringSubmatch(e.rhs); m != nil {
 			tracked[e.name] = sensorVerdicts[m[1]]
 			continue
@@ -295,9 +329,10 @@ func isCompareOrArrow(code string, i int) bool {
 }
 
 // globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
+// (window., globalThis. or self., the global itself
+// optionally parenthesised); bracket access is
 // normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const globalQualifier = `(?:\(?(?:window|globalThis|self)\s*\)?\s*\.\s*)?`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike

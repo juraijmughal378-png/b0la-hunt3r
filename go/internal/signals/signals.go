@@ -29,7 +29,10 @@
 // every module rolled up here. The roll-up adds no new
 // evidence and confirms nothing; it orders the questions
 // the Week 3 replay engine and Week 4 oracle will answer.
-// Detail lines are each module's own, carried verbatim.
+// Detail lines are each module's own, carried verbatim
+// apart from control/format characters (see
+// cleanSignalField), which no module may smuggle into a
+// line-oriented roll-up.
 //
 // Guardrails: pure and offline, recorded exchanges (and an
 // optional parsed spec for shadow/bulk) only, no network
@@ -40,6 +43,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/actionlevel"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/adminpath"
@@ -210,13 +215,15 @@ type Signal struct {
 
 // Collect runs every recordings-side inventory over the
 // exchanges and rolls up the non-quiet verdicts, loud
-// first, then module, then subject. When spec is non-nil,
+// first, then module, subject, verdict and detail. When
+// spec is non-nil,
 // the spec-side shadow and bulk inventories join the
 // roll-up.
 func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 	out := []Signal{}
 	add := func(module, verdict, subject, detail string, loud bool) {
-		out = append(out, Signal{Module: module, Verdict: verdict, Subject: subject, Detail: detail, Loud: loud})
+		out = append(out, Signal{Module: module, Verdict: verdict,
+			Subject: cleanSignalField(subject), Detail: cleanSignalField(detail), Loud: loud})
 	}
 
 	for _, f := range actionlevel.Analyze(exchanges) {
@@ -573,10 +580,14 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 		add("soapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
 	}
 	for _, e := range ratelimit.Analyze(exchanges) {
-		if e.Verdict == ratelimit.VerdictUnjudgeable {
-			continue // headerless recordings would flood triage
+		switch e.Verdict {
+		case ratelimit.VerdictNoEvidenceManyHits, ratelimit.Verdict429WithoutRetryAfter:
+			add("ratelimit", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
 		}
-		add("ratelimit", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		// Headers/throttle observed is the defence working
+		// and unjudgeable would flood triage on headerless
+		// recordings; both stay in the module's own command,
+		// like csrfguard/sessionfix good news.
 	}
 	for _, e := range sessionfix.Analyze(exchanges) {
 		if !e.Loud {
@@ -1222,6 +1233,109 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 		}
 	}
 
+	sortSignals(out)
+	return out
+}
+
+// cleanSignalField is the roll-up boundary guard for
+// Subject and Detail (wave 22 BH). Subjects and details
+// embed recording-controlled text (identity labels,
+// methods, parameter/field names, path segments) from 154
+// modules; most modules sanitise their own output, but
+// the roll-up is printed line-wise by the CLI, so one
+// module forgetting would let a hostile recording forge
+// roll-up lines (newline + a fake loud marker), drive
+// the terminal (ESC sequences), or visually reorder a
+// subject (bidi overrides). Whitespace controls become a
+// single space; other C0/C1 controls, DEL, zero-width and
+// bidi/format characters are dropped; invalid UTF-8
+// becomes U+FFFD. Printable text — including non-ASCII —
+// is returned byte-identical, with no allocation when
+// nothing needs cleaning.
+func cleanSignalField(s string) string {
+	needs := false
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || isSignalControl(r) {
+			needs = true
+			break
+		}
+		i += size
+	}
+	if !needs {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		switch {
+		case r == '\n' || r == '\r' || r == '\t' || r == '\v' || r == '\f' ||
+			r == '\u0085' || r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case r == utf8.RuneError && size == 1:
+			b.WriteRune(utf8.RuneError)
+		case isSignalControl(r):
+			// dropped
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// isSignalControl reports whether r must not reach a
+// rendered roll-up: C0/C1 controls and DEL (ESC
+// included), the whitespace controls cleanSignalField
+// folds to a space, and every invisible/format class a
+// hostile recording can hide text in — all Unicode
+// format characters (Cf: zero-width, bidi
+// embeddings/overrides/isolates, soft hyphen, BOM, tag
+// characters U+E0001/U+E0020–U+E007F, deprecated
+// U+206A–U+206F, interlinear annotation, shorthand and
+// musical format controls), variation selectors, the
+// combining grapheme joiner, Khmer/Mongolian inherent
+// marks, Hangul fillers and the braille blank. The Cf
+// class is taken whole (wave 25 BN, as in models/sarif)
+// rather than enumerated, so a format character added
+// to Unicode cannot reopen the hole. Invalid UTF-8 is
+// handled by the caller, so a genuine U+FFFD survives.
+func isSignalControl(r rune) bool {
+	switch {
+	case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+		return true
+	case r == '\u2028' || r == '\u2029': // line/paragraph separators
+		return true
+	case unicode.Is(unicode.Cf, r):
+		return true
+	case r == '\u034f' || r == '\u2800' || r == '\u3164' || r == '\uffa0':
+		return true
+	case r >= '\u115f' && r <= '\u1160': // Hangul fillers
+		return true
+	case r >= '\u17b4' && r <= '\u17b5': // Khmer inherent marks
+		return true
+	case r >= '\u180b' && r <= '\u180d' || r == '\u180f': // Mongolian selectors
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f': // variation selectors
+		return true
+	case r >= '\ufff9' && r <= '\ufffc': // annotation + object replacement
+		return true
+	case r >= '\U000e0000' && r <= '\U000e01ef': // tags + VS supplement
+		return true
+	}
+	return false
+}
+
+// sortSignals orders the roll-up loud first, then module,
+// subject, verdict and finally detail. The detail tiebreak
+// makes the order total over every Signal field: two
+// signals from one module can share loud/module/subject/
+// verdict yet differ in detail (e.g. two fields on one
+// template), and without it their relative order would
+// depend on module emission order — input order by another
+// name — instead of being deterministic.
+func sortSignals(out []Signal) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Loud != out[j].Loud {
 			return out[i].Loud
@@ -1232,9 +1346,11 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 		if out[i].Subject != out[j].Subject {
 			return out[i].Subject < out[j].Subject
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		return out[i].Detail < out[j].Detail
 	})
-	return out
 }
 
 // Summary counts loud and total signals for reporting.

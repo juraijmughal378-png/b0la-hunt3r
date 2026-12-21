@@ -32,8 +32,9 @@
 // Detection: a SOAP Envelope element in the request or
 // response body (prefixed *:Envelope, or unprefixed
 // Envelope carrying a SOAP namespace), or an
-// application/soap+xml / text/xml request content-type
-// with a SOAPAction header present, or a wsdl query key.
+// application/soap+xml / text/xml / application/xml
+// (or other +xml) request content-type with a SOAPAction
+// header present, or a wsdl query key.
 // WSDL-shaped and Fault-shaped response bodies are also
 // judged on their own shape, envelope or not.
 //
@@ -205,7 +206,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		req := scanEnvelope(e.RequestBody)
 		resp := scanEnvelope(e.ResponseBody)
-		_, hasAction := recordedAction(e.RequestHeaders)
+		hasAction := len(recordedActions(e.RequestHeaders)) > 0
 		ctSOAP := soapContentType(e.RequestHeaders) &&
 			(models.HasHeader(e.RequestHeaders, "soapaction") || hasAction)
 		wsdlQuery := hasWSDLQuery(e.URL)
@@ -214,14 +215,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// WSDL: loud only with a WSDL-shaped body served
 		// 2xx. A ?wsdl request answered without one is not
 		// flagged, and a WSDL body counts even without the
-		// query key (e.g. a .wsdl path).
-		if served && !jsonContentType(e.ResponseHeaders) && wsdlShaped(e.ResponseBody) {
+		// query key (e.g. a .wsdl path). A JSON content-type
+		// suppresses shape judgement only when no SOAP/XML
+		// content-type is also recorded: contradictory
+		// duplicate headers must not hide a served document.
+		jsonOnly := jsonContentType(e.ResponseHeaders) &&
+			!soapContentType(e.ResponseHeaders)
+		if served && !jsonOnly && wsdlShaped(e.ResponseBody) {
 			add(template, method, VerdictWSDLServed, "", nil, e)
 		}
 
 		// Fault detail: judged on the fault shape itself,
 		// any status (SOAP faults commonly ride a 500).
-		if cats := faultCategories(e.ResponseBody); len(cats) > 0 && !jsonContentType(e.ResponseHeaders) {
+		if cats := faultCategories(e.ResponseBody); len(cats) > 0 && !jsonOnly {
 			add(template, method, VerdictFaultDetail, req.operation, cats, e)
 		}
 
@@ -241,18 +247,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if req.envelope || resp.envelope || ctSOAP {
 				add(template, method, VerdictOperationServed, operation, nil, e)
 			}
-			if req.envelope && !req.hasSecurity && sensitiveOperation(req.operation) {
-				add(template, method, VerdictNoWSSecurity, req.operation, nil, e)
+			// The derived operation (response fallback
+			// included): a request envelope whose body
+			// operation was not recorded still shows a
+			// sensitive operation served, via its
+			// DeleteUserResponse, with no WS-Security in
+			// the request header.
+			if req.envelope && !req.hasSecurity && sensitiveOperation(operation) {
+				add(template, method, VerdictNoWSSecurity, operation, nil, e)
 			}
 		}
 
 		// Action mismatch: only when an action value was
 		// actually recorded. A redacted/absent value is
-		// unjudgeable and skipped, never guessed.
+		// unjudgeable and skipped, never guessed. Every
+		// recorded duplicate is judged: a second SOAPAction
+		// or content-type action naming another operation
+		// is exactly the filter/dispatcher split, whichever
+		// header a given stack happens to read.
 		if req.operation != "" {
-			if action, ok := recordedAction(e.RequestHeaders); ok &&
-				actionNamesOtherOperation(action, req.operation) {
-				add(template, method, VerdictActionMismatch, req.operation, nil, e)
+			for _, action := range recordedActions(e.RequestHeaders) {
+				if actionNamesOtherOperation(action, req.operation) {
+					add(template, method, VerdictActionMismatch, req.operation, nil, e)
+					break
+				}
 			}
 		}
 	}
@@ -301,9 +319,42 @@ func sensitiveOperation(operation string) bool {
 	}
 	for _, segment := range segments {
 		for _, marker := range sensitiveMarkers {
-			if segment == marker || segment == marker+"s" {
+			if sensitiveSegment(segment, marker) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// sensitiveSegment reports whether a name segment is a
+// sensitive marker or one of its ordinary inflections:
+// plural (users, payments), -ing/-ed verb forms
+// (exporting, exported, deleting, deleted, transferring,
+// transferred). A marker buried in a longer word
+// (administered, username) still does not match.
+func sensitiveSegment(segment, marker string) bool {
+	if segment == marker {
+		return true
+	}
+	for _, suffix := range []string{"s", "es", "ing", "ed"} {
+		if segment == marker+suffix {
+			return true
+		}
+	}
+	if strings.HasSuffix(marker, "e") {
+		// delete -> deleting / deleted.
+		if segment == marker[:len(marker)-1]+"ing" ||
+			segment == marker+"d" {
+			return true
+		}
+	}
+	// transfer -> transferring / transferred (doubled
+	// final consonant).
+	if n := len(marker); n > 0 {
+		doubled := marker + marker[n-1:]
+		if segment == doubled+"ing" || segment == doubled+"ed" {
+			return true
 		}
 	}
 	return false
@@ -326,8 +377,14 @@ func nameSegments(operation string) []string {
 		case r == '_' || r == '-' || r == '.' || (r >= '0' && r <= '9'):
 			flush()
 		case r >= 'A' && r <= 'Z' && len(current) > 0 &&
-			!(runes[i-1] >= 'A' && runes[i-1] <= 'Z' &&
-				i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'):
+			// Boundary before an uppercase that follows a
+			// lowercase (Get|User) or that starts a word
+			// after an acronym (URL|Delete, DELETE|User).
+			// Inside an acronym there is no boundary, so
+			// the acronym stays one segment.
+			((runes[i-1] >= 'a' && runes[i-1] <= 'z') ||
+				(runes[i-1] >= 'A' && runes[i-1] <= 'Z' &&
+					i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z')):
 			flush()
 			current = append(current, r)
 		default:
@@ -353,13 +410,22 @@ func responseOperation(operation string) string {
 	return operation
 }
 
-// soapContentType reports whether the recorded request
-// content-type is a SOAP media type. Content-Type is on
-// the recorder value allowlist, so this is judgeable on
-// real recordings; an absent/redacted value is false.
+// soapContentType reports whether a recorded content-type
+// is an XML media type a SOAP exchange rides: the SOAP
+// 1.2 type, the classic text/xml, application/xml (the
+// other classic SOAP/WSDL spelling — requiring a
+// SOAPAction alongside it at the detection gate keeps
+// generic XML from counting as SOAP on its own), and any
+// +xml structured-syntax suffix. Content-Type is on the
+// recorder value allowlist, so this is judgeable on real
+// recordings; an absent/redacted value is false. It also
+// gates WSDL/fault shape judgement against a contradictory
+// JSON header: a document served as application/xml is
+// XML however a duplicate header labels it.
 func soapContentType(headers []models.HeaderRecord) bool {
 	for _, media := range contentTypeEssences(headers) {
-		if media == "application/soap+xml" || media == "text/xml" {
+		if media == "application/soap+xml" || media == "text/xml" ||
+			media == "application/xml" || strings.HasSuffix(media, "+xml") {
 			return true
 		}
 	}
@@ -391,34 +457,72 @@ func contentTypeEssences(headers []models.HeaderRecord) []string {
 	return out
 }
 
-// recordedAction returns the recorded SOAP action value:
-// the SOAPAction header value when one was recorded
-// (normally redacted — see the package comment), else
-// the SOAP 1.2 action= parameter of the allowlisted
-// content-type. ("", false) when neither is available.
+// recordedAction returns the first recorded SOAP action
+// value, or ("", false) when none was recorded.
 func recordedAction(headers []models.HeaderRecord) (string, bool) {
-	if value, ok := models.HeaderValue(headers, "soapaction"); ok {
-		return value, true
-	}
-	ct, ok := models.HeaderValue(headers, "content-type")
-	if !ok {
-		return "", false
-	}
-	for _, param := range strings.Split(ct, ";")[1:] {
-		name, value, found := strings.Cut(param, "=")
-		if found && strings.EqualFold(strings.TrimSpace(name), "action") {
-			return strings.TrimSpace(value), true
-		}
+	if actions := recordedActions(headers); len(actions) > 0 {
+		return actions[0], true
 	}
 	return "", false
+}
+
+// recordedActions returns every recorded SOAP action
+// value: each SOAPAction header value that was recorded
+// (normally redacted — see the package comment) and the
+// SOAP 1.2 action= parameter of every recorded
+// content-type. Duplicates are all returned, never just
+// the first: which duplicate a filter or dispatcher reads
+// is stack-dependent, so each is judged.
+func recordedActions(headers []models.HeaderRecord) []string {
+	actions := models.HeaderValues(headers, "soapaction")
+	for _, ct := range models.HeaderValues(headers, "content-type") {
+		for _, param := range splitContentTypeParams(ct)[1:] {
+			name, value, found := strings.Cut(param, "=")
+			if found && strings.EqualFold(strings.TrimSpace(name), "action") {
+				actions = append(actions, strings.TrimSpace(value))
+			}
+		}
+	}
+	return actions
+}
+
+// splitContentTypeParams splits a content-type value on
+// ';' outside quoted strings: a quoted action value may
+// itself carry ';' (a matrix parameter inside the action
+// URI), and splitting inside the quotes would truncate
+// the recorded action and invent a mismatch. Backslash
+// escapes inside quotes are honoured for splitting and
+// left in place for the caller.
+func splitContentTypeParams(ct string) []string {
+	var parts []string
+	start := 0
+	inQuotes := false
+	for i := 0; i < len(ct); i++ {
+		switch {
+		case inQuotes && ct[i] == '\\':
+			i++
+		case ct[i] == '"':
+			inQuotes = !inQuotes
+		case ct[i] == ';' && !inQuotes:
+			parts = append(parts, ct[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, ct[start:])
 }
 
 // actionNamesOtherOperation reports whether a recorded
 // action value names an operation other than the body
 // operation. The action's last path/URN segment is
 // compared case-insensitively after stripping any query,
-// fragment, trailing slash and percent-encoding; an empty
-// or "*" action names nothing and is not a mismatch.
+// trailing slash and percent-encoding; an empty or "*"
+// action names nothing and is not a mismatch. A fragment
+// is ambiguous — svc#DeleteUser names the operation in
+// the fragment, DeleteUser#section names it before the
+// fragment — so either side naming the operation is a
+// match, and only an action where neither side does is a
+// mismatch. An encoded slash (%2F) likewise separates
+// segments once decoded.
 func actionNamesOtherOperation(action, operation string) bool {
 	name := strings.Trim(strings.TrimSpace(action), `"'`)
 	if i := strings.IndexByte(name, '?'); i >= 0 {
@@ -433,20 +537,36 @@ func actionNamesOtherOperation(action, operation string) bool {
 		}
 		name = trimmed
 	}
-	if i := strings.LastIndexAny(name, "/#:"); i >= 0 {
-		name = name[i+1:]
+	candidates := []string{name}
+	if i := strings.IndexByte(name, '#'); i >= 0 {
+		candidates = []string{name[:i], name[i+1:]}
 	}
-	name = strings.Trim(strings.TrimSpace(name), `"'`)
-	if i := strings.Index(name, ";"); i >= 0 {
-		name = name[:i]
+	named := false
+	for _, candidate := range candidates {
+		if i := strings.LastIndexAny(candidate, "/:"); i >= 0 {
+			candidate = candidate[i+1:]
+		}
+		candidate = strings.Trim(strings.TrimSpace(candidate), `"'`)
+		if i := strings.Index(candidate, ";"); i >= 0 {
+			candidate = candidate[:i]
+		}
+		if unescaped, err := url.PathUnescape(candidate); err == nil {
+			candidate = unescaped
+			// Decoded separators split again: the last
+			// decoded segment is the named operation.
+			if i := strings.LastIndexAny(candidate, "/:"); i >= 0 {
+				candidate = candidate[i+1:]
+			}
+		}
+		if candidate == "" || candidate == "*" {
+			continue
+		}
+		named = true
+		if strings.EqualFold(candidate, operation) {
+			return false
+		}
 	}
-	if unescaped, err := url.PathUnescape(name); err == nil {
-		name = unescaped
-	}
-	if name == "" || name == "*" {
-		return false
-	}
-	return !strings.EqualFold(name, operation)
+	return named
 }
 
 // hasWSDLQuery reports whether the URL query carries a

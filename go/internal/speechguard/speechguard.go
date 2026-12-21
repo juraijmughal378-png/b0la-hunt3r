@@ -158,6 +158,9 @@ var (
 	// speechSynthesis (bare or global-qualified).
 	synthesisRe = regexp.MustCompile(
 		globalChain + `(speechSynthesis)\s*\.\s*speak\s*(?:\.\s*(?:call|apply|bind)\s*)?\(`)
+	synthesisReflectRe = regexp.MustCompile(
+		globalChain + `Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)*` +
+			globalChain + `(speechSynthesis)\s*\.\s*speak\b`)
 )
 
 // scanNeedles is the cheap prefilter: every matchable
@@ -238,6 +241,17 @@ func scanCode(code string, emit func(verdict, shape string)) {
 			emit(VerdictSynthesis, "speechSynthesis.speak")
 		}
 	}
+	for _, m := range synthesisReflectRe.FindAllStringSubmatchIndex(code, -1) {
+		reflectChain := code[m[2]:m[3]]
+		reflectOK := !chainShadowed(reflectChain, shadowed)
+		if reflectChain == "" && shadowed["Reflect"] {
+			reflectOK = false
+		}
+		if boundaryBefore(code, m[0]) && reflectOK &&
+			receiverOK(code[m[4]:m[5]], code[m[6]:m[7]]) {
+			emit(VerdictSynthesis, "speechSynthesis.speak")
+		}
+	}
 	scanAliases(code, shadowed, emit)
 }
 
@@ -274,9 +288,11 @@ func shadowedGlobals(code string) map[string]bool {
 			shadowed[name] = true
 		}
 	}
-	for name, re := range qualifierShadowRes {
-		if re.MatchString(code) {
-			shadowed[name] = true
+	for name, res := range qualifierShadowRes {
+		for _, re := range res {
+			if re.MatchString(code) {
+				shadowed[name] = true
+			}
 		}
 	}
 	return shadowed
@@ -285,13 +301,18 @@ func shadowedGlobals(code string) map[string]bool {
 // Precompiled shadow patterns, keyed by name, so a body
 // with thousands of snippets does not recompile them
 // per snippet.
-var qualifierShadowRes = func() map[string]*regexp.Regexp {
-	out := map[string]*regexp.Regexp{}
+var qualifierShadowRes = func() map[string][]*regexp.Regexp {
+	out := map[string][]*regexp.Regexp{}
 	for _, name := range []string{
 		"window", "globalThis", "self", "top", "parent", "Reflect",
 	} {
-		out[name] = regexp.MustCompile(
-			`\b(?:const|let|var|function|class)\s*\*?\s*` + name + `\b`)
+		for _, p := range []string{
+			`\b(?:const|let|var|function|class)\s*\*?\s*` + name + `\b`,
+			`(?:^|[;,{])\s*` + name + `\s*=(?:[^=>]|$)`,
+			`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`,
+		} {
+			out[name] = append(out[name], regexp.MustCompile(p))
+		}
 	}
 	return out
 }()
@@ -308,6 +329,7 @@ var nameShadowRes = func() map[string][]*regexp.Regexp {
 			`\bimport\s*\{[^}]*\bas\s+` + name + `\b`,
 			`\bimport\s*\*\s*as\s+` + name + `\b`,
 			`\bimport\s*\{[^}]*\b` + name + `\s*[,}]`,
+			`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`,
 		} {
 			out[name] = append(out[name], regexp.MustCompile(p))
 		}
@@ -328,6 +350,50 @@ func nameShadowed(code, name string) bool {
 				if binding == name {
 					return true
 				}
+			}
+		}
+	}
+	// Method, constructor and setter parameters:
+	// class A { m(SpeechRecognition) { ... } },
+	// { set x(speechSynthesis) { ... } }. A call
+	// followed by a block is not a method, and control
+	// keywords are excluded by name.
+	for _, m := range methodParamRe.FindAllStringSubmatch(code, -1) {
+		if methodParamKeywords[m[1]] {
+			continue
+		}
+		for _, binding := range bindingNames(m[2]) {
+			if binding == name {
+				return true
+			}
+		}
+	}
+	// Catch and for-of/in destructuring bindings.
+	for _, m := range catchDestructureRe.FindAllStringSubmatch(code, -1) {
+		for _, binding := range destructureBindings(m[1]) {
+			if binding == name {
+				return true
+			}
+		}
+	}
+	for _, m := range catchArrayRe.FindAllStringSubmatch(code, -1) {
+		for _, binding := range bindingNames(m[1]) {
+			if binding == name {
+				return true
+			}
+		}
+	}
+	for _, m := range forDestructureRe.FindAllStringSubmatch(code, -1) {
+		for _, binding := range destructureBindings(m[1]) {
+			if binding == name {
+				return true
+			}
+		}
+	}
+	for _, m := range forArrayRe.FindAllStringSubmatch(code, -1) {
+		for _, binding := range bindingNames(m[1]) {
+			if binding == name {
+				return true
 			}
 		}
 	}
@@ -360,13 +426,28 @@ func nameShadowed(code, name string) bool {
 var (
 	funcParamRe        = regexp.MustCompile(`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^()]*)\)`)
 	arrowParamRe       = regexp.MustCompile(`\(([^()]*)\)\s*=>`)
-	destructureDeclRe  = regexp.MustCompile(`\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)?`)
+	destructureDeclRe  = regexp.MustCompile(`\b(?:const|let|var)\s*\{((?:[^{}]|\{[^{}]*\})*)\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)?`)
+	methodParamRe      = regexp.MustCompile(`(?:^|[{;},])\s*(?:(?:static|async|get|set)\s+|\*\s*)*#?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]*)\)\s*\{`)
+	catchDestructureRe = regexp.MustCompile(`\bcatch\s*\(\s*\{((?:[^{}]|\{[^{}]*\})*)\}\s*\)`)
+	catchArrayRe       = regexp.MustCompile(`\bcatch\s*\(\s*\[([^\]]*)\]\s*\)`)
+	forDestructureRe   = regexp.MustCompile(`\bfor\s*\(\s*(?:(?:const|let|var)\s+)?\{((?:[^{}]|\{[^{}]*\})*)\}\s+(?:of|in)\b`)
+	forArrayRe         = regexp.MustCompile(`\bfor\s*\(\s*(?:(?:const|let|var)\s+)?\[([^\]]*)\]\s+(?:of|in)\b`)
 	arrayDestructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\[([^\]]*)\]\s*=`)
 	derivedDeclRe      = regexp.MustCompile(
 		`(?:\b(?:const|let|var)\s+|(?:^|[;,{])\s*)` +
 			`(SpeechRecognition|webkitSpeechRecognition|speechSynthesis)\s*=\s*` +
 			globalChain + `((?:webkit)?SpeechRecognition|speechSynthesis)\b`)
 )
+
+var methodParamKeywords = map[string]bool{
+	"if": true, "for": true, "while": true, "switch": true,
+	"catch": true, "with": true, "function": true,
+	"return": true, "new": true, "typeof": true,
+	"delete": true, "void": true, "in": true,
+	"instanceof": true, "else": true, "do": true,
+	"throw": true, "yield": true, "await": true,
+	"case": true,
+}
 
 func isGlobalName(name string) bool {
 	switch name {
@@ -515,16 +596,19 @@ var (
 			`([A-Za-z_$][A-Za-z0-9_$]*)`)
 	aliasSynthUseRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*speak\s*(?:\.\s*(?:call|apply|bind)\s*)?\(`)
+	aliasSynthReflectUseRe = regexp.MustCompile(
+		globalChain + `Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)*` +
+			`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*speak\b`)
 	aliasCtorRHSRe = regexp.MustCompile(
 		`^\s*(?:\(\s*)*` + globalChain +
-			`((?:webkit)?SpeechRecognition)\s*(?:\)\s*)*\s*(?:[;,\]\)|&?:]|$)`)
+			`((?:webkit)?SpeechRecognition)\s*(?:\)\s*)*\s*(?:\|\||\?\?|[;,\]\)]|:|$)`)
 	aliasSynthRHSRe = regexp.MustCompile(
 		`^\s*(?:\(\s*)*` + globalChain +
-			`(speechSynthesis)\s*(?:\)\s*)*\s*(?:[;,\]\)|&?:]|$)`)
+			`(speechSynthesis)\s*(?:\)\s*)*\s*(?:\|\||\?\?|[;,\]\)]|:|$)`)
 	aliasCopyRHSRe = regexp.MustCompile(
-		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\]\)|&?:]|$)`)
+		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:\|\||\?\?|[;,\]\)]|:|$)`)
 	destructureAssignRe = regexp.MustCompile(
-		`\(\s*\{([^}]*)\}\s*=\s*(window|globalThis|self|top|parent)\b`)
+		`\(\s*\{((?:[^{}]|\{[^{}]*\})*)\}\s*=\s*(window|globalThis|self|top|parent)\b`)
 )
 
 func scanAliases(code string, shadowed map[string]bool,
@@ -616,7 +700,9 @@ func scanAliases(code string, shadowed map[string]bool,
 		}
 	}
 	for _, m := range destructureAssignRe.FindAllStringSubmatchIndex(code, -1) {
-		addDestructured(code[m[2]:m[3]], code[m[4]:m[5]], m[1])
+		if !followedByDot(code, m[1]) {
+			addDestructured(code[m[2]:m[3]], code[m[4]:m[5]], m[1])
+		}
 	}
 	for _, m := range aliasCtorUseRe.FindAllStringSubmatchIndex(code, -1) {
 		if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
@@ -648,6 +734,21 @@ func scanAliases(code string, shadowed map[string]bool,
 		}
 		events = append(events, event{at: m[0], name: name, kind: "synth"})
 	}
+	for _, m := range aliasSynthReflectUseRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		name := code[m[4]:m[5]]
+		if name == "speechSynthesis" {
+			continue // direct shape, already counted
+		}
+		chain := code[m[2]:m[3]]
+		if chainShadowed(chain, shadowed) ||
+			(chain == "" && shadowed["Reflect"]) {
+			continue
+		}
+		events = append(events, event{at: m[0], name: name, kind: "synth"})
+	}
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].at != events[j].at {
 			return events[i].at < events[j].at
@@ -658,6 +759,18 @@ func scanAliases(code string, shadowed map[string]bool,
 	// constructor/receiver (shadow-aware), a copy of a
 	// tracked alias, or neither.
 	rhsKind := func(rhs string, tracked map[string]string) string {
+		// Chained assignment: a = b = SpeechRecognition.
+		for {
+			trimmed := strings.TrimSpace(rhs)
+			eq := strings.Index(trimmed, "=")
+			if eq > 0 && identRe.MatchString(strings.TrimSpace(trimmed[:eq])) &&
+				!strings.HasPrefix(trimmed[eq:], "==") &&
+				!strings.HasPrefix(trimmed[eq:], "=>") {
+				rhs = trimmed[eq+1:]
+				continue
+			}
+			break
+		}
 		if m := aliasCtorRHSRe.FindStringSubmatch(rhs); m != nil {
 			if m[1] == "" && shadowed[m[2]] ||
 				m[1] != "" && chainShadowed(m[1], shadowed) {

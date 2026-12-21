@@ -33,9 +33,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -79,7 +82,9 @@ type Credentials struct {
 
 // String renders credentials without the password.
 func (c Credentials) String() string {
-	return "Credentials{Email:" + c.Email + ", Password:<redacted>}"
+	// Email is caller-supplied: never let it inject log
+	// lines or terminal escapes via %v (wave5-K).
+	return "Credentials{Email:" + sanitizeForError(c.Email) + ", Password:<redacted>}"
 }
 
 // GoString keeps %#v formatting redacted too.
@@ -146,6 +151,9 @@ func validateCredentials(label string, creds Credentials) error {
 			return &LoginError{Label: label, Reason: "credentials email has whitespace or control characters"}
 		}
 	}
+	if len(creds.Email) > 320 || len(creds.Password) > 4096 {
+		return &LoginError{Label: label, Reason: "credentials email or password is oversized"}
+	}
 	return nil
 }
 
@@ -154,23 +162,57 @@ func (f LoginFlow) Validate() error {
 	if strings.TrimSpace(f.Label) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty label"}
 	}
-	if !validLabel(f.Label) {
+	if !validLabel(f.Label) || len(f.Label) > 128 {
 		return &LoginError{Label: f.Label, Reason: "login flow label has padding or control characters"}
 	}
 	if strings.TrimSpace(f.LoginURL) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty login URL"}
 	}
+	// The scope check approves a scheme-completed spelling;
+	// the request must use that same absolute http(s) URL,
+	// never a relative/schemeless one scope read differently.
+	if len(f.LoginURL) > 8192 {
+		return &LoginError{Label: f.Label, Reason: "login flow login URL is oversized"}
+	}
+	u, err := url.Parse(f.LoginURL)
+	if err != nil || u.Hostname() == "" ||
+		!(strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) {
+		return &LoginError{Label: f.Label, Reason: "login flow login URL is not an absolute http(s) URL"}
+	}
+	// Userinfo would ride as a second, unrecorded credential
+	// (and print wherever the flow is formatted); a fragment
+	// is never sent and only confuses which endpoint was
+	// approved. Scope rejects userinfo too, but config load
+	// must not accept it either (wave31-BZ).
+	if u.User != nil || u.Fragment != "" || u.RawFragment != "" {
+		return &LoginError{Label: f.Label, Reason: "login flow login URL carries userinfo or a fragment"}
+	}
 	if strings.TrimSpace(f.TokenJSONPath) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty token JSON path"}
 	}
-	for _, part := range strings.Split(f.TokenJSONPath, ".") {
-		if part == "" || part != strings.TrimSpace(part) ||
+	parts := strings.Split(f.TokenJSONPath, ".")
+	if len(parts) > 16 {
+		return &LoginError{Label: f.Label, Reason: "login flow token JSON path is too deep"}
+	}
+	for _, part := range parts {
+		if part == "" || len(part) > 128 || part != strings.TrimSpace(part) ||
 			strings.ContainsAny(part, " \t\r\n\x00") {
 			return &LoginError{Label: f.Label, Reason: "login flow token JSON path has an empty or padded part"}
+		}
+		for _, r := range part {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return &LoginError{Label: f.Label, Reason: "login flow token JSON path has an empty or padded part"}
+			}
 		}
 	}
 	if f.HeaderName == "" && len(f.CookieNames) == 0 {
 		return &LoginError{Label: f.Label, Reason: "login flow sets neither a header nor a cookie for the token"}
+	}
+	if f.BearerPrefix && f.HeaderName == "" {
+		return &LoginError{Label: f.Label, Reason: "login flow bearer prefix has no header to prefix"}
+	}
+	if len(f.HeaderName) > 128 || len(f.CookieNames) > 32 {
+		return &LoginError{Label: f.Label, Reason: "login flow header or cookie list is oversized"}
 	}
 	if f.HeaderName != "" && !isToken(f.HeaderName) {
 		return &LoginError{Label: f.Label, Reason: "login flow header name is not a valid header name"}
@@ -180,12 +222,15 @@ func (f LoginFlow) Validate() error {
 	switch strings.ToLower(f.HeaderName) {
 	case "cookie", "set-cookie", "host", "content-length",
 		"transfer-encoding", "connection", "te", "trailer",
-		"upgrade", "proxy-authorization":
+		"upgrade", "proxy-authorization", "proxy-connection",
+		"content-type", "content-encoding", "expect",
+		"keep-alive", "x-forwarded-for", "x-forwarded-host",
+		"x-forwarded-proto", "x-real-ip", "forwarded":
 		return &LoginError{Label: f.Label, Reason: "login flow header name is a transport or cookie header"}
 	}
 	seenCookies := map[string]bool{}
 	for _, name := range f.CookieNames {
-		if !isToken(name) {
+		if len(name) > 128 || !isToken(name) {
 			return &LoginError{Label: f.Label, Reason: "login flow cookie name is not a valid cookie name"}
 		}
 		if seenCookies[name] {
@@ -256,6 +301,23 @@ func Login(client *http.Client, flow LoginFlow, creds Credentials, s *scope.Scop
 	}
 	if client == nil {
 		client = defaultClient()
+	} else {
+		// A caller-supplied client must not widen what scope
+		// approved: following a 307/308 would carry the
+		// credential body to an unapproved origin, and a
+		// shared cookie jar would carry one identity's
+		// cookies into another's login. Copy, never mutate
+		// the caller's client; transport (e.g. a lab proxy)
+		// is the caller's choice and stays (wave31-BZ).
+		contained := *client
+		contained.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		contained.Jar = nil
+		if contained.Timeout <= 0 || contained.Timeout > 2*time.Minute {
+			contained.Timeout = 30 * time.Second
+		}
+		client = &contained
 	}
 	payload, err := json.Marshal(map[string]string{"email": creds.Email, "password": creds.Password})
 	if err != nil {
@@ -361,13 +423,26 @@ func deadJWTReason(token string) string {
 		return ""
 	}
 	now := float64(time.Now().Unix())
-	if exp, ok := claims["exp"].(float64); ok && exp <= now {
+	if exp, ok := claimTime(claims["exp"]); ok && exp <= now {
 		return "is already expired"
 	}
-	if nbf, ok := claims["nbf"].(float64); ok && nbf > now {
+	if nbf, ok := claimTime(claims["nbf"]); ok && nbf > now {
 		return "is not yet valid"
 	}
 	return ""
+}
+
+// claimTime reads a NumericDate claim spelled as a JSON
+// number or a quoted number (some issuers quote them).
+func claimTime(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f, err == nil
+	}
+	return 0, false
 }
 
 // buildIdentity plants the token per the flow: header (optionally
@@ -409,6 +484,11 @@ type SessionManager struct {
 	// overwrite the newer token when it finally lands.
 	loginSeq  map[string]uint64
 	storedSeq map[string]uint64
+	// refreshLocks coalesce EnsureFresh refreshes per
+	// label: parallel refreshes would each invalidate
+	// the previous token server-side. Direct Login stays
+	// concurrent (sequence-guarded) by design.
+	refreshLocks map[string]*sync.Mutex
 }
 
 // NewSessionManager returns an empty manager. A nil client gets the
@@ -418,19 +498,23 @@ func NewSessionManager(client *http.Client, s *scope.Scope) *SessionManager {
 		client = defaultClient()
 	}
 	return &SessionManager{
-		client:    client,
-		scope:     s,
-		flows:     make(map[string]LoginFlow),
-		creds:     make(map[string]Credentials),
-		current:   make(map[string]models.Identity),
-		loginSeq:  make(map[string]uint64),
-		storedSeq: make(map[string]uint64),
+		client:       client,
+		scope:        s,
+		flows:        make(map[string]LoginFlow),
+		creds:        make(map[string]Credentials),
+		current:      make(map[string]models.Identity),
+		loginSeq:     make(map[string]uint64),
+		storedSeq:    make(map[string]uint64),
+		refreshLocks: make(map[string]*sync.Mutex),
 	}
 }
 
 // Add registers a login flow with its credentials. A duplicate label
 // or an invalid flow is an error; nothing is stored then.
 func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
+	if m == nil {
+		return &LoginError{Label: flow.Label, Reason: "no session manager"}
+	}
 	if err := flow.Validate(); err != nil {
 		return err
 	}
@@ -440,8 +524,19 @@ func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
 	flow.CookieNames = append([]string(nil), flow.CookieNames...)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureMapsLocked()
 	if _, exists := m.flows[flow.Label]; exists {
 		return &LoginError{Label: flow.Label, Reason: "duplicate session label"}
+	}
+	// Same account under two labels on one host is one
+	// principal: rotating per-login tokens would evade the
+	// same-token check and manufacture cross-identity proof.
+	for other, otherFlow := range m.flows {
+		if canonicalEmail(m.creds[other].Email) == canonicalEmail(creds.Email) &&
+			loginHost(otherFlow.LoginURL) == loginHost(flow.LoginURL) {
+			return &LoginError{Label: flow.Label,
+				Reason: "same login email as label " + other + " on this host; refusing masquerade session"}
+		}
 	}
 	m.flows[flow.Label] = flow
 	m.creds[flow.Label] = creds
@@ -451,6 +546,24 @@ func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
 // Login logs in as label and stores the resulting Identity,
 // replacing any previous session for that label.
 func (m *SessionManager) Login(label string) (models.Identity, error) {
+	return m.doLogin(label)
+}
+
+// refreshLockFor returns the per-label EnsureFresh lock,
+// creating it on first use (zero-value managers included).
+func (m *SessionManager) refreshLockFor(label string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ensureMapsLocked()
+	lock, ok := m.refreshLocks[label]
+	if !ok {
+		lock = &sync.Mutex{}
+		m.refreshLocks[label] = lock
+	}
+	return lock
+}
+
+func (m *SessionManager) doLogin(label string) (models.Identity, error) {
 	flow, creds, seq, ok := m.flowFor(label)
 	if !ok {
 		return models.Identity{}, &LoginError{Label: label, Reason: "unknown session label"}
@@ -485,8 +598,109 @@ func (m *SessionManager) Login(label string) (models.Identity, error) {
 // flowFor returns a copy of the registered flow and credentials for
 // label, plus this login's sequence number, so the network call
 // happens outside the lock.
+// ensureMapsLocked lazily initialises a zero-value manager.
+func (m *SessionManager) ensureMapsLocked() {
+	if m.flows == nil {
+		m.flows = make(map[string]LoginFlow)
+	}
+	if m.creds == nil {
+		m.creds = make(map[string]Credentials)
+	}
+	if m.current == nil {
+		m.current = make(map[string]models.Identity)
+	}
+	if m.loginSeq == nil {
+		m.loginSeq = make(map[string]uint64)
+	}
+	if m.storedSeq == nil {
+		m.storedSeq = make(map[string]uint64)
+	}
+	if m.refreshLocks == nil {
+		m.refreshLocks = make(map[string]*sync.Mutex)
+	}
+}
+
+// canonicalEmail folds spellings of one mailbox for the
+// same-account check: case, fullwidth ASCII (a server
+// that folds them sees one account) and a trailing root
+// dot on the domain.
+func canonicalEmail(email string) string {
+	folded := strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return r
+	}, email)
+	return strings.TrimRight(strings.ToLower(folded), ".")
+}
+
+// loginHost canonicalises a login URL's host for the
+// same-account check: lower case, root dots dropped, and
+// every loopback spelling folded to "localhost" — the
+// same account via 127.0.0.1 and via localhost is one
+// principal, and rotating tokens would otherwise evade
+// both masquerade checks (wave31-BZ).
+func loginHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = strings.TrimRight(strings.ToLower(decoded), ".")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "localhost"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return "localhost"
+		}
+		return ip.String()
+	}
+	// inet_aton loopback forms: 127.1, 2130706433,
+	// 0x7f000001, 0177.0.0.1 all dial 127.0.0.1.
+	parts := strings.Split(host, ".")
+	if len(parts) <= 4 {
+		values := make([]uint64, 0, len(parts))
+		ok := true
+		for _, part := range parts {
+			v, good := parseAtonPart(part)
+			if !good {
+				ok = false
+				break
+			}
+			values = append(values, v)
+		}
+		if ok && len(values) == 1 && values[0]>>24 == 127 && values[0] <= 0xffffffff ||
+			ok && len(values) > 1 && values[0] == 127 {
+			return "localhost"
+		}
+	}
+	return host
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base, digits := 10, part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	return v, err == nil
+}
+
 func (m *SessionManager) flowFor(label string) (LoginFlow, Credentials, uint64, bool) {
+	if m == nil {
+		return LoginFlow{}, Credentials{}, 0, false
+	}
 	m.mu.Lock()
+	m.ensureMapsLocked()
 	defer m.mu.Unlock()
 	flow, ok := m.flows[label]
 	if !ok {
@@ -500,6 +714,9 @@ func (m *SessionManager) flowFor(label string) (LoginFlow, Credentials, uint64, 
 // stable sequence. The first failure stops the run and is returned;
 // identities logged in before the failure stay stored.
 func (m *SessionManager) LoginAll() error {
+	if m == nil {
+		return &LoginError{Reason: "no session manager"}
+	}
 	for _, label := range m.labels() {
 		if _, err := m.Login(label); err != nil {
 			return err
@@ -511,6 +728,9 @@ func (m *SessionManager) LoginAll() error {
 // Identity returns the current live Identity for label, or false
 // when that label has not logged in yet.
 func (m *SessionManager) Identity(label string) (models.Identity, bool) {
+	if m == nil {
+		return models.Identity{}, false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	id, ok := m.current[label]
@@ -552,15 +772,48 @@ func (m *SessionManager) EnsureFresh(label string, probe func(models.Identity) (
 	if status != http.StatusUnauthorized {
 		return current, false, nil
 	}
-	fresh, err := m.Refresh(label)
+	// Coalesce concurrent refreshes: if another caller
+	// already replaced the session we probed, hand back
+	// that fresh identity instead of logging in again
+	// (which could invalidate theirs server-side).
+	lock := m.refreshLockFor(label)
+	lock.Lock()
+	defer lock.Unlock()
+	if now, ok := m.Identity(label); ok && !sameIdentity(now, current) {
+		return now, true, nil
+	}
+	fresh, err := m.doLogin(label)
 	if err != nil {
 		return models.Identity{}, false, err
 	}
 	return fresh, true, nil
 }
 
+// sameIdentity reports whether two identities carry the
+// same label and credential material.
+func sameIdentity(a, b models.Identity) bool {
+	if a.Label != b.Label || len(a.AuthHeaders) != len(b.AuthHeaders) ||
+		len(a.Cookies) != len(b.Cookies) {
+		return false
+	}
+	for k, v := range a.AuthHeaders {
+		if b.AuthHeaders[k] != v {
+			return false
+		}
+	}
+	for k, v := range a.Cookies {
+		if b.Cookies[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
 // labels returns the registered labels in sorted order.
 func (m *SessionManager) labels() []string {
+	if m == nil {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.flows))
@@ -608,8 +861,13 @@ func ParseLoginFlows(data any) ([]LoginFlow, error) {
 	if !ok {
 		return nil, &LoginError{Reason: "login flows config must be a mapping with a 'flows' list"}
 	}
+	for key := range m {
+		if key != "flows" {
+			return nil, &LoginError{Reason: fmt.Sprintf("login flows config has unknown field '%s'", safeFieldName(key))}
+		}
+	}
 	entries, ok := m["flows"].([]any)
-	if !ok {
+	if !ok || len(entries) == 0 || len(entries) > maxConfigEntries {
 		return nil, &LoginError{Reason: "login flows config must be a mapping with a 'flows' list"}
 	}
 	flows := make([]LoginFlow, 0, len(entries))
@@ -642,7 +900,7 @@ func parseFlowEntry(em map[string]any, where string) (LoginFlow, error) {
 	}
 	for key := range em {
 		if !known[key] {
-			return LoginFlow{}, &LoginError{Reason: fmt.Sprintf("%s has unknown field '%s'", where, key)}
+			return LoginFlow{}, &LoginError{Reason: fmt.Sprintf("%s has unknown field '%s'", where, safeFieldName(key))}
 		}
 	}
 	stringField := func(key string) (string, error) {
@@ -676,7 +934,7 @@ func parseFlowEntry(em map[string]any, where string) (LoginFlow, error) {
 		}
 		flow.BearerPrefix = bearer
 	}
-	if raw, ok := em["cookie_names"].([]any); ok {
+	if raw, ok := em["cookie_names"].([]any); ok && len(raw) <= 32 {
 		for _, item := range raw {
 			name, ok := item.(string)
 			if !ok || strings.TrimSpace(name) == "" {
@@ -725,13 +983,18 @@ func ParseCredentials(data any) (map[string]Credentials, error) {
 	if !ok {
 		return nil, &LoginError{Reason: "credentials config must be a mapping with a 'credentials' mapping"}
 	}
+	for key := range m {
+		if key != "credentials" {
+			return nil, &LoginError{Reason: fmt.Sprintf("credentials config has unknown field '%s'", safeFieldName(key))}
+		}
+	}
 	entries, ok := m["credentials"].(map[string]any)
-	if !ok {
+	if !ok || len(entries) == 0 || len(entries) > maxConfigEntries {
 		return nil, &LoginError{Reason: "credentials config must be a mapping with a 'credentials' mapping"}
 	}
 	creds := make(map[string]Credentials, len(entries))
 	for label, raw := range entries {
-		if !validLabel(label) {
+		if !validLabel(label) || len(label) > 128 {
 			return nil, &LoginError{Label: label, Reason: "credentials label has padding or control characters"}
 		}
 		em, ok := raw.(map[string]any)
@@ -740,7 +1003,7 @@ func ParseCredentials(data any) (map[string]Credentials, error) {
 		}
 		for key := range em {
 			if key != "email" && key != "password" {
-				return nil, &LoginError{Label: label, Reason: fmt.Sprintf("credentials['%s'] has unknown field '%s'", label, key)}
+				return nil, &LoginError{Label: label, Reason: fmt.Sprintf("credentials['%s'] has unknown field '%s'", label, safeFieldName(key))}
 			}
 		}
 		email, _ := em["email"].(string)
@@ -795,27 +1058,69 @@ func readConfigFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
+// credentialValue normalises a planted token for the
+// masquerade check: "Bearer X" in a header and raw "X" in
+// a cookie are the same credential.
+func credentialValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+		v = strings.TrimSpace(v[7:])
+	}
+	return v
+}
+
 func sharesCredential(a, b models.Identity) bool {
 	vals := map[string]bool{}
 	for _, v := range a.AuthHeaders {
-		if v != "" {
+		if v = credentialValue(v); v != "" {
 			vals[v] = true
 		}
 	}
 	for _, v := range a.Cookies {
-		if v != "" {
+		if v = credentialValue(v); v != "" {
 			vals[v] = true
 		}
 	}
 	for _, v := range b.AuthHeaders {
-		if vals[v] {
+		if vals[credentialValue(v)] {
 			return true
 		}
 	}
 	for _, v := range b.Cookies {
-		if vals[v] {
+		if vals[credentialValue(v)] {
 			return true
 		}
 	}
 	return false
+}
+
+// maxConfigEntries bounds a login/credentials config: a
+// run provisions a handful of identities, and an
+// unbounded list is a login-hammering / memory sink.
+const maxConfigEntries = 256
+
+// safeFieldName renders an unknown config field name for
+// an error: a plausible misspelled field prints, anything
+// long or credential-shaped (a pasted secret used as a
+// key) is redacted instead of reflected (wave31-BZ).
+func safeFieldName(key string) string {
+	if key == "" || len(key) > 64 {
+		return "{redacted}"
+	}
+	lower := strings.ToLower(key)
+	for _, prefix := range []string{
+		"sk-", "sk_", "ghp_", "gho_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "akia", "aiza",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return "{redacted}"
+		}
+	}
+	for _, r := range key {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return "{redacted}"
+		}
+	}
+	return key
 }

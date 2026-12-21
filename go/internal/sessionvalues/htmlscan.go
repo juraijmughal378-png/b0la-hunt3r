@@ -12,7 +12,11 @@ import (
 // friends) are inert, attribute names match exactly with
 // quoted values consumed whole and entity-decoded, the
 // first duplicate attribute wins, and a ">" inside a
-// quoted value does not truncate the tag.
+// quoted value does not truncate the tag. An element
+// inside svg/math foreign content is an unknown element
+// there, not an HTML field, until a breakout element or
+// an integration point makes the content HTML again
+// (basetag wave-11 shape).
 
 // htmlTag is one parsed start tag. Content carries the
 // raw text of script/style/textarea/title elements.
@@ -28,11 +32,61 @@ var rawTextElements = map[string]bool{
 	"noembed": true, "noframes": true,
 }
 
-// scanTags calls fn for every start tag outside comments
-// and template content, in document order.
+// breakoutElements pop out of svg/math foreign content
+// back to HTML when a browser meets them there (meta
+// included, input not: an svg <input> stays foreign).
+var breakoutElements = map[string]bool{
+	"b": true, "big": true, "blockquote": true, "body": true,
+	"br": true, "center": true, "code": true, "dd": true,
+	"div": true, "dl": true, "dt": true, "em": true,
+	"embed": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"hr": true, "i": true, "img": true, "li": true,
+	"listing": true, "menu": true, "meta": true, "nobr": true,
+	"ol": true, "p": true, "pre": true, "ruby": true,
+	"s": true, "small": true, "span": true, "strong": true,
+	"strike": true, "sub": true, "sup": true, "table": true,
+	"tt": true, "u": true, "ul": true, "var": true,
+}
+
+// isIntegrationPoint reports HTML integration points and
+// MathML text integration points inside foreign content.
+// Title is absent: the scanner consumes it as RCDATA, so
+// its content is inert here either way.
+func isIntegrationPoint(name string, attrs map[string]string) bool {
+	switch name {
+	case "foreignobject", "desc",
+		"mi", "mo", "mn", "ms", "mtext":
+		return true
+	case "annotation-xml":
+		enc := strings.ToLower(strings.Trim(attrs["encoding"], " \t\n\f\r"))
+		return enc == "text/html" || enc == "application/xhtml+xml"
+	}
+	return false
+}
+
+// scanTags calls fn for every start tag outside comments,
+// template content and svg/math foreign content, in
+// document order.
 func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
+	type context struct {
+		name        string
+		integration bool
+	}
+	var stack []context
+	inForeign := func() bool {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if stack[i].integration {
+				return false
+			}
+			if stack[i].name == "svg" || stack[i].name == "math" {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -40,11 +94,19 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				return // unterminated comment: rest is inert
+			rest := body[i:]
+			switch {
+			case strings.HasPrefix(rest, "<!-->"):
+				i += len("<!-->") // abrupt closing
+			case strings.HasPrefix(rest, "<!--->"):
+				i += len("<!--->") // abrupt closing
+			default:
+				end := commentEnd(body, i+4)
+				if end < 0 {
+					return // unterminated: rest is inert
+				}
+				i = end
 			}
-			i += 4 + end + 3
 			continue
 		}
 		k := i + 1
@@ -67,7 +129,7 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		name := lower[start:k]
-		attrs, end := parseTagAttrs(body, k)
+		attrs, end, selfClosing := parseTagAttrs(body, k)
 		if end < 0 {
 			return // unterminated tag
 		}
@@ -75,11 +137,15 @@ func scanTags(body string, fn func(htmlTag)) {
 		if closing {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
+			} else if templateDepth == 0 {
+				for m := len(stack) - 1; m >= 0; m-- {
+					if stack[m].name == name {
+						stack = stack[:m]
+						break
+					}
+				}
 			}
 			continue
-		}
-		if name == "plaintext" {
-			return
 		}
 		content := ""
 		if rawTextElements[name] {
@@ -107,7 +173,57 @@ func scanTags(body string, fn func(htmlTag)) {
 			templateDepth = 1
 			continue
 		}
+		if inForeign() {
+			switch {
+			case breakoutElements[name] ||
+				name == "font" && (hasAttr(attrs, "color") ||
+					hasAttr(attrs, "face") || hasAttr(attrs, "size")):
+				stack = nil // breakout: HTML again
+			case name == "svg" || name == "math":
+				if !selfClosing {
+					stack = append(stack, context{name: name})
+				}
+				continue
+			case isIntegrationPoint(name, attrs):
+				if !selfClosing {
+					stack = append(stack,
+						context{name: name, integration: true})
+				}
+				continue
+			default:
+				continue // foreign element: never a field
+			}
+		} else if name == "svg" || name == "math" {
+			if !selfClosing {
+				stack = append(stack, context{name: name})
+			}
+			continue
+		}
+		if name == "plaintext" {
+			return
+		}
 		fn(htmlTag{name: name, attrs: attrs, content: content})
+	}
+}
+
+func hasAttr(attrs map[string]string, name string) bool {
+	_, ok := attrs[name]
+	return ok
+}
+
+// commentEnd returns the index just past a comment close
+// (--> or the incorrectly-closed --!>) at or after from,
+// or -1 if the comment never closes.
+func commentEnd(body string, from int) int {
+	plain := strings.Index(body[from:], "-->")
+	bang := strings.Index(body[from:], "--!>")
+	switch {
+	case plain < 0 && bang < 0:
+		return -1
+	case bang >= 0 && (plain < 0 || bang < plain):
+		return from + bang + len("--!>")
+	default:
+		return from + plain + len("-->")
 	}
 }
 
@@ -133,19 +249,24 @@ func rawTextClose(lower, name string, from int) int {
 // parseTagAttrs parses attributes from just after a tag
 // name to the closing ">", returning the attribute map
 // (lower-cased exact names, first duplicate wins, values
-// entity-decoded) and the index just past ">", or -1 if
-// the tag never closes.
-func parseTagAttrs(s string, i int) (map[string]string, int) {
+// entity-decoded), the index just past ">" (or -1 if the
+// tag never closes), and whether it spelled a
+// self-closing "/>" outside any quoted value.
+func parseTagAttrs(s string, i int) (map[string]string, int, bool) {
 	attrs := map[string]string{}
+	selfClosing := false
 	for i < len(s) {
 		for i < len(s) && (isHTMLSpace(s[i]) || s[i] == '/') {
+			if s[i] == '/' && i+1 < len(s) && s[i+1] == '>' {
+				selfClosing = true
+			}
 			i++
 		}
 		if i >= len(s) {
-			return nil, -1
+			return nil, -1, false
 		}
 		if s[i] == '>' {
-			return attrs, i + 1
+			return attrs, i + 1, selfClosing
 		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' &&
@@ -187,7 +308,7 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 			}
 		}
 	}
-	return nil, -1
+	return nil, -1, false
 }
 
 func isHTMLSpace(c byte) bool {

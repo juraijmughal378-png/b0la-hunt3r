@@ -33,11 +33,12 @@
 //     is trivially plantable by link — fixation by
 //     construction. Parameter names only are recorded,
 //     never values.
-//   - logout responses that set no cookie at all: the
-//     client-side session is never cleared, so the old ID
-//     may remain usable after "logout". A logout that
-//     does set a cookie (the clearing shape) is
-//     inventoried quiet.
+//   - logout responses that set no session-like cookie:
+//     the client-side session is never cleared, so the
+//     old ID may remain usable after "logout" (an
+//     analytics cookie clears nothing). A logout that
+//     does set a session-like cookie (the clearing
+//     shape) is inventoried quiet.
 //
 // Verdicts, per (method, template, verdict):
 //   - sessionfix_no_rotation (loud): login success served
@@ -48,7 +49,7 @@
 //     URL carries a session-ID parameter.
 //   - sessionfix_logout_no_clear (loud on cookie-session
 //     hosts, quiet otherwise): logout served with headers
-//     captured and no Set-Cookie on the response. Loud
+//     captured and no session-like Set-Cookie. Loud
 //     only where a session-like cookie was observed set
 //     on the host — on a token-auth host a cookie-less
 //     logout is the expected shape, not a flaw (panel
@@ -132,12 +133,35 @@ func (e Entry) Detail() string {
 	e.Method = normalizeMethod(e.Method)
 	e.Template = scrubTemplate(e.Template)
 	ids := make([]string, 0, len(e.Identities))
+	seenID := map[string]bool{}
 	for _, id := range e.Identities {
-		if label := normalizeLabel(id); label != "" {
+		if label := normalizeLabel(id); label != "" && !seenID[label] {
+			seenID[label] = true
 			ids = append(ids, label)
+		}
+		if len(ids) >= 32 {
+			break
 		}
 	}
 	e.Identities = ids
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	if len(e.Statuses) > 32 {
+		e.Statuses = e.Statuses[:32]
+	}
+	shapes := make([]string, 0, len(e.Shapes))
+	seenShape := map[string]bool{}
+	for _, shape := range e.Shapes {
+		if shape = scrubShape(shape); !seenShape[shape] {
+			seenShape[shape] = true
+			shapes = append(shapes, shape)
+		}
+		if len(shapes) >= 32 {
+			break
+		}
+	}
+	e.Shapes = shapes
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
@@ -148,7 +172,7 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s carried a session ID in the URL (%s; parameters %s) — signal only: URL session IDs land in logs, history and Referer headers and are plantable by link; fix if confirmed: carry the session in a Secure, HttpOnly cookie only and reject URL session IDs",
 			e.Method, e.Template, seen, strings.Join(e.Shapes, ", "))
 	case VerdictLogoutNoClr:
-		return fmt.Sprintf("%s %s logout was served with no Set-Cookie on the response (%s) — signal only: the client session is never cleared and the old ID may stay usable; fix if confirmed: expire the session cookie on logout and invalidate the session server-side",
+		return fmt.Sprintf("%s %s logout was served with no session cookie set on the response (%s) — signal only: the client session is never cleared and the old ID may stay usable; fix if confirmed: expire the session cookie on logout and invalidate the session server-side",
 			e.Method, e.Template, seen)
 	case VerdictRotation:
 		return fmt.Sprintf("%s %s login success set a fresh session cookie (%s) — rotation observed, inventoried quiet",
@@ -157,12 +181,29 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s login success set no session cookie and no pre-auth session cookie was observed on this host (%s) — token authentication is the likely shape, inventoried quiet",
 			e.Method, e.Template, seen)
 	case VerdictLogoutClear:
-		return fmt.Sprintf("%s %s logout set a cookie on the response (%s) — clearing shape observed, inventoried quiet",
+		return fmt.Sprintf("%s %s logout set a session cookie on the response (%s) — clearing shape observed, inventoried quiet",
 			e.Method, e.Template, seen)
 	default:
 		return fmt.Sprintf("%s %s login/logout behaviour could not be judged — headers were not captured (%s), inventoried quiet",
 			e.Method, e.Template, seen)
 	}
+}
+
+// scrubShape folds one evidence shape for display: only
+// the parameter-name / fixed-shape vocabulary Analyze
+// emits may print; anything else is {redacted} (wave5-K).
+func scrubShape(shape string) string {
+	shape = strings.ToLower(strings.TrimSpace(foldLookalikes(shape)))
+	if shape == "" || len(shape) > 64 || containsSecretShape(shape) {
+		return "{redacted}"
+	}
+	for _, r := range shape {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' ||
+			r == '_' || r == '.' || r == '-' || r == ';') {
+			return "{redacted}"
+		}
+	}
+	return shape
 }
 
 func joinStatuses(statuses []int) string {
@@ -232,7 +273,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if params := sessionIDParams(ex.URL); len(params) > 0 && served {
 			add(ex, template, VerdictIDInURL, true, params)
 		}
-		if isLoginSuccess(ex, template) {
+		if ex.Status == 0 && (isLoginShaped(ex, template) || isLogout(ex, template)) {
+			// No recorded status: served-ness is unknown,
+			// counted unjudgeable, never silently dropped.
+			add(ex, template, VerdictUnjudgeable, false, []string{"status-not-recorded"})
+		} else if isLoginSuccess(ex, template) {
 			switch {
 			case ex.ResponseHeaders == nil:
 				add(ex, template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
@@ -251,9 +296,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictLogoutClear, false, []string{"session-cookie-on-logout"})
 			default:
 				if hostOf(ex.URL) != "" && sessionHosts[hostOf(ex.URL)] {
-					add(ex, template, VerdictLogoutNoClr, true, []string{"no-set-cookie", "session-cookie-host"})
+					add(ex, template, VerdictLogoutNoClr, true, []string{"no-session-cookie-on-logout", "session-cookie-host"})
 				} else {
-					add(ex, template, VerdictLogoutNoClr, false, []string{"no-set-cookie", "no-session-cookie-host"})
+					add(ex, template, VerdictLogoutNoClr, false, []string{"no-session-cookie-on-logout", "no-session-cookie-host"})
 				}
 			}
 		}
@@ -293,10 +338,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // login POST (2xx or 3xx — recordings cannot tell a
 // validation failure from an accepted login).
 func isLoginSuccess(ex models.Exchange, template string) bool {
-	if normalizeMethod(ex.Method) != "POST" {
+	if ex.Status < 200 || ex.Status >= 400 {
 		return false
 	}
-	if ex.Status < 200 || ex.Status >= 400 {
+	return isLoginShaped(ex, template)
+}
+
+// isLoginShaped is the status-free login shape.
+func isLoginShaped(ex models.Exchange, template string) bool {
+	if normalizeMethod(ex.Method) != "POST" {
 		return false
 	}
 	if hasSegment(template, "login", "signin", "authenticate") {
@@ -349,22 +399,43 @@ func isLogout(ex models.Exchange, template string) bool {
 func hasSegment(template string, wants ...string) bool {
 	for _, seg := range strings.Split(foldLookalikes(template), "/") {
 		tokens := segmentTokens(seg)
-		// Drop a trailing file extension: login.php and
-		// login.json are login routes.
-		if n := len(tokens); n > 1 {
-			switch tokens[n-1] {
+		// Drop trailing file extensions, repeatedly:
+		// login.php, login.json and login.php.json are
+		// login routes (wave31-BZ).
+		for len(tokens) > 1 {
+			switch tokens[len(tokens)-1] {
 			case "php", "json", "html", "htm", "aspx", "jsp", "do":
-				tokens = tokens[:n-1]
+				tokens = tokens[:len(tokens)-1]
+			default:
+				goto extensionsDone
 			}
 		}
-		// The wanted word must end the segment:
-		// user-login and sign-in count, login-history
-		// does not (2026-12-19).
+	extensionsDone:
+		// The wanted word must end the segment, allowing
+		// only generic route suffixes after it:
+		// user-login, sign-in and loginUser count,
+		// login-history and loginAttempts do not
+		// (2026-12-19, wave31-BZ).
 		for i := range tokens {
-			joined := strings.Join(tokens[i:], "")
-			for _, want := range wants {
-				if joined == want {
-					return true
+			for k := i + 1; k <= len(tokens); k++ {
+				joined := strings.Join(tokens[i:k], "")
+				for _, want := range wants {
+					if joined != want {
+						continue
+					}
+					generic := true
+					for _, suffix := range tokens[k:] {
+						switch suffix {
+						case "user", "users", "account", "page",
+							"form", "handler", "endpoint", "api",
+							"action", "request", "submit":
+						default:
+							generic = false
+						}
+					}
+					if generic {
+						return true
+					}
 				}
 			}
 		}
@@ -406,7 +477,8 @@ func segmentTokens(seg string) []string {
 // the cookie name and value are never stored).
 func setsSessionCookie(ex models.Exchange) bool {
 	for _, h := range ex.ResponseHeaders {
-		if !h.Present || !strings.EqualFold(h.Name, "set-cookie") {
+		if !h.Present || !strings.EqualFold(
+			strings.TrimSpace(foldLookalikes(h.Name)), "set-cookie") {
 			continue
 		}
 		for _, c := range h.Cookies {
@@ -425,7 +497,7 @@ func setsSessionCookie(ex models.Exchange) bool {
 // inventory. A fragment parameter is not sent to a
 // server and does not count.
 func sessionIDParams(rawURL string) []string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := parseURLLoose(rawURL)
 	if err != nil {
 		return nil
 	}
@@ -445,6 +517,9 @@ func sessionIDParams(rawURL string) []string {
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		for _, matrix := range strings.Split(seg, ";")[1:] {
 			name, value, _ := strings.Cut(matrix, "=")
+			if decoded, err := url.PathUnescape(name); err == nil {
+				name = decoded
+			}
 			name = paramBaseName(name)
 			if value != "" && isSessionIDName(name) {
 				found[";"+strings.ToLower(foldLookalikes(name))] = true
@@ -458,15 +533,25 @@ func sessionIDParams(rawURL string) []string {
 // separators dropped (session-id, connect.sid,
 // ASP.NET_SessionId are the names frameworks use).
 func isSessionIDName(name string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+	// PHP folds dots/spaces in parameter names to
+	// underscores, so "session id" is session_id there.
+	norm := strings.NewReplacer("_", "", "-", "", ".", "",
+		" ", "", "\t", "", ":", "").
 		Replace(strings.ToLower(foldLookalikes(name)))
 	switch norm {
 	case "jsessionid", "phpsessid", "sessionid", "sid",
-		"sessid", "connectsid", "aspnetsessionid",
-		"cfid", "cftoken", "laravelsession":
+		"sessid", "session", "connectsid", "aspnetsessionid",
+		"cfid", "cftoken", "laravelsession",
+		// Framework session carriers (wave31-BZ):
+		// CodeIgniter ci_session, Rack rack.session,
+		// Koa koa:sess, Sails sails.sid, CakePHP CAKEPHP.
+		"cisession", "racksession", "koasess", "sailssid",
+		"cakephp", "sessionkey":
 		return true
 	}
-	return false
+	// Classic ASP appends a random suffix to the name:
+	// ASPSESSIONIDQQQQ... is the session cookie/parameter.
+	return strings.HasPrefix(norm, "aspsessionid")
 }
 
 // hostOf canonicalises the host for pairing: lower case,
@@ -597,7 +682,7 @@ func isLoopbackHost(host string) bool {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.TrimRight(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -648,7 +733,7 @@ func canonicalHostname(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
-	host = strings.TrimSuffix(strings.ToLower(foldLookalikes(host)), ".")
+	host = strings.TrimRight(strings.ToLower(foldLookalikes(host)), ".")
 	if isLoopbackHost(host) {
 		return "localhost"
 	}
@@ -673,6 +758,16 @@ func canonicalHostname(host string) string {
 // percent-decoded authority so a browser-resolved
 // percent-encoded host still parses (wave 43).
 func parseURLLoose(rawURL string) (*url.URL, error) {
+	// Browsers resolve backslashes as separators in the
+	// scheme/authority/path part of special URLs, so
+	// https://host\login is https://host/login (wave5-K).
+	if strings.Contains(rawURL, "://") {
+		head, tail := rawURL, ""
+		if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
+			head, tail = rawURL[:i], rawURL[i:]
+		}
+		rawURL = strings.ReplaceAll(head, "\\", "/") + tail
+	}
 	parsed, err := url.Parse(rawURL)
 	if err == nil {
 		return parsed, nil

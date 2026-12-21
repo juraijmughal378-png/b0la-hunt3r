@@ -109,6 +109,14 @@ func isIDShapedDepth(segment string, depth int) bool {
 	if segment == "" || depth > 3 || isDottedVersion(segment) {
 		return false
 	}
+	// A fullwidth/confusable spelling of an ID shape
+	// (１２３-４５-６７８９, ｓｋ-…) is judged as the
+	// ASCII shape it imitates; the display keeps the
+	// original only when the folded form is a route word.
+	if folded := foldString(segment); folded != segment &&
+		isIDShapedDepth(folded, depth+1) {
+		return true
+	}
 	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
 		objectIDRe.MatchString(segment) ||
@@ -335,6 +343,40 @@ func isSuccess(status int) bool {
 	return status >= 200 && status < 300
 }
 
+// foldLookalike folds fullwidth ASCII and Cyrillic/Greek
+// letters that render as Latin ones to the Latin letter
+// they imitate, so a fullwidth or confusable spelling of
+// a method or identity cannot split aggregation or
+// fabricate drift. Only letters that imitate ASCII fold.
+func foldLookalike(r rune) rune {
+	if r >= '！' && r <= '～' {
+		return r - 0xFEE0
+	}
+	if folded, ok := lookalikes[r]; ok {
+		return folded
+	}
+	return r
+}
+
+// foldString folds every lookalike/fullwidth rune in s
+// to the ASCII it imitates, for shape judgement only.
+func foldString(s string) string {
+	return strings.Map(foldLookalike, s)
+}
+
+var lookalikes = map[rune]rune{
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
+	'с': 'c', 'х': 'x', 'у': 'y', 'к': 'k', 'і': 'i',
+	'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I',
+	'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'α': 'a', 'ε': 'e',
+	'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'χ': 'x', 'ω': 'w',
+}
+
 // normalizeMethod canonicalises a recorded method so
 // padded or control/format-split spellings (" get ",
 // "GE\nT", "G\u200bET") aggregate with — and match the
@@ -352,7 +394,7 @@ func normalizeMethod(method string) string {
 			unicode.Is(unicode.Cf, r) {
 			continue
 		}
-		b.WriteRune(r)
+		b.WriteRune(foldLookalike(r))
 	}
 	return strings.ToUpper(b.String())
 }
@@ -367,10 +409,13 @@ func normalizeLabel(label string) string {
 		if unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
 			return -1
 		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if unicode.IsControl(r) || unicode.IsSpace(r) ||
+			r == ',' || r == '|' {
+			// Separators fold too: one label must not
+			// render as two identities in a joined list.
 			return ' '
 		}
-		return r
+		return foldLookalike(r)
 	}, label)
 	return strings.Join(strings.Fields(cleaned), " ")
 }
@@ -386,6 +431,7 @@ var secretPrefixes = []string{
 }
 
 func hasSecretPrefix(s string) bool {
+	s = foldString(s)
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
 		if strings.HasPrefix(lowered, prefix) {
@@ -415,12 +461,66 @@ func capRunes(s string, cap int) string {
 	return string([]rune(s)[:cap]) + "…"
 }
 
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string: a
+// secret glued to a label, method or parameter name
+// ("alice sk-live-…", "alice-sk-live-…") is still the
+// secret. Fields are judged token-shaped individually,
+// and the known credential prefixes count as substrings.
+func containsSecretShape(s string) bool {
+	s = foldString(s)
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	// AKIA/ASIA/AIza key IDs glued after other text: the
+	// prefix plus a key-length alphanumeric run.
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isAlnumByte(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\|,;`, r)
+	}) {
+		if hasSecretPrefix(field) || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
 // displayMethod renders a normalised method for output:
 // a secret-shaped or over-long method is bounded, never
-// echoed whole. Aggregation uses the full form.
+// echoed whole. Aggregation uses the full form. A
+// recorded "method" carrying a credential ("Bearer …",
+// "Basic …", an email) is not a method: real methods are
+// short letter/hyphen tokens (VERSION-CONTROL is the
+// long end), so anything else redacts.
 func displayMethod(method string) string {
-	if hasSecretPrefix(method) {
+	if containsSecretShape(method) ||
+		models.IsTokenPathSegment(method) ||
+		utf8.RuneCountInString(method) > 16 {
 		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
 	}
 	return capRunes(method, 32)
 }
@@ -429,7 +529,8 @@ func displayMethod(method string) string {
 // token/email/secret-shaped label is redacted and the
 // length is bounded. Aggregation uses the full key.
 func displayLabel(key string) string {
-	if strings.Contains(key, "@") || hasSecretPrefix(key) ||
+	if strings.ContainsAny(key, "@<>\"'`") ||
+		containsSecretShape(key) ||
 		models.IsTokenPathSegment(key) {
 		return "{redacted}"
 	}
@@ -454,7 +555,23 @@ func canonicalSegments(rawURL string) (segments []string, ok bool) {
 		return nil, false
 	}
 	if parsed.Opaque != "" {
-		return nil, true
+		// An opaque URL (mailto:, data:, urn:, javascript:)
+		// is not an HTTP route: it must match no declared
+		// operation, not collapse to "/" and exercise a
+		// declared root. A special scheme spelled without
+		// slashes (https:host/path) is the authority form
+		// a browser reads, so re-parse it as one.
+		switch strings.ToLower(parsed.Scheme) {
+		case "http", "https", "ws", "wss":
+			reparsed, err := url.Parse(
+				strings.ToLower(parsed.Scheme) + "://" + parsed.Opaque)
+			if err != nil {
+				return nil, false
+			}
+			parsed = reparsed
+		default:
+			return nil, false
+		}
 	}
 	out := []string{}
 	for _, raw := range strings.Split(parsed.EscapedPath(), "/") {
@@ -499,6 +616,18 @@ func canonicalPath(segments []string) string {
 	return "/" + strings.Join(escaped, "/")
 }
 
+// credentialNames are colon-pair names whose value half
+// is a credential, not route structure.
+var credentialNames = map[string]bool{
+	"user": true, "username": true, "root": true,
+	"login": true, "password": true, "passwd": true,
+	"pwd": true, "pass": true, "secret": true,
+	"token": true, "auth": true, "apikey": true,
+	"api-key": true, "credential": true,
+	"credentials": true, "session": true, "sid": true,
+	"bearer": true, "basic": true, "authorization": true,
+}
+
 // displaySegment renders one segment for a template:
 // ID-shaped folds to {id}; token/secret-shaped,
 // parameter-bearing, whitespace/control/format-bearing,
@@ -537,6 +666,13 @@ func displaySegment(seg string) (display string, hasID, exact bool) {
 	if models.IsTokenPathSegment(seg) {
 		return "{redacted}", false, false
 	}
+	// user:password spellings: the value half is a
+	// credential however short. Plain word pairs
+	// (en:us, admin:panel) stay route structure.
+	if name, value, ok := strings.Cut(seg, ":"); ok &&
+		value != "" && credentialNames[strings.ToLower(foldString(name))] {
+		return "{redacted}", false, false
+	}
 	if isIDShaped(seg) {
 		return "{id}", true, false
 	}
@@ -546,8 +682,12 @@ func displaySegment(seg string) (display string, hasID, exact bool) {
 	if len(seg) > 64 {
 		return "{redacted}", false, true
 	}
-	if strings.ContainsAny(seg, "=;@") {
-		return "{redacted}", false, false
+	if strings.ContainsAny(seg, "=;@<>\"'`?#%") {
+		// Markup/quote/query/fragment/escape punctuation
+		// is not route structure a report can print
+		// safely; exact keeps distinct such routes from
+		// merging under the one display form.
+		return "{redacted}", false, true
 	}
 	return seg, false, false
 }
@@ -598,7 +738,9 @@ func isParamSegment(seg string) bool {
 	}
 	inner := seg[1 : len(seg)-1]
 	return !strings.ContainsAny(inner, " \t\r\n@=;{}") &&
-		utf8.ValidString(inner)
+		utf8.ValidString(inner) &&
+		!containsSecretShape(inner) &&
+		!models.IsTokenPathSegment(inner)
 }
 
 // pathTemplate renders a URL path with ID-shaped segments
@@ -650,6 +792,8 @@ func cleanDetailField(s string, cap int) string {
 			b.WriteString("�")
 		case r == '\\':
 			b.WriteString(`\\`)
+		case r == '<' || r == '>' || r == '&':
+			fmt.Fprintf(&b, `\u%04x`, r)
 		case r == '\n':
 			b.WriteString(`\n`)
 		case r == '\r':

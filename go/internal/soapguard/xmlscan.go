@@ -71,6 +71,17 @@ func nextTag(body string, start int) (tag, bool) {
 			}
 			i += end
 		default:
+			// A '<' that cannot start an element name
+			// (quoted text, a stray comparison, a doubled
+			// '<<') is text, not a tag: skip it and keep
+			// scanning, so one stray byte cannot blind the
+			// inventory to the envelope after it. A named
+			// but unterminated tag still ends the scan —
+			// the rest of the body is inside that tag.
+			if !startsTagName(rest) {
+				i++
+				continue
+			}
 			t, ok := parseTag(body, i)
 			if !ok {
 				return tag{}, false
@@ -79,6 +90,24 @@ func nextTag(body string, start int) (tag, bool) {
 		}
 	}
 	return tag{}, false
+}
+
+// startsTagName reports whether rest (beginning at '<')
+// can start an element tag: '<' or '</' followed by a
+// name-start byte (letter, '_' or a UTF-8 lead byte —
+// XML names are unicode and cannot start with a digit,
+// '-' or '.').
+func startsTagName(rest string) bool {
+	i := 1
+	if i < len(rest) && rest[i] == '/' {
+		i++
+	}
+	if i >= len(rest) {
+		return false
+	}
+	c := rest[i]
+	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+		c == '_' || c >= 0x80
 }
 
 // declarationEnd returns the index just past the '>'
@@ -191,92 +220,281 @@ type envelopeScan struct {
 }
 
 // soapNamespace reports whether raw attribute text
-// declares a SOAP envelope namespace.
+// declares a SOAP envelope namespace. Only an xmlns
+// declaration value counts: the URI quoted in an
+// unrelated attribute is data, not a namespace binding,
+// and must not turn a business Envelope into SOAP
+// surface (or a fake Security into WS-Security).
 func soapNamespace(attrs string) bool {
-	return strings.Contains(attrs, "schemas.xmlsoap.org/soap/envelope") ||
-		strings.Contains(attrs, "www.w3.org/2003/05/soap-envelope")
+	return namespaceDeclares(attrs, "schemas.xmlsoap.org/soap/envelope", true) ||
+		namespaceDeclares(attrs, "www.w3.org/2003/05/soap-envelope", true)
+}
+
+// namespaceDeclares reports whether attrs carries an
+// xmlns (or xmlns:prefix) declaration whose value
+// contains marker. With boundary set, the character
+// after the marker must not extend the URI's last
+// segment, so .../soap/envelopeXYZ is not the SOAP
+// envelope namespace while .../soap/envelope/ is.
+func namespaceDeclares(attrs, marker string, boundary bool) bool {
+	for _, attr := range parseAttrs(attrs) {
+		if attr.name != "xmlns" && !strings.HasPrefix(attr.name, "xmlns:") {
+			continue
+		}
+		if namespaceValueMatches(attr.value, marker, boundary) {
+			return true
+		}
+	}
+	return false
+}
+
+func namespaceValueMatches(value, marker string, boundary bool) bool {
+	i := strings.Index(value, marker)
+	if i < 0 {
+		return false
+	}
+	if boundary {
+		rest := value[i+len(marker):]
+		if rest != "" && rest[0] != '/' && rest[0] != '#' &&
+			rest[0] != '&' && rest[0] != '?' {
+			return false
+		}
+	}
+	return true
+}
+
+// elementPrefix returns a qualified name's prefix, or ""
+// for an unprefixed (default-namespace) name.
+func elementPrefix(name string) string {
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		return name[:i]
+	}
+	return ""
+}
+
+// namespaceBound reports whether prefix is bound to a
+// namespace containing marker, judged on the binding for
+// that exact prefix (xmlns for the default namespace) —
+// a declaration for some other prefix binds nothing for
+// this element, so <x:Security> beside an unused
+// xmlns:sec="...wssecurity..." is not WS-Security and
+// <e:Envelope> beside xmlns:other="...soap/envelope" is
+// not SOAP. Scopes are innermost first and the first
+// declaration of the prefix decides: an inner rebinding
+// to a foreign URI shadows an ancestor's real binding,
+// exactly as XML namespace scoping does.
+func namespaceBound(scopes []string, prefix, marker string, boundary bool) bool {
+	want := "xmlns"
+	if prefix != "" {
+		want = "xmlns:" + prefix
+	}
+	for _, scope := range scopes {
+		for _, attr := range parseAttrs(scope) {
+			if attr.name == want {
+				return namespaceValueMatches(attr.value, marker, boundary)
+			}
+		}
+	}
+	return false
+}
+
+// soapNamespaceBound reports whether an element's own
+// prefix (or the default namespace) is bound to a SOAP
+// envelope namespace on the element itself.
+func soapNamespaceBound(t tag) bool {
+	prefix := elementPrefix(t.name)
+	return namespaceBound([]string{t.attrs}, prefix,
+		"schemas.xmlsoap.org/soap/envelope", true) ||
+		namespaceBound([]string{t.attrs}, prefix,
+			"www.w3.org/2003/05/soap-envelope", true)
+}
+
+type attribute struct{ name, value string }
+
+// parseAttrs tokenises raw attribute text into name/value
+// pairs, honouring quoted values so a value containing
+// spaces or '=' stays one value. Valueless attributes
+// render with an empty value. Transient only: values are
+// judged for namespace shape and never retained.
+func parseAttrs(attrs string) []attribute {
+	var out []attribute
+	i := 0
+	for i < len(attrs) {
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t' ||
+			attrs[i] == '\r' || attrs[i] == '\n' || attrs[i] == '/') {
+			i++
+		}
+		start := i
+		for i < len(attrs) && attrs[i] != '=' && attrs[i] != ' ' &&
+			attrs[i] != '\t' && attrs[i] != '\r' && attrs[i] != '\n' &&
+			attrs[i] != '/' {
+			i++
+		}
+		if i == start {
+			break
+		}
+		name := attrs[start:i]
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+			i++
+		}
+		value := ""
+		if i < len(attrs) && attrs[i] == '=' {
+			i++
+			for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+				i++
+			}
+			if i < len(attrs) && (attrs[i] == '"' || attrs[i] == '\'') {
+				quote := attrs[i]
+				i++
+				start = i
+				for i < len(attrs) && attrs[i] != quote {
+					i++
+				}
+				value = attrs[start:i]
+				if i < len(attrs) {
+					i++
+				}
+			} else {
+				start = i
+				for i < len(attrs) && attrs[i] != ' ' && attrs[i] != '\t' &&
+					attrs[i] != '/' {
+					i++
+				}
+				value = attrs[start:i]
+			}
+		}
+		out = append(out, attribute{name, value})
+	}
+	return out
 }
 
 // scanEnvelope scans one body for a SOAP envelope, its
-// header Security element and its body operation.
+// header Security element and its body operation. The
+// walk is structural: Header and Body are envelope
+// children in either order (a Header after the Body still
+// carries WS-Security), a Security or Header nested in
+// the Body is payload, and mismatched/unclosed inner
+// elements cannot swallow the rest of the envelope — a
+// closing tag pops through any unclosed elements above
+// the element it closes. An envelope that yields neither
+// an operation nor Security (an empty or self-closing
+// example quoted ahead of the real one) does not end the
+// scan: a later envelope in the same body is still judged,
+// while a sibling Body after a self-closing envelope is
+// not that envelope's operation.
 func scanEnvelope(body string) envelopeScan {
 	body = capped(body)
 	var out envelopeScan
-	envelopeAttrs := ""
 	pos := 0
-	// Find the Envelope element. A prefixed *:Envelope
-	// counts; an unprefixed Envelope counts only with a
-	// SOAP namespace declared on it, so an HTML or
-	// business <Envelope> element is not SOAP surface.
 	for {
-		t, ok := nextTag(body, pos)
-		if !ok {
+		// Find the next Envelope element. A conventional
+		// SOAP prefix counts on its own; any other name
+		// (custom prefix or unprefixed) counts only when
+		// its prefix/default namespace is bound to a SOAP
+		// namespace on the element, so a business
+		// Envelope, or one beside an unused SOAP
+		// declaration for another prefix, is not surface.
+		var envelope tag
+		found := false
+		for {
+			t, ok := nextTag(body, pos)
+			if !ok {
+				return out
+			}
+			pos = t.end
+			if t.closing || t.local != "Envelope" {
+				continue
+			}
+			if soapNamespaceBound(t) || conventionalSOAPPrefix(t.name) {
+				envelope, found = t, true
+				out.envelope = true
+				break
+			}
+		}
+		if !found {
 			return out
 		}
-		pos = t.end
-		if t.closing || t.local != "Envelope" {
+		if envelope.selfClosing {
 			continue
 		}
-		if soapNamespace(t.attrs) || conventionalSOAPPrefix(t.name) {
-			// A foreign-prefixed Envelope with no SOAP
-			// namespace is a business document, not SOAP.
-			out.envelope = true
-			envelopeAttrs = t.attrs
-			break
-		}
-	}
-	// Walk the envelope's children: Header (looking for a
-	// Security element inside it) then Body (its first
-	// child element is the operation). A Security element
-	// inside Body is payload, not WS-Security, and never
-	// counts.
-	inHeader := 0
-	headerAttrs := ""
-	for {
-		t, ok := nextTag(body, pos)
-		if !ok {
-			return out
-		}
-		pos = t.end
-		if inHeader > 0 {
+		// Walk this envelope's children.
+		var headerStack []tag // open elements inside Header, Header first
+		var bodyStack []tag   // open elements inside Body, Body first
+		closed := false
+		bodyChildSeen := false
+		for !closed {
+			t, ok := nextTag(body, pos)
+			if !ok {
+				return out
+			}
+			pos = t.end
 			switch {
+			case len(headerStack) > 0:
+				if t.closing {
+					headerStack = popThrough(headerStack, t.name)
+					continue
+				}
+				// Scopes innermost first: the element,
+				// its header ancestors, the envelope.
+				scopes := []string{t.attrs}
+				for i := len(headerStack) - 1; i >= 0; i-- {
+					scopes = append(scopes, headerStack[i].attrs)
+				}
+				scopes = append(scopes, envelope.attrs)
+				if isWSSecurity(t, scopes) {
+					out.hasSecurity = true
+				}
+				if !t.selfClosing {
+					headerStack = append(headerStack, t)
+				}
+			case len(bodyStack) > 0:
+				if t.closing {
+					bodyStack = popThrough(bodyStack, t.name)
+					continue
+				}
+				if len(bodyStack) == 1 && !bodyChildSeen {
+					// First element child of Body; a name
+					// that is not recordable does not let a
+					// later sibling pose as the operation.
+					bodyChildSeen = true
+					out.operation = cleanOperation(t.local)
+				}
+				if !t.selfClosing {
+					bodyStack = append(bodyStack, t)
+				}
 			case t.closing:
-				inHeader--
-			case !t.selfClosing:
-				if isWSSecurity(t, envelopeAttrs+headerAttrs) {
-					out.hasSecurity = true
+				if t.local == "Envelope" {
+					closed = true
 				}
-				inHeader++
-			default:
-				if isWSSecurity(t, envelopeAttrs+headerAttrs) {
-					out.hasSecurity = true
+				// A stray closing tag is ignored.
+			case t.local == "Header":
+				if !t.selfClosing {
+					headerStack = []tag{t}
+				}
+			case t.local == "Body":
+				if !t.selfClosing {
+					bodyStack = []tag{t}
 				}
 			}
-			continue
 		}
-		if t.closing {
-			if t.local == "Envelope" {
-				return out
-			}
-			continue
-		}
-		switch t.local {
-		case "Header":
-			headerAttrs = t.attrs
-			if !t.selfClosing {
-				inHeader = 1
-			}
-		case "Body":
-			if t.selfClosing {
-				return out
-			}
-			op, ok := nextTag(body, pos)
-			if ok && !op.closing {
-				out.operation = cleanOperation(op.local)
-			}
+		if out.operation != "" || out.hasSecurity {
 			return out
 		}
+		// Empty envelope: keep looking for a later one.
 	}
+}
+
+// popThrough pops a stack of open elements through the
+// element a closing tag names, discarding any unclosed
+// elements above it. A closing tag naming nothing on the
+// stack leaves it unchanged.
+func popThrough(stack []tag, name string) []tag {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].name == name {
+			return stack[:i]
+		}
+	}
+	return stack
 }
 
 // conventionalSOAPPrefix reports whether a qualified
@@ -295,18 +513,22 @@ func conventionalSOAPPrefix(name string) bool {
 }
 
 // isWSSecurity reports whether a header element is a
-// WS-Security Security element: the wsse prefix, or a
-// WS-Security namespace declared on the element or an
-// ancestor. A foreign Security element is payload.
-func isWSSecurity(t tag, ancestorAttrs string) bool {
+// WS-Security Security element: the conventional wsse
+// prefix, or the element's own prefix (or the default
+// namespace) bound to a WS-Security namespace on the
+// element or an ancestor, innermost binding winning. A
+// foreign Security element — including one beside an
+// unused wssecurity declaration for another prefix, or
+// under a prefix rebound to a foreign URI — is payload,
+// and must not suppress the no-WS-Security verdict.
+func isWSSecurity(t tag, scopes []string) bool {
 	if t.local != "Security" {
 		return false
 	}
-	if i := strings.IndexByte(t.name, ':'); i >= 0 &&
-		strings.EqualFold(t.name[:i], "wsse") {
+	if prefix := elementPrefix(t.name); strings.EqualFold(prefix, "wsse") {
 		return true
 	}
-	return strings.Contains(t.attrs+ancestorAttrs, "wssecurity")
+	return namespaceBound(scopes, elementPrefix(t.name), "wssecurity", false)
 }
 
 // cleanOperation validates an element local name as a
@@ -331,66 +553,79 @@ func cleanOperation(name string) string {
 }
 
 // wsdlShaped reports whether a body is a WSDL document:
-// a definitions element plus WSDL vocabulary (a types,
-// message, portType, binding or service element, or the
-// WSDL namespace on the definitions element).
+// a definitions element carrying either its prefix (or
+// the default namespace) bound to the WSDL namespace, or
+// WSDL vocabulary (a types, message, portType, binding
+// or service element) inside the definitions element.
+// Vocabulary outside or before definitions is some other
+// document that happens to use those common element
+// names, and a WSDL declaration for an unused prefix
+// binds nothing.
 func wsdlShaped(body string) bool {
 	body = capped(body)
-	definitions := false
-	vocabulary := false
+	var stack []tag // open definitions elements
 	pos := 0
+	for {
+		t, ok := nextTag(body, pos)
+		if !ok {
+			return false
+		}
+		pos = t.end
+		if t.closing {
+			stack = popThrough(stack, t.name)
+			continue
+		}
+		switch t.local {
+		case "definitions":
+			if namespaceBound([]string{t.attrs}, elementPrefix(t.name),
+				"schemas.xmlsoap.org/wsdl", true) {
+				return true
+			}
+			if !t.selfClosing {
+				stack = append(stack, t)
+			}
+		case "types", "message", "portType", "binding", "service":
+			if len(stack) > 0 {
+				return true
+			}
+		}
+	}
+}
+
+// faultCategories categorises the detail shapes in a
+// SOAP Fault's faultstring (SOAP 1.1) or Reason/Text
+// (SOAP 1.2). It returns category names only —
+// "exception", "sql", "stack", "path" — unioned across
+// every faultstring/Text in every Fault in the body: a
+// generic first fault (or a first faultstring carrying
+// only one category) must not hide the detail a later
+// one carries. Nil when there is no Fault or its text
+// carries no such shape. The fault text is read
+// transiently and never retained; entities are not
+// expanded beyond character references in the text.
+func faultCategories(body string) []string {
+	body = capped(body)
+	pos := 0
+	faultDepth := 0
+	found := map[string]bool{}
 	for {
 		t, ok := nextTag(body, pos)
 		if !ok {
 			break
 		}
 		pos = t.end
-		if t.closing {
-			continue
-		}
-		switch t.local {
-		case "definitions":
-			definitions = true
-			if strings.Contains(t.attrs, "schemas.xmlsoap.org/wsdl") {
-				vocabulary = true
-			}
-		case "types", "message", "portType", "binding", "service":
-			vocabulary = true
-		}
-		if definitions && vocabulary {
-			return true
-		}
-	}
-	return false
-}
-
-// faultCategories categorises the detail shapes in a
-// SOAP Fault's faultstring (SOAP 1.1) or Reason/Text
-// (SOAP 1.2). It returns category names only —
-// "exception", "sql", "stack", "path" — and nil when
-// there is no Fault or its text carries no such shape.
-// The fault text is read transiently and never retained;
-// entities are not expanded.
-func faultCategories(body string) []string {
-	body = capped(body)
-	pos := 0
-	inFault := false
-	for {
-		t, ok := nextTag(body, pos)
-		if !ok {
-			return nil
-		}
-		pos = t.end
-		if !inFault {
-			if !t.closing && t.local == "Fault" && !t.selfClosing {
-				inFault = true
+		if t.local == "Fault" {
+			switch {
+			case t.closing:
+				if faultDepth > 0 {
+					faultDepth--
+				}
+			case !t.selfClosing:
+				faultDepth++
 			}
 			continue
 		}
-		if t.closing && t.local == "Fault" {
-			return nil
-		}
-		if t.closing || t.selfClosing {
+		if faultDepth == 0 || t.closing || t.selfClosing {
 			continue
 		}
 		if t.local != "faultstring" && t.local != "Text" {
@@ -399,14 +634,17 @@ func faultCategories(body string) []string {
 		// Element text up to the next '<', or a CDATA
 		// section's content. Entities are decoded before
 		// categorising; the text is never retained.
-		text := faultText(body, pos, t.local)
-		if cats := categoriseFaultText(text); len(cats) > 0 {
-			return cats
+		for _, cat := range categoriseFaultText(faultText(body, pos, t.local)) {
+			found[cat] = true
 		}
-		// Generic fault text: keep scanning — a second
-		// faultstring/Text (another language) may carry
-		// the detail.
 	}
+	var cats []string
+	for _, cat := range []string{"exception", "sql", "stack", "path"} {
+		if found[cat] {
+			cats = append(cats, cat)
+		}
+	}
+	return cats
 }
 
 // faultText gathers the text of a faultstring/Text element
@@ -471,7 +709,8 @@ func categoriseFaultText(text string) []string {
 		cats = append(cats, "stack")
 	}
 	if containsAny(lower, "/home/", "/var/", "/etc/", "/usr/",
-		"/opt/", "c:\\", "\\users\\", "file path") {
+		"/opt/", "/srv/", "/root/", "\\users\\", "file path") ||
+		windowsDrivePath(lower) {
 		cats = append(cats, "path")
 	}
 	return cats
@@ -480,6 +719,22 @@ func categoriseFaultText(text string) []string {
 func containsAny(s string, markers ...string) bool {
 	for _, marker := range markers {
 		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsDrivePath reports whether lower-cased fault
+// text carries a Windows drive path (any drive letter,
+// not just C:): a letter, a colon and a backslash, not
+// preceded by another letter (so "abc:\x" in prose is
+// not a drive).
+func windowsDrivePath(lower string) bool {
+	for i := 0; i+2 < len(lower); i++ {
+		if lower[i] >= 'a' && lower[i] <= 'z' &&
+			lower[i+1] == ':' && lower[i+2] == '\\' &&
+			(i == 0 || lower[i-1] < 'a' || lower[i-1] > 'z') {
 			return true
 		}
 	}

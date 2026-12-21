@@ -41,8 +41,10 @@ func TestHardeningEmptyAndMalformedSpecs(t *testing.T) {
 		}
 	}
 	// Non-map operation details and non-method keys are
-	// skipped; uppercase method keys are not operations
-	// (OpenAPI operation keys are lowercase).
+	// skipped; uppercase method keys are operations,
+	// matching coverage.SpecOperations (wave10: an
+	// operation coverage inventories must not vanish from
+	// the security inventory over capitalisation).
 	inv := SpecSecurityInventory(hardeningSpec(map[string]any{
 		"/x": map[string]any{
 			"get":        "not-a-map",
@@ -52,8 +54,9 @@ func TestHardeningEmptyAndMalformedSpecs(t *testing.T) {
 			"post":       map[string]any{},
 		},
 	}))
-	if len(inv) != 1 || inv[0].Method != "POST" || inv[0].State != "undeclared" {
-		t.Fatalf("inventory = %+v, want one POST undeclared", inv)
+	if len(inv) != 2 || inv[0].Method != "GET" || inv[1].Method != "POST" ||
+		inv[0].State != "undeclared" || inv[1].State != "undeclared" {
+		t.Fatalf("inventory = %+v, want GET+POST undeclared", inv)
 	}
 }
 

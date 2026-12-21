@@ -127,6 +127,13 @@ func (cfg Config) Validate() error {
 		if strings.TrimSpace(p) == "" {
 			return errors.New("deny pattern must not be empty")
 		}
+		// A pattern of invisible format characters only
+		// folds to the empty string in denyMatch, and an
+		// empty pattern matches every body — the same
+		// footgun as a literally empty pattern.
+		if foldInvisible(strings.TrimSpace(p)) == "" {
+			return errors.New("deny pattern must not be only invisible format characters")
+		}
 	}
 	return nil
 }
@@ -227,10 +234,46 @@ func Flag(owner, cross Response) Result {
 	return f.Flag(owner, cross)
 }
 
+// foldInvisible drops zero-width/format characters
+// (wave 25 BN): every Unicode format character (Cf —
+// zero-width space/joiners, bidi controls, soft hyphen,
+// BOM, tag characters), variation selectors, the
+// combining grapheme joiner and Khmer/Mongolian
+// inherent marks. These render as nothing, so without
+// folding an enforcement page reading "log<ZWSP>in"
+// visually says "login" yet evades the detector's
+// substring match and can score "Bypassed!" on
+// similarity alone. Visible differences are untouched:
+// whitespace stays literal (the double-space rule is
+// pinned) and combining accents stay, so an accented
+// lookalike still does not match "login". Thresholds and the
+// frozen pattern list are unchanged; only invisible
+// splitting of a pattern word is neutralised, on both
+// the body and the pattern side.
+func foldInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case unicode.Is(unicode.Cf, r):
+			return -1
+		case r == '\u034f':
+			return -1
+		case r >= '\u17b4' && r <= '\u17b5':
+			return -1
+		case r >= '\u180b' && r <= '\u180d' || r == '\u180f':
+			return -1
+		case r >= '\ufe00' && r <= '\ufe0f':
+			return -1
+		case r >= '\U000e0000' && r <= '\U000e01ef':
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func (f Flagger) denyMatch(body string) bool {
-	lower := strings.ToLower(body)
+	lower := foldInvisible(strings.ToLower(body))
 	for _, p := range f.cfg.DenyPatterns {
-		if strings.Contains(lower, strings.ToLower(p)) {
+		if strings.Contains(lower, foldInvisible(strings.ToLower(p))) {
 			return true
 		}
 	}

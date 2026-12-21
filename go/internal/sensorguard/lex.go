@@ -2,7 +2,9 @@ package sensorguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -12,7 +14,8 @@ import (
 // This file is the hardening-wave JS surface shared in
 // shape with the other JS guards: only executable code is
 // scanned (script elements with a JS type and no src, plus
-// inline event-handler attributes; a body that is not HTML
+// inline event-handler attributes, javascript: URLs and
+// iframe srcdoc documents; a body that is not HTML
 // is one script), comments are blanked, string/template
 // literals become placeholders with decoded values in a
 // table, regex literals are skipped, unicode whitespace is
@@ -33,7 +36,9 @@ var (
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
+func extractJS(body string) []string { return extractJSAt(body, 0) }
+
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -123,9 +128,31 @@ func extractJS(body string) []string {
 			// on a closing tag are dropped by the
 			// parser. This includes a script
 			// element's own onload/onerror.
-			for attr, value := range attrs {
+			// javascript: URLs on activating elements
+			// and an iframe srcdoc document likewise
+			// execute; the same attributes on other
+			// elements are inert data. Sorted so
+			// snippet order is deterministic.
+			names := make([]string, 0, len(attrs))
+			for attr := range attrs {
+				names = append(names, attr)
+			}
+			sort.Strings(names)
+			for _, attr := range names {
+				value := attrs[attr]
 				if isEventHandlerAttr(attr) {
 					out = append(out, value)
+				}
+				if executableURLAttr(name, attr) {
+					if code, ok := javascriptURL(value); ok {
+						out = append(out, code)
+					}
+				}
+				if name == "iframe" && attr == "srcdoc" && depth < 3 &&
+					strings.HasPrefix(strings.TrimSpace(value), "<") {
+					// Markup only: plain srcdoc text
+					// is a text node, not a script.
+					out = append(out, extractJSAt(value, depth+1)...)
 				}
 			}
 		}
@@ -183,48 +210,138 @@ func isInertContent(name string) bool {
 
 // skipInertContent returns the index just past the
 // matching close tag for inert content starting at i
-// (template nesting counted; plaintext runs to EOF).
+// (template nesting counted, and raw-text/script
+// elements nested in a template skipped whole so a
+// close tag quoted in their text cannot end the
+// template early; plaintext runs to EOF).
 func skipInertContent(body, lower string, i int, name string) int {
 	if name == "plaintext" {
 		return len(body)
 	}
-	depth := 1
-	for i < len(body) {
-		close := strings.Index(lower[i:], "</"+name)
+	if name != "template" {
+		close := elementClose(lower, i, name)
 		if close < 0 {
 			return len(body)
-		}
-		close += i
-		after := close + 2 + len(name)
-		if after < len(lower) &&
-			!strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
-			i = after // e.g. </textareax> is not a close
-			continue
-		}
-		if name == "template" {
-			// A nested <template> before this close
-			// deepens; its close is consumed first.
-			if open := strings.Index(lower[i:], "<template"); open >= 0 && i+open < close {
-				oa := i + open + len("<template")
-				if oa >= len(lower) ||
-					strings.ContainsRune(" \t\n\f\r/>", rune(lower[oa])) {
-					depth++
-					i = oa
-					continue
-				}
-			}
 		}
 		gt := strings.IndexByte(body[close:], '>')
 		if gt < 0 {
 			return len(body)
 		}
-		i = close + gt + 1
-		depth--
-		if depth == 0 {
-			return i
+		return close + gt + 1
+	}
+	depth := 1
+	for i < len(body) {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			return len(body)
+		}
+		i += j
+		k := i + 1
+		closing := false
+		if k < len(body) && body[k] == '/' {
+			closing = true
+			k++
+		}
+		start := k
+		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+			k++
+		}
+		if start == k {
+			i++
+			continue
+		}
+		tag := lower[start:k]
+		end := k
+		var quote byte
+		for end < len(body) {
+			c := body[end]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				}
+			} else if c == '"' || c == '\'' {
+				quote = c
+			} else if c == '>' {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			return len(body)
+		}
+		i = end + 1
+		switch {
+		case tag == "template" && !closing:
+			depth++
+		case tag == "template" && closing:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		case !closing && (isInertContent(tag) || tag == "script"):
+			i = skipInertContent(body, lower, i, tag)
 		}
 	}
-	return i
+	return len(body)
+}
+
+// elementClose finds a real </name close tag at or after
+// from (name followed by whitespace, / or >).
+func elementClose(lower string, from int, name string) int {
+	needle := "</" + name
+	for {
+		i := strings.Index(lower[from:], needle)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		after := i + len(needle)
+		if after >= len(lower) || strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
+			return i
+		}
+		from = after
+	}
+}
+
+// executableURLAttr reports whether attr on element name
+// is a URL a browser activates as script when spelled
+// javascript:. The same attribute elsewhere is inert.
+func executableURLAttr(name, attr string) bool {
+	switch attr {
+	case "href", "xlink:href":
+		return name == "a" || name == "area"
+	case "action":
+		return name == "form"
+	case "formaction":
+		return name == "button" || name == "input"
+	case "src":
+		return name == "iframe" || name == "frame"
+	}
+	return false
+}
+
+// javascriptURL returns the code of a javascript: URL
+// attribute value, percent-decoded as browsers decode it
+// before running. URL parsing strips tab/newline
+// anywhere and leading C0 controls/space; any other
+// scheme is inert here.
+func javascriptURL(value string) (string, bool) {
+	value = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, value)
+	value = strings.TrimLeft(value, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
 }
 
 // isEventHandlerAttr reports whether attr is a real HTML
@@ -252,10 +369,13 @@ var eventHandlerAttrs = map[string]bool{
 	"ondrag": true, "ondragend": true, "ondragenter": true,
 	"ondragleave": true, "ondragover": true,
 	"ondragstart": true, "ondrop": true,
-	"ondurationchange": true, "onemptied": true,
+	"ondevicemotion": true, "ondeviceorientation": true,
+	"ondeviceorientationabsolute": true,
+	"ondurationchange":            true, "onemptied": true,
 	"onended": true, "onenterpictureinpicture": true,
 	"onerror": true, "onfocus": true, "onfocusin": true,
-	"onfocusout": true, "onformdata": true,
+	"onfocusout": true, "onformdata": true, "onfreeze": true,
+	"ongamepadconnected": true, "ongamepaddisconnected": true,
 	"ongotpointercapture": true, "onhashchange": true,
 	"oninput": true, "oninvalid": true, "onkeydown": true,
 	"onkeypress": true, "onkeyup": true,
@@ -266,9 +386,10 @@ var eventHandlerAttrs = map[string]bool{
 	"onmessageerror": true, "onmousedown": true,
 	"onmouseenter": true, "onmouseleave": true,
 	"onmousemove": true, "onmouseout": true,
-	"onmouseover": true, "onmouseup": true,
+	"onmouseover": true, "onmouseup": true, "onmousewheel": true,
 	"onoffline": true, "ononline": true, "onpagehide": true,
-	"onpageshow": true, "onpaste": true, "onpause": true,
+	"onpagereveal": true, "onpageshow": true,
+	"onpageswap": true, "onpaste": true, "onpause": true,
 	"onplay": true, "onplaying": true,
 	"onpointercancel": true, "onpointerdown": true,
 	"onpointerenter": true, "onpointerleave": true,
@@ -278,7 +399,9 @@ var eventHandlerAttrs = map[string]bool{
 	"onprogress": true, "onratechange": true,
 	"onreadystatechange": true, "onrejectionhandled": true,
 	"onreset": true, "onresize": true, "onscroll": true,
-	"onscrollend": true, "onsearch": true,
+	"onscrollend": true, "onscrollsnapchange": true,
+	"onscrollsnapchanging": true, "onsearch": true,
+	"onselectionchange": true, "onselectstart": true,
 	"onsecuritypolicyviolation": true, "onseeked": true,
 	"onseeking": true, "onselect": true, "onshow": true,
 	"onslotchange": true, "onstalled": true,
@@ -289,7 +412,8 @@ var eventHandlerAttrs = map[string]bool{
 	"ontransitioncancel": true, "ontransitionend": true,
 	"ontransitionrun": true, "ontransitionstart": true,
 	"onunhandledrejection": true, "onunload": true,
-	"onvolumechange": true, "onwaiting": true,
+	"onvisibilitychange": true,
+	"onvolumechange":     true, "onwaiting": true,
 	"onwheel": true,
 }
 

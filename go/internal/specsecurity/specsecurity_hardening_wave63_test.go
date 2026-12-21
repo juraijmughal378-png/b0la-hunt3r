@@ -157,9 +157,12 @@ func TestWave63NamesAndPathsRedacted(t *testing.T) {
 }
 
 // Identity is exact: padded/case/encoded lookalikes of a
-// defined scheme are dangling, padded/uppercase method
-// keys are not operations, and padded/uppercase type
+// defined scheme are dangling, and padded/uppercase type
 // values do not earn the canonical description.
+// Padded/uppercase method keys ARE operations since
+// wave10, matching coverage.SpecOperations: scheme
+// identity stays exact, method spelling does not hide an
+// operation from the security inventory.
 func TestWave63LookalikesStayDistinct(t *testing.T) {
 	spec := map[string]any{
 		"paths": map[string]any{"/x": map[string]any{
@@ -175,8 +178,16 @@ func TestWave63LookalikesStayDistinct(t *testing.T) {
 		}},
 	}
 	inv := SpecSecurityInventory(spec)
-	if len(inv) != 1 || inv[0].Method != "POST" {
-		t.Fatalf("inventory = %+v, want one POST", inv)
+	if len(inv) != 4 {
+		t.Fatalf("inventory = %+v, want 3 GET spellings + POST", inv)
+	}
+	for _, op := range inv[:3] {
+		if op.Method != "GET" || op.State != "undeclared" {
+			t.Fatalf("inventory = %+v, want GET spellings undeclared", inv)
+		}
+	}
+	if inv[3].Method != "POST" || inv[3].State != "secured" {
+		t.Fatalf("inventory = %+v, want POST secured last", inv)
 	}
 	want := []string{"BearerAuth", "bearer%41uth", "bearerAuth "}
 	if got := DanglingSchemeReferences(spec); !reflect.DeepEqual(got, want) {

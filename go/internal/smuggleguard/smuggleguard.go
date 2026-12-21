@@ -70,6 +70,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictCLTEBothServed   = "smuggleguard_cl_te_both_served"
 	VerdictCLTEBothRefused  = "smuggleguard_cl_te_both_refused"
@@ -105,7 +110,7 @@ func (e Entry) Detail() string {
 	e.Template = scrubTemplate(e.Template)
 	displayIDs := make([]string, 0, len(e.Identities))
 	for _, id := range e.Identities {
-		if strings.HasPrefix(id, "{redacted}~") {
+		if isGeneratedRedactedLabel(id) {
 			displayIDs = append(displayIDs, id)
 			continue
 		}
@@ -709,13 +714,84 @@ func scrubHeaderLabel(label string) string {
 	return "{redacted}"
 }
 
+// isGeneratedRedactedLabel reports the exact label
+// shape displayLabel generates ({redacted}~ + 8 hex
+// digits). Anything else wearing the prefix is a
+// hand-built value and is scrubbed like any identity
+// (wave15).
+func isGeneratedRedactedLabel(id string) bool {
+	const prefix = "{redacted}~"
+	if !strings.HasPrefix(id, prefix) ||
+		len(id) != len(prefix)+8 {
+		return false
+	}
+	for _, c := range id[len(prefix):] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it before Go parses it: tab/newline
+// characters are stripped, backslashes are path
+// separators for http(s), and a percent-encoded host is
+// decoded (wave15, captchaguard precedent). Without it
+// one origin/route in a browser spelling split into a
+// second entry templated "/".
+func browserURLSpelling(raw string) string {
+	raw = wsStripReplacer.Replace(raw)
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		raw = strings.ReplaceAll(raw, `\`, "/")
+	}
+	return decodePercentHost(raw)
+}
+
+func decodePercentHost(raw string) string {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	decoded := ""
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded += string(rune(n))
+				j += 2
+				continue
+			}
+		}
+		decoded += string(hostport[j])
+	}
+	if decoded == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+}
+
 // canonicalOrigin is the grouping origin of a recorded
 // URL: scheme and host folded, trailing dots trimmed,
 // ports compared numerically with defaults dropped, and
 // loopback spellings unified. It is a grouping key only,
 // never rendered.
 func canonicalOrigin(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	rawURL = browserURLSpelling(strings.TrimSpace(rawURL))
+	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Host == "" {
 		// Malformed recordings group by their raw
 		// authority spelling, hashed so no credential
@@ -776,7 +852,7 @@ func stripControls(s string) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(browserURLSpelling(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}

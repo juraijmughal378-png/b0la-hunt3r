@@ -67,7 +67,8 @@ func memberOf(name string) string {
 
 var registerRe = regexp.MustCompile(
 	`(?:\b` + globalObject + memberOf("navigator") + `|\bnavigator)` +
-		memberOf("serviceWorker") + memberOf("register") + `\s*\(`)
+		memberOf("serviceWorker") + memberOf("register") +
+		`\s*(?:\?\.)?\s*\(`)
 
 // Entry is one aggregated serviceworker signal. Shapes
 // carries "register:same-origin:scope-root" style shapes
@@ -181,12 +182,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 func scan(rawBody string, page *url.URL,
 	add func(verdict string, loud bool, shape string)) {
 	body := normalizeBracketConcat(codeView(rawBody))
+	// Trigger prefilter (2026-12-21 speed): every emit
+	// path ends in a .register( call, including alias
+	// forms rewriteAliases canonicalises, so absence of
+	// "register" in the code view proves no emit.
+	if !strings.Contains(body, "register") {
+		return
+	}
 	shadowed := navigatorShadowed(body)
 	// Alias uses (const sw = navigator.serviceWorker;
 	// sw.register(...)) are rewritten to the canonical
 	// receiver so one path judges every spelling.
 	body = rewriteAliases(body)
+	// Bound total literal/options scanning so many
+	// register-shaped prefixes inside one long string
+	// cannot make the scan quadratic in the body size.
+	scanWork := 0
 	for _, m := range registerRe.FindAllStringIndex(body, -1) {
+		if scanWork > 2<<20 {
+			break
+		}
 		if precededByMember(body, m[0]) {
 			continue
 		}
@@ -194,10 +209,14 @@ func scan(rawBody string, page *url.URL,
 			continue // locally declared navigator is not the platform API
 		}
 		script, end, ok := parseLiteralConcat(body, m[1])
+		if end > m[1] {
+			scanWork += end - m[1]
+		}
 		if !ok || strings.TrimSpace(script) == "" {
 			continue // variable/dynamic argument: never guessed
 		}
 		options, ok := optionsObject(body, end)
+		scanWork += len(options)
 		if !ok {
 			continue // literal glued to a dynamic expression
 		}
@@ -263,7 +282,12 @@ func optionsObject(body string, end int) (string, bool) {
 		return "", true // non-object options: scope unknown
 	}
 	depth := 0
-	for j := i; j < len(body) && j-i <= maxLiteralScan; j++ {
+	// An options object is small in real code; bounding
+	// the scan keeps many unterminated options objects
+	// from making the scan quadratic. A scope beyond
+	// the bound is missed (quiet verdict only).
+	const maxOptionsScan = 8192
+	for j := i; j < len(body) && j-i <= maxOptionsScan; j++ {
 		switch body[j] {
 		case '\'', '"', '`':
 			_, next, ok := parseJSString(body, j)
@@ -282,7 +306,11 @@ func optionsObject(body string, end int) (string, bool) {
 			}
 		}
 	}
-	return body[i:], true
+	limitEnd := i + maxOptionsScan
+	if limitEnd > len(body) {
+		limitEnd = len(body)
+	}
+	return body[i:limitEnd], true
 }
 
 // scopeShape classifies the options object of a register()

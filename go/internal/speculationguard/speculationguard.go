@@ -129,7 +129,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -142,7 +142,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[normalizeIdentity(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -157,7 +157,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "<script") {
+		if !strings.Contains(asciiLower(body), "<script") {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -166,18 +166,43 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
+		// Relative targets resolve against the document
+		// base URL (wave 20BD): a <base href> seen before
+		// the script can retarget a relative prerender
+		// cross-origin or onto plain http. The first base
+		// element with an href freezes it; a base after
+		// the script cannot retarget rules already parsed.
+		base := page
+		baseSeen := false
 		scanTags(body, func(tag htmlTag) {
+			if tag.name == "base" && !baseSeen {
+				if href, ok := tag.attrs["href"]; ok {
+					baseSeen = true
+					if resolved := resolveBase(page, href); resolved != nil {
+						base = resolved
+					}
+				}
+				return
+			}
 			if tag.name != "script" {
 				return
 			}
 			typ, ok := tag.attrs["type"]
 			// Script type string: ASCII whitespace stripped,
 			// ASCII case-insensitive match. NBSP is not stripped.
-			if !ok || !strings.EqualFold(
+			if !ok || !asciiEqualFold(
 				strings.Trim(typ, " \t\n\f\r"), "speculationrules") {
 				return
 			}
-			judgeRules(tag.content, page, func(verdict string, loud bool, shape string) {
+			// A speculation-rules script carrying src or
+			// fetch attributes is not processed as rules.
+			for _, attr := range []string{"src", "async", "nomodule",
+				"defer", "crossorigin", "integrity", "referrerpolicy"} {
+				if _, present := tag.attrs[attr]; present {
+					return
+				}
+			}
+			judgeRules(tag.content, page, base, func(verdict string, loud bool, shape string) {
 				add(ex, template, verdict, loud, shape)
 			})
 		})
@@ -205,12 +230,41 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// normalizeMethod canonicalises a recorded method so
+// padded or control-split spellings (" get ", "GE\nT")
+// aggregate with the plain form instead of splitting
+// entries or injecting Detail lines.
+func normalizeMethod(method string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, method)
+	return strings.ToUpper(strings.TrimSpace(cleaned))
+}
+
+// normalizeIdentity canonicalises an identity label the
+// same way: padding and internal whitespace runs
+// (including line breaks) collapse, so " alice " and
+// "alice" are one identity and no label can forge a
+// report line.
+func normalizeIdentity(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, label)
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
 // judgeRules parses one speculation-rules JSON document
 // the way the HTML Standard does (7.6.1.2): parsing is
 // conservative and per-rule — an invalid rule is discarded
 // as malformed without discarding its siblings, and only
 // a malformed top level discards the whole set.
-func judgeRules(content string, page *url.URL,
+func judgeRules(content string, page, base *url.URL,
 	add func(verdict string, loud bool, shape string)) {
 	trimmed := strings.TrimSpace(content)
 	var top map[string]json.RawMessage
@@ -238,7 +292,7 @@ func judgeRules(content string, page *url.URL,
 			continue
 		}
 		for _, rawRule := range rules {
-			judgeRule(kind.name, rawRule, page, add)
+			judgeRule(kind.name, rawRule, page, base, add)
 		}
 	}
 }
@@ -248,9 +302,10 @@ var ruleKeys = map[string]bool{
 	"relative_to": true, "eagerness": true,
 	"referrer_policy": true, "tag": true, "requires": true,
 	"expects_no_vary_search": true, "target_hint": true,
+	"form_submission": true,
 }
 
-func judgeRule(kind string, rawRule json.RawMessage, page *url.URL,
+func judgeRule(kind string, rawRule json.RawMessage, page, base *url.URL,
 	add func(verdict string, loud bool, shape string)) {
 	invalid := func() {
 		add(VerdictMalformed, false, kind+":invalid-rule")
@@ -347,12 +402,17 @@ func judgeRule(kind string, rawRule json.RawMessage, page *url.URL,
 		values = append(values, value)
 	}
 	for _, value := range values {
-		t := classifyTarget(page, value)
+		t := classifyTargetBase(page, base, value)
 		shape := kind + ":" + t.Form + ":" + t.Relation + suffix
 		switch {
 		case t.Relation == "opaque" || t.Relation == "malformed":
 			add(VerdictMalformed, false, shape)
-		case t.Scheme == "http":
+		case t.Scheme == "http" &&
+			!(isLoopbackHost(page.Hostname()) && isLoopbackHost(t.Host)):
+			// Plain http is loud, except loopback to
+			// loopback: a dev shape with no network
+			// attacker on path. A public page targeting
+			// loopback stays loud.
 			add(VerdictHTTPTarget, true, shape)
 		case t.Relation == "cross-origin" && kind == "prerender":
 			add(VerdictCrossOriginPrerender, true, shape)
@@ -393,6 +453,30 @@ func validRuleExtras(rule map[string]json.RawMessage) bool {
 	if raw, ok := rule["expects_no_vary_search"]; ok {
 		var hint string
 		if !jsonString(raw, &hint) {
+			return false
+		}
+	}
+	// target_hint must be a valid browsing-context name
+	// or keyword (wave 20BD): a plain name ("banana") is
+	// valid and simply unsupported, but a non-string, an
+	// empty string, or an unknown "_"-keyword discards
+	// the rule in a browser.
+	if raw, ok := rule["target_hint"]; ok {
+		var hint string
+		if !jsonString(raw, &hint) || hint == "" {
+			return false
+		}
+		if strings.HasPrefix(hint, "_") &&
+			!asciiEqualFold(hint, "_blank") &&
+			!asciiEqualFold(hint, "_self") &&
+			!asciiEqualFold(hint, "_parent") &&
+			!asciiEqualFold(hint, "_top") {
+			return false
+		}
+	}
+	if raw, ok := rule["form_submission"]; ok {
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "true" &&
+			trimmed != "false" {
 			return false
 		}
 	}
@@ -528,9 +612,36 @@ type target struct {
 
 var schemeRe = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*):`)
 
+// resolveBase resolves a <base href> against the page
+// URL, returning nil when it does not yield an http(s)
+// URL with a host (the document URL then stays the base).
+func resolveBase(page *url.URL, href string) *url.URL {
+	ref, err := url.Parse(cleanURLRef(href))
+	if err != nil {
+		return nil
+	}
+	resolved := page.ResolveReference(ref)
+	scheme := strings.ToLower(resolved.Scheme)
+	if (scheme != "http" && scheme != "https") || resolved.Host == "" {
+		return nil
+	}
+	resolved.Scheme = scheme
+	resolved.Fragment = ""
+	resolved.RawFragment = ""
+	return resolved
+}
+
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
+	return classifyTargetBase(page, page, raw)
+}
+
+// classifyTargetBase is classifyTarget with relative and
+// protocol-relative references resolved against base
+// (the document base URL) while the origin relation is
+// still judged against the page.
+func classifyTargetBase(page, base *url.URL, raw string) target {
 	raw = cleanURLRef(raw)
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
@@ -544,28 +655,112 @@ func classifyTarget(page *url.URL, raw string) target {
 			}
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
-		ref, err := url.Parse(raw)
-		if err != nil || ref.Host == "" {
+		rest := raw[len(m[0]):]
+		if strings.EqualFold(base.Scheme, scheme) &&
+			!strings.HasPrefix(rest, "//") {
+			// Same special scheme with no authority is a
+			// path/query/fragment on the base origin
+			// ("https:next", "https:/next"), not a host.
+			return target{Form: scheme, Scheme: scheme,
+				Relation: originRelation(page, base), Host: base.Hostname()}
+		}
+		// Authority form: browsers ignore missing or extra
+		// slashes for special schemes, so "http:host",
+		// "http:/host" and "https:///host" all name a host.
+		ref, ok := parseAuthority(scheme, strings.TrimLeft(rest, "/"))
+		if !ok {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
 		return target{Form: scheme, Scheme: scheme,
-			Relation: originRelation(page, ref), Host: ref.Host}
+			Relation: originRelation(page, ref), Host: ref.Hostname()}
 	}
 	ref, err := url.Parse(raw)
 	if err != nil {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
 	if ref.Host != "" {
-		// Protocol-relative inherits the page scheme.
+		// Protocol-relative inherits the base scheme.
 		resolved := *ref
-		resolved.Scheme = strings.ToLower(page.Scheme)
+		resolved.Scheme = strings.ToLower(base.Scheme)
 		return target{Form: "protocol-relative",
-			Scheme:   strings.ToLower(page.Scheme),
-			Relation: originRelation(page, &resolved), Host: ref.Host}
+			Scheme:   strings.ToLower(base.Scheme),
+			Relation: originRelation(page, &resolved), Host: ref.Hostname()}
+	}
+	if strings.HasPrefix(raw, "//") {
+		// Extra slashes ("///host", from "/\\host" after
+		// cleanup) still name a host in a browser.
+		auth, ok := parseAuthority(strings.ToLower(base.Scheme),
+			strings.TrimLeft(raw, "/"))
+		if !ok {
+			return target{Form: "malformed", Relation: "malformed"}
+		}
+		return target{Form: "protocol-relative",
+			Scheme:   strings.ToLower(base.Scheme),
+			Relation: originRelation(page, auth), Host: auth.Hostname()}
 	}
 	return target{Form: "relative",
-		Scheme:   strings.ToLower(page.Scheme),
-		Relation: "same-origin", Host: page.Host}
+		Scheme:   strings.ToLower(base.Scheme),
+		Relation: originRelation(page, base), Host: base.Hostname()}
+}
+
+// parseAuthority parses scheme://authority... requiring a
+// real host and an in-range port, as browser URL parsing
+// does; anything else is malformed, never a guess.
+func parseAuthority(scheme, rest string) (*url.URL, bool) {
+	if rest == "" || strings.HasPrefix(rest, "?") ||
+		strings.HasPrefix(rest, "#") {
+		return nil, false
+	}
+	rest, ok := decodePercentHost(rest)
+	if !ok {
+		return nil, false
+	}
+	ref, err := url.Parse(scheme + "://" + rest)
+	if err != nil || ref.Host == "" {
+		return nil, false
+	}
+	if port := ref.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n > 65535 {
+			return nil, false
+		}
+	}
+	return ref, true
+}
+
+// decodePercentHost percent-decodes the host part of an
+// authority (browsers decode before host parsing, Go's
+// url.Parse rejects escapes there). A decoded host with
+// forbidden characters is malformed, never a guess.
+// Userinfo, port, path and IPv6 literals pass through.
+func decodePercentHost(rest string) (string, bool) {
+	end := len(rest)
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		end = i
+	}
+	authority, tail := rest[:end], rest[end:]
+	userinfo := ""
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, authority = authority[:i+1], authority[i+1:]
+	}
+	if strings.HasPrefix(authority, "[") ||
+		!strings.Contains(authority, "%") {
+		return rest, true
+	}
+	host, port := authority, ""
+	if i := strings.LastIndex(authority, ":"); i >= 0 {
+		host, port = authority[:i], authority[i:]
+	}
+	decoded, err := url.PathUnescape(host)
+	if err != nil || decoded == "" ||
+		strings.ContainsAny(decoded, "/@:?#[]\\^|<>\"` ") {
+		return "", false
+	}
+	for _, r := range decoded {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return userinfo + decoded + port + tail, true
 }
 
 // originRelation classifies ref against page. A scheme
@@ -573,6 +768,12 @@ func classifyTarget(page *url.URL, raw string) target {
 // equivalent to no port (https://h == https://h:443).
 func originRelation(page, ref *url.URL) string {
 	if ref.Host == "" {
+		return "same-origin"
+	}
+	if isLoopbackHost(page.Hostname()) && isLoopbackHost(ref.Hostname()) {
+		// Loopback spellings (localhost vs 127.0.0.1 vs
+		// ::1, any scheme/port) are one dev origin for
+		// this inventory; none of them is loud.
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
@@ -627,7 +828,7 @@ func tagAttrs(tag string) map[string]string {
 			i++
 		}
 	}
-	attrs, _ := parseTagAttrs(tag+">", i)
+	attrs, _, _ := parseTagAttrs(tag+">", i)
 	if attrs == nil {
 		return map[string]string{}
 	}
@@ -655,13 +856,28 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, sanitizeTemplateSegment(
+				models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// sanitizeTemplateSegment neutralises whitespace and
+// control characters a percent-encoded path segment can
+// carry ("%0a", "%20"), so a template can never inject
+// extra Detail lines or split its own field.
+func sanitizeTemplateSegment(seg string) string {
+	return strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
+			return '-'
+		}
+		return r
+	}, seg)
 }
 
 func isIDShaped(seg string) bool {

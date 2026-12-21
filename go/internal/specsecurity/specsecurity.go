@@ -27,8 +27,10 @@ package specsecurity
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -69,16 +71,30 @@ func SecuritySchemes(spec map[string]any) map[string]string {
 			described[safe] = "undeclared type"
 			continue
 		}
+		// A scheme defined by a local $ref (a Reference
+		// Object) describes as its target; an external or
+		// broken reference stays "unknown" rather than
+		// being fetched or guessed.
+		def = resolveSchemeDef(spec, def)
 		kind := safeField(def, "type", "unknown")
 		switch kind {
 		case "http":
 			detail := safeField(def, "scheme", "")
 			if bearerFormat, ok := def["bearerFormat"]; ok && truthy(bearerFormat) {
 				if rendered, ok := safeScalar(bearerFormat); ok {
-					detail += fmt.Sprintf(" (%s)", rendered)
+					if detail != "" {
+						detail += " "
+					}
+					detail += fmt.Sprintf("(%s)", rendered)
 				}
 			}
-			described[safe] = strings.TrimRight("http/"+detail, "/")
+			if detail == "" {
+				described[safe] = "http"
+			} else if strings.HasPrefix(detail, "(") {
+				described[safe] = "http " + detail
+			} else {
+				described[safe] = "http/" + detail
+			}
 		case "apiKey":
 			described[safe] = fmt.Sprintf("apiKey %s %s",
 				safeField(def, "in", "?"), safeField(def, "name", "?"))
@@ -128,7 +144,16 @@ func neutraliseControls(s string) string {
 			r >= 0x202a && r <= 0x202e,
 			r >= 0x2060 && r <= 0x2064,
 			r >= 0x2066 && r <= 0x2069,
-			r == 0xfeff, r >= 0xfff9 && r <= 0xfffb:
+			r == 0xfeff, r >= 0xfff9 && r <= 0xfffb,
+			// Invisible tag characters, variation
+			// selectors and Hangul fillers: a name
+			// carrying them renders identical to the
+			// plain name while staying a distinct key.
+			r == 0x034f, r == 0x115f, r == 0x1160,
+			r == 0x17b4, r == 0x17b5,
+			r >= 0x180b && r <= 0x180d,
+			r == 0x3164, r >= 0xfe00 && r <= 0xfe0f,
+			r == 0xffa0, r >= 0xe0000 && r <= 0xe0fff:
 			return '?'
 		}
 		return r
@@ -171,6 +196,21 @@ func safeScalar(value any) (string, bool) {
 		return "", false
 	case bool:
 		return pythonStr(value, ""), true
+	case int:
+		return strconv.Itoa(v), true
+	case int64:
+		return strconv.FormatInt(v, 10), true
+	case uint64:
+		return strconv.FormatUint(v, 10), true
+	case float64:
+		// The spec loader's JSON path yields float64 and
+		// its YAML path int, so native numerics are the
+		// common case, not an exotic one. Non-finite
+		// values are not JSON numbers and never render.
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "", false
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64), true
 	case json.Number:
 		// A Number is just a string underneath: render
 		// only a short, syntactically valid JSON number,
@@ -220,6 +260,14 @@ func pythonStr(value any, def string) string {
 			return "True"
 		}
 		return "False"
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
 	case json.Number:
 		return v.String()
 	default:
@@ -237,6 +285,14 @@ func truthy(value any) bool {
 		return v
 	case string:
 		return v != ""
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float64:
+		return v != 0
 	case json.Number:
 		f, err := v.Float64()
 		return err != nil || f != 0
@@ -267,9 +323,16 @@ func requirementSchemes(requirement any) []string {
 	if !ok {
 		return []string{}
 	}
-	seen := make(map[string]bool, len(first))
-	names := make([]string, 0, len(first))
-	for name, scopes := range first {
+	return alternativeSchemes(first)
+}
+
+// alternativeSchemes returns one requirement
+// alternative's valid scheme names, sanitised and
+// de-duplicated after sanitising, sorted.
+func alternativeSchemes(alternative map[string]any) []string {
+	seen := make(map[string]bool, len(alternative))
+	names := make([]string, 0, len(alternative))
+	for name, scopes := range alternative {
 		if !validSchemeName(name) || !validScopes(scopes) {
 			continue
 		}
@@ -300,15 +363,19 @@ func validScopes(value any) bool {
 }
 
 // analyzeRequirement classifies a non-empty `security`
-// requirement list. Only an empty requirement object {}
-// is OpenAPI optional authentication, and it makes auth
-// optional wherever it sits among the alternatives. A
-// list whose first alternative is malformed (null, a
-// string, a map naming only blank schemes) declares
-// nothing readable: "undeclared", never "optional" or
-// "secured". Otherwise the first alternative's schemes
-// are the declared requirement ("secured"; the caller
-// relabels a global requirement "global").
+// requirement list. Alternatives are OR-ed, so any one
+// readable alternative declares authentication: a
+// malformed first alternative (null, a string, a map
+// naming only blank schemes or malformed scope values)
+// does not void a valid later one, and the schemes
+// reported are the first valid alternative's. Only an
+// empty requirement object {} is OpenAPI optional
+// authentication, and it makes auth optional wherever it
+// sits among the alternatives. A list with no readable
+// alternative declares nothing: "undeclared", never
+// "optional" or "secured". Otherwise the state is
+// "secured" (the caller relabels a global requirement
+// "global").
 func analyzeRequirement(requirement any) (string, []string) {
 	req, ok := requirement.([]any)
 	if !ok || len(req) == 0 {
@@ -319,8 +386,14 @@ func analyzeRequirement(requirement any) (string, []string) {
 			return "optional", requirementSchemes(requirement)
 		}
 	}
-	if schemes := requirementSchemes(requirement); len(schemes) > 0 {
-		return "secured", schemes
+	for _, alternative := range req {
+		alt, ok := alternative.(map[string]any)
+		if !ok {
+			continue
+		}
+		if schemes := alternativeSchemes(alt); len(schemes) > 0 {
+			return "secured", schemes
+		}
 	}
 	return "undeclared", []string{}
 }
@@ -331,6 +404,16 @@ func analyzeRequirement(requirement any) (string, []string) {
 // {id}/{redacted} while ordinary route words and
 // {template} segments stay verbatim.
 func safePath(path string) string {
+	path = strings.TrimSpace(path)
+	// An absolute-URL or protocol-relative path key
+	// carries a host (and possibly userinfo) that is not
+	// route structure and must not ride into a report:
+	// only the path part is inventoried.
+	if rest, ok := strings.CutPrefix(path, "//"); ok {
+		path = authorityPath(rest)
+	} else if i := strings.Index(path, "://"); i > 0 && isSchemeSpelling(path[:i]) {
+		path = authorityPath(path[i+3:])
+	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
@@ -339,6 +422,34 @@ func safePath(path string) string {
 		parts[i] = safePathSegment(part)
 	}
 	return strings.Join(parts, "/")
+}
+
+// authorityPath returns the path part of an authority
+// plus path spelling ("host:443/users" -> "/users", a
+// bare authority -> "/").
+func authorityPath(rest string) string {
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[i:]
+	}
+	return "/"
+}
+
+// isSchemeSpelling reports whether s is a URI scheme
+// spelling (letter, then letters/digits/+/-/.).
+func isSchemeSpelling(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		if i == 0 {
+			if !letter {
+				return false
+			}
+		} else if !letter && !(c >= '0' && c <= '9') &&
+			c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func safePathSegment(segment string) string {
@@ -412,6 +523,147 @@ func isConcreteID(segment string) bool {
 	return false
 }
 
+// specOperations returns a path item's operations keyed
+// by normalised (upper-case) method, in sorted raw-key
+// order. Method keys are recognised under any case or
+// padding spelling, matching coverage.SpecOperations: an
+// operation coverage inventories must not be missing
+// from the security inventory merely because its author
+// capitalised "GET". Duplicate spellings of one method
+// are distinct declarations and both are returned.
+func specOperations(itemMap map[string]any) []struct {
+	method  string
+	details map[string]any
+} {
+	known := make(map[string]bool, len(coverage.Methods))
+	for _, method := range coverage.Methods {
+		known[strings.ToUpper(method)] = true
+	}
+	keys := make([]string, 0, len(itemMap))
+	for key := range itemMap {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var ops []struct {
+		method  string
+		details map[string]any
+	}
+	for _, key := range keys {
+		method := strings.ToUpper(strings.TrimSpace(key))
+		if !known[method] {
+			continue
+		}
+		details, ok := itemMap[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		ops = append(ops, struct {
+			method  string
+			details map[string]any
+		}{method, details})
+	}
+	return ops
+}
+
+// maxRefDepth bounds local $ref chasing: a reference
+// cycle or an absurd chain resolves no further and the
+// local declaration is judged as written.
+const maxRefDepth = 8
+
+// localRefTarget resolves a local JSON-pointer $ref
+// ("#/components/pathItems/X", "#/paths/~1users") to the
+// map it names. External references are never fetched,
+// and a pointer naming a non-map resolves to nothing.
+func localRefTarget(spec map[string]any, ref string) (map[string]any, bool) {
+	if ref == "#" {
+		return spec, true
+	}
+	fragment, ok := strings.CutPrefix(ref, "#/")
+	if !ok {
+		return nil, false
+	}
+	if decoded, err := url.PathUnescape(fragment); err == nil {
+		fragment = decoded
+	} else {
+		return nil, false
+	}
+	current := any(spec)
+	for _, token := range strings.Split(fragment, "/") {
+		token = strings.NewReplacer("~1", "/", "~0", "~").Replace(token)
+		m, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		current, ok = m[token]
+		if !ok {
+			return nil, false
+		}
+	}
+	target, ok := current.(map[string]any)
+	return target, ok
+}
+
+// resolvePathItem returns a path item with a local $ref
+// followed: a path declared as
+// {"$ref": "#/components/pathItems/X"} inventories the
+// referenced operations instead of vanishing from the
+// inventory (and its scheme references count as
+// referenced). Local sibling keys win over referenced
+// ones; cycles and external/broken references fall back
+// to the local declaration.
+func resolvePathItem(spec, item map[string]any) map[string]any {
+	layers := []map[string]any{item}
+	seen := map[string]bool{}
+	current := item
+	for depth := 0; depth < maxRefDepth; depth++ {
+		ref, ok := current["$ref"].(string)
+		if !ok || seen[ref] {
+			break
+		}
+		seen[ref] = true
+		target, ok := localRefTarget(spec, ref)
+		if !ok {
+			break
+		}
+		layers = append(layers, target)
+		current = target
+	}
+	if len(layers) == 1 {
+		return item
+	}
+	merged := make(map[string]any)
+	for i := len(layers) - 1; i >= 0; i-- {
+		for key, value := range layers[i] {
+			if key != "$ref" {
+				merged[key] = value
+			}
+		}
+	}
+	return merged
+}
+
+// resolveSchemeDef follows a security scheme definition
+// that is a local Reference Object to the definition it
+// names, bounded and cycle-safe. An external, broken or
+// cyclic reference returns the definition as written.
+func resolveSchemeDef(spec, def map[string]any) map[string]any {
+	seen := map[string]bool{}
+	current := def
+	for depth := 0; depth < maxRefDepth; depth++ {
+		ref, ok := current["$ref"].(string)
+		if !ok || seen[ref] {
+			return current
+		}
+		seen[ref] = true
+		target, ok := localRefTarget(spec, ref)
+		if !ok {
+			return def
+		}
+		current = target
+	}
+	return current
+}
+
 // SpecSecurityInventory returns every operation's
 // declared-authentication state, sorted by (path, method) like
 // coverage.SpecOperations.
@@ -434,11 +686,8 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 		if !ok {
 			continue
 		}
-		for _, method := range coverage.Methods {
-			details, ok := itemMap[method].(map[string]any)
-			if !ok {
-				continue
-			}
+		for _, op := range specOperations(resolvePathItem(spec, itemMap)) {
+			method, details := op.method, op.details
 			var state string
 			var schemes []string
 			if requirement, present := details["security"]; present {
@@ -520,12 +769,8 @@ func DanglingSchemeReferences(spec map[string]any) []string {
 		if !ok {
 			continue
 		}
-		for _, method := range coverage.Methods {
-			details, ok := itemMap[method].(map[string]any)
-			if !ok {
-				continue
-			}
-			collect(details["security"])
+		for _, op := range specOperations(resolvePathItem(spec, itemMap)) {
+			collect(op.details["security"])
 		}
 	}
 	seen := make(map[string]bool)

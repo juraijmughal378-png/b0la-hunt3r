@@ -90,7 +90,11 @@ func learnableValue(value string) bool {
 	}
 	for _, r := range trimmed {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
-			r == '\u2028' || r == '\u2029' {
+			r == '\u2028' || r == '\u2029' ||
+			r >= '\ufe00' && r <= '\ufe0f' ||
+			r >= '\U000e0100' && r <= '\U000e01ef' {
+			// Variation selectors are invisible format
+			// characters too (the versiondrift class).
 			return false
 		}
 	}
@@ -327,6 +331,10 @@ func (s *SessionValueStore) Observe(exchange models.Exchange) []models.SessionVa
 	items := extractFromExchange(exchange)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.values == nil {
+		// A zero-value store (no constructor) is usable.
+		s.values = make(map[string]models.SessionValue)
+	}
 	for _, item := range items {
 		key := normaliseName(item.name)
 		if current, ok := s.values[key]; ok && current.Value == item.value {
@@ -756,6 +764,24 @@ func displayMethod(raw string) string {
 // displayHost folds secret-shaped host labels (a token
 // subdomain) while ordinary hosts stay readable.
 func displayHost(host string) string {
+	// Fold fullwidth/lookalike spellings first: a
+	// secret-shaped label in fullwidth letters is still
+	// the secret once rendered, and an ordinary
+	// fullwidth host reads as its ASCII spelling.
+	host = strings.Map(func(r rune) rune {
+		if folded, ok := nameLookalikes[r]; ok {
+			return folded
+		}
+		switch {
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			return 'A' + (r - 'Ａ')
+		}
+		return r
+	}, host)
 	host = stripFormatChars(host)
 	labels := strings.Split(host, ".")
 	for i, label := range labels {

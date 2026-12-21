@@ -12,6 +12,11 @@ import (
 	"unicode"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // normalizeLabel folds identity padding: controls become
 // field breaks, zero-width characters drop, first field
 // wins.
@@ -52,7 +57,7 @@ func normalizeMethod(method string) string {
 // parser rejects escapes there outright, which would drop
 // the exchange entirely).
 func browserURLSpelling(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "http:\\\\") || strings.HasPrefix(lower, "https:\\\\") {
@@ -96,15 +101,28 @@ func decodePercentHost(raw string) string {
 	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
 }
 
-// cleanSegment strips matrix parameters and control
-// characters from one decoded path segment, so a session id
-// or a decoded newline never reaches a template.
+// cleanSegment strips matrix parameters, control
+// characters and invisible format characters (zero-width,
+// bidi overrides/isolates, word joiners, BOM, soft
+// hyphen) from one decoded path segment, so a session
+// id, a decoded newline or a bidi spoof never reaches a
+// template, and a zero-width spelling aggregates with
+// the plain one.
 func cleanSegment(seg string) string {
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		switch {
+		case r < 0x20, r >= 0x7f && r <= 0x9f:
+			return -1
+		case r == 0x00ad, r == 0x061c, r == 0x180e,
+			r >= 0x200b && r <= 0x200f,
+			r == 0x2028, r == 0x2029,
+			r >= 0x202a && r <= 0x202e,
+			r >= 0x2060 && r <= 0x2064,
+			r >= 0x2066 && r <= 0x2069,
+			r == 0xfeff:
 			return -1
 		}
 		return r

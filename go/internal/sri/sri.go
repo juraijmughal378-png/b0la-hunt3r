@@ -70,6 +70,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictScriptNoIntegrity = "sri_script_no_integrity"
 	VerdictStyleNoIntegrity  = "sri_style_no_integrity"
@@ -100,24 +105,32 @@ func (e Entry) Detail() string {
 	// method, template segment or host (2026-12-19).
 	method := normalizeMethod(e.Method)
 	template := displayTemplate(e.Template)
-	ids := strings.Join(displayIdentities(e.Identities), ", ")
-	hosts := strings.Join(displayHosts(e.Hosts), ", ")
+	ids := strings.Join(capSorted(displayIdentities(e.Identities), 64), ", ")
+	hosts := strings.Join(capSorted(displayHosts(e.Hosts), 64), ", ")
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
 	switch e.Verdict {
 	case VerdictScriptNoIntegrity:
 		return fmt.Sprintf("%s %s loads cross-origin scripts without integrity hashes (%s) — supply-chain delegation into the page origin; %d hit(s), identities %s, statuses %v — signal only: a first-party CDN may be deliberate; fix if not: pin SRI hashes and a CSP script-src allowlist",
-			method, template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, hits, ids, statuses)
 	case VerdictStyleNoIntegrity:
 		return fmt.Sprintf("%s %s loads cross-origin stylesheets without integrity hashes (%s); %d hit(s), identities %s, statuses %v",
-			method, template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, hits, ids, statuses)
 	case VerdictMixedActive:
 		return fmt.Sprintf("%s %s is https but loads active subresources over http (%s) — transport downgrade on executable content; %d hit(s), identities %s, statuses %v — signal only: confirm the page is really served over https in production; fix if confirmed: serve every subresource over https and add upgrade-insecure-requests",
-			method, template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, hits, ids, statuses)
 	case VerdictMixedPassive:
 		return fmt.Sprintf("%s %s is https but loads passive subresources over http (%s); %d hit(s), identities %s, statuses %v",
-			method, template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, hits, ids, statuses)
 	default:
 		return fmt.Sprintf("%s %s loads cross-origin subresources with integrity hashes (%s); %d hit(s), identities %s, statuses %v",
-			method, template, hosts, e.Hits, ids, e.Statuses)
+			method, template, hosts, hits, ids, statuses)
 	}
 }
 
@@ -167,14 +180,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		page, err := parseURLLoose(ex.URL)
-		if err != nil || page.Host == "" {
-			continue
+		if err != nil || page.Host == "" ||
+			!strings.EqualFold(page.Scheme, "http") &&
+				!strings.EqualFold(page.Scheme, "https") {
+			continue // only an http(s) page loads subresources
 		}
 		if _, candidate, valid := parseWHATWGIPv4(page.Hostname()); candidate && !valid {
 			continue // a browser rejects this host outright
 		}
 		if strings.Contains(page.Hostname(), "%") {
 			continue // IPv6 zone / invalid escape: a browser rejects the host
+		}
+		if !validPort(page) {
+			continue // port above 65535: a browser rejects the URL
 		}
 		template := templateOf(ex.URL)
 		httpsPage := strings.EqualFold(page.Scheme, "https")
@@ -201,13 +219,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		baseSeen := false
 
 		judge := func(rawSrc, kind string, hasIntegrity bool) {
-			src := strings.TrimSpace(rawSrc)
-			if src == "" {
+			// Only ASCII whitespace is URL whitespace: a
+			// leading NBSP makes the reference relative,
+			// it does not trim away (wave 11).
+			if strings.Trim(rawSrc, " \t\n\f\r") == "" {
 				return
 			}
-			resolved := resolve(base, src)
-			if resolved == nil || resolved.Host == "" {
-				return
+			resolved := resolve(base, rawSrc)
+			if resolved == nil || resolved.Host == "" || !validPort(resolved) {
+				return // an invalid port loads nothing
 			}
 			scheme := strings.ToLower(resolved.Scheme)
 			if scheme != "http" && scheme != "https" {
@@ -217,20 +237,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if strings.Contains(rawHost, "%") {
 				return // IPv6 zone / invalid escape: nothing loads
 			}
-			atonIP, candidate, valid := parseWHATWGIPv4(rawHost)
+			_, candidate, valid := parseWHATWGIPv4(rawHost)
 			if candidate && !valid {
 				return // a browser rejects this host; nothing loads
 			}
-			host := strings.ToLower(rawHost)
-			if atonIP != nil {
-				host = atonIP.String()
-			} else if ip := net.ParseIP(host); ip != nil {
-				// One spelling per address: expanded
-				// and 4-in-6 forms record identically.
-				host = ip.String()
-			} else {
-				host = displayHost(host)
-			}
+			// One spelling per host: trailing-dot,
+			// punycode/unicode and IP-literal spellings
+			// of one host record identically, not as
+			// two hosts (wave 40).
+			host := displayHost(canonicalHost(rawHost))
 			if len(host) > 253 {
 				host = "{oversized-host}"
 			}
@@ -258,8 +273,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, tag := range tags {
 			if tag.foreign {
 				if tag.name == "style" {
-					for _, imp := range cssImports(tag.content) {
-						judge(imp, "style", false)
+					if styleTypeLoads(tag.attrs["type"]) {
+						for _, imp := range cssImports(tag.content) {
+							judge(imp, "style", false)
+						}
 					}
 					continue
 				}
@@ -291,13 +308,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					upgradeInsecure = true
 				}
 			case "style":
-				for _, imp := range cssImports(tag.content) {
-					judge(imp, "style", false)
+				if styleTypeLoads(tag.attrs["type"]) {
+					for _, imp := range cssImports(tag.content) {
+						judge(imp, "style", false)
+					}
 				}
 			case "base":
 				if href, ok := tag.attrs["href"]; ok && !baseSeen {
 					baseSeen = true
-					if resolved := resolve(page, href); resolved != nil && resolved.Host != "" {
+					if resolved := resolve(page, href); resolved != nil && resolved.Host != "" && validPort(resolved) {
 						if _, candidate, valid := parseWHATWGIPv4(resolved.Hostname()); !candidate || valid {
 							base = resolved
 						}
@@ -312,35 +331,64 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			case "link":
 				rel := asciiFields(strings.ToLower(tag.attrs["rel"]))
 				href, hasHref := tag.attrs["href"]
-				if !hasHref {
-					continue
-				}
 				integrity := validIntegrity(tag.attrs["integrity"])
 				switch {
 				case containsToken(rel, "stylesheet") && !containsToken(rel, "alternate"):
-					if _, disabled := tag.attrs["disabled"]; !disabled {
+					if _, disabled := tag.attrs["disabled"]; !disabled && hasHref &&
+						styleTypeLoads(tag.attrs["type"]) {
 						judge(href, "style", integrity)
 					}
 				case containsToken(rel, "modulepreload"):
-					judge(href, "script", integrity)
+					if hasHref {
+						judge(href, "script", integrity)
+					}
 				case containsToken(rel, "preload"):
 					// A preload fetch is a real subresource
 					// load; SRI applies to script/style.
-					switch strings.ToLower(strings.TrimSpace(tag.attrs["as"])) {
-					case "script":
-						judge(href, "script", integrity)
-					case "style":
-						judge(href, "style", integrity)
-					default:
-						judge(href, "passive", false)
+					// An unknown destination preloads
+					// nothing; worker destinations fetch
+					// scripts, xslt a stylesheet, and an
+					// image preload may carry its URL in
+					// imagesrcset instead of href.
+					switch strings.ToLower(strings.Trim(tag.attrs["as"], " \t\n\f\r")) {
+					case "script", "worker", "serviceworker",
+						"sharedworker", "audioworklet", "paintworklet":
+						if hasHref && scriptPreloadTypeLoads(tag.attrs["type"]) {
+							judge(href, "script", integrity)
+						}
+					case "style", "xslt":
+						if hasHref && styleTypeLoads(tag.attrs["type"]) {
+							judge(href, "style", integrity)
+						}
+					case "embed", "object":
+						if hasHref {
+							judge(href, "embed", false)
+						}
+					case "image":
+						if candidates := srcsetCandidates(tag.attrs["imagesrcset"]); len(candidates) > 0 {
+							for _, candidate := range candidates {
+								judge(candidate, "passive", false)
+							}
+						} else if hasHref {
+							judge(href, "passive", false)
+						}
+					case "", "audio", "document", "font", "frame",
+						"iframe", "json", "manifest", "report",
+						"track", "video":
+						if hasHref {
+							judge(href, "passive", false)
+						}
 					}
 				case containsToken(rel, "icon") ||
 					containsToken(rel, "apple-touch-icon") ||
 					containsToken(rel, "mask-icon") ||
 					containsToken(rel, "manifest"):
-					judge(href, "passive", false)
+					if hasHref {
+						judge(href, "passive", false)
+					}
 				}
-			case "img":
+			case "img", "image":
+				// <image> is parsed as <img> in HTML content.
 				// A non-empty srcset wins; src is only the
 				// fallback when no candidate is offered.
 				if candidates := srcsetCandidates(tag.attrs["srcset"]); len(candidates) > 0 {
@@ -351,15 +399,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					judge(src, "passive", false)
 				}
 			case "source":
-				if src, ok := tag.attrs["src"]; ok {
-					judge(src, "passive", false)
-				}
-				for _, candidate := range srcsetCandidates(tag.attrs["srcset"]) {
-					judge(candidate, "passive", false)
+				// <source> loads only as a child of
+				// <picture> (srcset) or <video>/<audio>
+				// (src); a stray source, a picture
+				// source's src and a video source's
+				// srcset load nothing (wave 40).
+				switch tag.parent {
+				case "picture":
+					for _, candidate := range srcsetCandidates(tag.attrs["srcset"]) {
+						judge(candidate, "passive", false)
+					}
+				case "video", "audio":
+					if src, ok := tag.attrs["src"]; ok {
+						judge(src, "passive", false)
+					}
 				}
 			case "track":
-				if src, ok := tag.attrs["src"]; ok {
-					judge(src, "passive", false)
+				if tag.parent == "video" || tag.parent == "audio" {
+					if src, ok := tag.attrs["src"]; ok {
+						judge(src, "passive", false)
+					}
 				}
 			case "video":
 				if src, ok := tag.attrs["src"]; ok {
@@ -376,7 +435,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if src, ok := tag.attrs["src"]; ok {
 					judge(src, "passive", false)
 				}
-			case "body", "table", "td", "th":
+			case "body", "table", "thead", "tbody", "tfoot", "tr", "td", "th":
 				if bg, ok := tag.attrs["background"]; ok {
 					judge(bg, "passive", false)
 				}
@@ -516,6 +575,19 @@ var homoglyphs = map[rune]rune{
 // dot is set (host spellings a browser's IDNA mapping
 // treats as label separators).
 func foldLookalikes(s string, dot bool) string {
+	return foldLookalikesMode(s, dot, true)
+}
+
+// foldHostLookalikes is foldLookalikes without homoglyph
+// folding: a Cyrillic homograph host is a different host
+// a browser loads from, not the Latin one it imitates —
+// folding it would read a homograph CDN as same-origin
+// (wave 40).
+func foldHostLookalikes(s string) string {
+	return foldLookalikesMode(s, true, false)
+}
+
+func foldLookalikesMode(s string, dot, homoglyph bool) string {
 	return strings.Map(func(r rune) rune {
 		switch {
 		case isInvisibleRune(r):
@@ -527,8 +599,10 @@ func foldLookalikes(s string, dot bool) string {
 		case dot && (r == 0x3002 || r == 0xff61):
 			return '.'
 		}
-		if folded, ok := homoglyphs[r]; ok {
-			return folded
+		if homoglyph {
+			if folded, ok := homoglyphs[r]; ok {
+				return folded
+			}
 		}
 		return r
 	}, s)
@@ -589,7 +663,7 @@ func capSorted(values []string, max int) []string {
 // browser loads from, format padding drops, and a
 // token-shaped label (a secret subdomain) redacts.
 func displayHost(host string) string {
-	host = foldLookalikes(strings.ToLower(host), true)
+	host = foldHostLookalikes(strings.ToLower(host))
 	labels := strings.Split(host, ".")
 	for i, label := range labels {
 		if label != "" && containsSecretShape(label) {
@@ -711,7 +785,7 @@ func capLabel(s string, max int) string {
 }
 
 func cleanURLRef(src string) string {
-	s := strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(src)
+	s := wsStripReplacer.Replace(src)
 	s = strings.Trim(s, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
 	if len(s) >= 2 && isSlash(s[0]) && isSlash(s[1]) {
 		// Authority spelling: //host, \\host, /\host.
@@ -777,7 +851,7 @@ func isCrossOrigin(page, resolved *url.URL) bool {
 // address, and a punycode label compares as the unicode
 // label it encodes.
 func canonicalHost(host string) string {
-	host = strings.TrimRight(foldLookalikes(strings.ToLower(host), true), ".")
+	host = strings.TrimRight(foldHostLookalikes(strings.ToLower(host)), ".")
 	if ip, candidate, valid := parseWHATWGIPv4(host); candidate && valid {
 		return ip.String()
 	}
@@ -803,7 +877,7 @@ func canonicalHost(host string) string {
 // any spelling a browser accepts. http loopback is
 // potentially trustworthy, so it is never mixed content.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimRight(foldLookalikes(strings.ToLower(host), true), ".")
+	host = strings.TrimRight(foldHostLookalikes(strings.ToLower(host)), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -1063,12 +1137,42 @@ var jsMIMEEssences = map[string]bool{
 // module, or a JavaScript MIME type essence. A text/plain
 // or importmap script loads nothing from src.
 func scriptTypeEssence(typ string) string {
-	return strings.ToLower(strings.TrimSpace(strings.Split(typ, ";")[0]))
+	return strings.ToLower(strings.Trim(strings.Split(typ, ";")[0], " \t\n\f\r"))
 }
 
 func scriptTypeLoads(typ string) bool {
 	essence := scriptTypeEssence(typ)
 	return essence == "" || essence == "module" || jsMIMEEssences[essence]
+}
+
+// styleTypeLoads reports whether a style element or
+// stylesheet link type makes a browser apply it: absent,
+// empty, or a text/css essence. A text/plain style block
+// is inert text and its @imports load nothing (wave 11).
+func styleTypeLoads(typ string) bool {
+	essence := scriptTypeEssence(typ)
+	return essence == "" || essence == "text/css"
+}
+
+// scriptPreloadTypeLoads is scriptTypeLoads without the
+// module keyword, which is not a MIME type a preload
+// type attribute can carry.
+func scriptPreloadTypeLoads(typ string) bool {
+	essence := scriptTypeEssence(typ)
+	return essence == "" || jsMIMEEssences[essence]
+}
+
+// validPort reports whether the URL port, if present, is
+// one a browser accepts (0-65535). Go parses :99999
+// happily; a browser rejects the whole URL, so nothing
+// loads from it and it never becomes the document base.
+func validPort(u *url.URL) bool {
+	port := u.Port()
+	if port == "" {
+		return true
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n <= 65535
 }
 
 // asciiFields splits on ASCII whitespace only: NBSP does
@@ -1135,6 +1239,17 @@ type htmlTag struct {
 	// leading @import rules can be judged; other raw-text
 	// content is inert and discarded.
 	content string
+	// parent is the enclosing element's name ("" at top
+	// level), for elements that only load as a specific
+	// parent's child (<source>, <track>).
+	parent string
+}
+
+var voidElements = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true,
+	"embed": true, "hr": true, "img": true, "input": true,
+	"link": true, "meta": true, "param": true,
+	"source": true, "track": true, "wbr": true,
 }
 
 var rawTextElements = map[string]bool{
@@ -1179,6 +1294,13 @@ func scanTags(body string) []htmlTag {
 		integration bool
 	}
 	var stack []context
+	var elemStack []string
+	parentOf := func() string {
+		if len(elemStack) == 0 {
+			return ""
+		}
+		return elemStack[len(elemStack)-1]
+	}
 	inForeign := func() bool {
 		for i := len(stack) - 1; i >= 0; i-- {
 			if stack[i].integration {
@@ -1234,6 +1356,12 @@ func scanTags(body string) []htmlTag {
 					break
 				}
 			}
+			for k := len(elemStack) - 1; k >= 0; k-- {
+				if elemStack[k] == name {
+					elemStack = elemStack[:k]
+					break
+				}
+			}
 			continue
 		case i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?' || body[i+1] == '/'):
 			// Doctype or bogus comment: to the first '>'.
@@ -1257,14 +1385,17 @@ func scanTags(body string) []htmlTag {
 			case breakoutElements[tag.name] ||
 				tag.name == "font" && (hasAttr(tag, "color") || hasAttr(tag, "face") || hasAttr(tag, "size")):
 				stack = nil // breakout: HTML again
+				elemStack = nil
 			case tag.name == "svg" || tag.name == "math":
 				if !selfClosing {
 					stack = append(stack, context{name: tag.name})
+					elemStack = append(elemStack, tag.name)
 				}
 				continue
 			case isIntegrationPoint(tag):
 				if !selfClosing {
 					stack = append(stack, context{name: tag.name, integration: true})
+					elemStack = append(elemStack, tag.name)
 				}
 				continue
 			case tag.name == "template":
@@ -1272,6 +1403,7 @@ func scanTags(body string) []htmlTag {
 				continue
 			case tag.name == "style":
 				tag.foreign = true
+				tag.parent = parentOf()
 				if !selfClosing {
 					contentEnd, after := rawTextClose(body, lower, i, "style")
 					tag.content = body[i:contentEnd]
@@ -1281,16 +1413,22 @@ func scanTags(body string) []htmlTag {
 				continue
 			default:
 				tag.foreign = true
+				tag.parent = parentOf()
+				if !selfClosing && !voidElements[tag.name] {
+					elemStack = append(elemStack, tag.name)
+				}
 				tags = append(tags, tag)
 				continue
 			}
 		}
+		tag.parent = parentOf()
 		switch {
 		case tag.name == "plaintext":
 			return tags // the rest is text
 		case tag.name == "svg" || tag.name == "math":
 			if !selfClosing {
 				stack = append(stack, context{name: tag.name})
+				elemStack = append(elemStack, tag.name)
 			}
 		case tag.name == "template":
 			i = skipTemplate(body, lower, i)
@@ -1302,6 +1440,11 @@ func scanTags(body string) []htmlTag {
 			tags = append(tags, tag)
 			i = after
 		default:
+			// A self-closing solidus on a non-void HTML
+			// element is ignored: <picture/> stays open.
+			if !voidElements[tag.name] {
+				elemStack = append(elemStack, tag.name)
+			}
 			tags = append(tags, tag)
 		}
 	}
@@ -1451,6 +1594,9 @@ func skipRawText(body, lower string, i int, name string) int {
 // past the closing tag. A fake close (</scriptx>) closes
 // nothing.
 func rawTextClose(body, lower string, i int, name string) (int, int) {
+	if name == "script" {
+		return scriptClose(body, lower, i)
+	}
 	needle := "</" + name
 	for {
 		idx := strings.Index(lower[i:], needle)
@@ -1465,6 +1611,53 @@ func rawTextClose(body, lower string, i int, name string) (int, int) {
 	}
 }
 
+// scriptClose finds a script element's close under the
+// script-data escaped states: after <!-- a nested
+// <script> double-escapes, the next </script> only ends
+// the double escape (the markup after it is still script
+// text), and --> ends the escape. A plain first-</script>
+// scan invents elements out of that text (wave 11).
+func scriptClose(body, lower string, i int) (int, int) {
+	escaped, doubleEscaped := false, false
+	for i < len(body) {
+		lt := strings.IndexByte(body[i:], '<')
+		dash := -1
+		if escaped && !doubleEscaped {
+			dash = strings.Index(body[i:], "-->")
+		}
+		if dash >= 0 && (lt < 0 || dash < lt) {
+			escaped = false
+			i += dash + len("-->")
+			continue
+		}
+		if lt < 0 {
+			break
+		}
+		pos := i + lt
+		switch {
+		case strings.HasPrefix(body[pos:], "<!--"):
+			escaped = true
+			i = pos + len("<!--")
+		case strings.HasPrefix(lower[pos:], "</script") &&
+			tagNameEnds(body, pos+len("</script")):
+			if doubleEscaped {
+				doubleEscaped = false
+				i = skipTagRest(body, pos+len("</script"))
+				continue
+			}
+			return pos, skipTagRest(body, pos+len("</script"))
+		case escaped && !doubleEscaped &&
+			strings.HasPrefix(lower[pos:], "<script") &&
+			tagNameEnds(body, pos+len("<script")):
+			doubleEscaped = true
+			i = pos + len("<script")
+		default:
+			i = pos + 1
+		}
+	}
+	return len(body), len(body)
+}
+
 // cssImports returns the URLs of leading @import rules
 // in a stylesheet: the only position a browser honours
 // them (after @charset and empty @layer statements, CDO/
@@ -1474,26 +1667,53 @@ func rawTextClose(body, lower string, i int, name string) (int, int) {
 func cssImports(content string) []string {
 	css := stripCSSComments(content)
 	var out []string
+	seenCharset, seenRule := false, false
 	i := 0
 	for i < len(css) {
 		i = skipCSSSpace(css, i)
+		if i >= len(css) {
+			break
+		}
+		if end, ok := matchCSSAtRule(css, i, "charset"); ok {
+			_ = end
+			// @charset counts only once, before every
+			// other rule; a second or late @charset is
+			// an unknown at-rule and drops the @imports
+			// after it (wave 40).
+			if seenCharset || seenRule {
+				return out
+			}
+			seenCharset = true
+			stmtEnd, terminated := cssStatementEnd(css, i)
+			if !terminated {
+				return out
+			}
+			i = stmtEnd
+			continue
+		}
+		if _, ok := matchCSSAtRule(css, i, "layer"); ok {
+			seenRule = true
+			stmtEnd, terminated := cssStatementEnd(css, i)
+			if !terminated {
+				return out // a block rule: later imports are inert
+			}
+			i = stmtEnd
+			continue
+		}
+		if kwEnd, ok := matchCSSAtRule(css, i, "import"); ok {
+			seenRule = true
+			end, _ := cssStatementEnd(css, i)
+			if imp := cssImportURL(css[kwEnd:end]); imp != "" {
+				out = append(out, imp)
+			}
+			i = end
+			continue
+		}
 		switch {
 		case strings.HasPrefix(css[i:], "<!--"):
 			i += len("<!--")
 		case strings.HasPrefix(css[i:], "-->"):
 			i += len("-->")
-		case cssAtRule(css, i, "@charset") || cssAtRule(css, i, "@layer"):
-			end, terminated := cssStatementEnd(css, i)
-			if !terminated {
-				return out // a block rule: later imports are inert
-			}
-			i = end
-		case cssAtRule(css, i, "@import"):
-			end, _ := cssStatementEnd(css, i)
-			if imp := cssImportURL(css[i:end]); imp != "" {
-				out = append(out, imp)
-			}
-			i = end
 		default:
 			return out
 		}
@@ -1501,12 +1721,57 @@ func cssImports(content string) []string {
 	return out
 }
 
-func cssAtRule(css string, i int, rule string) bool {
-	if len(css)-i < len(rule) || !strings.EqualFold(css[i:i+len(rule)], rule) {
-		return false
+// matchCSSAtRule matches an at-keyword at i, CSS escapes
+// in the keyword included (@\69mport is @import to a
+// browser), returning the index just past the keyword.
+func matchCSSAtRule(css string, i int, rule string) (int, bool) {
+	if i >= len(css) || css[i] != '@' {
+		return 0, false
 	}
-	rest := i + len(rule)
-	return rest >= len(css) || !isCSSIdent(css[rest])
+	end := cssIdentEnd(css, i+1)
+	if end == i+1 {
+		return 0, false
+	}
+	if !strings.EqualFold(cssUnescape(css[i+1:end]), rule) {
+		return 0, false
+	}
+	return end, true
+}
+
+// cssIdentEnd returns the index just past the CSS
+// identifier starting at i, stepping over escapes whole
+// (a hex escape plus its one whitespace terminator, or a
+// single escaped character).
+func cssIdentEnd(css string, i int) int {
+	for i < len(css) {
+		switch {
+		case css[i] == '\\' && i+1 < len(css) &&
+			css[i+1] != '\n' && css[i+1] != '\r' && css[i+1] != '\f':
+			i++
+			digits := 0
+			for i < len(css) && digits < 6 && isHexDigit(css[i]) {
+				i++
+				digits++
+			}
+			if digits > 0 {
+				if i < len(css) && isHTMLSpace(css[i]) {
+					i++
+				}
+			} else {
+				i++
+			}
+		case isCSSIdent(css[i]):
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func cssAtRule(css string, i int, rule string) bool {
+	_, ok := matchCSSAtRule(css, i, strings.TrimPrefix(rule, "@"))
+	return ok
 }
 
 func isCSSIdent(b byte) bool {
@@ -1571,21 +1836,25 @@ func skipCSSString(css string, i int) int {
 	return i
 }
 
-// cssImportURL extracts the URL from one @import
-// statement: a string literal or url(...) form, CSS
-// escapes resolved.
-func cssImportURL(stmt string) string {
-	rest := strings.TrimSpace(stmt[len("@import"):])
-	if len(rest) >= 4 && strings.EqualFold(rest[:4], "url(") {
-		inner := rest[4:]
-		if end := strings.LastIndex(inner, ")"); end >= 0 {
-			inner = inner[:end]
+// cssImportURL extracts the URL from the part of an
+// @import statement after the keyword: a string literal
+// or url(...) form (the function name may carry CSS
+// escapes, \75rl(...) included), escapes resolved.
+func cssImportURL(rest string) string {
+	rest = strings.Trim(rest, " \t\n\f\r")
+	if end := cssIdentEnd(rest, 0); end > 0 && end < len(rest) &&
+		rest[end] == '(' && strings.EqualFold(cssUnescape(rest[:end]), "url") {
+		inner := rest[end+1:]
+		if close := strings.LastIndex(inner, ")"); close >= 0 {
+			inner = inner[:close]
 		}
-		inner = strings.TrimSpace(inner)
+		inner = strings.Trim(inner, " \t\n\f\r")
 		if len(inner) >= 2 && (inner[0] == '"' || inner[0] == '\'') {
-			inner = inner[1 : skipCSSString(inner, 0)-1]
+			if strEnd := skipCSSString(inner, 0); strEnd >= 2 {
+				inner = inner[1 : strEnd-1]
+			}
 		}
-		return cssUnescape(strings.TrimSpace(inner))
+		return cssUnescape(strings.Trim(inner, " \t\n\f\r"))
 	}
 	if len(rest) >= 1 && (rest[0] == '"' || rest[0] == '\'') {
 		end := skipCSSString(rest, 0)

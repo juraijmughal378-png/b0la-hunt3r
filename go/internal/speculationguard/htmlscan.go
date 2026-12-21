@@ -2,18 +2,26 @@ package speculationguard
 
 import (
 	"html"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // This file is the hardening-wave HTML surface shared in
 // shape with the other HTML guards: only real elements
-// are scanned. Comments, template content and the raw /
-// RCDATA content of script/style/textarea/title (and
-// friends) are inert, attribute names match exactly with
-// quoted values consumed whole and entity-decoded, the
-// first duplicate attribute wins, and a ">" inside a
-// quoted value does not truncate the tag.
+// are scanned. Comments, template and foreign (svg/math)
+// content and the raw / RCDATA content of script, style,
+// textarea, title, noscript and friends are inert,
+// attribute names match exactly with quoted values
+// consumed whole and entity-decoded, the first duplicate
+// attribute wins, and a ">" inside a quoted value does
+// not truncate the tag.
 
 // htmlTag is one parsed start tag. Content carries the
 // raw text of script/style/textarea/title elements.
@@ -26,14 +34,30 @@ type htmlTag struct {
 var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
-	"noembed": true, "noframes": true,
+	"noembed": true, "noframes": true, "noscript": true,
 }
 
-// scanTags calls fn for every start tag outside comments
-// and template content, in document order.
+// scanTags calls fn for every start tag outside comments,
+// template and foreign content, in document order. HTML
+// integration points inside foreign content (wave 20BD:
+// svg foreignObject/desc/title, MathML annotation-xml
+// with an HTML encoding, MathML text integration points)
+// switch back to HTML content, as do breakout elements
+// (p, div, …) that pop out of foreign content entirely —
+// a speculation-rules script there is a real HTML script.
 func scanTags(body string, fn func(htmlTag)) {
-	lower := strings.ToLower(body)
+	// ASCII-only lowering: Unicode lower-casing changes
+	// byte lengths (İ, K) and would shift every index.
+	lower := asciiLower(body)
 	templateDepth := 0
+	type frame struct {
+		name        string
+		integration bool
+	}
+	var stack []frame
+	inForeign := func() bool {
+		return len(stack) > 0 && !stack[len(stack)-1].integration
+	}
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -41,11 +65,22 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			rest := body[i+4:]
+			// Abruptly closed comments <!--> and <!--->
+			// are complete; --!> also closes a comment.
+			if strings.HasPrefix(rest, ">") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(rest, "->") {
+				i += 6
+				continue
+			}
+			end := commentEnd(rest)
 			if end < 0 {
 				return // unterminated comment: rest is inert
 			}
-			i += 4 + end + 3
+			i += 4 + end
 			continue
 		}
 		k := i + 1
@@ -68,7 +103,7 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		name := lower[start:k]
-		attrs, end := parseTagAttrs(body, k)
+		attrs, end, selfClosing := parseTagAttrs(body, k)
 		if end < 0 {
 			return // unterminated tag
 		}
@@ -77,13 +112,22 @@ func scanTags(body string, fn func(htmlTag)) {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			for s := len(stack) - 1; s >= 0; s-- {
+				if stack[s].name == name {
+					stack = stack[:s]
+					break
+				}
+			}
 			continue
 		}
-		if name == "plaintext" {
+		if name == "plaintext" && !inForeign() {
 			return
 		}
 		content := ""
-		if rawTextElements[name] {
+		// Raw/RCDATA consumption is an HTML-content rule;
+		// inside foreign content these names are ordinary
+		// elements and must not swallow past </svg>.
+		if rawTextElements[name] && !inForeign() {
 			close := rawTextClose(lower, name, i)
 			if close < 0 {
 				content = body[i:]
@@ -99,17 +143,120 @@ func scanTags(body string, fn func(htmlTag)) {
 			}
 		}
 		if templateDepth > 0 {
-			if name == "template" {
+			if name == "template" && !inForeign() {
 				templateDepth++
 			}
 			continue
 		}
-		if name == "template" {
+		if inForeign() {
+			switch {
+			case !selfClosing && isIntegrationPoint(name, attrs):
+				stack = append(stack, frame{name, true})
+				continue
+			case isBreakoutElement(name, attrs):
+				// Pop out of foreign content; the element
+				// itself is HTML content and falls through.
+				for len(stack) > 0 && !stack[len(stack)-1].integration {
+					stack = stack[:len(stack)-1]
+				}
+			default:
+				if (name == "svg" || name == "math") && !selfClosing {
+					stack = append(stack, frame{name, false})
+				}
+				continue
+			}
+		}
+		switch name {
+		case "template":
 			templateDepth = 1
+			continue
+		case "svg", "math":
+			if !selfClosing {
+				stack = append(stack, frame{name, false})
+			}
 			continue
 		}
 		fn(htmlTag{name: name, attrs: attrs, content: content})
 	}
+}
+
+// isIntegrationPoint reports whether a start tag inside
+// foreign content switches its children to HTML content:
+// SVG foreignObject/desc/title, MathML text integration
+// points, and annotation-xml carrying an HTML encoding.
+func isIntegrationPoint(name string, attrs map[string]string) bool {
+	switch name {
+	case "foreignobject", "desc", "title",
+		"mi", "mo", "mn", "ms", "mtext":
+		return true
+	case "annotation-xml":
+		enc := attrs["encoding"]
+		return asciiEqualFold(enc, "text/html") ||
+			asciiEqualFold(enc, "application/xhtml+xml")
+	}
+	return false
+}
+
+// isBreakoutElement reports whether a start tag inside
+// foreign content pops out to HTML content (the HTML
+// Standard's breakout list; font only with a color, face
+// or size attribute).
+func isBreakoutElement(name string, attrs map[string]string) bool {
+	switch name {
+	case "b", "big", "blockquote", "body", "br", "center",
+		"code", "dd", "div", "dl", "dt", "em", "embed",
+		"h1", "h2", "h3", "h4", "h5", "h6", "head", "hr",
+		"i", "img", "li", "listing", "menu", "meta", "nobr",
+		"ol", "p", "pre", "ruby", "s", "small", "span",
+		"strong", "strike", "sub", "sup", "table", "tt",
+		"u", "ul", "var":
+		return true
+	case "font":
+		_, color := attrs["color"]
+		_, face := attrs["face"]
+		_, size := attrs["size"]
+		return color || face || size
+	}
+	return false
+}
+
+// commentEnd returns the index just past the --> or --!>
+// that closes a comment body, or -1 if it never closes.
+func commentEnd(rest string) int {
+	for i := 0; i+2 < len(rest); {
+		j := strings.Index(rest[i:], "--")
+		if j < 0 {
+			return -1
+		}
+		i += j
+		if i+2 < len(rest) && rest[i+2] == '>' {
+			return i + 3
+		}
+		if i+3 < len(rest) && rest[i+2] == '!' && rest[i+3] == '>' {
+			return i + 4
+		}
+		i++
+	}
+	return -1
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices stay aligned with the input.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// asciiEqualFold is ASCII case-insensitive equality: the
+// script type match must not fold ſ to s the way Unicode
+// case folding does.
+func asciiEqualFold(a, b string) bool {
+	return len(a) == len(b) && asciiLower(a) == asciiLower(b)
 }
 
 // rawTextClose finds a real </name close tag (name
@@ -134,26 +281,38 @@ func rawTextClose(lower, name string, from int) int {
 // parseTagAttrs parses attributes from just after a tag
 // name to the closing ">", returning the attribute map
 // (lower-cased exact names, first duplicate wins, values
-// entity-decoded) and the index just past ">", or -1 if
-// the tag never closes.
-func parseTagAttrs(s string, i int) (map[string]string, int) {
+// entity-decoded), the index just past ">", and whether
+// the tag spelled an immediate self-closing "/>" — or
+// end -1 if the tag never closes.
+func parseTagAttrs(s string, i int) (map[string]string, int, bool) {
 	attrs := map[string]string{}
 	for i < len(s) {
-		for i < len(s) && (isHTMLSpace(s[i]) || s[i] == '/') {
+		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
 		if i >= len(s) {
-			return nil, -1
+			return nil, -1, false
 		}
 		if s[i] == '>' {
-			return attrs, i + 1
+			return attrs, i + 1, false
+		}
+		if s[i] == '/' {
+			// Only an immediate "/>" is self-closing; a
+			// solidus before an attribute name is a parse
+			// error browsers recover from by continuing
+			// with the attribute.
+			if i+1 < len(s) && s[i+1] == '>' {
+				return attrs, i + 2, true
+			}
+			i++
+			continue
 		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' &&
 			s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := asciiLower(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -188,7 +347,7 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 			}
 		}
 	}
-	return nil, -1
+	return nil, -1, false
 }
 
 func isHTMLSpace(c byte) bool {
@@ -210,7 +369,7 @@ func cleanURLRef(raw string) string {
 	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
 		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	if scheme := urlSchemeOf(raw); scheme != "" &&
 		scheme != "http" && scheme != "https" {
 		return raw // opaque scheme: backslashes are data
@@ -238,14 +397,67 @@ func urlSchemeOf(raw string) string {
 	return ""
 }
 
+// normalizeHostSpelling folds the host spellings WHATWG
+// URL parsing folds before origin comparison:
+// percent-decoding, fullwidth letters/digits, and the
+// unicode full stops that read as label separators.
+func normalizeHostSpelling(host string) string {
+	if decoded, err := url.PathUnescape(host); err == nil &&
+		!strings.ContainsAny(decoded, "/@:?#[]") {
+		host = decoded
+	}
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			return 'A' + (r - 'Ａ')
+		case r == '。' || r == '．' || r == '｡':
+			return '.'
+		}
+		return r
+	}, host)
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+// isLoopbackHost reports whether host is a loopback name
+// or address in any spelling browsers treat as loopback:
+// localhost and *.localhost, 127/8 in dotted, short, hex,
+// octal or integer form, and ::1 (including IPv4-mapped).
+func isLoopbackHost(host string) bool {
+	host = normalizeHostSpelling(host)
+	if i := strings.Index(host, "%"); i >= 0 {
+		host = host[:i] // IPv6 zone, if any
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip, ok := parseWHATWGIPv4(host); ok {
+		return strings.HasPrefix(ip, "127.")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // canonicalHostname folds a hostname the way WHATWG URL
-// parsing does for origin comparison: lower case, one
-// trailing dot dropped, and IPv4 spellings (127.1,
-// 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
+// parsing does for origin comparison: spelling folds
+// above, IPv4 spellings (127.1, 0x7f000001, 0177.0.0.1,
+// 2130706433) in dotted decimal, IPv6 in compressed form,
+// and every loopback spelling to one name.
 func canonicalHostname(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = normalizeHostSpelling(host)
+	if isLoopbackHost(host) {
+		return "localhost"
+	}
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
 	return host
 }

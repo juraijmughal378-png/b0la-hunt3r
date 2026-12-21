@@ -55,7 +55,9 @@ package signedurl
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -104,17 +106,20 @@ var signatureParams = map[string]bool{
 var weakSignatureParams = map[string]bool{
 	"token": true, "sign": true, "authkey": true,
 	"hmac": true,
+	// imgix s=, JWT/access-token spellings (wave 32).
+	"s": true, "jwt": true, "accesstoken": true,
 }
 
 // durationParams carry lifetime in seconds directly.
 var durationParams = map[string]bool{
 	"xamzexpires": true, "xgoogexpires": true,
-	"expiresin": true,
+	"expiresin": true, "ttl": true,
 }
 
 // epochParams carry an absolute expiry instant.
 var epochParams = map[string]bool{
 	"expires": true, "exp": true, "expiry": true, "se": true,
+	"expiresat": true, "expiration": true, "validuntil": true,
 }
 
 var urlRe = regexp.MustCompile(`(?i)https?://[^\s"'<>\\)\]]+`)
@@ -123,6 +128,12 @@ var urlRe = regexp.MustCompile(`(?i)https?://[^\s"'<>\\)\]]+`)
 // string in a response body; observe() still requires a
 // signature parameter, so ordinary links stay quiet.
 var relativeURLRe = regexp.MustCompile(`/[^\s"'<>\\)\]]*\?[^\s"'<>\\)\]]+`)
+
+// bareRelativeURLRe finds dot-relative, bare-relative and
+// query-only links in a body ("../download?sig=…",
+// "download?sig=…", "?sig=…&expires_in=…", wave 6);
+// observe() still requires a signature parameter.
+var bareRelativeURLRe = regexp.MustCompile(`(?:\.\.?/)?[A-Za-z0-9][A-Za-z0-9._~%/-]*\?[^\s"'<>\\)\]]+|\?[A-Za-z0-9][^\s"'<>\\)\]]*`)
 
 // Entry is one (method, scheme://host, expiry parameter)
 // inventory row. MaxLifetimeSeconds is 0 when no lifetime
@@ -212,7 +223,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// ("/download?sig=…&expires_in=…"). A match whose
 		// preceding byte is alphanumeric or a dot is the
 		// path tail of an absolute URL already collected.
-		for _, loc := range relativeURLRe.FindAllStringIndex(body, -1) {
+		for _, loc := range append(relativeURLRe.FindAllStringIndex(body, -1),
+			bareRelativeURLRe.FindAllStringIndex(body, -1)...) {
 			if loc[0] > 0 {
 				prev := body[loc[0]-1]
 				if prev == '.' || prev == '/' || prev == ':' ||
@@ -313,14 +325,14 @@ func rank(verdict string) int {
 // observe judges one candidate URL. ok is false when it
 // carries no signature-shaped parameter.
 func observe(raw string) (observation, bool) {
-	parsed, err := url.Parse(strings.TrimRight(raw, ".,;"))
+	parsed, err := url.Parse(strings.TrimRight(raw, ".,;*}`|"))
 	if err != nil {
 		return observation{}, false
 	}
 	// A relative presigned URL ("/download?sig=…") has no
 	// host to record; an opaque scheme:path is not a
 	// presigned URL shape (wave 41).
-	if parsed.Host == "" && (parsed.Scheme != "" || parsed.Path == "") {
+	if parsed.Host == "" && (parsed.Scheme != "" || (parsed.Path == "" && parsed.RawQuery == "")) {
 		return observation{}, false
 	}
 	// Semicolon separators and percent-encoded separators
@@ -329,6 +341,18 @@ func observe(raw string) (observation, bool) {
 	// (wave 41). A semicolon only separates when a
 	// parameter name follows: Tencent q-sign-time carries
 	// "start;end" inside one value (2026-12-19).
+	// Fragment-carried parameters (#sig=…&expires_in=…)
+	// are the same capability in SPA download links
+	// (wave 32).
+	if frag := parsed.Fragment; strings.Contains(frag, "=") {
+		if i := strings.Index(frag, "?"); i >= 0 {
+			frag = frag[i+1:]
+		}
+		if parsed.RawQuery != "" {
+			parsed.RawQuery += "&"
+		}
+		parsed.RawQuery += frag
+	}
 	parsed.RawQuery = strings.NewReplacer(
 		"%26", "&", "%3D", "=", "%3d", "=").Replace(parsed.RawQuery)
 	parsed.RawQuery = replaceSemicolonSeparators(parsed.RawQuery)
@@ -341,6 +365,8 @@ func observe(raw string) (observation, bool) {
 	type qparam struct{ norm, name, value string }
 	params := []qparam{}
 	signed, weakSigned, hasExpiry := false, false, false
+	strongSigned, samlMarker := false, false
+	hasPolicy, hasKeyPair := false, false
 	for name, values := range query {
 		norm := normalise(name)
 		for _, value := range values {
@@ -351,8 +377,36 @@ func observe(raw string) (observation, bool) {
 				if durationParams[norm] || epochParams[norm] {
 					hasExpiry = true
 				}
+				// Tencent window, Qiniu e=<epoch> beside
+				// token=, and CloudFront Policy+Key-Pair-Id
+				// all carry expiry a weak signature can
+				// pair with (wave 6).
+				if norm == "qsigntime" || norm == "qkeytime" {
+					hasExpiry = true
+				}
+				if norm == "e" {
+					if _, ok := epochSeconds(value); ok {
+						hasExpiry = true
+					}
+				}
+				if norm == "policy" {
+					hasPolicy = true
+				}
+				if norm == "keypairid" {
+					hasKeyPair = true
+				}
 				if signatureParams[norm] {
 					signed = true
+					if norm != "signature" && norm != "sig" {
+						strongSigned = true
+					}
+				}
+				// A JWT riding as token=/jwt= carries
+				// its expiry in its claims (wave 32).
+				if weakSignatureParams[norm] {
+					if _, _, _, hasExp := jwtClaims(value); hasExp {
+						hasExpiry = true
+					}
 				}
 				if weakSignatureParams[norm] {
 					weakSigned = true
@@ -370,11 +424,20 @@ func observe(raw string) (observation, bool) {
 				// capability (2026-12-19).
 				if norm == "samlrequest" || norm == "samlresponse" ||
 					norm == "sigalg" {
-					return observation{}, false
+					samlMarker = true
 				}
 			}
 			params = append(params, qparam{norm, canonicalParam(norm, name), value})
 		}
+	}
+	if hasPolicy && hasKeyPair {
+		hasExpiry = true
+	}
+	// SAML suppression applies to the generic message
+	// signature only; a cloud signature beside a stray
+	// SigAlg is still a presigned URL (wave 32).
+	if samlMarker && !strongSigned {
+		return observation{}, false
 	}
 	if !signed && !(weakSigned && hasExpiry) {
 		return observation{}, false
@@ -410,6 +473,16 @@ func observe(raw string) (observation, bool) {
 		// Relative link: the path is never recorded.
 		ob.endpoint = "(relative)"
 	}
+	// Every mechanism that proves a lifetime is
+	// considered; the longest proven lifetime wins across
+	// mechanisms too, not only within one (wave 6). Ties
+	// keep the earlier mechanism / smallest parameter
+	// name, deterministically.
+	consider := func(param string, life int64) {
+		if !ob.proven || life > ob.lifetime {
+			ob.param, ob.lifetime, ob.proven = param, life, true
+		}
+	}
 	// Duration expiry proves lifetime directly; when
 	// several are present the longest proven lifetime
 	// wins (ties keep the smallest parameter name).
@@ -417,18 +490,15 @@ func observe(raw string) (observation, bool) {
 		if !durationParams[p.norm] {
 			continue
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(p.value), 10, 64)
-		if err != nil && isAllDigits(strings.TrimSpace(p.value)) {
-			n, err = math.MaxInt64, nil
+		n, ok := parseDurationValue(p.value)
+		// A ttl at epoch scale is an instant, not a
+		// duration; it stays unjudgeable (wave 32).
+		if ok && p.norm == "ttl" && n >= 1_000_000_000 {
+			continue
 		}
-		if err == nil && n >= 0 {
-			if !ob.proven || n > ob.lifetime {
-				ob.param, ob.lifetime, ob.proven = p.name, n, true
-			}
+		if ok && n >= 0 {
+			consider(p.name, n)
 		}
-	}
-	if ob.proven {
-		return ob, true
 	}
 	// Paired timestamps: iat + exp epoch pair, X-Amz-Date
 	// / X-Goog-Date + epoch Expires, Azure SAS st + se,
@@ -440,12 +510,12 @@ func observe(raw string) (observation, bool) {
 	epochWindow := func(issues, expiries []qparam) (string, int64, bool) {
 		best, param, proven := int64(0), "", false
 		for _, exp := range expiries {
-			epoch, ok := epochSeconds(exp.value)
+			epoch, ok := epochSecondsISO(exp.value)
 			if !ok {
 				continue
 			}
 			for _, iss := range issues {
-				issued, ok := epochSeconds(iss.value)
+				issued, ok := epochSecondsISO(iss.value)
 				if !ok || epoch < issued {
 					continue
 				}
@@ -461,21 +531,19 @@ func observe(raw string) (observation, bool) {
 		return param, best, proven
 	}
 	if param, life, ok := epochWindow(valuesOf("iat"), valuesOf("exp")); ok {
-		ob.param, ob.lifetime, ob.proven = param, life, true
-		return ob, true
+		consider(param, life)
 	}
 	// X-Amz-Date / X-Goog-Date issue instants, as epoch
 	// qparams so the same window rule applies.
 	var dateIssues []qparam
 	for _, d := range valuesOf("xamzdate", "xgoogdate") {
-		if issued, err := time.Parse("20060102T150405Z", strings.TrimSpace(d.value)); err == nil {
+		if issued, ok := parseIssueDate(d.value); ok {
 			dateIssues = append(dateIssues, qparam{d.norm, d.name,
 				strconv.FormatInt(issued.Unix(), 10)})
 		}
 	}
 	if param, life, ok := epochWindow(dateIssues, valuesOf("expires")); ok {
-		ob.param, ob.lifetime, ob.proven = param, life, true
-		return ob, true
+		consider(param, life)
 	}
 	// Azure SAS st + se (RFC3339; zone-less spellings are
 	// read as UTC, as Azure emits both).
@@ -507,8 +575,7 @@ func observe(raw string) (observation, bool) {
 			}
 		}
 		if proven {
-			ob.param, ob.lifetime, ob.proven = param, best, true
-			return ob, true
+			consider(param, best)
 		}
 	}
 	// Tencent q-sign-time / q-key-time "start;end".
@@ -520,13 +587,8 @@ func observe(raw string) (observation, bool) {
 		start, ok1 := epochSeconds(startText)
 		end, ok2 := epochSeconds(endText)
 		if ok1 && ok2 && end >= start {
-			if life := end - start; !ob.proven || life > ob.lifetime {
-				ob.param, ob.lifetime, ob.proven = p.name, life, true
-			}
+			consider(p.name, end-start)
 		}
-	}
-	if ob.proven {
-		return ob, true
 	}
 	// Akamai token st/exp window; an exp with no st is
 	// inventoried unjudgeable under "exp".
@@ -537,11 +599,33 @@ func observe(raw string) (observation, bool) {
 			continue
 		}
 		if start >= 0 && end >= start {
-			if life := end - start; !ob.proven || life > ob.lifetime {
-				ob.param, ob.lifetime, ob.proven = "exp", life, true
-			}
+			consider("exp", end-start)
 		} else {
 			akamaiExpOnly = true
+		}
+	}
+	// JWT claims window: exp-iat proven from the token
+	// itself; exp alone is unjudgeable below (wave 32).
+	jwtExpOnly := false
+	for _, p := range params {
+		if !weakSignatureParams[p.norm] {
+			continue
+		}
+		iat, exp, hasIat, hasExp := jwtClaims(p.value)
+		if hasExp && hasIat && exp >= iat {
+			consider("exp", exp-iat)
+		} else if hasExp {
+			jwtExpOnly = true
+		}
+	}
+	// CloudFront custom policy: DateGreaterThan and
+	// DateLessThan epoch bounds prove the window
+	// (wave 32).
+	if hasPolicy && hasKeyPair {
+		for _, p := range valuesOf("policy") {
+			if start, end, ok := cloudFrontPolicyWindow(p.value); ok && end >= start {
+				consider("Policy", end-start)
+			}
 		}
 	}
 	if ob.proven {
@@ -551,13 +635,21 @@ func observe(raw string) (observation, bool) {
 	// smallest parameter name, deterministically. Empty
 	// values do not count (2026-12-19).
 	for _, p := range params {
-		if (epochParams[p.norm] || durationParams[p.norm]) &&
-			strings.TrimSpace(p.value) != "" {
+		if strings.TrimSpace(p.value) == "" {
+			continue
+		}
+		expiryShaped := epochParams[p.norm] || durationParams[p.norm] ||
+			p.norm == "qsigntime" || p.norm == "qkeytime" ||
+			(p.norm == "policy" && hasKeyPair)
+		if p.norm == "e" {
+			_, expiryShaped = epochSeconds(p.value)
+		}
+		if expiryShaped {
 			ob.param = p.name
 			return ob, true
 		}
 	}
-	if akamaiExpOnly {
+	if akamaiExpOnly || jwtExpOnly {
 		ob.param = "exp"
 		return ob, true
 	}
@@ -576,7 +668,8 @@ func normalise(name string) string {
 			continue
 		}
 		switch r {
-		case '_', '-', '.':
+		case '_', '-', '.', '[', ']':
+			// sig[]=… is the same parameter (wave 6).
 			continue
 		}
 		b.WriteRune(unicode.ToLower(r))
@@ -633,8 +726,27 @@ func epochSeconds(value string) (int64, bool) {
 	// scale keeps the pinned overflow clamp.
 	if n >= 100_000_000_000 && n < 100_000_000_000_000 {
 		n /= 1000
+	} else if n >= 100_000_000_000_000 && n < 100_000_000_000_000_000 {
+		// Microsecond scale (wave 6): reading it as
+		// seconds invents a millennia-long lifetime.
+		n /= 1_000_000
 	}
 	return n, true
+}
+
+// epochSecondsISO is epochSeconds plus ISO-8601 spellings
+// (iat/exp minted as timestamps, wave 6).
+func epochSecondsISO(value string) (int64, bool) {
+	if n, ok := epochSeconds(value); ok {
+		return n, true
+	}
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02"} {
+		if parsedTime, err := time.Parse(layout, value); err == nil {
+			return parsedTime.Unix(), true
+		}
+	}
+	return 0, false
 }
 
 // akamaiWindow reads an Akamai token-auth value
@@ -648,15 +760,18 @@ func akamaiWindow(value string) (start, end int64, ok bool) {
 		if !found {
 			continue
 		}
+		// Duplicated fields prove the longest window,
+		// as duplicated parameters do (wave 6): earliest
+		// st, latest exp, any non-empty hmac.
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "hmac":
-			hasHMAC = strings.TrimSpace(fieldValue) != ""
+			hasHMAC = hasHMAC || strings.TrimSpace(fieldValue) != ""
 		case "exp":
-			if epoch, parsed := epochSeconds(fieldValue); parsed {
+			if epoch, parsed := epochSeconds(fieldValue); parsed && (!ok || epoch > end) {
 				end, ok = epoch, true
 			}
 		case "st":
-			if epoch, parsed := epochSeconds(fieldValue); parsed {
+			if epoch, parsed := epochSeconds(fieldValue); parsed && (start < 0 || epoch < start) {
 				start = epoch
 			}
 		}
@@ -933,11 +1048,25 @@ func displayEndpoint(endpoint string) string {
 		return endpoint
 	}
 	if scheme, rest, found := strings.Cut(endpoint, "://"); found {
+		scheme = strings.ToLower(scheme)
+		if scheme == "" || containsSecretShape(scheme) {
+			return "{redacted}"
+		}
+		for i, r := range scheme {
+			ok := (r >= 'a' && r <= 'z') ||
+				(i > 0 && ((r >= '0' && r <= '9') || r == '+' || r == '-' || r == '.'))
+			if !ok {
+				return "{redacted}"
+			}
+		}
 		host := rest
 		if i := strings.IndexAny(host, "/?#"); i >= 0 {
 			host = host[:i]
 		}
-		return strings.ToLower(scheme) + "://" + normaliseHost(scheme, host)
+		if i := strings.LastIndex(host, "@"); i >= 0 {
+			host = host[i+1:]
+		}
+		return scheme + "://" + normaliseHost(scheme, host)
 	}
 	if strings.HasPrefix(endpoint, "//") {
 		host := endpoint[2:]
@@ -967,6 +1096,9 @@ func normaliseHost(scheme, host string) string {
 		host = host[1 : len(host)-1]
 	}
 	host = strings.TrimRight(host, ".")
+	if ip := parseLooseIPv4(host); ip != nil {
+		host = ip.String()
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
@@ -983,13 +1115,18 @@ func normaliseHost(scheme, host string) string {
 				judged = decoded
 			}
 			if label != "{redacted}" &&
-				(containsSecretShape(judged) || models.IsTokenPathSegment(judged)) {
+				(containsSecretShape(judged) || models.IsTokenPathSegment(judged) ||
+					(len(judged) >= 16 && models.FoldPathSegment(judged) != judged)) {
 				labels[i] = "{redacted}"
 			}
 		}
 		host = strings.Join(labels, ".")
 	}
-	if port != "" && isAllDigits(port) {
+	if port != "" && !isAllDigits(port) {
+		// A non-numeric port in a hand-built endpoint
+		// never prints verbatim (wave 6).
+		port = "{redacted}"
+	} else if port != "" {
 		port = strings.TrimLeft(port, "0")
 		if port == "" {
 			port = "0"
@@ -1027,6 +1164,218 @@ func canonicalParam(norm, name string) string {
 		return "q-sign-time"
 	case "qkeytime":
 		return "q-key-time"
+	case "e":
+		return "e"
+	case "policy":
+		return "Policy"
+	case "ttl":
+		return "ttl"
+	case "expiresat":
+		return "expires_at"
+	case "expiration":
+		return "expiration"
+	case "validuntil":
+		return "valid_until"
 	}
 	return name
+}
+
+// parseDurationValue reads a duration expiry: plain
+// seconds, float seconds (3600.0) and unit spellings
+// (30d, 24h, 15m, 90s, 2w) some minters emit (wave 32).
+// An all-digits value beyond int64 clamps.
+func parseDurationValue(value string) (int64, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	multiplier := float64(1)
+	switch value[len(value)-1] {
+	case 's', 'S':
+		value = value[:len(value)-1]
+	case 'm', 'M':
+		multiplier, value = 60, value[:len(value)-1]
+	case 'h', 'H':
+		multiplier, value = 3600, value[:len(value)-1]
+	case 'd', 'D':
+		multiplier, value = 86400, value[:len(value)-1]
+	case 'w', 'W':
+		multiplier, value = 604800, value[:len(value)-1]
+	}
+	value = strings.TrimSpace(value)
+	if isAllDigits(value) && multiplier == 1 {
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return math.MaxInt64, true
+		}
+		return n, true
+	}
+	f, err := strconv.ParseFloat(value, 64)
+	if err != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	seconds := f * multiplier
+	if seconds >= float64(math.MaxInt64) {
+		return math.MaxInt64, true
+	}
+	return int64(seconds), true
+}
+
+// parseIssueDate reads X-Amz-Date / X-Goog-Date in the
+// compact SigV4 spelling and ISO-8601 variants.
+func parseIssueDate(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{
+		"20060102T150405Z", time.RFC3339,
+		"2006-01-02T15:04:05", "2006-01-02",
+	} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// jwtClaims reads iat/exp from a JWT payload without
+// recording any claim value beyond the two instants.
+// Only the three-part base64url shape counts.
+func jwtClaims(value string) (iat, exp int64, hasIat, hasExp bool) {
+	parts := strings.Split(strings.TrimSpace(value), ".")
+	if len(parts) != 3 {
+		return 0, 0, false, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		if payload, err = base64.URLEncoding.DecodeString(parts[1]); err != nil {
+			return 0, 0, false, false
+		}
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return 0, 0, false, false
+	}
+	if n, ok := claims["iat"].(float64); ok {
+		iat, hasIat = int64(n), true
+	}
+	if n, ok := claims["exp"].(float64); ok {
+		exp, hasExp = int64(n), true
+	}
+	return iat, exp, hasIat, hasExp
+}
+
+// cloudFrontPolicyWindow extracts the DateGreaterThan /
+// DateLessThan AWS:EpochTime bounds from a CloudFront
+// custom policy, in standard or CloudFront's own
+// base64 alphabet (-, _, ~ for +, =, /).
+func cloudFrontPolicyWindow(value string) (start, end int64, ok bool) {
+	value = strings.TrimSpace(value)
+	candidates := []string{value,
+		strings.NewReplacer("-", "+", "_", "=", "~", "/").Replace(value)}
+	var decoded []byte
+	for _, candidate := range candidates {
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding, base64.RawStdEncoding,
+			base64.URLEncoding, base64.RawURLEncoding,
+		} {
+			if raw, err := enc.DecodeString(candidate); err == nil {
+				decoded = raw
+				break
+			}
+		}
+		if decoded != nil {
+			break
+		}
+	}
+	if decoded == nil {
+		return 0, 0, false
+	}
+	var doc any
+	if err := json.Unmarshal(decoded, &doc); err != nil {
+		return 0, 0, false
+	}
+	var walk func(node any)
+	walk = func(node any) {
+		switch typed := node.(type) {
+		case map[string]any:
+			for key, child := range typed {
+				if epoch, isNum := epochBound(child); isNum {
+					switch key {
+					case "DateGreaterThan":
+						if !ok || epoch < start {
+							start = epoch
+						}
+						ok = true
+					case "DateLessThan":
+						if end == 0 || epoch > end {
+							end = epoch
+						}
+					}
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range typed {
+				walk(child)
+			}
+		}
+	}
+	walk(doc)
+	return start, end, ok && end != 0
+}
+
+func epochBound(node any) (int64, bool) {
+	inner, isMap := node.(map[string]any)
+	if !isMap {
+		return 0, false
+	}
+	n, isNum := inner["AWS:EpochTime"].(float64)
+	return int64(n), isNum
+}
+
+// parseLooseIPv4 reads inet_aton spellings (2130706433,
+// 0177.0.0.1, 0x7f.1, 127.1) so they group with the
+// canonical address (wave 32). A single small decimal
+// label stays a hostname.
+func parseLooseIPv4(host string) net.IP {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil
+	}
+	values := make([]uint64, len(parts))
+	loose := len(parts) > 1
+	for i, part := range parts {
+		if part == "" || strings.Contains(part, "_") {
+			return nil
+		}
+		v, err := strconv.ParseUint(part, 0, 64)
+		if err != nil {
+			return nil
+		}
+		values[i] = v
+		if strings.HasPrefix(strings.ToLower(part), "0x") ||
+			(len(part) > 1 && part[0] == '0') {
+			loose = true
+		}
+	}
+	if !loose && values[0] <= 255 {
+		return nil
+	}
+	for _, v := range values[:len(values)-1] {
+		if v > 255 {
+			return nil
+		}
+	}
+	last := values[len(values)-1]
+	if last >= uint64(1)<<(8*(5-len(values))) {
+		return nil
+	}
+	ip := make(net.IP, 4)
+	for i, v := range values[:len(values)-1] {
+		ip[i] = byte(v)
+	}
+	for i := 3; i >= len(values)-1; i-- {
+		ip[i] = byte(last)
+		last >>= 8
+	}
+	return ip
 }

@@ -10,6 +10,11 @@ import (
 	"unicode/utf8"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Hardening wave 8 (2026-12-16) JS surface, shared in shape
 // with the other JS guards: comments are blanked, identifier
 // unicode escapes are decoded and unicode whitespace is
@@ -25,6 +30,16 @@ func codeView(body string) string {
 	var b strings.Builder
 	b.Grow(len(body))
 	prev := byte(0) // last significant byte emitted
+	// prevWord is the last identifier word (for
+	// regex-after-keyword: return /re/ is a regex, not
+	// division); property names after a dot never set it.
+	prevWord := ""
+	inWord := false
+	afterDot := false
+	// run tracks a run of adjacent + or - so x++ / y is
+	// division while x + /re/ and x+++ /re/ are regexes.
+	runChar := byte(0)
+	runLen := 0
 	i := 0
 	for i < len(body) {
 		c := body[i]
@@ -34,6 +49,7 @@ func codeView(body string) string {
 				i++
 			}
 			b.WriteByte(' ')
+			inWord, runLen = false, 0
 		case c == '/' && i+1 < len(body) && body[i+1] == '*':
 			end := strings.Index(body[i+2:], "*/")
 			if end < 0 {
@@ -42,6 +58,7 @@ func codeView(body string) string {
 				i += 2 + end + 2
 			}
 			b.WriteByte(' ')
+			inWord, runLen = false, 0
 		case c == '<' && strings.HasPrefix(body[i:], "<!--"):
 			end := strings.Index(body[i+4:], "-->")
 			if end < 0 {
@@ -50,6 +67,7 @@ func codeView(body string) string {
 				i += 4 + end + 3
 			}
 			b.WriteByte(' ')
+			inWord, runLen = false, 0
 		case c == '\'' || c == '"' || c == '`':
 			quote := c
 			b.WriteByte(c)
@@ -71,11 +89,11 @@ func codeView(body string) string {
 				}
 				i++
 			}
-			prev = '"'
-		case c == '/' && regexAllowed(prev):
+			prev, prevWord, inWord, afterDot, runLen = '"', "", false, false, 0
+		case c == '/' && (regexAllowed(prev) || regexAfterKeyword(prevWord)):
 			i = scanRegex(body, i)
 			b.WriteByte('0')
-			prev = '0'
+			prev, prevWord, inWord, afterDot, runLen = '0', "", false, false, 0
 		case c == '\\' && i+1 < len(body) && body[i+1] == 'u':
 			if r, n, ok := decodeUnicodeEscape(body[i:]); ok &&
 				(r == '$' || r == '_' || r >= 0x80 ||
@@ -84,30 +102,94 @@ func codeView(body string) string {
 				b.WriteRune(r)
 				i += n
 				prev = 'a'
+				if r < 0x80 && !afterDot {
+					if inWord {
+						if len(prevWord) < 16 {
+							prevWord += string(r)
+						}
+					} else {
+						prevWord, inWord = string(r), true
+					}
+				} else if r >= 0x80 {
+					prevWord, inWord = "", true
+				}
+				runLen = 0
 			} else {
 				b.WriteByte(c)
 				i++
-				prev = c
+				prev, prevWord, inWord, runLen = c, "", false, 0
 			}
 		case c >= 0x80:
 			r, size := utf8.DecodeRuneInString(body[i:])
 			if isJSWhitespace(r) {
 				b.WriteByte(' ')
+				inWord, runLen = false, 0
 			} else {
 				b.WriteString(body[i : i+size])
-				prev = 'a'
+				prev, prevWord, inWord, runLen = 'a', "", true, 0
 			}
 			i += size
+		case c == '\v' || c == '\f':
+			// JS whitespace Go's \s does not fully cover.
+			b.WriteByte(' ')
+			inWord, runLen = false, 0
+			i++
 		default:
 			b.WriteByte(c)
-			if c != ' ' && c != '\t' && c != '\n' && c != '\r' &&
-				c != '\f' && c != '\v' {
+			switch {
+			case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+				inWord, runLen = false, 0
+			case c == '$' || c == '_' ||
+				('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+				('0' <= c && c <= '9'):
 				prev = c
+				if afterDot {
+					prevWord, inWord = "", true
+				} else if inWord {
+					// Cap the tracked word: only keyword
+					// length matters, and appending to a
+					// body-length identifier is quadratic.
+					if len(prevWord) < 16 {
+						prevWord += string(c)
+					}
+				} else {
+					prevWord, inWord = string(c), true
+				}
+				runLen = 0
+			case c == '+' || c == '-':
+				if runChar == c {
+					runLen++
+				} else {
+					runChar, runLen = c, 1
+				}
+				if runLen == 2 {
+					prev = 'a' // ++/-- yields a value: / is division
+				} else {
+					prev = c
+				}
+				prevWord, inWord, afterDot = "", false, false
+			default:
+				prev = c
+				prevWord, inWord, runLen = "", false, 0
+				afterDot = c == '.'
 			}
 			i++
 		}
 	}
 	return b.String()
+}
+
+// regexAfterKeyword reports whether a slash after this
+// word starts a regex literal, not division (return /re/).
+// Property names after a dot never reach here as words.
+func regexAfterKeyword(word string) bool {
+	switch word {
+	case "return", "typeof", "case", "delete", "void", "in",
+		"instanceof", "new", "yield", "await", "else", "do",
+		"throw", "of":
+		return true
+	}
+	return false
 }
 
 func isJSWhitespace(r rune) bool {
@@ -269,6 +351,16 @@ func parseLiteralConcat(s string, i int) (string, int, bool) {
 	if !ok {
 		return "", end, false
 	}
+	// Bound the joined value: a script/scope URL beyond
+	// this is not inventoried, and unbounded joining of
+	// many small literals would copy quadratically.
+	const maxConcatValue = 16384
+	if len(value) > maxConcatValue {
+		return "", end, false
+	}
+	var joined strings.Builder
+	joined.WriteString(value)
+	total := len(value)
 	for {
 		j := end
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' ||
@@ -276,13 +368,17 @@ func parseLiteralConcat(s string, i int) (string, int, bool) {
 			j++
 		}
 		if j >= len(s) || s[j] != '+' {
-			return value, end, true
+			return joined.String(), end, true
 		}
 		next, nextEnd, ok := parseJSString(s, j+1)
 		if !ok {
 			return "", end, false
 		}
-		value += next
+		if total+len(next) > maxConcatValue {
+			return "", nextEnd, false
+		}
+		joined.WriteString(next)
+		total += len(next)
 		end = nextEnd
 	}
 }
@@ -339,6 +435,18 @@ func decodeJSEscape(s string, i int) (string, int) {
 // comparison does: case, a trailing dot, IPv6 spelling and
 // WHATWG IPv4 spellings (127.1, 0x7f000001, 0177.0.0.1).
 func canonicalHost(host string) string {
+	// Browser host parsing (UTS-46) folds fullwidth ASCII
+	// and ideographic/fullwidth dots before resolving:
+	// ｌocalhost and app。test are localhost/app.test.
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case r == '\u3002' || r == '\uff61':
+			return '.'
+		}
+		return r
+	}, host)
 	host = strings.ToLower(strings.Trim(host, "[]"))
 	host = strings.TrimSuffix(host, ".")
 	if ip := net.ParseIP(host); ip != nil {
@@ -452,7 +560,7 @@ func cleanURLRef(ref string) string {
 	ref = strings.Trim(ref, " \x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 		"\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19"+
 		"\x1a\x1b\x1c\x1d\x1e\x1f")
-	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
+	ref = wsStripReplacer.Replace(ref)
 	ref = strings.ReplaceAll(ref, "\\", "/")
 	// WHATWG special-scheme parsing ignores any number of
 	// slashes before the authority: https:/host, https:///host
@@ -473,19 +581,33 @@ func cleanURLRef(ref string) string {
 	return ref
 }
 
-// normalizeBracketConcat joins bracket literal
-// concatenation (['service'+'Worker']) into the single
-// literal member a JS engine reads.
+// normalizeBracketConcat joins bracket literal member
+// access (['service'+'Worker'], ['service\u0057orker'],
+// [`serviceWorker`]) into the single literal member a JS
+// engine reads. Only member position (after an identifier,
+// ), ], } or ?.) is rewritten, so array literals and
+// computed keys keep their spelling; total literal
+// scanning per pass is budgeted so adversarial escaped
+// quotes cannot make it quadratic.
 func normalizeBracketConcat(body string) string {
 	for pass := 0; pass < 8; pass++ {
 		var b strings.Builder
 		changed := false
+		scanned := 0
 		for i := 0; i < len(body); {
-			if body[i] == '[' {
-				if joined, end, ok := bracketConcatAt(body, i); ok {
-					b.WriteString("['" + joined + "']")
+			if body[i] == '[' && bracketMemberContext(body, i) {
+				joined, end, ok, work := bracketConcatAt(body, i)
+				scanned += work
+				if scanned > 8*len(body)+65536 {
+					return body
+				}
+				if ok {
+					repl := "['" + joined + "']"
+					if repl != body[i:end] {
+						changed = true
+					}
+					b.WriteString(repl)
 					i = end
-					changed = true
 					continue
 				}
 			}
@@ -500,9 +622,27 @@ func normalizeBracketConcat(body string) string {
 	return body
 }
 
-// bracketConcatAt reads ['a'+'b'] at i, returning the
-// joined identifier and the index past ']'.
-func bracketConcatAt(s string, i int) (string, int, bool) {
+// bracketMemberContext reports whether the [ at i is in
+// member position rather than starting an array literal.
+func bracketMemberContext(body string, i int) bool {
+	for i > 0 && (body[i-1] == ' ' || body[i-1] == '\t' ||
+		body[i-1] == '\n' || body[i-1] == '\r') {
+		i--
+	}
+	if i == 0 {
+		return false
+	}
+	c := body[i-1]
+	return c == ')' || c == ']' || c == '}' || c == '.' ||
+		c == '$' || c == '_' ||
+		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+		('0' <= c && c <= '9') || c >= 0x80
+}
+
+// bracketConcatAt reads ['a'+'b'] (or a single literal) at
+// i, returning the joined identifier, the index past ']'
+// and the bytes scanned trying.
+func bracketConcatAt(s string, i int) (string, int, bool, int) {
 	j := i + 1
 	skip := func() {
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t' ||
@@ -513,10 +653,9 @@ func bracketConcatAt(s string, i int) (string, int, bool) {
 	skip()
 	part, end, ok := parseJSString(s, j)
 	if !ok || part == "" {
-		return "", 0, false
+		return "", 0, false, max(end, j) - i
 	}
 	joined, j := part, end
-	parts := 1
 	for {
 		skip()
 		if j >= len(s) || s[j] != '+' {
@@ -524,23 +663,25 @@ func bracketConcatAt(s string, i int) (string, int, bool) {
 		}
 		part, end, ok = parseJSString(s, j+1)
 		if !ok {
-			return "", 0, false
+			return "", 0, false, max(end, j) - i
 		}
 		joined += part
+		if len(joined) > 128 {
+			return "", 0, false, end - i
+		}
 		j = end
-		parts++
 	}
 	skip()
-	if parts < 2 || j >= len(s) || s[j] != ']' {
-		return "", 0, false
+	if j >= len(s) || s[j] != ']' {
+		return "", 0, false, j - i
 	}
 	for k, r := range joined {
 		if !(r == '$' || r == '_' || r >= 'a' && r <= 'z' ||
 			r >= 'A' && r <= 'Z' || k > 0 && r >= '0' && r <= '9') {
-			return "", 0, false
+			return "", 0, false, j + 1 - i
 		}
 	}
-	return joined, j + 1, true
+	return joined, j + 1, true, j + 1 - i
 }
 
 var navigatorShadowRe = regexp.MustCompile(
@@ -562,45 +703,93 @@ func navigatorShadowed(body string) bool {
 	return navigatorShadowRe.MatchString(body)
 }
 
+const aliasGlobal = `(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?`
+const aliasSWMember = `(?:\s*(?:\?\.|\.)\s*serviceWorker|\s*(?:\?\.)?\s*\[\s*["']serviceWorker["']\s*\])`
+
 var aliasDeclRe = regexp.MustCompile(
-	`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*` +
-		`(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?navigator` +
-		`(?:\s*(?:\?\.|\.)\s*serviceWorker|\s*(?:\?\.)?\s*\[\s*["']serviceWorker["']\s*\])` +
-		`|\b(?:const|let|var)\s*\{\s*serviceWorker\s*:\s*([A-Za-z_$][\w$]*)\s*\}\s*=\s*` +
-		`(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?navigator\b`)
+	`\b(?:const|let|var)\s+(?P<sw1>[A-Za-z_$][\w$]*)\s*=\s*` +
+		aliasGlobal + `navigator` + aliasSWMember +
+		`|\b(?:const|let|var)\s*\{\s*serviceWorker\s*:\s*(?P<sw2>[A-Za-z_$][\w$]*)\s*\}\s*=\s*` +
+		aliasGlobal + `navigator\b` +
+		`|\b(?:const|let|var)\s*\{\s*(?P<sw3>serviceWorker)\s*\}\s*=\s*` +
+		aliasGlobal + `navigator\b` +
+		`|(?:^|[;{}(),])\s*(?P<sw4>[A-Za-z_$][\w$]*)\s*=\s*` +
+		aliasGlobal + `navigator` + aliasSWMember)
+
+// navAliasDeclRe is const nav = navigator (or nav =
+// navigator); a following member access means the alias
+// binds that member, not navigator, and is rejected in
+// rewriteAliases.
+var navAliasDeclRe = regexp.MustCompile(
+	`\b(?:const|let|var)\s+(?P<nav1>[A-Za-z_$][\w$]*)\s*=\s*` +
+		aliasGlobal + `navigator\b` +
+		`|(?:^|[;{}(),])\s*(?P<nav2>[A-Za-z_$][\w$]*)\s*=\s*` +
+		aliasGlobal + `navigator\b`)
 
 // rewriteAliases rewrites alias register calls
-// (const sw = navigator.serviceWorker; sw.register(...))
+// (const sw = navigator.serviceWorker; sw.register(...),
+// const nav = navigator; nav.serviceWorker.register(...))
 // to the canonical receiver, respecting declaration order
 // and reassignment: a use before the declaration, or
-// after the alias is reassigned, is not rewritten.
+// after the alias is reassigned, is not rewritten. The
+// canonical receiver is window-qualified so a shadowed
+// local navigator does not suppress an alias taken from
+// window.navigator; an alias taken from a shadowed bare
+// navigator is not rewritten at all.
 func rewriteAliases(body string) string {
-	decls := aliasDeclRe.FindAllStringSubmatchIndex(body, -1)
-	if len(decls) == 0 {
-		return body
-	}
 	type alias struct {
 		name string
 		from int
+		nav  bool
 	}
+	shadowed := navigatorShadowed(body)
 	var aliases []alias
-	for _, d := range decls {
-		name := ""
-		for _, g := range []int{2, 4} {
-			if d[g] >= 0 {
-				name = body[d[g]:d[g+1]]
+	collect := func(re *regexp.Regexp, nav bool) {
+		names := re.SubexpNames()
+		for _, d := range re.FindAllStringSubmatchIndex(body, -1) {
+			decl := body[d[0]:d[1]]
+			if shadowed && !strings.Contains(decl, ".navigator") {
+				continue
+			}
+			if nav {
+				rest := strings.TrimSpace(body[d[1]:])
+				if strings.HasPrefix(rest, ".") ||
+					strings.HasPrefix(rest, "[") ||
+					strings.HasPrefix(rest, "?.") {
+					continue
+				}
+			}
+			for gi, gname := range names {
+				if gname == "" || d[2*gi] < 0 {
+					continue
+				}
+				name := body[d[2*gi]:d[2*gi+1]]
+				if name != "" && name != "navigator" {
+					aliases = append(aliases, alias{name, d[1], nav})
+				}
 			}
 		}
-		if name != "" && name != "navigator" {
-			aliases = append(aliases, alias{name, d[1]})
-		}
 	}
-	// Rewrite from the end so offsets stay valid.
+	collect(aliasDeclRe, false)
+	collect(navAliasDeclRe, true)
+	if len(aliases) == 0 {
+		return body
+	}
+	// Bound alias work: each alias scans the body, so an
+	// adversarial body full of declarations must not make
+	// the rewrite quadratic. Real code has a handful.
+	if len(aliases) > 64 {
+		aliases = aliases[:64]
+	}
 	type edit struct{ start, end int }
 	var edits []edit
 	for _, a := range aliases {
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
-			`\s*(?:\?\.|\.)\s*register\s*\(`)
+		use := `\b` + regexp.QuoteMeta(a.name)
+		if a.nav {
+			use += memberOf("serviceWorker")
+		}
+		use += memberOf("register") + `\s*(?:\?\.)?\s*\(`
+		useRe := regexp.MustCompile(use)
 		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 			`\s*(?:[+\-*/%&|^]?=|\+\+|--)`)
 		for _, m := range useRe.FindAllStringIndex(body, -1) {
@@ -639,7 +828,7 @@ func rewriteAliases(body string) string {
 		if e.end > lastStart {
 			continue
 		}
-		out = out[:e.start] + "navigator.serviceWorker.register(" + out[e.end:]
+		out = out[:e.start] + "window.navigator.serviceWorker.register(" + out[e.end:]
 		lastStart = e.start
 	}
 	return out
