@@ -102,7 +102,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if !canary.Valid(in.Marker) {
 		return Result{}, fmt.Errorf("%w: marker not well-formed", ErrNotCanaryObject)
 	}
-	if in.Owner.Label == "" || in.As.Label == "" || in.Owner.Label == in.As.Label {
+	if in.Owner.Label == "" || in.As.Label == "" || strings.EqualFold(in.Owner.Label, in.As.Label) {
 		return Result{}, errors.New("stateverify: owner and accessed-as must be distinct named identities")
 	}
 	for _, label := range []string{in.Owner.Label, in.As.Label} {
@@ -134,8 +134,8 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// refused before traffic: a destructive recorded
 	// "read" would destroy the canary as the owner
 	// before the write under test is even sent.
-	if rm := strings.ToUpper(strings.TrimSpace(in.Read.Method)); rm != "" && rm != "GET" && rm != "POST" {
-		return Result{}, fmt.Errorf("stateverify: snapshot read method %q is not GET or a GraphQL query; refusing a destructive snapshot leg", rm)
+	if rm := strings.ToUpper(strings.TrimSpace(in.Read.Method)); rm != "" && rm != "GET" && rm != "POST" && rm != "QUERY" {
+		return Result{}, fmt.Errorf("stateverify: snapshot read method %q is not GET, a GraphQL query or QUERY; refusing a destructive snapshot leg", rm)
 	}
 	if !snapshotReadSafe(in.Read) {
 		return Result{}, fmt.Errorf("stateverify: snapshot read carries a non-query GraphQL document; refusing a destructive snapshot leg")
@@ -177,6 +177,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		}
 	}
 	if !sameObjectTarget(in.Read.URL, in.Write.URL) &&
+		!nestedSwapTarget(in.Read.URL, in.Write.URL) &&
 		!bodyAddressesObject(in.Read.URL, in.Write) {
 		return Result{}, fmt.Errorf("stateverify: write URL does not address the canary object read URL addresses; refusing an unbound write target")
 	}
@@ -200,6 +201,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			Decision: oracle.Decision{
 				Verdict: oracle.Inconclusive, Rule: oracle.RuleNoPreState,
 				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				MarkerHash: pre.MarkerHash, Class: writeClass(method),
 				Reason: "canary object is already soft-deleted in the owner pre-state; plant a fresh canary, no write sent",
 			},
 			Pre: pre, Post: pre, PreRead: preRead, PostRead: preRead,
@@ -225,6 +227,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			Decision: oracle.Decision{
 				Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
 				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				MarkerHash: pre.MarkerHash, Class: writeClass(method),
 				Reason: "canary object state is unstable between two owner reads (background mutation?); write proof would be ambiguous, no write sent",
 			},
 			Pre: pre, Post: stability, PreRead: preRead, PostRead: stabilityRead,
@@ -289,10 +292,37 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		Post:       post,
 	})
 
+	// Systematic write-leg refusals are not an
+	// authorization decision: an expired attacker
+	// session (401), throttling (408/429), a login
+	// redirect (3xx) or a server error (5xx) leaves the
+	// object unchanged without the endpoint ever
+	// judging B's right to write it, and each repeats
+	// identically on the second clean run, so
+	// ConfirmTwice cannot rescue it. JudgeWrite calls
+	// the unchanged state NOT_CONFIRMED; downgrade that
+	// here, mirroring its owner-post-state guard. A
+	// genuine authz refusal (403/404/409/422...) stays
+	// NOT_CONFIRMED: B was authenticated and refused.
+	// (Reviewer pass, 2026-12-20: 429/401 delete lab
+	// modes exposed the over-claim.)
+	if decision.Verdict == oracle.NotConfirmed {
+		if ws := writeRes.Exchange.Status; ws == 401 || ws == 408 || ws == 429 ||
+			(ws >= 300 && ws < 400) || ws >= 500 {
+			decision.Verdict = oracle.Inconclusive
+			decision.Rule = oracle.RuleStateAmbiguous
+			decision.Reportable = false
+			decision.Reason = fmt.Sprintf(
+				"owner post-state unchanged, but %s's %s was answered %d (session expiry, throttling, login redirect or server error cannot be excluded); the endpoint never judged authorization, so this is not proof of enforcement — re-authenticate/retry and re-run",
+				in.As.Label, method, ws)
+		}
+	}
+
 	if flapping {
 		decision = oracle.Decision{
 			Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
 			OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+			MarkerHash: pre.MarkerHash, Class: decision.Class,
 			Reason: "post-state flapped between settle reads (eventual consistency/replica lag); no verdict until the state is stable",
 		}
 	}
@@ -355,6 +385,21 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	return res, nil
 }
 
+// writeClass mirrors oracle.JudgeWrite's method ->
+// finding-class mapping for decisions Run makes
+// before (or instead of) the oracle, so every
+// decision leaving Run carries its class.
+func writeClass(method string) oracle.Class {
+	switch method {
+	case "DELETE":
+		return oracle.ClassObjectDelete
+	case "POST":
+		return oracle.ClassStateTransition
+	default:
+		return oracle.ClassObjectWrite
+	}
+}
+
 // relabel returns ex with IdentityLabel set to label.
 // Recorded exchanges carry no auth material, so the
 // label only steers the engine's same-identity guard;
@@ -406,9 +451,13 @@ func credentialValues(id models.Identity) map[string]bool {
 	out := map[string]bool{}
 	add := func(v string) {
 		v = strings.TrimSpace(v)
-		if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
-			v = strings.TrimSpace(v[7:])
+		// "Bearer\ttoken" and quoted-cookie spellings
+		// present the same credential as "Bearer token".
+		if len(v) > 6 && strings.EqualFold(v[:6], "bearer") &&
+			(v[6] == ' ' || v[6] == '\t') {
+			v = strings.TrimSpace(v[6:])
 		}
+		v = strings.Trim(v, "\"")
 		if v != "" {
 			out[v] = true
 		}
@@ -439,9 +488,29 @@ func sharedCredential(a, b models.Identity) bool {
 	return false
 }
 
+// unsafePathSegments reports whether a URL path carries
+// a dot segment or a backslash: servers that normalise
+// "/notes/note-1/../note-2" (or the %2e%2e / backslash
+// spellings, already %-decoded in url.URL.Path) route
+// the write to a different object than the prefix check
+// approved.
+func unsafePathSegments(path string) bool {
+	if strings.Contains(path, "\\") {
+		return true
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // sameObjectTarget reports whether two URLs address
 // the same object: same scheme+host and paths equal
-// or parent/child at a segment boundary.
+// or parent/child at a segment boundary. A root read
+// binds nothing (every path is its "child"), and
+// traversing paths bind nothing either.
 func sameObjectTarget(a, b string) bool {
 	ua, errA := url.Parse(a)
 	ub, errB := url.Parse(b)
@@ -452,8 +521,14 @@ func sameObjectTarget(a, b string) bool {
 		!strings.EqualFold(ua.Host, ub.Host) {
 		return false
 	}
+	if unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) {
+		return false
+	}
 	pa := strings.TrimSuffix(ua.Path, "/")
 	pb := strings.TrimSuffix(ub.Path, "/")
+	if pa == "" || pb == "" {
+		return false
+	}
 	if pa == pb {
 		return true
 	}
@@ -463,14 +538,17 @@ func sameObjectTarget(a, b string) bool {
 // bodyAddressesObject covers the GraphQL shape: REST
 // read /notes/g1, mutation POST /graphql with the
 // object ID in the body. The ID is the read path's
-// last segment and must appear in the write body —
-// an unbound GraphQL mutation naming another object
-// still refuses.
+// last segment and must appear in the write body as a
+// delimited token — a substring of a longer ID ("g1"
+// inside "g12") binds nothing — on the same scheme+
+// host, with no traversing path on either leg.
 func bodyAddressesObject(readURL string, leg models.Exchange) bool {
 	ua, errA := url.Parse(readURL)
 	ub, errB := url.Parse(leg.URL)
 	if errA != nil || errB != nil ||
-		!strings.EqualFold(ua.Host, ub.Host) {
+		!strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) ||
+		unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) {
 		return false
 	}
 	parts := strings.Split(strings.Trim(ua.Path, "/"), "/")
@@ -481,5 +559,117 @@ func bodyAddressesObject(readURL string, leg models.Exchange) bool {
 	if len(id) < 2 {
 		return false
 	}
-	return strings.Contains(leg.RequestBody, id)
+	isIDChar := func(c byte) bool {
+		return c == '-' || c == '_' || c == '.' ||
+			(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z')
+	}
+	for from := 0; ; {
+		idx := strings.Index(leg.RequestBody[from:], id)
+		if idx < 0 {
+			return false
+		}
+		start := from + idx
+		end := start + len(id)
+		beforeOK := start == 0 || !isIDChar(leg.RequestBody[start-1])
+		afterOK := end == len(leg.RequestBody) || !isIDChar(leg.RequestBody[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		from = start + 1
+	}
+}
+
+// nestedSwapTarget binds a parent-swap write: read
+// /users/7/notes/42 (owner parent, canary child) and
+// write /users/9/notes/42 (peer parent, same canary
+// child). Same scheme/host, same segment count, non-id
+// segments identical, last id segment identical, and
+// exactly one earlier id segment differs. The canary
+// child is still the object under test; only the
+// parent binding changes, which is exactly the nested
+// BOLA question (parent checked, child not — or the
+// reverse). Restore legs never use this: restore must
+// address the owner URL itself.
+func nestedSwapTarget(readURL, writeURL string) bool {
+	ua, errA := url.Parse(readURL)
+	ub, errB := url.Parse(writeURL)
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) {
+		return false
+	}
+	if unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) {
+		return false
+	}
+	// Query/fragment carriers and trailing action
+	// segments never bind a swap write.
+	if ua.RawQuery != "" || ub.RawQuery != "" ||
+		ua.Fragment != "" || ub.Fragment != "" {
+		return false
+	}
+	pa := strings.Split(strings.Trim(ua.Path, "/"), "/")
+	pb := strings.Split(strings.Trim(ub.Path, "/"), "/")
+	if len(pa) != len(pb) || len(pa) < 4 {
+		return false
+	}
+	isID := func(seg string) bool {
+		if seg == "" {
+			return false
+		}
+		digits := true
+		for _, c := range seg {
+			if c < '0' || c > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits {
+			return true
+		}
+		// UUID / long token shapes count as ids too,
+		// with the strict replayplan character set:
+		// slugs with punctuation are not ids.
+		if len(seg) >= 16 {
+			hasDigit, hasLetter := false, false
+			for _, c := range seg {
+				switch {
+				case c >= '0' && c <= '9':
+					hasDigit = true
+				case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+					hasLetter = true
+				case c == '-' || c == '_':
+				default:
+					return false
+				}
+			}
+			return hasDigit && hasLetter
+		}
+		return false
+	}
+	lastID := -1
+	for i, seg := range pa {
+		if isID(seg) {
+			lastID = i
+		}
+	}
+	if lastID < 0 || pa[lastID] != pb[lastID] {
+		return false
+	}
+	if lastID != len(pa)-1 {
+		return false // trailing action/sub-resource segment
+	}
+	differingIDs := 0
+	for i := range pa {
+		if pa[i] == pb[i] {
+			continue
+		}
+		if i == lastID || !isID(pa[i]) || !isID(pb[i]) {
+			return false
+		}
+		differingIDs++
+	}
+	return differingIDs == 1
 }

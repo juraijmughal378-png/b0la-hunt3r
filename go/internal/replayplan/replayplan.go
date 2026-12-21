@@ -3,9 +3,18 @@
 // every object-like URL the owner was seen touching
 // (a path carrying an id segment) into the standard
 // check set for that object: one read check plus PUT,
-// PATCH and DELETE write checks against the same URL,
+// PATCH and DELETE write checks against the same URL
+// (trailing custom actions and recorded QUERY reads
+// draft as their own checks — see replayplan_actions.go),
 // each write carrying a PUT restore that re-plants the
-// canary marker.
+// canary marker. A recorded GraphQL exchange drafts
+// instead as a single check against its endpoint: a
+// query operation becomes a read check replayed as
+// POST with the query envelope in read_body, and a
+// mutation operation becomes a write check with the
+// mutation envelope in write_body, snapshotted through
+// a recorded query to the same endpoint when one exists
+// — a mutation is never drafted as a read leg.
 //
 // The output is a draft, not a runnable plan: write
 // bodies are placeholders the operator must adapt to
@@ -32,6 +41,8 @@ type DraftCheck struct {
 	Name          string `json:"name"`
 	Kind          string `json:"kind,omitempty"` // "write" (default when empty) or "read"
 	ReadURL       string `json:"read_url"`
+	ReadMethod    string `json:"read_method,omitempty"` // POST for a GraphQL query snapshot; GET when empty
+	ReadBody      string `json:"read_body,omitempty"`   // GraphQL query envelope; never a mutation
 	WriteMethod   string `json:"write_method"`
 	WriteURL      string `json:"write_url"`
 	WriteBody     string `json:"write_body,omitempty"`
@@ -75,6 +86,11 @@ var authSegments = map[string]bool{
 	"session": true, "2fa": true, "twofactor": true,
 	"csrf": true, "xsrf": true, "captcha": true,
 	"webauthn": true, "passkey": true,
+	// Wave 20BD: OAuth/OIDC endpoints spelled without
+	// an "oauth" segment are auth surface too.
+	"authorize": true, "authorization": true,
+	"revoke": true, "introspection": true,
+	"userinfo": true, "jwks": true, "openid": true,
 }
 
 // Draft builds draft checks from the owner's recorded
@@ -82,7 +98,10 @@ var authSegments = map[string]bool{
 // ownerLabel are considered (an empty ownerLabel drafts
 // nothing). An exchange contributes when its URL path
 // contains an id segment — numeric, UUID, or a long
-// token — and is not a login/auth path.
+// token — and is not a login/auth path, or when it is a
+// recorded GraphQL exchange carrying exactly one query
+// or mutation operation (see replayplan_graphql.go for
+// the strict classification and its refusals).
 //
 // For each distinct object URL template (id segments
 // replaced by {id}) Draft emits, in order, a read check
@@ -102,16 +121,120 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 	if ownerLabel == "" {
 		return checks
 	}
-	seen := map[string]bool{} // method + " " + URL template
+	seen := map[string]bool{}             // method + " " + URL template
+	firstObjectURL := map[string]string{} // template -> first concrete object URL
 	usedNames := map[string]bool{}
+	// Snapshot pool for GraphQL write checks: every
+	// recorded owner query, so a mutation can pair with
+	// a query recorded after it (or deduplicated into an
+	// earlier read check) instead of ever reading
+	// through the mutation itself.
+	var gqlQueries []*gqlOperation
 	for _, ex := range exchanges {
 		if ex.IdentityLabel != ownerLabel {
 			continue
 		}
+		if op, intent := classifyGraphQL(ex); intent && op != nil && op.kind == "query" {
+			gqlQueries = append(gqlQueries, op)
+		}
+	}
+	for _, ex := range exchanges {
+		if ex.IdentityLabel != ownerLabel {
+			continue
+		}
+		if op, intent := classifyGraphQL(ex); intent {
+			// A GraphQL-carrying exchange drafts only as
+			// GraphQL (or not at all when refused): REST
+			// PUT/PATCH/DELETE checks against its URL
+			// would test the transport, not the object.
+			if op == nil || seen[op.dedupeKey()] {
+				continue
+			}
+			seen[op.dedupeKey()] = true
+			checks = append(checks, op.draftCheck(usedNames, gqlQueries))
+			continue
+		}
 		cleaned := cleanDraftURL(ex.URL)
-		template, resource, ok := objectTemplate(cleaned)
+		// Custom actions (2026-12-21): a trailing segment
+		// after the last id is classified, never drafted
+		// as part of the object URL. Auth segments refuse
+		// the whole exchange inside splitTrailingAction.
+		action, objectURL, ok := splitTrailingAction(cleaned)
 		if !ok {
 			continue
+		}
+		template, resource, ok := objectTemplate(objectURL)
+		if !ok {
+			continue
+		}
+		recordedMethod := strings.ToUpper(strings.TrimSpace(ex.Method))
+		// Concrete-object binding: action/QUERY checks
+		// only for the first concrete object of the
+		// template, the one the object set drafts from.
+		if _, ok := firstObjectURL[template]; !ok {
+			firstObjectURL[template] = objectURL
+		}
+		sameObject := firstObjectURL[template] == objectURL
+		actionURL := objectURL + "/" + action
+		// Recorded-method direction only: never invent
+		// a POST share from a GET recording, never fall
+		// back to GET export from a POST/unsafe QUERY.
+		if sameObject && action != "" && readLikeActions[action] &&
+			(recordedMethod == "GET" || recordedMethod == "" || recordedMethod == "QUERY") &&
+			!seen["ACTION-READ "+action+" "+template] {
+			method := "GET"
+			body := ""
+			emit := true
+			if recordedMethod == "QUERY" {
+				if b := sanitizedQueryBody(ex.RequestBody); b != "" || strings.TrimSpace(ex.RequestBody) == "" {
+					method, body = "QUERY", b
+				} else {
+					emit = false
+				}
+			}
+			if emit {
+				seen["ACTION-READ "+action+" "+template] = true
+				checks = append(checks, DraftCheck{
+					Name:       uniqueName("read-"+resource+"-"+action+"-{id}", usedNames),
+					Kind:       "read",
+					ReadMethod: method,
+					ReadURL:    actionURL,
+					ReadBody:   body,
+				})
+			}
+		}
+		if sameObject && action != "" && stateLikeActions[action] &&
+			(recordedMethod == "POST" || recordedMethod == "PUT" || recordedMethod == "PATCH") &&
+			!seen["ACTION-WRITE "+action+" "+template] {
+			seen["ACTION-WRITE "+action+" "+template] = true
+			checks = append(checks, DraftCheck{
+				Name:          uniqueName("post-"+resource+"-"+action+"-{id}", usedNames),
+				Kind:          "write",
+				ReadURL:       objectURL,
+				WriteMethod:   "POST",
+				WriteURL:      actionURL,
+				WriteBody:     placeholderWriteBody,
+				RestoreMethod: "PUT",
+				RestoreURL:    objectURL,
+				RestoreBody:   placeholderRestoreBody,
+			})
+		}
+		// QUERY surface (WSTG APIT-02): a recorded QUERY
+		// on the object URL drafts one extra QUERY read
+		// check with the sanitised filter body, beside
+		// the standard set. An unsafe body drafts none.
+		if sameObject && action == "" && recordedMethod == "QUERY" &&
+			!seen["QUERY "+template] {
+			if b := sanitizedQueryBody(ex.RequestBody); b != "" || strings.TrimSpace(ex.RequestBody) == "" {
+				seen["QUERY "+template] = true
+				checks = append(checks, DraftCheck{
+					Name:       uniqueName("query-"+resource+"-{id}", usedNames),
+					Kind:       "read",
+					ReadMethod: "QUERY",
+					ReadURL:    objectURL,
+					ReadBody:   b,
+				})
+			}
 		}
 		// The read check keys on GET; if this template
 		// was already drafted, all four checks exist.
@@ -122,7 +245,7 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 		checks = append(checks, DraftCheck{
 			Name:    uniqueName("read-"+resource+"-{id}", usedNames),
 			Kind:    "read",
-			ReadURL: cleaned,
+			ReadURL: objectURL,
 		})
 		for _, method := range writeMethods {
 			seen[method+" "+template] = true
@@ -133,12 +256,12 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 			checks = append(checks, DraftCheck{
 				Name:          uniqueName(strings.ToLower(method)+"-"+resource+"-{id}", usedNames),
 				Kind:          "write",
-				ReadURL:       cleaned,
+				ReadURL:       objectURL,
 				WriteMethod:   method,
-				WriteURL:      cleaned,
+				WriteURL:      objectURL,
 				WriteBody:     body,
 				RestoreMethod: "PUT",
-				RestoreURL:    cleaned,
+				RestoreURL:    objectURL,
 				RestoreBody:   placeholderRestoreBody,
 			})
 		}
@@ -245,7 +368,11 @@ func isAuthSegment(seg string) bool {
 }
 
 // segmentWords splits a segment into lower-cased words
-// on '-', '_', '.' and lower-to-upper camel humps.
+// on '-', '_', '.', ';', '[', ']', ':' and lower-to-upper
+// camel humps. The ';' split catches matrix-parameter
+// spellings ("login;jsessionid=…"), the brackets nested
+// parameter names ("user[token]") and ':' namespaced
+// ones ("ns:token") — wave 20BD.
 func segmentWords(seg string) []string {
 	var words []string
 	var cur []rune
@@ -257,7 +384,8 @@ func segmentWords(seg string) []string {
 		}
 	}
 	for _, r := range seg {
-		if r == '-' || r == '_' || r == '.' {
+		if r == '-' || r == '_' || r == '.' || r == ';' ||
+			r == '[' || r == ']' || r == ':' {
 			flush()
 			prevLower = false
 			continue
@@ -288,6 +416,15 @@ var sensitiveQueryWords = map[string]bool{
 	"passcode": true, "authcode": true,
 	"accesstoken": true, "refreshtoken": true,
 	"idtoken": true, "clientsecret": true,
+	// Wave 20BD: joined spellings and session-id names
+	// that leaked verbatim (query and matrix forms).
+	"pin": true, "cvv": true, "ssn": true,
+	"authorization": true, "authtoken": true,
+	"bearertoken": true, "csrftoken": true,
+	"xsrftoken": true, "privatekey": true,
+	"secretkey": true, "sessionid": true,
+	"sessiontoken": true, "jsessionid": true,
+	"phpsessid": true,
 }
 
 func sensitiveParam(name string) bool {
@@ -326,9 +463,23 @@ func cleanDraftURL(raw string) string {
 		var kept []string
 		for _, pair := range strings.FieldsFunc(u.RawQuery,
 			func(r rune) bool { return r == '&' || r == ';' }) {
-			name, _, _ := strings.Cut(pair, "=")
+			name, value, _ := strings.Cut(pair, "=")
 			decoded, err := url.QueryUnescape(name)
 			if err != nil || sensitiveParam(decoded) {
+				continue
+			}
+			// Carrier params (_method tunnel, GraphQL
+			// operation carriers) and marker/credential
+			// values in innocuous-named params never ride
+			// a drafted plan (reviewer 2026-12-21).
+			switch strings.ToLower(strings.TrimSpace(decoded)) {
+			case "_method", "query", "operationname",
+				"extensions", "persistedquery", "action":
+				continue
+			}
+			if v, err := url.QueryUnescape(value); err == nil &&
+				(strings.Contains(strings.ToLower(v), "b0la-canary-") ||
+					strings.Contains(strings.ToLower(v), "bearer ")) {
 				continue
 			}
 			kept = append(kept, pair)

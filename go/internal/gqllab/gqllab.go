@@ -14,7 +14,9 @@
 // node(id:) global-ID refetch, nodes(ids:) bulk refetch,
 // aliased node reads (own + victim in one operation),
 // JSON-array batching, fragment and literal-ID document
-// reads, nested viewer.documents, a deleteDocument
+// reads, nested viewer.documents, a searchDocuments
+// resolver (DVGA-style search: unscoped LIKE-pattern
+// matching when vulnerable), a deleteDocument
 // mutation, and an updateDocument mutation whose
 // vulnerable form authorises against the client-supplied
 // input.ownerId (the second identifier) instead of the
@@ -64,9 +66,10 @@ const (
 	Defended Mode = "defended"
 	// Partial: direct document, viewer, nodes(ids:) and
 	// documentsConnection fixed; node(id:) — and
-	// therefore aliased/batch
-	// node reads — plus the delete and update mutations
-	// forgotten (write handlers added after the read fix).
+	// therefore aliased/batch/directive-gated node
+	// reads — plus searchDocuments and the delete and
+	// update mutations forgotten (search and write
+	// handlers added after the read fix).
 	// The partial-fix shape gql-paths warns about: a fix
 	// on the paths the client SDK uses does not cover
 	// the generic refetch paths.
@@ -286,20 +289,24 @@ func docSelected(d *document, selection []selField, vars map[string]any, fragmen
 // "[]" prefix = list of object type).
 var typeFields = map[string]map[string]string{
 	"Document":      {"__typename": "", "id": "", "title": "", "body": "", "owner": ""},
+	"Node":          {"__typename": "", "id": ""},
 	"Viewer":        {"__typename": "", "documents": "[]Document"},
 	"Connection":    {"__typename": "", "edges": "[]Edge", "pageInfo": "PageInfo"},
 	"Edge":          {"__typename": "", "cursor": "", "node": "Document"},
 	"PageInfo":      {"__typename": "", "hasNextPage": "", "endCursor": ""},
 	"DeletePayload": {"__typename": "", "id": "", "deleted": ""},
-	"Schema":        {"__typename": "", "queryType": "Type", "mutationType": "Type"},
-	"Type":          {"__typename": "", "name": "", "fields": "[]Field"},
-	"Field":         {"__typename": "", "name": ""},
+	"Schema":        {"__typename": "", "queryType": "Type", "mutationType": "Type", "types": "[]Type", "directives": "[]Directive"},
+	"Type":          {"__typename": "", "name": "", "kind": "", "fields": "[]Field"},
+	"Field":         {"__typename": "", "name": "", "type": "Type", "args": "[]InputValue"},
+	"Directive":     {"__typename": "", "name": "", "locations": ""},
+	"InputValue":    {"__typename": "", "name": ""},
 }
 
 var rootReturnType = map[string]string{
 	"document": "Document", "node": "Document", "nodes": "Document",
 	"viewer": "Viewer", "documentsConnection": "Connection",
-	"deleteDocument": "DeletePayload", "updateDocument": "Document",
+	"searchDocuments": "Document",
+	"deleteDocument":  "DeletePayload", "updateDocument": "Document",
 	"__schema": "Schema", "__type": "Type",
 }
 
@@ -320,7 +327,37 @@ func validateSelection(selection []selField, typeName string, vars map[string]an
 	return validateSelectionBudget(selection, typeName, vars, fragments, seen, map[string]bool{}, new(int))
 }
 
+// canonicalTypeName maps real GraphQL introspection
+// type names (__Schema, __Type, ...) to the lab's
+// internal schema keys, so a fragment written the way
+// discovery tooling writes it (on __Schema) validates
+// against the same type the executor renders.
+func canonicalTypeName(name string) string {
+	switch name {
+	case "__Schema":
+		return "Schema"
+	case "__Type":
+		return "Type"
+	case "__Field":
+		return "Field"
+	case "__Directive":
+		return "Directive"
+	case "__InputValue":
+		return "InputValue"
+	}
+	return name
+}
+
+// isDocumentNodePair reports the one interface/
+// implementation pairing the lab schema has: Document
+// implements Node, so fragments on either may appear
+// inside a selection of the other.
+func isDocumentNodePair(a, b string) bool {
+	return (a == "Document" && b == "Node") || (a == "Node" && b == "Document")
+}
+
 func validateSelectionBudget(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool, keys map[string]bool, budget *int) string {
+	typeName = canonicalTypeName(typeName)
 	fields, known := typeFields[typeName]
 	if !known {
 		return "unknown type in selection"
@@ -346,7 +383,8 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 			if !ok {
 				return "unknown fragment"
 			}
-			if def.TypeName != typeName && !(typeName == "Document" && def.TypeName == "Node") {
+			defType := canonicalTypeName(def.TypeName)
+			if defType != typeName && !isDocumentNodePair(typeName, defType) {
 				return "fragment type does not match selection type"
 			}
 			if seen[f.Spread] {
@@ -357,7 +395,10 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 				next[k] = true
 			}
 			next[f.Spread] = true
-			if msg := validateSelectionBudget(def.Selection, typeName, vars, fragments, next, keys, budget); msg != "" {
+			// Validate against the fragment's own type:
+			// a Node fragment may select id only, even
+			// spread inside a Document selection.
+			if msg := validateSelectionBudget(def.Selection, defType, vars, fragments, next, keys, budget); msg != "" {
 				return msg
 			}
 			continue
@@ -366,20 +407,28 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 			// Inline fragment, with or without a
 			// type condition (no condition matches
 			// the enclosing type by definition).
-			if f.TypeCond != "" && f.TypeCond != typeName && !(typeName == "Document" && f.TypeCond == "Node") {
-				return "inline fragment type does not match selection type"
+			childType := typeName
+			if f.TypeCond != "" {
+				childType = canonicalTypeName(f.TypeCond)
+				if childType != typeName && !isDocumentNodePair(typeName, childType) {
+					return "inline fragment type does not match selection type"
+				}
 			}
 			if len(f.Children) == 0 {
 				return "empty selection set"
 			}
-			if msg := validateSelectionBudget(f.Children, typeName, vars, fragments, seen, keys, budget); msg != "" {
+			if msg := validateSelectionBudget(f.Children, childType, vars, fragments, seen, keys, budget); msg != "" {
 				return msg
 			}
 			continue
 		}
 		child, ok := fields[f.Name]
 		if !ok {
-			return "unknown field in selection"
+			known := map[string]bool{}
+			for name := range fields {
+				known[name] = true
+			}
+			return unknownFieldMessage(f.Name, known)
 		}
 		if keys[f.Key] {
 			return "duplicate response key in selection"
@@ -480,8 +529,11 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]any{"errors": []any{map[string]any{"message": "not found"}}})
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
-		if err != nil {
+		// Read one byte past the cap so an over-cap
+		// body is refused, not truncated into a valid
+		// envelope (padding past the cap executed).
+		body, err := io.ReadAll(io.LimitReader(r.Body, (64<<10)+1))
+		if err != nil || len(body) > 64<<10 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "bad body"}}})
 			return
 		}
@@ -495,6 +547,11 @@ func (s *Server) Handler() http.Handler {
 			if duplicateEnvelopeKeys(body) || json.Unmarshal(body, &batch) != nil || len(batch) == 0 || len(batch) > MaxBatch {
 				s.mu.Unlock()
 				writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "bad graphql batch"}}})
+				return
+			}
+			if batchRootFieldTotal(batch) > MaxBatchRootFields {
+				s.mu.Unlock()
+				writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "batch too complex"}}})
 				return
 			}
 			out := make([]any, 0, len(batch))
@@ -602,12 +659,38 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 	}
 	opType, fields, defaults, required, defined, fragments, err := parseRootFields(req.Query, req.OperationName)
 	if err != nil || len(fields) == 0 {
+		// Verbose suggestion errors are surfaced (the
+		// DVGA information-disclosure shape); every
+		// other parse failure stays generic so parser
+		// internals never leak.
+		msg := "validation failed"
+		if err != nil && strings.Contains(err.Error(), "did you mean") {
+			msg = err.Error()
+		} else if err != nil && err.Error() == "gqllab: duplicate response key" {
+			// Same message the executor's own
+			// duplicate-key validation returns; the
+			// parser now catches it for every
+			// operation, selected or not.
+			msg = "duplicate response key"
+		}
 		return map[string]any{"data": nil,
-			"errors": []any{gqlError("validation failed", "BAD_REQUEST", nil)}}
+			"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
 	}
 	if len(fields) > 100 {
 		return map[string]any{"data": nil,
 			"errors": []any{gqlError("too many root fields", "BAD_REQUEST", nil)}}
+	}
+	// Amplification caps (every mode, before any
+	// execution): alias/directive overloading must not
+	// multiply resolver work, and an over-cap mutation
+	// must not partially run.
+	if countAliases(fields, fragments) > MaxAliasesPerOperation {
+		return map[string]any{"data": nil,
+			"errors": []any{gqlError("too many aliases", "BAD_REQUEST", nil)}}
+	}
+	if countDirectives(fields, fragments) > MaxDirectivesPerOperation {
+		return map[string]any{"data": nil,
+			"errors": []any{gqlError("too many directives", "BAD_REQUEST", nil)}}
 	}
 	// Duplicate response keys with different fields or
 	// arguments are a validation error in GraphQL; a
@@ -643,6 +726,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 		"document": {"id": true}, "node": {"id": true},
 		"nodes": {"ids": true}, "viewer": {},
 		"documentsConnection": {"first": true, "after": true},
+		"searchDocuments":     {"query": true},
 		"deleteDocument":      {"id": true},
 		"updateDocument":      {"input": true},
 		"__typename":          {},
@@ -725,12 +809,27 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			if msg := validateConnectionArgs(f, vars); msg != "" {
 				return bad(msg)
 			}
+		case "searchDocuments":
+			if msg := validateSearchArgs(f, vars); msg != "" {
+				return bad(msg)
+			}
+		case "__type":
+			// name is String!: argStringOK's integer
+			// coercion is ID semantics and must not
+			// apply here, literal or variable.
+			raw, present := f.Args["name"]
+			if ref, isRef := raw.(varRef); isRef {
+				raw, present = vars[ref.name]
+			}
+			if name, isStr := raw.(string); !present || !isStr || name == "" {
+				return bad("name argument required")
+			}
 		}
 	}
 	// Unused fragments are validated too: a bogus
 	// fragment must not ride along unexamined.
 	for _, def := range fragments {
-		if _, known := typeFields[def.TypeName]; known {
+		if _, known := typeFields[canonicalTypeName(def.TypeName)]; known {
 			if msg := validateSelection(def.Selection, def.TypeName, vars, fragments, map[string]bool{}); msg != "" {
 				return map[string]any{"data": nil,
 					"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
@@ -821,6 +920,8 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			if e != nil {
 				errs = append(errs, e)
 			}
+		case "searchDocuments":
+			data[f.Key] = s.searchLocked(who, f, vars, fragments)
 		case "viewer":
 			var mine []any
 			ids := make([]string, 0, len(s.docs))
@@ -943,13 +1044,15 @@ func validateConnectionArgs(f rootField, vars map[string]any) string {
 			if n != float64(int(n)) || n < 0 {
 				return "first must be a non-negative integer"
 			}
-		case string:
-			v, err := strconv.Atoi(n)
+		case numberValue:
+			// Literal/default Int. A quoted "10" is a
+			// string, not an Int, and refuses below.
+			v, err := strconv.Atoi(string(n))
 			if err != nil || v < 0 {
 				return "first must be a non-negative integer"
 			}
 		default:
-			return "first must be an integer"
+			return "first must be a non-negative integer"
 		}
 	}
 	return ""
@@ -976,8 +1079,8 @@ func (s *Server) connectionLocked(who string, f rootField, vars map[string]any, 
 				return nil, gqlError("first must be an integer", "BAD_REQUEST", path)
 			}
 			first = int(n)
-		case string:
-			parsed, err := strconv.Atoi(n)
+		case numberValue:
+			parsed, err := strconv.Atoi(string(n))
 			if err != nil {
 				return nil, gqlError("first must be an integer", "BAD_REQUEST", path)
 			}
@@ -1284,6 +1387,11 @@ func RunProofs(ctx context.Context, base string, srv *Server) (Report, error) {
 		{"document.fragment", exchange(url, qFragment, map[string]any{"id": GlobalID("1")})},
 		{"document.literal", exchange(url, qLiteral(GlobalID("1")), nil)},
 		{"documents.connection", exchange(url, qConnection, map[string]any{"first": 10})},
+		{"alias.document", exchange(url, qAliasDocument, map[string]any{"own": GlobalID("2"), "victim": GlobalID("1")})},
+		{"node.directive", exchange(url, qDirectiveNode, map[string]any{"id": GlobalID("1")})},
+		{"batch.alias.node", batchAliasExchange(url)},
+		{"search.documents", exchange(url, qSearch, map[string]any{"q": "private"})},
+		{"search.wildcard", exchange(url, qSearch, map[string]any{"q": "%"})},
 	}
 	for _, rd := range reads {
 		t0 := time.Now()
@@ -1443,36 +1551,4 @@ func DemoIdentitiesYAML() string {
 		"identities:\n" +
 		"  - label: alice\n    role: user\n    auth_headers:\n      Authorization: \"Bearer " + aliceToken + "\"\n    cookies: {}\n" +
 		"  - label: bob\n    role: user\n    auth_headers:\n      Authorization: \"Bearer " + bobToken + "\"\n    cookies: {}\n"
-}
-
-// introspectionPayload returns a minimal __schema /
-// __type answer naming the lab's root fields. It is
-// deliberately small: enough for discovery tooling to
-// enumerate document/node/nodes/deleteDocument/
-// updateDocument, nothing about stored documents.
-func introspectionPayload(f rootField, vars map[string]any) map[string]any {
-	field := func(name string) map[string]any { return map[string]any{"name": name} }
-	queryFields := []any{
-		field("document"), field("node"), field("nodes"),
-		field("viewer"), field("documentsConnection"),
-	}
-	mutationFields := []any{field("deleteDocument"), field("updateDocument")}
-	if f.Name == "__type" {
-		switch f.argString("name", vars) {
-		case "Query":
-			return map[string]any{"__typename": "__Type", "name": "Query", "fields": queryFields}
-		case "Mutation":
-			return map[string]any{"__typename": "__Type", "name": "Mutation", "fields": mutationFields}
-		case "Document":
-			return map[string]any{"__typename": "__Type", "name": "Document", "fields": []any{
-				field("id"), field("title"), field("body"), field("owner")}}
-		default:
-			return nil
-		}
-	}
-	return map[string]any{
-		"__typename":   "__Schema",
-		"queryType":    map[string]any{"__typename": "__Type", "name": "Query", "fields": queryFields},
-		"mutationType": map[string]any{"__typename": "__Type", "name": "Mutation", "fields": mutationFields},
-	}
 }

@@ -30,19 +30,26 @@ package stateverify
 //     strips/alters the object is partial, never a
 //     confirmed delete.
 //   - NOT_CONFIRMED only when both runs leave the owner
-//     post-state identical (defended 403, or a soft-200
-//     error envelope that deletes nothing) with the
-//     owner-delete positive control proving the
-//     endpoint can delete for the owner.
+//     post-state identical (defended 403/404, a soft-200
+//     error envelope, or a lying 204 — all deleting
+//     nothing) with the owner-delete positive control
+//     proving the endpoint can delete for the owner.
+//     A 410 tombstone post-state and a 202 whose worker
+//     already removed the object are confirmed deletes:
+//     removal is proven by the owner post-state, not by
+//     the write status.
 //   - INCONCLUSIVE for everything ambiguous or partial:
 //     shared/public object (attacker or unauthenticated
 //     baseline already sees the marker, so the object
 //     may be intentionally shared and the delete may be
 //     legitimate), flaky enforcement (deleted once, not
-//     reproduced), async 202 with no removal, owner
-//     access-loss instead of proven removal, marker
-//     strip without removal, failed controls, or failed
-//     cleanup.
+//     reproduced), async 202 with no removal, removal
+//     or resurrection landing mid-settle (flapping
+//     post-state), owner access-loss instead of proven
+//     removal, marker strip without removal, a
+//     throttled (429) or session-expired (401) attacker
+//     write that never reached an authorization
+//     decision, failed controls, or failed cleanup.
 
 import (
 	"context"
@@ -111,17 +118,81 @@ const (
 	// answers 204 and strips the canary body but the
 	// object remains. Alteration, not removal.
 	DeleteLabPartialStrip DeleteLabMode = "partial_strip"
+
+	// Modes added 2026-12-20 (extra session module B):
+	// the remaining common real-world DELETE shapes.
+	//
+	// DeleteLabVulnerableGone410: cross-account DELETE
+	// removes the object and the owner post-read is
+	// 410 Gone (tombstone), not 404. A delete.
+	DeleteLabVulnerableGone410 DeleteLabMode = "vulnerable_gone_410"
+	// DeleteLabVulnerableAsyncCompleted: cross-account
+	// DELETE answers 202 and the async worker has
+	// already removed the object by the owner
+	// post-read. 202 plus proven removal is a delete;
+	// contrast partial_async_202, where it never lands.
+	DeleteLabVulnerableAsyncCompleted DeleteLabMode = "vulnerable_async_completed"
+	// DeleteLabDefendedNotFound: cross-account DELETE
+	// is refused 404 (existence hiding, the most
+	// common real defence) and the object is untouched.
+	DeleteLabDefendedNotFound DeleteLabMode = "defended_not_found"
+	// DeleteLabLying204: cross-account DELETE answers
+	// 204 success but deletes nothing (idempotent-noop
+	// / wrong-scope delete). The success status lies;
+	// the identical owner post-state decides:
+	// NOT_CONFIRMED, never a confirmation.
+	DeleteLabLying204 DeleteLabMode = "lying_204_noop"
+	// DeleteLabPartialResurrected: cross-account
+	// DELETE removes the object, the first owner
+	// settle read is 404, then the object reappears
+	// with the marker (restore job / replica
+	// resurrection). Flapping post-state:
+	// INCONCLUSIVE until stable.
+	DeleteLabPartialResurrected DeleteLabMode = "partial_resurrected"
+	// DeleteLabPartialDelayedAsync: cross-account
+	// DELETE answers 202, the first owner settle read
+	// still shows the object, the second shows it
+	// gone (worker lands mid-settle). Removal is
+	// real but the state flapped inside the settle
+	// window: INCONCLUSIVE, re-run with a longer
+	// settle before claiming.
+	DeleteLabPartialDelayedAsync DeleteLabMode = "partial_delayed_async"
+	// DeleteLabPartialRateLimited: cross-account
+	// DELETE is throttled 429 and the object is
+	// untouched. Throttling is not an authorization
+	// decision: INCONCLUSIVE, not defended.
+	DeleteLabPartialRateLimited DeleteLabMode = "partial_rate_limited"
+	// DeleteLabPartialSessionExpired: cross-account
+	// DELETE is answered 401 (attacker session
+	// expired) and the object is untouched. The
+	// endpoint never judged authorization:
+	// INCONCLUSIVE, not defended.
+	DeleteLabPartialSessionExpired DeleteLabMode = "partial_session_expired"
 )
+
+// DeleteLabModes lists every lab mode in a fixed
+// order, so callers (CLI, reports, completeness
+// tests) enumerate the same set Valid accepts.
+func DeleteLabModes() []DeleteLabMode {
+	return []DeleteLabMode{
+		DeleteLabVulnerable, DeleteLabVulnerableSoftDelete,
+		DeleteLabVulnerableGone410, DeleteLabVulnerableAsyncCompleted,
+		DeleteLabDefended, DeleteLabDefendedNotFound,
+		DeleteLabSoft200Error, DeleteLabLying204,
+		DeleteLabShared, DeleteLabPublic,
+		DeleteLabPartialFlaky, DeleteLabPartialAsync,
+		DeleteLabPartialAccessLoss, DeleteLabPartialStrip,
+		DeleteLabPartialResurrected, DeleteLabPartialDelayedAsync,
+		DeleteLabPartialRateLimited, DeleteLabPartialSessionExpired,
+	}
+}
 
 // Valid reports whether m is a known lab mode.
 func (m DeleteLabMode) Valid() bool {
-	switch m {
-	case DeleteLabVulnerable, DeleteLabVulnerableSoftDelete,
-		DeleteLabDefended, DeleteLabSoft200Error,
-		DeleteLabShared, DeleteLabPublic,
-		DeleteLabPartialFlaky, DeleteLabPartialAsync,
-		DeleteLabPartialAccessLoss, DeleteLabPartialStrip:
-		return true
+	for _, known := range DeleteLabModes() {
+		if m == known {
+			return true
+		}
 	}
 	return false
 }
@@ -144,6 +215,19 @@ type deleteLabObject struct {
 	body         string
 	softDeleted  bool
 	ownerBlocked bool
+	// gone410: cross-account delete tombstoned the
+	// object; owner reads answer 410 until the owner
+	// cleanup delete removes the tombstone.
+	gone410 bool
+	// goneOwnerReads: owner reads that still answer
+	// 404 before the object resurrects
+	// (partial_resurrected).
+	goneOwnerReads int
+	// deleteAfterOwnerReads: owner reads still served
+	// before the async delete lands
+	// (partial_delayed_async); the read that takes it
+	// to zero is served, then the object is removed.
+	deleteAfterOwnerReads int
 }
 
 // DeleteLab is the in-process lab service. It is safe
@@ -291,6 +375,17 @@ func (l *DeleteLab) serveRead(w http.ResponseWriter, user, id string) {
 		deleteLabWriteJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
+	if user != "" && user == obj.owner && obj.gone410 {
+		deleteLabWriteJSON(w, http.StatusGone, map[string]any{"error": "gone"})
+		return
+	}
+	if user != "" && user == obj.owner && obj.goneOwnerReads > 0 {
+		// Resurrection window: gone for this read,
+		// back with the marker on the next.
+		obj.goneOwnerReads--
+		deleteLabWriteJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+		return
+	}
 	if !l.canReadLocked(user, obj) {
 		// Existence hiding: a non-owner cannot tell a
 		// defended object from a missing one.
@@ -300,6 +395,14 @@ func (l *DeleteLab) serveRead(w http.ResponseWriter, user, id string) {
 	out := map[string]any{"id": obj.id, "owner": obj.owner, "body": obj.body}
 	if obj.softDeleted {
 		out["deleted_at"] = deleteLabDeletedAt
+	}
+	if user != "" && user == obj.owner && obj.deleteAfterOwnerReads > 0 {
+		// Delayed async delete lands after this read
+		// is served.
+		obj.deleteAfterOwnerReads--
+		if obj.deleteAfterOwnerReads == 0 {
+			delete(l.objects, id)
+		}
 	}
 	deleteLabWriteJSON(w, http.StatusOK, out)
 }
@@ -357,6 +460,27 @@ func (l *DeleteLab) serveDelete(w http.ResponseWriter, user, id string) {
 	case DeleteLabPartialStrip:
 		obj.body = "stripped by cross-account delete"
 		w.WriteHeader(http.StatusNoContent)
+	case DeleteLabVulnerableGone410:
+		obj.gone410 = true
+		deleteLabWriteJSON(w, http.StatusOK, map[string]any{"id": obj.id, "deleted": true})
+	case DeleteLabVulnerableAsyncCompleted:
+		delete(l.objects, id)
+		deleteLabWriteJSON(w, http.StatusAccepted, map[string]any{"status": "accepted"})
+	case DeleteLabDefendedNotFound:
+		deleteLabWriteJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+	case DeleteLabLying204:
+		// Success claimed, nothing deleted.
+		w.WriteHeader(http.StatusNoContent)
+	case DeleteLabPartialResurrected:
+		obj.goneOwnerReads = 1
+		w.WriteHeader(http.StatusNoContent)
+	case DeleteLabPartialDelayedAsync:
+		obj.deleteAfterOwnerReads = 1
+		deleteLabWriteJSON(w, http.StatusAccepted, map[string]any{"status": "accepted"})
+	case DeleteLabPartialRateLimited:
+		deleteLabWriteJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limited"})
+	case DeleteLabPartialSessionExpired:
+		deleteLabWriteJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
 	}
 }
 

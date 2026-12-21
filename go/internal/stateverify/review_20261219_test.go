@@ -37,7 +37,7 @@ func TestReviewGateRefusesDuplicateEnvelopeKeys(t *testing.T) {
 		// present is already refused; keep as control.
 		`{"query":"query A { node { id } } mutation B { deleteDocument { id } }","operationName":"B","OperationName":"A"}`,
 	} {
-		if isGraphQLQueryBody(body) {
+		if IsGraphQLQueryBody(body) {
 			t.Errorf("accepted duplicate-key envelope: %s", body)
 		}
 	}
@@ -51,7 +51,7 @@ func TestReviewGateRefusesDuplicateEnvelopeKeys(t *testing.T) {
 // operationName must not run the mutation) is defeated.
 func TestReviewGateRefusesCRTerminatedCommentSmuggle(t *testing.T) {
 	body := "{\"query\":\"query GetDoc { node { id } } # note\\rmutation { deleteDocument { id } }\",\"operationName\":\"GetDoc\"}"
-	if isGraphQLQueryBody(body) {
+	if IsGraphQLQueryBody(body) {
 		t.Errorf("accepted CR-comment-smuggled mutation: %s", body)
 	}
 }

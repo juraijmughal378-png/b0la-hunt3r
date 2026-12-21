@@ -5,6 +5,8 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Endpoint-template redaction (wave 9, 2026-12-10).
@@ -52,7 +54,31 @@ import (
 // the shared last step of every endpoint-template
 // renderer: fold IDs to "{id}" by the module's own rule,
 // then pass each surviving segment through here.
+// foldCache memoises the pure FoldPathSegment: the
+// signals roll-up folds the same segments through 153
+// analyzers (2026-12-21 profile: 1.29s cumulative).
+// Bounded: beyond the cap, results are computed but
+// not stored, so hostile segment variety cannot grow
+// memory without limit.
+var foldCache sync.Map // string -> string
+var foldCacheSize atomic.Int64
+
+const foldCacheCap = 50000
+
 func FoldPathSegment(segment string) string {
+	if v, ok := foldCache.Load(segment); ok {
+		return v.(string)
+	}
+	out := foldPathSegment(segment)
+	if foldCacheSize.Load() < foldCacheCap {
+		if _, loaded := foldCache.LoadOrStore(segment, out); !loaded {
+			foldCacheSize.Add(1)
+		}
+	}
+	return out
+}
+
+func foldPathSegment(segment string) string {
 	if IsTokenPathSegment(segment) {
 		return "{redacted}"
 	}
@@ -596,8 +622,8 @@ func objectIDLikeSegment(s string) bool {
 	if len(s) != 24 {
 		return false
 	}
-	for _, r := range s {
-		if !isHex(string(r)) {
+	for i := 0; i < len(s); i++ {
+		if !isHexByte(s[i]) {
 			return false
 		}
 	}
@@ -612,6 +638,21 @@ func objectIDLikeSegment(s string) bool {
 func normalizeLookalikes(s string) string {
 	if strings.Contains(s, "&") {
 		s = html.UnescapeString(s)
+	}
+	// ASCII fast path (2026-12-21 speed): every
+	// transformation below triggers on runes >= 0x00ad,
+	// so a pure-ASCII string is returned unchanged
+	// without the rune-by-rune builder rebuild that
+	// dominated FoldPathSegment on ordinary segments.
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return s
 	}
 	changed := false
 	var b strings.Builder

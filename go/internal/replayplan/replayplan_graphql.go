@@ -635,6 +635,19 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 	}
 	ops := 0
 	i := 0
+	// Every top-level field of every definition, not just
+	// the first root field (wave 20BD): a second root
+	// field (updateNote {…} deleteAccount {…}), a fragment
+	// spread at the root, or an inline fragment must not
+	// smuggle an auth/introspection field past the check
+	// below. Fragment top-level fields are checked too —
+	// a fragment on the root type executes at the root,
+	// and offline the root type name is unknowable, so
+	// the conservative reading wins.
+	var rootFields []string
+	scan := func(brace int) (int, bool) {
+		return scanSelection(toks, brace, true, &rootFields, 0)
+	}
 	for i < len(toks) {
 		tok := toks[i]
 		switch {
@@ -643,7 +656,7 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 			ops++
 			kind, name = "query", ""
 			root = rootField(toks, i)
-			next, balanced := skipSelection(toks, i)
+			next, balanced := scan(i)
 			if !balanced {
 				return "", "", "", false
 			}
@@ -661,7 +674,7 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 				return "", "", "", false
 			}
 			root = rootField(toks, brace)
-			next, balanced := skipSelection(toks, brace)
+			next, balanced := scan(brace)
 			if !balanced {
 				return "", "", "", false
 			}
@@ -683,7 +696,7 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 			if !found {
 				return "", "", "", false
 			}
-			next, balanced := skipSelection(toks, brace)
+			next, balanced := scan(brace)
 			if !balanced {
 				return "", "", "", false
 			}
@@ -697,19 +710,152 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 	if ops != 1 || (kind != "query" && kind != "mutation") {
 		return "", "", "", false
 	}
-	if root == "__schema" || root == "__type" || root == "authenticate" {
-		return "", "", "", false
-	}
-	words := segmentWords(root)
-	for _, w := range words {
-		if authSegments[w] {
+	for _, field := range rootFields {
+		if field == "__schema" || field == "__type" || field == "authenticate" {
+			return "", "", "", false
+		}
+		words := segmentWords(field)
+		for _, w := range words {
+			if authSegments[w] {
+				return "", "", "", false
+			}
+		}
+		if authSegments[strings.Join(words, "")] {
+			return "", "", "", false
+		}
+		// Account destruction (deleteAccount, removeUser,
+		// deactivateAccount, …) is never a draftable
+		// object write, wherever it sits in the root set.
+		destroys, account := false, false
+		for _, w := range words {
+			switch w {
+			case "delete", "remove", "deactivate", "close",
+				"disable", "erase", "purge":
+				destroys = true
+			case "account", "user":
+				account = true
+			}
+		}
+		if destroys && account {
 			return "", "", "", false
 		}
 	}
-	if authSegments[strings.Join(words, "")] {
-		return "", "", "", false
-	}
 	return kind, name, root, true
+}
+
+// scanSelection walks the selection set opening at
+// toks[i] == '{', appending the field names at root
+// level (inline fragments inherit the level; a field's
+// own sub-selection does not) to fields, and returns
+// the index just past the closing '}'. Arguments and
+// directives are skipped as balanced parenthesised
+// groups. Malformed or absurdly deep documents report
+// ok=false rather than being guessed at.
+func scanSelection(toks []gqlToken, i int, rootLevel bool,
+	fields *[]string, depth int) (int, bool) {
+	if depth > 200 || i >= len(toks) || toks[i].symbol != '{' {
+		return 0, false
+	}
+	i++
+	for i < len(toks) {
+		tok := toks[i]
+		switch {
+		case tok.symbol == '}':
+			return i + 1, true
+		case tok.symbol == '.': // fragment spread / inline fragment
+			i++
+			if i < len(toks) && toks[i].name == "on" {
+				i++
+				if i >= len(toks) || toks[i].name == "" {
+					return 0, false
+				}
+				i++ // type condition
+			} else if i < len(toks) && toks[i].name != "" {
+				i++ // spread name
+			}
+			var ok bool
+			if i, ok = skipDirectives(toks, i); !ok {
+				return 0, false
+			}
+			if i < len(toks) && toks[i].symbol == '{' {
+				next, ok := scanSelection(toks, i, rootLevel, fields, depth+1)
+				if !ok {
+					return 0, false
+				}
+				i = next
+			}
+		case tok.name != "":
+			field := tok.name
+			i++
+			if i < len(toks) && toks[i].symbol == ':' {
+				i++
+				if i >= len(toks) || toks[i].name == "" {
+					return 0, false
+				}
+				field = toks[i].name // alias: real field name
+				i++
+			}
+			if rootLevel {
+				*fields = append(*fields, field)
+			}
+			var ok bool
+			if i, ok = skipParens(toks, i); !ok {
+				return 0, false
+			}
+			if i, ok = skipDirectives(toks, i); !ok {
+				return 0, false
+			}
+			if i < len(toks) && toks[i].symbol == '{' {
+				next, ok := scanSelection(toks, i, false, fields, depth+1)
+				if !ok {
+					return 0, false
+				}
+				i = next
+			}
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// skipParens skips one balanced parenthesised group at
+// toks[i] when present (arguments may nest input
+// objects and lists).
+func skipParens(toks []gqlToken, i int) (int, bool) {
+	if i >= len(toks) || toks[i].symbol != '(' {
+		return i, true
+	}
+	depth := 0
+	for ; i < len(toks); i++ {
+		switch toks[i].symbol {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// skipDirectives skips any @name(args) directives at
+// toks[i].
+func skipDirectives(toks []gqlToken, i int) (int, bool) {
+	for i < len(toks) && toks[i].symbol == '@' {
+		i++
+		if i >= len(toks) || toks[i].name == "" {
+			return 0, false
+		}
+		i++
+		var ok bool
+		if i, ok = skipParens(toks, i); !ok {
+			return 0, false
+		}
+	}
+	return i, true
 }
 
 // selectionBrace finds the '{' opening a definition's
@@ -738,24 +884,6 @@ func selectionBrace(toks []gqlToken, i int) (int, bool) {
 			switch toks[i].name {
 			case "query", "mutation", "subscription", "fragment":
 				return 0, false // next definition, no selection set
-			}
-		}
-	}
-	return 0, false
-}
-
-// skipSelection returns the token index just past the
-// balanced selection set opening at toks[i] == '{'.
-func skipSelection(toks []gqlToken, i int) (int, bool) {
-	depth := 0
-	for ; i < len(toks); i++ {
-		switch toks[i].symbol {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i + 1, true
 			}
 		}
 	}

@@ -87,7 +87,7 @@ func TestLint(t *testing.T) {
 		{"triple duplicate reports twice", plan(validRead(), validRead(), validRead()),
 			[]want{errHas("duplicate"), errHas("duplicate")}},
 		{"bogus kind", plan(mut(validRead(), func(c *Check) { c.Kind = "delete" })),
-			[]want{errHas(`kind "delete" is not "read", "write" or "function"`)}},
+			[]want{errHas(`kind "delete" is not "read", "write", "function" or "markerless-delete"`)}},
 		{"bogus kind does not cascade", plan(Check{Name: "x", Kind: "bogus",
 			ReadURL: "https://lab.example/a"}),
 			[]want{errHas("kind")}},

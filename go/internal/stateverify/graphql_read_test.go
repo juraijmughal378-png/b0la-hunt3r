@@ -1,6 +1,10 @@
 package stateverify
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
+)
 
 func TestIsGraphQLQueryBodyAccepts(t *testing.T) {
 	for _, body := range []string{
@@ -11,7 +15,7 @@ func TestIsGraphQLQueryBodyAccepts(t *testing.T) {
 		`{"query":"# mutation in a comment\nquery { node { id } }"}`,
 		`{"query":"query { node { ...F } } fragment F on Document { body }"}`,
 	} {
-		if !isGraphQLQueryBody(body) {
+		if !IsGraphQLQueryBody(body) {
 			t.Errorf("refused valid query: %s", body)
 		}
 	}
@@ -32,7 +36,7 @@ func TestIsGraphQLQueryBodyRefuses(t *testing.T) {
 		`{"query":"query { node { id } "}`,
 		`{"query":"query { node { id } }} trailing"}`,
 	} {
-		if isGraphQLQueryBody(body) {
+		if IsGraphQLQueryBody(body) {
 			t.Errorf("accepted dangerous body: %s", body)
 		}
 	}
@@ -43,11 +47,11 @@ func FuzzIsGraphQLQueryBodyNeverAcceptsMutation(f *testing.F) {
 	f.Add(`{"query":"mutation { deleteDocument { id } }"}`)
 	f.Add(`{"query":"query { a } mutation { b }"}`)
 	f.Fuzz(func(t *testing.T, body string) {
-		if isGraphQLQueryBody(body) {
+		if IsGraphQLQueryBody(body) {
 			// Accepted bodies must not carry a bare
 			// mutation/subscription definition keyword
 			// outside literals.
-			doc := stripGraphQLLiterals(body)
+			doc := readbody.StripGraphQLLiterals(body)
 			for _, kw := range []string{"mutation", "subscription"} {
 				if containsWord(doc, kw) {
 					t.Fatalf("accepted body with %s: %q", kw, body)
@@ -60,8 +64,8 @@ func FuzzIsGraphQLQueryBodyNeverAcceptsMutation(f *testing.F) {
 func containsWord(s, w string) bool {
 	for i := 0; i+len(w) <= len(s); i++ {
 		if s[i:i+len(w)] == w {
-			before := i == 0 || !isGraphQLNameChar(s[i-1])
-			after := i+len(w) == len(s) || !isGraphQLNameChar(s[i+len(w)])
+			before := i == 0 || !readbody.IsGraphQLNameChar(s[i-1])
+			after := i+len(w) == len(s) || !readbody.IsGraphQLNameChar(s[i+len(w)])
 			if before && after {
 				return true
 			}

@@ -29,7 +29,7 @@ func runMode(t *testing.T, mode Mode) (Report, *Server) {
 
 func TestVulnerableLabConfirmsReadAndDeleteTwice(t *testing.T) {
 	rep, srv := runMode(t, Vulnerable)
-	if len(rep.Paths) != 9 {
+	if len(rep.Paths) != 14 {
 		t.Fatalf("paths=%d", len(rep.Paths))
 	}
 	for _, p := range rep.Paths {
@@ -93,12 +93,12 @@ func TestPartialFixNodeAndDeleteStillConfirm(t *testing.T) {
 	}
 	// 2026-12-20 paths: nodes/fragment/literal ride the
 	// fixed resolvers; alias/batch ride forgotten node.
-	for _, fixed := range []string{"nodes", "document.fragment", "document.literal", "documents.connection"} {
+	for _, fixed := range []string{"nodes", "document.fragment", "document.literal", "documents.connection", "alias.document"} {
 		if byPath[fixed].Verdict != oracle.NotConfirmed || byPath[fixed].Reportable {
 			t.Errorf("%s (fixed in partial): %+v", fixed, byPath[fixed])
 		}
 	}
-	for _, forgotten := range []string{"alias.node", "batch.node"} {
+	for _, forgotten := range []string{"alias.node", "batch.node", "node.directive", "batch.alias.node", "search.documents", "search.wildcard"} {
 		if byPath[forgotten].Verdict != oracle.Confirmed || !byPath[forgotten].Reportable {
 			t.Errorf("%s (forgotten node in partial): %+v", forgotten, byPath[forgotten])
 		}

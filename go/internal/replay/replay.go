@@ -29,13 +29,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 )
 
@@ -85,9 +88,13 @@ type Engine struct {
 	client      *http.Client
 	now         func() time.Time
 	sleep       func(time.Duration)
+	customSleep bool
 
 	mu       sync.Mutex
 	lastSent time.Time
+	hasSent  bool
+	reserved bool
+	freshSeq atomic.Uint64
 }
 
 // NewEngine builds an Engine from opts.
@@ -98,6 +105,7 @@ func NewEngine(opts Options) *Engine {
 		minInterval: opts.MinInterval,
 		now:         opts.Now,
 		sleep:       opts.Sleep,
+		customSleep: opts.Sleep != nil,
 	}
 	if e.scope == nil {
 		e.scope = scope.DefaultScope()
@@ -116,7 +124,11 @@ func NewEngine(opts Options) *Engine {
 		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
 	}
 	clone := *client
-	if clone.Timeout == 0 {
+	// A caller jar could carry the owner's cookies into
+	// B's replay (and store B's response cookies); the
+	// auth swap must be total, so the engine never jars.
+	clone.Jar = nil
+	if clone.Timeout <= 0 {
 		// A hung lab target must not hang the audit:
 		// transport failure is an honest inconclusive,
 		// an infinite wait is not.
@@ -133,7 +145,11 @@ func NewEngine(opts Options) *Engine {
 // by default.
 func NonDestructive(method string) bool {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	case http.MethodGet, http.MethodHead, http.MethodOptions, "QUERY":
+		// QUERY (WSTG APIT-02) is safe/idempotent by
+		// specification and carries its object request
+		// in the body; _method tunnels and override
+		// headers are still gated below.
 		return true
 	}
 	return false
@@ -150,27 +166,66 @@ func stateChangingVerb(method string) bool {
 	return false
 }
 
-// methodTunnelVerb returns the verb named by a _method
-// override parameter in the recorded URL query or form
-// body, or "" when there is none.
+// methodTunnelVerb returns a state-changing verb named by
+// any _method override parameter in the recorded URL query
+// or form body, or the first safe verb, or "" when there is
+// none. Every occurrence is judged: frameworks disagree on
+// first-vs-last duplicate wins and on query-vs-body
+// precedence, so a safe first spelling must not hide a
+// later write. ';' separates pairs on some servers, and
+// the parameter name is case-insensitive.
 func methodTunnelVerb(rawURL, body string) string {
-	if u, err := url.Parse(rawURL); err == nil {
-		for name, values := range u.Query() {
-			if strings.EqualFold(name, "_method") && len(values) > 0 {
-				return strings.ToUpper(strings.TrimSpace(values[0]))
-			}
+	var verbs []string
+	if i := strings.IndexByte(rawURL, '?'); i >= 0 {
+		q := rawURL[i+1:]
+		if j := strings.IndexByte(q, '#'); j >= 0 {
+			q = q[:j]
+		}
+		verbs = append(verbs, tunnelVerbsIn(q)...)
+	}
+	verbs = append(verbs, tunnelVerbsIn(body)...)
+	// JSON bodies carry the override as a field on
+	// frameworks that read it from parsed input.
+	for _, m := range jsonMethodOverrideRe.FindAllStringSubmatch(body, -1) {
+		if v := strings.ToUpper(strings.TrimSpace(m[1])); v != "" {
+			verbs = append(verbs, v)
 		}
 	}
-	if strings.Contains(body, "_method") {
-		if form, err := url.ParseQuery(body); err == nil {
-			for name, values := range form {
-				if strings.EqualFold(name, "_method") && len(values) > 0 {
-					return strings.ToUpper(strings.TrimSpace(values[0]))
-				}
-			}
+	for _, v := range verbs {
+		if !NonDestructive(v) {
+			return v
 		}
+	}
+	if len(verbs) > 0 {
+		return verbs[0]
 	}
 	return ""
+}
+
+var jsonMethodOverrideRe = regexp.MustCompile(`(?i)["']_method["']\s*:\s*["']([^"']+)["']`)
+
+func tunnelVerbsIn(pairs string) []string {
+	var out []string
+	for _, pair := range strings.FieldsFunc(pairs, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		if un, err := url.QueryUnescape(name); err == nil {
+			name = un
+		}
+		name = strings.TrimSpace(name)
+		name = strings.TrimSuffix(name, "[]")
+		if !strings.EqualFold(name, "_method") {
+			continue
+		}
+		if un, err := url.QueryUnescape(value); err == nil {
+			value = un
+		}
+		if v := strings.ToUpper(strings.TrimSpace(value)); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Result is one replay: the captured exchange (labelled
@@ -240,11 +295,43 @@ func (e *Engine) ReplayFresh(ctx context.Context, recorded models.Exchange, as m
 			sep = ""
 		}
 	}
-	fresh.URL = base + sep + "b0la_cache_buster=" + fmt.Sprintf("%d", e.now().UnixNano()) + fragment
+	buster := fmt.Sprintf("%d-%d", e.now().UnixNano(), e.freshSeq.Add(1))
+	if replaced, ok := replaceCacheBuster(base, buster); ok {
+		// A stale buster already present would win on
+		// first-value servers; replace it in place.
+		fresh.URL = replaced + fragment
+	} else {
+		fresh.URL = base + sep + "b0la_cache_buster=" + buster + fragment
+	}
 	return e.replay(ctx, fresh, as, map[string]string{
 		"Cache-Control": "no-cache, no-store",
 		"Pragma":        "no-cache",
 	})
+}
+
+// replaceCacheBuster rewrites every existing
+// b0la_cache_buster value in base to buster.
+func replaceCacheBuster(base, buster string) (string, bool) {
+	const name = "b0la_cache_buster="
+	found := false
+	for search := 0; ; {
+		i := strings.Index(base[search:], name)
+		if i < 0 {
+			return base, found
+		}
+		i += search
+		if i == 0 || (base[i-1] != '?' && base[i-1] != '&') {
+			search = i + len(name)
+			continue
+		}
+		end := i + len(name)
+		for end < len(base) && base[end] != '&' && base[end] != ';' {
+			end++
+		}
+		base = base[:i+len(name)] + buster + base[end:]
+		found = true
+		search = i + len(name) + len(buster)
+	}
 }
 
 func (e *Engine) Replay(ctx context.Context, recorded models.Exchange, as models.Identity) (Result, error) {
@@ -277,19 +364,44 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		// opt-in covers the four known write verbs only.
 		return Result{}, fmt.Errorf("%w: %s (opt in with AllowStateChanging)", ErrMethodNotAllowed, method)
 	}
+	// A safe outer verb carrying _method=<write>
+	// (query or form body) is a write on servers
+	// honouring method override; gate it like one.
+	// Unknown tunnelled verbs stay refused even under
+	// the write opt-in, like unknown outer verbs.
+	if v := methodTunnelVerb(recorded.URL, recorded.RequestBody); v != "" && !NonDestructive(v) &&
+		(!stateChangingVerb(v) || !e.allowWrites) {
+		return Result{}, fmt.Errorf("%w: %s tunnelled via _method (opt in with AllowStateChanging)", ErrMethodNotAllowed, v)
+	}
+	// Read-body gate at the engine (2026-12-21 reviewer):
+	// QUERY/GET/HEAD are non-destructive verbs, but their
+	// BODY can carry a GraphQL mutation or a tunnelled
+	// write. Without the write opt-in, a read leg may
+	// carry only a safe read body (empty, single GraphQL
+	// query, or QUERY mutation-free JSON filter) — for
+	// every caller, not just matrix/stateverify.
+	if !e.allowWrites && NonDestructive(method) &&
+		strings.TrimSpace(recorded.RequestBody) != "" &&
+		(method == "QUERY" || readbody.IsGraphQLShaped(recorded.RequestBody)) &&
+		!readbody.IsSafeReadBody(method, recorded.RequestBody) {
+		return Result{}, fmt.Errorf("%w: %s read leg carries a mutation-shaped body (opt in with AllowStateChanging)", ErrMethodNotAllowed, method)
+	}
 	if !e.allowWrites {
-		// A safe outer verb carrying _method=<write>
-		// (query or form body) is a write on servers
-		// honouring method override; gate it like one.
-		if v := methodTunnelVerb(recorded.URL, recorded.RequestBody); v != "" && !NonDestructive(v) {
-			return Result{}, fmt.Errorf("%w: %s tunnelled via _method (opt in with AllowStateChanging)", ErrMethodNotAllowed, v)
+		// A method-override header smuggled in the
+		// identity material would turn a safe replay
+		// into a write without the opt-in.
+		for name := range as.AuthHeaders {
+			if methodOverrideHeader(name) {
+				return Result{}, fmt.Errorf("%w: %s header in identity material (opt in with AllowStateChanging)", ErrMethodNotAllowed, name)
+			}
 		}
 	}
 	if _, err := e.scope.Check(recorded.URL); err != nil {
 		return Result{}, err
 	}
-
-	e.throttle()
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 
 	var body io.Reader
 	if recorded.RequestBody != "" {
@@ -306,7 +418,7 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	// as Content-Type are carried over.
 	for _, h := range recorded.RequestHeaders {
 		if h.Present && h.Value != "" && !authShaped(h.Name) && !replayUnsafeHeader(h.Name) &&
-			validHeaderName(h.Name) && !strings.ContainsAny(h.Value, "\r\n\x00") {
+			validHeaderName(h.Name) && validHeaderValue(h.Value) {
 			req.Header.Set(h.Name, h.Value)
 		}
 	}
@@ -320,9 +432,15 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		req.AddCookie(&http.Cookie{Name: name, Value: as.Cookies[name]})
 	}
 
+	if err := e.throttle(ctx); err != nil {
+		return Result{}, err
+	}
 	start := e.now()
 	resp, err := e.client.Do(req)
 	dur := e.now().Sub(start).Nanoseconds()
+	if dur < 0 {
+		dur = 0 // clock stepped backwards mid-replay
+	}
 	res := Result{OwnerLabel: recorded.IdentityLabel, AccessedAs: as.Label, DurationNanos: dur}
 	if err != nil {
 		res.TransportErr = scrubErr(err, recorded.URL)
@@ -330,7 +448,7 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 			IdentityLabel: as.Label, Method: method, URL: recorded.URL,
 			RequestBody: recorded.RequestBody,
 		}
-		res.Trace = traceOf(req, 0, nil, recorded.RequestBody, "")
+		res.Trace = traceOf(req, 0, nil, recorded.RequestBody, "", as)
 		return res, nil
 	}
 	defer resp.Body.Close()
@@ -354,26 +472,63 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		ResponseBody:    string(respBody),
 		ResponseHeaders: allowlistedResponseHeaders(resp.Header),
 	}
-	res.Trace = traceOf(req, resp.StatusCode, resp.Header, recorded.RequestBody, string(respBody))
+	res.Trace = traceOf(req, resp.StatusCode, resp.Header, recorded.RequestBody, string(respBody), as)
 	return res, nil
 }
 
 // throttle enforces the minimum interval between sends.
-func (e *Engine) throttle() {
+// Concurrent callers each reserve their own slot, so a
+// queue of replays spaces out instead of collapsing
+// onto one slot; cancelling ctx abandons the wait
+// (an injected Sleep cannot be interrupted, so with one
+// the cancellation is honoured when it returns).
+func (e *Engine) throttle(ctx context.Context) error {
 	if e.minInterval < 0 {
-		return
+		return ctx.Err()
 	}
 	e.mu.Lock()
 	now := e.now()
-	wait := e.minInterval - now.Sub(e.lastSent)
-	if !e.lastSent.IsZero() && wait > 0 {
-		e.lastSent = now.Add(wait)
+	if !e.hasSent {
+		e.hasSent = true
+		e.lastSent = now
 		e.mu.Unlock()
-		e.sleep(wait)
-		return
+		return ctx.Err()
 	}
-	e.lastSent = now
+	wait := e.minInterval - now.Sub(e.lastSent)
+	if wait <= 0 {
+		e.lastSent = now
+		e.reserved = false
+		e.mu.Unlock()
+		return ctx.Err()
+	}
+	var slot time.Time
+	if e.reserved {
+		// Queue behind the previously reserved slot.
+		slot = e.lastSent.Add(e.minInterval)
+		wait = slot.Sub(now)
+	} else {
+		if wait > e.minInterval {
+			// The clock stepped backwards past lastSent;
+			// a full interval is the most spacing owed.
+			wait = e.minInterval
+		}
+		slot = now.Add(wait)
+	}
+	e.lastSent = slot
+	e.reserved = true
 	e.mu.Unlock()
+	if e.customSleep {
+		e.sleep(wait)
+		return ctx.Err()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // authShaped reports whether a header name carries auth
@@ -383,37 +538,50 @@ func (e *Engine) throttle() {
 // X-Credential, X-Signature and X-Api_Key count while
 // ordinary names stay carryable.
 // nameWords splits a header/parameter name into words on
-// separators and camelCase transitions, lower-cased with
-// trailing digits dropped, so AuthToken, sessionId and
+// separators, digit runs and camelCase transitions,
+// lower-cased, so AuthToken, sessionId, Session2Id and
 // cookie2 judge like auth-token / session-id / cookie.
+// Cyrillic/Greek lookalikes fold to their Latin twins so
+// a homoglyph spelling cannot slip past the word lists.
 func nameWords(name string) []string {
 	var words []string
 	var cur []rune
 	flush := func() {
 		if len(cur) > 0 {
-			words = append(words, strings.TrimRight(string(cur), "0123456789"))
+			words = append(words, string(cur))
 			cur = nil
 		}
 	}
 	prevLower := false
 	for _, r := range name {
+		if folded, ok := confusableFold[r]; ok {
+			r = folded
+		}
 		switch {
-		case r == '-' || r == '_' || r == '.':
-			flush()
-			prevLower = false
 		case r >= 'A' && r <= 'Z':
 			if prevLower {
 				flush()
 			}
 			cur = append(cur, r-'A'+'a')
 			prevLower = false
-		default:
+		case r >= 'a' && r <= 'z':
 			cur = append(cur, r)
-			prevLower = r >= 'a' && r <= 'z'
+			prevLower = true
+		default:
+			flush()
+			prevLower = false
 		}
 	}
 	flush()
 	return words
+}
+
+var confusableFold = map[rune]rune{
+	'а': 'a', 'А': 'A', 'е': 'e', 'Е': 'E', 'о': 'o', 'О': 'O',
+	'р': 'p', 'Р': 'P', 'с': 'c', 'С': 'C', 'у': 'y', 'х': 'x',
+	'Х': 'X', 'і': 'i', 'І': 'I', 'ј': 'j', 'ѕ': 's', 'һ': 'h',
+	'α': 'a', 'ο': 'o', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
 }
 
 func authShaped(name string) bool {
@@ -424,18 +592,30 @@ func authShaped(name string) bool {
 			"session", "auth", "credential", "credentials",
 			"signature", "password", "passwd", "bearer",
 			"jwt", "otp", "apikey", "private", "key",
-			"csrf", "xsrf", "pwd", "passphrase", "authenticate":
+			"csrf", "xsrf", "pwd", "passphrase", "authenticate",
+			"authentication", "authorisation", "oauth", "oidc",
+			"openid", "saml", "assertion", "hmac", "sid", "sig",
+			"sess", "sessid", "pass", "digest", "totp", "mfa":
 			return true
 		}
 	}
-	joined := strings.Join(words, "")
-	// "token" as a substring catches fused spellings
-	// (CSRFToken, APIToken) that word-splitting cannot
-	// separate; over-stripping a "Tokenize" header is
-	// the safe direction.
-	return strings.Contains(joined, "apikey") ||
-		strings.Contains(joined, "token") ||
-		strings.Contains(joined, "sessionid")
+	return fusedAuthName(strings.Join(words, ""))
+}
+
+// fusedAuthName catches fused spellings (CSRFToken,
+// APIToken, Secretkey) that word-splitting cannot
+// separate; over-stripping a "Tokenize" header is the
+// safe direction.
+func fusedAuthName(joined string) bool {
+	for _, frag := range []string{"apikey", "token", "sessionid",
+		"authkey", "secretkey", "privatekey", "sessionkey",
+		"accesskey", "authentication", "authorisation",
+		"sessid", "oauth", "saml", "authcode", "hmac"} {
+		if strings.Contains(joined, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 // sensitiveParam reports whether a query/matrix
@@ -447,14 +627,14 @@ func sensitiveParam(name string) bool {
 			"session", "cookie", "credential", "credentials",
 			"signature", "sig", "jwt", "bearer", "otp",
 			"apikey", "key", "private", "sid", "pwd",
-			"csrf", "xsrf", "code", "passphrase":
+			"csrf", "xsrf", "code", "passphrase", "authentication",
+			"authorisation", "oauth", "oidc", "openid", "saml",
+			"assertion", "hmac", "pass", "digest", "totp", "mfa":
 			return true
 		}
 	}
 	joined := strings.Join(nameWords(name), "")
-	return strings.Contains(joined, "apikey") ||
-		strings.Contains(joined, "token") ||
-		strings.Contains(joined, "sessionid") ||
+	return fusedAuthName(joined) ||
 		strings.Contains(joined, "sessid") ||
 		strings.Contains(joined, "clientsecret")
 }
@@ -489,7 +669,11 @@ func scrubTraceURL(raw string) string {
 			parts := strings.Split(seg, ";")
 			for j, param := range parts[1:] {
 				name, _, _ := strings.Cut(param, "=")
-				if sensitiveParam(name) {
+				decoded := name
+				if un, err := url.PathUnescape(name); err == nil {
+					decoded = un
+				}
+				if sensitiveParam(decoded) {
 					parts[j+1] = name + "=REDACTED"
 				}
 			}
@@ -544,7 +728,25 @@ func identityAssertionHeader(name string) bool {
 	case "x-forwarded-user", "x-remote-user", "remote-user",
 		"x-user", "x-user-id", "x-user-email",
 		"x-authenticated-user", "x-original-user",
-		"x-forwarded-email":
+		"x-forwarded-email", "x-forwarded-preferred-username",
+		"x-forwarded-groups", "x-forwarded-roles",
+		"x-remote-groups", "x-remote-email", "remote-groups",
+		"remote-email", "x-groups", "x-roles",
+		"x-tenant-id", "x-account-id", "x-org-id",
+		"x-organization-id", "x-auth-request-user",
+		"x-auth-request-email", "x-auth-request-groups":
+		return true
+	}
+	return false
+}
+
+// methodOverrideHeader names headers that turn a safe
+// outer verb into a write on servers honouring them.
+func methodOverrideHeader(name string) bool {
+	switch strings.ReplaceAll(strings.ToLower(name), "_", "-") {
+	case "x-http-method-override", "x-method-override",
+		"x-original-method", "x-http-method", "x-method",
+		"-method":
 		return true
 	}
 	return false
@@ -583,32 +785,55 @@ func replayUnsafeHeader(name string) bool {
 		// not the resource.
 		"connection", "keep-alive", "te", "trailer",
 		"upgrade", "proxy-connection", "expect",
-		"host", "content-length", "transfer-encoding":
+		"host", "content-length", "transfer-encoding",
+		// Client-IP / proxy routing assertions from the
+		// owner's recording must not attribute B's replay
+		// to A's address or steer it to A's vhost.
+		"cf-connecting-ip", "x-real-ip", "x-client-ip",
+		"true-client-ip", "x-forwarded-port",
+		"x-forwarded-path", "x-forwarded-prefix",
+		"x-forwarded-server", "x-original-host", "via",
+		// A recorded Content-Encoding/Digest describes
+		// A's wire bytes, not the plain recorded body;
+		// carrying it corrupts or misjudges the replay.
+		"content-encoding", "content-md5",
+		"content-digest", "repr-digest",
+		// WebDAV conditionals/destinations from A's
+		// recording must not gate or redirect B's replay.
+		"if", "destination", "overwrite", "depth":
 		return true
 	}
 	return false
 }
 
-func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string) Trace {
+func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string, as models.Identity) Trace {
+	// B's auth headers are redacted by name as supplied,
+	// whatever shape the name has: a custom X-Access
+	// credential is still a credential in a log.
+	authNames := make(map[string]bool, len(as.AuthHeaders))
+	for name := range as.AuthHeaders {
+		authNames[strings.ToLower(name)] = true
+	}
 	return Trace{
 		Method:          req.Method,
 		URL:             scrubTraceURL(req.URL.String()),
 		Status:          status,
-		RequestHeaders:  maskedHeaders(req.Header),
-		ResponseHeaders: maskedHeaders(respHeader),
-		RequestBody:     MaskCanaries(reqBody),
-		ResponseBody:    MaskCanaries(respBody),
+		RequestHeaders:  maskedHeaders(req.Header, authNames),
+		ResponseHeaders: maskedHeaders(respHeader, nil),
+		RequestBody:     maskBodySecrets(MaskCanaries(reqBody)),
+		ResponseBody:    maskBodySecrets(MaskCanaries(respBody)),
 	}
 }
 
-func maskedHeaders(h http.Header) map[string]string {
+func maskedHeaders(h http.Header, authNames map[string]bool) map[string]string {
 	if len(h) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(h))
 	for name, values := range h {
 		switch {
-		case authShaped(name) || identityAssertionHeader(name):
+		case authNames[strings.ToLower(name)] || authShaped(name) ||
+			identityAssertionHeader(name) || replayUnsafeHeader(name):
 			out[name] = "<redacted>"
 		case urlBearingHeader(name):
 			// Location/Refresh values are URLs and can
@@ -620,25 +845,66 @@ func maskedHeaders(h http.Header) map[string]string {
 			}
 			out[name] = strings.Join(scrubbed, ", ")
 		default:
-			out[name] = MaskCanaries(strings.Join(values, ", "))
+			out[name] = scrubHeaderValueSecrets(MaskCanaries(strings.Join(values, ", ")))
 		}
 	}
 	return out
 }
 
+// Credential-shaped fragments inside an otherwise
+// ordinary header value (Link targets, CSP report-uri,
+// custom redirect headers): URL userinfo and
+// name=value credential pairs.
+var (
+	headerUserinfoRe = regexp.MustCompile(`(://)[^/@\s"'<>]+@`)
+	headerCredPairRe = regexp.MustCompile(`(?i)\b(token|secret|password|passwd|passphrase|auth|oauth|session|cookie|signature|hmac|api[_-]?key|access[_-]?token|client[_-]?secret|sid|jwt|otp|code)=[^&\s;,>"']+`)
+)
+
+func scrubHeaderValueSecrets(v string) string {
+	v = headerUserinfoRe.ReplaceAllString(v, "${1}REDACTED@")
+	return headerCredPairRe.ReplaceAllString(v, "$1=REDACTED")
+}
+
+// Credential fields inside trace bodies (JSON or form):
+// the exchange body stays raw for the oracle, the trace
+// copy must not carry passwords or tokens into logs.
+var (
+	bodyJSONSecretRe = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_-]*(?:password|passwd|passphrase|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential)[a-z0-9_-]*)["']\s*:\s*")(?:\\.|[^"\\])*(")`)
+	bodyFormSecretRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:password|passwd|passphrase|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential)[a-z0-9_-]*)=[^&\s;]+`)
+)
+
+func maskBodySecrets(s string) string {
+	s = bodyJSONSecretRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	return bodyFormSecretRe.ReplaceAllString(s, "$1=REDACTED")
+}
+
 func urlBearingHeader(name string) bool {
 	switch strings.ToLower(name) {
-	case "location", "content-location", "refresh":
+	case "location", "content-location", "refresh",
+		"x-redirect", "x-redirect-to", "redirect":
 		return true
 	}
 	return false
 }
 
-// scrubHeaderURL scrubs a URL-bearing header value,
-// preserving a Refresh header's "delay; url=" prefix.
+// scrubHeaderURL scrubs a URL-bearing header value. Only a
+// Refresh delay prefix ("0; url=...") is preserved; a
+// Location that merely contains "url=" in its query is
+// scrubbed whole, prefix included.
 func scrubHeaderURL(value string) string {
-	if i := strings.Index(strings.ToLower(value), "url="); i >= 0 {
-		return value[:i+4] + scrubTraceURL(strings.TrimSpace(value[i+4:]))
+	trimmed := strings.TrimSpace(value)
+	if semi := strings.IndexByte(trimmed, ';'); semi >= 0 {
+		delay := strings.TrimSpace(trimmed[:semi])
+		rest := strings.TrimSpace(trimmed[semi+1:])
+		digits := delay != ""
+		for i := 0; i < len(delay); i++ {
+			if delay[i] < '0' || delay[i] > '9' {
+				digits = false
+			}
+		}
+		if digits && len(rest) > 4 && strings.EqualFold(rest[:4], "url=") {
+			return trimmed[:semi+1] + " url=" + scrubTraceURL(strings.TrimSpace(rest[4:]))
+		}
 	}
 	return scrubTraceURL(value)
 }
@@ -706,17 +972,58 @@ func validHeaderName(name string) bool {
 // cookie value that would smuggle a second cookie),
 // before any traffic. Errors name the field only, never
 // the value.
+// validHeaderValue reports whether value can go on the
+// wire: no control bytes except tab (the transport rejects
+// the whole request over one, so a poisoned recorded value
+// is dropped instead of killing the replay).
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if (value[i] < 0x20 && value[i] != '\t') || value[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func validateIdentityMaterial(as models.Identity) error {
+	seen := map[string]bool{}
 	for name, value := range as.AuthHeaders {
-		if !validHeaderName(name) || strings.ContainsAny(value, "\r\n\x00") {
+		if !validHeaderName(name) || !validHeaderValue(value) {
 			return fmt.Errorf("identity auth header %q is not safe to send", name)
 		}
+		// Case- or underscore-duplicate names would race
+		// (map iteration, or a proxy normalising '_' to
+		// '-') for which value the server honours.
+		key := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+		if seen[key] {
+			return fmt.Errorf("identity auth header %q is duplicated in another spelling", name)
+		}
+		seen[key] = true
 	}
+	seenCookies := map[string]bool{}
 	for name, value := range as.Cookies {
-		if name == "" || strings.ContainsAny(name, "=; \t\r\n\x00") ||
-			strings.ContainsAny(value, ";\r\n\x00") {
+		if !validHeaderName(name) || !validCookieValue(value) {
 			return fmt.Errorf("identity cookie %q is not safe to send", name)
 		}
+		if seenCookies[strings.ToLower(name)] {
+			return fmt.Errorf("identity cookie %q is duplicated in another case", name)
+		}
+		seenCookies[strings.ToLower(name)] = true
 	}
 	return nil
+}
+
+// validCookieValue reports whether value survives
+// http.Cookie encoding byte-for-byte: the transport
+// silently drops '"', '\\', ';', control and non-ASCII
+// bytes, which would send a different (or empty)
+// credential than the operator configured.
+func validCookieValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == ';' {
+			return false
+		}
+	}
+	return true
 }

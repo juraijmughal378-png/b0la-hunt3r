@@ -2,6 +2,7 @@ package oracle
 
 import (
 	"encoding/json"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -137,7 +138,9 @@ func normaliseField(field string) string {
 
 // fieldTokens splits a field name on separators and
 // camelCase humps: contactPhoneNumber -> contact phone
-// number; owner_email -> owner email.
+// number; owner_email -> owner email. An acronym run
+// ends before its last capital when a lowercase follows:
+// SSNNumber -> ssn number, IPAddress -> ip address.
 func fieldTokens(field string) []string {
 	var tokens []string
 	var cur []rune
@@ -147,18 +150,21 @@ func fieldTokens(field string) []string {
 			cur = nil
 		}
 	}
-	var prev rune
-	for _, r := range field {
+	runes := []rune(field)
+	for i, r := range runes {
 		switch {
 		case r == '_' || r == '-' || r == ' ' || r == '.':
 			flush()
-		case unicode.IsUpper(r) && len(cur) > 0 && !unicode.IsUpper(prev):
+		case unicode.IsUpper(r) && len(cur) > 0 && !unicode.IsUpper(runes[i-1]):
+			flush()
+			cur = append(cur, r)
+		case unicode.IsUpper(r) && len(cur) > 1 && unicode.IsUpper(runes[i-1]) &&
+			i+1 < len(runes) && unicode.IsLower(runes[i+1]):
 			flush()
 			cur = append(cur, r)
 		default:
 			cur = append(cur, r)
 		}
-		prev = r
 	}
 	flush()
 	return tokens
@@ -184,6 +190,23 @@ func isSensitiveField(field string) bool {
 	// neither sensitive alone.
 	for i := 0; i+1 < len(tokens); i++ {
 		if tokens[i] == "full" && tokens[i+1] == "name" {
+			hit = true
+		}
+	}
+	return hit
+}
+
+// hasNonCoordinateSensitiveToken reports whether a
+// compound field name carries a sensitive token other
+// than its coordinate token (latAddress, longPhone).
+func hasNonCoordinateSensitiveToken(field string) bool {
+	tokens := fieldTokens(field)
+	hit := false
+	for _, tok := range tokens {
+		if denyQualifierTokens[tok] {
+			return false
+		}
+		if sensitiveTokens[tok] && !coordinateFields[tok] {
 			hit = true
 		}
 	}
@@ -238,6 +261,27 @@ func coordinateOK(field, literal string) bool {
 	return f >= -180 && f <= 180
 }
 
+// numericish reports whether a string is spelled like a
+// number (digits, sign, decimal point/comma, exponent),
+// however coarse.
+func numericish(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if unicode.IsDigit(r) || strings.ContainsRune(".,eE", r) {
+			continue
+		}
+		// A sign only leads or follows an exponent; an
+		// internal '-' is a phone/date separator.
+		if (r == '+' || r == '-') && (i == 0 || s[i-1] == 'e' || s[i-1] == 'E') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func hasToken(field, want string) bool {
 	for _, tok := range fieldTokens(field) {
 		if tok == want {
@@ -262,6 +306,26 @@ func placeholderValue(v string) bool {
 	}
 	if same {
 		return true
+	}
+	// Separator-spelled filler ("111-111-1111",
+	// "000 000 0000") is the same placeholder.
+	var alnum []rune
+	for _, r := range runes {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			alnum = append(alnum, r)
+		}
+	}
+	if len(alnum) >= 8 {
+		same = true
+		for _, r := range alnum[1:] {
+			if r != alnum[0] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return true
+		}
 	}
 	asc, desc := true, true
 	for i, r := range runes {
@@ -295,6 +359,14 @@ func ExtractPrivateValues(body string, exclude ...string) []PrivateValue {
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
+		return nil
+	}
+	// Exactly one document: trailing data means the body
+	// is not the JSON it claims to be, and extracting from
+	// its first document could bind values the owner never
+	// actually returned together.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return nil
 	}
 	// Pre-expand exclusions: raw + URL-decoded forms,
@@ -362,13 +434,27 @@ func ExtractPrivateValues(body string, exclude ...string) []PrivateValue {
 			}
 		case string:
 			trimmed := strings.TrimSpace(t)
+			sensitive := isSensitiveField(field)
 			if isCoordinateField(field) {
 				if coordinateOK(field, trimmed) {
 					accept(field, trimmed)
+					return
 				}
-				return
+				if numericish(trimmed) {
+					// A coarse coordinate must not slip
+					// in via the sensitive-field path
+					// (lat/lng are sensitive names too).
+					return
+				}
+				// Non-coordinate value under a
+				// coordinate-ish name (an email in
+				// longDescription): fall through, but
+				// the coordinate name alone is not
+				// sensitivity (latitude:"north-side"
+				// is not private data).
+				sensitive = hasNonCoordinateSensitiveToken(field)
 			}
-			if !isSensitiveField(field) && !emailShape.MatchString(trimmed) {
+			if !sensitive && !emailShape.MatchString(trimmed) {
 				return
 			}
 			accept(field, trimmed)

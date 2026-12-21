@@ -68,6 +68,33 @@ type fragmentDef struct {
 // string "bob" (second-identifier shape).
 type enumValue string
 
+// numberValue is a numeric GraphQL literal. It is NOT
+// a string either: body: 42 and query: 42 must refuse
+// like their variable shapes (body: $b with 42), while
+// id: 1 still coerces under GraphQL ID semantics and
+// first: 10 is the Int literal (reviewer finding
+// 2026-12-20 wave26).
+type numberValue string
+
+// validIntLiteral reports GraphQL Int literal syntax:
+// -?(0|[1-9][0-9]*). Floats, exponents and leading
+// zeros are not Int/ID-integer literals.
+func validIntLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	digits := strings.TrimPrefix(s, "-")
+	if digits == "" || (len(digits) > 1 && digits[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // gqlDirective is one @name(if: ...) on a root field.
 // Only @skip/@include affect execution; other
 // directives are recorded and ignored by the lab
@@ -134,15 +161,24 @@ func (f rootField) argStringOK(name string, vars map[string]any) (string, bool) 
 		if s, isStr := raw.(string); isStr {
 			return s, true
 		}
-		// GraphQL ID accepts integers: coerce the
-		// same way literal numbers arrive (as text).
+		// GraphQL ID accepts integers: a JSON number
+		// variable, or an Int literal carried through
+		// a variable default, coerces to its text.
 		if n, isNum := raw.(float64); isNum && n == float64(int64(n)) {
 			return fmt.Sprintf("%d", int64(n)), true
 		}
+		if n, isNum := raw.(numberValue); isNum && validIntLiteral(string(n)) {
+			return string(n), true
+		}
 		return "", false
 	}
-	s, isStr := v.(string)
-	return s, isStr
+	if s, isStr := v.(string); isStr {
+		return s, true
+	}
+	if n, isNum := v.(numberValue); isNum && validIntLiteral(string(n)) {
+		return string(n), true
+	}
+	return "", false
 }
 
 // missingVariable reports whether any argument of the
@@ -219,6 +255,8 @@ func (f rootField) argStringsStrict(name string, vars map[string]any) ([]string,
 		}
 	case string:
 		raw = []any{t}
+	case numberValue:
+		raw = []any{t}
 	default:
 		return nil, "ids must be a list"
 	}
@@ -238,6 +276,11 @@ func (f rootField) argStringsStrict(name string, vars map[string]any) ([]string,
 				return nil, "ids elements must be strings"
 			}
 			out = append(out, fmt.Sprintf("%d", int64(t)))
+		case numberValue:
+			if !validIntLiteral(string(t)) {
+				return nil, "ids elements must be strings"
+			}
+			out = append(out, string(t))
 		default:
 			return nil, "ids elements must be strings"
 		}
@@ -260,6 +303,11 @@ func (f rootField) argStrings(name string, vars map[string]any) []string {
 	switch t := v.(type) {
 	case string:
 		return []string{t}
+	case numberValue:
+		if validIntLiteral(string(t)) {
+			return []string{string(t)}
+		}
+		return nil
 	case []string:
 		return append([]string(nil), t...)
 	case []any:
@@ -275,6 +323,8 @@ func (f rootField) argStrings(name string, vars map[string]any) []string {
 			}
 			if s, ok := x.(string); ok {
 				out = append(out, s)
+			} else if n, ok := x.(numberValue); ok && validIntLiteral(string(n)) {
+				out = append(out, string(n))
 			}
 		}
 		return out
@@ -460,6 +510,17 @@ func (p *gqlParser) parseDirectives() ([]gqlDirective, error) {
 			if err != nil {
 				return nil, err
 			}
+			// @skip/@include take exactly if: — an
+			// extra or renamed argument is a validation
+			// error, not silently dropped.
+			if name.text == "skip" || name.text == "include" {
+				if len(args) != 1 {
+					return nil, fmt.Errorf("gqllab: directive takes exactly the if argument")
+				}
+				if _, ok := args["if"]; !ok {
+					return nil, fmt.Errorf("gqllab: directive takes exactly the if argument")
+				}
+			}
 			d.If = args["if"]
 		}
 		out = append(out, d)
@@ -485,8 +546,10 @@ func (p *gqlParser) parseValue() (any, error) {
 			return nil, fmt.Errorf("gqllab: variable without a name")
 		}
 		return varRef{name.text}, nil
-	case t.kind == "string" || t.kind == "number":
+	case t.kind == "string":
 		return t.text, nil
+	case t.kind == "number":
+		return numberValue(t.text), nil
 	case t.kind == "name":
 		switch t.text {
 		case "true":
@@ -546,6 +609,9 @@ func (p *gqlParser) parseArgs() (map[string]any, error) {
 	args := map[string]any{}
 	for {
 		if t, ok := p.peek(); ok && t.kind == "punct" && t.text == ")" {
+			if len(args) == 0 {
+				return nil, fmt.Errorf("gqllab: empty argument list")
+			}
 			p.next()
 			return args, nil
 		}
@@ -807,6 +873,9 @@ func (p *gqlParser) parseVariableDefinitions() (map[string]any, map[string]bool,
 	defined := map[string]bool{}
 	for {
 		if t, ok := p.peek(); ok && t.kind == "punct" && t.text == ")" {
+			if len(defined) == 0 {
+				return nil, nil, nil, fmt.Errorf("gqllab: empty variable definitions")
+			}
 			p.next()
 			return defaults, required, defined, nil
 		}
@@ -943,6 +1012,9 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 					fragType = name.text
 				}
 			}
+			if fragName == "on" {
+				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: fragment name must not be on")
+			}
 			if directives, err := p.parseDirectives(); err != nil {
 				return "", nil, nil, nil, nil, nil, err
 			} else if len(directives) > 0 {
@@ -970,7 +1042,8 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 	knownRoot := map[string]bool{
 		"document": true, "node": true, "nodes": true,
 		"viewer": true, "documentsConnection": true,
-		"deleteDocument": true, "updateDocument": true,
+		"searchDocuments": true,
+		"deleteDocument":  true, "updateDocument": true,
 		"__typename": true, "__schema": true, "__type": true,
 	}
 	// Expand root fragment spreads now that every
@@ -983,17 +1056,78 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 		}
 		ops[i].fields = expanded
 	}
+	// Fragment definitions are validated even when
+	// unused: an unknown type condition, or a root
+	// fragment naming a bogus/mismatched root field,
+	// must not ride along unexamined.
+	for _, def := range p.fragments {
+		switch def.TypeName {
+		case "Query", "Mutation":
+			wantMutation := def.TypeName == "Mutation"
+			var walkRoot func(sel []selField) error
+			walkRoot = func(sel []selField) error {
+				for _, sf := range sel {
+					if sf.Spread != "" {
+						continue // checked as its own definition
+					}
+					if sf.TypeCond != "" || sf.Name == "" {
+						if err := walkRoot(sf.Children); err != nil {
+							return err
+						}
+						continue
+					}
+					if !knownRoot[sf.Name] {
+						return fmt.Errorf("%s", unknownFieldMessage(sf.Name, knownRoot))
+					}
+					isMutation := sf.Name == "deleteDocument" || sf.Name == "updateDocument"
+					if sf.Name != "__typename" && isMutation != wantMutation {
+						return fmt.Errorf("gqllab: root fragment field does not match fragment type")
+					}
+				}
+				return nil
+			}
+			if err := walkRoot(def.Selection); err != nil {
+				return "", nil, nil, nil, nil, nil, err
+			}
+		default:
+			if _, known := typeFields[canonicalTypeName(def.TypeName)]; !known {
+				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: unknown fragment type")
+			}
+		}
+	}
 	seenOps := map[string]bool{}
 	for _, op := range ops {
+		if op.name == "" && len(ops) > 1 {
+			// Anonymous operations must be alone in
+			// the document, operationName or not.
+			return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: anonymous operation must be alone")
+		}
 		if op.name != "" {
 			if seenOps[op.name] {
 				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: duplicate operation name")
 			}
 			seenOps[op.name] = true
 		}
+		seenKeys := map[string]bool{}
 		for _, f := range op.fields {
 			if !knownRoot[f.Name] {
-				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: unknown field in operation")
+				return "", nil, nil, nil, nil, nil, fmt.Errorf("%s", unknownFieldMessage(f.Name, knownRoot))
+			}
+			if seenKeys[f.Key] {
+				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: duplicate response key")
+			}
+			seenKeys[f.Key] = true
+			// Operation type must match its fields in
+			// EVERY operation: a delete inside an
+			// unselected query/subscription, or a
+			// query field inside an unselected
+			// mutation, refuses the whole document.
+			isMutation := f.Name == "deleteDocument" || f.Name == "updateDocument"
+			if isMutation && op.opType != "mutation" {
+				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: mutation field in non-mutation operation")
+			}
+			if !isMutation && f.Name != "__typename" && op.opType != "query" {
+				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: query field in non-query operation")
 			}
 		}
 	}

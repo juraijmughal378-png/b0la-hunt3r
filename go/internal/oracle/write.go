@@ -17,8 +17,11 @@ package oracle
 //	INCONCLUSIVE  anything ambiguous: pre-state missing
 //	              or markerless (nothing to prove with),
 //	              transport/5xx on any leg, post-state
-//	              unreadable, or a change explainable by
-//	              volatile fields only.
+//	              unreadable, a change explainable by
+//	              volatile fields only, or an unchanged
+//	              state beside a systematic write-leg
+//	              refusal (401/408/429/3xx/5xx) that never
+//	              judged authorization.
 //
 // Only canary objects may ever be write targets; the
 // orchestration layer (stateverify) enforces that before
@@ -29,6 +32,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"sort"
 	"strings"
 
@@ -64,8 +68,11 @@ var volatileKeys = map[string]bool{
 	// changed the object.
 	"view_count": true, "viewCount": true, "views": true,
 	"read_count": true, "readCount": true,
+	"hit_count": true, "hitCount": true,
 	"last_accessed_at": true, "lastAccessedAt": true,
 	"accessed_at": true, "accessedAt": true,
+	"last_seen_at": true, "lastSeenAt": true,
+	"last_active_at": true, "lastActiveAt": true,
 }
 
 // Snapshot is the owner's view of the canary object at
@@ -137,7 +144,10 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 	s.BodyEmpty = strings.TrimSpace(body) == ""
 	s.Exists = res.TransportErr == "" && res.Exchange.Status >= 200 && res.Exchange.Status < 300 &&
 		strings.TrimSpace(body) != ""
-	if marker != "" && (strings.Contains(body, marker) || decodedContains(body, marker)) {
+	if marker != "" && (strings.Contains(body, marker) || decodedContains(body, marker) ||
+		containsValue(body, marker) ||
+		(!canary.Valid(marker) &&
+			strings.Contains(strings.ToLower(body), strings.ToLower(marker)))) {
 		s.MarkerPresent = true
 		s.MarkerHash = canary.Hash(marker)
 		s.MarkerPath = markerJSONPath(body, marker)
@@ -167,18 +177,81 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 // JSON bodies are re-serialised with sorted keys and
 // volatile keys removed at every depth, canary markers
 // replaced by their hashes; non-JSON bodies hash raw
-// (marker-masked).
+// (marker-masked). A marker spelled percent/entity/
+// literal-escaped or in a different case masks to the
+// same hash as the raw spelling: re-spelling alone is
+// not an alteration.
 func CanonicalHash(body string) string {
 	var v any
 	if err := json.Unmarshal([]byte(body), &v); err == nil {
 		raw, err := json.Marshal(stripVolatile(v))
 		if err == nil {
-			sum := sha256.Sum256([]byte(replay.MaskCanaries(string(raw))))
+			sum := sha256.Sum256([]byte(maskMarkerSpellings(string(raw))))
 			return hex.EncodeToString(sum[:])
 		}
 	}
-	sum := sha256.Sum256([]byte(replay.MaskCanaries(body)))
+	sum := sha256.Sum256([]byte(maskMarkerSpellings(body)))
 	return hex.EncodeToString(sum[:])
+}
+
+// maskMarkerSpellings masks every spelling of a canary
+// marker. When a marker is present in any spelling, the
+// text is first decoded (percent, HTML entity, literal
+// escapes — never '+' to space, which is content) so
+// pre/post bodies that differ only in spelling hash
+// equal; bodies with no marker keep their exact text.
+func maskMarkerSpellings(s string) string {
+	if len(s) <= maxDecodeBytes && len(bodyMarkers(s)) > 0 {
+		for round := 0; round < 3; round++ {
+			dec := s
+			if strings.Contains(dec, "%") {
+				dec = percentDecode(dec)
+			}
+			if strings.Contains(dec, "&") && strings.Contains(dec, ";") {
+				dec = html.UnescapeString(dec)
+			}
+			if strings.Contains(dec, `\`) {
+				dec = literalUnescape(dec)
+			}
+			if dec == s {
+				break
+			}
+			s = dec
+		}
+	}
+	return maskCaseVariantMarkers(replay.MaskCanaries(s))
+}
+
+// maskCaseVariantMarkers masks upper/mixed-case marker
+// spellings to the hash of the canonical lowercase
+// marker.
+func maskCaseVariantMarkers(s string) string {
+	if len(s) > maxDecodeBytes {
+		return s
+	}
+	lower := strings.ToLower(s)
+	if lower == s || !strings.Contains(lower, canary.MarkerPrefix) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		j := strings.Index(lower[i:], canary.MarkerPrefix)
+		if j < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		start := i + j
+		end := start + len(canary.MarkerPrefix) + canary.MarkerEntropyBytes*2
+		if end <= len(s) && canary.Valid(lower[start:end]) {
+			b.WriteString(s[i:start])
+			b.WriteString("canary-sha256:" + canary.Hash(lower[start:end]))
+			i = end
+			continue
+		}
+		b.WriteString(s[i : start+len(canary.MarkerPrefix)])
+		i = start + len(canary.MarkerPrefix)
+	}
+	return b.String()
 }
 
 func stripVolatile(v any) any {
@@ -217,7 +290,7 @@ func jsonStringField(body string, keys ...string) string {
 		case string:
 			return t
 		case float64:
-			return fmt.Sprintf("%v", t)
+			return formatJSONNumber(t)
 		}
 	}
 	return ""
@@ -266,7 +339,11 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Class = ClassObjectWrite
 	}
 
-	if !in.Pre.Exists || !in.Pre.MarkerPresent {
+	if !in.Pre.Exists || !in.Pre.MarkerPresent ||
+		in.Pre.Status < 200 || in.Pre.Status >= 300 {
+		// SnapshotFrom only marks a 2xx read as existing;
+		// a snapshot claiming existence on a non-2xx status
+		// is inconsistent and cannot be a baseline.
 		d.Verdict, d.Rule = Inconclusive, RuleNoPreState
 		d.Reason = "pre-state does not show the owner's canary object; write proof has no baseline"
 		return d
@@ -394,6 +471,27 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Reason = fmt.Sprintf("%s's %s was accepted (status %d) and only version/etag moved; the write touched the object but no content change is proven", accessed, method, writeStatus)
 		return d
 	}
+	// Systematic write-leg refusals are not an
+	// authorization decision (mirrors the stateverify.Run
+	// downgrade, now at the oracle so direct JudgeWrite
+	// callers get it too): an expired attacker session
+	// (401), throttling (408/429), a login redirect (3xx),
+	// a server error (5xx), or a sub-200 non-acceptance
+	// leaves the object unchanged without the endpoint
+	// ever judging B's right to write it, and each repeats
+	// identically on the second clean run — ConfirmTwice
+	// would otherwise upgrade two such runs to "confirmed
+	// enforced". A genuine authz refusal (403/404/409/
+	// 422...) stays NOT_CONFIRMED below: B was
+	// authenticated and refused. Status 0 keeps its legacy
+	// meaning (Write omitted by older callers).
+	if !changed && (writeStatus == 401 || writeStatus == 408 || writeStatus == 429 ||
+		(writeStatus >= 300 && writeStatus < 400) || writeStatus >= 500 ||
+		(writeStatus != 0 && writeStatus < 200)) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("owner post-state unchanged, but %s's %s was answered %d (session expiry, throttling, login redirect or server error cannot be excluded); the endpoint never judged authorization, so this is not proof of enforcement — re-authenticate/retry and re-run", accessed, method, writeStatus)
+		return d
+	}
 	switch {
 	case postGone && !in.Post.Exists && method != "PUT" && method != "PATCH" &&
 		in.Post.Status != 404 && in.Post.Status != 410:
@@ -455,7 +553,7 @@ func shortHash(h string) string {
 // WriteFinding projects a reportable write decision into
 // the core Finding model with a class-specific title.
 func (d Decision) WriteFinding(endpoint string) (models.Finding, bool) {
-	if !d.Reportable || d.Verdict != Confirmed {
+	if !reportableFinding(d, ClassObjectWrite, ClassObjectDelete, ClassStateTransition) {
 		return models.Finding{}, false
 	}
 	verb := "modified"
@@ -767,7 +865,7 @@ func idField(v map[string]any) string {
 				return t
 			}
 		case float64:
-			return fmt.Sprintf("%v", t)
+			return formatJSONNumber(t)
 		}
 	}
 	return ""
@@ -937,8 +1035,9 @@ func isVolatileKey(k string) bool {
 	case "updatedat", "modifiedat", "lastmodified", "lastmodifiedat",
 		"datemodified", "traceid", "correlationid", "requestid",
 		"generatedat", "expiresat", "servertime", "timestamp",
-		"deletedat", "viewcount", "readcount", "lastaccessedat",
-		"accessedat", "etag", "version", "rev":
+		"deletedat", "viewcount", "readcount", "hitcount",
+		"lastaccessedat", "accessedat", "lastseenat",
+		"lastactiveat", "etag", "version", "rev":
 		return true
 	}
 	return false
@@ -956,7 +1055,8 @@ func markerJSONPath(body, marker string) string {
 	walk = func(v any, path string) string {
 		switch t := v.(type) {
 		case string:
-			if strings.Contains(t, marker) {
+			if strings.Contains(t, marker) || containsValue(t, marker) ||
+				strings.Contains(strings.ToLower(t), strings.ToLower(marker)) {
 				return path
 			}
 		case map[string]any:

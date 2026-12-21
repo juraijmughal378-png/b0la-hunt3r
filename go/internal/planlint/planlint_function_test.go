@@ -167,5 +167,5 @@ func TestLintFunctionWarnings(t *testing.T) {
 	// Unknown kind message names all three kinds.
 	bad := validFunction()
 	bad.Kind = "vertical"
-	wantProblem(t, lintOne(t, bad), SeverityError, `"read", "write" or "function"`)
+	wantProblem(t, lintOne(t, bad), SeverityError, `"read", "write", "function" or "markerless-delete"`)
 }

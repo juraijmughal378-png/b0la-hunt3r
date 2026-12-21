@@ -115,7 +115,7 @@ func TestWave58SecretsNeverEchoed(t *testing.T) {
 	w := validWrite()
 	w.Kind = "Bearer " + tok
 	problems = lintOne(t, w)
-	wantProblem(t, problems, SeverityError, "is not \"read\", \"write\" or \"function\"")
+	wantProblem(t, problems, SeverityError, "is not \"read\", \"write\", \"function\" or \"markerless-delete\"")
 	wave58NoLeak(t, "kind", wave58ProblemsText(problems), tok)
 
 	w = validWrite()

@@ -120,6 +120,14 @@ type Check struct {
 	VerifyURL      string `json:"verify_url,omitempty"`
 	Admin          string `json:"admin,omitempty"`
 	As             string `json:"as,omitempty"`
+
+	// Markerless-delete fields (2026-12-21): composite
+	// object/control tokens in the owner view; second
+	// fresh object for a reportable verdict.
+	ObjectToken       string `json:"object_token,omitempty"`
+	ControlToken      string `json:"control_token,omitempty"`
+	SecondWriteURL    string `json:"second_write_url,omitempty"`
+	SecondObjectToken string `json:"second_object_token,omitempty"`
 }
 
 // Plan mirrors an authz-matrix plan file.
@@ -371,7 +379,8 @@ func Lint(plan Plan) []Problem {
 		if check.SettleMS < 0 || check.SettleMS > 10000 {
 			add(label, SeverityError, "settle_ms %d out of range 0-10000", check.SettleMS)
 		}
-		if strings.EqualFold(strings.TrimSpace(check.WriteMethod), "DELETE") &&
+		if !strings.EqualFold(strings.TrimSpace(check.Kind), "markerless-delete") &&
+			strings.EqualFold(strings.TrimSpace(check.WriteMethod), "DELETE") &&
 			check.PostReads < 2 {
 			add(label, SeverityWarning,
 				"DELETE check without settle polling (post_reads<2): an eventually-consistent delete can read back present once and judge NOT_CONFIRMED; post_reads 3 with settle_ms is the recommended shape")
@@ -391,10 +400,10 @@ func Lint(plan Plan) []Problem {
 		if kind == "" {
 			kind = "write" // runner default
 		}
-		kindValid := kind == "read" || kind == "write" || kind == "function"
+		kindValid := kind == "read" || kind == "write" || kind == "function" || kind == "markerless-delete"
 		if !kindValid {
 			add(label, SeverityError,
-				"kind %s is not \"read\", \"write\" or \"function\"", quotedEcho(check.Kind))
+				"kind %s is not \"read\", \"write\", \"function\" or \"markerless-delete\"", quotedEcho(check.Kind))
 		}
 		if kind == "read" && check.Kind != strings.TrimSpace(check.Kind) {
 			// The runner trims kind for write/function
@@ -425,14 +434,45 @@ func Lint(plan Plan) []Problem {
 		// GraphQL query operation — a mutation in a read
 		// leg would execute as the owner/other identity
 		// and manufacture or destroy proof.
-		if rm := strings.ToUpper(strings.TrimSpace(check.ReadMethod)); rm != "" && rm != "GET" && rm != "POST" {
-			add(label, SeverityError, "read_method must be GET or POST (GraphQL query)")
+		if rm := strings.ToUpper(strings.TrimSpace(check.ReadMethod)); rm != "" && rm != "GET" && rm != "POST" && rm != "QUERY" {
+			add(label, SeverityError, "read_method must be GET, POST (GraphQL query) or QUERY")
 		}
-		if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsGraphQLQueryBody(check.ReadBody) {
-			add(label, SeverityError, "read_body is not a single GraphQL query operation; mutation/subscription/batch documents are refused")
+		if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsSafeReadBody(check.ReadMethod, check.ReadBody) {
+			add(label, SeverityError, "read_body is not a safe read body (single GraphQL query, or QUERY with a mutation-free JSON filter); mutation/subscription/batch documents are refused")
 		}
 		if markerLike.MatchString(check.ReadBody) {
 			add(label, SeverityError, "read_body contains {{marker}}: the marker must never be sent in a read leg")
+		}
+		if kind == "markerless-delete" {
+			if strings.TrimSpace(check.ObjectToken) == "" ||
+				strings.TrimSpace(check.ControlToken) == "" {
+				add(label, SeverityError, "markerless-delete check needs object_token and control_token (composite fragments in the owner view)")
+			}
+			if wm := strings.ToUpper(strings.TrimSpace(check.WriteMethod)); wm != "" && wm != "DELETE" {
+				add(label, SeverityError, "markerless-delete is DELETE only")
+			}
+			if (check.SecondWriteURL == "") != (check.SecondObjectToken == "") {
+				add(label, SeverityError, "second_write_url and second_object_token must be supplied together")
+			}
+			for _, tok := range []struct{ name, value string }{
+				{"object_token", check.ObjectToken},
+				{"control_token", check.ControlToken},
+				{"second_object_token", check.SecondObjectToken},
+			} {
+				if tok.value != "" && !strongMarkerlessToken(tok.value) {
+					add(label, SeverityError, "%s is too weak: need a composite fragment naming an \"id\" field plus a second numeric scope field", tok.name)
+				}
+			}
+			if check.SecondObjectToken != "" &&
+				check.SecondObjectToken == check.ObjectToken {
+				add(label, SeverityError, "second_object_token equals object_token: the second run needs a fresh object")
+			}
+		}
+		if kind == "read" {
+			if act := destructiveActionSegment(check.ReadURL); act != "" {
+				add(label, SeverityError,
+					"read check targets a destructive action (%s); use write/function kind with restore, a read leg must never mutate", act)
+			}
 		}
 		if strings.TrimSpace(check.WriteURL) != "" {
 			lintURL(add, label, "write_url", check.WriteURL)
@@ -445,6 +485,9 @@ func Lint(plan Plan) []Problem {
 		}
 		if strings.TrimSpace(check.VerifyURL) != "" {
 			lintURL(add, label, "verify_url", check.VerifyURL)
+		}
+		if strings.TrimSpace(check.SecondWriteURL) != "" {
+			lintURL(add, label, "second_write_url", check.SecondWriteURL)
 		}
 
 		// The marker proves the attacker reached the
@@ -485,6 +528,13 @@ func Lint(plan Plan) []Problem {
 			lintIgnoredFunctionFields(add, label, check)
 		case "function":
 			lintFunction(add, label, check)
+		case "markerless-delete":
+			// Second fresh object is the second run;
+			// restore warnings do not apply.
+			if strings.TrimSpace(check.WriteURL) == "" {
+				add(label, SeverityError, "markerless-delete check is missing write_url")
+			}
+			lintIgnoredFunctionFields(add, label, check)
 		default:
 			lintWrite(add, label, check)
 			lintIgnoredFunctionFields(add, label, check)
@@ -572,6 +622,12 @@ func lintWrite(add addFunc, label string, check Check) {
 		add(label, SeverityWarning,
 			"DELETE without restore_url: a confirmed delete is candidate only (no second clean run possible; re-plant or supply restore)")
 	}
+	if method == "POST" && !hasRestore {
+		if act := destructiveActionSegment(check.WriteURL); act != "" {
+			add(label, SeverityWarning,
+				"POST to destructive action (%s) without restore_url: a confirmed action is candidate only (no second clean run possible; re-plant or supply restore)", act)
+		}
+	}
 
 	if hasRestore {
 		restoreMethod := strings.ToUpper(strings.TrimSpace(check.RestoreMethod))
@@ -592,6 +648,36 @@ func lintWrite(add addFunc, label string, check Check) {
 // collide with ordinary content and prove nothing.
 // Duplicated so planlint stays dependency-free.
 const minExpectLen = 8
+
+// destructiveActionSegment reports whether the URL's
+// last path segment names a destructive custom action
+// (exact segment or hyphen/underscore word, so
+// "delete-export" counts but "deleted-items" and
+// "shareholder-report" do not).
+func destructiveActionSegment(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	segs := strings.FieldsFunc(u.Path, func(r rune) bool { return r == '/' })
+	if len(segs) == 0 {
+		return ""
+	}
+	last := strings.ToLower(segs[len(segs)-1])
+	words := strings.FieldsFunc(last, func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+	for _, w := range words {
+		switch w {
+		case "delete", "remove", "destroy", "wipe",
+			"purge", "transfer", "grant", "revoke", "reset",
+			"share", "archive", "publish", "duplicate",
+			"clone", "star", "pin":
+			return w
+		}
+	}
+	return ""
+}
 
 // lintIgnoredFunctionFields warns when a read/write
 // check carries function-kind fields: the runner will
@@ -926,4 +1012,20 @@ func lintURL(add addFunc, label, field, raw string) {
 		add(label, SeverityWarning,
 			"%s has a fragment; fragments are never sent, so anything after # is ignored", field)
 	}
+}
+
+// strongMarkerlessToken mirrors the oracle rule:
+// explicit id field plus a second numeric field.
+func strongMarkerlessToken(token string) bool {
+	if len(strings.TrimSpace(token)) < 12 ||
+		!strings.Contains(strings.ToLower(token), `"id":`) {
+		return false
+	}
+	numeric := 0
+	for i := 0; i+1 < len(token); i++ {
+		if token[i] == ':' && token[i+1] >= '0' && token[i+1] <= '9' {
+			numeric++
+		}
+	}
+	return numeric >= 2
 }
