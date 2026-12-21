@@ -23,12 +23,20 @@ seeded-admin baseline, see
 GraphQL read/write/delete judging (9 read paths incl.
 nodes/alias/batch, delete + second-identifier update)
 is proven in the controlled local lab (2026-12-19/20,
-`gql-live`, also `--serve` demo mode); third-party
-delete/GraphQL and the live Autorize benchmark are
-still pending).
+`gql-live`, also `--serve` demo mode, plus the
+DVGA-shaped probe `gql-live --dvga-url` 2026-12-21,
+fake-server verified, real DVGA not yet run);
+third-party live delete CONFIRMED 2026-12-21 (Juice
+Shop feedback + basket item; card and crAPI video
+defended); third-party GraphQL and the live Autorize
+benchmark are still pending). QUERY-method reads,
+custom-action drafting and nested parent/child swap
+checks landed 2026-12-21; the safe-read-body gate
+lives in leaf package `internal/readbody` so the
+replay engine enforces it for every caller.
 
-The Go tree has **202 internal packages**
-(`go/internal/<package>`, counted 2026-12-19) plus the
+The Go tree has **204 internal packages**
+(`go/internal/<package>`, counted 2026-12-21) plus the
 `cmd/b0la-hunt3r` dispatch package. Most internal
 packages are offline signal inventories; the proof
 core and its supporting packages are described below.
@@ -40,7 +48,7 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **189 named
+The binary's dispatch table has **190 named
 subcommands**, plus the bare `<target-url>` scope check
 and `--version` (counted from the built binary's usage
 output 2026-12-16: 184 usage lines including
@@ -49,7 +57,7 @@ output 2026-12-16: 184 usage lines including
 `similarity-bench` (182nd) and `client-report`
 (183rd), all 2026-12-16; `ml-export` (184th) and
 `ml-rank` (185th) joined 2026-12-17, `gql-paths`
-(186th) and `bench-manifest` (187th) on 2026-12-18; `gql-live` (188th) and `autorize-import` (189th) joined 2026-12-19. (Historical dev-log ordinals call
+(186th) and `bench-manifest` (187th) on 2026-12-18; `gql-live` (188th) and `autorize-import` (189th) joined 2026-12-19; `delete-live` (190th, controlled local DELETE lab) joined 2026-12-20 evening. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -77,9 +85,9 @@ output and `cli-catalogue.md` by
 | Proof contract | 1 | `proof-contract` |
 | Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
-| Proof core (live, scope-guarded) | 6 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab) |
+| Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
 | Proof-core offline tools | 8 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths` |
-| **Total** | **189** | |
+| **Total** | **190** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).

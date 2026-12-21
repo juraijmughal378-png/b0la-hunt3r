@@ -85,10 +85,12 @@ alice's thing 42 content).
   mutation; gql-paths renders the multi-path probe plan.
 - `bench-manifest-sample.json` — the `bench-manifest`
   subcommand: sealed-shape Week 6 case manifest,
-  6 sample cases mirroring the live-lab shapes
-  (read/write/function-level vulnerable; delete,
-  shared-data and dashboard defended — sample labels
-  only, no result claimed).
+  11 sample cases mirroring the live-lab shapes
+  (read/write/function-level/feedback+basket delete
+  vulnerable; card/video delete, shared-data, dashboard
+  and public list defended — sample labels only, no
+  result claimed; manifest valid, seal recorded by the
+  command before any run).
 - `bench-verdicts-sample.json` — illustrative arm
   verdicts for `bench-manifest ... arm=<file>`
   scoring shape only; not a benchmark result.
@@ -102,9 +104,34 @@ alice's thing 42 content).
   `gql-live --serve --mode partial --port 4000`
   (document/nodes NOT_CONFIRMED, node/alias CONFIRMED,
   delete candidate; verified 2026-12-20).
+- `authz-matrix-query-action-plan.json` — QUERY /
+  custom-action / nested-swap plan shapes (2026-12-21):
+  QUERY read with mutation-free JSON filter body,
+  export read action, parent-swap and child-swap nested
+  reads, share POST write with owner restore.
+  `plan-lint` clean; IDs are illustrative lab shapes.
+- `authz-matrix-markerless-plan.json` — markerless
+  delete matrix kind (2026-12-21): composite object +
+  control tokens, second fresh object. `plan-lint`
+  clean; shape matches the live Juice basket proof.
+- `delete-graphql-verdicts-sample.json` — delete +
+  GraphQL verdict shapes as `authz-matrix --json-out`
+  rows (labelled fixtures, controlled-lab/defended
+  shapes, not findings): document read NOT_CONFIRMED
+  (no class beside it), node read CONFIRMED reportable,
+  deleteDocument CONFIRMED candidate-only (no restore,
+  `candidate: true`), second-identifier update
+  CONFIRMED reportable (`state_transition`), defended
+  REST DELETE NOT_CONFIRMED, unreadable-post-state
+  delete INCONCLUSIVE. Also feeds
+  `client-report --matrix` (rows are coverage, never
+  added to the confirmed count); see
+  `docs/benchmarks.md` and
+  `docs/autorize-benchmark-protocol.md`.
 - `autorize-verdicts-sample.csv` — the
   `autorize-import` subcommand: Autorize-style verdicts
-  (Bypassed! / Is Enforced???) normalised to
+  (Bypassed! / Is Enforced??? — export spelling variant,
+  normalised to canonical `Is enforced??`) normalised to
   bench-manifest labels; indeterminate stays
   indeterminate. Sample only; Autorize not run.
 - `autorize-ground-truth-sample.json` — sealed-label
@@ -438,7 +465,8 @@ alice's thing 42 content).
 - `similarity-bench-sample-cases.json` — sample case
   shapes for `similarity-bench` (2026-12-16).
   **The command takes no input file** (`similarity-bench
-  [--iterations N]`; its 27-case corpus is built in) —
+  [--iterations N]`; its 30-case corpus is built in,
+  extended 2026-12-17) —
   this file documents the shape of three corpus cases
   (vulnerable canary read, identical public body,
   defended 403) with the verdicts the command prints

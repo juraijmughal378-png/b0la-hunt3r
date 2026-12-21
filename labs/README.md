@@ -11,6 +11,7 @@ allowlist for a target they own or are authorised to test.
 | OWASP crAPI | http://127.0.0.1:8888 | Primary benchmark target. API-first app built around the OWASP API Security Top 10, with well-known BOLA flaws (e.g. other users' vehicle details and orders). |
 | OWASP Juice Shop | http://127.0.0.1:3000 | Secondary target. Broad vulnerable web app, useful for recorder/crawler coverage. |
 | MailHog (crAPI mail) | http://127.0.0.1:8025 | Catches crAPI's signup/OTP emails so lab accounts can be provisioned. |
+| DVGA (operator-run, not started by the tool) | loopback only, operator-chosen port | GraphQL BOLA target for `gql-live --dvga-url`; command injection by design, never expose beyond loopback. Probe fake-server verified 2026-12-21; real run pending operator start + two provisioned accounts. |
 
 ## Start
 

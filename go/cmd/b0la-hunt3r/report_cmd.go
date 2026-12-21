@@ -103,12 +103,12 @@ func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 // The draft is a starting point — review it, plant a
 // canary, and plan-lint it before any traffic.
 func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]"
-	var owner, out string
+	const usage = "usage: b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]"
+	var owner, peer, out string
 	var exports []string
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
-		case "--owner", "--out":
+		case "--owner", "--peer", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -116,6 +116,8 @@ func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
 			i++
 			if argv[i-1] == "--owner" {
 				owner = argv[i]
+			} else if argv[i-1] == "--peer" {
+				peer = argv[i]
 			} else {
 				out = argv[i]
 			}
@@ -135,7 +137,7 @@ func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
 	if exchanges == nil {
 		return 2
 	}
-	checks := replayplan.Draft(exchanges, owner)
+	checks := replayplan.DraftWithPeer(exchanges, owner, peer)
 	plan := struct {
 		Checks []replayplan.DraftCheck `json:"checks"`
 	}{Checks: checks}

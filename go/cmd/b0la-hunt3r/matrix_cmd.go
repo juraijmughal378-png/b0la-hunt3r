@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -71,6 +72,12 @@ type matrixCheck struct {
 	VerifyURL      string `json:"verify_url,omitempty"`
 	Admin          string `json:"admin,omitempty"`
 	As             string `json:"as,omitempty"`
+
+	// Markerless-delete fields (2026-12-21).
+	ObjectToken       string `json:"object_token,omitempty"`
+	ControlToken      string `json:"control_token,omitempty"`
+	SecondWriteURL    string `json:"second_write_url,omitempty"`
+	SecondObjectToken string `json:"second_object_token,omitempty"`
 }
 
 type matrixPlan struct {
@@ -83,6 +90,7 @@ type matrixRow struct {
 	Method          string `json:"method"`
 	Verdict         string `json:"verdict"`
 	Class           string `json:"class,omitempty"`
+	Rule            string `json:"rule,omitempty"` // oracle rule that decided
 	Reportable      bool   `json:"reportable"`
 	Candidate       bool   `json:"candidate,omitempty"`
 	CleanupVerified bool   `json:"cleanup_verified"`
@@ -91,14 +99,14 @@ type matrixRow struct {
 }
 
 func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --plan <plan.json> [--json-out <file>]"
+	const usage = "usage: b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--plan", "--json-out", "--workers", "--md-out", "--store"},
 		[]string{"--allow-writes"}, usage, stderr)
 	if !ok {
 		return 2
 	}
-	if !fs.require("--identities", "--owner", "--as", "--marker-file", "--plan") {
+	if !fs.require("--identities", "--owner", "--as", "--plan") {
 		return 2
 	}
 	if !fs.bools["--allow-writes"] {
@@ -132,6 +140,17 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	if err := json.Unmarshal(rawPlan, &plan); err != nil {
 		fmt.Fprintf(stderr, "ERROR: plan is not valid JSON: %v\n", err)
 		return 2
+	}
+	// Marker file is required unless every check is
+	// markerless-delete (composite-token proof).
+	if fs.values["--marker-file"] == "" {
+		for _, check := range plan.Checks {
+			if !strings.EqualFold(strings.TrimSpace(check.Kind), "markerless-delete") &&
+				strings.TrimSpace(check.MarkerFile) == "" {
+				fmt.Fprintln(stderr, "ERROR: --marker-file is required unless every check is markerless-delete")
+				return 2
+			}
+		}
 	}
 	// Load the identities file once: function checks
 	// may name their own admin/as identities from it.
@@ -369,6 +388,9 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	if kind == "function" {
 		return runMatrixFunctionCheck(engine, owner, as, check, defaultMarkerFile, byLabel, row, start)
 	}
+	if kind == "markerless-delete" {
+		return runMatrixMarkerlessCheck(engine, owner, as, ownerLabel, check, row, start)
+	}
 	if row.Name == "" {
 		row.Name = row.Method + " " + check.WriteURL
 	}
@@ -414,6 +436,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	}
 	row.Verdict = string(res.Decision.Verdict)
 	row.Class = string(res.Decision.Class)
+	row.Rule = res.Decision.Rule
 	if res.Decision.Verdict == oracle.NotConfirmed {
 		// No finding class beside NOT_CONFIRMED
 		// (same rule as verify-write/gql-live).
@@ -437,6 +460,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		return row
 	}
 	decision := oracle.ConfirmTwice(res.Decision, second.Decision)
+	row.Rule = decision.Rule
 	row.Reportable = decision.Reportable
 	row.Candidate = !decision.Reportable
 	row.CleanupVerified = second.CleanupVerified
@@ -453,17 +477,17 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 // shows read and write enforcement side by side.
 func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel string, check matrixCheck, marker string, row matrixRow, start time.Time) matrixRow {
 	row.Method = matrixReadMethod(check)
-	if row.Method != "GET" && row.Method != "POST" {
+	if row.Method != "GET" && row.Method != "POST" && row.Method != "QUERY" {
 		row.Verdict = string(oracle.Inconclusive)
-		row.Detail = "refused: read_method must be GET or POST (GraphQL query)"
+		row.Detail = "refused: read_method must be GET, POST (GraphQL query) or QUERY"
 		row.DurationMillis = time.Since(start).Milliseconds()
 		return row
 	}
-	if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsGraphQLQueryBody(check.ReadBody) {
+	if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsSafeReadBody(check.ReadMethod, check.ReadBody) {
 		// A read check must never execute a mutation as
 		// the other identity and call it a read.
 		row.Verdict = string(oracle.Inconclusive)
-		row.Detail = "refused: read_body is not a single GraphQL query operation"
+		row.Detail = "refused: read_body is not a safe read body (GraphQL query or QUERY filter)"
 		row.DurationMillis = time.Since(start).Milliseconds()
 		return row
 	}
@@ -483,13 +507,50 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 	// carries neither the marker nor any private value,
 	// the check cannot decide and no cross traffic is
 	// sent.
+	// Read-URL carrier gate (2026-12-21 reviewer): a
+	// hand-written read check must not smuggle a write
+	// through the URL — destructive/state action segment
+	// or _method/GraphQL carrier parameters refuse
+	// before any traffic, lint or no lint.
+	if reason := readURLCarrierRefusal(check.ReadURL); reason != "" {
+		row.Verdict = string(oracle.Inconclusive)
+		row.Detail = "refused: " + reason
+		row.DurationMillis = time.Since(start).Milliseconds()
+		return row
+	}
+	// Swap checks judge marker-only: the baseline object
+	// of a child-swap is the PEER's object, so private
+	// values extracted from it are the peer's own and
+	// would manufacture proof (reviewer finding).
+	swapCheck := strings.Contains(check.Name, "-swap-")
 	ownerStatus := 0
+	ownerBaselineHash := ""
 	var privateValues []oracle.PrivateValue
+	// QUERY empirical gate baseline: plain owner GET
+	// BEFORE any QUERY is sent. A baseline taken from
+	// the first QUERY response bakes an idempotent
+	// first-QUERY mutation into the baseline and proves
+	// nothing. Fail closed when GET baseline unavailable.
+	if row.Method == "QUERY" {
+		base, err := engine.Replay(context.Background(),
+			jsonExchange("owner-baseline", "GET", check.ReadURL, ""), owner)
+		if err != nil || base.Exchange.Status < 200 || base.Exchange.Status >= 300 {
+			row.Verdict = string(oracle.Inconclusive)
+			row.CleanupVerified = false
+			row.Detail = "QUERY check refused: plain GET owner baseline unavailable before QUERY traffic; cannot prove QUERY is read-only here"
+			row.DurationMillis = time.Since(start).Milliseconds()
+			return row
+		}
+		ownerBaselineHash = oracle.CanonicalHash(base.Exchange.ResponseBody)
+	}
 	if base, err := engine.Replay(context.Background(),
 		jsonExchange("owner-baseline", matrixReadMethod(check), check.ReadURL, check.ReadBody), owner); err == nil {
 		ownerStatus = base.Exchange.Status
 		privateValues = oracle.ExtractPrivateValues(
 			base.Exchange.ResponseBody, check.ReadURL)
+		if swapCheck {
+			privateValues = nil
+		}
 		if !strings.Contains(base.Exchange.ResponseBody, marker) &&
 			len(privateValues) == 0 {
 			row.Verdict = string(oracle.Inconclusive)
@@ -549,8 +610,29 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 			}
 		}
 	}
+	// QUERY empirical gate (2026-12-21): the body gate
+	// cannot prove this server treats QUERY as safe, so
+	// re-read as owner and compare canonical hash with
+	// the baseline. A changed owner state means the
+	// "read" mutated — downgrade, never reportable.
+	if row.Method == "QUERY" {
+		after, err := engine.Replay(context.Background(),
+			jsonExchange("owner-baseline", "GET", check.ReadURL, ""), owner)
+		if err != nil || after.Exchange.Status < 200 || after.Exchange.Status >= 300 ||
+			oracle.CanonicalHash(after.Exchange.ResponseBody) != ownerBaselineHash {
+			row.Verdict = string(oracle.Inconclusive)
+			row.Class = ""
+			row.Reportable = false
+			row.Candidate = false
+			row.CleanupVerified = false
+			row.Detail = "QUERY read leg changed owner state or owner GET re-read unavailable (canonical hash vs pre-QUERY GET baseline); downgraded to INCONCLUSIVE, cleanup not verified"
+			row.DurationMillis = time.Since(start).Milliseconds()
+			return row
+		}
+	}
 	row.Verdict = string(decision.Verdict)
 	row.Class = string(decision.Class)
+	row.Rule = decision.Rule
 	if decision.Verdict == oracle.NotConfirmed {
 		row.Class = ""
 	}
@@ -638,6 +720,7 @@ func runMatrixFunctionCheck(engine *replay.Engine, owner, as models.Identity, ch
 	d := res.Decision
 	row.Verdict = string(d.Verdict)
 	row.Class = string(d.Class)
+	row.Rule = d.Rule
 	if d.Verdict == oracle.NotConfirmed {
 		row.Class = ""
 	}
@@ -699,4 +782,108 @@ func writeFileAtomic0600(path string, raw []byte) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+// readURLCarrierRefusal refuses read-check URLs carrying
+// a write through the URL itself: destructive/state
+// action last segment, or _method/GraphQL carrier
+// query parameters (any separator, case-insensitive).
+func readURLCarrierRefusal(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "read_url unparseable"
+	}
+	segs := strings.FieldsFunc(u.Path, func(r rune) bool { return r == '/' })
+	if len(segs) > 0 {
+		last := strings.ToLower(segs[len(segs)-1])
+		for _, w := range strings.FieldsFunc(last, func(r rune) bool {
+			return r == '-' || r == '_'
+		}) {
+			switch w {
+			case "delete", "remove", "destroy", "wipe", "purge",
+				"transfer", "grant", "revoke", "reset",
+				"share", "archive", "publish", "duplicate",
+				"clone", "star", "pin":
+				return "read check targets a state-changing action segment (" + w + "); use write/function kind with restore"
+			}
+		}
+	}
+	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, _, _ := strings.Cut(pair, "=")
+		decoded, err := url.QueryUnescape(name)
+		if err != nil {
+			return "read_url query parameter undecodable"
+		}
+		switch strings.ToLower(strings.TrimSpace(decoded)) {
+		case "_method", "query", "operationname", "extensions",
+			"persistedquery", "doc_id", "documentid", "action":
+			return "read_url carries a write/GraphQL carrier parameter (" + decoded + ")"
+		}
+	}
+	return ""
+}
+
+// runMatrixMarkerlessCheck is the markerless-delete
+// matrix kind: composite object token + surviving
+// control token in the owner view, DELETE only, second
+// fresh object for reportable (same contract as
+// verify-write markerless mode).
+func runMatrixMarkerlessCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel string, check matrixCheck, row matrixRow, start time.Time) matrixRow {
+	row.Method = "DELETE"
+	if row.Name == "" {
+		row.Name = "DELETE " + check.WriteURL
+	}
+	run := func(writeURL, objectToken string) (stateverify.MarkerlessResult, error) {
+		return stateverify.RunMarkerlessDelete(context.Background(), stateverify.MarkerlessInput{
+			Engine: engine, Owner: owner, As: as,
+			Read:         jsonExchange(ownerLabel, "GET", check.ReadURL, ""),
+			WriteURL:     writeURL,
+			ObjectToken:  objectToken,
+			ControlToken: check.ControlToken,
+		})
+	}
+	first, err := run(check.WriteURL, check.ObjectToken)
+	row.DurationMillis = time.Since(start).Milliseconds()
+	if err != nil {
+		row.Verdict = string(oracle.Inconclusive)
+		row.Detail = "refused: " + err.Error()
+		return row
+	}
+	row.Verdict = string(first.Decision.Verdict)
+	row.Class = string(first.Decision.Class)
+	row.Rule = first.Decision.Rule
+	if first.Decision.Verdict == oracle.NotConfirmed {
+		row.Class = ""
+	}
+	row.CleanupVerified = first.CleanupVerified
+	row.Detail = first.Decision.Reason
+	if first.Decision.Verdict != oracle.Confirmed {
+		return row
+	}
+	if check.SecondWriteURL == "" || check.SecondObjectToken == "" {
+		row.Candidate = true
+		row.Detail += " | candidate only: supply second_write_url/second_object_token with a fresh owned object"
+		return row
+	}
+	second, err := run(check.SecondWriteURL, check.SecondObjectToken)
+	row.DurationMillis = time.Since(start).Milliseconds()
+	if err != nil {
+		row.Candidate = true
+		row.Detail += " | second clean run refused: " + err.Error()
+		return row
+	}
+	combined := oracle.CombineMarkerless(first.Decision, second.Decision)
+	row.Verdict = string(combined.Verdict)
+	row.Class = string(combined.Class)
+	row.Rule = combined.Rule
+	if combined.Verdict == oracle.NotConfirmed {
+		row.Class = ""
+	}
+	row.Reportable = combined.Reportable && first.CleanupVerified && second.CleanupVerified
+	row.Candidate = !row.Reportable
+	row.CleanupVerified = first.CleanupVerified && second.CleanupVerified
+	row.Detail = combined.Reason
+	return row
 }

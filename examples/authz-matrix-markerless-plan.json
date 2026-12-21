@@ -1,0 +1,15 @@
+{
+  "checks": [
+    {
+      "name": "delete-basket-item-markerless",
+      "kind": "markerless-delete",
+      "read_url": "http://127.0.0.1:3000/rest/basket/16",
+      "write_method": "DELETE",
+      "write_url": "http://127.0.0.1:3000/api/BasketItems/14",
+      "object_token": "\"BasketItem\":{\"ProductId\":1,\"BasketId\":16,\"id\":14",
+      "control_token": "\"BasketItem\":{\"ProductId\":3,\"BasketId\":16,\"id\":16",
+      "second_write_url": "http://127.0.0.1:3000/api/BasketItems/15",
+      "second_object_token": "\"BasketItem\":{\"ProductId\":2,\"BasketId\":16,\"id\":15"
+    }
+  ]
+}

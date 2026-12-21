@@ -101,9 +101,10 @@ clean runs with cleanup verified, exit 1. Bob's PUT
 rewrote alice's `streetAddress` and transferred
 ownership (`UserId` became bob's); the proof is the
 owner's before/after view, never the bare 200. Say
-what is *not* proven: Juice DELETE was defended
-(NOT_CONFIRMED), so live delete confirmation is still
-outstanding — do not claim it.
+the delete half too: Juice feedback DELETE and
+basket-item DELETE (markerless mode) CONFIRMED live
+2026-12-21, while address/card DELETE stayed defended
+— claim exactly those surfaces, no more.
 
 ## 3:15–3:45 — BFLA, proven live (verify-action)
 
@@ -160,27 +161,58 @@ b0la client-report \
 
 Expected: `client report written to
 /tmp/demo-client-report.md (1 confirmed finding(s), 2
-matrix check(s))`. Show the executive summary: only
+matrix check(s))`. Walk the executive summary top-down
+(reading guide: `docs/client-report.md`): only
 CONFIRMED, contract-valid packs count as findings;
 matrix rows are coverage, never added to the count.
+Point at the decision layer — highest confirmed
+severity, what it means in plain English (a proven
+capability against test objects, *not* evidence real
+user data was accessed), the fix-first list, and the
+*Fix recommendations (priority order)* table with its
+closure rule (retest twice under clean controls; a code
+change or an ML score never closes a finding). The same
+report renders as one standalone HTML file with
+`--format html` — same numbers, same honesty lines,
+including the ML section when one is supplied.
 Optional 30-second add-on (2026-12-18): `gql-paths`
 on the GraphQL sample (multi-path probe plan, aliased
 read query, planning only) and `bench-manifest` on the
 sample manifest (seal hash + arm scoring; preparation
 only, Autorize not run). Add-on (2026-12-19, extended
-2026-12-20): `gql-live --mode partial` — document,
-viewer, nodes, fragment, literal and connection paths
-fixed; `node(id:)`, aliased/batch node reads,
+2026-12-20 evening): `gql-live --mode partial` — the
+direct resolver and its alias are fixed; forgotten
+`node(id:)`, directive/batch/search reads,
 `deleteDocument` and second-identifier `updateDocument`
 still CONFIRMED in the controlled local GraphQL lab
-(9 read paths + 2 mutations, each reproduced twice).
+(14 read paths + 2 mutations = 16 judged paths, each
+reproduced twice). Pair with `delete-live --all`
+(CLI 190): 18 controlled DELETE shapes — vulnerable/
+tombstone/async CONFIRMED, defended/lying-204
+NOT_CONFIRMED, systematic refusals INCONCLUSIVE.
 Optional: `gql-live --serve --mode partial` plus
 `authz-matrix` with
 `examples/authz-matrix-graphql-plan.json` shows the
 same partial-fix shape through the matrix (node+alias
 reportable, delete candidate). Close with the
-honesty line: read BOLA (crAPI), write BOLA and BFLA
-(Juice Shop) are proven live; GraphQL read+delete are
+Optional 30-second ML add-on (swap it for the GraphQL
+add-on to stay in five minutes): the ranker orders
+candidates only — every candidate is still tested and
+only the oracle confirms. Quote the v5 numbers exactly
+as labelled: **synthetic** AUC 0.97462, temperature-
+scaling calibration ECE 0.00201 on the synthetic
+evaluation, conformal abstention deferring ambiguous
+candidates (never auto-clearing them). Say what they do
+not mean: not a field result, not evidence about this
+target, and a calibrated synthetic score is not a
+probability on a live API — drift breaks calibration
+and conformal coverage. `client-report` has no ML flag
+yet (library summary only), so show the section in a
+pre-generated report; do not demo a flag that does not
+exist. Close with the
+honesty line: read BOLA (crAPI), write/delete BOLA
+and BFLA (Juice Shop) are proven live; GraphQL
+read+delete are
 proven in the self-built local lab only (not a
 third-party product), and the real Autorize benchmark
 and licensing decision are still open — see

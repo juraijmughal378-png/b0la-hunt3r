@@ -1,1 +1,142 @@
-{"cases":[{"access_type":"read","attacker":"bob","endpoint_template":"/identity/api/v2/vehicle/{id}/location","id":"sample-read-1","lab":"crapi","method":"GET","note":"sample shape only; real ground truth is sealed before any run","object_ref":"alice-vehicle-canary","owner":"alice","vulnerable":true},{"access_type":"delete","attacker":"bob","endpoint_template":"/api/Addresss/{id}","id":"sample-delete-1","lab":"juice","method":"DELETE","note":"defended in live lab 2026-12-17; sample label","object_ref":"alice-address-canary","owner":"alice","vulnerable":false},{"access_type":"function-level","attacker":"bob","endpoint_template":"/api/Users","id":"sample-function-1","lab":"juice","method":"GET","note":"confirmed live 2026-12-17; sample label","object_ref":"user-list","owner":"admin","vulnerable":true},{"access_type":"write","attacker":"bob","endpoint_template":"/api/Addresss/{id}","id":"sample-write-1","lab":"juice","method":"PUT","note":"confirmed live 2026-12-16/20; sample label","object_ref":"alice-address-canary","owner":"alice","vulnerable":true},{"access_type":"read","attacker":"bob","endpoint_template":"/community/api/v2/community/posts/{id}","id":"sample-shared-1","lab":"crapi","method":"GET","note":"shared forum content by design, analyst-downgraded 2026-12-20; sample label","object_ref":"alice-community-post","owner":"alice","vulnerable":false},{"access_type":"read","attacker":"bob","endpoint_template":"/identity/api/v2/user/dashboard","id":"sample-defended-1","lab":"crapi","method":"GET","note":"defended NOT_CONFIRMED 2026-12-20; sample label","object_ref":"alice-dashboard","owner":"alice","vulnerable":false}],"lab_versions":"sample only - freeze real lab versions before sealing","protocol":"docs/autorize-benchmark-protocol.md","protocol_hash":"6bb43daf1c799b54a3b2605f2ccffb454b1c36ee7566be97231659a9f750732c","sealed_at":"2026-12-18T10:00:00+05:00","tool_versions":"sample only - freeze real tool versions before sealing","version":"sample-1"}
+{
+ "cases": [
+  {
+   "access_type": "read",
+   "attacker": "bob",
+   "endpoint_template": "/identity/api/v2/vehicle/{id}/location",
+   "id": "sample-read-1",
+   "lab": "crapi",
+   "method": "GET",
+   "note": "sample shape only; real ground truth is sealed before any run",
+   "object_ref": "alice-vehicle-canary",
+   "owner": "alice",
+   "vulnerable": true
+  },
+  {
+   "access_type": "delete",
+   "attacker": "bob",
+   "endpoint_template": "/api/Addresss/{id}",
+   "id": "sample-delete-1",
+   "lab": "juice",
+   "method": "DELETE",
+   "note": "defended in live lab 2026-12-17; sample label",
+   "object_ref": "alice-address-canary",
+   "owner": "alice",
+   "vulnerable": false
+  },
+  {
+   "access_type": "function-level",
+   "attacker": "bob",
+   "endpoint_template": "/api/Users",
+   "id": "sample-function-1",
+   "lab": "juice",
+   "method": "GET",
+   "note": "confirmed live 2026-12-17; sample label",
+   "object_ref": "user-list",
+   "owner": "admin",
+   "vulnerable": true
+  },
+  {
+   "access_type": "write",
+   "attacker": "bob",
+   "endpoint_template": "/api/Addresss/{id}",
+   "id": "sample-write-1",
+   "lab": "juice",
+   "method": "PUT",
+   "note": "confirmed live 2026-12-16/20; sample label",
+   "object_ref": "alice-address-canary",
+   "owner": "alice",
+   "vulnerable": true
+  },
+  {
+   "access_type": "read",
+   "attacker": "bob",
+   "endpoint_template": "/community/api/v2/community/posts/{id}",
+   "id": "sample-shared-1",
+   "lab": "crapi",
+   "method": "GET",
+   "note": "shared forum content by design, analyst-downgraded 2026-12-20; sample label",
+   "object_ref": "alice-community-post",
+   "owner": "alice",
+   "vulnerable": false
+  },
+  {
+   "access_type": "read",
+   "attacker": "bob",
+   "endpoint_template": "/identity/api/v2/user/dashboard",
+   "id": "sample-defended-1",
+   "lab": "crapi",
+   "method": "GET",
+   "note": "defended NOT_CONFIRMED 2026-12-20; sample label",
+   "object_ref": "alice-dashboard",
+   "owner": "alice",
+   "vulnerable": false
+  },
+  {
+   "access_type": "delete",
+   "attacker": "bob",
+   "endpoint_template": "/api/Feedbacks/{id}",
+   "id": "sample-delete-feedback-1",
+   "lab": "juice",
+   "method": "DELETE",
+   "note": "confirmed live 2026-12-21 twice via verify-write; sample label",
+   "object_ref": "alice-feedback-canary",
+   "owner": "alice",
+   "vulnerable": true
+  },
+  {
+   "access_type": "delete",
+   "attacker": "bob",
+   "endpoint_template": "/api/BasketItems/{id}",
+   "id": "sample-delete-basketitem-1",
+   "lab": "juice",
+   "method": "DELETE",
+   "note": "confirmed live 2026-12-21 twice by owner read-back (markerless object); sample label",
+   "object_ref": "alice-basket-item",
+   "owner": "alice",
+   "vulnerable": true
+  },
+  {
+   "access_type": "delete",
+   "attacker": "bob",
+   "endpoint_template": "/api/Cards/{id}",
+   "id": "sample-delete-card-1",
+   "lab": "juice",
+   "method": "DELETE",
+   "note": "defended NOT_CONFIRMED live 2026-12-21; sample label",
+   "object_ref": "alice-card-canary",
+   "owner": "alice",
+   "vulnerable": false
+  },
+  {
+   "access_type": "delete",
+   "attacker": "bob",
+   "endpoint_template": "/identity/api/v2/user/videos/{id}",
+   "id": "sample-delete-video-1",
+   "lab": "crapi",
+   "method": "DELETE",
+   "note": "defended NOT_CONFIRMED live 2026-12-21 (admin function); sample label",
+   "object_ref": "alice-video-canary",
+   "owner": "alice",
+   "vulnerable": false
+  },
+  {
+   "access_type": "list-leak",
+   "attacker": "bob",
+   "endpoint_template": "/api/Feedbacks",
+   "id": "sample-list-feedback-1",
+   "lab": "juice",
+   "method": "GET",
+   "note": "public-by-design list (comments publicly readable, observed live 2026-12-21); sample label, not a leak",
+   "object_ref": "feedback-list",
+   "owner": "alice",
+   "vulnerable": false
+  }
+ ],
+ "lab_versions": "sample only - freeze real lab versions before sealing",
+ "protocol": "docs/autorize-benchmark-protocol.md",
+ "protocol_hash": "6bb43daf1c799b54a3b2605f2ccffb454b1c36ee7566be97231659a9f750732c",
+ "sealed_at": "2026-12-18T10:00:00+05:00",
+ "tool_versions": "sample only - freeze real tool versions before sealing",
+ "version": "sample-1"
+}

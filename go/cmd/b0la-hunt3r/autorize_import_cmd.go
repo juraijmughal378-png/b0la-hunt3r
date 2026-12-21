@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/autorizeimport"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/benchmanifest"
 )
+
+const autorizeImportUsage = "usage: b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> --emit-truth"
 
 // cmdAutorizeImport normalises an Autorize-style verdict
 // export (CSV or JSON) into bench-manifest labels
@@ -24,10 +28,34 @@ import (
 // Preparation for the Week 6 benchmark only: Autorize
 // itself has not been run, and scoring sample labels
 // proves nothing about any tool.
+//
+// --truth-from-manifest <manifest.json> (2026-12-20)
+// derives the labels from the sealed bench-manifest
+// itself (autorizeimport.GroundTruthFromManifest)
+// instead of a hand-authored truth file, so the two
+// label sets cannot drift; the derived set's seal
+// (SealGroundTruth) prints with the score. With
+// --emit-truth and no verdicts file it instead writes
+// the canonical MarshalGroundTruth bytes to stdout —
+// redirect them to the ground-truth file — and the
+// seal to stderr, so stdout stays parseable JSON.
+// The two truth sources are mutually exclusive: which
+// labels a score was judged against must never be
+// ambiguous.
 func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
-	asJSON, asCSV := false, false
-	truthPath := ""
+	asJSON, asCSV, emitTruth := false, false, false
+	truthPath, manifestPath := "", ""
 	var files []string
+	// valueFlag consumes the next argument as a flag
+	// value; a flag-like next argument is a missing
+	// value, not a path.
+	valueFlag := func(i int, dst *string) bool {
+		if i+1 >= len(argv) || *dst != "" || strings.HasPrefix(argv[i+1], "--") {
+			return false
+		}
+		*dst = argv[i+1]
+		return true
+	}
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch a {
@@ -43,15 +71,23 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			asCSV = true
-		case "--truth":
-			// A flag-like next argument is a missing
-			// value, not a path.
-			if i+1 >= len(argv) || truthPath != "" ||
-				(len(argv[i+1]) > 2 && argv[i+1][:2] == "--") {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>] <verdicts.csv|verdicts.json>")
+		case "--emit-truth":
+			if emitTruth {
+				fmt.Fprintln(stderr, "ERROR: duplicate --emit-truth flag")
 				return 2
 			}
-			truthPath = argv[i+1]
+			emitTruth = true
+		case "--truth":
+			if !valueFlag(i, &truthPath) {
+				fmt.Fprintln(stderr, autorizeImportUsage)
+				return 2
+			}
+			i++
+		case "--truth-from-manifest":
+			if !valueFlag(i, &manifestPath) {
+				fmt.Fprintln(stderr, autorizeImportUsage)
+				return 2
+			}
 			i++
 		default:
 			if len(a) > 2 && a[:2] == "--" {
@@ -64,8 +100,35 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 			files = append(files, a)
 		}
 	}
-	if len(files) != 1 || (asJSON && asCSV) || (asCSV && truthPath != "") {
-		fmt.Fprintln(stderr, "usage: b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>] <verdicts.csv|verdicts.json>")
+	if truthPath != "" && manifestPath != "" {
+		fmt.Fprintln(stderr, autorizeImportUsage)
+		return 2
+	}
+	if emitTruth {
+		if manifestPath == "" || len(files) != 0 || asJSON || asCSV {
+			fmt.Fprintln(stderr, autorizeImportUsage)
+			return 2
+		}
+		truth, seal, err := loadManifestTruth(manifestPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		raw, err := autorizeimport.MarshalGroundTruth(truth)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		if _, err := stdout.Write(raw); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		fmt.Fprintf(stderr, "ground-truth seal (sha256): %s (record before running either tool)\n", seal)
+		return 0
+	}
+	if len(files) != 1 || (asJSON && asCSV) ||
+		(asCSV && (truthPath != "" || manifestPath != "")) {
+		fmt.Fprintln(stderr, autorizeImportUsage)
 		return 2
 	}
 	f, err := os.Open(files[0])
@@ -79,14 +142,20 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
-	if truthPath != "" {
-		tf, err := os.Open(truthPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
-			return 2
+	if truthPath != "" || manifestPath != "" {
+		var truth []autorizeimport.GroundTruth
+		seal := ""
+		var err error
+		if manifestPath != "" {
+			truth, seal, err = loadManifestTruth(manifestPath)
+		} else {
+			var tf *os.File
+			tf, err = os.Open(truthPath)
+			if err == nil {
+				truth, err = autorizeimport.ParseGroundTruth(tf)
+				_ = tf.Close()
+			}
 		}
-		truth, err := autorizeimport.ParseGroundTruth(tf)
-		_ = tf.Close()
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 2
@@ -99,13 +168,27 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 		if asJSON {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
-			if err := enc.Encode(score); err != nil {
+			// Manifest-derived scoring wraps the
+			// score with its ground-truth seal (new
+			// surface); --truth JSON stays the bare
+			// score existing consumers parse.
+			var payload any = score
+			if seal != "" {
+				payload = struct {
+					GroundTruthSeal string                        `json:"ground_truth_seal"`
+					Score           autorizeimport.BenchmarkScore `json:"score"`
+				}{seal, score}
+			}
+			if err := enc.Encode(payload); err != nil {
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)
 				return 2
 			}
 			return 0
 		}
 		fmt.Fprintln(stdout, "Autorize verdict scoring (labels only — Autorize not run)")
+		if seal != "" {
+			fmt.Fprintf(stdout, "  ground-truth seal (sha256): %s (derived from manifest)\n", seal)
+		}
 		fmt.Fprint(stdout, score.Markdown())
 		return 0
 	}
@@ -134,4 +217,30 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  note: indeterminate stays indeterminate; score with bench-manifest")
 	}
 	return 0
+}
+
+// loadManifestTruth derives sealed labels from a
+// bench-manifest file and returns them with their
+// seal. The read is capped like bench-manifest's, and
+// an invalid/unsealed manifest is refused whole by
+// GroundTruthFromManifest — labels are never derived
+// from a manifest that could not be sealed.
+func loadManifestTruth(path string) ([]autorizeimport.GroundTruth, string, error) {
+	raw, err := readFileCapped(path, 8<<20)
+	if err != nil {
+		return nil, "", err
+	}
+	m, err := benchmanifest.Parse(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	truth, err := autorizeimport.GroundTruthFromManifest(m)
+	if err != nil {
+		return nil, "", err
+	}
+	seal, err := autorizeimport.SealGroundTruth(truth)
+	if err != nil {
+		return nil, "", err
+	}
+	return truth, seal, nil
 }

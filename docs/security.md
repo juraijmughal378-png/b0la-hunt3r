@@ -4,9 +4,9 @@ B0LA-HUNT3R handles other people's session material while
 testing whether a target protects data. This note states what
 the tool stores, what it refuses to store, and where the
 remaining risk sits. It describes the current tree
-(2026-12-16), including the proof commands
+(2026-12-20), including the proof commands
 (`plant-canary`, `replay`, `verify-write`, `verify-action`,
-`authz-matrix`, `client-report`), the cross-identity replay
+`authz-matrix`, `client-report`, `gql-live`), the cross-identity replay
 engine, deterministic oracle, write/delete state
 verification and evidence packs. The short version:
 markers are printed as hashes only and marker files are
@@ -137,12 +137,66 @@ error this section exists to prevent:
 | `replay` | Recorded owner requests as the other identity, twice; reflection/unauthenticated/cache controls if reportable | Optional; required for non-GET/HEAD/OPTIONS recordings | **None beyond scope** — recorded writes replay against whatever they recorded | None |
 | `verify-write` | Owner pre-state ×2, cross-identity write, owner post-state, optional owner restore + final read; twice if reportable | `--allow-writes` mandatory | Owner pre-state must contain the marker, be stable and not already soft-deleted; write/restore URLs must address the same object (or name its ID in a GraphQL body); every leg scope-checked before traffic | Restore verified by final owner read, or candidate-only |
 | `verify-action` | Admin baseline, low-privilege, unauthenticated, reflection, low-privilege again; admin verify reads in state mode | Required if action/restore method is state-changing | **No canary-only constraint** — the privileged action target is operator-chosen | Restore read-back verified in state mode; response-proof mode has nothing to clean |
-| `authz-matrix` | A plan of read / write / function checks (the three rows above) | `--allow-writes` mandatory, even for a read-only plan | Per check kind, as above | Per check kind; reported per row |
+| `authz-matrix` | A plan of read / write / function / markerless-delete checks | `--allow-writes` mandatory, even for a read-only plan | Per check kind, as above | Per check kind; reported per row |
 | `client-report` | **None — offline** aggregation of evidence packs + optional matrix JSON | n/a | n/a | n/a |
 | `gql-paths` | **None — offline** GraphQL multi-path probe plan from recordings; mutations planned, never rendered into the read query | n/a | n/a | n/a |
 | `bench-manifest` | **None — offline** benchmark manifest seal/score; stores nothing, verdict labels only | n/a | n/a | n/a |
 | `autorize-import` | **None — offline** verdict normalisation and `--truth` scoring vs sealed labels; credential-named columns/keys refuse either file, errors never echo verdict/URL/secret text | n/a | n/a | n/a |
-| `gql-live` | Loopback only, against its own in-process GraphQL lab (vulnerable/defended/partial; 9 read paths incl. nodes/alias/batch + delete/update mutations); canary documents planted and replanted in memory | Internal (lab fixture) | Hard-coded loopback scope; refuses non-loopback | In-memory only; cleanup verified per run |
+| `gql-live` | Loopback only, against its own in-process GraphQL lab (vulnerable/defended/partial; 14 read proof paths incl. nodes/alias/batch/directive/search + delete/update mutations, each reproduced twice); canary documents planted and replanted in memory; `--serve` exposes the same lab on `127.0.0.1` for matrix plans | Internal (lab fixture) | Hard-coded loopback scope; refuses non-loopback; alias/directive/batch amplification caps in every mode | In-memory only; cleanup verified per run; `--serve` marker/identities files 0600, refusing to overwrite |
+
+### `gql-live` lab: modelled disclosure, bounded amplification
+
+The GraphQL lab (`go/internal/gqllab`, DVGA-style
+classes in `dvga.go`) is deliberately vulnerable in
+two of its three modes, so its own bounds are part of
+the threat model — especially under `--serve`, where
+it listens (loopback only) for matrix traffic:
+
+- **What is modelled, not accidental.** In vulnerable
+  and partial mode `searchDocuments` is unscoped and
+  treats its argument as a SQL `LIKE` pattern
+  (`"%"` enumerates the in-memory collection); in
+  defended mode search is literal and scoped to the
+  caller plus shared documents. Introspection
+  (`__schema`/`__type` with types, directives, field
+  args and return types) and verbose "did you mean"
+  field suggestions are on in **every** mode,
+  defended included — defended proves ownership
+  enforcement, not discovery hardening. Both are
+  schema shape only, authenticated and query-only,
+  carry no document data, and unauthenticated
+  requests get neither; the echoed unknown field
+  name is a GraphQL name token truncated to 64
+  characters, and a suggestion beside a real
+  mutation still refuses the whole document. Do not
+  cite a defended-mode run as evidence that a real
+  endpoint's discovery surface is safe.
+- **Amplification caps hold in every mode** —
+  20 aliased root fields and 50 directives per
+  operation, 10 JSON-array batch elements, 100 root
+  fields across one batch (plus 100 root fields per
+  operation and a 128-byte search query).
+  Over-cap operations and batches are refused
+  atomically before anything executes, so an
+  over-cap aliased delete or a batch led by a delete
+  cannot partially run; at-cap requests execute
+  normally. The caps bound resolver work per POST
+  against the in-memory fixture; they are not a
+  rate limit, and they say nothing about a real
+  server's denial-of-service posture.
+- **The remaining boundary is loopback plus fixture
+  tokens.** `--serve` binds `127.0.0.1` only, writes
+  marker/identities files at 0600 refusing to
+  overwrite, and prints only the marker hash — but
+  anyone who can reach the loopback port and present
+  a fixture identity can exercise the vulnerable
+  resolvers against the planted canaries. That is
+  the intended demo shape; it is why the bind is
+  never `0.0.0.0` and why a served lab should be
+  stopped (Ctrl-C) when the demo ends. Nothing in
+  the lab touches real data: documents and markers
+  are minted per instance, held in memory, and
+  cleanup is verified per run.
 
 ### Scope allowlist: what it does and does not decide
 
@@ -486,3 +540,15 @@ above, wearing a field name.
    unverified-cleanup warning, and every planted canary
    object, needs manual teardown and a side-effect check
    before the engagement ends.
+10. Markerless delete (2026-12-21) trusts composite
+    object/control tokens instead of a canary marker:
+    tokens must name an id plus a scope id, occur
+    exactly once in a stable owner view, and the DELETE
+    URL must address that id; shared credentials refuse.
+    The read view must be owner-scoped — a public list
+    fragment proves nothing about ownership.
+11. Treat `gql-live --serve` as a live vulnerable demo:
+    loopback only, stop it when done, and never present
+    its controlled-local results — search wildcard,
+    suggestions, introspection included — as evidence
+    about a third-party product.

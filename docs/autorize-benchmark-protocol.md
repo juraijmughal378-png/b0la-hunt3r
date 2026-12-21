@@ -253,3 +253,36 @@ unknown fields refuse the file. Sample pair:
 `examples/autorize-ground-truth-sample.json`. Still
 preparation only — no Autorize run, no benchmark
 result, protocol unchanged.
+
+## Version note — 2026-12-20 (verdict-shape sample, protocol unchanged)
+
+`examples/delete-graphql-verdicts-sample.json` is a
+labelled fixture of `authz-matrix --json-out` rows for
+the delete and GraphQL shapes §1/§4 score: a
+`deleteDocument` row that is `CONFIRMED` but
+candidate-only (no restore, no second clean run) is
+indeterminate under §4, never a TP; a defended REST
+delete (`NOT_CONFIRMED`, owner post-state identical,
+no finding class beside the verdict) scores TN only
+when its sealed ground-truth stratum is B; an
+unreadable-post-state delete is `INCONCLUSIVE`, its
+own bucket. Label spellings in exports are normalised
+by `autorize-import` to the canonical `Bypassed!` /
+`Is enforced!` (negative) / `Is enforced??`
+(indeterminate) — §4's `Not bypassed` wording is the
+same negative bucket, not a fourth verdict. No rule,
+threshold or scoring definition above changes; still
+no Autorize run and no benchmark result.
+
+## Version note 2026-12-21 (additive, no scoring change)
+
+Live delete ground-truth candidates now exist for the
+delete stratum: Juice Shop feedback DELETE and
+basket-item DELETE confirmed cross-user 2026-12-21
+(`labs/verification/live-proof-2026-12-21.md`); card
+DELETE and crAPI video DELETE defended. The sample
+bench manifest carries 11 labelled sample cases
+including a public-by-design list-leak case. These are
+candidates for the sealed ground truth, authored from
+intended policy before any Autorize run — the sealing
+step itself is unchanged and still outstanding.

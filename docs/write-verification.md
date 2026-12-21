@@ -357,3 +357,57 @@ owner-visible content is restored. An ACL-only change
 visible in the owner read and is therefore not
 claimed either way; check sharing state through its
 own endpoint when the target has one.
+
+## QUERY reads, custom actions, nested swaps, markerless delete (2026-12-21)
+
+- **QUERY read legs** (WSTG APIT-02): `read_method:
+  QUERY` is accepted by plan-lint, the matrix runner,
+  `verify-write --read-method QUERY` and the replay
+  engine. The body gate (`stateverify.IsSafeReadBody`)
+  accepts an empty body, a single GraphQL query, or a
+  mutation-free JSON filter (no `_method`/`method`/
+  `mutation`/destructive action keys at any depth, no
+  duplicate keys). QUERY is never a write/restore/
+  function method. Because a server may still treat
+  QUERY as a write, the matrix runner re-reads as owner
+  after QUERY read checks and downgrades to
+  INCONCLUSIVE if the canonical hash moved.
+- **Custom actions in draft-plan**: a trailing segment
+  after the last id is classified — read-like
+  (export/download/preview/print) drafts a read check
+  on the action URL; state-like (share/archive/publish/
+  duplicate/clone/star/pin) drafts a POST write check
+  with read/restore on the object URL; anything else
+  (delete/remove/comments/…) drafts only the object
+  set, never a write against the trailing URL.
+  plan-lint errors on read checks targeting destructive
+  action segments and warns on POST destructive actions
+  without restore.
+- **Nested parent/child swaps**: `draft-plan --peer
+  <label>` adds parent-swap and child-swap read checks
+  for nested templates seen for both identities.
+  Write-kind parent-swap binds when the canary child id
+  is identical and exactly one earlier id differs
+  (`nestedSwapTarget`); restore must still address the
+  owner URL.
+- **Markerless delete judging** (`oracle.
+  JudgeMarkerlessDelete`): for owned objects with no
+  plantable marker text (live example: Juice Shop
+  basket items, cross-user DELETE confirmed by owner
+  read-back 2026-12-21), proof is a composite object
+  token absent from the owner post-state while a
+  control token survives and the write was cleanly
+  accepted. Weak tokens, missing control and
+  unattributed changes are INCONCLUSIVE.
+  Wired as `verify-write --object-token <fragment>
+  --control-token <fragment> [--second-write-url <url>
+  --second-object-token <fragment>]` (DELETE only, no
+  marker file; reportable only on two fresh objects).
+  Tool-proven live 2026-12-21 on Juice Shop basket
+  items (REPORTABLE, cleanup verified).
+
+Matrix JSON rows carry the oracle `rule` that decided
+(e.g. `state_deleted_by_other`, `shared_baseline`,
+`public_access`) beside verdict/class, so a client
+report can show why a check confirmed or was
+downgraded without re-running anything.

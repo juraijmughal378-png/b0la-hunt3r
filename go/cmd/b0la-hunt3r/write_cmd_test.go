@@ -50,7 +50,7 @@ func (l *writeLab) handler() http.Handler {
 			l.mu.Lock()
 			defer l.mu.Unlock()
 			switch r.Method {
-			case http.MethodGet:
+			case http.MethodGet, "QUERY":
 				if r.Header.Get("Authorization") == "" {
 					w.WriteHeader(http.StatusUnauthorized)
 					fmt.Fprint(w, `{"error":"unauthenticated"}`)
@@ -280,5 +280,18 @@ func TestExtractObjectIDShapes(t *testing.T) {
 		if got := extractObjectID(body); got != want {
 			t.Errorf("extractObjectID(%s) = %q, want %q", body, got, want)
 		}
+	}
+}
+
+func TestVerifyWriteMarkerlessRefusesIgnoredFlags(t *testing.T) {
+	code, _, errOut := runCLI("verify-write",
+		"--identities", "x.yaml", "--owner", "alice", "--as", "bob",
+		"--allow-writes", "--read-url", "http://127.0.0.1:3000/rest/basket/1",
+		"--write-url", "http://127.0.0.1:3000/api/BasketItems/2",
+		"--object-token", `"id":2,"BasketId":1`,
+		"--control-token", `"id":3,"BasketId":1`,
+		"--json-out", "/tmp/should-not-exist.json")
+	if code != 2 || !strings.Contains(errOut, "not supported in markerless mode") {
+		t.Fatalf("exit=%d err=%s", code, errOut)
 	}
 }

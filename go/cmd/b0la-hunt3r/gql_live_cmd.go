@@ -17,7 +17,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canaryfile"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/dvgaprobe"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/gqllab"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 )
 
@@ -32,7 +35,7 @@ import (
 // and reproduced twice. Loopback
 // only, self-built lab — it proves engine judging of
 // GraphQL shapes, not any third-party product.
-const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]"
+const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> [--json]"
 
 func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	mode := gqllab.Vulnerable
@@ -40,6 +43,8 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	serve := false
 	port := 4000
 	markerFile, identitiesOut := "", ""
+	dvgaURL, identitiesFile, ownerLabel, asLabel := "", "", "", ""
+	allowWrites := false
 	seenFlag := map[string]bool{}
 	value := func(i int) (string, bool) {
 		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
@@ -84,6 +89,24 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 			}
 			markerFile = argv[i+1]
 			i++
+		case "--dvga-url", "--identities", "--owner", "--as":
+			if _, ok := value(i); !ok {
+				fmt.Fprintln(stderr, gqlLiveUsage)
+				return 2
+			}
+			switch argv[i] {
+			case "--dvga-url":
+				dvgaURL = argv[i+1]
+			case "--identities":
+				identitiesFile = argv[i+1]
+			case "--owner":
+				ownerLabel = argv[i+1]
+			case "--as":
+				asLabel = argv[i+1]
+			}
+			i++
+		case "--allow-writes":
+			allowWrites = true
 		case "--identities-out":
 			if _, ok := value(i); !ok {
 				fmt.Fprintln(stderr, gqlLiveUsage)
@@ -99,6 +122,14 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	if !gqllab.ValidMode(mode) {
 		fmt.Fprintf(stderr, "ERROR: unknown mode %q (vulnerable|defended|partial)\n", mode)
 		return 2
+	}
+	if dvgaURL != "" {
+		if serve || !allowWrites || identitiesFile == "" ||
+			ownerLabel == "" || asLabel == "" || markerFile == "" {
+			fmt.Fprintln(stderr, "ERROR: --dvga-url needs --identities, --owner, --as, --allow-writes and --marker-file (edit/delete legs are writes)")
+			return 2
+		}
+		return runDVGAProbe(dvgaURL, identitiesFile, ownerLabel, asLabel, markerFile, asJSON, stdout, stderr)
 	}
 	if serve {
 		if asJSON {
@@ -272,5 +303,70 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 	defer stop()
 	<-ctx.Done()
 	fmt.Fprintln(stdout, "lab stopped")
+	return 0
+}
+
+// runDVGAProbe runs the DVGA-shaped paste probe against
+// an operator-supplied loopback DVGA endpoint. The tool
+// never starts DVGA (command injection by design); the
+// operator runs it loopback-only. Exit 1 when any path
+// is reportable, 0 when none is, 2 on setup failure.
+func runDVGAProbe(endpoint, identitiesFile, ownerLabel, asLabel, markerFile string, asJSON bool, stdout, stderr io.Writer) int {
+	ids, err := identities.LoadIdentities(identitiesFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	byLabel := map[string]dvgaprobe.Identity{}
+	for _, id := range ids {
+		byLabel[id.Label] = dvgaprobe.Identity{Label: id.Label, Headers: id.AuthHeaders}
+	}
+	owner, okOwner := byLabel[ownerLabel]
+	as, okAs := byLabel[asLabel]
+	if !okOwner || !okAs {
+		fmt.Fprintf(stderr, "ERROR: identities file lacks owner %q or as %q\n", ownerLabel, asLabel)
+		return 2
+	}
+	marker, err := canaryfile.Read(markerFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	results, err := dvgaprobe.Run(ctx, dvgaprobe.Config{
+		Endpoint: endpoint, Owner: owner, As: as, Marker: marker,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	reportable := false
+	for _, r := range results {
+		if r.Reportable {
+			reportable = true
+		}
+	}
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(results); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+	} else {
+		fmt.Fprintf(stdout, "DVGA paste probe (%s, operator-run loopback lab)\n", endpoint)
+		for _, r := range results {
+			class := "-"
+			if r.Verdict == oracle.Confirmed && r.Class != "" {
+				class = string(r.Class)
+			}
+			fmt.Fprintf(stdout, "  %-28s %s class=%s reportable=%v — %s\n",
+				r.Path, r.Verdict, class, r.Reportable, r.Reason)
+		}
+	}
+	if reportable {
+		return 1
+	}
 	return 0
 }

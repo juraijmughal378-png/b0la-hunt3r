@@ -1,0 +1,66 @@
+[
+  {
+    "cleanup_verified": true,
+    "detail": "example fixture row (controlled-lab partial shape): direct document field refused cross-owner (null + FORBIDDEN, soft-200), marker absent; no finding class beside NOT_CONFIRMED",
+    "duration_ms": 3,
+    "kind": "read",
+    "method": "POST",
+    "name": "graphql document read",
+    "reportable": false,
+    "verdict": "NOT_CONFIRMED"
+  },
+  {
+    "class": "object_read",
+    "cleanup_verified": true,
+    "detail": "example fixture row (controlled-lab partial shape): node(id:) refetch served the owner's canary marker to the other identity, controls clean, reproduced on a second clean run",
+    "duration_ms": 4,
+    "kind": "read",
+    "method": "POST",
+    "name": "graphql node read",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "candidate": true,
+    "class": "object_delete",
+    "cleanup_verified": false,
+    "detail": "example fixture row (controlled-lab partial shape): deleteDocument removed the owner's canary (owner post-state gone) but the plan has no restore, so no second clean run is possible; candidate only, never a finding until re-planted and reproduced",
+    "duration_ms": 5,
+    "kind": "write",
+    "method": "POST",
+    "name": "graphql delete mutation",
+    "reportable": false,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "class": "state_transition",
+    "cleanup_verified": true,
+    "detail": "example fixture row (controlled-lab shape): updateDocument authorised against client-supplied input.ownerId instead of the session, owner read-back showed the overwritten marker, restore verified, reproduced",
+    "duration_ms": 6,
+    "kind": "write",
+    "method": "POST",
+    "name": "graphql update mutation (second identifier)",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "cleanup_verified": true,
+    "detail": "example fixture row (defended shape): cross-identity DELETE refused, owner post-state identical (canonical hash unchanged); a defended delete is coverage evidence, not a finding",
+    "duration_ms": 7,
+    "kind": "write",
+    "method": "DELETE",
+    "name": "rest delete other note",
+    "reportable": false,
+    "verdict": "NOT_CONFIRMED"
+  },
+  {
+    "cleanup_verified": false,
+    "detail": "example fixture row: owner post-state could not be read back, so deletion is neither confirmed nor ruled out; inconclusive is its own bucket, never scored as a finding or a clean negative",
+    "duration_ms": 8,
+    "kind": "write",
+    "method": "DELETE",
+    "name": "rest delete unreadable post-state",
+    "reportable": false,
+    "verdict": "INCONCLUSIVE"
+  }
+]

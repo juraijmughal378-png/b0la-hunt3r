@@ -32,15 +32,14 @@ decision are the remaining v1.0 blockers.
       CONFIRMED on Juice Shop address PUT (two clean
       runs, cleanup verified). Juice address read and
       DELETE were defended (NOT_CONFIRMED).
-- [ ] Live delete BOLA confirmation on a third-party
-      lab (Juice address DELETE defended 2026-12-16/17
-      and again 2026-12-20; crAPI community-post
-      PUT/DELETE as bob refused/no-op 2026-12-17).
-      Engine half closed 2026-12-19, extended
-      2026-12-20: `gql-live` deleteDocument CONFIRMED
-      twice in the controlled local GraphQL lab,
-      defended mode NOT_CONFIRMED — self-built lab,
-      not a product result.
+- [x] Live delete BOLA confirmation on a third-party
+      lab (2026-12-21, `labs/verification/
+      live-proof-2026-12-21.md`): Juice Shop feedback
+      DELETE CONFIRMED twice via verify-write,
+      basket-item DELETE REPORTABLE via markerless
+      mode; card DELETE and crAPI video DELETE/PUT
+      defended NOT_CONFIRMED. Address DELETE stayed
+      defended 2026-12-16/17/20.
 - [x] Live BFLA confirmation (2026-12-17,
       `labs/verification/live-proof-2026-12-17.md`):
       Juice Shop seeded admin as baseline, bob's
@@ -60,7 +59,7 @@ decision are the remaining v1.0 blockers.
       shipped 2026-12-18 (CLI 186).
 
 Live claims may cover exactly the confirmed proofs
-above (read, write, BFLA), labelled as local-lab
+above (read, write, delete, BFLA), labelled as local-lab
 results, plus GraphQL read/write/delete labelled
 "controlled local lab (self-built)". The Autorize
 benchmark may not be claimed until Autorize itself
@@ -124,7 +123,7 @@ has run.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (189 named
+- [x] README quickstart, CLI catalogue (190 named
       subcommands), architecture and usage docs.
 - [x] Runnable 5-minute demo script
       (`docs/demo-script.md`, updated 2026-12-16 to

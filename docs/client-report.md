@@ -1,0 +1,119 @@
+# Client report — how to read it, fix from it, close it
+
+The client report (`b0la-hunt3r client-report`, Markdown
+or standalone HTML) aggregates evidence packs and,
+optionally, an authorization-matrix result into one
+deliverable. This page is the reading guide to hand over
+with it. The rule on the face of every report: **only
+CONFIRMED, contract-valid evidence packs are findings.**
+Candidates, inconclusive checks and matrix rows without
+a pack are triage/coverage, never counted.
+
+## Executive summary (decision layer)
+
+Read top-down; it answers four questions in order:
+
+1. **How many, how bad?** Confirmed count, severity and
+   class tables, and the highest confirmed severity.
+2. **What does it mean?** The proven capability in plain
+   English (for example, "a second identity could read
+   another identity's private object"). That is a proven
+   capability against test identities/canary objects —
+   **not** evidence that real user data was accessed or
+   that the flaw was exploited in production.
+3. **What do we fix first?** A fix-first list in severity
+   order (`F1`, `F2`, …), mirrored by the
+   *Fix recommendations (priority order)* table.
+4. **What was not proven?** Candidates/inconclusive
+   checks, any reportable-matrix-row gap, and the
+   Limitations section. "No confirmed findings" is never
+   a clean bill of health: it means no supplied evidence
+   met the confirmation bar, and unexercised surface was
+   not tested. The summary names the recommended next
+   step for that case instead of implying assurance.
+
+## Fix recommendations
+
+Each finding carries two layers:
+
+- **Remediation** — the pack's finding-specific text.
+  This governs if it ever conflicts with the pattern
+  below.
+- **Recommended fix (standard pattern)** — the class
+  pattern (object read/write/delete, function-level,
+  state transition, cache leak): scope by owner/tenant
+  or role in the data layer, 404 for non-owned objects
+  (identical to nonexistent), server-derived ownership
+  fields, the same policy on list/search/export/batch/
+  GraphQL sibling paths, denied-attempt logging without
+  private values, and a two-identity regression test in
+  CI. Hiding the UI or relying on unguessable IDs is
+  never the fix.
+
+**Closure rule:** a finding closes only after its
+per-finding retest instructions pass twice under clean
+controls (owner succeeds; second identity and
+unauthenticated refused; proof value absent). A code
+change alone, a single pass, or an ML score never
+closes it.
+
+## Candidate ranking (ML, test-order only)
+
+When present, this section describes **test order
+only**: the model decides which candidates are exercised
+first, every candidate is still tested, and it does not
+confirm, clear or filter findings. Confirmation comes
+only from the deterministic oracle (canary/private-value
+proof under a second identity, controls clean, second
+clean run). All ML metrics are **synthetic** — an upper
+bound from a synthetic evaluation, not a field result
+and not evidence about the client's target. A summary
+without an explicit synthetic-data label is rejected
+rather than rendered with the caveat dropped.
+
+### v5 calibration numbers (synthetic, 2026-12-20)
+
+| Metric | Value | Reading |
+|---|---:|---|
+| AUC (synthetic evaluation) | 0.97462 | Ranking quality on the synthetic holdout only |
+| Calibration ECE after temperature scaling (synthetic) | 0.00201 | Scores closely aligned with observed frequencies **there** |
+| Conformal abstention | alpha-based | Ambiguous candidates are deferred, never auto-cleared |
+
+Honest reading of the calibration/conformal numbers:
+
+- A low synthetic ECE does **not** make a score a
+  probability on a live target. Distribution shift
+  breaks calibration; re-calibrate on real labelled
+  data before relying on score values. This report uses
+  ordering, not score values.
+- Conformal abstention defers ambiguous candidates for
+  later/manual testing — deferred candidates are still
+  tested. Its coverage guarantee assumes exchangeability
+  with the calibration data; drift breaks it.
+- Calibration method and ECE must be quoted together,
+  and an abstention rate only with the alpha it was
+  measured at; the report builder rejects either half
+  on its own.
+
+Note: the ML section is currently a library-level
+summary (`clientreport.MLRankingSummary`, with the v5
+numbers as `V5SyntheticAUC` / `V5CalibrationMethod` /
+`V5TemperatureECE` constants so they are not retyped);
+`client-report` has no ML flag yet, so do not demo or
+promise one.
+
+## Proof and redaction
+
+Proof is hash-only: proof-value and response SHA-256s
+bind the report to the redacted evidence-pack captures;
+raw canary markers, private values and credentials are
+never stored or printed, and operator text is scrubbed
+before rendering in both Markdown and HTML. Reviewers
+who need content re-run the pack's `replay.sh` against
+an authorised target with the credential supplied via
+environment placeholder.
+
+Matrix rows carry the oracle rule that decided each
+check (`rule` in matrix JSON, rendered in findings),
+so downgrades such as shared/public access are
+explainable to the client without re-running.

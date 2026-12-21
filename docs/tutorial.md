@@ -620,6 +620,32 @@ canary and reproduce it. Cleanup failure is printed
 loudly for the same reason — a leftover canary in a
 client environment is a finding we introduced.
 
+### 17.1 Markerless delete (no plantable marker)
+
+Some owned objects carry no text field for a canary —
+a Juice Shop basket item is the live example. Proof
+then is a composite object token plus a surviving
+control token in the owner's list view, DELETE only,
+second fresh object for a reportable verdict:
+
+```sh
+/tmp/b0la-hunt3r verify-write \
+  --identities labs/identities.juice.lab.yaml \
+  --owner alice --as bob --allow-writes \
+  --read-url http://127.0.0.1:3000/rest/basket/<basket-id> \
+  --write-method DELETE \
+  --write-url http://127.0.0.1:3000/api/BasketItems/<item-1> \
+  --object-token '"BasketItem":{"ProductId":1,"BasketId":<basket-id>,"id":<item-1>' \
+  --control-token '"BasketItem":{"ProductId":3,"BasketId":<basket-id>,"id":<control-item>' \
+  --second-write-url http://127.0.0.1:3000/api/BasketItems/<item-2> \
+  --second-object-token '"BasketItem":{"ProductId":2,"BasketId":<basket-id>,"id":<item-2>'
+```
+
+Live 2026-12-21: CONFIRMED twice, REPORTABLE, cleanup
+verified. The same shape is a matrix kind
+(`"kind": "markerless-delete"`, see
+`examples/authz-matrix-markerless-plan.json`).
+
 ## 18. Every method at once: `authz-matrix`
 
 One plan file, one table — the partial fix (read patched,
@@ -914,14 +940,26 @@ credential-carrying exports refused whole. With
 (2026-12-20) it also scores verdicts against sealed
 labels — uncertain neither correct nor a false
 positive, missing never-judged, extra excluded.
+With `--truth-from-manifest
+examples/bench-manifest-sample.json --emit-truth`
+(2026-12-20 evening) it derives the labels from the
+sealed bench manifest itself and prints the SHA-256
+ground-truth seal to stderr — record the seal before
+running either tool.
 
-GraphQL live judging (2026-12-19, extended 2026-12-20)
-is proven in the controlled local lab —
-`gql-live --mode partial` shows document/viewer/nodes
-defended while `node(id:)`, aliased/batch node reads,
-`deleteDocument` and the second-identifier
-`updateDocument` still confirm. Self-built lab: engine
-proof, not a third-party result. Detail:
+GraphQL live judging (2026-12-19, extended 2026-12-20
+evening to 14 read paths + delete + update = 16 judged
+paths) is proven in the controlled local lab —
+`gql-live --mode partial` shows the direct resolver
+and its alias defended while forgotten `node(id:)`,
+directive/batch/search reads, `deleteDocument` and
+the second-identifier `updateDocument` still confirm.
+Delete judging likewise: `delete-live --all` (CLI 190)
+runs 18 controlled DELETE shapes — vulnerable/
+tombstone/async confirm, defended/lying-204 do not,
+systematic refusals (401/429/5xx) are inconclusive,
+never "enforced". Self-built labs: engine proof, not
+a third-party result. Detail:
 `docs/graphql-live-lab.md`.
 
 ## 24. Honest limits

@@ -34,7 +34,31 @@
     {
       "module": "captchaguard",
       "verdict": "captchaguard_sensitive_no_captcha",
+      "subject": "GET /quay/login",
+      "loud": true
+    },
+    {
+      "module": "captchaguard",
+      "verdict": "captchaguard_sensitive_no_captcha",
       "subject": "POST /quay/api/login",
+      "loud": true
+    },
+    {
+      "module": "contenttypeguard",
+      "verdict": "contenttypeguard_missing_content_type",
+      "subject": "GET /quay/about",
+      "loud": true
+    },
+    {
+      "module": "contenttypeguard",
+      "verdict": "contenttypeguard_missing_content_type",
+      "subject": "GET /quay/home",
+      "loud": true
+    },
+    {
+      "module": "contenttypeguard",
+      "verdict": "contenttypeguard_missing_content_type",
+      "subject": "GET /quay/login",
       "loud": true
     },
     {
@@ -107,6 +131,24 @@
       "module": "injectmark",
       "verdict": "injectmark_operator_accepted",
       "subject": "POST /quay/api/auth",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quay/about",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quay/home",
+      "loud": true
+    },
+    {
+      "module": "isolationguard",
+      "verdict": "isolationguard_coop_missing",
+      "subject": "GET /quay/login",
       "loud": true
     },
     {

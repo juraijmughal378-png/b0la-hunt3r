@@ -191,6 +191,13 @@ precision.
 | Similarity baseline (primary: "Is enforced??" = triage flag) | 6 | 11 | 4 | 9 | 2 | 0.353 | 0.600 | 0.444 | 2.833 |
 | Deterministic oracle (reportable only, confirmed twice) | 8 | 0 | 2 | 10 | 10 | 1.000 | 0.800 | 0.889 | 1.000 |
 
+Reading the table: the similarity row's indeterminate
+count overlaps its TP/FP counts (primary analysis
+counts `Is enforced??` as a triage flag, so those
+cases are already inside TP/FP and the row sums past
+30); the oracle row's indeterminate cases are disjoint
+and its row sums to the 30-case corpus.
+
 Sensitivity: indeterminate excluded → similarity
 P 0.333 / R 0.556; indeterminate as negative →
 P 0.333 / R 0.500. Bypass threshold 0.75 and 0.95 give
@@ -203,7 +210,7 @@ Where each tool misses, honestly: the baseline
 false-positives on identical public, reflected,
 cache-leak and public-access bodies and misses leaks
 in a 403 error body, a small private-value body and a
-list/collection leaks. The oracle misses two vulnerable cases with
+list/collection leak. The oracle misses two vulnerable cases with
 no usable proof token (none planted/extracted; marker
 returned base64-encoded) and stays indeterminate on 10
 negative shapes (reflected, field-stripped, cache,
@@ -245,6 +252,12 @@ selection-set filtering) and connection path:
 iterations, same VM). CLI per-mode totals remain
 single-digit ms per path.
 
+2026-12-20 evening extension (14 read paths + delete +
+update; 18-mode delete lab): timing not re-measured —
+the session ran dozens of parallel reviewer waves, so
+any number would be contention, not engine cost.
+Re-measure on a quiet machine before quoting.
+
 Signals roll-up re-measured 2026-12-20 on the fresh
 crAPI recordings (36 exchanges, 36 signals, 7 loud):
 `bench --iterations 30` ≈139 ms/iteration
@@ -268,3 +281,49 @@ this scale.
 Final 2026-12-20: `BenchmarkRunProofsVulnerable`
 ≈6.4 ms/op (30 iterations) after all five reviewer
 passes.
+
+## Delete + GraphQL verdict shapes (sample, not a result)
+
+`examples/delete-graphql-verdicts-sample.json` shows
+the matrix-row verdict shapes behind the numbers
+above, as labelled fixture rows (controlled-lab and
+defended shapes; not findings, not a benchmark run):
+GraphQL `document` read `NOT_CONFIRMED` (partial-fix
+shape, soft-200 `null` + FORBIDDEN, no finding class
+beside `NOT_CONFIRMED`), `node(id:)` read `CONFIRMED`
+reportable (`object_read`, reproduced), `deleteDocument`
+`CONFIRMED` candidate only (`object_delete`, no
+restore in plan, so no second clean run — never
+counted as a finding until re-planted and reproduced),
+second-identifier `updateDocument` `CONFIRMED`
+reportable (`state_transition`), a defended REST
+`DELETE` `NOT_CONFIRMED` (owner post-state identical),
+and an unreadable-post-state delete `INCONCLUSIVE`
+(its own bucket, neither finding nor clean negative).
+The file is `authz-matrix --json-out` shaped, so it
+also feeds `client-report --matrix` for rendering;
+matrix rows are coverage, never added to a confirmed
+count. See `docs/graphql-live-lab.md` for the live
+controlled-lab runs these shapes mirror and
+`docs/write-verification.md` for the delete contract.
+
+## Signals speed profile (2026-12-21)
+
+Profile of `BenchmarkCollect10k` (10,000 exchanges,
+153 analyzers): linear, not quadratic — the constant
+is regex batteries, GC/allocation, repeated URL
+parsing/templating and per-call `strings.NewReplacer`
+construction. Fixes: ASCII fast path in lookalike
+folding, package-level whitespace-strip replacers
+(~71 packages), trigger prefilters (usbguard,
+serviceworker), cached anchored refs (secondpath).
+Isolated result: 13.9s → 8.8–12.0s/op (bounded FoldPathSegment memo + bluetooth/broadcast trigger prefilters added same day). The 30s
+stress bound remains load-sensitive under full-suite
+parallelism; isolated reruns are the honest figure.
+Speed work continues in Phase 2; no output changes
+(reviewer-verified).
+
+Markerless delete judge: `BenchmarkJudgeMarkerlessDelete`
+≈8.6 µs/op (10,000 iterations, 2026-12-21) — token
+counting over the owner view dominates; negligible
+beside network round-trips.

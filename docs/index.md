@@ -16,7 +16,7 @@ and quickstart, then:
   (§§15–24: plant-canary, replay private-value + canary,
   verify-write, authz-matrix incl. function checks,
   verify-action, similarity-bench, client-report,
-  gql-paths, bench-manifest), with
+  gql-paths, bench-manifest, gql-live, autorize-import, delete-live), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool
@@ -33,6 +33,9 @@ and quickstart, then:
 - [Benchmarks](benchmarks.md) — roll-up timing over the
   lab recordings, with reproduction commands and the
   machine-local caveat.
+- [GraphQL live lab](graphql-live-lab.md) — controlled local
+  GraphQL proof (direct/node/nested/delete, three modes),
+  honestly labelled: engine judging, not a third-party result.
 - [Autorize benchmark protocol](autorize-benchmark-protocol.md)
   — frozen Week 6 protocol + `bench-manifest` seal/score
   preparation (real Autorize not yet run).
@@ -67,6 +70,11 @@ and quickstart, then:
   re-provisioned, first live BFLA confirmation (Juice
   Shop user list as a regular user), write BOLA
   re-confirmed; delete still defended everywhere tried.
+- [Live-lab proof 2026-12-21](../labs/verification/live-proof-2026-12-21.md)
+  — third-party live delete CONFIRMED: Juice Shop
+  feedback DELETE twice via verify-write, basket-item
+  DELETE reportable via markerless mode; card and crAPI
+  video defended.
 - [Similarity-baseline benchmark 2026-12-16](../labs/verification/similarity-bench-2026-12-16.md)
   — offline oracle-vs-similarity calibration; live
   Autorize itself not run.

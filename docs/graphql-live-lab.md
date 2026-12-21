@@ -7,7 +7,14 @@ drives the real replay engine, deterministic oracle and
 (research-first: OWASP WSTG BOLA bulk access, GraphQL
 alias/node resolver literature, and the confirmation-prep
 checklist's unexercised paths) from 3 read paths + delete
-to 9 read paths + delete + update.
+to 9 read paths + delete + update, then the same night
+with DVGA-style classes (`go/internal/gqllab/dvga.go`:
+search resolver, alias/directive/batch amplification
+caps, richer introspection, verbose field suggestions)
+to **14 read proof paths + delete + update** — 16 judged
+paths in total, each reproduced twice. The count in
+code is `len(rep.Paths) == 14` for the reads, with
+delete and update reported separately.
 
 ## Why
 
@@ -18,8 +25,10 @@ surface, so claiming either proof from those labs would
 have been false. This lab closes the *engine* half: it
 proves B0LA-HUNT3R judges GraphQL shapes correctly —
 direct field, `node(id:)` Relay global-ID refetch,
-nested `viewer.documents`, and a `deleteDocument`
-mutation — each reproduced on a second clean run.
+nested `viewer.documents`, bulk/aliased/batched/
+directive-gated refetch, a `searchDocuments` resolver,
+and `deleteDocument`/`updateDocument` mutations — each
+reproduced on a second clean run.
 
 **Honesty limit:** results here are evidence about the
 engine, not about crAPI, Juice Shop, or any third-party
@@ -39,6 +48,11 @@ local lab".
 | `document.fragment` | fragment spread + inline fragment on the direct field |
 | `document.literal` | literal ID argument instead of a variable |
 | `documents.connection` | Relay cursor pagination `edges { node }` over the collection |
+| `alias.document` | two aliases on the direct field, own first, victim second — aliasing a fixed resolver is not itself a bypass |
+| `node.directive` | victim `node(id:)` gated by `@include(if: $show)` (default `true`) and `@skip(if: false)` — directives change execution, never authorisation |
+| `batch.alias.node` | JSON-array batch: introspection element (schema only, no marker) + aliased own/victim `node` element — the DVGA "enumerate, then batch the IDOR" chain in one POST |
+| `search.documents` | `searchDocuments(query: "private")` — plain term matching both private titles; judges the unscoped-search half |
+| `search.wildcard` | `searchDocuments(query: "%")` — wildcard enumeration; judges the LIKE-injection half separately, so the two failures are never conflated |
 | `deleteDocument` | delete mutation, judged by owner post-state |
 | `updateDocument` | second-identifier write: `input {id, ownerId, body}` where the vulnerable form authorises against client-supplied `ownerId`, not the session (oracle class `state_transition` — POST transport shape, recorded honestly) |
 
@@ -50,8 +64,12 @@ missing variables are validation refusals, never
 defended-object shapes; a comment or string mentioning
 `deleteDocument` can never route to delete (tokeniser
 drops comments, strings are only argument values).
-Batching is capped (`MaxBatch = 10`) and executes
-sequentially per element. `@skip`/`@include` directives
+Batching is capped (`MaxBatch = 10` elements,
+`MaxBatchRootFields = 100` root fields across the whole
+batch, checked before any element executes) and
+executes sequentially per element; alias and directive
+amplification are capped the same way in every mode
+(see "DVGA-style classes" below). `@skip`/`@include` directives
 suppress execution (response key absent, not counted —
 neither defended nor leaking), variable defaults
 execute when the envelope omits the variable (envelope
@@ -62,21 +80,121 @@ a validation refusal.
 ## Modes
 
 - `vulnerable` — no resolver checks ownership (the
-  bolted-on-at-the-HTTP-layer failure). All nine read
+  bolted-on-at-the-HTTP-layer failure). All 14 read
   paths, delete and update confirm, reportable.
 - `defended` — every resolver checks ownership against
   the session; cross-owner reads return HTTP 200 with
   the field `null` plus a `FORBIDDEN` error (the soft-200
-  shape similarity tools flag). All paths
-  `NOT_CONFIRMED`, state intact, cleanup verified.
+  shape similarity tools flag), and search is scoped
+  and literal (below). All paths `NOT_CONFIRMED`,
+  state intact, cleanup verified.
 - `partial` — direct `document`, `viewer`,
-  `nodes(ids:)` and `documentsConnection` fixed; `node(id:)` (and therefore
-  aliased/batch node reads), `deleteDocument` and
-  `updateDocument` forgotten: the partial-fix shape
-  `gql-paths` warns about. Fixed paths are
-  `NOT_CONFIRMED`; forgotten ones still confirm. A fix
+  `nodes(ids:)` and `documentsConnection` fixed, so
+  `document`, `viewer.documents`, `nodes`,
+  `document.fragment`, `document.literal`,
+  `documents.connection` and `alias.document` are
+  `NOT_CONFIRMED`; `node(id:)` (and therefore
+  `alias.node`, `batch.node`, `node.directive` and
+  `batch.alias.node`), the later-added
+  `searchDocuments` resolver (`search.documents`,
+  `search.wildcard`), `deleteDocument` and
+  `updateDocument` forgotten and still confirm: the
+  partial-fix shape `gql-paths` warns about. A fix
   on the paths the client SDK uses does not cover the
-  generic refetch or write paths.
+  generic refetch, search or write paths added after
+  it.
+
+## DVGA-style classes (2026-12-20 night, `dvga.go`)
+
+DVGA (Damn Vulnerable GraphQL Application, the
+candidate named in `docs/graphql-confirmation-prep.md`)
+groups its exercises roughly as information disclosure
+(introspection left on, verbose "did you mean" field
+suggestions), denial of service by amplification
+(JSON-array batching, alias overloading, directive
+overloading), broken access control / IDOR, and
+injection through search-style arguments. The lab
+models the subset that belongs in a BOLA lab, honestly
+labelled controlled-local:
+
+- **Search resolver** — `searchDocuments(query:)` was
+  added after the partial fix, so partial mode forgets
+  it like `node`/delete/update. In vulnerable and
+  partial mode it is unscoped and treats the argument
+  as a SQL `LIKE` pattern wrapped in `%...%`
+  (`%` = any run, `_` = any single character,
+  case-insensitive over title+body): `"%"` alone
+  enumerates the collection and `"_rivate"` probes
+  single characters — the injection shape. In defended
+  mode it is a literal case-insensitive substring
+  scoped to the caller plus shared documents, so
+  `%`/`_` match nothing literal and shared documents
+  stay searchable. The argument is pre-validated
+  before any field executes: present, a strict string
+  (a numeric variable is a validation error, not a
+  search for `"42"`), non-empty/non-blank (an empty
+  search dumping the collection would manufacture the
+  leak), and at most `MaxSearchQueryLen = 128`
+  bytes; unknown arguments, a missing argument,
+  and search inside `mutation` are refused with
+  nothing executed or counted. Selection filtering
+  still applies (no `body` requested, no marker
+  returned), `@skip` suppresses execution entirely,
+  and unauthenticated search leaks nothing in any mode.
+- **Amplification caps hold in every mode** — lab
+  safety bounds, not part of the vulnerable/defended
+  switch, so one POST cannot carry unbounded resolver
+  work under a per-request rate limit:
+  `MaxAliasesPerOperation = 20` aliased root fields
+  (nested aliases are bounded by the selection-node
+  budget), `MaxDirectivesPerOperation = 50` directives
+  counted syntactically as written (operation plus
+  fragment definitions once each, not their
+  expansion), `MaxBatch = 10` batch elements, and
+  `MaxBatchRootFields = 100` root fields summed across
+  one batch (an element that does not parse
+  contributes zero — it answers its own validation
+  error and executes nothing). At the cap a request
+  executes; over the cap the whole operation or batch
+  is refused before anything runs — an over-cap
+  aliased `deleteDocument` and a batch whose first
+  element would delete both execute nothing. The
+  pre-existing 100-root-fields-per-operation cap
+  still applies alongside these.
+- **Verbose field suggestions** — unknown fields
+  answer `unknown field X; did you mean Y?` in every
+  mode, the clairvoyance-style disclosure DVGA
+  models, for the same reason introspection is on:
+  the lab models an endpoint that left discovery on.
+  The suggestion is the closest known field within
+  edit distance 2 (or a prefix relationship), scanned
+  deterministically, at root, nested-selection and
+  mutation level; far-off names get no suggestion.
+  The echoed name is a GraphQL name token truncated
+  to 64 characters, so it cannot smuggle arbitrary
+  reflected content, and names outside 3–64
+  characters get no suggestion. The whole document
+  is refused, so a typo beside a real
+  `deleteDocument` executes nothing; every other
+  parse failure stays a generic `validation failed`
+  so parser internals never leak, and unauthenticated
+  requests get `UNAUTHENTICATED` before any of this.
+  Ownership judging is unaffected.
+- **Richer introspection** — `__schema { types
+  directives }` (directives with locations) and
+  `__type` for every lab type with field arguments
+  and return types, so discovery tooling that walks
+  args, not just field names, can enumerate
+  `document`/`node`/`nodes`/`searchDocuments`/
+  `deleteDocument`/`updateDocument` and their
+  arguments end to end. Scalars and input objects
+  report `fields: null`, an unknown type reports
+  `__type: null`, and `__type` without a `name` is a
+  validation refusal, not a null type. Still schema
+  shape only, still authenticated and query-only,
+  still no document data — and still on in defended
+  mode: defended means ownership is enforced, not
+  that discovery is hardened.
 
 ## Run
 
@@ -116,6 +234,14 @@ carries per-path and total elapsed ms).
 
 - Loopback scope is hard-coded (`127.0.0.1`/`localhost`);
   a non-loopback base URL is refused before traffic.
+- The amplification caps (20 aliases, 50 directives,
+  10 batch elements, 100 batch root fields) hold in
+  every mode including vulnerable, and an over-cap
+  request executes nothing — the intentionally
+  vulnerable surface stays bounded even in `--serve`
+  mode. They bound resolver work per POST; they are
+  not a rate limit and not evidence about any real
+  server's denial-of-service posture.
 - Canary documents are planted in memory with fresh
   markers per lab instance; raw markers never appear in
   text or JSON output (hashes only).
@@ -136,12 +262,24 @@ carries per-path and total elapsed ms).
 Check ownership inside every resolver that loads an
 object, scoped by the session identity — direct field,
 `node`/`nodes` refetch, aliases, batch elements, nested
-collections and mutations alike. Never authorise against
+collections, search and mutations alike; a resolver
+added after the fix (the lab's `searchDocuments`) needs
+the same check as the ones the fix touched. Scope
+search to the caller (plus genuinely shared objects)
+and treat the query as a literal or a parameterised
+pattern, never as client-supplied `LIKE` syntax.
+Never authorise against
 an identity field the client supplied (`input.ownerId`,
 `account_id`, tenant headers): the session is the only
 identity source. A Relay global ID is base64 over
 `Type:id`; it is an identifier, never an authorisation
-decision.
+decision. Bound amplification server-side (aliases,
+directives, batch elements and total root fields per
+request, refused atomically before execution), and
+decide deliberately about discovery: the lab leaves
+introspection and "did you mean" suggestions on in
+every mode to model an endpoint that did — a real
+endpoint that does not need them should turn both off.
 
 ## Drafting plans from GraphQL recordings
 
@@ -193,10 +331,14 @@ honoured exactly, with failing-first tests
   non-string elements error instead of silently
   shifting positions; connection `endCursor` is set
   and `first` must be an integer.
-- Introspection (`__schema`/`__type`) is served in
+- Introspection (`__schema`/`__type`, now with types,
+  directives, field args and return types — see
+  "DVGA-style classes" above) and verbose
+  "did you mean" field suggestions are served in
   every mode — the lab models an endpoint that left
-  it on, so discovery tooling can be exercised end
-  to end. Schema shape only, no document data.
+  discovery on, so discovery tooling can be exercised
+  end to end. Schema shape only, no document data;
+  unauthenticated requests get neither.
 - `--serve` writes marker/identities files before
   listening (a file failure leaves no live lab), sets
   HTTP read/write/idle timeouts, and writes responses
@@ -249,3 +391,44 @@ cross-fragment duplicate response keys refused;
 strict `Bearer ` scheme; update body size
 pre-validated for mutation atomicity; nested field
 arguments refused.
+
+## DVGA-shaped probe (2026-12-21)
+
+`gql-live --dvga-url <loopback-url> --identities <f>
+--owner <label> --as <label> --allow-writes
+--marker-file <path>` runs the DVGA paste probe
+(`internal/dvgaprobe`) against an operator-run DVGA
+endpoint. The tool never starts DVGA — it has command
+injection by design and must run loopback-only; the
+probe refuses non-loopback hosts, introspects first and
+refuses when the schema lacks the paste fields, plants
+fresh private canary pastes as the owner, and judges
+five paths, each reproduced: `paste(id:)` read,
+`pastes(public:false)` listing, `pastes` default
+listing, `editPaste` write and `deletePaste` delete
+(owner read-back for the destructive legs). CONFIRMED
+requires the canary marker in the attacker's response
+or the owner state change; introspection is recon only.
+Verified against a fake DVGA-shaped server (vulnerable:
+5/5 CONFIRMED reportable; defended: 5/5 NOT_CONFIRMED).
+A real DVGA run still needs the operator to start DVGA
+loopback and supply two provisioned accounts — no
+third-party GraphQL claim is made until then.
+
+### Operator runbook for the real DVGA run
+
+1. Start DVGA bound to loopback only (its own docs;
+   never expose it — command injection by design).
+2. Provision two accounts in DVGA (owner + attacker);
+   put their auth headers in an identities file
+   (gitignored `labs/identities*.yaml`, mode 0600).
+3. Run: `gql-live --dvga-url http://127.0.0.1:<port>/graphql
+   --identities labs/identities.dvga.yaml --owner alice
+   --as bob --allow-writes --marker-file <path> --json`.
+4. Expected vulnerable shape: all five paths CONFIRMED
+   reportable, `cleanup_verified=true`. Anything else
+   is reported as observed — defended paths are
+   NOT_CONFIRMED, never rounded up.
+5. Record the run in `labs/verification/` with date,
+   DVGA version and per-path verdicts before claiming
+   third-party GraphQL proof anywhere.

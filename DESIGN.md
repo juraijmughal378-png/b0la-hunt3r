@@ -3183,3 +3183,33 @@ targets, CLI 189, 202 internal packages, full suite
 203 packages PASS, Python 158 passed. Local only,
 0 contributions, push pending his word (10 merged
 pieces incl. 19 Dec evening extra).
+
+Daily build 2026-12-21 (Week 3 tail; live delete +
+QUERY/action/swap + DVGA probe + speed): research
+first (OWASP WSTG APIT-02 every-method incl. QUERY,
+GraphQL nested resolver inheritance, custom-action
+and nested parent/child shapes, Autorize soft-200
+FPs, DVGA paste shapes; Gemini panel hypotheses
+noted). Live: Juice Shop feedback DELETE CONFIRMED
+twice via verify-write (publicly-readable comments,
+class object_delete not read leak), basket-item
+DELETE confirmed by owner read-back then tool-proven
+REPORTABLE via new markerless mode (composite object
+token + surviving control, second fresh object);
+card DELETE and crAPI video DELETE/PUT defended.
+Built: QUERY safe-read-body gate in leaf
+internal/readbody enforced by replay engine + matrix
+pre-QUERY GET baseline fail-closed; custom-action
+drafting in recorded-method direction bound to the
+concrete canary object; draft-plan --peer parent/child
+swap reads judged marker-only; DVGA-shaped probe
+(gql-live --dvga-url, loopback, fake-server 5/5 both
+ways, real DVGA operator-gated); signals speed
+13.9s -> ~12.0s Collect10k (fast paths, hoisted
+replacers, prefilters, bounded FoldPathSegment
+memo). Three reviewer waves fixed carrier/escaped-key,
+engine-gate, child-swap manufacture, drafted-URL
+carrier and DVGA false-CONFIRMED holes. Gaps:
+third-party GraphQL, real Autorize, first client.
+Local only, 0 contributions, push pending his word
+(merged with 20 Dec evening, 9 pieces).

@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output on 2026-12-16. Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+Generated from the binary usage output; last updated 2026-12-20 (190 commands). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -57,12 +57,12 @@ Usage:
   b0la-hunt3r lab-recipes [--lab <name>]
   b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>
   b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]
-  b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]
+  b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]
   b0la-hunt3r plan-lint <plan.json> [...]
   b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
   b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]
-  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json> [--json-out <file>]
-  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> [--read-method <GET|POST>] [--read-body <json>] --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>]
+  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--marker-file <path>] --plan <plan.json> [--json-out <file>]
+  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <json>] --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>]
   b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>] [--allow-writes] [--out-dir <dir>]
   b0la-hunt3r proof-contract <pack.json>
   b0la-hunt3r calibrate <truth.json> <signals.json>
@@ -192,8 +192,9 @@ Usage:
   b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
   b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]
   b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]
-  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]
-  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>] <verdicts.csv|verdicts.json>
+  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> [--json]
+  b0la-hunt3r delete-live [--mode <mode>|--all] [--json] | --list-modes [--json]
+  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```

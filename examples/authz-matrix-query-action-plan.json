@@ -1,0 +1,37 @@
+{
+  "checks": [
+    {
+      "name": "query-other-note",
+      "kind": "read",
+      "read_method": "QUERY",
+      "read_url": "http://127.0.0.1:8888/api/notes/42",
+      "read_body": "{\"filter\":{\"id\":42},\"fields\":[\"title\",\"body\"]}"
+    },
+    {
+      "name": "read-note-export",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:8888/api/notes/42/export"
+    },
+    {
+      "name": "read-notes-parent-swap",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:8888/users/9/notes/42"
+    },
+    {
+      "name": "read-notes-child-swap",
+      "kind": "read",
+      "read_url": "http://127.0.0.1:8888/users/7/notes/43"
+    },
+    {
+      "name": "post-note-share",
+      "kind": "write",
+      "read_url": "http://127.0.0.1:8888/api/notes/42",
+      "write_method": "POST",
+      "write_url": "http://127.0.0.1:8888/api/notes/42/share",
+      "write_body": "{\"title\":\"b0la-hunt3r-draft\"}",
+      "restore_method": "PUT",
+      "restore_url": "http://127.0.0.1:8888/api/notes/42",
+      "restore_body": "{\"title\":\"{{marker}}\"}"
+    }
+  ]
+}

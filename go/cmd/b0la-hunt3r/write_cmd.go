@@ -313,16 +313,21 @@ func findObjectID(v any, depth int) string {
 // safety refusal, 3 confirmed once but not reportable
 // (no second clean run possible, or cleanup failed).
 func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST>] [--read-body <graphql query json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>] [--post-reads <1-5>] [--settle-ms <0-10000>]"
+	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>] [--post-reads <1-5>] [--settle-ms <0-10000>] | markerless delete: --object-token <composite-json-fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--read-url",
 			"--write-method", "--write-url", "--write-body",
-			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out", "--post-reads", "--settle-ms", "--read-method", "--read-body"},
+			"--restore-method", "--restore-url", "--restore-body", "--out-dir", "--json-out", "--post-reads", "--settle-ms", "--read-method", "--read-body", "--object-token", "--control-token", "--second-write-url", "--second-object-token"},
 		[]string{"--allow-writes"}, usage, stderr)
 	if !ok {
 		return 2
 	}
-	if !fs.require("--identities", "--owner", "--as", "--marker-file", "--read-url", "--write-method", "--write-url") {
+	markerless := fs.values["--object-token"] != "" || fs.values["--control-token"] != ""
+	if markerless {
+		if !fs.require("--identities", "--owner", "--as", "--read-url", "--write-url", "--object-token", "--control-token") {
+			return 2
+		}
+	} else if !fs.require("--identities", "--owner", "--as", "--marker-file", "--read-url", "--write-method", "--write-url") {
 		return 2
 	}
 	if !fs.bools["--allow-writes"] {
@@ -333,6 +338,9 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 	if ownerLabel == asLabel {
 		fmt.Fprintln(stderr, "ERROR: --owner and --as must differ")
 		return 2
+	}
+	if markerless {
+		return cmdVerifyWriteMarkerless(fs, stdout, stderr)
 	}
 	marker, err := canaryfile.Read(fs.values["--marker-file"])
 	if err != nil {
@@ -358,8 +366,8 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 	if readMethod == "" {
 		readMethod = "GET"
 	}
-	if readMethod != "GET" && readMethod != "POST" {
-		fmt.Fprintln(stderr, "ERROR: --read-method must be GET or POST (GraphQL query)")
+	if readMethod != "GET" && readMethod != "POST" && readMethod != "QUERY" {
+		fmt.Fprintln(stderr, "ERROR: --read-method must be GET, POST (GraphQL query) or QUERY")
 		return 2
 	}
 	read := jsonExchange(ownerLabel, readMethod, fs.values["--read-url"], fs.values["--read-body"])
@@ -524,4 +532,83 @@ func parseControlURL(rawURL, marker string) (string, error) {
 		return "", err
 	}
 	return u.Scheme + "://" + u.Host + "/b0la-negative-control?test=" + url.QueryEscape(marker), nil
+}
+
+// cmdVerifyWriteMarkerless is the markerless-delete
+// branch of verify-write (2026-12-21): composite object
+// token + surviving control token in the owner view,
+// DELETE only, second fresh object for reportable.
+func cmdVerifyWriteMarkerless(fs *flagSet, stdout, stderr io.Writer) int {
+	if wm := strings.ToUpper(fs.values["--write-method"]); wm != "" && wm != "DELETE" {
+		fmt.Fprintln(stderr, "ERROR: markerless mode is DELETE only")
+		return 2
+	}
+	for _, flag := range []string{"--marker-file", "--read-body",
+		"--write-body", "--restore-method", "--restore-url",
+		"--restore-body", "--out-dir", "--json-out",
+		"--post-reads", "--settle-ms"} {
+		if fs.values[flag] != "" {
+			fmt.Fprintf(stderr, "ERROR: %s is not supported in markerless mode; refusing to silently ignore it\n", flag)
+			return 2
+		}
+	}
+	if rm := strings.ToUpper(fs.values["--read-method"]); rm != "" && rm != "GET" {
+		fmt.Fprintln(stderr, "ERROR: markerless mode reads the owner view with GET only")
+		return 2
+	}
+	ownerLabel, asLabel := fs.values["--owner"], fs.values["--as"]
+	owner, ok := loadIdentity(fs.values["--identities"], ownerLabel, stderr)
+	if !ok {
+		return 2
+	}
+	as, ok := loadIdentity(fs.values["--identities"], asLabel, stderr)
+	if !ok {
+		return 2
+	}
+	engine := fs.engine(true)
+	start := time.Now()
+	defer func() {
+		fmt.Fprintf(stdout, "  elapsed: %d ms\n", time.Since(start).Milliseconds())
+	}()
+	fmt.Fprintln(stdout, "Markerless delete BOLA verification — composite object token + surviving control in owner view")
+	run := func(writeURL, objectToken string) (stateverify.MarkerlessResult, error) {
+		return stateverify.RunMarkerlessDelete(context.Background(), stateverify.MarkerlessInput{
+			Engine: engine, Owner: *owner, As: *as,
+			Read:         jsonExchange(ownerLabel, "GET", fs.values["--read-url"], ""),
+			WriteURL:     writeURL,
+			ObjectToken:  objectToken,
+			ControlToken: fs.values["--control-token"],
+		})
+	}
+	first, err := run(fs.values["--write-url"], fs.values["--object-token"])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	fmt.Fprintf(stdout, "  run 1: %s %s cleanup_verified=%v — %s\n",
+		first.Decision.Verdict, first.Decision.Class, first.CleanupVerified, first.Decision.Reason)
+	if first.Decision.Verdict != oracle.Confirmed {
+		if first.Decision.Verdict == oracle.Inconclusive {
+			return 3
+		}
+		return 0
+	}
+	if fs.values["--second-write-url"] == "" || fs.values["--second-object-token"] == "" {
+		fmt.Fprintln(stdout, "  CANDIDATE only: confirmed once; supply --second-write-url/--second-object-token with a fresh owned object to reproduce")
+		return 3
+	}
+	second, err := run(fs.values["--second-write-url"], fs.values["--second-object-token"])
+	if err != nil {
+		fmt.Fprintf(stderr, "ERROR: second run refused: %v\n", err)
+		return 3
+	}
+	fmt.Fprintf(stdout, "  run 2: %s %s cleanup_verified=%v — %s\n",
+		second.Decision.Verdict, second.Decision.Class, second.CleanupVerified, second.Decision.Reason)
+	combined := oracle.CombineMarkerless(first.Decision, second.Decision)
+	if combined.Reportable && first.CleanupVerified && second.CleanupVerified {
+		fmt.Fprintf(stdout, "  REPORTABLE: %s (%s) confirmed twice, cleanup verified\n", combined.Verdict, combined.Class)
+		return 1
+	}
+	fmt.Fprintf(stdout, "  NOT REPORTABLE: %s — %s\n", combined.Verdict, combined.Reason)
+	return 3
 }
