@@ -9,11 +9,12 @@
 // or URL the sender chose (XXE) when DTD processing is
 // on. Encodings a receiving stack may unwrap first are
 // read too (UTF-16, two percent-decoding passes, JSON
-// \u escapes, HTML entities), so an encoded XML field
+// escapes, HTML entities), so an encoded XML field
 // is not invisible merely for being encoded; a marker
-// quoted in a comment or CDATA section, or trailing
-// outside the internal subset, resolves nothing and is
-// not inventoried.
+// quoted in a comment, CDATA section, processing
+// instruction or quoted literal, or trailing outside
+// the internal subset, resolves nothing and is not
+// inventoried.
 //
 // Split note (2026-12-10, wave 7): this module
 // previously also carried the unsafe-deserialization
@@ -65,6 +66,7 @@
 package xxe
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"html"
 	"net/url"
@@ -104,10 +106,18 @@ var (
 	// quote may be JSON-escaped (SYSTEM \"…\").
 	// XML whitespace is space/tab/CR/LF only — a form
 	// feed separator is not a declaration a parser reads.
-	// PUBLIC needs both literals; SYSTEM one. The quote
-	// may be JSON-escaped (SYSTEM \"…\").
-	externalEntityRe = regexp.MustCompile(`(?i)<!ENTITY[ \t\r\n]+(?:%[ \t\r\n]*)?\S+[ \t\r\n]+(?:SYSTEM[ \t\r\n]+\\?["'][^"']*\\?["']|PUBLIC[ \t\r\n]+\\?["'][^"']*\\?["'][ \t\r\n]+\\?["'][^"']*\\?["'])`)
-	externalDTDRe    = regexp.MustCompile(`(?i)^[ \t\r\n]+\S+[ \t\r\n]+(?:SYSTEM[ \t\r\n]+\\?["'][^"']*\\?["']|PUBLIC[ \t\r\n]+\\?["'][^"']*\\?["'][ \t\r\n]+\\?["'][^"']*\\?["'])`)
+	// PUBLIC needs both literals; SYSTEM one. Names must
+	// be XML names and a parameter entity needs whitespace
+	// after its %; literals close with the quote that
+	// opened them (the other quote may appear inside);
+	// and the declaration must actually close — an entity
+	// decl with garbage after its literal, or none of the
+	// closing '>', and a DOCTYPE head with garbage after
+	// its external identifier, are declarations no parser
+	// reads. An unparsed entity's NDATA tail and a comment
+	// or PI trailing the external identifier still count.
+	externalEntityRe = regexp.MustCompile(`(?i)^<!ENTITY[ \t\r\n]+(?:%[ \t\r\n]+)?(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+NDATA[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*)?[ \t\r\n]*>`)
+	externalDTDRe    = regexp.MustCompile(`(?i)^[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+(?:<!--(?:[^-]|-[^-])*-->|<\?[^?]*\?>))*[ \t\r\n]*$`)
 )
 
 // Entry is one (method, endpoint template, marker kind)
@@ -252,39 +262,46 @@ func onlyRefused(statuses []int) bool {
 // request body, in a fixed order, each at most once.
 // Encodings a receiving stack may unwrap before the XML
 // parser are read as well as the body as recorded: UTF-16,
-// up to two percent-decoding passes, JSON \u escapes and
+// up to two percent-decoding passes, JSON escapes and
 // HTML entities. The body itself is never retained.
 func detectMarkers(body string) []string {
 	if body == "" {
 		return nil
 	}
 	found := map[string]bool{}
-	seen := map[string]bool{}
+	// Hashes, not copies: a huge body's encoded variants
+	// must not each be retained for the seen-set.
+	seen := map[[32]byte]bool{}
 	var scan func(string, int)
 	scan = func(text string, depth int) {
-		if text == "" || seen[text] || depth > 3 {
+		if text == "" || depth > 3 || len(found) == 2 {
 			return
 		}
-		seen[text] = true
+		key := sha256.Sum256([]byte(text))
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		scanBody(text, found)
 		if decoded, ok := decodeUTF16(text); ok {
 			scan(decoded, depth+1)
 		}
-		if strings.Contains(text, "%") {
-			for _, unescape := range []func(string) (string, error){
-				url.PathUnescape, url.QueryUnescape,
-			} {
-				if decoded, err := unescape(text); err == nil && decoded != text {
+		if strings.ContainsAny(text, "%+") {
+			// Tolerant decoding: an invalid escape in a
+			// sibling field must not blind the pass (url
+			// unescaping fails the whole string on %zz).
+			for _, plusAsSpace := range []bool{false, true} {
+				if decoded := tolerantUnescape(text, plusAsSpace); decoded != text {
 					scan(decoded, depth+1)
 				}
 			}
 		}
-		if strings.Contains(text, `\u`) {
-			if decoded := decodeJSONUnicode(text); decoded != text {
+		if hasJSONEscape(text) {
+			if decoded := decodeJSONEscapes(text); decoded != text {
 				scan(decoded, depth+1)
 			}
 		}
-		if strings.Contains(text, "&lt;") || strings.Contains(text, "&#") {
+		if strings.Contains(text, "&") && hasHTMLEntity(text) {
 			if decoded := html.UnescapeString(text); decoded != text {
 				scan(decoded, depth+1)
 			}
@@ -343,7 +360,7 @@ func scanBody(body string, found map[string]bool) {
 			if externalDTDRe.MatchString(head) {
 				found[MarkerXMLExternalDTD] = true
 			}
-			if subset != "" && externalEntityRe.MatchString(stripXMLComments(subset)) {
+			if subset != "" && hasExternalEntity(subset) {
 				found[MarkerXMLExternalEntity] = true
 			}
 			i = next
@@ -456,23 +473,103 @@ func parseDoctype(body string, i int) (head, subset string, next int) {
 	return head, subset, len(body)
 }
 
-func stripXMLComments(s string) string {
-	// Single pass with a builder: repeated concatenation
-	// was quadratic on comment-stuffed subsets (wave 51).
-	var b strings.Builder
-	for {
-		start := strings.Index(s, "<!--")
-		if start < 0 {
-			b.WriteString(s)
-			return b.String()
+// hasExternalEntity reports whether the internal subset
+// carries an external entity declaration a parser reads:
+// a <!ENTITY … SYSTEM/PUBLIC …> at declaration level, not
+// one quoted inside a comment, processing instruction,
+// CDATA section or a quoted literal (an internal entity's
+// value, an attribute default), and not one split by a
+// comment, which is not a declaration a parser reads.
+func hasExternalEntity(subset string) bool {
+	lower := asciiLower(subset)
+	for i := 0; i < len(subset); {
+		switch {
+		case strings.HasPrefix(subset[i:], "<!--"):
+			end := strings.Index(subset[i+4:], "-->")
+			if end < 0 {
+				return false
+			}
+			i += 4 + end + 3
+		case strings.HasPrefix(lower[i:], "<![cdata["):
+			end := strings.Index(subset[i:], "]]>")
+			if end < 0 {
+				return false
+			}
+			i += end + 3
+		case strings.HasPrefix(subset[i:], "<?"):
+			end := strings.Index(subset[i+2:], "?>")
+			if end < 0 {
+				return false
+			}
+			i += 2 + end + 2
+		case subset[i] == '"' || subset[i] == '\'':
+			end := strings.IndexByte(subset[i+1:], subset[i])
+			if end < 0 {
+				return false
+			}
+			i += end + 2
+		case strings.HasPrefix(lower[i:], "<!entity") &&
+			i+8 < len(subset) && isXMLSpace(subset[i+8]):
+			if externalEntityRe.MatchString(subset[i:]) {
+				return true
+			}
+			i += 8
+		default:
+			i++
 		}
-		b.WriteString(s[:start])
-		end := strings.Index(s[start+4:], "-->")
-		if end < 0 {
-			return b.String()
-		}
-		s = s[start+4+end+3:]
 	}
+	return false
+}
+
+// tolerantUnescape percent-decodes one pass, leaving
+// invalid escapes literal instead of failing the body.
+func tolerantUnescape(body string, plusAsSpace bool) string {
+	var out strings.Builder
+	out.Grow(len(body))
+	for i := 0; i < len(body); i++ {
+		switch {
+		case body[i] == '%' && i+2 < len(body) && isHex(body[i+1]) && isHex(body[i+2]):
+			out.WriteByte(hexValue(body[i+1])<<4 | hexValue(body[i+2]))
+			i += 2
+		case body[i] == '+' && plusAsSpace:
+			out.WriteByte(' ')
+		default:
+			out.WriteByte(body[i])
+		}
+	}
+	return out.String()
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func hexValue(c byte) byte {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0'
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10
+	default:
+		return c - 'A' + 10
+	}
+}
+
+// hasHTMLEntity reports whether the text carries an HTML
+// entity spelling that could hide markup, its quotes or
+// its whitespace (&lt;, &quot;, &Tab;, &NewLine;, &#…;,
+// uppercase forms included).
+func hasHTMLEntity(text string) bool {
+	lower := asciiLower(text)
+	for _, entity := range []string{
+		"&lt;", "&gt;", "&quot;", "&apos;", "&amp;", "&#",
+		"&tab;", "&newline;",
+	} {
+		if strings.Contains(lower, entity) {
+			return true
+		}
+	}
+	return false
 }
 
 // asciiLower lower-cases ASCII only, preserving byte
@@ -548,27 +645,73 @@ func decodeUTF16(s string) (string, bool) {
 	return b.String(), true
 }
 
-// decodeJSONUnicode decodes \uXXXX escapes (with
-// surrogate pairs) so a JSON-carried XML document spelled
-// with escapes reads as the XML it carries.
-func decodeJSONUnicode(s string) string {
+// hasJSONEscape reports whether the text carries a JSON
+// string escape a JSON decoder would unwrap: \uXXXX or
+// one of the simple escapes (\/ hides the slashes of a
+// base64 or YAML marker, \t/\n the whitespace of an XML
+// declaration, \" its quotes).
+func hasJSONEscape(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == '\\' && strings.IndexByte(`"\/bfnrtu`, s[i+1]) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeJSONEscapes decodes JSON string escapes in one
+// pass — \uXXXX with surrogate pairs and the simple
+// escapes — so a JSON-carried marker spelled with them
+// reads as the marker it carries. An invalid escape is
+// left literal instead of failing the whole body.
+func decodeJSONEscapes(s string) string {
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+5 < len(s) && s[i+1] == 'u' {
-			if r, ok := hex4(s[i+2 : i+6]); ok {
-				i += 5
-				if r >= 0xd800 && r <= 0xdbff && i+6 < len(s) &&
-					s[i+1] == '\\' && s[i+2] == 'u' {
-					if lo, ok := hex4(s[i+3 : i+7]); ok && lo >= 0xdc00 && lo <= 0xdfff {
-						r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
-						i += 6
-					}
-				}
-				b.WriteRune(rune(r))
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch s[i+1] {
+		case '"', '\\', '/':
+			b.WriteByte(s[i+1])
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case 'u':
+			r, ok := 0, false
+			if i+5 < len(s) {
+				r, ok = hex4(s[i+2 : i+6])
+			}
+			if !ok {
+				b.WriteByte(s[i])
 				continue
 			}
+			i += 5
+			if r >= 0xd800 && r <= 0xdbff && i+6 < len(s) &&
+				s[i+1] == '\\' && s[i+2] == 'u' {
+				if lo, ok := hex4(s[i+3 : i+7]); ok && lo >= 0xdc00 && lo <= 0xdfff {
+					r = 0x10000 + (r-0xd800)<<10 + (lo - 0xdc00)
+					i += 6
+				}
+			}
+			b.WriteRune(rune(r))
+		default:
+			b.WriteByte(s[i])
 		}
-		b.WriteByte(s[i])
 	}
 	return b.String()
 }

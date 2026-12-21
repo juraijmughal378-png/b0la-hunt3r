@@ -742,7 +742,8 @@ func TestHardeningConcurrentAnalyze(t *testing.T) {
 // data, negative counts, and raw identity labels.
 func TestHardeningDetailEdges(t *testing.T) {
 	zero := Entry{}.Detail()
-	wantZero := " (): 0 hit(s), 0 served to , 0 refused, 0 distinct object(s), " +
+	// Wave 33: empty lists render "none", never a blank.
+	wantZero := " (none): 0 hit(s), 0 served to none, 0 refused, 0 distinct object(s), " +
 		"0 crossed identities — a shared workspace looks identical, so ownership decides"
 	if zero != wantZero {
 		t.Fatalf("zero Detail = %q, want %q", zero, wantZero)
@@ -776,12 +777,12 @@ func TestHardeningDetailEdges(t *testing.T) {
 		!strings.Contains(entry.Detail(), "served to alice forged line") {
 		t.Fatalf("newline label Detail = %q, want collapsed onto one line", entry.Detail())
 	}
-	// Refused-only Detail still renders the empty served-to
-	// list rather than omitting it.
+	// Refused-only Detail renders the empty served-to list
+	// as "none" (wave 33) rather than a blank.
 	entry = hardeningOnly(t, Analyze([]models.Exchange{
 		ex("bob", "POST", "http://lab/invoices/55/refund", 403),
 	}))
-	if !strings.Contains(entry.Detail(), "0 served to , 1 refused") {
+	if !strings.Contains(entry.Detail(), "0 served to none, 1 refused") {
 		t.Fatalf("refused-only Detail = %q", entry.Detail())
 	}
 }

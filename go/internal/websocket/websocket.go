@@ -62,6 +62,7 @@
 package websocket
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"net/url"
@@ -72,6 +73,11 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // Verdicts, in reporting (severity) order.
 const (
@@ -127,12 +133,18 @@ var sensitiveParams = map[string]bool{
 	"secret": true, "password": true, "passwd": true,
 	"credential": true, "credentials": true,
 	"xapikey": true, "bearertoken": true, "ticket": true,
-	"sig": true, "signature": true,
+	"sig": true, "signature": true, "xsignature": true,
+	"xauthtoken": true, "jwttoken": true, "secretkey": true,
+	"privatetoken": true, "personalaccesstoken": true,
+	"apitoken": true, "sessionkey": true, "csrftoken": true,
+	"pwd": true,
 }
 
 func normaliseParam(name string) string {
 	// access_token, accessToken, "access token",
-	// token[] and auth[token] all land on one name.
+	// token[] and auth[token] all land on one name;
+	// fullwidth/homoglyph spellings fold first.
+	name = foldLookalikes(name)
 	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
 			return r
@@ -162,6 +174,13 @@ type Entry struct {
 // value-free: parameter names and identity labels only,
 // never a credential value.
 func (e Entry) Detail() string {
+	// A hand-built entry gets the same treatment Analyze
+	// gives a recorded one: no control/format characters
+	// and no secret-shaped token reaches the sentence.
+	e.Endpoint = scrubDetailText(e.Endpoint)
+	e.Identities = scrubDetailList(e.Identities)
+	e.ServedTo = scrubDetailList(e.ServedTo)
+	e.TokenParams = scrubDetailList(e.TokenParams)
 	switch e.Verdict {
 	case VerdictPlaintextWS:
 		detail := fmt.Sprintf("%s: plaintext ws:// to a non-loopback host (%d hit(s), identities %s) — the channel and anything in it are readable on path; serve it over wss://",
@@ -239,6 +258,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		if strings.EqualFold(parsed.Scheme, "ws") && !isLoopbackHost(parsed.Hostname()) {
 			agg.plaintext = true
+		}
+		// Credentials in the authority (user:pass@host, or
+		// a bare token as the username) ride in the URL
+		// exactly like a ?token= parameter; the template
+		// strips them, so record the shape, never a value.
+		if parsed.User != nil && parsed.User.String() != "" {
+			agg.tokenParams["userinfo"] = true
+		}
+		// Matrix parameters (;token=…) ride in the path
+		// and are read by some frameworks exactly like
+		// query parameters; the template strips them, so
+		// judge the names here or they vanish silently.
+		for _, seg := range strings.Split(parsed.Path, "/") {
+			_, matrix, ok := strings.Cut(seg, ";")
+			if !ok {
+				continue
+			}
+			for _, pair := range strings.FieldsFunc(matrix, func(r rune) bool {
+				return r == ';' || r == '&'
+			}) {
+				name, value, _ := strings.Cut(pair, "=")
+				if sensitiveParams[normaliseParam(name)] &&
+					strings.TrimSpace(value) != "" {
+					agg.tokenParams[normaliseParam(name)] = true
+				}
+			}
 		}
 		query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
 		// ParseQuery returns parseable pairs even when
@@ -325,7 +370,7 @@ func onlyRefused(statuses []int) bool {
 // other schemes, relative or malformed URLs, ordinary
 // REST traffic — is ignored.
 func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
-	parsed, err := url.Parse(decodePercentHost(ex.URL))
+	parsed, err := url.Parse(decodePercentHost(cleanRawURL(ex.URL)))
 	if err != nil || parsed.Host == "" {
 		return nil, false
 	}
@@ -337,8 +382,17 @@ func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
 			hasHeaderTrimmed(ex.RequestHeaders, "sec-websocket-version") {
 			return parsed, true
 		}
-		if strings.EqualFold(parsed.Query().Get("transport"), "websocket") {
-			return parsed, true
+		for name, values := range parsed.Query() {
+			if normaliseParam(name) != "transport" {
+				continue
+			}
+			for _, value := range values {
+				for _, part := range strings.Split(value, ",") {
+					if strings.EqualFold(strings.TrimSpace(part), "websocket") {
+						return parsed, true
+					}
+				}
+			}
 		}
 		if strings.EqualFold(strings.TrimSpace(ex.Method), "GET") && pathSuggestsSocket(parsed.Path) {
 			return parsed, true
@@ -352,6 +406,7 @@ func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
 // segment (the client script under the mount) does not
 // count.
 func pathSuggestsSocket(path string) bool {
+	path = strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(path)
 	segments := strings.Split(path, "/")
 	last := ""
 	for _, seg := range segments {
@@ -359,6 +414,10 @@ func pathSuggestsSocket(path string) bool {
 			last = strings.ToLower(seg)
 		}
 	}
+	if i := strings.Index(last, ";"); i >= 0 {
+		last = last[:i]
+	}
+	last = strings.TrimSuffix(last, ".")
 	if dot := strings.LastIndex(last, "."); dot >= 0 && assetExtensions[last[dot:]] {
 		return false
 	}
@@ -370,8 +429,12 @@ func pathSuggestsSocket(path string) bool {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
-		if socketSegments[seg] {
-			return true
+		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '/' || r == '\\' || r == '\uFF0F'
+		}) {
+			if socketSegments[foldLookalikes(strings.ToLower(part))] {
+				return true
+			}
 		}
 	}
 	return false
@@ -385,7 +448,8 @@ func pathSuggestsSocket(path string) bool {
 // of one endpoint group together.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	flatPath := strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(parsed.Path)
+	for _, seg := range strings.Split(flatPath, "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -401,8 +465,10 @@ func endpointTemplate(parsed *url.URL) string {
 		if seg == "" {
 			continue
 		}
-		seg = strings.ToLower(seg)
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+		seg = foldLookalikes(strings.ToLower(seg))
+		if len([]rune(seg)) > 128 {
+			segments = append(segments, "{redacted}")
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
@@ -422,7 +488,9 @@ func endpointTemplate(parsed *url.URL) string {
 // scheme's default port (only that scheme's), including
 // bracketed IPv6 spellings.
 func normaliseHost(scheme, host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	host = strings.NewReplacer("\u3002", ".", "\uFF61", ".").Replace(host)
+	host = strings.TrimRight(host, ".")
 	defaultPort := ""
 	switch scheme {
 	case "ws":
@@ -430,15 +498,59 @@ func normaliseHost(scheme, host string) string {
 	case "wss":
 		defaultPort = "443"
 	}
-	if defaultPort != "" {
-		if strings.HasSuffix(host, "]:"+defaultPort) {
-			host = host[:len(host)-len(defaultPort)-1]
-		} else if i := strings.LastIndex(host, ":"); i >= 0 &&
-			!strings.Contains(host[i:], "]") && host[i+1:] == defaultPort {
+	// Bracketed IPv6: canonical compressed form, zone
+	// dropped (a zone is interface text, never printed —
+	// it can carry a credential-shaped label), so expanded
+	// and compressed spellings group together.
+	if strings.HasPrefix(host, "[") {
+		if close := strings.Index(host, "]"); close >= 0 {
+			inside, rest := host[1:close], host[close+1:]
+			if i := strings.Index(inside, "%"); i >= 0 {
+				inside = inside[:i]
+			}
+			if ip := net.ParseIP(inside); ip != nil {
+				host = "[" + ip.String() + "]"
+			} else {
+				host = "[{redacted}]"
+			}
+			if strings.HasPrefix(rest, ":") {
+				if n, err := strconv.Atoi(rest[1:]); err == nil && n >= 0 && n <= 65535 &&
+					strconv.Itoa(n) != defaultPort {
+					host += ":" + strconv.Itoa(n)
+				}
+			}
+			return host
+		}
+	}
+	// Canonicalise the port numerically: :0443 is :443
+	// and groups with the portless spelling. An invalid
+	// or unbounded port is dropped, never printed.
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		if n, err := strconv.Atoi(host[i+1:]); err == nil && n >= 0 && n <= 65535 {
+			if strconv.Itoa(n) == defaultPort {
+				host = host[:i]
+			} else {
+				host = host[:i+1] + strconv.Itoa(n)
+			}
+		} else {
 			host = host[:i]
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	// A credential-shaped or unbounded host label is
+	// never printed (a token used as a subdomain is a
+	// recorded secret, not route structure).
+	name, port, hasPort := strings.Cut(host, ":")
+	labels := strings.Split(name, ".")
+	for i, label := range labels {
+		if len(label) > 63 || containsSecretShape(label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	host = strings.Join(labels, ".")
+	if hasPort {
+		host += ":" + port
+	}
+	return host
 }
 
 func shortIDSegment(seg string) bool {
@@ -466,12 +578,18 @@ func shortIDSegment(seg string) bool {
 // to loopback is not loopback here — offline, the name is
 // all the recording proves.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.NewReplacer("\u3002", ".", "\uFF61", ".").Replace(host)
+	host = strings.TrimRight(strings.ToLower(host), ".")
+	if i := strings.Index(host, "%"); i >= 0 {
+		host = host[:i] // IPv6 zone names the interface, not the host
+	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
+		// 0.0.0.0 / [::] as a connect target reaches the
+		// local stack, not a host on path.
+		return ip.IsLoopback() || ip.IsUnspecified()
 	}
 	return isAtonLoopback(host)
 }
@@ -511,7 +629,7 @@ func isAtonLoopback(host string) bool {
 	parts := strings.Split(host, ".")
 	if len(parts) == 1 {
 		n, ok := parsePart(parts[0])
-		return ok && n>>24 == 127
+		return ok && (n>>24 == 127 || n == 0)
 	}
 	if len(parts) > 4 {
 		return false
@@ -522,36 +640,187 @@ func isAtonLoopback(host string) bool {
 		}
 	}
 	first, _ := parsePart(parts[0])
-	return first == 127
+	if first == 127 {
+		return true
+	}
+	for _, part := range parts { // 0.0 / 0.0.0.0 spellings: unspecified
+		if n, _ := parsePart(part); n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func hasHeaderTrimmed(headers []models.HeaderRecord, name string) bool {
 	for _, h := range headers {
-		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), name) {
+		canon := strings.ReplaceAll(foldLookalikes(strings.TrimSpace(h.Name)), "_", "-")
+		if h.Present && strings.EqualFold(canon, name) {
 			return true
 		}
 	}
 	return false
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters drop, first field wins, so a
-// padded spelling aggregates with the clean one and can
-// never inject a detail line.
+// normalizeLabel is the one spelling an identity is
+// grouped and shown under: first field, lowercased, free
+// of control/format/bidi padding, so "Alice", " alice "
+// and a bidi-padded spelling are one identity and can
+// never inject a detail line. A secret/email-shaped or
+// unbounded label is never printed; the hash suffix
+// keeps distinct labels distinct records.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if isFormatRune(r) {
 			return -1
 		}
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, foldLookalikes(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	id := strings.ToLower(fields[0])
+	if containsSecretShape(id) || len([]rune(id)) > 64 {
+		sum := sha256.Sum256([]byte(id))
+		return fmt.Sprintf("{redacted}~%x", sum[:4])
+	}
+	return id
+}
+
+func isFormatRune(r rune) bool {
+	switch {
+	case r == '\u00ad' || r == '\u061c' || r == '\u180e' || r == '\ufeff':
+		return true
+	case r >= '\u200b' && r <= '\u200f':
+		return true
+	case r >= '\u202a' && r <= '\u202e':
+		return true
+	case r >= '\u2060' && r <= '\u2064':
+		return true
+	case r >= '\u2066' && r <= '\u206f':
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f':
+		return true
+	}
+	return false
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+}
+
+// foldLookalikes folds fullwidth and homoglyph spellings
+// to the plain form and drops format/bidi characters.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		if r == '\u3000' {
+			return ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var sensitiveValueRe = regexp.MustCompile(`[A-Za-z0-9_\-\.\[\]]+=[^&\s;#]*`)
+
+var secretPrefixes = []string{
+	"sk-live-", "sk_live_", "sk-", "ghp_", "gho_", "github_pat_",
+	"akia", "asia", "aiza", "xoxb-", "xoxp-", "glpat-",
+}
+
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '_' || r == '@' || r == '.')
+	}) {
+		if strings.Contains(field, "@") || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubDetailText folds controls/format characters and
+// redacts secret-shaped whitespace-delimited tokens.
+func scrubDetailText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+	fields := strings.Fields(s)
+	for i, field := range fields {
+		if containsSecretShape(field) {
+			fields[i] = "{redacted}"
+			continue
+		}
+		// A plain credential value glued to a sensitive
+		// name (?token=<plain>, ;auth=<plain>) has no
+		// provider prefix to catch; redact by name.
+		fields[i] = sensitiveValueRe.ReplaceAllStringFunc(field, func(pair string) string {
+			name, _, _ := strings.Cut(pair, "=")
+			if sensitiveParams[normaliseParam(name)] {
+				return name + "={redacted}"
+			}
+			return pair
+		})
+	}
+	return strings.Join(fields, " ")
+}
+
+func scrubDetailList(list []string) []string {
+	out := make([]string, len(list))
+	for i, item := range list {
+		out[i] = scrubDetailText(item)
+		if len([]rune(out[i])) > 64 {
+			out[i] = "{redacted}"
+		}
+	}
+	return out
+}
+
+// cleanRawURL applies browser URL cleanup for special
+// schemes: tab/LF/CR vanish anywhere, leading C0/space
+// is stripped, and backslashes are slashes — so
+// wss:\\host\ws and a tab-split path judge like the
+// URL the client actually connected to.
+func cleanRawURL(raw string) string {
+	raw = wsStripReplacer.Replace(raw)
+	raw = strings.TrimLeftFunc(raw, func(r rune) bool { return r <= 0x20 })
+	raw = foldLookalikes(raw)
+	if i := strings.Index(raw, ":"); i > 0 {
+		switch strings.ToLower(raw[:i]) {
+		case "ws", "wss", "http", "https":
+			raw = strings.ReplaceAll(raw, "\\", "/")
+		}
+	}
+	return raw
 }
 
 // decodePercentHost percent-decodes plain host
@@ -574,21 +843,21 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decoded.WriteByte(hostport[j]) // bytes, not runes: UTF-8 hosts survive
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
 }

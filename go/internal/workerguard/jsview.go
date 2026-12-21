@@ -75,6 +75,12 @@ func codeViewSpans(body string) (string, []litSpan) {
 			continue
 		}
 		switch {
+		case i == 0 && c == '#' && i+1 < len(body) && body[i+1] == '!':
+			// Hashbang: comment to end of line.
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
 		case c == '/' && i+1 < len(body) && body[i+1] == '/':
 			for i < len(body) && body[i] != '\n' {
 				i++
@@ -89,23 +95,19 @@ func codeViewSpans(body string) (string, []litSpan) {
 			}
 			b.WriteByte(' ')
 		case c == '<' && strings.HasPrefix(body[i:], "<!--"):
-			rest := body[i+4:]
-			switch {
-			case strings.HasPrefix(rest, ">"):
-				i += 5
-			case strings.HasPrefix(rest, "->"):
-				i += 6
-			default:
-				end := strings.Index(rest, "-->")
-				if alt := strings.Index(rest, "--!>"); alt >= 0 &&
-					(end < 0 || alt < end) {
-					end = alt
-				}
-				if end < 0 {
-					i = len(body)
-				} else {
-					i += 4 + end + 3
-				}
+			// Annex B HTML-like comment in JS: to end
+			// of line only. The classic script-hiding
+			// shape <!-- \n code \n //--> runs code.
+			for i < len(body) && body[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '-' && strings.HasPrefix(body[i:], "-->") &&
+			atLineStart(body, i):
+			// Annex B HTML-like close comment, only at
+			// the start of a line (else it is -- >).
+			for i < len(body) && body[i] != '\n' {
+				i++
 			}
 			b.WriteByte(' ')
 		case c == '\'' || c == '"':
@@ -194,6 +196,15 @@ func codeViewSpans(body string) (string, []litSpan) {
 		spans = append(spans, litSpan{top.spanStart, b.Len()})
 	}
 	return b.String(), spans
+}
+
+// atLineStart reports whether pos is at the start of a
+// line, allowing leading spaces/tabs.
+func atLineStart(s string, pos int) bool {
+	for pos > 0 && (s[pos-1] == ' ' || s[pos-1] == '\t') {
+		pos--
+	}
+	return pos == 0 || s[pos-1] == '\n' || s[pos-1] == '\r'
 }
 
 // inSpans reports whether pos lies inside a literal span.
@@ -572,19 +583,24 @@ func canonicalHostPort(u *url.URL) string {
 	return host + ":" + strconv.Itoa(n)
 }
 
-// cleanURLRef applies browser URL cleanup to a literal
-// reference: leading/trailing C0 controls and spaces strip,
+// cleanURLBasic applies the context-free browser URL
+// cleanup: leading/trailing C0 controls and spaces strip,
 // tab/LF/CR are removed anywhere, and backslashes are
 // slashes for the special schemes these guards judge.
-func cleanURLRef(ref string) string {
+func cleanURLBasic(ref string) string {
 	ref = strings.Trim(ref, " \x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 		"\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19"+
 		"\x1a\x1b\x1c\x1d\x1e\x1f")
-	ref = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(ref)
-	ref = strings.ReplaceAll(ref, "\\", "/")
-	// WHATWG special-scheme parsing ignores any number of
-	// slashes before the authority: https:/host, https:///host
-	// and ////host all name host as the authority.
+	ref = wsStripReplacer.Replace(ref)
+	return strings.ReplaceAll(ref, "\\", "/")
+}
+
+// cleanURLRef cleans a literal reference parsed with no
+// base (a new URL base argument): WHATWG special-scheme
+// parsing then ignores any number of slashes before the
+// authority, and https:host names host as the authority.
+func cleanURLRef(ref string) string {
+	ref = cleanURLBasic(ref)
 	lower := strings.ToLower(ref)
 	for _, scheme := range []string{"https:", "http:"} {
 		if strings.HasPrefix(lower, scheme) {
@@ -593,13 +609,39 @@ func cleanURLRef(ref string) string {
 				return scheme + "//" + strings.TrimLeft(rest, "/")
 			}
 			if rest != "" && rest[0] != '?' && rest[0] != '#' {
-				// https:cdn.example.test/w.js also
-				// names cdn.example.test as the
-				// authority in a browser.
 				return scheme + "//" + rest
 			}
 			return ref
 		}
+	}
+	if strings.HasPrefix(ref, "//") {
+		return "//" + strings.TrimLeft(ref, "/")
+	}
+	return ref
+}
+
+// cleanURLRefAgainst cleans a literal reference resolved
+// against a base with the given scheme. A same-scheme
+// reference without a double slash is a relative path on
+// the base origin — https:cdn.other.test/w.js and
+// https:/cdn.other.test/w.js on an https page name no
+// authority at all — while a cross-scheme http:host or
+// http:/host does name that host.
+func cleanURLRefAgainst(ref, baseScheme string) string {
+	ref = cleanURLBasic(ref)
+	lower := strings.ToLower(ref)
+	for _, scheme := range []string{"https:", "http:"} {
+		if !strings.HasPrefix(lower, scheme) {
+			continue
+		}
+		if strings.TrimSuffix(scheme, ":") != strings.ToLower(baseScheme) {
+			return cleanURLRef(ref)
+		}
+		rest := ref[len(scheme):]
+		if strings.HasPrefix(rest, "//") {
+			return scheme + "//" + strings.TrimLeft(rest, "/")
+		}
+		return rest
 	}
 	if strings.HasPrefix(ref, "//") {
 		return "//" + strings.TrimLeft(ref, "/")

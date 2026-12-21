@@ -58,6 +58,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
@@ -114,6 +119,22 @@ func isIDSegment(seg string) bool {
 // non-hex opaque IDs stay case-sensitive: a base62 ID that
 // happens to use only hex characters must not merge with a
 // differently-cased distinct ID.
+// isIDName reports whether a name=value name declares
+// an object identifier: id, uuid, guid, or a compound
+// ending in _id / -id / Id (order_id, userId). A plain
+// word merely ending in the letters "id" (valid) is not.
+func isIDName(name string) bool {
+	switch strings.ToLower(name) {
+	case "id", "uuid", "guid":
+		return true
+	}
+	return strings.HasSuffix(name, "_id") ||
+		strings.HasSuffix(name, "-id") ||
+		strings.HasSuffix(name, "Id") ||
+		strings.HasSuffix(name, "_uuid") ||
+		strings.HasSuffix(name, "-uuid")
+}
+
 func canonicalObjectKey(seg string) string {
 	if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 		return strings.ToLower(seg)
@@ -237,14 +258,134 @@ func normalizeIdentity(label string) string {
 		}
 		return r
 	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	return decomposeLatin(strings.Join(strings.Fields(label), " "))
 }
 
-// normalizeMethod trims recording padding around a method;
+// decomposeLatin renders precomposed Latin letters as
+// base+combining-mark, so the composed and decomposed
+// spellings of one identity label ("caf\u00e9" vs
+// "cafe\u0301") group as the one identity they render
+// as; counting them as two fabricates a second identity.
+// Latin-1 and the common Latin Extended-A letters only:
+// other scripts keep their recorded spelling.
+func decomposeLatin(s string) string {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if base, mark, ok := latinDecomp(r); ok {
+			b.WriteRune(base)
+			b.WriteRune(mark)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func latinDecomp(r rune) (base, mark rune, ok bool) {
+	// Latin-1 vowel rows: grave, acute, circumflex,
+	// tilde, diaeresis, ring in code-point order, with
+	// the rows that skip a mark handled by their lists.
+	rows := []struct {
+		start rune
+		base  rune
+		marks []rune
+	}{
+		{0xc0, 'A', []rune{0x300, 0x301, 0x302, 0x303, 0x308, 0x30a}},
+		{0xc8, 'E', []rune{0x300, 0x301, 0x302, 0x308}},
+		{0xcc, 'I', []rune{0x300, 0x301, 0x302, 0x308}},
+		{0xd2, 'O', []rune{0x300, 0x301, 0x302, 0x303, 0x308}},
+		{0xd9, 'U', []rune{0x300, 0x301, 0x302, 0x308}},
+	}
+	for _, row := range rows {
+		for _, start := range []rune{row.start, row.start + 0x20} {
+			if r >= start && r < start+rune(len(row.marks)) {
+				base = row.base
+				if start != row.start {
+					base += 'a' - 'A'
+				}
+				return base, row.marks[r-start], true
+			}
+		}
+	}
+	switch r {
+	case 0xc7:
+		return 'C', 0x327, true
+	case 0xe7:
+		return 'c', 0x327, true
+	case 0xd1:
+		return 'N', 0x303, true
+	case 0xf1:
+		return 'n', 0x303, true
+	case 0xdd:
+		return 'Y', 0x301, true
+	case 0xfd:
+		return 'y', 0x301, true
+	case 0xff, 0x178:
+		if r == 0xff {
+			return 'y', 0x308, true
+		}
+		return 'Y', 0x308, true
+	case 0xd8:
+		return 'O', 0x338, true
+	case 0xf8:
+		return 'o', 0x338, true
+	}
+	// Latin Extended-A pairs (upper, lower) in order.
+	pairs := []struct {
+		start rune
+		base  rune
+		mark  rune
+	}{
+		{0x100, 'A', 0x304}, {0x102, 'A', 0x306}, {0x104, 'A', 0x328},
+		{0x106, 'C', 0x301}, {0x108, 'C', 0x302}, {0x10a, 'C', 0x307},
+		{0x10c, 'C', 0x30c}, {0x10e, 'D', 0x30c}, {0x112, 'E', 0x304},
+		{0x114, 'E', 0x306}, {0x116, 'E', 0x307}, {0x118, 'E', 0x328},
+		{0x11a, 'E', 0x30c}, {0x11c, 'G', 0x302}, {0x11e, 'G', 0x306},
+		{0x120, 'G', 0x307}, {0x122, 'G', 0x327}, {0x124, 'H', 0x302},
+		{0x128, 'I', 0x303}, {0x12a, 'I', 0x304}, {0x12c, 'I', 0x306},
+		{0x12e, 'I', 0x328}, {0x134, 'J', 0x302}, {0x136, 'K', 0x327},
+		{0x139, 'L', 0x301}, {0x13b, 'L', 0x327}, {0x13d, 'L', 0x30c},
+		{0x143, 'N', 0x301}, {0x145, 'N', 0x327}, {0x147, 'N', 0x30c},
+		{0x14c, 'O', 0x304}, {0x14e, 'O', 0x306}, {0x150, 'O', 0x30b},
+		{0x154, 'R', 0x301}, {0x156, 'R', 0x327}, {0x158, 'R', 0x30c},
+		{0x15a, 'S', 0x301}, {0x15c, 'S', 0x302}, {0x15e, 'S', 0x327},
+		{0x160, 'S', 0x30c}, {0x162, 'T', 0x327}, {0x164, 'T', 0x30c},
+		{0x168, 'U', 0x303}, {0x16a, 'U', 0x304}, {0x16c, 'U', 0x306},
+		{0x16e, 'U', 0x30a}, {0x170, 'U', 0x30b}, {0x172, 'U', 0x328},
+		{0x174, 'W', 0x302}, {0x176, 'Y', 0x302}, {0x179, 'Z', 0x301},
+		{0x17b, 'Z', 0x307}, {0x17d, 'Z', 0x30c},
+	}
+	for _, p := range pairs {
+		if r == p.start {
+			return p.base, p.mark, true
+		}
+		if r == p.start+1 {
+			return p.base + 'a' - 'A', p.mark, true
+		}
+	}
+	if r == 0x130 { // dotted capital I has no lower pair here
+		return 'I', 0x307, true
+	}
+	return 0, 0, false
+}
+
+// normalizeMethod trims recording padding around a method
+// and folds lookalike spellings (fullwidth ＰＯＳＴ, a
+// Cyrillic letter) to the ASCII verb they render as;
 // internal junk ("PO ST", "POST\nFAKE") still fails the
 // state-changing lookup.
 func normalizeMethod(method string) string {
-	return strings.ToUpper(strings.TrimSpace(method))
+	return strings.ToUpper(strings.TrimSpace(foldLookalikes(method)))
 }
 
 // canonicalHost renders the grouping host: lower-cased,
@@ -253,7 +394,18 @@ func normalizeMethod(method string) string {
 // host groups separately rather than merging with a known
 // one and fabricating a cross).
 func canonicalHost(parsed *url.URL) (display, key string) {
-	hostname := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	hostname := strings.ToLower(parsed.Hostname())
+	if !strings.Contains(hostname, ":") {
+		// Empty labels (trailing dots, doubled dots) are
+		// spelling, not a second host/object space.
+		labels := []string{}
+		for _, label := range strings.Split(hostname, ".") {
+			if label != "" {
+				labels = append(labels, label)
+			}
+		}
+		hostname = strings.Join(labels, ".")
+	}
 	if hostname == "" {
 		return "", ""
 	}
@@ -311,28 +463,42 @@ func effectiveMethod(ex models.Exchange) string {
 	if stateChanging[method] {
 		return method
 	}
-	override := ""
-	raw := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(ex.URL))
+	// Candidates are tried in a fixed priority order —
+	// _method, then method_override, then the override
+	// headers — and the first state-changing one wins.
+	// Iterating the query map made competing spellings
+	// (_method=DELETE&_METHOD=GET) nondeterministic, and
+	// a junk query value must not block a real header
+	// override behind it.
+	raw := wsStripReplacer.Replace(strings.TrimSpace(ex.URL))
 	if parsed, err := url.Parse(raw); err == nil {
-		for key, values := range parsed.Query() {
-			lower := strings.ToLower(key)
-			if (lower == "_method" || lower == "method_override") && len(values) > 0 {
-				override = values[0]
+		query := parsed.Query()
+		keys := make([]string, 0, len(query))
+		for key := range query {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, want := range []string{"_method", "method_override"} {
+			for _, key := range keys {
+				if strings.ToLower(key) != want {
+					continue
+				}
+				for _, value := range query[key] {
+					if candidate := normalizeMethod(value); stateChanging[candidate] {
+						return candidate
+					}
+				}
 			}
 		}
 	}
-	if override == "" {
-		for _, name := range []string{
-			"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
-		} {
-			if value, ok := models.HeaderValue(ex.RequestHeaders, name); ok {
-				override = value
-				break
+	for _, name := range []string{
+		"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
+	} {
+		if value, ok := models.HeaderValue(ex.RequestHeaders, name); ok {
+			if candidate := normalizeMethod(value); stateChanging[candidate] {
+				return candidate
 			}
 		}
-	}
-	if candidate := normalizeMethod(override); stateChanging[candidate] {
-		return candidate
 	}
 	return method
 }
@@ -439,7 +605,7 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 	// Browsers strip tab/CR/LF anywhere in a URL and
 	// recordings carry padding; neither may hide a route
 	// ("can\tcel") or split one.
-	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(rawURL))
+	rawURL = wsStripReplacer.Replace(strings.TrimSpace(rawURL))
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/", "", "", "", ""
@@ -478,6 +644,15 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 				objectKeys = append(objectKeys, canonicalObjectKey(name))
 			default:
 				parts = append(parts, escapeControls(name)+"={redacted}")
+				// id=1001 / order_id=1001 / userId=1001
+				// names its object in the value half:
+				// count it (never print it), or a cross
+				// on that spelling is invisible. A
+				// non-ID name (session=...) proves no
+				// object, however ID-shaped its value.
+				if value := seg[i+1:]; isIDName(name) && isIDSegment(value) {
+					objectKeys = append(objectKeys, canonicalObjectKey(value))
+				}
 			}
 			continue
 		}
@@ -592,6 +767,14 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 		// hyphen-joined lower case so camel and hyphen
 		// spellings are one route; other camel segments
 		// keep their recorded spelling.
+		// Separator padding is spelling, not structure:
+		// --cancel-- and _cancel_ are the cancel route,
+		// and must group (and cross) with it. Only a
+		// segment carrying a transition part is trimmed,
+		// so a leading-underscore resource name stays.
+		if hasTransitionPart(seg) {
+			seg = strings.Trim(seg, "-_:")
+		}
 		segParts, segSeps := segmentParts(seg, false)
 		lowerAll := false
 		if camelParts, camelSeps := segmentParts(seg, true); len(camelParts) > len(segParts) {
@@ -668,21 +851,38 @@ type Entry struct {
 // template, transitions and identity labels are
 // control-escaped, so the result is always one line.
 func (e Entry) Detail() string {
-	transitions := make([]string, len(e.Transitions))
-	for i, t := range e.Transitions {
-		transitions[i] = escapeControls(t)
+	// Commas are neutralised too: a hand-built entry's
+	// "cancel,refund" or "alice,bob" must not forge extra
+	// entries in Detail's comma-joined lists.
+	// Empty lists render "none", never a blank that
+	// reads as a missing name, and duplicates in a
+	// hand-built entry do not forge a second transition
+	// or identity.
+	cleanList := func(list []string) string {
+		seen := map[string]bool{}
+		out := []string{}
+		for _, item := range list {
+			item = strings.TrimSpace(strings.ReplaceAll(escapeControls(item), ",", " "))
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			out = append(out, item)
+		}
+		if len(out) == 0 {
+			return "none"
+		}
+		return strings.Join(out, ",")
 	}
-	servedBy := make([]string, len(e.ServedBy))
-	for i, id := range e.ServedBy {
-		servedBy[i] = escapeControls(id)
-	}
+	transitions := cleanList(e.Transitions)
+	servedBy := cleanList(e.ServedBy)
 	where := escapeControls(e.Template)
 	if e.Host != "" {
 		where = escapeControls(e.Host) + where
 	}
 	return fmt.Sprintf("%s (%s): %d hit(s), %d served to %s, %d refused, %d distinct object(s), %d crossed identities — a shared workspace looks identical, so ownership decides",
-		where, strings.Join(transitions, ","), e.Hits, e.Served,
-		strings.Join(servedBy, ","), e.Refused, e.DistinctObjects, e.CrossObjects)
+		where, transitions, e.Hits, e.Served,
+		servedBy, e.Refused, e.DistinctObjects, e.CrossObjects)
 }
 
 // Analyze inventories state-transition routes in the recordings.

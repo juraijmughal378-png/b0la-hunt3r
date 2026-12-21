@@ -140,6 +140,7 @@ func TestWave61OriginSpellings(t *testing.T) {
 		{"http://localhost:8080/x", `window.open("http://localhost.:8080/y")`},
 		{"https://app.example.test/x", `window.open("https://app%2eexample%2etest/y")`},
 		{"https://app.example.test/x", `window.open("https:partner.example.net/y")`},
+		{"https://app.example.test/x", `window.open("https:/partner.example.net/y")`},
 		{"https://app.example.test/x", `window.open("//app.example.test:443/y")`},
 		{"https://app.example.test/x", `window.open("https://app.example.test./y")`},
 	}
@@ -151,7 +152,7 @@ func TestWave61OriginSpellings(t *testing.T) {
 	}
 	cross := []struct{ pageURL, body string }{
 		{"https://app.example.test/x", `window.open("http:partner.example.net/y")`},
-		{"https://app.example.test/x", `window.open("https:/partner.example.net/y")`},
+		{"https://app.example.test/x", `window.open("http:/partner.example.net/y")`},
 		{"https://app.example.test/x", `window.open("https:\\\\partner.example.net/y")`},
 		{"https://app.example.test/x", `window.open("/\\partner.example.net/y")`},
 		{"https://app.example.test/x", `window.open("https://%70artner.example.net/y")`},

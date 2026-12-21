@@ -69,6 +69,7 @@
 package zombieapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -84,7 +85,11 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
-	versionRe  = regexp.MustCompile(`^v(\d{1,6})(?:\.(\d{1,6}))?$`)
+	versionRe  = regexp.MustCompile(`^(?:api[-_]?v|version[-_]?|ver[-_]?|v)(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?$`)
+	// canonicalVersionRe matches only the canonical
+	// spelling canonicalVariant emits (vN[.minor[.patch]]),
+	// for ranking; the loose spellings above never reach it.
+	canonicalVersionRe = regexp.MustCompile(`^v(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -109,9 +114,15 @@ var nonProdMarkers = map[string]bool{
 }
 
 func isIDShaped(segment string) bool {
-	return numericRe.MatchString(segment) ||
+	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) {
+		return true
+	}
+	// Negative numeric IDs (-101) are ID values too,
+	// however short; printing one would leak it.
+	return len(segment) > 1 && segment[0] == '-' &&
+		numericRe.MatchString(segment[1:])
 }
 
 func isSuccess(status int) bool {
@@ -131,16 +142,21 @@ func versionRank(variant string) int {
 	case VariantUnversioned:
 		return -1
 	}
-	m := versionRe.FindStringSubmatch(variant)
+	m := canonicalVersionRe.FindStringSubmatch(variant)
 	if m == nil {
 		return -1
 	}
-	major := atoi(m[1])
-	minor := 0
+	major, minor, patch := atoi(m[1]), 0, 0
 	if m[2] != "" {
 		minor = atoi(m[2])
 	}
-	return 1000 + major*1000000 + minor
+	if m[3] != "" {
+		patch = atoi(m[3])
+	}
+	// Each component is at most 999999, so the weights
+	// keep major > minor > patch without overflowing a
+	// 64-bit int (999999 * 10^12 < 2^63).
+	return 1000 + major*1000000000000 + minor*1000000 + patch
 }
 
 func atoi(s string) int {
@@ -166,26 +182,177 @@ func stripControls(s string) string {
 
 // cleanIdentity normalises an identity label for
 // grouping and display: padding and control characters
-// do not make a new identity, and an empty label is no
-// identity at all.
+// do not make a new identity, commas cannot forge extra
+// names in Detail's comma-joined list, and an empty
+// label is no identity at all.
 func cleanIdentity(label string) string {
-	return strings.Join(strings.Fields(stripControls(label)), " ")
+	label = strings.ReplaceAll(stripControls(label), ",", " ")
+	return decomposeLatin(strings.Join(strings.Fields(label), " "))
+}
+
+// decomposeLatin renders precomposed Latin letters as
+// base+combining-mark, so the composed and decomposed
+// spellings of one identity label ("caf\u00e9" vs
+// "cafe\u0301") group as the one identity they render
+// as; counting them as two fabricates a second identity.
+// Latin-1 and the common Latin Extended-A letters only:
+// other scripts keep their recorded spelling.
+func decomposeLatin(s string) string {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if base, mark, ok := latinDecomp(r); ok {
+			b.WriteRune(base)
+			b.WriteRune(mark)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func latinDecomp(r rune) (base, mark rune, ok bool) {
+	// Latin-1 vowel rows: grave, acute, circumflex,
+	// tilde, diaeresis, ring in code-point order, with
+	// the rows that skip a mark handled by their lists.
+	rows := []struct {
+		start rune
+		base  rune
+		marks []rune
+	}{
+		{0xc0, 'A', []rune{0x300, 0x301, 0x302, 0x303, 0x308, 0x30a}},
+		{0xc8, 'E', []rune{0x300, 0x301, 0x302, 0x308}},
+		{0xcc, 'I', []rune{0x300, 0x301, 0x302, 0x308}},
+		{0xd2, 'O', []rune{0x300, 0x301, 0x302, 0x303, 0x308}},
+		{0xd9, 'U', []rune{0x300, 0x301, 0x302, 0x308}},
+	}
+	for _, row := range rows {
+		for _, start := range []rune{row.start, row.start + 0x20} {
+			if r >= start && r < start+rune(len(row.marks)) {
+				base = row.base
+				if start != row.start {
+					base += 'a' - 'A'
+				}
+				return base, row.marks[r-start], true
+			}
+		}
+	}
+	switch r {
+	case 0xc7:
+		return 'C', 0x327, true
+	case 0xe7:
+		return 'c', 0x327, true
+	case 0xd1:
+		return 'N', 0x303, true
+	case 0xf1:
+		return 'n', 0x303, true
+	case 0xdd:
+		return 'Y', 0x301, true
+	case 0xfd:
+		return 'y', 0x301, true
+	case 0xff, 0x178:
+		if r == 0xff {
+			return 'y', 0x308, true
+		}
+		return 'Y', 0x308, true
+	case 0xd8:
+		return 'O', 0x338, true
+	case 0xf8:
+		return 'o', 0x338, true
+	}
+	// Latin Extended-A pairs (upper, lower) in order.
+	pairs := []struct {
+		start rune
+		base  rune
+		mark  rune
+	}{
+		{0x100, 'A', 0x304}, {0x102, 'A', 0x306}, {0x104, 'A', 0x328},
+		{0x106, 'C', 0x301}, {0x108, 'C', 0x302}, {0x10a, 'C', 0x307},
+		{0x10c, 'C', 0x30c}, {0x10e, 'D', 0x30c}, {0x112, 'E', 0x304},
+		{0x114, 'E', 0x306}, {0x116, 'E', 0x307}, {0x118, 'E', 0x328},
+		{0x11a, 'E', 0x30c}, {0x11c, 'G', 0x302}, {0x11e, 'G', 0x306},
+		{0x120, 'G', 0x307}, {0x122, 'G', 0x327}, {0x124, 'H', 0x302},
+		{0x128, 'I', 0x303}, {0x12a, 'I', 0x304}, {0x12c, 'I', 0x306},
+		{0x12e, 'I', 0x328}, {0x134, 'J', 0x302}, {0x136, 'K', 0x327},
+		{0x139, 'L', 0x301}, {0x13b, 'L', 0x327}, {0x13d, 'L', 0x30c},
+		{0x143, 'N', 0x301}, {0x145, 'N', 0x327}, {0x147, 'N', 0x30c},
+		{0x14c, 'O', 0x304}, {0x14e, 'O', 0x306}, {0x150, 'O', 0x30b},
+		{0x154, 'R', 0x301}, {0x156, 'R', 0x327}, {0x158, 'R', 0x30c},
+		{0x15a, 'S', 0x301}, {0x15c, 'S', 0x302}, {0x15e, 'S', 0x327},
+		{0x160, 'S', 0x30c}, {0x162, 'T', 0x327}, {0x164, 'T', 0x30c},
+		{0x168, 'U', 0x303}, {0x16a, 'U', 0x304}, {0x16c, 'U', 0x306},
+		{0x16e, 'U', 0x30a}, {0x170, 'U', 0x30b}, {0x172, 'U', 0x328},
+		{0x174, 'W', 0x302}, {0x176, 'Y', 0x302}, {0x179, 'Z', 0x301},
+		{0x17b, 'Z', 0x307}, {0x17d, 'Z', 0x30c},
+	}
+	for _, p := range pairs {
+		if r == p.start {
+			return p.base, p.mark, true
+		}
+		if r == p.start+1 {
+			return p.base + 'a' - 'A', p.mark, true
+		}
+	}
+	if r == 0x130 { // dotted capital I has no lower pair here
+		return 'I', 0x307, true
+	}
+	return 0, 0, false
+}
+
+// displayIdentity renders an identity for reports:
+// email-shaped and token-shaped labels are identifiers,
+// not names, and fold to {redacted} (the workflow
+// module's rule). Grouping keeps the real label, so two
+// redacted identities stay two identities internally.
+func displayIdentity(identity string) string {
+	if i := strings.Index(identity, "@"); i > 0 &&
+		strings.Contains(identity[i:], ".") {
+		return "{redacted}"
+	}
+	if models.IsTokenPathSegment(identity) ||
+		(len(identity) >= 16 && models.FoldPathSegment(identity) != identity) {
+		return "{redacted}"
+	}
+	return identity
 }
 
 // cleanMethod normalises a method for grouping and
-// display: the first token, upper-cased; padding or a
-// smuggled second line does not make a new method.
+// display: the first token, upper-cased; padding, a
+// comma or a smuggled second line does not make a new
+// method, and a token-shaped "method" is a value riding
+// in the method field, never printed verbatim.
 func cleanMethod(method string) string {
-	fields := strings.Fields(stripControls(method))
+	method = strings.ReplaceAll(stripControls(method), ",", " ")
+	fields := strings.Fields(method)
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.ToUpper(fields[0])
+	upper := strings.ToUpper(fields[0])
+	if models.IsTokenPathSegment(upper) ||
+		(len(upper) >= 16 && models.FoldPathSegment(upper) != upper) {
+		return "{redacted}"
+	}
+	return upper
 }
 
 // canonicalVariant names a version segment canonically:
-// v02, V2 and v2.0 are all v2, v2.01 is v2.1. Spelling
-// alone must not fabricate an old/new pair.
+// v02, V2 and v2.0 are all v2, v2.01 is v2.1, and the
+// glued spellings real APIs ship (api-v1, apiv1,
+// version1, ver-1, v1.2.3) are the same variant as v1 /
+// v1.2.3. Spelling alone must not fabricate an old/new
+// pair, and a glued spelling must not hide one either.
+// Only the api/version/ver prefixes glue: orders-v1 keeps
+// its resource name, so /orders-v1/list and /users-v2/list
+// never merge into one family.
 func canonicalVariant(segment string) (string, bool) {
 	lowered := strings.ToLower(segment)
 	if lowered == "beta" || lowered == "legacy" {
@@ -200,6 +367,13 @@ func canonicalVariant(segment string) (string, bool) {
 		major = "0"
 	}
 	minor := strings.TrimLeft(m[2], "0")
+	patch := strings.TrimLeft(m[3], "0")
+	if patch != "" {
+		if minor == "" {
+			minor = "0"
+		}
+		return "v" + major + "." + minor + "." + patch, true
+	}
 	if minor == "" {
 		return "v" + major, true
 	}
@@ -217,6 +391,29 @@ var sensitiveSegmentNames = map[string]bool{
 	"pwd": true, "secret": true, "apikey": true,
 	"privatekey": true, "credential": true, "credentials": true,
 	"otp": true, "authcode": true, "verificationcode": true,
+	"jwt": true, "bearer": true, "signature": true,
+	"sig": true, "key": true,
+}
+
+// isSensitiveSegmentName reports whether a normalised
+// name=value name is credential-bearing: an exact known
+// name, or any compound ending in token/secret/password/
+// credential (client_secret, auth_token, signing_key —
+// the suffix rule keeps the next compound covered too).
+// Redacting a harmless value (sort_key=...) costs only
+// the value half, which is never route structure.
+func isSensitiveSegmentName(normalised string) bool {
+	if sensitiveSegmentNames[normalised] {
+		return true
+	}
+	for _, suffix := range []string{
+		"token", "secret", "password", "passwd", "credential", "key",
+	} {
+		if strings.HasSuffix(normalised, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // foldSegment renders one surviving path segment for a
@@ -230,7 +427,7 @@ func foldSegment(seg string) string {
 	if i := strings.Index(seg, "="); i > 0 {
 		name := seg[:i]
 		normalised := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(name))
-		if sensitiveSegmentNames[normalised] {
+		if isSensitiveSegmentName(normalised) {
 			if models.FoldPathSegment(name) != name {
 				return "{redacted}"
 			}
@@ -303,7 +500,39 @@ func parseExchangeURL(rawURL string) (template, variant, host string, ok bool) {
 		}
 		segments = append(segments, foldSegment(seg))
 	}
+	if variant == VariantUnversioned {
+		// Version-in-host spelling (v1.example.test vs
+		// v2.example.test) is the same sprawl with the
+		// version in a subdomain label instead of the
+		// path; a path version, when present, wins.
+		if hv, ok := hostVariant(parsed.Host); ok {
+			variant = hv
+		}
+	}
 	return "/" + strings.Join(segments, "/"), variant, parsed.Host, true
+}
+
+// hostVariant names the version carried by a subdomain
+// label above the registrable domain (v1, legacy, beta),
+// canonically. The registrable domain's own labels are
+// never a version: v1.co.uk is a domain, not a variant.
+func hostVariant(host string) (string, bool) {
+	hostname, _ := splitHost(host)
+	hostname = cleanHostname(hostname)
+	if hostname == "" || net.ParseIP(hostname) != nil {
+		return "", false
+	}
+	parts := strings.Split(hostname, ".")
+	domainLabels := strings.Count(registrableDomain(host), ".") + 1
+	if len(parts) <= domainLabels {
+		return "", false
+	}
+	for _, label := range parts[:len(parts)-domainLabels] {
+		if canonical, ok := canonicalVariant(label); ok {
+			return canonical, true
+		}
+	}
+	return "", false
 }
 
 // splitHost separates a recorded host into hostname
@@ -315,17 +544,35 @@ func splitHost(host string) (hostname, port string) {
 	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), ""
 }
 
-// normaliseHost lowercases a host and drops a trailing
-// dot, keeping any port: spelling does not make a new
+// cleanHostname lowercases a hostname and drops empty
+// labels (trailing dots, doubled dots): spelling does
+// not make a new host in the inventory.
+func cleanHostname(hostname string) string {
+	hostname = strings.ToLower(strings.TrimSpace(hostname))
+	if strings.Contains(hostname, ":") {
+		return hostname // IP literal: dots are structure
+	}
+	labels := []string{}
+	for _, label := range strings.Split(hostname, ".") {
+		if label != "" {
+			labels = append(labels, label)
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// normaliseHost lowercases a host and drops trailing
+// dots, keeping any port: spelling does not make a new
 // host in the inventory. A token-shaped label is
 // redacted: it is a value, not host structure.
 func normaliseHost(host string) string {
 	hostname, port := splitHost(host)
-	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	hostname = cleanHostname(hostname)
 	if net.ParseIP(hostname) == nil {
 		labels := strings.Split(hostname, ".")
 		for i, label := range labels {
-			if models.IsTokenPathSegment(label) {
+			if models.IsTokenPathSegment(label) ||
+				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 				labels[i] = "{redacted}"
 			}
 		}
@@ -348,6 +595,17 @@ var sharedSuffixes = []string{
 	"netlify.app", "vercel.app", "appspot.com",
 	"azurewebsites.net", "cloudfront.net",
 	"s3.amazonaws.com",
+	// Tenant-per-subdomain platforms: alice.blogspot.com
+	// and bob.blogspot.com are unrelated services, and
+	// grouping them under blogspot.com fabricates an
+	// old/new pair across tenants.
+	"blogspot.com", "wordpress.com", "firebaseapp.com",
+	"web.app", "pages.dev", "workers.dev", "fly.dev",
+	"onrender.com", "railway.app", "streamlit.app",
+	"hf.space", "gitbook.io", "readthedocs.io",
+	"surge.sh", "glitch.me", "replit.dev", "repl.co",
+	"deno.dev", "supabase.co", "ngrok.io", "ngrok.app",
+	"trycloudflare.com", "githubusercontent.com",
 }
 
 // registrableDomain approximates the registrable domain
@@ -360,7 +618,7 @@ var sharedSuffixes = []string{
 // unrelated services.
 func registrableDomain(host string) string {
 	hostname, _ := splitHost(host)
-	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	hostname = cleanHostname(hostname)
 	if hostname == "" || net.ParseIP(hostname) != nil {
 		return hostname
 	}
@@ -380,7 +638,14 @@ func registrableDomain(host string) string {
 	// example.co.uk / example.com.au: a two-letter TLD
 	// under a generic second level keeps three labels.
 	switch parts[len(parts)-2] {
-	case "co", "com", "org", "net", "ac", "gov", "edu":
+	case "co", "com", "org", "net", "ac", "gov", "edu",
+		// example.ne.jp / .or.jp / .ad.jp / .ed.jp /
+		// .gr.jp / .go.jp / .lg.jp, example.sch.uk,
+		// example.mil.uk, example.nhs.uk: the second
+		// level is registry structure, not a tenant, so
+		// the registrable domain is three labels.
+		"ne", "or", "ad", "ed", "gr", "go", "lg",
+		"sch", "mil", "nhs":
 		if len(parts[len(parts)-1]) == 2 {
 			return strings.Join(parts[len(parts)-3:], ".")
 		}
@@ -396,7 +661,7 @@ func registrableDomain(host string) string {
 // subdomain.
 func isNonProdHost(host string) bool {
 	hostname, _ := splitHost(host)
-	hostname = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	hostname = cleanHostname(hostname)
 	if hostname == "" || net.ParseIP(hostname) != nil {
 		return false
 	}
@@ -411,6 +676,14 @@ func isNonProdHost(host string) bool {
 		}
 		for marker := range nonProdMarkers {
 			if strings.HasPrefix(label, marker+"-") || strings.HasSuffix(label, "-"+marker) {
+				return true
+			}
+			// Numbered instances (staging2, dev2, qa1)
+			// are the same marker with a digit suffix;
+			// a letter suffix is a different word
+			// (devops is not dev).
+			if rest, ok := strings.CutPrefix(label, marker); ok &&
+				rest != "" && numericRe.MatchString(rest) {
 				return true
 			}
 		}
@@ -476,8 +749,21 @@ func hasDeprecatedTrue(value any, depth int) bool {
 	case *jsonx.Object:
 		for key, child := range v.Values {
 			if strings.EqualFold(key, "deprecated") {
-				if b, ok := child.(bool); ok && b {
-					return true
+				// APIs in the wild emit the marker as a
+				// string or a number as often as a bool.
+				switch v := child.(type) {
+				case bool:
+					if v {
+						return true
+					}
+				case string:
+					if strings.EqualFold(strings.TrimSpace(v), "true") {
+						return true
+					}
+				case json.Number:
+					if v.String() == "1" {
+						return true
+					}
 				}
 			}
 			if hasDeprecatedTrue(child, depth+1) {
@@ -558,13 +844,22 @@ func (e Entry) Detail() string {
 	case VerdictOldVersionServed:
 		return fmt.Sprintf("%s is served under versions %s to %s and the oldest version %s still serves successes (%s) — signal only: an old version stays live after its replacement shipped; %s%s",
 			displayField(e.Template), displayField(e.Oldest), displayField(e.Newest), displayField(e.Oldest), seen, fix, note)
-	default:
+	case VerdictNonProdHost:
 		return fmt.Sprintf("%s is served from non-production host %s as well as %s (%s) — signal only: a staging/dev host answers the same family; check it carries no production data and the same controls; %s%s",
 			displayField(e.Template), displayField(e.NonProdHost), displayField(e.ProdHost), seen, fix, note)
+	default:
+		// A hand-built entry with no (or an unknown)
+		// verdict must not be dressed up as a non-prod
+		// finding it never made.
+		return fmt.Sprintf("%s has no zombie verdict (%s) — signal only: no deprecation, old-version or non-production-host evidence recorded; %s%s",
+			displayField(e.Template), seen, fix, note)
 	}
 }
 
 func joinStatuses(statuses []int) string {
+	if len(statuses) == 0 {
+		return "none"
+	}
 	parts := make([]string, 0, len(statuses))
 	for _, s := range statuses {
 		parts = append(parts, fmt.Sprintf("%d", s))
@@ -685,7 +980,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		e := Entry{
 			Template:    a.template,
 			Methods:     sortedKeys(a.methods),
-			Identities:  sortedKeys(a.identities),
+			Identities:  displayIdentities(a.identities),
 			Statuses:    sortedStatuses(a.statuses),
 			Hits:        a.hits,
 			Oldest:      oldest,
@@ -754,6 +1049,17 @@ func rank(verdict string) int {
 	default:
 		return 2
 	}
+}
+
+// displayIdentities renders the identity set for a
+// report, redacting identifier-shaped labels and
+// de-duplicating the redactions.
+func displayIdentities(set map[string]bool) []string {
+	seen := map[string]bool{}
+	for identity := range set {
+		seen[displayIdentity(identity)] = true
+	}
+	return sortedKeys(seen)
 }
 
 func sortedKeys(set map[string]bool) []string {

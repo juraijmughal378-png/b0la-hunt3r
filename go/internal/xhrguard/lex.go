@@ -2,12 +2,18 @@ package xhrguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // This file is the hardening-wave JS surface shared in
 // shape with the other JS guards: only executable code is
@@ -38,6 +44,14 @@ var (
 
 // extractJS returns the executable JS snippets in a body.
 func extractJS(body string) []string {
+	return extractJSAt(body, 0)
+}
+
+// maxSrcdocDepth bounds nested iframe srcdoc documents
+// scanned for executable code.
+const maxSrcdocDepth = 8
+
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -132,6 +146,32 @@ func extractJS(body string) []string {
 					out = append(out, value)
 				}
 			}
+			if depth < maxSrcdocDepth {
+				// An iframe srcdoc is a nested HTML
+				// document whose scripts run (and
+				// srcdoc wins over src); a
+				// javascript: URL on a navigable
+				// element runs on activation.
+				if name == "iframe" {
+					if srcdoc, ok := attrs["srcdoc"]; ok {
+						// srcdoc is an HTML document,
+						// never a bare script: the
+						// comment prefix forces markup
+						// mode so plain text stays inert.
+						out = append(out,
+							extractJSAt("<!---->"+srcdoc, depth+1)...)
+					}
+				}
+				if attr, ok := javascriptURLAttr(name); ok {
+					_, hasSrcdoc := attrs["srcdoc"]
+					if value, present := attrs[attr]; present &&
+						!(name == "iframe" && hasSrcdoc) {
+						if code, isJS := javascriptURLCode(value); isJS {
+							out = append(out, code)
+						}
+					}
+				}
+			}
 		}
 		if name == "script" && opening {
 			contentStart := end + 1
@@ -170,6 +210,44 @@ func extractJS(body string) []string {
 		return []string{body}
 	}
 	return out
+}
+
+// javascriptURLAttr names the attribute whose
+// javascript: URL a browser executes for this element,
+// if any. An img/script src or a link href spelled
+// javascript: never runs.
+func javascriptURLAttr(name string) (string, bool) {
+	switch name {
+	case "a", "area":
+		return "href", true
+	case "form":
+		return "action", true
+	case "button", "input":
+		return "formaction", true
+	case "iframe", "frame":
+		return "src", true
+	}
+	return "", false
+}
+
+// javascriptURLCode extracts the code of a javascript:
+// URL the way a browser reads it: leading C0 controls
+// and spaces strip, tab/LF/CR vanish anywhere, the
+// scheme is case-insensitive, and the body is
+// percent-decoded before it runs.
+func javascriptURLCode(value string) (string, bool) {
+	value = strings.TrimFunc(value, func(r rune) bool { return r <= ' ' })
+	value = wsStripReplacer.Replace(value)
+	const scheme = "javascript:"
+	if len(value) < len(scheme) ||
+		!strings.EqualFold(value[:len(scheme)], scheme) {
+		return "", false
+	}
+	code := value[len(scheme):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
 }
 
 // isInertContent names elements whose content a browser

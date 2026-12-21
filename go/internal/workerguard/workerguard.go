@@ -654,8 +654,7 @@ var (
 	declNoInitRe = regexp.MustCompile(
 		`\b(?:let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*[;,]`)
 	destructureRe = regexp.MustCompile(
-		`\b(?:const|let|var)\s*\{\s*(Worker|SharedWorker)` +
-			`(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*\}\s*=`)
+		`\b(?:const|let|var)\s*\{([^{}]*)\}\s*=`)
 )
 
 // aliasEvents collects assignment sites outside literal
@@ -666,14 +665,25 @@ func aliasEvents(body string, spans []litSpan) []aliasEvent {
 		if inSpans(spans, m[0]) || isCompareOrArrow(body, m[1]) {
 			continue
 		}
-		name := body[m[2]:m[3]]
-		if m[4] >= 0 {
-			name = body[m[4]:m[5]]
+		// Every property, not just a lone Worker:
+		// const {Worker: W, location} = window binds W.
+		for _, prop := range strings.Split(body[m[2]:m[3]], ",") {
+			name, target, found := strings.Cut(prop, ":")
+			name, _, _ = strings.Cut(name, "=")
+			name = strings.TrimSpace(name)
+			if name != "Worker" && name != "SharedWorker" {
+				continue
+			}
+			target, _, _ = strings.Cut(target, "=")
+			target = strings.TrimSpace(target)
+			if !found {
+				target = name
+			}
+			events = append(events, aliasEvent{
+				at: m[0], name: target, rhs: m[1],
+				kind: strings.ToLower(name), destrct: true,
+			})
 		}
-		events = append(events, aliasEvent{
-			at: m[0], name: name, rhs: m[1],
-			kind: strings.ToLower(body[m[2]:m[3]]), destrct: true,
-		})
 	}
 	for _, m := range assignRe.FindAllStringSubmatchIndex(body, -1) {
 		if inSpans(spans, m[0]) || precededByMember(body, m[2]) ||
@@ -770,11 +780,13 @@ func assignmentEnds(s string, end int) bool {
 }
 
 // shadowedNames reports which global names the snippet
-// declares locally (function/class/const/let/var, arrow
-// parameter, catch binding) outside literal spans.
-// Snippet-level and scope-blind by design: a shadowed bare
-// name is quiet, qualified spellings of an unshadowed
-// global still count.
+// declares locally (function/class/const/let/var,
+// function/arrow parameter, catch binding, destructuring
+// or import binding) outside literal spans. A renamed
+// destructuring ({Worker: W}) binds W, not Worker, and
+// does not shadow. Snippet-level and scope-blind by
+// design: a shadowed bare name is quiet, qualified
+// spellings of an unshadowed global still count.
 var shadowDeclRes = map[string]*regexp.Regexp{}
 
 func init() {
@@ -784,7 +796,12 @@ func init() {
 	} {
 		shadowDeclRes[name] = regexp.MustCompile(
 			`(?:function|class|const|let|var)\s+` + name + `\b|` +
-				`\b` + name + `\s*=>|catch\s*\(\s*` + name + `\b`)
+				`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + name + `\b|` +
+				`\([^)]*\b` + name + `\b[^)]*\)\s*=>|` +
+				`\b` + name + `\s*=>|catch\s*\(\s*` + name + `\b|` +
+				`\b(?:const|let|var)\s*\{\s*(?:[^{}]*,\s*)?` + name +
+				`\s*(?:=[^,{}]*)?(?:,|\})|` +
+				`\bimport\s+` + name + `\b|\bimport\b[^;]*\bas\s+` + name + `\b`)
 	}
 }
 
@@ -839,10 +856,6 @@ func isLoopback(host string) bool {
 // (default ports and trailing dots fold, a non-default
 // port is a different origin).
 func classify(page *url.URL, ref, base string) (resolved *url.URL, cross, ok bool) {
-	u, err := url.Parse(decodeAuthorityHost(cleanURLRef(ref)))
-	if err != nil {
-		return nil, false, false
-	}
 	against := page
 	if base != "" {
 		b, err := url.Parse(decodeAuthorityHost(cleanURLRef(base)))
@@ -852,6 +865,11 @@ func classify(page *url.URL, ref, base string) (resolved *url.URL, cross, ok boo
 		}
 		against = b
 	}
+	u, err := url.Parse(decodeAuthorityHost(
+		cleanURLRefAgainst(ref, against.Scheme)))
+	if err != nil {
+		return nil, false, false
+	}
 	resolved = against.ResolveReference(u)
 	if resolved.Scheme != "http" && resolved.Scheme != "https" {
 		return nil, false, false
@@ -859,7 +877,14 @@ func classify(page *url.URL, ref, base string) (resolved *url.URL, cross, ok boo
 	if resolved.Host == "" {
 		return nil, false, false
 	}
-	cross = canonicalHostPort(resolved) != canonicalHostPort(page)
+	// Cross-origin by host:port, and by an https script
+	// on an http page (a different origin browsers
+	// refuse, with no http-script verdict to carry it).
+	// An http script on an https page keeps the single
+	// http-script verdict even on the same host.
+	cross = canonicalHostPort(resolved) != canonicalHostPort(page) ||
+		(strings.EqualFold(page.Scheme, "http") &&
+			strings.EqualFold(resolved.Scheme, "https"))
 	return resolved, cross, true
 }
 

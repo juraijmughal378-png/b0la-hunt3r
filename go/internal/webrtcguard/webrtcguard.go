@@ -182,9 +182,9 @@ var (
 		`(` + globalQualifier + `)` + ctorName +
 			`\s*\.\s*(?:call|apply)\s*\(`)
 	iceServerRe = regexp.MustCompile(
-		`(?i)^(stun|turns|turn):(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::([0-9]+))?`)
+		`(?i)^(stun|turns|turn):(\[[0-9a-fA-F:]+(?:%25[^\]]+)?\]|[A-Za-z0-9.\-_%]+)(?::([0-9]+))?`)
 	iceUserinfoRe = regexp.MustCompile(
-		`(?i)^(turns?):[^/@\s:]+:[^/@\s]+@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(?::([0-9]+))?`)
+		`(?i)^(stun|turns|turn):([^/@\s:]*)(?::([^/@\s]*))?@(\[[0-9a-fA-F:]+(?:%25[^\]]+)?\]|[A-Za-z0-9.\-_%]+)(?::([0-9]+))?`)
 	aliasAssignRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?|\|\||&&)?=`)
 	aliasUseRe = regexp.MustCompile(
@@ -199,7 +199,8 @@ var (
 	aliasCopyRHSRe = regexp.MustCompile(
 		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
 	destructureRe = regexp.MustCompile(
-		`\{([^{}]*)\}\s*=\s*(?:window|self|globalThis|top|parent)\b(\s*\.)?`)
+		`\{([^{}]*)\}\s*=\s*(?:window|self|globalThis|top|parent)` +
+			`(?:\s*\.\s*(?:window|self|globalThis|top|parent))*(\s*\.)?`)
 	destructureEntryRe = regexp.MustCompile(
 		`^\.?((?:webkit|moz)?RTCPeerConnection)\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=.*)?$`)
 )
@@ -228,7 +229,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 func snippetMayMatch(snippet string) bool {
 	lower := strings.ToLower(snippet)
 	for _, needle := range []string{
-		"rtc", "turn", "stun", "http", "ws:", `\u`, `\x`,
+		"rtc", "turn", "stun", "http", "ws:", "//", `\u`, `\x`,
 	} {
 		if strings.Contains(lower, needle) {
 			return true
@@ -430,11 +431,27 @@ func scanLiterals(code string, literals []string, page *url.URL,
 	for _, occ := range literalOccurrences(code, literals) {
 		value := cleanLiteralValue(occ.value)
 		if m := iceUserinfoRe.FindStringSubmatch(value); m != nil &&
-			validICEHost(m[2], m[3]) {
-			// turn:user:pass@host embeds the credential
-			// in the URL itself; the value never leaks.
-			add(VerdictTURNCredentials, true,
-				strings.ToLower(m[1])+":with-credentials")
+			validICEHost(m[4], m[5]) {
+			kind := strings.ToLower(m[1])
+			switch {
+			case kind == "stun":
+				host := strings.Trim(m[4], "[]")
+				if decoded, err := url.PathUnescape(host); err == nil {
+					host = decoded
+				}
+				shape := "stun:cross-origin"
+				if canonicalHost(host) == canonicalHost(page.Hostname()) {
+					shape = "stun:same-origin"
+				}
+				add(VerdictSTUNServer, false, shape)
+			case m[3] != "":
+				// turn:user:pass@host embeds the credential
+				// in the URL itself; the value never leaks.
+				add(VerdictTURNCredentials, true, kind+":with-credentials")
+			default:
+				// A username alone is not the relay secret.
+				add(VerdictTURNServer, false, kind+":no-credentials")
+			}
 			continue
 		}
 		if m := iceServerRe.FindStringSubmatch(value); m != nil &&
@@ -458,6 +475,24 @@ func scanLiterals(code string, literals []string, page *url.URL,
 			continue
 		}
 		lower := strings.ReplaceAll(strings.ToLower(value), `\`, "/")
+		// A scheme-relative signalling URL inherits the
+		// page scheme: cleartext only on an http page.
+		if strings.HasPrefix(lower, "//") &&
+			strings.EqualFold(page.Scheme, "http") {
+			rest := lower[2:]
+			if !isLoopbackCanonical(authorityHost(rest)) {
+				decoded := rest
+				if d, err := url.PathUnescape(rest); err == nil {
+					decoded = d
+				}
+				if signalingShaped(decoded) ||
+					signalingContext(code, occ.start) {
+					add(VerdictCleartextSignaling, true,
+						"signaling:scheme-relative-url")
+				}
+			}
+			continue
+		}
 		for _, scheme := range []string{"http", "ws"} {
 			if !strings.HasPrefix(lower, scheme+"://") {
 				continue
@@ -481,7 +516,7 @@ func scanLiterals(code string, literals []string, page *url.URL,
 // does: tab/LF/CR removed anywhere, leading/trailing C0
 // controls and space trimmed.
 func cleanLiteralValue(value string) string {
-	value = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	value = wsStripReplacer.Replace(value)
 	return strings.TrimFunc(value, func(r rune) bool {
 		return r <= 0x20 || r == 0x7f
 	})
@@ -548,6 +583,18 @@ func literalOccurrences(code string, literals []string) []literalOccurrence {
 // dotted name with non-empty labels, or a single label with
 // a port (turn:relay:3478).
 func validICEHost(host, port string) bool {
+	if port != "" {
+		n := 0
+		for _, r := range port {
+			n = n*10 + int(r-'0')
+			if n > 65535 {
+				return false
+			}
+		}
+		if n == 0 {
+			return false
+		}
+	}
 	if strings.HasPrefix(host, "[") {
 		return true
 	}
@@ -606,14 +653,43 @@ func turnCredential(code string, spans []objectSpan,
 		return false
 	}
 	inner := code[best.start+1 : best.end]
+	return objectCredential(inner, literals)
+}
+
+// objectCredential reads the effective credential entry of
+// one object body, following spread object literals and
+// getters in source order (last wins). A spread identifier
+// is unknown and leaves the verdict unchanged.
+func objectCredential(inner string, literals []string) bool {
 	credential := false
 	for _, entry := range splitTopLevel(inner) {
-		if strings.TrimSpace(entry) == "credential" {
+		entry = strings.TrimSpace(entry)
+		if entry == "credential" {
 			// Shorthand {credential} is credential: credential.
 			credential = true
 			continue
 		}
-		key, rest, ok := entryKey(strings.TrimSpace(entry), literals)
+		if strings.HasPrefix(entry, "...") {
+			spread := strings.TrimSpace(entry[3:])
+			if strings.HasPrefix(spread, "{") &&
+				strings.HasSuffix(spread, "}") {
+				credential = objectCredential(
+					spread[1:len(spread)-1], literals)
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(entry, "get credential"); ok {
+			// get credential() { return <expr>; }
+			if i := strings.Index(rest, "return"); i >= 0 {
+				expr := strings.TrimSpace(rest[i+len("return"):])
+				expr = strings.TrimSuffix(expr, "}")
+				expr = strings.TrimSuffix(
+					strings.TrimSpace(expr), ";")
+				credential = credentialValue(expr, literals)
+			}
+			continue
+		}
+		key, rest, ok := entryKey(entry, literals)
 		if !ok || key != "credential" {
 			continue
 		}
@@ -637,6 +713,22 @@ func credentialValue(rest string, literals []string) bool {
 		end := idx[1]
 		for {
 			tail := strings.TrimSpace(rest[end:])
+			if strings.HasPrefix(tail, "&&") {
+				// 'secret' && '' evaluates to ''.
+				rhs := strings.TrimSpace(tail[2:])
+				if idx := placeholderIdxRe.FindStringSubmatchIndex(rhs); idx != nil &&
+					idx[0] == 0 && idx[1] == len(rhs) &&
+					literalValue(literals, rhs[idx[2]:idx[3]]) == "" {
+					return false
+				}
+				switch rhs {
+				case "undefined", "null", "false", "0", "NaN",
+					"void 0", "void(0)", "!1", "''", `""`, "``":
+					return false
+				}
+				return value != "" &&
+					!strings.Contains(value, "\x00")
+			}
 			if !strings.HasPrefix(tail, "+") {
 				if tail == "" {
 					return value != "" && value != "include" &&
@@ -655,7 +747,8 @@ func credentialValue(rest string, literals []string) bool {
 		}
 	}
 	switch rest {
-	case "undefined", "null", "false", "0", "NaN", "void 0":
+	case "undefined", "null", "false", "0", "NaN", "void 0",
+		"void(0)", "!1", "0.0", "''", `""`, "``":
 		return false
 	}
 	return true
@@ -717,7 +810,8 @@ func entryKey(entry string, literals []string) (string, string, bool) {
 
 var signalingSegments = map[string]bool{
 	"signal": true, "signaling": true, "signalling": true,
-	"socket": true, "websocket": true, "rtc": true,
+	"signalr": true, "socket": true, "websocket": true,
+	"ws": true, "rtc": true, "webrtc": true,
 	"peer": true, "peerconnection": true,
 }
 
@@ -726,6 +820,20 @@ var signalingSegments = map[string]bool{
 // endpoint: a whole host-label or path segment is a
 // signalling word, so heartc/peerless/socketry do not flag.
 func signalingShaped(rest string) bool {
+	// Only authority (minus userinfo) and path name the
+	// endpoint; a signalling word in the query, fragment
+	// or userinfo is not the endpoint's shape.
+	if i := strings.IndexAny(rest, "?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	authority, path := rest, ""
+	if i := strings.Index(rest, "/"); i >= 0 {
+		authority, path = rest[:i], rest[i:]
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	rest = authority + path
 	for _, segment := range strings.FieldsFunc(rest, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
 	}) {
@@ -794,6 +902,9 @@ func shadowedGlobal(code, name string) bool {
 	decls := []string{
 		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
 		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bimport\s+\{[^}]*\bas\s+` + q + `\b`,
+		`\bimport\s+\*\s+as\s+` + q + `\b`,
+		`\b(?:const|let|var)\s*\[[^\]]*\b` + q + `\b`,
 		`\bcatch\s*\(\s*` + q + `\b`,
 		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
 		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
@@ -807,7 +918,8 @@ func shadowedGlobal(code, name string) bool {
 	}
 	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
 	selfRe := regexp.MustCompile(
-		`^\s*\(?\s*(?:window|globalThis|self|top|parent)\s*\.\s*` + q + `\b`)
+		`^\s*(?:\(\s*)*(?:window|globalThis|self|top|parent)` +
+			`(?:\s*\.\s*(?:window|globalThis|self|top|parent))*\s*\.\s*` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {
 			return true

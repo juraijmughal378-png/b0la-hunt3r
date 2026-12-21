@@ -81,9 +81,24 @@ const maxBodyScan = 256 * 1024
 const qualifierChain = `(?:window|self|globalThis|top|parent)(?:\s*\.\s*(?:window|self|globalThis|top|parent))*`
 
 var (
-	directCallRe  = regexp.MustCompile(qualifierChain + `\s*\.\s*open(?:\s*\.\s*(call|apply))?\s*\(`)
-	aliasFnRe     = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` + qualifierChain + `)\s*\.\s*open\b`)
-	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` + qualifierChain + `)\s*(?:;|,|\)|$)`)
+	// Direct calls, including a parenthesised qualifier
+	// ((window).open(...)) and a parenthesised callee
+	// ((window.open)(...), (window.open).call(...)).
+	// Call kind is group 1, 2 or 3.
+	directCallRe = regexp.MustCompile(
+		`(?:\(\s*` + qualifierChain + `\s*\.\s*open(?:\s*\.\s*(call|apply))?\s*\)(?:\s*\.\s*(call|apply))?` +
+			`|\(?\s*` + qualifierChain + `\s*\)?\s*\.\s*open(?:\s*\.\s*(call|apply))?)\s*\(`)
+	// Alias bindings: declaration, a later declarator in
+	// a comma list, or a plain assignment. The RHS must
+	// be exactly the open function (optionally bound):
+	// window.open.foo is some other value, not an alias.
+	aliasFnRe = regexp.MustCompile(
+		`(?:\b(?:const|let|var)\s+|[,;]\s*|\b)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` +
+			qualifierChain + `)\s*\.\s*open(?:\s*\.\s*bind\s*\(\s*(?:` +
+			qualifierChain + `)\s*\))?\s*(?:;|,|\)|\n|$)`)
+	aliasRecvRe = regexp.MustCompile(
+		`(?:\b(?:const|let|var)\s+|[,;]\s*|\b)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` +
+			qualifierChain + `)\s*(?:;|,|\)|\n|$)`)
 	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(` + qualifierChain + `)\b`)
 	placeholderRe = regexp.MustCompile("^\x01([0-9]+)\x02$")
 	featureEqRe   = regexp.MustCompile(`\s*=\s*`)
@@ -103,8 +118,9 @@ func boundaryBefore(code string, i int) bool {
 }
 
 // firstQualifier returns the leading global-object name
-// of a qualifier chain match.
+// of a qualifier chain match, skipping a leading paren.
 func firstQualifier(match string) string {
+	match = strings.TrimLeft(match, "( \t\n\r")
 	for _, name := range []string{"globalThis", "window", "parent", "self", "top"} {
 		if strings.HasPrefix(match, name) {
 			return name
@@ -280,7 +296,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		template := templateOf(ex.URL)
-		scan(body, page, func(verdict string, loud bool, shape string) {
+		scan(ex, body, page, func(verdict string, loud bool, shape string) {
 			add(ex, template, verdict, loud, shape)
 		})
 	}
@@ -307,11 +323,36 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// snippetsFor returns the executable JS snippets of one
+// recorded response. A recorded Content-Type decides the
+// surface when present (JSON/plain/CSS bodies are data,
+// not code, however code-shaped their text); otherwise
+// extractJS decides from the body itself.
+func snippetsFor(ex models.Exchange, body string) []string {
+	ct := ""
+	for _, h := range ex.ResponseHeaders {
+		if strings.EqualFold(h.Name, "content-type") && h.Present {
+			ct = strings.ToLower(h.Value)
+			break
+		}
+	}
+	switch {
+	case strings.Contains(ct, "json"),
+		strings.Contains(ct, "text/plain"),
+		strings.Contains(ct, "text/css"):
+		return nil
+	case strings.Contains(ct, "javascript") ||
+		strings.Contains(ct, "ecmascript"):
+		return []string{body}
+	}
+	return extractJS(body)
+}
+
 // scan inventories one body over its executable JS
 // snippets only (lex.go), lexed so quoted or commented
 // code is inert.
-func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	for _, snippet := range extractJS(body) {
+func scan(ex models.Exchange, body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	for _, snippet := range snippetsFor(ex, body) {
 		if !snippetMayMatch(snippet) {
 			continue
 		}
@@ -358,8 +399,11 @@ func scanCode(code string, literals []string, page *url.URL,
 			continue
 		}
 		callKind := ""
-		if m[2] >= 0 {
-			callKind = code[m[2]:m[3]]
+		for _, g := range []int{2, 4, 6} {
+			if m[g] >= 0 {
+				callKind = code[m[g]:m[g+1]]
+				break
+			}
 		}
 		record(m[1]-1, callKind)
 	}
@@ -424,11 +468,18 @@ func scanAliases(code string, shadowed map[string]bool,
 		aliases = append(aliases, alias{name, fn, def})
 	}
 	for _, m := range aliasFnRe.FindAllStringSubmatchIndex(code, -1) {
+		// x.o = window.open binds a property, not o.
+		if m[2] > 0 && code[m[2]-1] == '.' {
+			continue
+		}
 		if !shadowed[firstQualifier(code[m[4]:m[5]])] {
 			addAlias(code[m[2]:m[3]], true, m[1])
 		}
 	}
 	for _, m := range aliasRecvRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[2] > 0 && code[m[2]-1] == '.' {
+			continue
+		}
 		if !shadowed[firstQualifier(code[m[4]:m[5]])] {
 			addAlias(code[m[2]:m[3]], false, m[1])
 		}
@@ -465,23 +516,27 @@ func scanAliases(code string, shadowed map[string]bool,
 		}
 		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 			`\s*(\+\+|--|[-+*/%&|^]=|=)`)
+		// The first reassignment after the definition,
+		// found in one pass: rescanning the prefix for
+		// every use made a body full of alias calls
+		// quadratic (tens of seconds at the scan cap).
+		firstReassign := -1
+		for _, loc := range reassignRe.FindAllStringSubmatchIndex(code[a.def:], -1) {
+			if code[a.def+loc[2]:a.def+loc[3]] == "=" {
+				after := a.def + loc[1]
+				if after < len(code) &&
+					(code[after] == '=' || code[after] == '>') {
+					continue // comparison or arrow
+				}
+			}
+			firstReassign = a.def + loc[0]
+			break
+		}
 		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
 			if m[0] < a.def || !boundaryBefore(code, m[0]) {
 				continue
 			}
-			reassigned := false
-			for _, loc := range reassignRe.FindAllStringSubmatchIndex(code[a.def:m[0]], -1) {
-				if code[a.def+loc[2]:a.def+loc[3]] == "=" {
-					after := a.def + loc[1]
-					if after < len(code) &&
-						(code[after] == '=' || code[after] == '>') {
-						continue // comparison or arrow
-					}
-				}
-				reassigned = true
-				break
-			}
-			if reassigned {
+			if firstReassign >= 0 && m[0] > firstReassign {
 				continue
 			}
 			callKind := ""
@@ -715,24 +770,51 @@ func parseStringLiteral(s string) (string, string, bool) {
 
 // argLiteral resolves a lexed argument that is exactly
 // one string/template placeholder (optionally
-// parenthesised). Concatenations and interpolated
-// templates are expressions, not literals; an
-// unterminated literal carries a NUL marker and never
-// poses as a value.
+// parenthesised), or a concatenation of placeholders
+// only — "https://partner" + ".example.net" folds to
+// the literal a browser passes. A concatenation glued
+// to any dynamic part, and interpolated templates, are
+// expressions, not literals; an unterminated literal
+// carries a NUL marker and never poses as a value.
 func argLiteral(arg string, literals []string) (string, bool) {
 	arg = strings.TrimSpace(arg)
 	for len(arg) >= 2 && arg[0] == '(' && arg[len(arg)-1] == ')' {
+		// Strip only a paren pair wrapping the whole
+		// argument, not ("a") + ("b")'s outer pair.
+		depth, wraps := 0, true
+		for i := 0; i < len(arg); i++ {
+			switch arg[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(arg)-1 {
+					wraps = false
+				}
+			}
+		}
+		if !wraps || depth != 0 {
+			break
+		}
 		arg = strings.TrimSpace(arg[1 : len(arg)-1])
 	}
-	m := placeholderRe.FindStringSubmatch(arg)
-	if m == nil {
-		return "", false
+	var value strings.Builder
+	for _, part := range strings.Split(arg, "+") {
+		part = strings.TrimSpace(part)
+		for len(part) >= 2 && part[0] == '(' && part[len(part)-1] == ')' {
+			part = strings.TrimSpace(part[1 : len(part)-1])
+		}
+		m := placeholderRe.FindStringSubmatch(part)
+		if m == nil {
+			return "", false
+		}
+		partValue := literalValue(literals, m[1])
+		if strings.Contains(partValue, "\x00") {
+			return "", false
+		}
+		value.WriteString(partValue)
 	}
-	value := literalValue(literals, m[1])
-	if strings.Contains(value, "\x00") {
-		return "", false
-	}
-	return value, true
+	return value.String(), true
 }
 
 // classifyCall judges one window.open call's arguments.
@@ -853,14 +935,20 @@ func originRelation(page *url.URL, raw string) string {
 		}
 		rest := raw[len(m[0]):]
 		switch {
-		case strings.HasPrefix(rest, "/"):
-			// https:/host, https://host, https:///host
-			// all name host as the authority.
+		case strings.HasPrefix(rest, "//"):
+			// https://host and https:///host name host
+			// as the authority.
 			return authority(scheme, strings.TrimLeft(rest, "/"))
 		case scheme == pageScheme:
-			return "same" // https:host/path is relative
+			// https:host/path and https:/host/path are
+			// relative paths on the page origin; only
+			// a double slash introduces an authority
+			// for a same-scheme reference.
+			return "same"
 		default:
-			return authority(scheme, rest)
+			// A cross-scheme http:host or http:/host
+			// names that host as the authority.
+			return authority(scheme, strings.TrimLeft(rest, "/"))
 		}
 	}
 	if strings.HasPrefix(raw, "//") {

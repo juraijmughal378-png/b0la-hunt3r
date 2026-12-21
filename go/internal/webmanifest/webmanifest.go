@@ -55,6 +55,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 const (
 	VerdictHTTPLink            = "webmanifest_http_link"
 	VerdictCrossOriginStartURL = "webmanifest_cross_origin_start_url"
@@ -85,7 +90,9 @@ type Entry struct {
 // a label cannot inject fake Detail lines.
 func cleanLabel(s string) string {
 	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
-		return r <= ' ' || r == 0x7f || unicode.Is(unicode.Cf, r)
+		return r <= ' ' || r == 0x7f || r == 0x85 ||
+			unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
 	}), " ")
 }
 
@@ -129,7 +136,8 @@ func normalizeMethod(method string) string {
 // inject template or Detail lines.
 func cleanSegment(seg string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return -1
 		}
 		return r
@@ -214,8 +222,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(decodePercentHost(ex.URL))
-		if err != nil || page.Host == "" {
+		parsed, err := url.Parse(decodePercentHost(ex.URL))
+		if err != nil {
+			continue
+		}
+		// A page a browser could not have loaded
+		// (non-http(s) scheme, out-of-range port)
+		// invents no manifest signal (wave 18 AV).
+		page, ok := validResolved(parsed)
+		if !ok {
 			continue
 		}
 		template := templateOfURL(page)
@@ -473,7 +488,7 @@ func cleanURLRef(ref string) string {
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
 		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	ref = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(ref)
+	ref = wsStripReplacer.Replace(ref)
 	if scheme := urlSchemeOf(ref); scheme != "" &&
 		scheme != "http" && scheme != "https" {
 		return ref // opaque scheme: backslashes are data
@@ -578,9 +593,9 @@ func normalizedPort(u *url.URL) string {
 // IPv6 spelling and WHATWG IPv4 forms (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433).
 func canonicalHost(host string) string {
-	host = asciiLower(strings.TrimSuffix(host, "."))
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = asciiLower(strings.TrimSuffix(decoded, "."))
+		host = strings.ToLower(strings.TrimSuffix(decoded, "."))
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()
@@ -588,7 +603,107 @@ func canonicalHost(host string) string {
 	if v4, ok := parseWHATWGIPv4(host); ok {
 		return v4
 	}
+	// A punycode label compares as the unicode label it
+	// encodes, so xn--bcher-kva.example and
+	// bücher.example are one host (wave 18 AV).
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492), as in the redirect/pathnorm guards.
+// Bounded and total: malformed input reports false and
+// the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }
 
 // isLoopbackHost reports whether host is a loopback name

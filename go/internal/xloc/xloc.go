@@ -30,8 +30,9 @@
 //     body). The auth check may read one value while the data
 //     layer acts on the other.
 //   - duplicate-param: one parameter repeated in one location
-//     (query or form body) with different values — the classic
-//     HPP shape (`?user_id=123&user_id=456`).
+//     (query, form body, or a duplicated JSON object key) with
+//     different values — the classic HPP shape
+//     (`?user_id=123&user_id=456`, `{"user_id":1,"user_id":2}`).
 //   - array-id: an ID parameter whose JSON value is an array of
 //     more than one distinct ID (`{"user_id": [42, 99]}`) — the
 //     batch shape: the check may see one element while the action
@@ -73,6 +74,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -171,6 +177,11 @@ var sensitiveParts = map[string]bool{
 	"token": true, "session": true, "csrf": true, "auth": true,
 	"password": true, "passwd": true, "pwd": true, "secret": true,
 	"credential": true, "credentials": true,
+	// One-time codes, cookies and nonces are credential
+	// material under an _id name just as tokens are: the
+	// value itself may be the code, not a record id.
+	"otp": true, "totp": true, "passcode": true,
+	"cookie": true, "nonce": true, "bearer": true,
 }
 
 // sensitiveCompounds are glued spellings whose parts do not split.
@@ -345,6 +356,7 @@ func isSensitiveName(name string) bool {
 		"token", "session", "csrf", "password", "passwd", "pwd",
 		"secret", "credential", "credentials", "apikey",
 		"accesskey", "privatekey", "secretkey", "auth",
+		"otp", "totp", "passcode", "cookie", "nonce", "bearer",
 	} {
 		if stem == word || strings.HasSuffix(stem, word) {
 			return true
@@ -581,7 +593,13 @@ func collectableValues(values []string) []string {
 	return distinct(out)
 }
 
-// distinct returns the values deduplicated, in sorted order.
+// maxDistinctValues bounds one printed value set: a
+// conflict needs the distinct values, not ten thousand
+// of them in a report line.
+const maxDistinctValues = 128
+
+// distinct returns the values deduplicated, in sorted
+// order, capped at maxDistinctValues.
 func distinct(values []string) []string {
 	seen := map[string]bool{}
 	out := []string{}
@@ -592,6 +610,9 @@ func distinct(values []string) []string {
 		}
 	}
 	sort.Strings(out)
+	if len(out) > maxDistinctValues {
+		out = out[:maxDistinctValues]
+	}
 	return out
 }
 
@@ -622,7 +643,7 @@ func scalarID(value any) (string, bool) {
 // rule), surrounding padding is trimmed, and backslashes before
 // the query/fragment act as slashes (authority and path).
 func normaliseURLString(raw string) string {
-	s := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	s := wsStripReplacer.Replace(raw)
 	s = strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
 	cut := len(s)
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
@@ -631,16 +652,22 @@ func normaliseURLString(raw string) string {
 	return strings.ReplaceAll(s[:cut], `\`, "/") + s[cut:]
 }
 
-// pathSegments splits a parsed URL path into segment cores:
-// matrix parameters ("1043;jsessionid=…") are stripped so the
-// ID is seen and the matrix value never is, and dot segments
-// are resolved the way servers resolve them.
+// pathSegments splits an escaped URL path into segment
+// cores: matrix parameters ("1043;jsessionid=…") are
+// stripped so the ID is seen and the matrix value never
+// is, each segment is percent-decoded on its own (so an
+// encoded %2F stays data inside one segment instead of
+// forging a nested resource path), and dot segments are
+// resolved the way servers resolve them.
 func pathSegments(path string) []string {
 	segments := []string{}
 	for _, seg := range strings.Split(path, "/") {
 		core := seg
 		if i := strings.Index(core, ";"); i >= 0 {
 			core = core[:i]
+		}
+		if decoded, err := url.PathUnescape(core); err == nil {
+			core = decoded
 		}
 		switch core {
 		case "":
@@ -666,7 +693,18 @@ func pathSegments(path string) []string {
 // redacted here, so credential material in the path cannot
 // leak through a conflict triggered elsewhere. An unparseable
 // URL renders empty rather than echoing the raw string.
+// maxURLScan bounds one recorded URL scanned/rendered;
+// maxBodyScan bounds one request body. Recordings past
+// these are not identifier inventories, they are blobs.
+const (
+	maxURLScan  = 64 << 10
+	maxBodyScan = 4 << 20
+)
+
 func safeURL(rawURL string) string {
+	if len(rawURL) > maxURLScan {
+		return ""
+	}
 	parsed, err := url.Parse(normaliseURLString(rawURL))
 	if err != nil {
 		return ""
@@ -709,11 +747,14 @@ func safeURL(rawURL string) string {
 // pathLast: a bare `id` elsewhere names that resource, not every
 // resource in a nested path.
 func observePath(rawURL string, out *[]observation) {
+	if len(rawURL) > maxURLScan {
+		return
+	}
 	parsed, err := url.Parse(normaliseURLString(rawURL))
 	if err != nil {
 		return
 	}
-	segments := pathSegments(parsed.Path)
+	segments := pathSegments(parsed.EscapedPath())
 	lastID := -1
 	for i, seg := range segments {
 		if isIDShaped(seg) {
@@ -825,6 +866,9 @@ func observePairs(pairs map[string][]string, location string, out *[]observation
 
 // observeQuery collects ID-shaped query parameters.
 func observeQuery(rawURL string, out *[]observation) {
+	if len(rawURL) > maxURLScan {
+		return
+	}
 	parsed, err := url.Parse(normaliseURLString(rawURL))
 	if err != nil {
 		return
@@ -832,71 +876,234 @@ func observeQuery(rawURL string, out *[]observation) {
 	observePairs(parsePairs(parsed.RawQuery), "query", out)
 }
 
-// observeJSON walks a parsed JSON body collecting ID-shaped
-// fields. List items share the list's field path but each
-// element carries its own listScope, so a list of objects each
-// with its own id is not a duplicate; an array value under an
-// ID-like key with more than one distinct ID is kept as an
-// array observation (the batch shape). A sensitive key is
-// never an observation, and neither is a bare id nested under a
-// sensitive parent object.
-func observeJSON(value any, path string, parentKey string, listScope string, out *[]observation) {
-	switch v := value.(type) {
-	case *jsonx.Object:
-		for _, key := range v.Keys {
-			item := v.Values[key]
-			childPath := key
-			if path != "" {
-				childPath = path + "." + key
+// observeJSONField records one JSON object field as an
+// observation when it is ID-shaped. An array value under
+// an ID-like key — or an array of opaque IDs under any
+// key, the scalar rule — with more than one distinct ID
+// is kept as an array observation (the batch shape);
+// nested arrays flatten, so [[1,2]] is the same batch.
+// A sensitive key is never an observation, and neither
+// is a bare id nested under a sensitive parent object.
+func observeJSONField(key string, item any, path, parentKey, listScope string, out *[]observation) {
+	ckey := canonicalKey(key)
+	if isSensitiveName(key) || ckey == "id" && isSensitiveName(parentKey) {
+		return
+	}
+	childPath := key
+	if path != "" {
+		childPath = path + "." + key
+	}
+	if arr, ok := item.([]any); ok {
+		ids, opaque := collectArrayIDs(arr, 0)
+		if len(distinct(ids)) > 1 && (isIDName(key) || opaque) {
+			*out = append(*out, observation{
+				keys:      []string{ckey},
+				location:  "body",
+				fieldPath: childPath,
+				scope:     path,
+				values:    distinct(ids),
+				isArray:   true,
+				bareID:    ckey == "id",
+				parentKey: parentKey,
+				listScope: listScope,
+			})
+		}
+		return
+	}
+	if value, ok := scalarID(item); ok && isCollectableValue(value) {
+		// A UUID/ObjectId-shaped string under any name
+		// is an opaque ID; a plain value needs an
+		// ID-shaped name.
+		if isIDName(key) || isOpaqueShaped(value) {
+			*out = append(*out, observation{
+				keys:      []string{ckey},
+				location:  "body",
+				fieldPath: childPath,
+				scope:     path,
+				values:    []string{normaliseValue(value)},
+				bareID:    ckey == "id",
+				parentKey: parentKey,
+				listScope: listScope,
+			})
+		}
+	}
+}
+
+// collectArrayIDs flattens nested arrays collecting
+// collectable scalar IDs, reporting whether every ID
+// collected is opaque-shaped (UUID/ObjectId). The scan
+// is element-capped: a batch shape needs two distinct
+// IDs, not a million.
+func collectArrayIDs(arr []any, depth int) ([]string, bool) {
+	ids := []string{}
+	opaque := true
+	seen := 0
+	var walk func(items []any, depth int)
+	walk = func(items []any, depth int) {
+		for _, elem := range items {
+			if seen >= 4096 || depth > 512 {
+				return
 			}
-			ckey := canonicalKey(key)
-			bareUnderSensitive := ckey == "id" && isSensitiveName(parentKey)
-			if !isSensitiveName(key) && !bareUnderSensitive {
-				if arr, ok := item.([]any); ok {
-					ids := []string{}
-					for _, elem := range arr {
-						if s, ok := scalarID(elem); ok && isCollectableValue(s) {
-							ids = append(ids, normaliseValue(s))
-						}
-					}
-					if isIDName(key) && len(distinct(ids)) > 1 {
-						*out = append(*out, observation{
-							keys:      []string{ckey},
-							location:  "body",
-							fieldPath: childPath,
-							scope:     path,
-							values:    distinct(ids),
-							isArray:   true,
-							bareID:    ckey == "id",
-							parentKey: parentKey,
-							listScope: listScope,
-						})
-					}
-				} else if s, ok := scalarID(item); ok && isCollectableValue(s) {
-					// A UUID/ObjectId-shaped string under any name
-					// is an opaque ID; a plain value needs an
-					// ID-shaped name.
-					if isIDName(key) || isOpaqueShaped(s) {
-						*out = append(*out, observation{
-							keys:      []string{ckey},
-							location:  "body",
-							fieldPath: childPath,
-							scope:     path,
-							values:    []string{normaliseValue(s)},
-							bareID:    ckey == "id",
-							parentKey: parentKey,
-							listScope: listScope,
-						})
-					}
+			seen++
+			if nested, ok := elem.([]any); ok {
+				walk(nested, depth+1)
+				continue
+			}
+			if value, ok := scalarID(elem); ok && isCollectableValue(value) {
+				if !isOpaqueShaped(value) {
+					opaque = false
 				}
+				ids = append(ids, normaliseValue(value))
 			}
-			observeJSON(item, childPath, key, listScope, out)
 		}
-	case []any:
-		for i, item := range v {
-			elemScope := fmt.Sprintf("%s/%s[%d]", listScope, path, i)
-			observeJSON(item, path, parentKey, elemScope, out)
+	}
+	walk(arr, depth)
+	return ids, opaque && len(ids) > 0
+}
+
+// jsonScanner walks a validated JSON body preserving
+// duplicate object keys: {"user_id":1,"user_id":2} is
+// the JSON form of parameter pollution (first-wins and
+// last-wins parsers disagree), and a map-based parse
+// silently keeps only one value. List items share the
+// list's field path but each element carries its own
+// listScope, so a list of objects each with its own id
+// is not a duplicate.
+type jsonScanner struct {
+	s   string
+	i   int
+	out *[]observation
+}
+
+func (sc *jsonScanner) skipWS() {
+	for sc.i < len(sc.s) {
+		switch sc.s[sc.i] {
+		case ' ', '\t', '\n', '\r':
+			sc.i++
+		default:
+			return
 		}
+	}
+}
+
+// value consumes one JSON value, recording observations
+// inside it, and returns a scalar/array representation
+// of it for the containing field (nil for objects,
+// booleans and null).
+func (sc *jsonScanner) value(path, parentKey, listScope string) any {
+	sc.skipWS()
+	if sc.i >= len(sc.s) {
+		return nil
+	}
+	switch c := sc.s[sc.i]; {
+	case c == '{':
+		sc.object(path, parentKey, listScope)
+		return nil
+	case c == '[':
+		sc.i++
+		elems := []any{}
+		for index := 0; ; index++ {
+			sc.skipWS()
+			if sc.i >= len(sc.s) {
+				return elems
+			}
+			if sc.s[sc.i] == ']' {
+				sc.i++
+				return elems
+			}
+			elemScope := fmt.Sprintf("%s/%s[%d]", listScope, path, index)
+			elems = append(elems, sc.value(path, parentKey, elemScope))
+			sc.skipWS()
+			if sc.i < len(sc.s) && sc.s[sc.i] == ',' {
+				sc.i++
+			}
+		}
+	case c == '"':
+		return sc.str()
+	case c == 't':
+		sc.literal("true")
+		return true
+	case c == 'f':
+		sc.literal("false")
+		return false
+	case c == 'n':
+		sc.literal("null")
+		return nil
+	default:
+		start := sc.i
+		for sc.i < len(sc.s) &&
+			strings.ContainsRune("-+0123456789.eE", rune(sc.s[sc.i])) {
+			sc.i++
+		}
+		if sc.i == start {
+			sc.i++ // never stall on unexpected input
+			return nil
+		}
+		return json.Number(sc.s[start:sc.i])
+	}
+}
+
+func (sc *jsonScanner) object(path, parentKey, listScope string) {
+	sc.i++ // consume '{'
+	for {
+		sc.skipWS()
+		if sc.i >= len(sc.s) {
+			return
+		}
+		if sc.s[sc.i] == '}' {
+			sc.i++
+			return
+		}
+		if sc.s[sc.i] != '"' {
+			sc.i++ // never stall on unexpected input
+			continue
+		}
+		key := sc.str()
+		sc.skipWS()
+		if sc.i < len(sc.s) && sc.s[sc.i] == ':' {
+			sc.i++
+		}
+		childPath := key
+		if path != "" {
+			childPath = path + "." + key
+		}
+		item := sc.value(childPath, key, listScope)
+		observeJSONField(key, item, path, parentKey, listScope, sc.out)
+		sc.skipWS()
+		if sc.i < len(sc.s) && sc.s[sc.i] == ',' {
+			sc.i++
+		}
+	}
+}
+
+// str consumes one JSON string and returns its decoded
+// value, so "user_id" and "user\u005fid" are the same key.
+func (sc *jsonScanner) str() string {
+	start := sc.i
+	sc.i++ // consume opening quote
+	for sc.i < len(sc.s) {
+		switch sc.s[sc.i] {
+		case '\\':
+			sc.i += 2
+		case '"':
+			sc.i++
+			var decoded string
+			if err := json.Unmarshal([]byte(sc.s[start:sc.i]), &decoded); err == nil {
+				return decoded
+			}
+			return sc.s[start+1 : sc.i-1]
+		default:
+			sc.i++
+		}
+	}
+	return sc.s[start+1:]
+}
+
+func (sc *jsonScanner) literal(word string) {
+	if strings.HasPrefix(sc.s[sc.i:], word) {
+		sc.i += len(word)
+	} else {
+		sc.i++
 	}
 }
 
@@ -940,6 +1147,9 @@ func jsonTooDeep(body string) bool {
 // form-encoded pairs is treated as a form body. A body that is
 // neither yields nothing.
 func observeBody(body string, out *[]observation) {
+	if len(body) > maxBodyScan {
+		return
+	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" {
 		return
@@ -948,11 +1158,13 @@ func observeBody(body string, out *[]observation) {
 		if jsonTooDeep(trimmed) {
 			return
 		}
-		parsed, err := jsonx.Parse([]byte(trimmed))
-		if err != nil {
+		if _, err := jsonx.Parse([]byte(trimmed)); err != nil {
 			return
 		}
-		observeJSON(parsed, "", "", "", out)
+		// The body is valid JSON; walk the raw text so
+		// duplicate object keys survive as observations.
+		scanner := &jsonScanner{s: trimmed, out: out}
+		scanner.value("", "", "")
 		return
 	}
 	observePairs(parsePairs(trimmed), "body", out)
@@ -973,31 +1185,69 @@ func observeExchange(exchange models.Exchange) []observation {
 var wrapperParents = map[string]bool{
 	"data": true, "result": true, "item": true, "record": true,
 	"object": true, "response": true, "payload": true, "entry": true,
+	// GraphQL envelopes: {"variables":{"id":…}} and
+	// {"input":{"id":…}} carry the resource id itself.
+	// Keys are canonical forms ("variables" -> "variable").
+	"variable": true, "input": true,
 }
 
-// cleanLabel sanitises an identity label for output: padding
-// trimmed, whitespace runs (including newlines) collapsed to one
-// space and format characters dropped, so a padded or hostile
-// label cannot inject extra report lines.
+// cleanLabel sanitises an identity label for output:
+// padding trimmed, whitespace runs (including newlines)
+// collapsed to one space, format and control characters
+// (an ANSI escape above all) dropped, and length capped,
+// so a padded or hostile label cannot inject extra
+// report lines or terminal escapes.
 func cleanLabel(label string) string {
 	var b strings.Builder
 	for _, r := range label {
-		if isFormatRune(r) {
+		switch {
+		case isFormatRune(r):
 			continue
+		case r < 0x20 || r >= 0x7f && r <= 0x9f:
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
 		}
-		b.WriteRune(r)
 	}
-	return strings.Join(strings.Fields(b.String()), " ")
+	joined := strings.Join(strings.Fields(b.String()), " ")
+	if runes := []rune(joined); len(runes) > 128 {
+		joined = strings.TrimSpace(string(runes[:128]))
+	}
+	return joined
 }
 
-// cleanMethod normalises an HTTP method for output: the first
-// whitespace-delimited token, upper-cased (" get\nFAKE" is GET).
+// cleanMethod normalises an HTTP method for output: the
+// first whitespace-delimited token, token characters
+// only, upper-cased and capped (" get\nFAKE" is GET, a
+// control glued inside the token ends it).
 func cleanMethod(method string) string {
 	fields := strings.Fields(cleanLabel(method))
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.ToUpper(fields[0])
+	var b strings.Builder
+	for _, r := range fields[0] {
+		switch {
+		case r >= 'a' && r <= 'z':
+			b.WriteRune(r - 'a' + 'A')
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+			b.WriteRune(r)
+		default:
+			// A non-token character ends the method.
+			if b.Len() > 0 {
+				return capMethod(b.String())
+			}
+		}
+	}
+	return capMethod(b.String())
+}
+
+func capMethod(method string) string {
+	if len(method) > 32 {
+		return method[:32]
+	}
+	return method
 }
 
 // conflictSignature identifies a conflict by everything it

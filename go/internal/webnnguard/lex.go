@@ -38,7 +38,7 @@ func extractJS(body string) []string {
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -300,7 +300,7 @@ func isEventHandlerAttr(attr string) bool {
 }
 
 func executableScriptType(typ string) bool {
-	typ = strings.ToLower(strings.TrimSpace(typ))
+	typ = asciiLower(strings.TrimSpace(typ))
 	if i := strings.Index(typ, ";"); i >= 0 {
 		typ = strings.TrimSpace(typ[:i])
 	}
@@ -328,7 +328,7 @@ func parseAttrs(s string) map[string]string {
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := asciiLower(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -758,4 +758,20 @@ func literalValue(literals []string, idx string) string {
 		return ""
 	}
 	return literals[n]
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices align with the original:
+// strings.ToLower shrinks e.g. Kelvin signs (and expands
+// dotted capital I), shifting every later offset — the
+// extractor sliced tag names out of the lowered copy at
+// original offsets and panicked (wave 18 AV).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
 }

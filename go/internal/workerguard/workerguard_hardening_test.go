@@ -58,7 +58,7 @@ func TestHardeningConstructorSpellings(t *testing.T) {
 // origin, a non-default port is not.
 func TestHardeningLiteralAndURLCleanup(t *testing.T) {
 	cases := []struct{ body, want string }{
-		{`new Worker("https:\\cdn.other.test\w.js")`, VerdictCrossOriginScript},
+		{`new Worker("https:\\\\cdn.other.test\\w.js")`, VerdictCrossOriginScript},
 		{`new Worker("\\/\\/cdn.other.test/w.js")`, VerdictCrossOriginScript},
 		{`new Worker("\x68ttps://cdn.other.test/w.js")`, VerdictCrossOriginScript},
 		{"new Worker(\"ht\\ttps://cdn.other.test/w.js\")", VerdictCrossOriginScript},

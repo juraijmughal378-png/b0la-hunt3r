@@ -163,6 +163,8 @@ func TestWave62LoopbackAndHostSpellings(t *testing.T) {
 		{"http://127.0.0.1/app", `new Worker("http://%31%32%37.0.0.1/w.js")`},
 		{"http://localhost/app", `new Worker("http://%6cocalhost/w.js")`},
 		{"https://app.example.test/app", `new Worker("https://APP.example.test./w.js")`},
+		{"https://app.example.test/app", `new Worker("https:cdn.other.test/w.js")`},
+		{"https://app.example.test/app", `new Worker("https:/cdn.other.test/w.js")`},
 	}
 	for _, tc := range quiet {
 		entries := Analyze([]models.Exchange{page(tc.pageURL, tc.body)})
@@ -177,7 +179,8 @@ func TestWave62LoopbackAndHostSpellings(t *testing.T) {
 		`new Worker("http://128.0.0.1/w.js")`,
 		`new Worker("http://[::2]/w.js")`,
 		`new Worker("https://%63dn.other.test/w.js")`,
-		`new Worker("https:cdn.other.test/w.js")`,
+		`new Worker("http:cdn.other.test/w.js")`,
+		`new Worker("http:/cdn.other.test/w.js")`,
 	} {
 		entries := Analyze([]models.Exchange{
 			page("https://app.example.test/app", body),

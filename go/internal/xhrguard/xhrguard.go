@@ -34,6 +34,7 @@
 package xhrguard
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -181,7 +182,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-const chainPat = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*`
+// Identifiers may carry non-ASCII letters (ßx, xé): the
+// lexer has already folded unicode whitespace, so a
+// non-ASCII byte in code position is identifier material
+// for receiver-matching purposes.
+const identStartPat = `(?:[A-Za-z_$]|[^\x00-\x7F])`
+const identPartPat = `(?:[A-Za-z0-9_$]|[^\x00-\x7F])`
+const chainPat = identStartPat + identPartPat +
+	`*(?:\s*\.\s*` + identStartPat + identPartPat + `*)*`
 
 var (
 	// A receiver is a dotted chain (obj.xhr), a
@@ -193,10 +201,15 @@ var (
 	xhrOpenCallRe = regexp.MustCompile(
 		`(` + chainPat + `)\s*\.\s*open\s*\.\s*(call|apply)\s*\(\s*(` + chainPat + `)?\s*,`)
 	withCredentialsRe = regexp.MustCompile(
-		`(?:\(\s*(` + chainPat + `)\s*\)|(` + chainPat + `))\s*\.\s*withCredentials\s*=\s*`)
+		`(?:\(\s*(` + chainPat + `)\s*\)|(` + chainPat + `))\s*\.\s*withCredentials\s*(\|\|=|&&=|\?\?=|=)\s*`)
+	// x.open.bind(x[, "GET"])("GET"/url, ...): the bound
+	// thisArg is the receiver, an optional bound literal
+	// is the method.
+	xhrOpenBindRe = regexp.MustCompile(
+		`(` + chainPat + `)\s*\.\s*open\s*\.\s*bind\s*\(\s*(` + chainPat + `)\s*(?:,\s*((?:\x01[0-9]+\x02)(?:\s*\+\s*\x01[0-9]+\x02)*)\s*)?\)\s*\(`)
 	aliasRe = regexp.MustCompile(
 		`(?:^|[^A-Za-z0-9_$.])(?:var\s+|let\s+|const\s+)?` +
-			`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(` + chainPat + `)\s*\)?\s*(?:[;,)\]}]|$)`)
+			`(` + identStartPat + identPartPat + `*)\s*=\s*\(?\s*(` + chainPat + `)\s*\)?\s*(?:[;,)\]}]|$)`)
 	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 )
 
@@ -217,7 +230,11 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		code, literals := lexJS(snippet)
 		aliases := receiverAliases(code)
 		credentialed := credentialedReceivers(code, literals, aliases)
-		record := func(receiver string, pos int, apply bool) {
+		record := func(receiver string, pos int, apply bool, presetMethod string) {
+			switch receiver {
+			case "null", "undefined", "true", "false":
+				return // a literal thisArg/receiver is no XHR
+			}
 			if apply {
 				pos = skipSpace(code, pos)
 				if pos >= len(code) || code[pos] != '[' {
@@ -225,15 +242,24 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 				pos++
 			}
-			method, end, ok := literalExpr(code, literals, pos)
-			if !ok || !httpMethods[strings.ToUpper(method)] {
+			method := presetMethod
+			end := pos
+			if method == "" {
+				var ok bool
+				method, end, ok = literalExpr(code, literals, pos)
+				if !ok {
+					return
+				}
+				end = skipSpace(code, end)
+				if end >= len(code) || code[end] != ',' {
+					return
+				}
+				end++
+			}
+			if !httpMethods[strings.ToUpper(method)] {
 				return
 			}
-			end = skipSpace(code, end)
-			if end >= len(code) || code[end] != ',' {
-				return
-			}
-			literal, end, ok := literalExpr(code, literals, end+1)
+			literal, end, ok := literalExpr(code, literals, end)
 			if !ok {
 				return
 			}
@@ -282,7 +308,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if !ok {
 				continue
 			}
-			record(receiver, m[1], false)
+			record(receiver, m[1], false, "")
 		}
 		for _, m := range xhrOpenCallRe.FindAllStringSubmatchIndex(code, -1) {
 			if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
@@ -298,7 +324,25 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if isPopupReceiver(receiver) {
 				continue
 			}
-			record(receiver, m[1], code[m[4]:m[5]] == "apply")
+			record(receiver, m[1], code[m[4]:m[5]] == "apply", "")
+		}
+		for _, m := range xhrOpenBindRe.FindAllStringSubmatchIndex(code, -1) {
+			if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
+				continue
+			}
+			receiver := resolveReceiver(code[m[4]:m[5]], aliases)
+			if isPopupReceiver(receiver) {
+				continue
+			}
+			preset := ""
+			if m[6] >= 0 {
+				method, end, ok := literalExpr(code, literals, m[6])
+				if !ok || skipSpace(code, end) != m[7] {
+					continue
+				}
+				preset = method
+			}
+			record(receiver, m[1], false, preset)
 		}
 	}
 }
@@ -393,14 +437,22 @@ func normalizeChain(chain string) string {
 // credentialedReceivers judges withCredentials by its
 // last simple assignment per receiver name: a later
 // false/0/""/unknown value clears an earlier true, and a
-// compound expression is not a plain true.
+// compound expression is not a plain true. Logical
+// assignment keeps its browser semantics: ||= with a
+// truthy literal ends true whatever came before, &&=
+// with a falsy/unknown value ends not-credentialed, and
+// ??= never assigns at all — the IDL boolean attribute
+// coerces to false, never null/undefined, so the prior
+// value stands.
 func credentialedReceivers(code string, literals []string, aliases map[string]string) map[string]bool {
 	credentialed := map[string]bool{}
 	for _, m := range withCredentialsRe.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
 			continue
 		}
-		if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+		op := code[m[6]:m[7]]
+		if op == "=" && m[1] < len(code) &&
+			(code[m[1]] == '=' || code[m[1]] == '>') {
 			continue // == / === / => is not an assignment
 		}
 		chain := ""
@@ -414,45 +466,71 @@ func credentialedReceivers(code string, literals []string, aliases map[string]st
 		} else {
 			chain = code[m[4]:m[5]]
 		}
-		credentialed[resolveReceiver(chain, aliases)] =
-			simpleTruthy(code, literals, m[1])
+		receiver := resolveReceiver(chain, aliases)
+		truthy, known := simpleValue(code, literals, m[1])
+		switch op {
+		case "=":
+			credentialed[receiver] = truthy
+		case "||=":
+			if known && truthy {
+				credentialed[receiver] = true
+			}
+		case "&&=":
+			if !known || !truthy {
+				credentialed[receiver] = false
+			}
+		case "??=":
+			// Never assigns on a boolean attribute.
+		}
 	}
 	return credentialed
 }
 
-// simpleTruthy reports whether the expression at i is a
-// single truthy literal (true, !0, !!true, (true), a
-// non-zero number, a non-empty string) followed by a
-// statement terminator.
-func simpleTruthy(code string, literals []string, i int) bool {
-	negations := 0
-	for i < len(code) && code[i] == '!' {
-		negations++
-		i = skipSpace(code, i+1)
+// simpleValue reports whether the expression at i is a
+// single literal (true, !0, (!false), ((!!1)), a non-zero
+// number, a non-empty string) followed by a statement
+// terminator, and whether that value is known at all: a
+// compound expression is unknown, not falsy.
+func simpleValue(code string, literals []string, i int) (bool, bool) {
+	truthy, end, known := simpleExpr(code, literals, i, 0)
+	if !known {
+		return false, false
 	}
-	parens := 0
-	for i < len(code) && code[i] == '(' {
-		parens++
-		i = skipSpace(code, i+1)
+	end = skipSpace(code, end)
+	if end < len(code) && !strings.ContainsRune(";,)]}", rune(code[end])) {
+		return false, false // compound expression: not a plain value
+	}
+	return truthy, true
+}
+
+// simpleExpr reads one possibly negated/parenthesised
+// literal at i, returning its truthiness, the index just
+// past it, and whether it was a plain literal at all.
+func simpleExpr(code string, literals []string, i, depth int) (bool, int, bool) {
+	if depth > 32 {
+		return false, i, false
+	}
+	i = skipSpace(code, i)
+	if i < len(code) && code[i] == '!' {
+		truthy, end, known := simpleExpr(code, literals, i+1, depth+1)
+		return !truthy, end, known
+	}
+	if i < len(code) && code[i] == '(' {
+		truthy, end, known := simpleExpr(code, literals, i+1, depth+1)
+		if !known {
+			return false, i, false
+		}
+		end = skipSpace(code, end)
+		if end >= len(code) || code[end] != ')' {
+			return false, i, false
+		}
+		return truthy, end + 1, true
 	}
 	truthy, n := simpleLiteral(code, literals, i)
 	if n == 0 {
-		return false
+		return false, i, false
 	}
-	end := skipSpace(code, i+n)
-	for ; parens > 0; parens-- {
-		if end >= len(code) || code[end] != ')' {
-			return false
-		}
-		end = skipSpace(code, end+1)
-	}
-	if end < len(code) && !strings.ContainsRune(";,)]}", rune(code[end])) {
-		return false // compound expression: not a plain value
-	}
-	if negations%2 == 1 {
-		return !truthy
-	}
-	return truthy
+	return truthy, i + n, true
 }
 
 // simpleLiteral reads one literal at i, returning its
@@ -491,16 +569,21 @@ func simpleLiteral(code string, literals []string, i int) (bool, int) {
 		} {
 			if strings.HasPrefix(token, prefix) {
 				n, err := strconv.ParseUint(token[2:], base, 64)
-				if err != nil {
+				if err != nil && !errors.Is(err, strconv.ErrRange) {
 					return false, 0
 				}
+				// An overflowing integer literal is a
+				// large non-zero number in a browser,
+				// not an unknown value.
 				return n != 0, j
 			}
 		}
 		f, err := strconv.ParseFloat(token, 64)
-		if err != nil {
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
 			return false, 0
 		}
+		// 1e999 is Infinity (truthy), 1e-999 underflows
+		// to 0 (falsy): the range-error value decides.
 		return f != 0, j
 	}
 	return false, 0
@@ -734,6 +817,9 @@ func templateOf(raw string) string {
 	}
 	parts := []string{}
 	for _, seg := range strings.Split(u.Path, "/") {
+		if len(parts) >= 32 {
+			break // a pathological path stays one line
+		}
 		if seg == "" {
 			continue
 		}
@@ -753,6 +839,9 @@ func templateOf(raw string) string {
 		} else if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
+			if runes := []rune(seg); len(runes) > 64 {
+				seg = string(runes[:64])
+			}
 			parts = append(parts, models.FoldPathSegment(seg))
 		}
 	}
@@ -802,7 +891,11 @@ func normalizeIdentity(label string) string {
 		}
 		return r
 	}, label)
-	return strings.Join(strings.Fields(cleaned), " ")
+	joined := strings.Join(strings.Fields(cleaned), " ")
+	if runes := []rune(joined); len(runes) > 128 {
+		joined = strings.TrimSpace(string(runes[:128]))
+	}
+	return joined
 }
 
 // normalizeMethod folds an exchange method to one token:
@@ -826,6 +919,9 @@ func normalizeMethod(method string) string {
 	}
 	if cleaned == "" {
 		return "-"
+	}
+	if len(cleaned) > 32 {
+		cleaned = cleaned[:32]
 	}
 	return cleaned
 }

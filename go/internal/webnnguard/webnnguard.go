@@ -59,16 +59,36 @@ type Entry struct {
 	Shapes     []string
 }
 
+// cleanLabel collapses whitespace/control/format runs so
+// a label cannot inject fake Detail lines (wave 18 AV).
+func cleanLabel(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return r <= ' ' || r == 0x7f || r == 0x85 ||
+			unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+	}), " ")
+}
+
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Template = cleanLabel(e.Template)
+	e.Method = cleanLabel(e.Method)
+	ids := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		ids[i] = cleanLabel(id)
+	}
+	shapeLabels := make([]string, len(e.Shapes))
+	for i, shape := range e.Shapes {
+		shapeLabels[i] = cleanLabel(shape)
+	}
+	idsJoined := strings.Join(ids, ", ")
+	shapes := strings.Join(shapeLabels, ", ")
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses WebNN (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapes, e.Hits, idsJoined, e.Statuses)
 	}
 	return fmt.Sprintf("%s %s uses WebNN (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		e.Method, e.Template, shapes, e.Hits, idsJoined, e.Statuses)
 }
 
 // Analyze inventories WebNN shapes in served responses,
@@ -90,8 +110,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		page, err := parsePage(ex.URL)
-		if err != nil || page.Host == "" {
+		if err != nil || page.Host == "" ||
+			!strings.EqualFold(page.Scheme, "http") &&
+				!strings.EqualFold(page.Scheme, "https") {
 			continue
+		}
+		// A page a browser could not have loaded
+		// (out-of-range port) invents no signal.
+		if port := page.Port(); port != "" {
+			if n, perr := strconv.Atoi(port); perr != nil || n > 65535 {
+				continue
+			}
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
@@ -108,7 +137,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -170,7 +201,10 @@ var (
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
-var scanNeedles = []string{"mlgraph", "graphbuilder", "context", "tensor", `\u`}
+// "&#" covers event-handler attributes whose keyword
+// letters are numeric character references: the attribute
+// is entity-decoded before it runs (wave 18 AV).
+var scanNeedles = []string{"mlgraph", "graphbuilder", "context", "tensor", `\u`, "&#"}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert. A bare
@@ -190,7 +224,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	// shape carries a needle (or a \u escape spelling
 	// one); bodies without any cannot match, so skip
 	// the lex entirely on large benign bodies.
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	hit := false
 	for _, needle := range scanNeedles {
 		if strings.Contains(lower, needle) {
@@ -342,6 +376,9 @@ func shadowedGlobal(code, name string) bool {
 	decls := []string{
 		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
 		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bimport\s*\{[^}]*\bas\s+` + q + `\b`,
+		`\b(?:let|var)\s+` + q + `\s*(?:;|,|\)|\bin\b|\bof\b)`,
+		`\b(?:const|let|var)\s*\[[^\[\]]*\b` + q + `\b`,
 		`\bcatch\s*\(\s*` + q + `\b`,
 		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
 		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
@@ -352,7 +389,10 @@ func shadowedGlobal(code, name string) bool {
 			return true
 		}
 	}
-	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	// First or later declarator, parameter default or a
+	// plain reassignment: `, name =` binds name too.
+	assignRe := regexp.MustCompile(
+		`(?:\b(?:const|let|var)\s+|,\s*)` + q + `\s*=`)
 	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {

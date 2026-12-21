@@ -74,20 +74,17 @@ func TestHardeningLiteralAndURLCleanup(t *testing.T) {
 	}
 }
 
-// A concatenated literal is an expression, not a literal:
-// its pieces must not be glued into a fake literal value.
-// A comment before the first argument does not make the
-// URL dynamic.
+// A concatenation of literals only folds to the literal
+// a browser passes, so "java" + "script:..." is a
+// javascript: URL, not a dynamic one. A comment before
+// the first argument does not make the URL dynamic.
 func TestHardeningArgumentShapes(t *testing.T) {
 	entries := Analyze([]models.Exchange{
 		page("https://app.example.test/x",
 			`window.open("java" + "script:alert(1)")`),
 	})
-	if _, ok := verdicts(entries)[VerdictJavaScriptURL]; ok {
-		t.Fatalf("concatenation must not read as javascript literal: %+v", entries)
-	}
-	if _, ok := verdicts(entries)[VerdictDynamicURL]; !ok {
-		t.Fatalf("concatenation entries = %+v, want dynamic", entries)
+	if !verdicts(entries)[VerdictJavaScriptURL].Loud {
+		t.Fatalf("literal concatenation entries = %+v, want javascript loud", entries)
 	}
 	entries = Analyze([]models.Exchange{
 		page("https://app.example.test/x",
