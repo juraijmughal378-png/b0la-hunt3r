@@ -147,7 +147,9 @@ func TestHardeningShapeCorpus(t *testing.T) {
 		page("https://app.example.test/a", "<\x00h\x00t\x00m\x00l\x00>\x00", "text/plain; charset=utf-8"),
 	})
 	by := verdicts(entries)
-	if by[VerdictTypeMatchesBody].Hits != 1 ||
+	// Wave 41 CU: the mp42/video body now matches as
+	// media->media instead of falling silent as "other".
+	if by[VerdictTypeMatchesBody].Hits != 2 ||
 		by[VerdictHTMLBodyNonHTMLType].Hits != 2 {
 		t.Fatalf("ftyp/utf16 = %+v", entries)
 	}

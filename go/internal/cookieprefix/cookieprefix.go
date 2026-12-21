@@ -54,15 +54,23 @@
 package cookieprefix
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 const (
 	VerdictHostViolation   = "cookieprefix_host_violation"
@@ -72,6 +80,19 @@ const (
 	VerdictSecureOK        = "cookieprefix_secure_ok"
 	VerdictUnjudgeable     = "cookieprefix_unjudgeable"
 )
+
+// knownShapes is every shape judge can emit; Detail
+// prints no other shape string.
+var knownShapes = map[string]bool{
+	"missing-secure": true, "domain-present": true,
+	"path-absent": true, "path-not-root": true,
+	"insecure-transport":       true,
+	"host-contract-kept":       true,
+	"secure-contract-kept":     true,
+	"host-prefix-wrong-case":   true,
+	"secure-prefix-wrong-case": true,
+	"no-cookie-flags":          true,
+}
 
 // Entry is one aggregated cookieprefix signal. Shapes
 // names the broken rules (missing-secure, domain-present,
@@ -90,28 +111,76 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Hand-built entries get the same scrubbing Analyze
+	// applies, so a secret-shaped method, template,
+	// identity or shape never prints (2026-12-19).
+	method := normalizeMethod(e.Method)
+	template := scrubTemplate(e.Template)
+	var idList []string
+	for _, id := range e.Identities {
+		if id = normalizeLabel(id); id != "" {
+			idList = append(idList, id)
+		}
+	}
+	ids := strings.Join(capDedup(idList), ", ")
+	var shapeList []string
+	for _, s := range e.Shapes {
+		if knownShapes[s] {
+			shapeList = append(shapeList, s)
+		}
+	}
+	shapes := strings.Join(capDedup(shapeList), ", ")
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	if shapes == "" && len(e.Shapes) > 0 {
+		shapes = "unrecognised shapes"
+	}
 	switch e.Verdict {
 	case VerdictHostViolation:
 		return fmt.Sprintf("%s %s sets a __Host- cookie breaking its prefix contract (%s) — signal only: browsers reject such cookies or the name promises host-pinning the attributes do not keep (cookie tossing); %d hit(s), identities %s, statuses %v — fix if confirmed: set Secure, Path=/ and no Domain on __Host- cookies, or drop the prefix",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictCaseMismatch:
 		return fmt.Sprintf("%s %s sets a cookie whose name carries a prefix in the wrong case (%s) — signal only: browsers match __Host-/__Secure- case-sensitively, so this cookie earns no prefix protection; %d hit(s), identities %s, statuses %v — fix if confirmed: rename with the exact-case prefix and keep its contract, or drop the prefix letters",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictSecureViolation:
 		return fmt.Sprintf("%s %s sets a __Secure- cookie without the Secure attribute (%s) — signal only: the prefix contract is broken and the cookie can travel over plaintext http; %d hit(s), identities %s, statuses %v — fix if confirmed: add Secure or drop the prefix",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictHostOK:
 		return fmt.Sprintf("%s %s sets a __Host- cookie keeping its prefix contract (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictSecureOK:
 		return fmt.Sprintf("%s %s sets a __Secure- cookie keeping its prefix contract (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	default:
 		return fmt.Sprintf("%s %s sets a cookie whose attribute flags were not captured, so prefix rules cannot be judged (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	}
+}
+
+// capDedup de-duplicates a Detail list and caps it, so a
+// hand-built entry with a huge or repeated identity/shape
+// list cannot mint an unbounded Detail line (wave 41,
+// mirroring basetag wave 38).
+func capDedup(list []string) []string {
+	seen := map[string]bool{}
+	out := list[:0]
+	for _, v := range list {
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+		if len(out) == 64 {
+			break
+		}
+	}
+	return out
 }
 
 // Analyze inventories cookie prefix shapes in recorded
@@ -141,7 +210,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if id := normalizeLabel(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		for _, s := range shapes {
 			g.shapes[s] = true
@@ -151,7 +222,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
 		for _, h := range ex.ResponseHeaders {
-			if !h.Present || !strings.EqualFold(strings.TrimSpace(h.Name), "set-cookie") {
+			if !h.Present || normalizeHeaderName(h.Name) != "set-cookie" {
 				continue
 			}
 			if len(h.Cookies) == 0 {
@@ -200,7 +271,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // plaintext http on a non-localhost origin, where the
 // prefix contract cannot hold whatever the attributes say.
 func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
-	switch strings.ToLower(strings.TrimSpace(c.Prefix)) {
+	prefix := normalizePrefixCategory(c.Prefix)
+	switch prefix {
 	case "host-case":
 		return VerdictCaseMismatch, true, []string{"host-prefix-wrong-case"}
 	case "secure-case":
@@ -216,7 +288,7 @@ func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 		if c.DomainPresent {
 			broken = append(broken, "domain-present")
 		}
-		if !c.PathPresent {
+		if !c.PathPresent && !c.PathRoot {
 			broken = append(broken, "path-absent")
 		} else if !c.PathRoot {
 			broken = append(broken, "path-not-root")
@@ -242,8 +314,33 @@ func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 	}
 }
 
+// normalizePrefixCategory folds recorder drift in the
+// prefix category: case, lookalikes, unicode spaces,
+// hyphens and dots as separators all name the same
+// category (wave 41). Unknown categories — including
+// the literal __Host- name, which is not a category —
+// still judge nothing.
+func normalizePrefixCategory(prefix string) string {
+	prefix = strings.ToLower(strings.TrimSpace(foldLookalikes(prefix)))
+	prefix = strings.Map(func(r rune) rune {
+		switch {
+		case r == '_' || r == '.' || r == ' ' || r == '\t' ||
+			r == '\n' || r == '\r' || r == 0x00a0 ||
+			r >= 0x2000 && r <= 0x200a || r == 0x202f ||
+			r == 0x205f || r == 0x3000 ||
+			r >= 0x2010 && r <= 0x2015 || r == 0x2212:
+			return '-'
+		}
+		return r
+	}, prefix)
+	for strings.Contains(prefix, "--") {
+		prefix = strings.ReplaceAll(prefix, "--", "-")
+	}
+	return prefix
+}
+
 // insecureTransport reports whether the exchange URL is
-// plaintext http on a non-localhost host. Localhost and
+// plaintext http/ws on a non-localhost host. Localhost and
 // loopback are potentially trustworthy origins where
 // browsers accept Secure cookies over http, so lab
 // recordings there are not flagged for transport alone.
@@ -256,11 +353,35 @@ func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 // dotted decimal before the check (wave 39). A hostless
 // or unparseable URL invents no transport shape.
 func insecureTransport(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+	normalized := normalizeRawURL(raw)
+	u, err := url.Parse(normalized)
+	if err != nil {
+		// A plaintext http URL Go cannot parse (e.g. an
+		// encoded tab/space/slash glued into the host,
+		// localhost%09.evil.example) is not thereby a
+		// trustworthy origin: flag it unless the authority
+		// is plainly loopback. A hostless URL still
+		// invents no shape (wave 11).
+		return unparseableHTTPInsecure(normalized)
+	}
+	// ws:// is plaintext HTTP upgrade transport: a
+	// Set-Cookie on the handshake travels unencrypted
+	// exactly as over http:// (wave 23).
+	if !strings.EqualFold(u.Scheme, "http") &&
+		!strings.EqualFold(u.Scheme, "ws") {
 		return false
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := u.Hostname()
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	// Fullwidth and unicode-dot spellings name the same
+	// host in a browser; homoglyphs deliberately do not
+	// fold here — a Cyrillic lookalike of localhost is an
+	// external host, not loopback (2026-12-19).
+	host = foldFullwidthFormat(host)
+	host = strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(host)
+	host = strings.TrimRight(strings.ToLower(host), ".")
 	if host == "" {
 		return false
 	}
@@ -272,6 +393,52 @@ func insecureTransport(raw string) bool {
 	}
 	if canonical, ok := parseWHATWGIPv4(host); ok {
 		return !strings.HasPrefix(canonical, "127.")
+	}
+	return true
+}
+
+// unparseableHTTPInsecure judges an http URL url.Parse
+// rejected: insecure unless its authority host, after
+// percent-decoding and fullwidth/unicode-dot folding, is
+// plainly localhost/loopback or absent.
+func unparseableHTTPInsecure(raw string) bool {
+	i := strings.Index(raw, ":")
+	if i <= 0 || (!strings.EqualFold(raw[:i], "http") &&
+		!strings.EqualFold(raw[:i], "ws")) {
+		return false
+	}
+	rest := strings.TrimPrefix(raw[i+1:], "//")
+	authority := rest
+	if j := strings.IndexAny(authority, "/?#"); j >= 0 {
+		authority = authority[:j]
+	}
+	if j := strings.LastIndex(authority, "@"); j >= 0 {
+		authority = authority[j+1:]
+	}
+	host := authority
+	if strings.HasPrefix(host, "[") {
+		if j := strings.Index(host, "]"); j >= 0 {
+			host = host[1:j]
+		}
+	} else if j := strings.LastIndex(host, ":"); j >= 0 {
+		host = host[:j]
+	}
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
+	}
+	host = foldFullwidthFormat(host)
+	host = strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(host)
+	host = strings.TrimRight(strings.ToLower(host), ".")
+	if host == "" || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	if canonical, ok := parseWHATWGIPv4(host); ok &&
+		strings.HasPrefix(canonical, "127.") {
+		return false
 	}
 	return true
 }
@@ -338,33 +505,255 @@ func parseIPv4Part(part string) (uint64, bool) {
 }
 
 // templateOf collapses ID-like path segments so the same
-// endpoint groups together; matrix parameters are dropped.
+// endpoint groups together; matrix parameters are dropped,
+// dot segments resolve as a browser resolves them, and
+// secret-shaped segments never print (2026-12-19).
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := url.Parse(normalizeRawURL(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
+	escaped := u.EscapedPath()
+	if escaped == "" {
+		escaped = u.Path
+	}
+	path := strings.ReplaceAll(foldLookalikes(escaped), "\\", "/")
 	parts := []string{}
-	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == "" {
-			continue
-		}
+	for _, seg := range strings.Split(path, "/") {
+		// Matrix parameters strip first, so "..;jsessionid=x"
+		// resolves as the dot segment a browser resolves.
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		if seg == "" {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			decoded = seg
+		}
+		// Percent-encoded lookalike/format bytes fold
+		// like their literal spellings (wave 23).
+		decoded = foldLookalikes(decoded)
+		if decoded == "" || decoded == "." {
 			continue
 		}
-		if isIDShaped(seg) {
+		if decoded == ".." {
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+			continue
+		}
+		// An encoded slash/backslash is one segment, not
+		// a separator: it neither resolves dot segments
+		// nor groups with the split spelling, and a
+		// credential-shaped part redacts the whole
+		// segment (wave 23).
+		if strings.ContainsAny(decoded, "/\\") {
+			redact := false
+			for _, part := range strings.FieldsFunc(decoded,
+				func(r rune) bool { return r == '/' || r == '\\' }) {
+				lower := strings.ToLower(foldLookalikes(part))
+				if isCredentialName(part) ||
+					containsSecretShape(part) ||
+					strings.Contains(lower, "token") ||
+					strings.Contains(lower, "secret") ||
+					strings.Contains(lower, "password") {
+					redact = true
+				}
+			}
+			if redact {
+				parts = append(parts, "{redacted}")
+			} else {
+				seg = strings.NewReplacer("%2f", "%2F", "%5c", "%5C").Replace(seg)
+				parts = append(parts, scrubSegment(seg))
+			}
+			continue
+		}
+		if isIDShaped(decoded) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, scrubSegment(decoded))
 		}
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// normalizeRawURL applies the WHATWG cleanups a browser
+// applies before navigating: leading/trailing C0-or-space
+// trimmed, tab/CR/LF removed anywhere, and for the
+// special http/https schemes backslashes are slashes and
+// a missing "//" still names a host.
+func normalizeRawURL(raw string) string {
+	// A BOM / format-character prefix is recorder drift,
+	// not part of the scheme: strip it with the C0 trim
+	// so the URL still templates and its transport still
+	// judges (wave 41).
+	raw = strings.TrimFunc(raw, func(r rune) bool {
+		return r <= 0x20 || r == 0xfeff || r == 0x200b ||
+			r == 0x2060 || r == 0x00ad
+	})
+	raw = wsStripReplacer.Replace(raw)
+	if i := strings.Index(raw, ":"); i > 0 {
+		scheme := strings.ToLower(raw[:i])
+		if scheme == "http" || scheme == "https" ||
+			scheme == "ws" || scheme == "wss" {
+			rest := strings.ReplaceAll(raw[i+1:], "\\", "/")
+			if !strings.HasPrefix(rest, "//") {
+				rest = "//" + strings.TrimLeft(rest, "/")
+			}
+			raw = scheme + ":" + decodeHostAuthority(rest)
+		}
+	}
+	return raw
+}
+
+// decodeHostAuthority percent-decodes the host part of a
+// "//authority/path" rest, which Go's url.Parse rejects
+// outright while a browser resolves it (http://%6cocalhost
+// is loopback, http://localhost%2eevil.example is not).
+// Decoding happens only when the result stays host-shaped,
+// so an encoded slash or colon cannot truncate the host.
+func decodeHostAuthority(rest string) string {
+	if !strings.HasPrefix(rest, "//") {
+		return rest
+	}
+	authority, tail := rest[2:], ""
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority, tail = authority[:i], authority[i:]
+	}
+	userinfo, hostport := "", authority
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, hostport = authority[:i+1], authority[i+1:]
+	}
+	if strings.HasPrefix(hostport, "[") {
+		return rest
+	}
+	host, port := hostport, ""
+	if i := strings.LastIndex(hostport, ":"); i >= 0 {
+		host, port = hostport[:i], hostport[i:]
+	}
+	decoded, err := url.PathUnescape(host)
+	if err != nil || decoded == host {
+		return rest
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '.' ||
+			r == '_' || r > 127) {
+			return rest
+		}
+	}
+	return "//" + userinfo + decoded + port + tail
+}
+
+// scrubSegment folds one template segment for display:
+// oversized, secret-shaped and credential-pair segments
+// never print verbatim.
+func scrubSegment(seg string) string {
+	if utf8.RuneCountInString(seg) > 128 {
+		return "{redacted}"
+	}
+	if containsSecretShape(strings.Trim(seg, "{}")) {
+		return "{redacted}"
+	}
+	if name, _, ok := strings.Cut(seg, "="); ok && isCredentialName(name) {
+		return strings.ToLower(foldLookalikes(name)) + "={redacted}"
+	}
+	if name, _, ok := strings.Cut(seg, ":"); ok &&
+		(isCredentialName(name) || isColonCredentialName(name)) {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// scrubTemplate applies segment hygiene to a whole
+// template (hand-built entries included).
+func scrubTemplate(template string) string {
+	parts := strings.Split(foldLookalikes(template), "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		parts[i] = scrubSegment(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func isCredentialName(name string) bool {
+	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+		Replace(strings.ToLower(foldLookalikes(name)))
+	switch norm {
+	case "password", "passwd", "pwd", "token", "secret",
+		"apikey", "auth", "session", "sessionid", "sid",
+		"jsessionid", "phpsessid", "credential", "credentials",
+		"authorization", "privatekey", "bearer":
+		return true
+	}
+	// Compound names (client_secret, refresh_token,
+	// accessToken, user_password, session_key) carry the
+	// same credential value after = or : as the bare
+	// names; the exact list alone printed it (wave 41).
+	segments := strings.FieldsFunc(strings.ToLower(foldLookalikes(name)),
+		func(r rune) bool { return r == '_' || r == '-' || r == '.' })
+	for i, seg := range segments {
+		switch seg {
+		case "token", "secret", "password", "passwd", "pwd",
+			"credential", "credentials", "apikey", "auth",
+			"session", "sid", "jsessionid", "phpsessid":
+			return true
+		}
+		if (seg == "api" || seg == "private" || seg == "encryption" ||
+			seg == "signing" || seg == "master" || seg == "session" ||
+			seg == "auth" || seg == "access") &&
+			i+1 < len(segments) && segments[i+1] == "key" {
+			return true
+		}
+	}
+	for _, kw := range []string{"token", "secret", "password",
+		"passwd", "credential", "apikey", "privatekey",
+		"sessionid", "jsessionid"} {
+		if strings.HasSuffix(norm, kw) && len(norm) > len(kw) {
+			return true
+		}
+		if strings.HasPrefix(norm, kw) {
+			switch norm[len(kw):] {
+			case "value", "key", "hash", "code", "data":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isColonCredentialName names the userinfo-shaped colon
+// pairs (user:secret) that must never print; plain word
+// pairs such as en:us stay route structure.
+func isColonCredentialName(name string) bool {
+	switch strings.ToLower(foldLookalikes(name)) {
+	case "user", "username", "root", "admin":
+		return true
+	}
+	return false
+}
+
+func normalizeHeaderName(name string) string {
+	// Unicode hyphens and stray internal whitespace or a
+	// trailing colon are recorder drift for the same
+	// header (wave 41); set_cookie stays a different
+	// header and never judges.
+	name = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x2010 && r <= 0x2015 || r == 0x2212:
+			return '-'
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
+			r == 0x00a0 || r >= 0x2000 && r <= 0x200a ||
+			r == 0x202f || r == 0x205f || r == 0x3000:
+			return -1
+		}
+		return r
+	}, foldLookalikes(name))
+	return strings.TrimRight(strings.ToLower(name), ":")
 }
 
 func isIDShaped(seg string) bool {
@@ -413,28 +802,172 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// normalizeLabel strips control characters (detail-line
-// injection) and surrounding padding from an identity
-// label so padding variants aggregate together.
+// normalizeLabel folds an identity label: lookalikes and
+// format characters fold so spelling twins aggregate,
+// case folds, and a secret/email-shaped or oversized
+// label renders {redacted}~hash so distinct labels stay
+// distinct without printing (2026-12-19).
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
-			return -1
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	label = strings.ToLower(fields[0])
+	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		isCredentialPairLabel(label) ||
+		utf8.RuneCountInString(label) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it, so padded
-// spellings aggregate and cannot inject detail lines.
+// isCredentialPairLabel reports whether a label is a
+// credential name=value or name:value pair
+// (token=..., access_token:...), whose value must not
+// print as an identity (wave 41).
+func isCredentialPairLabel(label string) bool {
+	for _, sep := range []string{"=", ":"} {
+		if name, _, ok := strings.Cut(label, sep); ok &&
+			(isCredentialName(name) || isColonCredentialName(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeMethod folds a method: fullwidth/format
+// spellings aggregate with the plain verb, and a
+// secret-shaped, oversized or non-method-shaped method
+// renders {redacted} instead of printing (2026-12-19).
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, foldLookalikes(method))
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) || utf8.RuneCountInString(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// homoglyph letters to the Latin letter they imitate and
+// drops format/bidi/variation characters, so spelling
+// twins aggregate and spoofing bytes never print.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
+		return foldFullwidthFormatRune(r)
+	}, s)
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (𝐭𝐨𝐤𝐞𝐧, ⓣⓞⓚⓔⓝ), so lookalike spellings
+// aggregate and classify like the plain spelling
+// (wave 41). Hostnames deliberately do not use this:
+// a mathematical localhost is not loopback.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
+// foldFullwidthFormat is foldLookalikes without the
+// homoglyph fold, for hostnames.
+func foldFullwidthFormat(s string) string {
+	return strings.Map(foldFullwidthFormatRune, s)
+}
+
+func foldFullwidthFormatRune(r rune) rune {
+	switch {
+	case r >= 0xff01 && r <= 0xff5e:
+		return r - 0xfee0
+	case r == 0x3000:
+		return ' '
+	case r == 0x00ad || r == 0x061c || r == 0x180e ||
+		r >= 0x200b && r <= 0x200f ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 ||
+		r >= 0x2066 && r <= 0x206f ||
+		r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+		return -1
+	}
+	return r
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ν': 'v', 'κ': 'k',
+	'ι': 'i', 'ω': 'w', 'χ': 'x',
+}
+
+// containsSecretShape reports whether a string carries a
+// credential shape anywhere: a known provider prefix
+// glued into it, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+		"akia", "asia", "aiza", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' ||
+			r == ',' || r == ';' || r == '{' || r == '}'
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }

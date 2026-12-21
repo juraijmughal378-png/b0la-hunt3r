@@ -182,10 +182,13 @@ func (r *Registry) Register(c Canary) error {
 	if err := checkLabel("canary source endpoint", c.SourceEndpoint, 8192); err != nil {
 		return err
 	}
-	if err := checkEndpointCredentials(c.SourceEndpoint); err != nil {
-		// The endpoint is printed in cleanup lists and
-		// reports; embedded credentials must never ride
-		// along. The error names no part of the value.
+	// The endpoint and object id are printed in cleanup
+	// lists and reports; embedded credentials must never
+	// ride along. The errors name no part of the value.
+	if err := checkEndpointCredentials("canary source endpoint", c.SourceEndpoint); err != nil {
+		return err
+	}
+	if err := checkEndpointCredentials("canary object id", c.ObjectID); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -309,10 +312,12 @@ func checkLabel(what, value string, maxBytes int) error {
 	if !utf8.ValidString(value) {
 		return fmt.Errorf("%s is not valid UTF-8", what)
 	}
-	if len(FindMarkers(value)) > 0 {
+	if containsRawMarker(value) {
 		// A label carrying the raw marker would leak it into
 		// every report, cleanup list and error that prints
-		// the label; only the hash may travel.
+		// the label; only the hash may travel. Case, separator,
+		// fullwidth and percent-encoded spellings count: each
+		// is the marker to any reader who normalises it.
 		return fmt.Errorf("%s must not contain a raw canary marker", what)
 	}
 	for _, ch := range value {
@@ -323,6 +328,64 @@ func checkLabel(what, value string, maxBytes int) error {
 		}
 	}
 	return nil
+}
+
+// containsRawMarker reports whether value carries a canary
+// marker in any readily normalised spelling: any case, any
+// separators between the parts or inside the hex body,
+// fullwidth characters, or percent-encoding (peeled a bounded
+// number of layers). Stripping every non-alphanumeric before
+// the search fails closed on marker-shaped text; a label that
+// merely names the tool ("b0la-hunt3r") or carries a marker
+// hash ("canary-sha256:…") does not match.
+func containsRawMarker(value string) bool {
+	s := foldFullwidth(value)
+	for i := 0; i < 3; i++ {
+		unescaped, err := url.PathUnescape(s)
+		if err != nil || unescaped == s {
+			break
+		}
+		s = unescaped
+	}
+	var b strings.Builder
+	for _, c := range strings.ToLower(s) {
+		if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
+			b.WriteRune(c)
+		}
+	}
+	stripped := b.String()
+	const needle = "b0lacanary"
+	for i := 0; ; {
+		j := strings.Index(stripped[i:], needle)
+		if j < 0 {
+			return false
+		}
+		rest := stripped[i+j+len(needle):]
+		if len(rest) >= MarkerEntropyBytes*2 && isHex(rest[:MarkerEntropyBytes*2]) {
+			return true
+		}
+		i += j + len(needle)
+	}
+}
+
+func isHex(s string) bool {
+	for _, c := range s {
+		if !(('0' <= c && c <= '9') || ('a' <= c && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// foldFullwidth folds fullwidth ASCII (ｔｏｋｅｎ, ＠, ／) to
+// ASCII so detection sees the spelling a reader would.
+func foldFullwidth(s string) string {
+	return strings.Map(func(r rune) rune {
+		if '！' <= r && r <= '～' {
+			return r - '！' + '!'
+		}
+		return r
+	}, s)
 }
 
 // invisibleLabelRune reports runes that render invisibly or
@@ -353,16 +416,18 @@ var sensitiveEndpointParams = map[string]bool{
 	"sig": true, "x-amz-signature": true, "x-goog-signature": true,
 }
 
-// checkEndpointCredentials refuses an endpoint carrying
-// credentials, in userinfo or in a query/fragment/path
+// checkEndpointCredentials refuses a value carrying
+// credentials, in userinfo or in a query/fragment/matrix
 // parameter. It scans the raw string instead of trusting
 // url.Parse: a leading space, a "GET " method prefix or a bad
 // escape makes Parse fail, which used to skip the userinfo
 // check and store the credential. Backslashes are scanned as
 // slashes, as browsers treat them in special-scheme URLs. The
 // errors name no part of the value.
-func checkEndpointCredentials(endpoint string) error {
-	scan := strings.ReplaceAll(endpoint, "\\", "/")
+func checkEndpointCredentials(what, endpoint string) error {
+	// Fullwidth spellings (ｔｏｋｅｎ＝…, user：pass＠host) are
+	// folded first so they cannot slip past the ASCII scan.
+	scan := strings.ReplaceAll(foldFullwidth(endpoint), "\\", "/")
 	for rest := scan; ; {
 		i := strings.Index(rest, "//")
 		if i < 0 {
@@ -373,28 +438,128 @@ func checkEndpointCredentials(endpoint string) error {
 			authority = authority[:j]
 		}
 		if strings.Contains(authority, "@") {
-			return errors.New("canary source endpoint must not carry userinfo credentials")
+			return fmt.Errorf("%s must not carry userinfo credentials", what)
 		}
 		rest = rest[i+2:]
 	}
-	if strings.Contains(strings.ToLower(scan), ";jsessionid=") {
-		return errors.New("canary source endpoint must not carry credential parameters")
+	// Schemeless userinfo ("user:pass@host/x") has no "//"
+	// for the scan above; a colon before an "@" in the first
+	// segment is credential-shaped.
+	first := scan
+	if j := strings.IndexAny(first, "/?#"); j >= 0 {
+		first = first[:j]
+	}
+	if at := strings.IndexByte(first, '@'); at > 0 && strings.Contains(first[:at], ":") {
+		return fmt.Errorf("%s must not carry userinfo credentials", what)
+	}
+	credentialParam := func(pair string) bool {
+		// A bare name with no value ("…/auth/login", "?token")
+		// carries no secret; only a key=value pair can.
+		if !strings.Contains(pair, "=") &&
+			!strings.Contains(strings.ToLower(pair), "%3d") {
+			return false
+		}
+		// The key/value separator may itself be percent-encoded
+		// ("token%3d…"); cut at whichever spelling comes first.
+		key := pair
+		if i := strings.Index(pair, "="); i >= 0 {
+			key = pair[:i]
+		}
+		if i := strings.Index(strings.ToLower(pair), "%3d"); i >= 0 && i < len(key) {
+			key = pair[:i]
+		}
+		if unescaped, err := url.QueryUnescape(key); err == nil {
+			key = unescaped
+		}
+		return sensitiveEndpointParam(key)
+	}
+	// Matrix parameters (";token=..." in a path segment),
+	// ampersand parameters stranded in the path
+	// ("/x&token=..."), and a bare credential segment
+	// ("/token=.../") all carry the same secret.
+	path := scan
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		path = path[:idx]
+	}
+	for _, seg := range strings.Split(path, "/") {
+		for _, param := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == ';' || r == '&'
+		}) {
+			if credentialParam(param) {
+				return fmt.Errorf("%s must not carry credential parameters", what)
+			}
+		}
 	}
 	if idx := strings.IndexAny(scan, "?#"); idx >= 0 {
 		params := scan[idx+1:]
 		for _, pair := range strings.FieldsFunc(params, func(r rune) bool {
 			return r == '&' || r == ';' || r == '#' || r == '?'
 		}) {
-			key, _, _ := strings.Cut(pair, "=")
-			if unescaped, err := url.QueryUnescape(key); err == nil {
-				key = unescaped
-			}
-			if sensitiveEndpointParams[strings.ToLower(strings.TrimSpace(key))] {
-				return errors.New("canary source endpoint must not carry credential parameters")
+			if credentialParam(pair) {
+				return fmt.Errorf("%s must not carry credential parameters", what)
 			}
 		}
 	}
 	return nil
+}
+
+// sensitiveEndpointParam reports whether a parameter name
+// names credential material: an exact known name, a name
+// whose last word (split on separators/camelCase) is a
+// credential word (oauth_token, X-Amz-Security-Token,
+// clientSecret), or a fused suffix (accessToken). A
+// credential word as a mere prefix (token_count) is benign.
+func sensitiveEndpointParam(key string) bool {
+	key = strings.TrimSpace(key)
+	if sensitiveEndpointParams[strings.ToLower(key)] {
+		return true
+	}
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.TrimRight(string(cur), "0123456789"))
+			cur = nil
+		}
+	}
+	prevLower := false
+	for _, r := range key {
+		switch {
+		case r == '-' || r == '_' || r == '.':
+			flush()
+			prevLower = false
+		case r >= 'A' && r <= 'Z':
+			if prevLower {
+				flush()
+			}
+			cur = append(cur, r-'A'+'a')
+			prevLower = false
+		default:
+			cur = append(cur, r)
+			prevLower = r >= 'a' && r <= 'z'
+		}
+	}
+	flush()
+	if len(words) == 0 {
+		return false
+	}
+	switch words[len(words)-1] {
+	case "token", "secret", "key", "password", "passwd", "pwd",
+		"signature", "sig", "credential", "credentials", "session",
+		"auth", "authorization", "authentication", "authorisation",
+		"jwt", "bearer", "otp", "csrf", "xsrf", "apikey", "passphrase",
+		"cookie", "hmac", "totp":
+		return true
+	}
+	joined := strings.Join(words, "")
+	for _, suffix := range []string{"token", "secret", "sessionid",
+		"jsessionid", "apikey", "secretkey", "authkey",
+		"privatekey", "sessionkey", "accesskey"} {
+		if strings.HasSuffix(joined, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeOwner folds runs of ordinary whitespace to one

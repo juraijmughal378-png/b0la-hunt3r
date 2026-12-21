@@ -72,6 +72,8 @@
 package cachedeception
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -84,6 +86,11 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // Verdicts, in reporting (severity) order.
 const (
@@ -148,7 +155,19 @@ type Entry struct {
 // and statuses only, never a query, body or credential
 // value.
 func (e Entry) Detail() string {
-	subject := strings.TrimSpace(e.Method + " " + e.Endpoint + e.Suffix)
+	// Scrub even hand-built entries: Detail must never
+	// carry a control/format injection or a secret-shaped
+	// identity, whatever the caller put in the fields.
+	identities := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" {
+			identities = append(identities, label)
+		}
+	}
+	e.Identities = identities
+	e.Suffix = scrubSuffix(e.Suffix)
+	endpoint := scrubEndpoint(e.Endpoint)
+	subject := strings.TrimSpace(normalizeMethod(e.Method) + " " + endpoint + e.Suffix)
 	switch e.Verdict {
 	case VerdictPrivateWithStaticSuffixServed:
 		return fmt.Sprintf("%s: private-looking path with static suffix %s served 200 with private-looking JSON field name(s) (email/balance/token; names only, values not recorded) (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module, so declared cache policy is judged by header-policy, not here, and caching is not proven; confirm live whether the suffixed URL is stored and served unauthenticated; fix if confirmed: send Cache-Control: private, no-store on authenticated responses, vary on Cookie/Authorization, and reject or normalise static suffixes on dynamic routes so the cache key cannot diverge from the origin route",
@@ -160,6 +179,90 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s: private-looking path with static suffix %s showed no 2xx serve in the recordings (statuses %s) — the deception spelling was not served",
 			subject, e.Suffix, joinStatuses(e.Statuses))
 	}
+}
+
+// scrubEndpoint makes a (possibly hand-built) endpoint
+// safe for Detail: controls/format characters drop, the
+// query/fragment and any userinfo are stripped (Analyze
+// endpoints never carry them, but Detail must not print
+// a credential a caller glued in), and a credential-
+// shaped path segment renders {redacted}.
+func scrubEndpoint(endpoint string) string {
+	endpoint = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, endpoint)
+	if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
+		endpoint = endpoint[:i]
+	}
+	if i := strings.Index(endpoint, "://"); i >= 0 {
+		rest := endpoint[i+3:]
+		authority, tail := rest, ""
+		if j := strings.Index(rest, "/"); j >= 0 {
+			authority, tail = rest[:j], rest[j:]
+		}
+		if j := strings.LastIndex(authority, "@"); j >= 0 {
+			authority = authority[j+1:]
+		}
+		endpoint = endpoint[:i+3] + authority + tail
+	}
+	head, tail := "", endpoint
+	if i := strings.Index(endpoint, "://"); i >= 0 {
+		rest := endpoint[i+3:]
+		if j := strings.Index(rest, "/"); j >= 0 {
+			head, tail = endpoint[:i+3+j], rest[j:]
+		} else {
+			head, tail = endpoint, ""
+		}
+	}
+	parts := strings.Split(tail, "/")
+	for i, part := range parts {
+		if part != "" && secretSegment(part) {
+			parts[i] = "{redacted}"
+		}
+	}
+	endpoint = head + strings.Join(parts, "/")
+	return strings.ReplaceAll(endpoint, " ", "%20")
+}
+
+// homoglyphs folds lookalike letters (Cyrillic/Greek
+// letters rendering as Latin ones) to the letter they
+// imitate, mirroring cachepoison: a lookalike spelling
+// of a private segment or suffix must not split
+// aggregation or hide the deception shape.
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+}
+
+// foldLookalikes folds fullwidth ASCII (including the
+// fullwidth full stop) and homoglyph letters to plain
+// ASCII and drops format characters.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '！' && r <= '～':
+			return r - '！' + '!'
+		case r == '　':
+			return ' '
+		case unicode.Is(unicode.Cf, r):
+			return -1
+		case r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
 }
 
 func joinStatuses(statuses []int) string {
@@ -280,8 +383,28 @@ func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok boo
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
-		segments = append(segments, seg)
+		segments = append(segments, foldLookalikes(seg))
 	}
+	// Resolve dot segments the way a browser/cache keys
+	// the URL: "." drops, ".." pops. Without this,
+	// /account/../static/app.css (resolved: a public
+	// asset) inventories loud on the popped private
+	// segment, and /public/../account.css splits from
+	// /account.css.
+	resolved := segments[:0]
+	for _, seg := range segments {
+		switch seg {
+		case ".":
+			continue
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+			continue
+		}
+		resolved = append(resolved, seg)
+	}
+	segments = resolved
 	if len(segments) == 0 {
 		return "", "", false
 	}
@@ -289,9 +412,15 @@ func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok boo
 	if !ok {
 		return "", "", false
 	}
-	private := stem != "" && privateSegmentName(stem)
+	// An encoded separator (%2f/%5c) stays inside its
+	// segment for grouping (the template re-escapes it,
+	// so it never merges with the real two-segment
+	// spelling), but an origin that decodes it routes
+	// /foo%2faccount.css and /account%2f.css as the
+	// private path: judge each separator-split part.
+	private := stem != "" && privateSegmentParts(stem)
 	for _, seg := range segments[:len(segments)-1] {
-		if privateSegmentName(seg) {
+		if privateSegmentParts(seg) {
 			private = true
 			break
 		}
@@ -319,7 +448,12 @@ func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok boo
 // are slashes. The query and fragment are left byte-exact (they
 // are stripped from the endpoint anyway).
 func normaliseRecordedURL(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
+	// Browsers trim leading/trailing C0 controls and
+	// spaces before parsing; without this a padded
+	// recording of the plain spelling vanishes.
+	raw = strings.Trim(raw, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+		"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
 	colon := strings.Index(raw, ":")
 	if colon < 0 {
 		return raw
@@ -367,6 +501,17 @@ func splitStaticSuffix(segment string) (stem, suffix string, ok bool) {
 // private name case-insensitively. Exact match only —
 // "accounting", "my-account" and "account.min" (from
 // account.min.css) do not qualify.
+func privateSegmentParts(segment string) bool {
+	for _, part := range strings.FieldsFunc(segment, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if privateSegmentName(part) {
+			return true
+		}
+	}
+	return false
+}
+
 func privateSegmentName(segment string) bool {
 	name := segment
 	if semi := strings.Index(name, ";"); semi >= 0 {
@@ -401,6 +546,8 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 			rendered = append(rendered, "{id}")
 		case privateSegments[strings.ToLower(seg)]:
 			rendered = append(rendered, strings.ToLower(seg))
+		case secretSegment(seg):
+			rendered = append(rendered, "{redacted}")
 		default:
 			rendered = append(rendered, escapeSegment(models.FoldPathSegment(seg)))
 		}
@@ -426,12 +573,19 @@ func foldHost(scheme, host string) string {
 	if strings.Contains(hostname, ":") {
 		hostname = "[" + hostname + "]"
 	}
-	if code, err := strconv.Atoi(port); port == "" ||
-		err == nil && (scheme == "https" && code == 443 ||
-			scheme == "http" && code == 80) {
+	if port == "" {
 		return hostname
 	}
-	return hostname + ":" + strings.TrimLeft(port, "0")
+	if code, err := strconv.Atoi(port); err == nil {
+		if scheme == "https" && code == 443 ||
+			scheme == "http" && code == 80 {
+			return hostname
+		}
+		// Canonical numeric spelling: :000 is port 0,
+		// not an empty port ("host:"), and :08080 is 8080.
+		return hostname + ":" + strconv.Itoa(code)
+	}
+	return hostname + ":" + port
 }
 
 // escapeSegment percent-escapes a rendered segment carrying
@@ -551,27 +705,125 @@ func sortedStatuses(set map[int]bool) []int {
 // dropped, so padding spellings aggregate and a label
 // cannot inject Detail lines (wave 43, sibling pattern).
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 || r == 0xa0 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - '\uff01' + '!'
 		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = strings.ToLower(fields[0])
+	if isRedactedLabel(label) {
+		return label
+	}
+	// An identity label is an analyst label, but a
+	// recording can carry an email or credential in it;
+	// those never print (distinct labels stay distinct
+	// via a short hash, as in cachepoison).
+	if strings.Contains(label, "@") || secretSegment(label) {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		sum := sha256.Sum256([]byte(label))
+		return string(runes[:128]) + "~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+// isRedactedLabel reports a label already in redacted /
+// truncated-hash form, so Detail re-scrubbing an
+// Analyze-produced entry is idempotent.
+func isRedactedLabel(label string) bool {
+	if strings.HasPrefix(label, "{redacted}~") && len(label) == len("{redacted}~")+8 {
+		_, err := hex.DecodeString(label[len("{redacted}~"):])
+		return err == nil
+	}
+	runes := []rune(label)
+	if len(runes) == 137 && runes[128] == '~' {
+		_, err := hex.DecodeString(string(runes[129:]))
+		return err == nil
+	}
+	return false
+}
+
+// secretSegment reports credential material glued into
+// one segment/label: a known provider prefix, a token
+// shape, or a credential name=value / name: pair whose
+// value would otherwise print verbatim in the endpoint.
+func secretSegment(seg string) bool {
+	lower := strings.ToLower(seg)
+	for _, prefix := range []string{
+		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+		"xoxs-", "dop_v1_", "npm_", "pypi-", "shpat_", "shpss_",
+		"gocspx-", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, name := range []string{
+		"password", "passwd", "secret", "token", "api-key", "apikey",
+		"session", "auth",
+	} {
+		if strings.Contains(lower, name+"=") || strings.Contains(lower, name+":") {
+			return true
+		}
+	}
+	// AWS/Google key-ID shapes (cachepoison parity): a
+	// bare AKIA… segment is credential material even
+	// though it is not token-shaped by entropy.
+	for _, field := range strings.FieldsFunc(seg, func(r rune) bool {
+		return r == '/' || r == ':' || r == '\\' || r == '|' || r == ',' ||
+			r == ';' || r == '{' || r == '}' || r == '=' || unicode.IsSpace(r)
+	}) {
+		if (strings.HasPrefix(field, "AKIA") || strings.HasPrefix(field, "ASIA") ||
+			strings.HasPrefix(field, "AIza")) && len(field) >= 16 {
+			return true
+		}
+	}
+	return models.IsTokenPathSegment(seg)
+}
+
+// scrubSuffix keeps only a real deception suffix in
+// Detail, so a hand-built entry cannot inject text
+// through the Suffix field.
+func scrubSuffix(suffix string) string {
+	suffix = strings.ToLower(strings.TrimSpace(suffix))
+	for _, prefix := range []string{"", ";", "/"} {
+		if strings.HasPrefix(suffix, prefix) &&
+			staticSuffixes[strings.TrimPrefix(suffix, prefix)] {
+			return suffix
+		}
+	}
+	if suffix == "" {
+		return ""
+	}
+	return "{redacted}"
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || r == 0xa0 ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - '\uff01' + '!'
 		}
 		return r
 	}, method)
@@ -637,14 +889,80 @@ func parseAtonPart(part string) (uint64, bool) {
 // percent-decoded, lower-cased, trailing root dot dropped,
 // loopback spellings folded to "localhost".
 func canonicalHostname(host string) string {
-	if decoded, err := url.PathUnescape(host); err == nil {
+	// Only fold a percent-decoding that stays a hostname:
+	// app%2faccount must not decode into a forged path
+	// segment in the endpoint (app/account...).
+	if decoded, err := url.PathUnescape(host); err == nil &&
+		!strings.ContainsAny(decoded, "/@:?#[]\\ \t\r\n") {
 		host = decoded
 	}
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '０' && r <= '９':
+			return '0' + (r - '０')
+		case r >= 'ａ' && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			return 'A' + (r - 'Ａ')
+		case r == '。' || r == '．':
+			return '.'
+		}
+		return r
+	}, host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if isLoopbackHost(host) {
 		return "localhost"
 	}
+	// One authority, one spelling: an IPv6 zone names an
+	// interface, IPv4-mapped/expanded IPv6 and inet_aton
+	// IPv4 forms name the address they encode, so
+	// [::ffff:203.0.113.9], 3405803785 and 203.0.113.9
+	// group together instead of splitting.
+	if i := strings.Index(host, "%"); i >= 0 && strings.Contains(host, ":") {
+		host = host[:i]
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+		}
+		return ip.String()
+	}
+	if ip, ok := parseAton(host); ok {
+		return ip.String()
+	}
 	return host
+}
+
+// parseAton parses inet_aton IPv4 spellings (1-4 parts,
+// decimal/octal/hex) to the address they name.
+func parseAton(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	last := vals[len(vals)-1]
+	if last >= uint64(1)<<(8*(4-len(vals)+1)) {
+		return nil, false
+	}
+	for _, v := range vals[:len(vals)-1] {
+		if v > 255 {
+			return nil, false
+		}
+	}
+	addr := last
+	for i, v := range vals[:len(vals)-1] {
+		addr += v << (8 * (3 - i))
+	}
+	return net.IPv4(byte(addr>>24), byte(addr>>16),
+		byte(addr>>8), byte(addr)), true
 }
 
 // parseURLLoose parses a URL, retrying with a
@@ -666,7 +984,11 @@ func parseURLLoose(rawURL string) (*url.URL, error) {
 		authority, tail = rest[:end], rest[end:]
 	}
 	decoded, derr := url.PathUnescape(authority)
-	if derr != nil || decoded == authority {
+	if derr != nil || decoded == authority ||
+		// A decoding that introduces a separator
+		// (app%2faccount) is a forbidden host spelling,
+		// not a path: never let it forge segments.
+		strings.ContainsAny(decoded, "/\\?# \t\r\n") {
 		return nil, err
 	}
 	return url.Parse(rawURL[:i+3] + decoded + tail)

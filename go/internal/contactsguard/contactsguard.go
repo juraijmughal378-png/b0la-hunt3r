@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -133,9 +134,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
-const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
+const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)*navigator`
+const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)*`
+
+// literalExpr is a string literal, a '+' concatenation,
+// or a template literal with literal interpolations
+// (adjacent placeholders after lexing).
+const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+?\\s*\x01[0-9]+\x02)*)"
+
+// callSuffix is a direct call, a .call/.apply
+// indirection, or an immediately-invoked .bind.
+const callSuffix = `(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`
+
+const identPat = `[A-Za-z_$][A-Za-z0-9_$]*`
 
 var placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 
@@ -151,21 +162,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(verdict, false, shape)
 		}
 	}
-	// Cheap prefilter: every matchable shape carries a
-	// needle (or a \u escape spelling one); bodies
-	// without any cannot match, so skip the lex.
-	lower := strings.ToLower(body)
-	hit := false
-	for _, needle := range scanNeedles {
-		if strings.Contains(lower, needle) {
-			hit = true
-			break
-		}
-	}
-	if !hit {
-		return
-	}
 	for _, snippet := range extractJS(body) {
+		if !snippetMayMatch(snippet) {
+			continue
+		}
 		code, literals := lexJS(snippet)
 		scanCode(code, literals, emit)
 	}
@@ -188,21 +188,6 @@ func boundaryBefore(code string, i int) bool {
 	}
 	c := code[i-1]
 	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-func isIdentByte(c byte) bool {
-	return c == '_' || c == '$' ||
-		c >= '0' && c <= '9' ||
-		c >= 'a' && c <= 'z' ||
-		c >= 'A' && c <= 'Z'
 }
 
 // parsePage: browsers percent-decode the host before
@@ -241,22 +226,28 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings aggregate
-// together and a label cannot inject detail lines.
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings of one identity aggregate
+// together and a label cannot inject lines into a
+// rendered detail: control/format characters drop,
+// every unicode space folds to one ASCII space.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
 }
 
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -320,12 +311,42 @@ func isAtonLoopback(host string) bool {
 }
 
 var (
-	contactsDirectRe  = regexp.MustCompile(navigatorQualifier + `\s*\.\s*contacts\s*\.\s*(select|getProperties)\s*\(`)
-	contactsFeatureRe = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\b`)
-	contactsMethFeat  = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\s*\.\s*contacts\b`)
+	contactsDirectRe  = regexp.MustCompile(navigatorQualifier + `\s*\.\s*contacts\s*\.\s*(select|getProperties)` + callSuffix)
+	contactsFeatureRe = regexp.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + navigatorQualifier + `\b`)
+	contactsMethFeat  = regexp.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + navigatorQualifier + `\s*\.\s*contacts\b`)
+
+	// Alias bindings (wave 44): a variable bound to
+	// navigator, to navigator.contacts, or to a bound
+	// contacts method is the same shape at its use
+	// sites. Snippet-local; reassignment/scope are
+	// not modelled, as in the sibling guards.
+	navAliasRe         = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\b`)
+	contactsAliasRe    = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\s*\.\s*contacts\b`)
+	contactsDestructRe = regexp.MustCompile(`\{[^{}]*\bcontacts\s*(?::\s*(` + identPat + `))?[^{}]*\}\s*=\s*` + globalQualifier + `navigator\b`)
+	boundMethodRe      = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\s*\.\s*contacts\s*\.\s*(select|getProperties)\s*\.\s*bind\s*\(`)
+	methodAliasRe      = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\s*\.\s*contacts\s*\.\s*(select|getProperties)\b`)
 )
 
 var scanNeedles = []string{"contacts", "navigator", `\u`}
+
+// snippetMayMatch is the keyword prefilter, applied to
+// the extracted (entity/percent-decoded) snippet, not
+// the raw body: a snippet with no contacts/navigator
+// fragment, no unicode escape and no literal
+// concatenation cannot contain a listed shape
+// (escape- and concat-spelled keywords carry one of
+// those markers), so large benign snippets skip the
+// lexer entirely.
+func snippetMayMatch(snippet string) bool {
+	lower := strings.ToLower(snippet)
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return strings.Contains(snippet, "+") &&
+		strings.ContainsAny(snippet, "'\"`")
+}
 
 func scanCode(code string, literals []string, emit func(verdict, shape string)) {
 	emitMethod := func(name string) {
@@ -350,6 +371,141 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 			emitMethod(literalName(literals, code[m[2]:m[3]]))
 		}
 	}
+	// Alias use sites: nav.contacts.method(, c.method(,
+	// feature checks against either alias, a bound
+	// method called directly, and an unbound method
+	// alias invoked via .call/.apply (a bare unbound
+	// call throws in browsers, so it is not counted).
+	nav, contacts, bound, method := collectAliases(code)
+	feature := func(re *regexp.Regexp, want string, emitFn func(string)) {
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && literalName(literals, code[m[2]:m[3]]) == want {
+				emitFn(want)
+			}
+		}
+	}
+	for _, name := range nav {
+		q := regexp.QuoteMeta(name)
+		re := regexp.MustCompile(q + `\s*\.\s*contacts\s*\.\s*(select|getProperties)` + callSuffix)
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emitMethod(code[m[2]:m[3]])
+			}
+		}
+		feature(regexp.MustCompile(`\(?\s*`+literalExpr+`\s*\)?\s+in\s+`+q+`\b`),
+			"contacts", func(string) { emit(VerdictSelect, "navigator.contacts") })
+		methFeat := regexp.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + q + `\s*\.\s*contacts\b`)
+		for _, m := range methFeat.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emitMethod(literalName(literals, code[m[2]:m[3]]))
+			}
+		}
+	}
+	for _, name := range contacts {
+		q := regexp.QuoteMeta(name)
+		re := regexp.MustCompile(q + `\s*\.\s*(select|getProperties)` + callSuffix)
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emitMethod(code[m[2]:m[3]])
+			}
+		}
+		methFeat := regexp.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + q + `\b`)
+		for _, m := range methFeat.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emitMethod(literalName(literals, code[m[2]:m[3]]))
+			}
+		}
+	}
+	for name, meth := range bound {
+		re := regexp.MustCompile(regexp.QuoteMeta(name) + `\s*\(`)
+		for _, m := range re.FindAllStringIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emitMethod(meth)
+			}
+		}
+	}
+	for name, meth := range method {
+		re := regexp.MustCompile(regexp.QuoteMeta(name) + `\s*\.\s*(?:call|apply)\s*\(`)
+		for _, m := range re.FindAllStringIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				emitMethod(meth)
+			}
+		}
+	}
+}
+
+// collectAliases finds snippet-local bindings of the
+// shapes above. A binding whose right-hand side
+// continues into a member/call (c = navigator.contacts
+// .select) binds that member, not the object, and is
+// rejected here (method bindings are separate).
+func collectAliases(code string) (nav, contacts []string, bound, method map[string]string) {
+	bound = map[string]string{}
+	method = map[string]string{}
+	seen := map[string]bool{}
+	addName := func(dst *[]string, kind, name string) {
+		// Cap tracked aliases per kind so a body with
+		// thousands of bindings cannot force a
+		// per-alias rescan of the whole snippet.
+		if name == "" || len(*dst) >= 64 || seen[kind+"\x00"+name] {
+			return
+		}
+		switch name {
+		case "navigator", "window", "globalThis", "self":
+			return
+		}
+		seen[kind+"\x00"+name] = true
+		*dst = append(*dst, name)
+	}
+	collect := func(re *regexp.Regexp, dst *[]string, kind string) {
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
+				continue
+			}
+			addName(dst, kind, code[m[2]:m[3]])
+		}
+	}
+	collect(navAliasRe, &nav, "nav")
+	collect(contactsAliasRe, &contacts, "contacts")
+	for _, m := range contactsDestructRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
+			continue
+		}
+		name := "contacts"
+		if m[2] >= 0 {
+			name = code[m[2]:m[3]]
+		}
+		addName(&contacts, "contacts", name)
+	}
+	for _, m := range boundMethodRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			if len(bound) < 64 {
+				bound[code[m[2]:m[3]]] = code[m[4]:m[5]]
+			}
+		}
+	}
+	for _, m := range methodAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		rest := strings.TrimSpace(code[m[1]:])
+		if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") ||
+			(strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, ".bind")) {
+			continue
+		}
+		if len(method) < 64 {
+			method[code[m[2]:m[3]]] = code[m[4]:m[5]]
+		}
+	}
+	return nav, contacts, bound, method
+}
+
+// memberOrCallAfter reports whether the expression at
+// end continues into a member access or call.
+func memberOrCallAfter(code string, end int) bool {
+	rest := strings.TrimSpace(code[end:])
+	return strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") ||
+		strings.HasPrefix(rest, "(")
 }
 
 func templateOf(raw string) string {
@@ -366,7 +522,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 				return -1
 			}
 			return r

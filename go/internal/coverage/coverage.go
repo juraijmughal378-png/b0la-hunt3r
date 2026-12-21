@@ -72,6 +72,11 @@ const (
 	// maxPathBytes bounds a spec path key copied into reports;
 	// no real route template comes close.
 	maxPathBytes = 8192
+	// maxURLBytes bounds a recorded URL scanned for matching.
+	maxURLBytes = 64 << 10
+	// maxLabelScanRunes bounds runes scanned while sanitising
+	// a label, including dropped format characters.
+	maxLabelScanRunes = 4096
 )
 
 // specMethods is Methods as a set of normalised (upper-case)
@@ -210,10 +215,24 @@ func sortOperations(operations []models.Operation) {
 // fragment (encoded %3F/%23 stay usable literal segments), and
 // no format characters that spoof line-oriented reports.
 func validRoutePath(path string) bool {
-	return path != "" &&
-		!strings.ContainsFunc(path, unicode.IsControl) &&
-		!strings.ContainsAny(path, "?#") &&
-		!hasSpoofingFormat(path)
+	if path == "" || len(path) > maxPathBytes ||
+		strings.ContainsFunc(path, unicode.IsControl) ||
+		strings.ContainsAny(path, "?#") ||
+		hasSpoofingFormat(path) {
+		return false
+	}
+	// A dot segment (plain or percent-encoded) can never
+	// match recorded traffic: servers normalise it away and
+	// the concrete matcher rejects it. Inventorying such a
+	// template would report a permanently uncovered route
+	// that does not exist.
+	for _, segment := range strings.Split(path, "/") {
+		if decoded, err := url.PathUnescape(segment); err == nil &&
+			(decoded == "." || decoded == "..") {
+			return false
+		}
+	}
+	return true
 }
 
 // hasSpoofingFormat reports whether s carries bidi controls, a
@@ -309,7 +328,12 @@ func pythonStr(value any, def string) string {
 func sanitizeLabel(s string) string {
 	out := make([]rune, 0, maxLabelRunes)
 	pendingSpace := false
+	scanned := 0
 	for _, r := range s {
+		scanned++
+		if scanned > maxLabelScanRunes {
+			break
+		}
 		if unicode.Is(unicode.Cf, r) && !unicode.IsControl(r) {
 			continue
 		}
@@ -334,10 +358,17 @@ func sanitizeLabel(s string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// normalizeMethod canonicalises a method for comparison: padding
-// ignored, case folded. An empty result matches nothing.
+// normalizeMethod canonicalises a method for comparison:
+// surrounding whitespace, control and format characters are
+// trimmed (so padding cannot hide an operation or a
+// recording), and case is folded. Internal padding stays:
+// "G ET" is not a method and matches nothing. An empty
+// result matches nothing.
 func normalizeMethod(method string) string {
-	return strings.ToUpper(strings.TrimSpace(method))
+	return strings.ToUpper(strings.TrimFunc(method, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r)
+	}))
 }
 
 // templateSegments splits a path template into segments, decoding
@@ -367,7 +398,7 @@ func templateSegments(path string) []string {
 // do dot segments, which servers normalise away.
 func concreteSegments(rawURL string) ([]string, bool) {
 	raw := strings.TrimSpace(rawURL)
-	if raw == "" {
+	if raw == "" || len(raw) > maxURLBytes {
 		return nil, false
 	}
 	parsed, err := url.Parse(raw)
@@ -404,6 +435,7 @@ type compiledOperation struct {
 	segments   []string
 	params     []bool
 	paramCount int
+	signature  string // routeSignature(path), valid only
 	valid      bool
 }
 
@@ -418,6 +450,7 @@ func compileOperations(operations []models.Operation) []compiledOperation {
 			valid:     validRoutePath(path),
 		}
 		if entry.valid {
+			entry.signature = routeSignature(path)
 			entry.segments = templateSegments(path)
 			entry.params = make([]bool, len(entry.segments))
 			for j, segment := range entry.segments {
@@ -529,6 +562,10 @@ func CoverageReport(operations []models.Operation, exchanges []models.Exchange) 
 	// Group candidate operations by (method, segment count) so
 	// each exchange only scans templates that could match it.
 	groups := make(map[string][]int, len(compiled))
+	// Rows describing the same route (renamed parameters,
+	// trailing slash, encoded literals) share a signature;
+	// traffic exercising that route covers every such row.
+	routeGroups := make(map[string][]int, len(compiled))
 	for i := range compiled {
 		entry := &compiled[i]
 		if !entry.valid || entry.method == "" {
@@ -536,6 +573,8 @@ func CoverageReport(operations []models.Operation, exchanges []models.Exchange) 
 		}
 		key := entry.method + "\x00" + strconv.Itoa(len(entry.segments))
 		groups[key] = append(groups[key], i)
+		routeKey := entry.method + "\x00" + entry.signature
+		routeGroups[routeKey] = append(routeGroups[routeKey], i)
 	}
 	hits := make([]int, len(operations))
 	coveredBy := make([]map[string]bool, len(operations))
@@ -557,11 +596,15 @@ func CoverageReport(operations []models.Operation, exchanges []models.Exchange) 
 		if !ok {
 			continue
 		}
-		hits[index]++
 		// An empty (or padding/control-only) label is an unknown
 		// identity: the hit counts, but no label is invented.
-		if label := sanitizeLabel(exchange.IdentityLabel); label != "" {
-			coveredBy[index][label] = true
+		label := sanitizeLabel(exchange.IdentityLabel)
+		winner := &compiled[index]
+		for _, i := range routeGroups[winner.method+"\x00"+winner.signature] {
+			hits[i]++
+			if label != "" {
+				coveredBy[i][label] = true
+			}
 		}
 	}
 	report := make([]models.OperationCoverage, 0, len(operations))

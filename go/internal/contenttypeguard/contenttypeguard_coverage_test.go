@@ -72,9 +72,16 @@ func TestCoverageEmptyAndMalformedInputs(t *testing.T) {
 
 func TestCoverageOversizeBodyTruncation(t *testing.T) {
 	late := strings.Repeat("x", maxBodyScan) + covBody
-	if entries := Analyze(covWrap([]models.Exchange{
+	// The JSON past the scan cap is unseen: the scanned
+	// head shapes as text under a JSON type (wave 41 CU:
+	// that mismatch is no longer silently suppressed).
+	entries := Analyze(covWrap([]models.Exchange{
 		covExchange("alice", "GET", 200, covURL, late),
-	})); len(entries) != 0 {
+	}))
+	if len(entries) != 1 ||
+		entries[0].Verdict != VerdictDeclaredMismatch ||
+		len(entries[0].Shapes) != 1 ||
+		entries[0].Shapes[0] != "json->text" {
 		t.Fatalf("late entries = %+v", entries)
 	}
 }

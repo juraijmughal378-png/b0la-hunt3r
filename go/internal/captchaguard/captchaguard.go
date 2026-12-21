@@ -52,6 +52,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -62,6 +63,11 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 const (
 	VerdictSensitiveNoCaptcha   = "captchaguard_sensitive_no_captcha"
@@ -99,7 +105,7 @@ var tokenFields = []string{
 }
 
 var (
-	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*(?:(?:\.\s*enterprise|\[\s*'enterprise'\s*\])\s*)?(?:\.\s*(?:render|execute)|\[\s*'(?:render|execute)'\s*\])\s*\(`)
+	renderCallRe = regexp.MustCompile(`\b(?:grecaptcha|hcaptcha|turnstile)\s*(?:(?:(?:\?\s*)?\.\s*enterprise|(?:\?\s*)?\[\s*'enterprise'\s*\])\s*)?(?:(?:\?\s*)?\.\s*(?:render|execute)|(?:\?\s*)?\[\s*'(?:render|execute)'\s*\])\s*\(`)
 	jsonPairRe   = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)"`)
 	jsonKeyRe    = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"\s*:`)
 	multipartRe  = regexp.MustCompile(`(?i)name\s*=\s*["'](g-recaptcha-response|h-captcha-response|cf-turnstile-response)["'][^\r\n]*(?:\r\n|\n)(?:[^\r\n]+(?:\r\n|\n))*?(?:\r\n|\n)([^\r\n]*)`)
@@ -159,6 +165,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		fields     map[string]bool
@@ -166,11 +173,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, fields []string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping (never rendered): the
+		// same sensitive path on two hosts is different
+		// evidence and must not merge hits/identities
+		// (wave15, smuggleguard precedent).
+		origin := canonicalOrigin(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				fields:     map[string]bool{},
@@ -202,6 +215,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if utf8.RuneCountInString(value) < minTokenLen {
 					continue
 				}
+				// Key by hash: the token value itself is
+				// never retained beyond this comparison.
+				sum := sha256.Sum256([]byte(value))
+				value = hex.EncodeToString(sum[:])
 				uses := byToken[value]
 				if uses == nil {
 					uses = map[int]*tokenUse{}
@@ -216,14 +233,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 	}
+	// One add per replaying request: Hits counts
+	// recorded requests (as Detail renders it), even
+	// when a request carries two replayed tokens.
+	replayed := map[int]*tokenUse{}
 	for _, uses := range byToken {
 		if len(uses) < 2 {
 			continue
 		}
-		for _, use := range uses {
-			add(use.ex, templateOf(use.ex.URL),
-				VerdictTokenReplayedShape, true, sortedKeys(use.fields))
+		for i, use := range uses {
+			merged := replayed[i]
+			if merged == nil {
+				merged = &tokenUse{ex: use.ex, fields: map[string]bool{}}
+				replayed[i] = merged
+			}
+			for field := range use.fields {
+				merged.fields[field] = true
+			}
 		}
+	}
+	for _, use := range replayed {
+		add(use.ex, templateOf(use.ex.URL),
+			VerdictTokenReplayedShape, true, sortedKeys(use.fields))
 	}
 
 	for _, ex := range exchanges {
@@ -242,25 +273,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Fields = sortedKeys(g.fields)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -748,10 +791,17 @@ func hasResponseCaptchaMarker(body string) bool {
 				}
 			}
 		}
-		if tag.name == "script" || tag.name == "iframe" {
-			if providerSrc(tag.attrs["src"]) {
-				return true
-			}
+		// A data-block script's src never loads, and a
+		// sandboxed iframe without allow-scripts cannot
+		// run a challenge: neither is a marker (wave15).
+		if tag.name == "script" &&
+			executableScriptType(tag.attrs["type"]) &&
+			providerSrc(tag.attrs["src"]) {
+			return true
+		}
+		if tag.name == "iframe" && iframeCanScript(tag.attrs) &&
+			providerSrc(tag.attrs["src"]) {
+			return true
 		}
 	}
 	for _, script := range scripts {
@@ -771,15 +821,45 @@ func hasRequestCaptchaMarker(body, rawURL string) bool {
 }
 
 // providerSrc reports whether a script/iframe src
-// carries a captcha provider marker. The marker word in
-// any host's path counts (existing pin: proxied provider
-// scripts are common, so the host is not bound).
+// carries a captcha provider marker in its host/path.
+// The marker word in any host's path counts (existing
+// pin: proxied provider scripts are common, so the host
+// is not bound), but a word only in the query/fragment,
+// or a non-loading scheme (data:, javascript:, about:),
+// loads no provider code and is not a marker (wave15).
 func providerSrc(src string) bool {
-	src = strings.ToLower(strings.TrimSpace(src))
+	src = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		Replace(strings.TrimSpace(src))
+	if i := strings.Index(src, ":"); i > 0 &&
+		!strings.ContainsAny(src[:i], "/?#") {
+		scheme := strings.ToLower(src[:i])
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+	}
+	if i := strings.IndexAny(src, "?#"); i >= 0 {
+		src = src[:i]
+	}
+	src = strings.ToLower(src)
 	for _, word := range []string{
 		"recaptcha", "hcaptcha", "h-captcha", "turnstile",
 	} {
 		if strings.Contains(src, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// iframeCanScript reports whether an iframe may run
+// script: no sandbox attribute, or allow-scripts in it.
+func iframeCanScript(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.Fields(sandbox) {
+		if strings.EqualFold(token, "allow-scripts") {
 			return true
 		}
 	}
@@ -851,7 +931,12 @@ func tokenFieldValues(body, rawURL string) map[string][]string {
 					key, member := canonicalTokenField(rawKey), node[rawKey]
 					if key != "" {
 						if value, ok := member.(string); ok {
-							out[key] = []string{strings.TrimSpace(value)}
+							// Append, never overwrite: a
+							// second spelling elsewhere in
+							// the body was also submitted
+							// (wave15).
+							out[key] = append(out[key],
+								strings.TrimSpace(value))
 						} else if _, seen := out[key]; !seen {
 							// Non-string value: still a
 							// submitted field for marker
@@ -879,7 +964,8 @@ func tokenFieldValues(body, rawURL string) map[string][]string {
 			continue
 		}
 		if canonical := canonicalTokenField(key); canonical != "" {
-			out[canonical] = []string{strings.TrimSpace(value)}
+			out[canonical] = append(out[canonical],
+				strings.TrimSpace(value))
 		}
 	}
 	for _, m := range jsonKeyRe.FindAllStringSubmatch(body, -1) {
@@ -958,7 +1044,7 @@ func normalizeMethod(method string) string {
 // separators for http(s), and a percent-encoded host is
 // decoded (Go's parser rejects escapes there outright).
 func browserURLSpelling(raw string) string {
-	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(raw)
+	raw = wsStripReplacer.Replace(raw)
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		raw = strings.ReplaceAll(raw, `\`, "/")
@@ -999,6 +1085,51 @@ func decodePercentHost(raw string) string {
 		return raw
 	}
 	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+}
+
+// canonicalOrigin is the grouping origin of a recorded
+// URL: scheme and host folded, trailing dots trimmed,
+// ports compared numerically with defaults dropped, and
+// loopback spellings unified. Grouping key only, never
+// rendered (wave15, smuggleguard precedent).
+func canonicalOrigin(rawURL string) string {
+	raw := browserURLSpelling(strings.TrimSpace(rawURL))
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		if i := strings.Index(raw, "://"); i >= 0 {
+			rest := raw[i+3:]
+			if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+				rest = rest[:j]
+			}
+			sum := sha256.Sum256([]byte(strings.ToLower(rest)))
+			return "raw~" + hex.EncodeToString(sum[:4])
+		}
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(foldLookalikes(parsed.Hostname()))
+	host = strings.TrimRight(host, ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
+	port := parsed.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+			if scheme == "https" && n == 443 ||
+				scheme == "http" && n == 80 {
+				port = ""
+			}
+		}
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
 }
 
 // templateOf collapses ID-like path segments so the same

@@ -163,28 +163,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// A captured non-HTML content type means this is
 		// not an HTML response to judge (contenttypeguard
 		// owns the mismatch); a missing/unrecorded type
-		// leaves the body shape as the evidence.
-		headerCharset, headerKnown := "", false
-		if ex.ResponseHeaders != nil {
-			// Captured headers settle the header side,
-			// unless the content-type value itself was
-			// dropped at capture (present, valueless).
-			headerKnown = !models.HasHeader(ex.ResponseHeaders, "content-type")
-			if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
-				headerKnown = true
-				if mt := mediaTypeOf(ct); mt != "text/html" &&
-					mt != "application/xhtml+xml" {
-					continue
-				}
-				headerCharset, headerKnown = charsetParam(ct), true
-			}
-		}
+		// leaves the body shape as the evidence. Duplicate
+		// Content-Type records are judged each (wave 15
+		// AO, parity with contenttypeguard): which
+		// duplicate a stack reads is stack-dependent, so
+		// a clean first must not hide a dangerous second.
 		template := templateOf(ex.URL)
 		metaCharset, metaAt := metaCharsetOf(body)
-
-		headerCat := charsetCategory(headerCharset)
 		metaCat := charsetCategory(metaCharset)
-
 		// A meta starting outside the prescan window is
 		// ignored by browsers: it cannot be the dangerous
 		// declaration, conflict with the header, or cover
@@ -194,41 +180,71 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			earlyMeta = ""
 		}
 		earlyMetaCat := charsetCategory(earlyMeta)
-		switch {
-		case headerCat == "dangerous" || earlyMetaCat == "dangerous":
-			source := "meta"
-			if headerCat == "dangerous" {
-				source = "header"
+		seenAdd := map[string]bool{}
+		judge := func(headerCharset string, headerKnown bool) {
+			headerCat := charsetCategory(headerCharset)
+			addOnce := func(verdict string, loud bool, shape string) {
+				if key := verdict + "\x00" + shape; !seenAdd[key] {
+					seenAdd[key] = true
+					add(ex, template, verdict, loud, shape)
+				}
 			}
-			add(ex, template, VerdictDangerousCharset, true,
-				source+":dangerous")
-		case headerCharset != "" && earlyMeta != "" &&
-			normalizeCharset(headerCharset) != normalizeCharset(earlyMeta):
-			add(ex, template, VerdictCharsetConflict, false,
-				"header:"+headerCat+"+meta:"+earlyMetaCat)
-		case headerCharset != "":
-			if headerCat == "utf-8" {
-				add(ex, template, VerdictUTF8Early, false, "header:utf-8")
-			} else {
-				add(ex, template, VerdictNonUTF8Charset, false,
-					"header:"+headerCat)
+			switch {
+			case headerCat == "dangerous" || earlyMetaCat == "dangerous":
+				source := "meta"
+				if headerCat == "dangerous" {
+					source = "header"
+				}
+				addOnce(VerdictDangerousCharset, true, source+":dangerous")
+			case headerCharset != "" && earlyMeta != "" &&
+				normalizeCharset(headerCharset) != normalizeCharset(earlyMeta):
+				addOnce(VerdictCharsetConflict, false,
+					"header:"+headerCat+"+meta:"+earlyMetaCat)
+			case headerCharset != "":
+				if headerCat == "utf-8" {
+					addOnce(VerdictUTF8Early, false, "header:utf-8")
+				} else {
+					addOnce(VerdictNonUTF8Charset, false, "header:"+headerCat)
+				}
+			case metaCharset != "" && metaAt >= prescanWindow:
+				addOnce(VerdictLateCharset, false, "meta:late-"+metaCat)
+			case metaCharset != "":
+				if metaCat == "utf-8" {
+					addOnce(VerdictUTF8Early, false, "meta:utf-8")
+				} else {
+					addOnce(VerdictNonUTF8Charset, false, "meta:"+metaCat)
+				}
+			default:
+				shape := "none:missing"
+				if !headerKnown {
+					shape = "meta:absent+header:not-captured"
+				}
+				addOnce(VerdictMissingCharset, false, shape)
 			}
-		case metaCharset != "" && metaAt >= prescanWindow:
-			add(ex, template, VerdictLateCharset, false,
-				"meta:late-"+metaCat)
-		case metaCharset != "":
-			if metaCat == "utf-8" {
-				add(ex, template, VerdictUTF8Early, false, "meta:utf-8")
-			} else {
-				add(ex, template, VerdictNonUTF8Charset, false,
-					"meta:"+metaCat)
+		}
+		if ex.ResponseHeaders == nil {
+			judge("", false)
+			continue
+		}
+		values := models.HeaderValues(ex.ResponseHeaders, "content-type")
+		if len(values) == 0 {
+			// Captured headers settle the header side,
+			// unless the content-type value itself was
+			// dropped at capture (present, valueless).
+			judge("", !models.HasHeader(ex.ResponseHeaders, "content-type"))
+			continue
+		}
+		seenValue := map[string]bool{}
+		for _, ct := range values {
+			if seenValue[ct] {
+				continue
 			}
-		default:
-			shape := "none:missing"
-			if !headerKnown {
-				shape = "meta:absent+header:not-captured"
+			seenValue[ct] = true
+			if mt := mediaTypeOf(ct); mt != "text/html" &&
+				mt != "application/xhtml+xml" {
+				continue // this duplicate is not HTML to judge
 			}
-			add(ex, template, VerdictMissingCharset, false, shape)
+			judge(charsetParam(ct), true)
 		}
 	}
 
@@ -284,6 +300,9 @@ func isHTMLBody(body string) bool {
 
 func mediaTypeOf(contentType string) string {
 	mt, _, _ := strings.Cut(contentType, ";")
+	// BOM/zero-width padding is not part of the type
+	// (wave 15 AO).
+	mt = strings.Trim(mt, " \t\r\n\uFEFF\u200B")
 	return strings.ToLower(strings.TrimSpace(mt))
 }
 
@@ -308,6 +327,10 @@ func splitParams(params string) []string {
 	start := 0
 	for i := 0; i < len(params); i++ {
 		switch params[i] {
+		case '\\':
+			if inQuote {
+				i++ // escaped quote does not end the value
+			}
 		case '"':
 			inQuote = !inQuote
 		case ';':
@@ -392,14 +415,29 @@ func scanMetaTags(body string, fn func(attrs map[string]string, offset int) bool
 			k++
 		}
 		start := k
-		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
-			k++
+		// A tag name starts with an ASCII letter: <3 is
+		// text, and treating "3" as a tag would swallow
+		// the next real tag as its attributes.
+		if k < len(body) && isASCIIAlpha(body[k]) {
+			for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
+				k++
+			}
 		}
 		if start == k {
-			if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
-				i += gt + 1
+			// Only bogus-comment openers (<! <? </) hide
+			// markup to the next '>'; a stray '<' is text
+			// and the next tag is real. Scanning to '>'
+			// for every stray '<' was quadratic (wave
+			// 15 AO).
+			if i+1 < len(body) && (body[i+1] == '!' ||
+				body[i+1] == '?' || body[i+1] == '/') {
+				if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
+					i += gt + 1
+				} else {
+					return
+				}
 			} else {
-				return
+				i++
 			}
 			continue
 		}
@@ -526,6 +564,10 @@ func isHTMLSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
 }
 
+func isASCIIAlpha(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
 func isASCIIAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 		c >= '0' && c <= '9'
@@ -533,9 +575,12 @@ func isASCIIAlnum(c byte) bool {
 
 func normalizeCharset(cs string) string {
 	cs = strings.ToLower(strings.TrimSpace(cs))
-	cs = strings.Trim(cs, `"`)
+	// Spaced quoted spellings (charset=" utf-8 ") name
+	// the same label (wave 15 AO).
+	cs = strings.TrimSpace(strings.Trim(cs, `"`))
 	switch cs {
-	case "utf8", "unicode-1-1-utf-8":
+	case "utf8", "unicode-1-1-utf-8", "unicode11utf8",
+		"unicode20utf8", "x-unicode20utf8":
 		return "utf-8"
 	case "latin1", "iso8859-1", "iso88591":
 		return "iso-8859-1"
@@ -590,12 +635,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, seg)
+		seg = stripControls(seg)
 		if seg == "" {
 			continue
 		}
@@ -657,10 +697,13 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// normalizeLabel folds identity padding (see domsink).
+// normalizeLabel folds identity padding (see domsink),
+// including Unicode separators (wave 15 AO parity with
+// contenttypeguard).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
 		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
@@ -676,10 +719,30 @@ func normalizeLabel(label string) string {
 
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || isSeparatorRune(r) {
 			return -1
 		}
 		return r
 	}, method)
 	return strings.ToUpper(method)
+}
+
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// isSeparatorRune reports Unicode space/separator and
+// zero-width runes that must not split aggregation.
+func isSeparatorRune(r rune) bool {
+	return r == 0x7f || r == 0x85 || r == 0xa0 ||
+		r == 0x1680 || r >= 0x2000 && r <= 0x200d ||
+		r == 0x2028 || r == 0x2029 || r == 0x202f ||
+		r == 0x205f || r == 0x3000 || r == 0xfeff
 }

@@ -31,6 +31,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
@@ -84,11 +85,16 @@ func (c *Crawler) newRecorder(id models.Identity) *recorder.Recorder {
 // becomes 30s like the session package's login client so a
 // hanging seed cannot hang the crawl forever, and a nil transport
 // becomes direct (no-proxy) instead of the environment-proxy
-// default. The caller's client is left unmutated. A nil scope
-// refuses every seed: it must not silently widen to the
-// recorder's localhost default, which would send traffic the
-// operator never allowlisted. A nil manager is stored as-is;
-// every entry point then fails closed with an error instead of
+// default. The caller's client is left unmutated, and a
+// *http.Transport is cloned so later caller mutation
+// (proxy, TLS, dialer) cannot rewire a live crawler. A nil
+// scope refuses every seed: it must not silently widen to
+// the recorder's localhost default, which would send
+// traffic the operator never allowlisted; a non-nil scope
+// is copied, so adding a host to the caller's allowlist
+// map afterwards cannot widen this crawler (or race its
+// scope checks). A nil manager is stored as-is; every
+// entry point then fails closed with an error instead of
 // panicking.
 func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionManager) *Crawler {
 	if client == nil {
@@ -102,20 +108,34 @@ func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionMan
 	}
 	if clone.Transport == nil {
 		clone.Transport = &http.Transport{Proxy: nil}
+	} else if transport, ok := clone.Transport.(*http.Transport); ok {
+		clone.Transport = transport.Clone()
 	}
 	client = &clone
 	if s == nil {
 		s = scope.NewScope() // empty allowlist: refuse all
+	} else {
+		hosts := make(map[string]bool, len(s.AllowedHosts))
+		for host, allowed := range s.AllowedHosts {
+			hosts[host] = allowed
+		}
+		s = &scope.Scope{AllowedHosts: hosts}
 	}
 	return &Crawler{client: client, scope: s, manager: manager}
 }
 
-// guard fails closed on a nil Crawler or nil session
-// manager, so malformed construction is an error at the
-// entry point, never a panic mid-crawl.
+// guard fails closed on a nil Crawler, nil session
+// manager, or a partially constructed Crawler (nil client
+// or scope), so malformed construction is an error at the
+// entry point, never a panic mid-crawl — and never the
+// recorder's localhost-default scope or unbounded client
+// quietly substituted for the missing pieces.
 func (c *Crawler) guard() error {
 	if c == nil || c.manager == nil {
 		return fmt.Errorf("crawler has no session manager: log in first")
+	}
+	if c.client == nil || c.scope == nil {
+		return fmt.Errorf("crawler is not fully constructed: use NewCrawler")
 	}
 	return nil
 }
@@ -130,8 +150,11 @@ func safeLabel(label string) string {
 	var b strings.Builder
 	n := 0
 	for _, r := range label {
-		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
-			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+		// C0/C1 controls (NEL included), every Unicode
+		// format character, and the line/paragraph
+		// separators: none may inject a log line.
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+			r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		if n >= 64 {
@@ -184,21 +207,42 @@ func scrubErrorText(msg string, rawURLs ...string) string {
 		if perr != nil {
 			continue
 		}
-		sensitive := []string{parsed.RawQuery, parsed.Fragment, parsed.EscapedPath()}
+		// Every spelling of each secret part: decoded,
+		// query-escaped (+ for space) and path-escaped
+		// (%20) — a transport may embed any of them.
+		sensitive := []string{
+			parsed.RawQuery, parsed.Fragment, parsed.EscapedFragment(),
+			parsed.RawFragment,
+			url.QueryEscape(parsed.Fragment), url.PathEscape(parsed.Fragment),
+			parsed.EscapedPath(),
+		}
+		// The raw (as-written) query value spelling,
+		// which neither escape function necessarily
+		// reproduces (%2B for + with %20 for space).
+		for _, pair := range strings.Split(parsed.RawQuery, "&") {
+			if _, rawValue, ok := strings.Cut(pair, "="); ok && len(rawValue) >= 8 {
+				sensitive = append(sensitive, rawValue)
+			}
+		}
 		if parsed.Path != parsed.EscapedPath() {
 			sensitive = append(sensitive, parsed.Path)
 		}
 		if parsed.User != nil {
-			sensitive = append(sensitive, parsed.User.String())
+			sensitive = append(sensitive, parsed.User.String(),
+				parsed.User.Username(),
+				url.QueryEscape(parsed.User.Username()),
+				url.PathEscape(parsed.User.Username()))
 			if password, ok := parsed.User.Password(); ok {
-				sensitive = append(sensitive, password)
+				sensitive = append(sensitive, password,
+					url.QueryEscape(password), url.PathEscape(password))
 			}
 		}
 		if values, qerr := url.ParseQuery(parsed.RawQuery); qerr == nil {
 			for _, vs := range values {
 				for _, v := range vs {
 					if len(v) >= 8 {
-						sensitive = append(sensitive, v)
+						sensitive = append(sensitive, v,
+							url.QueryEscape(v), url.PathEscape(v))
 					}
 				}
 			}

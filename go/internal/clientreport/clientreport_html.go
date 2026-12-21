@@ -47,16 +47,17 @@ func HTML(r Report) string {
 	b.WriteString("<table>\n<caption>Confirmed findings by severity</caption>\n<thead><tr>" +
 		"<th scope=\"col\">Severity</th><th scope=\"col\">Confirmed</th></tr></thead>\n<tbody>\n")
 	for _, sev := range severityOrder {
-		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", sev, r.BySeverity[sev])
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", sev, r.severityCounts()[sev])
 	}
 	b.WriteString("</tbody>\n</table>\n")
 	b.WriteString("<table>\n<caption>Confirmed findings by class (derived from pack)</caption>\n" +
 		"<thead><tr><th scope=\"col\">Class</th><th scope=\"col\">Confirmed</th></tr></thead>\n<tbody>\n")
-	if len(r.ByClass) == 0 {
+	classCounts := r.classCounts()
+	if len(classCounts) == 0 {
 		b.WriteString("<tr><td>-</td><td class=\"num\">0</td></tr>\n")
 	}
-	for _, class := range sortedClassKeys(r.ByClass) {
-		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", esc(class), r.ByClass[class])
+	for _, class := range sortedClassKeys(classCounts) {
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", esc(class), classCounts[class])
 	}
 	b.WriteString("</tbody>\n</table>\n")
 	if len(r.Matrix) > 0 {
@@ -79,6 +80,9 @@ func HTML(r Report) string {
 		fmt.Fprintf(&b, "<p>%d non-confirmed pack(s) were supplied and excluded from findings "+
 			"(listed under Triage).</p>\n", len(r.Excluded))
 	}
+	for _, line := range r.executiveLines() {
+		fmt.Fprintf(&b, "<p>%s</p>\n", esc(line))
+	}
 	b.WriteString("</section>\n")
 
 	b.WriteString("<section aria-labelledby=\"findings-heading\">\n<h2 id=\"findings-heading\">Findings</h2>\n")
@@ -91,7 +95,7 @@ func HTML(r Report) string {
 		fmt.Fprintf(&b, "<h3>F%d. %s</h3>\n<ul>\n", i+1, esc(p.Finding.Title))
 		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(canonicalSeverity(p.Finding.Severity)))
 		fmt.Fprintf(&b, "<li>OWASP: %s</li>\n<li>CWE: %s</li>\n", esc(dash(p.Finding.OWASP)), esc(dash(p.Finding.CWE)))
-		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(f.Class))
+		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(classOf(f)))
 		fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n<li>Accessed as: %s</li>\n</ul>\n",
 			esc(p.Identities.Owner), esc(p.Identities.AccessedAs))
 		b.WriteString("<h4>Proof summary (hash-only)</h4>\n<ul>\n")
@@ -100,7 +104,7 @@ func HTML(r Report) string {
 			fmt.Fprintf(&b, "<li>Oracle detail: %s</li>\n", esc(p.Oracle.Detail))
 		}
 		fmt.Fprintf(&b, "<li>Proof value SHA-256: <code>%s</code> (raw marker/private value "+
-			"never stored or printed)</li>\n", html.EscapeString(p.Canary.MarkerSHA256))
+			"never stored or printed)</li>\n", html.EscapeString(safeHash(p.Canary.MarkerSHA256)))
 		fmt.Fprintf(&b, "<li>Reproductions: %d (second clean run confirmed: %t)</li>\n</ul>\n",
 			p.Reproduction.Runs, p.Reproduction.SecondRunConfirmed)
 		b.WriteString("<h4>Comparison matrix</h4>\n<div class=\"table-wrap\" role=\"region\" " +
@@ -112,12 +116,19 @@ func HTML(r Report) string {
 			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s %s</td><td class=\"num\">%d</td>"+
 				"<td><code>%s</code></td></tr>\n",
 				esc(ex.Role), esc(ex.Identity), esc(strings.ToUpper(ex.Method)),
-				esc(safeURL(ex.URL)), ex.Status, html.EscapeString(ex.ResponseSHA256))
+				esc(safeURL(ex.URL)), ex.Status, html.EscapeString(safeHash(ex.ResponseSHA256)))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n")
 		b.WriteString("<p>Request/response hashes bind this report to the redacted captures in " +
 			"the evidence pack; auth values and raw proof values are never in either artefact.</p>\n")
 		fmt.Fprintf(&b, "<h4>Remediation</h4>\n<p>%s</p>\n", esc(p.Remediation))
+		b.WriteString("<h4>Recommended fix (standard pattern)</h4>\n" +
+			"<p>The pack remediation above is finding-specific and governs if " +
+			"it ever conflicts with this standard pattern for the class:</p>\n<ul>\n")
+		for _, rec := range fixRecommendations(f.Class) {
+			fmt.Fprintf(&b, "<li>%s</li>\n", esc(rec))
+		}
+		b.WriteString("</ul>\n")
 		b.WriteString("<h4>Retest instructions</h4>\n<ol>\n")
 		for _, step := range retestInstructions(f) {
 			// Steps are report-authored; identity labels inside
@@ -129,6 +140,27 @@ func HTML(r Report) string {
 		b.WriteString("</ol>\n</article>\n")
 	}
 	b.WriteString("</section>\n")
+
+	if len(r.Findings) > 0 {
+		b.WriteString("<section aria-labelledby=\"fixes-heading\">\n" +
+			"<h2 id=\"fixes-heading\">Fix recommendations (priority order)</h2>\n" +
+			"<p>Fix in finding order (severity first). Each row's first action " +
+			"is the class-specific standard pattern; the full pattern and the " +
+			"finding-specific pack remediation are under each finding.</p>\n" +
+			"<div class=\"table-wrap\" role=\"region\" aria-label=\"Fix recommendations\" tabindex=\"0\">\n" +
+			"<table>\n<caption>Fix recommendations in priority order</caption>\n<thead><tr>" +
+			"<th scope=\"col\">Priority</th><th scope=\"col\">Severity</th>" +
+			"<th scope=\"col\">Class</th><th scope=\"col\">First action</th></tr></thead>\n<tbody>\n")
+		for i, f := range r.Findings {
+			fmt.Fprintf(&b, "<tr><td>F%d</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
+				i+1, esc(canonicalSeverity(f.Pack.Finding.Severity)), esc(classOf(f)),
+				esc(firstFixAction(f)))
+		}
+		b.WriteString("</tbody>\n</table>\n</div>\n" +
+			"<p>Closure rule: a finding closes only after its retest instructions " +
+			"pass twice under clean controls — a code change alone, a single pass, " +
+			"or an ML score never closes it.</p>\n</section>\n")
+	}
 
 	b.WriteString("<section aria-labelledby=\"methodology-heading\">\n" +
 		"<h2 id=\"methodology-heading\">Methodology</h2>\n" +
@@ -209,6 +241,10 @@ func HTML(r Report) string {
 		b.WriteString("</ul>\n</section>\n")
 	}
 
+	if r.MLRanking != nil {
+		b.WriteString(renderMLRankingHTML(r.MLRanking))
+	}
+
 	b.WriteString("<section aria-labelledby=\"limitations-heading\">\n" +
 		"<h2 id=\"limitations-heading\">Limitations (honest)</h2>\n<ul>\n" +
 		"<li>This report aggregates only the evidence packs and matrix rows supplied to " +
@@ -237,12 +273,69 @@ func HTML(r Report) string {
 	return b.String()
 }
 
+// renderMLRankingHTML is the HTML twin of
+// RenderMLRankingSection: same validation, same metric
+// rows, same honesty lines. An invalid summary (a
+// hand-built Report bypassing Build) renders an explicit
+// omission, never a silently weakened section.
+func renderMLRankingHTML(s *MLRankingSummary) string {
+	var b strings.Builder
+	b.WriteString("<section aria-labelledby=\"ml-heading\">\n" +
+		"<h2 id=\"ml-heading\">Candidate ranking (ML, test-order only)</h2>\n")
+	if err := s.Validate(); err != nil {
+		b.WriteString("<p>ML ranking summary omitted: it failed validation " +
+			"and was not rendered. No ranking claim is made.</p>\n</section>\n")
+		return b.String()
+	}
+	b.WriteString("<p>The ML model ranks test order only: it decides which candidates are " +
+		"exercised first, every candidate is still tested, and it does not confirm, " +
+		"clear or filter findings. <strong>The model did not confirm any finding in this " +
+		"report</strong> — confirmation comes only from the deterministic oracle (canary / " +
+		"private-value proof under a second identity, controls clean, second clean run).</p>\n<ul>\n")
+	if strings.TrimSpace(s.Model) != "" {
+		fmt.Fprintf(&b, "<li>Model: %s</li>\n", esc(s.Model))
+	}
+	fmt.Fprintf(&b, "<li>Data: %s (synthetic evaluation — an upper bound, not a field "+
+		"result or live proof)</li>\n</ul>\n", esc(s.DataLabel))
+	b.WriteString("<div class=\"table-wrap\" role=\"region\" aria-label=\"ML ranking metrics\" tabindex=\"0\">\n" +
+		"<table>\n<caption>ML ranking metrics (synthetic evaluation)</caption>\n<thead><tr>" +
+		"<th scope=\"col\">Metric</th><th scope=\"col\">Value</th></tr></thead>\n<tbody>\n")
+	for _, row := range s.mlMetricRows() {
+		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%s</td></tr>\n",
+			esc(row[0]), esc(row[1]))
+	}
+	b.WriteString("</tbody>\n</table>\n</div>\n")
+	if s.RankedTestsToFirst < s.UnrankedBaseline {
+		saving := (1 - s.RankedTestsToFirst/s.UnrankedBaseline) * 100
+		fmt.Fprintf(&b, "<p>In this synthetic evaluation, ranked order reached the first "+
+			"oracle-confirmed candidate after %.1f%% fewer tests than the unranked "+
+			"baseline. That is a test-ordering result on synthetic data, not evidence "+
+			"about this target.</p>\n", saving)
+	} else {
+		b.WriteString("<p>In this synthetic evaluation, ranked order did not beat the " +
+			"unranked baseline; no time saving is claimed.</p>\n")
+	}
+	if s.AUC < 0.5 {
+		b.WriteString("<p>Note: AUC below 0.5 is worse than chance on this evaluation; " +
+			"the ranking should not be relied on for ordering.</p>\n")
+	}
+	for _, line := range s.mlCalibrationLines() {
+		fmt.Fprintf(&b, "<p>%s</p>\n", esc(line))
+	}
+	if strings.TrimSpace(s.Notes) != "" {
+		fmt.Fprintf(&b, "<p>Notes: %s</p>\n", esc(s.Notes))
+	}
+	b.WriteString("</section>\n")
+	return b.String()
+}
+
 // mdUnescape reverses mdEscape/inline for the HTML
 // rendering of Markdown-authored retest steps.
 func mdUnescape(s string) string {
 	s = strings.NewReplacer(
 		"&lt;", "<", "&gt;", ">",
 		`\|`, "|", `\[`, "[", `\]`, "]", "\\`", "`",
+		`\*`, "*", `\~`, "~", `\_\_`, "__",
 	).Replace(s)
 	return strings.ReplaceAll(s, "\\\\", "\\")
 }

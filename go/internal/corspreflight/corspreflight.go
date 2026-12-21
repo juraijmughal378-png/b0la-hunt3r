@@ -119,7 +119,9 @@ func (e Entry) Detail() string {
 	endpoint := displayEndpoint(e.Endpoint)
 	identities := make([]string, 0, len(e.Identities))
 	for _, id := range e.Identities {
-		identities = append(identities, displayLabel(id))
+		if label := displayLabel(id); label != "" {
+			identities = append(identities, label)
+		}
 	}
 	joined := strings.Join(identities, ", ")
 	switch e.Verdict {
@@ -195,7 +197,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 
 	for _, ex := range exchanges {
-		parsed, err := url.Parse(decodePercentHost(ex.URL))
+		parsed, err := parseRecordedURL(ex.URL)
 		if err != nil {
 			continue
 		}
@@ -290,9 +292,12 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 	if ex.ResponseBody == "" {
 		return false
 	}
-	body := strings.NewReplacer(`\/`, "/", "&amp;", "&").Replace(ex.ResponseBody)
+	body := strings.NewReplacer(`\/`, "/", "&amp;", "&",
+		"&colon;", ":", "&sol;", "/", "&period;", ".").Replace(ex.ResponseBody)
 	body = decodeUnicodeEscapes(body)
+	body = decodeHexEscapes(body)
 	body = decodeNumericEntities(body)
+	body = decodePercentEscapes(body)
 	lowerBody := strings.ToLower(body)
 	for _, value := range originValues(parsed, ex.RequestBody) {
 		value = strings.TrimSpace(value)
@@ -336,6 +341,12 @@ func originValues(parsed *url.URL, requestBody string) []string {
 		// Token-stream walk, not Unmarshal: duplicate
 		// keys keep every value instead of last-wins.
 		if collectJSONStreamOriginValues(trimmed, &values) {
+			return values
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			// A malformed JSON object is not a form
+			// body; do not mine its text for pairs
+			// (wave35).
 			return values
 		}
 	}
@@ -402,6 +413,12 @@ func endpointTemplate(parsed *url.URL) string {
 		switch {
 		case len([]rune(seg)) > 128:
 			segments = append(segments, "{redacted}")
+		case isCredentialPairSegment(seg):
+			// api_key=huntersecret must not print; the
+			// digit-bearing spelling already folded as
+			// an ID, the letters-only one did not
+			// (wave35).
+			segments = append(segments, "{redacted}")
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg) || shortIDSegment(seg) ||
 			strings.ContainsAny(seg, ":."):
@@ -416,6 +433,9 @@ func endpointTemplate(parsed *url.URL) string {
 	path := "/" + strings.Join(segments, "/")
 	if parsed.Host == "" {
 		return path
+	}
+	if parsed.Scheme == "" {
+		return "//" + normaliseHost(parsed.Scheme, parsed.Host) + path
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +
 		normaliseHost(parsed.Scheme, parsed.Host) + path
@@ -432,8 +452,17 @@ func normaliseHost(scheme, host string) string {
 	} else {
 		hostname = strings.Trim(host, "[]")
 	}
-	hostname = strings.TrimSuffix(hostname, ".")
+	hostname = strings.TrimRight(hostname, ".")
 	if ip := net.ParseIP(hostname); ip != nil {
+		if ip.IsLoopback() {
+			hostname = "localhost"
+		} else {
+			hostname = ip.String()
+		}
+	} else if ip, ok := parseBrowserIPv4(hostname); ok {
+		// inet_aton spellings browsers accept (127.1,
+		// 0x7f.0.0.1, 2130706433) canonicalise with the
+		// plain form (wave35).
 		if ip.IsLoopback() {
 			hostname = "localhost"
 		} else {
@@ -450,8 +479,13 @@ func normaliseHost(scheme, host string) string {
 		hostname = strings.Join(labels, ".")
 	}
 	// Leading-zero ports canonicalise before the
-	// default-port drop (:0443 is :443).
-	port = strings.TrimLeft(port, "0")
+	// default-port drop (:0443 is :443), but port 0 is
+	// not the default port and stays distinct (wave35).
+	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
+		port = trimmed
+	} else if port != "" {
+		port = "0"
+	}
 	defaultPort := ""
 	switch strings.ToLower(scheme) {
 	case "http", "ws":
@@ -490,6 +524,86 @@ func shortIDSegment(seg string) bool {
 	return hasLetter && len(seg) >= 5
 }
 
+// isCredentialPairSegment reports whether a segment is a
+// credential name=value / name:value pair whose value
+// must not print; the name judges separator-insensitively
+// (api_key, access-token, client_secret) (wave35).
+func isCredentialPairSegment(seg string) bool {
+	i := strings.IndexAny(seg, ":=")
+	if i <= 0 {
+		return false
+	}
+	name := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, strings.ToLower(seg[:i]))
+	switch name {
+	case "user", "username", "password", "passwd", "pwd",
+		"pass", "passphrase", "root", "token", "secret",
+		"auth", "authtoken", "session", "sessionid", "sid",
+		"apikey", "accesstoken", "refreshtoken",
+		"clientsecret", "privatekey", "credential",
+		"credentials", "key", "jwt", "bearer", "cookie",
+		"otp", "pin":
+		return true
+	}
+	return false
+}
+
+// parseBrowserIPv4 parses the inet_aton IPv4 spellings
+// browsers accept in a host (1-4 parts, decimal, octal
+// with a leading zero, or hex with 0x; the last part
+// fills the remaining bytes). Ordinary hostnames and
+// out-of-range parts do not parse (wave35).
+func parseBrowserIPv4(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		base := 10
+		digits := part
+		switch {
+		case strings.HasPrefix(part, "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base = 8
+		}
+		if digits == "" {
+			return nil, false
+		}
+		v, err := strconv.ParseUint(digits, base, 32)
+		if err != nil {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	for _, v := range vals[:len(vals)-1] {
+		if v > 255 {
+			return nil, false
+		}
+	}
+	last := vals[len(vals)-1]
+	if last >= uint64(1)<<(8*(5-len(vals))) {
+		return nil, false
+	}
+	ip := make(net.IP, 4)
+	for i, v := range vals[:len(vals)-1] {
+		ip[i] = byte(v)
+	}
+	for i := 3; i >= len(vals)-1; i-- {
+		ip[i] = byte(last)
+		last >>= 8
+	}
+	return ip, true
+}
+
 func isOriginParam(name string) bool {
 	// Bracket carriers (data[origin], origin[]) judge
 	// by the bracketed name as well as the whole name.
@@ -513,7 +627,23 @@ func isOriginParam(name string) bool {
 		switch norm {
 		case "origin", "origins", "originurl", "corsorigin",
 			"corsorigins", "allowedorigin", "allowedorigins",
-			"accesscontrolalloworigin", "httporigin", "xorigin":
+			"accesscontrolalloworigin", "httporigin", "xorigin",
+			// Wave7 spellings.
+			"returnorigin", "returnorigins", "hostorigin",
+			"requestorigin", "clientorigin", "sourceorigin",
+			"originhost", "origindomain", "originuri",
+			"originsite":
+			return true
+		}
+		// Wave35: any *origin / origin* compound counts
+		// (callback_origin, trusted-origin,
+		// origin_whitelist), except original/originator,
+		// which are different words.
+		if strings.HasSuffix(norm, "origin") ||
+			strings.HasSuffix(norm, "origins") ||
+			(strings.HasPrefix(norm, "origin") &&
+				!strings.HasPrefix(norm, "original") &&
+				!strings.HasPrefix(norm, "originator")) {
 			return true
 		}
 	}
@@ -524,7 +654,7 @@ func isOriginParam(name string) bool {
 // origin object ({"origin":{"url": ...}}).
 func isOriginValueKey(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "url", "href", "value", "origin":
+	case "url", "href", "value", "origin", "host", "domain", "uri", "site":
 		return true
 	}
 	return false
@@ -599,6 +729,45 @@ func sortedStatuses(set map[int]bool) []int {
 }
 
 var unicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+var hexEscapeRe = regexp.MustCompile(`\\x([0-9a-fA-F]{2})`)
+
+// decodeHexEscapes decodes \x2f style JS escapes for
+// ASCII so an escape-reflected origin still counts
+// (wave35).
+func decodeHexEscapes(body string) string {
+	if !strings.Contains(body, `\x`) {
+		return body
+	}
+	return hexEscapeRe.ReplaceAllStringFunc(body, func(m string) string {
+		n, err := strconv.ParseUint(m[2:], 16, 32)
+		if err != nil || n >= 0x80 {
+			return m
+		}
+		return string(rune(n))
+	})
+}
+
+// decodePercentEscapes percent-decodes ASCII escapes in
+// the response body, so https://evil%2eexample.test is
+// the reflection it renders as (wave35). Invalid or
+// non-ASCII escapes stay verbatim.
+func decodePercentEscapes(body string) string {
+	if !strings.Contains(body, "%") {
+		return body
+	}
+	var b strings.Builder
+	for i := 0; i < len(body); i++ {
+		if body[i] == '%' && i+2 < len(body) {
+			if n, err := strconv.ParseUint(body[i+1:i+3], 16, 8); err == nil && n < 0x80 {
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(body[i])
+	}
+	return b.String()
+}
 
 // decodeUnicodeEscapes decodes \uXXXX escapes for ASCII
 // characters so a JSON-escaped reflection still counts.
@@ -621,23 +790,28 @@ func decodeUnicodeEscapes(body string) string {
 // email labels render as a distinct hashed placeholder
 // so they never print and never merge with each other.
 func normalizeLabel(label string) string {
-	label = foldLookalikes(label)
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, label)
-	fields := strings.Fields(label)
-	if len(fields) == 0 {
-		return ""
-	}
-	return displayLabel(fields[0])
+	// The whole label judges, not its first word:
+	// "alice smith" and "alice jones" are two identities,
+	// and merging them hid a multi-identity preflight
+	// (wave35).
+	return displayLabel(label)
 }
 
 // displayLabel is normalizeLabel's rendering half, also
 // applied to hand-built entries in Detail.
 func displayLabel(label string) string {
+	// A control byte ends the label: "alice\nFAKE" is
+	// padding/injection around alice, not a second word
+	// of a name (wave42). Space-separated words stay.
+	label = strings.TrimLeft(label, " \t\r\n")
+	if i := strings.IndexFunc(label, func(r rune) bool {
+		return r < 0x20 || r == 0x7f
+	}); i >= 0 {
+		label = label[:i]
+	}
+	// Commas/semicolons would let one label forge a
+	// multi-identity list in Detail (wave35).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
@@ -645,7 +819,7 @@ func displayLabel(label string) string {
 		return r
 	}, foldLookalikes(label))
 	if fields := strings.Fields(label); len(fields) > 0 {
-		label = fields[0]
+		label = strings.Join(fields, " ")
 	} else {
 		return ""
 	}
@@ -666,16 +840,43 @@ func isEmailShaped(s string) bool {
 	return at > 0 && strings.Contains(s[at:], ".")
 }
 
+// parseRecordedURL parses a recorded URL the way a
+// browser reads it: ASCII tab/CR/LF vanish anywhere,
+// backslashes before the query/fragment are path
+// separators (a backslash-spelled https URL is the
+// https endpoint, not an opaque path), and
+// percent-encoded plain host characters decode
+// (wave35).
+func parseRecordedURL(raw string) (*url.URL, error) {
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	head, tail := raw, ""
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		head, tail = raw[:i], raw[i:]
+	}
+	return url.Parse(decodePercentHost(
+		strings.ReplaceAll(head, `\`, "/") + tail))
+}
+
 // decodePercentHost percent-decodes plain host
 // characters in the authority of a raw URL, as browsers
 // do; Go's url.Parse rejects percent-encoded hosts
 // outright, which would drop the exchange entirely.
+// Scheme-relative // authorities count too (wave35).
 func decodePercentHost(raw string) string {
-	i := strings.Index(raw, "://")
-	if i < 0 {
+	start := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		start = i + 3
+	} else if strings.HasPrefix(raw, "//") {
+		start = 2
+	} else {
 		return raw
 	}
-	rest := raw[i+3:]
+	rest := raw[start:]
 	end := len(rest)
 	for j := 0; j < len(rest); j++ {
 		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
@@ -686,23 +887,27 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	// WriteByte, not string(byte): the latter re-encodes
+	// bytes >= 0x80 as runes and mangles a multibyte host
+	// (unicode-dot spellings) even with no % present
+	// (wave35).
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decoded.WriteByte(hostport[j])
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:start] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // --- 2026-12-19 hardening helpers ---
@@ -717,6 +922,12 @@ func foldLookalikes(s string) string {
 		switch {
 		case r >= 0xff01 && r <= 0xff5e:
 			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61:
+			// Unicode full stops are host dots to a
+			// browser (wave35).
+			return '.'
+		case r == 0x3000:
+			return ' '
 		case isFormatRune(r):
 			return -1
 		}
@@ -783,21 +994,24 @@ func containsSecretShape(s string) bool {
 }
 
 // normalizeMethod folds lookalike spellings of a method
-// (fullwidth/homoglyph OPTIONS is OPTIONS), keeps token
-// characters only (digits survive, so OPTIONS2 never
-// poses as a preflight) and redacts secret-shaped or
-// unbounded methods.
+// (fullwidth/homoglyph OPTIONS is OPTIONS) and redacts
+// secret-shaped or unbounded methods. Surrounding
+// whitespace/control bytes trim, but punctuation or
+// space inside the name is not silently deleted:
+// "OPT IONS" and "O.P.T.I.O.N.S" are not OPTIONS and
+// must not pose as a preflight (wave35). Digits survive,
+// so OPTIONS2 never poses either.
 func normalizeMethod(method string) string {
 	if containsSecretShape(method) {
 		return "{redacted}"
 	}
-	cleaned := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
-			r >= '0' && r <= '9' || r == '-' {
-			return r
+	cleaned := strings.Trim(foldLookalikes(method), " \t\r\n\x00")
+	for _, r := range cleaned {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
 		}
-		return -1
-	}, foldLookalikes(method))
+	}
 	cleaned = strings.ToUpper(cleaned)
 	if len(cleaned) > 32 {
 		return "{redacted}"
@@ -817,13 +1031,13 @@ func displayMethod(method string) string {
 // segments and hosts fold. Analyze-built endpoints pass
 // through unchanged.
 func displayEndpoint(endpoint string) string {
-	parsed, err := url.Parse(decodePercentHost(
+	parsed, err := parseRecordedURL(
 		strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
 				return -1
 			}
 			return r
-		}, endpoint)))
+		}, endpoint))
 	if err != nil || (parsed.Host == "" && parsed.Path == "") {
 		if containsSecretShape(endpoint) {
 			return "{redacted}"
@@ -834,19 +1048,99 @@ func displayEndpoint(endpoint string) string {
 }
 
 // reflectionVariants: the value as sent, without a
-// trailing slash, and percent-encoded for transport
-// (upper- and lower-case hex).
+// trailing slash, with its authority folded (default
+// port / trailing dot / userinfo dropped), every
+// composition of those, and percent-encoded for
+// transport (upper- and lower-case hex). Compositions
+// matter: https://evil.example.test:443/ echoed as
+// https://evil.example.test needs both folds at once
+// (wave35).
 func reflectionVariants(value string) []string {
+	seen := map[string]bool{value: true}
 	variants := []string{value}
-	if trimmed := strings.TrimRight(value, "/"); trimmed != value && trimmed != "" {
-		variants = append(variants, trimmed)
+	for i := 0; i < len(variants); i++ {
+		for _, next := range []string{
+			strings.TrimRight(variants[i], "/"),
+			foldOriginAuthority(variants[i]),
+		} {
+			if next != "" && !seen[next] {
+				seen[next] = true
+				variants = append(variants, next)
+			}
+		}
 	}
 	for _, base := range append([]string{}, variants...) {
-		variants = append(variants,
+		for _, next := range []string{
 			percentEncodeOrigin(base, true),
-			percentEncodeOrigin(base, false))
+			percentEncodeOrigin(base, false),
+		} {
+			if !seen[next] {
+				seen[next] = true
+				variants = append(variants, next)
+			}
+		}
 	}
 	return variants
+}
+
+// foldOriginAuthority drops userinfo, a default port
+// (:443 https, :80 http, either for a bare or
+// scheme-relative host, leading zeros included) and
+// host trailing dots from an origin value, and
+// canonicalises a kept port's leading zeros. Values
+// with no recognisable authority return unchanged
+// (wave35).
+func foldOriginAuthority(value string) string {
+	prefix, scheme, rest := "", "", value
+	if i := strings.Index(value, "://"); i >= 0 {
+		prefix, scheme, rest = value[:i+3], strings.ToLower(value[:i]), value[i+3:]
+	} else if strings.HasPrefix(value, "//") {
+		prefix, rest = "//", value[2:]
+	}
+	authority, tail := rest, ""
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		authority, tail = rest[:j], rest[j:]
+	}
+	hostport := authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		hostport = authority[at+1:]
+	}
+	host, port := hostport, ""
+	if strings.HasPrefix(hostport, "[") {
+		if j := strings.Index(hostport, "]"); j >= 0 {
+			host = hostport[:j+1]
+			if rest := hostport[j+1:]; strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			} else if rest != "" {
+				return value
+			}
+		}
+	} else if j := strings.LastIndex(hostport, ":"); j >= 0 {
+		if candidate := hostport[j+1:]; candidate != "" &&
+			strings.Trim(candidate, "0123456789") == "" {
+			host, port = hostport[:j], candidate
+		}
+	}
+	host = strings.TrimRight(host, ".")
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil {
+			return value
+		}
+		switch {
+		case (scheme == "https" || scheme == "wss") && n == 443,
+			(scheme == "http" || scheme == "ws") && n == 80,
+			scheme == "" && (n == 80 || n == 443):
+			port = ""
+		default:
+			port = strconv.Itoa(n)
+		}
+	}
+	folded := prefix + host
+	if port != "" {
+		folded += ":" + port
+	}
+	return folded + tail
 }
 
 func percentEncodeOrigin(value string, upper bool) string {
@@ -866,7 +1160,7 @@ func percentEncodeOrigin(value string, upper bool) string {
 	return b.String()
 }
 
-var numericEntityRe = regexp.MustCompile(`&#(x[0-9a-fA-F]+|\d+);`)
+var numericEntityRe = regexp.MustCompile(`&#([xX][0-9a-fA-F]+|\d+);`)
 
 // decodeNumericEntities decodes &#47; / &#x2f; style
 // entities for ASCII so an entity-escaped reflection
@@ -879,7 +1173,7 @@ func decodeNumericEntities(body string) string {
 		inner := m[2 : len(m)-1]
 		var n uint64
 		var err error
-		if strings.HasPrefix(inner, "x") {
+		if strings.HasPrefix(inner, "x") || strings.HasPrefix(inner, "X") {
 			n, err = strconv.ParseUint(inner[1:], 16, 32)
 		} else {
 			n, err = strconv.ParseUint(inner, 10, 32)
@@ -897,17 +1191,30 @@ func decodeNumericEntities(body string) string {
 // JSON document (caller falls back to form parsing).
 func collectJSONStreamOriginValues(body string, values *[]string) bool {
 	dec := json.NewDecoder(strings.NewReader(body))
-	if !walkJSONValue(dec, "", 64, values) {
+	// Collect aside first: a malformed document keeps no
+	// partial values (wave35).
+	var collected []string
+	if !walkJSONValue(dec, "", 64, &collected) {
 		return false
 	}
 	// Exactly one document: only whitespace may follow.
 	if _, err := dec.Token(); err != io.EOF {
 		return false
 	}
+	*values = append(*values, collected...)
 	return true
 }
 
 func walkJSONValue(dec *json.Decoder, key string, depth int, values *[]string) bool {
+	if depth <= 0 {
+		// Wave7: nesting past the bound is not walked
+		// (unbounded recursion on a hostile body).
+		// Wave35: the deep subtree is skipped
+		// iteratively, so a later sibling origin is
+		// still collected instead of the whole
+		// document failing.
+		return skipJSONValue(dec)
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return false
@@ -950,4 +1257,38 @@ func walkJSONValue(dec *json.Decoder, key string, depth int, values *[]string) b
 	default: // number, bool, nil
 		return true
 	}
+}
+
+// skipJSONValue consumes one JSON value from the token
+// stream iteratively, balancing delimiters, so a subtree
+// past the walk depth bound is skipped without recursion
+// and without failing the document (wave35).
+func skipJSONValue(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return true // string, number, bool, nil
+	}
+	if delim != '{' && delim != '[' {
+		return false
+	}
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return true
 }

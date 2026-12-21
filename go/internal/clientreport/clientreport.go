@@ -98,14 +98,18 @@ func Build(in Input) (Report, error) {
 	if len(in.Packs) == 0 && len(in.Matrix) == 0 {
 		return Report{}, fmt.Errorf("client report needs at least one evidence pack or matrix row")
 	}
+	// Scrub stored header/matrix fields, not only at
+	// render time, so the Report value itself never
+	// carries a raw secret to another consumer
+	// (reviewer second pass, 2026-12-20).
 	r := Report{
-		Title:      strings.TrimSpace(in.Title),
-		Client:     strings.TrimSpace(in.Client),
-		Date:       strings.TrimSpace(in.Date),
-		Owner:      strings.TrimSpace(in.Owner),
-		AccessedAs: strings.TrimSpace(in.AccessedAs),
-		Matrix:     append([]matrixreport.Row(nil), in.Matrix...),
-		MLRanking:  in.MLRanking,
+		Title:      scrub(strings.TrimSpace(in.Title)),
+		Client:     scrub(strings.TrimSpace(in.Client)),
+		Date:       scrub(strings.TrimSpace(in.Date)),
+		Owner:      scrub(strings.TrimSpace(in.Owner)),
+		AccessedAs: scrub(strings.TrimSpace(in.AccessedAs)),
+		Matrix:     sanitizeMatrix(in.Matrix),
+		MLRanking:  copyMLRanking(in.MLRanking),
 		BySeverity: map[string]int{},
 		ByClass:    map[string]int{},
 	}
@@ -149,6 +153,13 @@ func Build(in Input) (Report, error) {
 		key := duplicateKey(pack)
 		if idx, dup := seen[key]; dup {
 			r.Duplicates++
+			// A duplicate copy is still evidence about the
+			// same finding: union its scope/write facts so
+			// the report never understates what was
+			// exercised (excluded duplicates stay triage).
+			if idx >= 0 {
+				addScope(pack)
+			}
 			// A duplicate copy carrying a higher severity
 			// must not be silently downgraded by whichever
 			// copy arrived first: keep the graver pack.
@@ -256,7 +267,11 @@ func normaliseDupURL(raw string) string {
 func deriveClass(pack proofcontract.Pack) string {
 	title := strings.Join(strings.Fields(strings.ToLower(pack.Finding.Title)), " ")
 	owasp := strings.ToUpper(strings.TrimSpace(pack.Finding.OWASP))
-	if strings.HasPrefix(title, "bfla:") || owasp == "API5:2023" {
+	// The contract allows an OWASP suffix ("API5:2023
+	// Broken Function Level Authorization"); equality
+	// alone mislabelled those packs access_control.
+	if strings.HasPrefix(title, "bfla:") || owasp == "API5:2023" ||
+		strings.HasPrefix(owasp, "API5:2023 ") {
 		return "function_level"
 	}
 	// Anchor the verb to the accessed identity when the
@@ -290,11 +305,12 @@ func deriveClass(pack proofcontract.Pack) string {
 			return class
 		}
 	} else {
-		// Legacy/hand-written titles: substring verbs.
+		// Legacy/hand-written titles: substring verbs,
+		// including a leading verb ("Deleted alice's ...").
 		switch {
-		case strings.Contains(title, " deleted "):
+		case strings.Contains(title, " deleted ") || strings.HasPrefix(title, "deleted "):
 			return "object_delete"
-		case strings.Contains(title, " modified "):
+		case strings.Contains(title, " modified ") || strings.HasPrefix(title, "modified "):
 			return "object_write"
 		case strings.Contains(title, "transitioned state of"):
 			return "state_transition"
@@ -386,6 +402,11 @@ var (
 	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
 	basicRe      = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})`)
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+	// PEM private-key blocks, whole block or truncated
+	// (no END line): the base64 body is the secret.
+	pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
+	// Short bearer values the {8,} bearerRe misses.
+	bearerShortRe = regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{4,7})\b`)
 )
 
 // scrub masks raw markers, tokens and private values in
@@ -404,15 +425,41 @@ func scrub(s string) string {
 		}
 		return r
 	}, s)
+	s = pemRe.ReplaceAllString(s, "[redacted-private-key]")
 	s = replay.MaskCanaries(s)
 	s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
 	s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
+	s = bearerShortRe.ReplaceAllStringFunc(s, func(m string) string {
+		// Short values redact only when credential-shaped
+		// (digit/symbol), so "bearer bonds" stays prose.
+		parts := strings.Fields(m)
+		if len(parts) == 2 && credentialShaped(parts[1]) {
+			return "Bearer [redacted]"
+		}
+		return m
+	})
 	s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
 		// Only redact credential-shaped values, not the
-		// prose phrase "basic authentication".
+		// prose phrase "basic authentication". A letters-
+		// only base64 credential (user:pass with no digit
+		// or padding) is still a credential: known prose
+		// words after "basic" are the exception, not the
+		// rule (reviewer second pass, 2026-12-20).
 		parts := strings.Fields(m)
-		if len(parts) == 2 && strings.ContainsAny(parts[1], "0123456789+/=") {
+		if len(parts) != 2 {
+			return m
+		}
+		switch strings.ToLower(parts[1]) {
+		case "authentication", "auth", "authorization":
+			return m
+		}
+		// Base64 credentials mix case or carry digits/
+		// symbols; a plain lowercase word ("basic
+		// validation") is prose.
+		v := parts[1]
+		if strings.ContainsAny(v, "0123456789+/=") ||
+			(strings.ToLower(v) != v && strings.ToUpper(v) != v) {
 			return "Basic [redacted]"
 		}
 		return m
@@ -523,6 +570,109 @@ func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
 	return pack
 }
 
+// sanitizeMatrix scrubs every free-text row field for
+// storage in the Report, mirroring sanitizePack.
+func sanitizeMatrix(in []matrixreport.Row) []matrixreport.Row {
+	if in == nil {
+		return nil
+	}
+	out := make([]matrixreport.Row, len(in))
+	for i, row := range in {
+		row.Name = scrub(row.Name)
+		row.Kind = scrub(row.Kind)
+		row.Method = scrub(row.Method)
+		row.Verdict = scrub(row.Verdict)
+		row.Class = scrub(row.Class)
+		row.Rule = scrub(row.Rule)
+		row.Detail = scrub(row.Detail)
+		out[i] = row
+	}
+	return out
+}
+
+// copyMLRanking deep-copies the summary (including its
+// optional float pointers) so later caller mutation
+// cannot rewrite a built report.
+func copyMLRanking(in *MLRankingSummary) *MLRankingSummary {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	for _, p := range []**float64{
+		&out.CalibrationECE, &out.ConformalAlpha, &out.ConformalAbstainRate,
+	} {
+		if *p != nil {
+			v := **p
+			*p = &v
+		}
+	}
+	return &out
+}
+
+var hashShapeRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// safeHash renders a proof/response hash only when it is
+// hash-shaped. Build-validated packs always are; a
+// hand-built Report carrying a raw marker or markup in a
+// hash field renders a placeholder, never the value
+// (reviewer second pass, 2026-12-20).
+func safeHash(s string) string {
+	if hashShapeRe.MatchString(s) {
+		return s
+	}
+	return "[redacted-hash]"
+}
+
+// knownClasses are the derived class labels renderers may
+// print verbatim; anything else (hand-built Report) is
+// escaped like operator text, and an empty class falls
+// back to the generic label.
+var knownClasses = map[string]bool{
+	"object_read": true, "object_write": true, "object_delete": true,
+	"function_level": true, "state_transition": true,
+	"cache_leak": true, "access_control": true,
+}
+
+func classOf(f Finding) string {
+	if knownClasses[f.Class] {
+		return f.Class
+	}
+	// Empty or unknown (hand-built Report): the generic
+	// label, never the operator-supplied string verbatim.
+	return "access_control"
+}
+
+// classLabel is the Markdown-safe class text: known
+// labels verbatim (underscores are not emphasis
+// intraword), unknown labels escaped.
+func classLabel(class string) string {
+	if knownClasses[class] {
+		return class
+	}
+	return inline(class)
+}
+
+// severityCounts/classCounts derive the summary tables
+// from the findings actually rendered, so stale or
+// hand-built BySeverity/ByClass aggregates can never
+// contradict the finding list. Build populates those
+// fields identically for API consumers.
+func (r Report) severityCounts() map[string]int {
+	out := map[string]int{}
+	for _, f := range r.Findings {
+		out[canonicalSeverity(f.Pack.Finding.Severity)]++
+	}
+	return out
+}
+
+func (r Report) classCounts() map[string]int {
+	out := map[string]int{}
+	for _, f := range r.Findings {
+		out[classOf(f)]++
+	}
+	return out
+}
+
 func scrubAll(in []string) []string {
 	if in == nil {
 		return nil
@@ -573,7 +723,13 @@ func mdEscape(s string) string {
 	s = strings.NewReplacer(
 		"|", `\|`, "<", "&lt;", ">", "&gt;",
 		"`", "\\`", "[", `\[`, "]", `\]`,
+		// Emphasis/strikethrough in operator text must
+		// render as text, not markup (reviewer second
+		// pass). Single underscores stay: intraword "_"
+		// is not emphasis and identities/roles carry it.
+		"*", `\*`, "~", `\~`,
 	).Replace(s)
+	s = strings.ReplaceAll(s, "__", `\_\_`)
 	return s
 }
 
@@ -588,10 +744,24 @@ func inline(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
 	// A value starting a paragraph must not become a
-	// heading/list/quote structure of its own.
-	if trimmed := strings.TrimLeft(s, " \t"); len(trimmed) > 1 &&
+	// heading/list/quote structure of its own, nor an
+	// ordered list, thematic break or setext underline.
+	trimmed := strings.TrimLeft(s, " \t")
+	structure := len(trimmed) > 1 &&
 		(trimmed[0] == '#' ||
-			(strings.ContainsRune("-+>", rune(trimmed[0])) && trimmed[1] == ' ')) {
+			(strings.ContainsRune("-+>", rune(trimmed[0])) && trimmed[1] == ' ') ||
+			strings.HasPrefix(trimmed, "---") ||
+			strings.HasPrefix(trimmed, "==="))
+	if !structure {
+		// "1. item" / "1) item" ordered-list opener.
+		i := 0
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+		structure = i > 0 && i+1 < len(trimmed) &&
+			(trimmed[i] == '.' || trimmed[i] == ')') && trimmed[i+1] == ' '
+	}
+	if structure {
 		s = "\\" + s
 	}
 	return s
@@ -650,14 +820,15 @@ func Markdown(r Report) string {
 	}
 	b.WriteString("| Severity | Confirmed |\n|---|---:|\n")
 	for _, sev := range severityOrder {
-		fmt.Fprintf(&b, "| %s | %d |\n", sev, r.BySeverity[sev])
+		fmt.Fprintf(&b, "| %s | %d |\n", sev, r.severityCounts()[sev])
 	}
 	b.WriteString("\n| Class (derived from pack) | Confirmed |\n|---|---:|\n")
-	if len(r.ByClass) == 0 {
+	classCounts := r.classCounts()
+	if len(classCounts) == 0 {
 		b.WriteString("| - | 0 |\n")
 	}
-	for _, class := range sortedClassKeys(r.ByClass) {
-		fmt.Fprintf(&b, "| %s | %d |\n", class, r.ByClass[class])
+	for _, class := range sortedClassKeys(classCounts) {
+		fmt.Fprintf(&b, "| %s | %d |\n", classLabel(class), classCounts[class])
 	}
 	b.WriteString("\n")
 	if len(r.Matrix) > 0 {
@@ -679,6 +850,9 @@ func Markdown(r Report) string {
 		fmt.Fprintf(&b, "%d non-confirmed pack(s) were supplied and excluded from findings "+
 			"(listed under Triage).\n\n", len(r.Excluded))
 	}
+	for _, line := range r.executiveLines() {
+		fmt.Fprintf(&b, "%s\n\n", inline(line))
+	}
 
 	b.WriteString("## Findings\n\n")
 	if len(r.Findings) == 0 {
@@ -690,7 +864,7 @@ func Markdown(r Report) string {
 		fmt.Fprintf(&b, "- Severity: %s\n", inline(canonicalSeverity(p.Finding.Severity)))
 		fmt.Fprintf(&b, "- OWASP: %s\n", inline(dash(p.Finding.OWASP)))
 		fmt.Fprintf(&b, "- CWE: %s\n", inline(dash(p.Finding.CWE)))
-		fmt.Fprintf(&b, "- Class: %s (derived from pack title/OWASP mapping)\n", f.Class)
+		fmt.Fprintf(&b, "- Class: %s (derived from pack title/OWASP mapping)\n", classLabel(classOf(f)))
 		fmt.Fprintf(&b, "- Owner identity: %s\n", inline(p.Identities.Owner))
 		fmt.Fprintf(&b, "- Accessed as: %s\n\n", inline(p.Identities.AccessedAs))
 		b.WriteString("#### Proof summary (hash-only)\n\n")
@@ -699,7 +873,7 @@ func Markdown(r Report) string {
 			fmt.Fprintf(&b, "- Oracle detail: %s\n", inline(p.Oracle.Detail))
 		}
 		fmt.Fprintf(&b, "- Proof value SHA-256: `%s` (raw marker/private value never stored or printed)\n",
-			p.Canary.MarkerSHA256)
+			safeHash(p.Canary.MarkerSHA256))
 		fmt.Fprintf(&b, "- Reproductions: %d (second clean run confirmed: %t)\n\n",
 			p.Reproduction.Runs, p.Reproduction.SecondRunConfirmed)
 		b.WriteString("#### Comparison matrix\n\n")
@@ -707,17 +881,40 @@ func Markdown(r Report) string {
 		for _, ex := range p.Exchanges {
 			fmt.Fprintf(&b, "| %s | %s | %s %s | %d | `%s` |\n",
 				cell(ex.Role), cell(ex.Identity), cell(strings.ToUpper(ex.Method)),
-				cell(safeURL(ex.URL)), ex.Status, ex.ResponseSHA256)
+				cell(safeURL(ex.URL)), ex.Status, safeHash(ex.ResponseSHA256))
 		}
 		b.WriteString("\nRequest/response hashes bind this report to the redacted captures in " +
 			"the evidence pack; auth values and raw proof values are never in either artefact.\n\n")
 		b.WriteString("#### Remediation\n\n")
 		fmt.Fprintf(&b, "%s\n\n", inline(p.Remediation))
+		b.WriteString("#### Recommended fix (standard pattern)\n\n")
+		b.WriteString("The pack remediation above is finding-specific and governs if " +
+			"it ever conflicts with this standard pattern for the class:\n\n")
+		for _, rec := range fixRecommendations(f.Class) {
+			fmt.Fprintf(&b, "- %s\n", inline(rec))
+		}
+		b.WriteString("\n")
 		b.WriteString("#### Retest instructions\n\n")
 		for n, step := range retestInstructions(f) {
 			fmt.Fprintf(&b, "%d. %s\n", n+1, step)
 		}
 		b.WriteString("\n")
+	}
+
+	if len(r.Findings) > 0 {
+		b.WriteString("## Fix recommendations (priority order)\n\n")
+		b.WriteString("Fix in finding order (severity first). Each row's first action " +
+			"is the class-specific standard pattern; the full pattern and the " +
+			"finding-specific pack remediation are under each finding.\n\n")
+		b.WriteString("| Priority | Severity | Class | First action |\n|---|---|---|---|\n")
+		for i, f := range r.Findings {
+			fmt.Fprintf(&b, "| F%d | %s | %s | %s |\n", i+1,
+				inline(canonicalSeverity(f.Pack.Finding.Severity)), classLabel(classOf(f)),
+				cell(firstFixAction(f)))
+		}
+		b.WriteString("\nClosure rule: a finding closes only after its retest " +
+			"instructions pass twice under clean controls — a code change alone, " +
+			"a single pass, or an ML score never closes it.\n\n")
 	}
 
 	b.WriteString(methodologyMD)

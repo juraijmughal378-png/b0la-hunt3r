@@ -88,7 +88,9 @@ const (
 
 const maxBodyScan = 256 * 1024
 
-var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)?(?:<\?xml[^>]*\?>\s*)?(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|$))`)
+// Comments and an XML prolog may interleave before the
+// root element in either order (wave15).
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?(?:\s*(?:<!--.*?-->|<\?xml[^>]*\?>))*\s*(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|$))`)
 
 // Entry is one aggregated cspguard signal.
 type Entry struct {
@@ -377,6 +379,40 @@ func metaPolicy(body string) (models.CSPShape, bool) {
 	return merged, found
 }
 
+// mediaEssence returns the lower-cased media-type
+// essence of a Content-Type value, or "" when the value
+// carries no parseable essence ("; charset=utf-8",
+// "text / html", a BOM glued to the type). An
+// unparseable essence is not an explicit non-HTML type:
+// browsers fall back to sniffing, so neither may this
+// module suppress a meta policy or a missing-policy
+// verdict on it (wave15).
+func mediaEssence(ct string) string {
+	essence, _, _ := strings.Cut(ct, ";")
+	essence = strings.TrimSpace(essence)
+	typ, sub, ok := strings.Cut(essence, "/")
+	if !ok || !isMediaToken(typ) || !isMediaToken(sub) {
+		return ""
+	}
+	return strings.ToLower(essence)
+}
+
+func isMediaToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' ||
+			strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // explicitNonHTML reports whether a captured content type
 // says this body is not an HTML document.
 func explicitNonHTML(ex models.Exchange) bool {
@@ -384,17 +420,19 @@ func explicitNonHTML(ex models.Exchange) bool {
 	if !ok {
 		return false
 	}
-	essence, _, _ := strings.Cut(ct, ";")
-	return !strings.EqualFold(strings.TrimSpace(essence), "text/html")
+	essence := mediaEssence(ct)
+	return essence != "" && essence != "text/html"
 }
 
 func isHTML(ex models.Exchange, body string) bool {
 	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
 		// The media-type essence decides: a parameter
 		// mentioning text/html, or text/htmlx, is not an
-		// HTML page (hardening 2026-12-16).
-		essence, _, _ := strings.Cut(ct, ";")
-		return strings.EqualFold(strings.TrimSpace(essence), "text/html")
+		// HTML page (hardening 2026-12-16). An
+		// unparseable essence decides nothing (wave15).
+		if essence := mediaEssence(ct); essence != "" {
+			return essence == "text/html"
+		}
 	}
 	return htmlSniffRe.MatchString(body)
 }
@@ -403,7 +441,13 @@ func templateOf(raw string) string {
 	// Browsers treat backslash as a path separator in
 	// special-scheme URLs; the recorded spelling must
 	// template as the route it served.
-	u, err := url.Parse(strings.ReplaceAll(raw, "\\", "/"))
+	raw = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		Replace(strings.ReplaceAll(raw, "\\", "/"))
+	raw = strings.Trim(raw,
+		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
+			"\x1c\x1d\x1e\x1f ")
+	u, err := url.Parse(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -485,13 +529,74 @@ func displaySegment(seg string) string {
 		credentialSegmentNames[strings.ToLower(name)] {
 		return "{redacted}"
 	}
+	// A glued identifier value must not ride through on
+	// the route shape around it: x=<uuid>, 42:<uuid>,
+	// usr-<uuid> and name=<email> fold the value half
+	// (wave15; the bare/prefixed rules below kept most
+	// of a UUID verbatim).
+	if name, value, ok := strings.Cut(seg, "="); ok && value != "" {
+		switch {
+		case isIDShaped(value):
+			return name + "={id}"
+		case isEmailShaped(value) || containsSecretShape(value) ||
+			models.IsTokenPathSegment(value):
+			return name + "={redacted}"
+		}
+	}
+	if left, right, ok := strings.Cut(seg, ":"); ok && right != "" {
+		switch {
+		case isIDShaped(right):
+			if isIDShaped(left) {
+				left = "{id}"
+			}
+			return left + ":{id}"
+		case isEmailShaped(right) || containsSecretShape(right) ||
+			models.IsTokenPathSegment(right):
+			if isIDShaped(left) {
+				left = "{id}"
+			}
+			return left + ":{redacted}"
+		}
+	}
 	if containsSecretShape(seg) {
 		return "{redacted}"
+	}
+	if folded, ok := foldGluedUUID(seg); ok {
+		return cleanSegment(folded)
 	}
 	if folded, ok := foldIDSegment(seg); ok {
 		return folded
 	}
 	return cleanSegment(models.FoldPathSegment(seg))
+}
+
+// foldGluedUUID replaces a UUID embedded in a segment
+// (usr-<uuid>, doc_<uuid>) with {id}, keeping the route
+// shape around it.
+func foldGluedUUID(seg string) (string, bool) {
+	for i := 0; i+36 <= len(seg); i++ {
+		cand := seg[i : i+36]
+		if cand[8] != '-' || cand[13] != '-' ||
+			cand[18] != '-' || cand[23] != '-' {
+			continue
+		}
+		hex := true
+		for j := 0; j < len(cand); j++ {
+			c := cand[j]
+			if c == '-' {
+				continue
+			}
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+				c >= 'A' && c <= 'F') {
+				hex = false
+				break
+			}
+		}
+		if hex {
+			return seg[:i] + "{id}" + seg[i+36:], true
+		}
+	}
+	return "", false
 }
 
 // foldIDSegment folds identifier spellings the bare

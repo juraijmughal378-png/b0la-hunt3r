@@ -107,6 +107,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // Verdicts emitted by Analyze.
 const (
 	VerdictUnkeyedCacheable = "cachepoison_unkeyed_cacheable"
@@ -261,6 +266,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if err != nil || u.Host == "" {
 			continue
 		}
+		// Shared HTTP caches store http(s) only: an
+		// ftp/ws/scheme-relative spelling is not a
+		// cache-poisoning surface in a recording.
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https":
+		default:
+			continue
+		}
 		template := templateOf(u)
 		cacheable := sharedCacheable(e.ResponseHeaders)
 		unkeyed := presentUnkeyed(e.RequestHeaders)
@@ -328,6 +341,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // https://host\account as https://host/account, while
 // url.Parse rejects the backslash in the authority.
 func parseRecordedURL(raw string) (*url.URL, error) {
+	// Browser URL cleanup: tab/LF/CR are removed
+	// everywhere and C0/space is trimmed, so
+	// "https://host/\taccount" keys as /account rather
+	// than failing to parse and vanishing.
+	// Leading AND trailing C0/space trim, as a browser
+	// applies: a padded ".../account  " keys as /account,
+	// it does not vanish or split the template.
+	raw = strings.Trim(
+		wsStripReplacer.Replace(raw),
+		" \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
 	u, err := url.Parse(raw)
 	if (err != nil || u.Host == "" || strings.Contains(u.Host, `\`)) &&
 		strings.Contains(raw, `\`) {
@@ -353,10 +377,7 @@ func presentUnkeyed(headers []models.HeaderRecord) []string {
 		if !h.Present {
 			continue
 		}
-		// Underscore spellings (x_forwarded_host) are
-		// normalised to hyphens by common server stacks
-		// (CGI/PHP), so they steer the origin the same way.
-		name := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(h.Name)), "_", "-")
+		name := normalizeHeaderName(h.Name)
 		if known[name] && !seen[name] {
 			seen[name] = true
 			out = append(out, name)
@@ -364,6 +385,25 @@ func presentUnkeyed(headers []models.HeaderRecord) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// normalizeHeaderName folds a recorded header name to
+// the spelling servers route on: underscore spellings
+// (x_forwarded_host) normalise to hyphens in common
+// stacks (CGI/PHP), and lookalike/format/control
+// spellings (fullwidth x, a zero-width joiner, a tab or
+// trailing colon glued in by a foreign recorder) must
+// not hide an unkeyed header or a covering Vary entry.
+func normalizeHeaderName(name string) string {
+	name = foldLookalikes(name)
+	name = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.TrimSuffix(name, ":")
+	return strings.ReplaceAll(strings.ToLower(name), "_", "-")
 }
 
 // scrubHeaderNames keeps only known unkeyed header names
@@ -376,7 +416,7 @@ func scrubHeaderNames(headers []string) []string {
 	}
 	var out []string
 	for _, h := range headers {
-		name := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(h)), "_", "-")
+		name := normalizeHeaderName(h)
 		if known[name] && !contains(out, name) {
 			out = append(out, name)
 		}
@@ -400,7 +440,7 @@ func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered
 	}
 	names := map[string]bool{}
 	for _, part := range strings.Split(strings.Join(varyValues, ","), ",") {
-		names[strings.ReplaceAll(strings.ToLower(strings.Trim(strings.TrimSpace(part), `"`)), "_", "-")] = true
+		names[normalizeHeaderName(strings.Trim(strings.TrimSpace(part), `"`))] = true
 	}
 	for _, h := range unkeyed {
 		if names["*"] || names[h] {
@@ -626,12 +666,13 @@ func splitDirectives(value string) []string {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:]+\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
+	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
 
 // entitySlashRe matches HTML-entity spellings of '/'
 // (&#x2f; / &#47;) that an HTML body may carry inside a
 // reflected URL.
-var entitySlashRe = regexp.MustCompile(`(?i)&#(?:x2f|47);`)
+var entitySlashRe = regexp.MustCompile(`(?i)&#(?:x2f|47);|&sol;`)
+var entityColonRe = regexp.MustCompile(`(?i)&#(?:x3a|58);|&colon;`)
 
 // decodeReflectedURLText unfolds the encodings a reflected
 // absolute URL commonly wears in a served body: JSON
@@ -646,6 +687,11 @@ func decodeReflectedURLText(text string) string {
 	text = strings.ReplaceAll(text, `\u002f`, `/`)
 	text = strings.ReplaceAll(text, `\u002F`, `/`)
 	text = entitySlashRe.ReplaceAllString(text, `/`)
+	text = entityColonRe.ReplaceAllString(text, `:`)
+	// Browsers remove tab/LF/CR everywhere in a URL, so
+	// https://<tab>evil.example navigates to the evil
+	// host; the scan keys it the same way.
+	text = wsStripReplacer.Replace(text)
 	text = strings.ReplaceAll(text, `\/`, `/`)
 	text = strings.ReplaceAll(text, `:\\`, `://`)
 	text = strings.ReplaceAll(text, `:/\`, `://`)
@@ -691,7 +737,19 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 // spellings fold to the plain segment.
 func pathSegments(u *url.URL) []string {
 	var segments []string
-	for _, seg := range strings.Split(strings.ReplaceAll(u.Path, `\`, "/"), "/") {
+	// Split the ESCAPED path: a literal backslash is a
+	// separator a browser keys on, but an encoded one
+	// (%2f/%5c) stays inside its segment — decoding
+	// u.Path first forged /foo%2faccount into the real
+	// two-segment /foo/account template. Each segment
+	// decodes after the split (so %2e%2e still pops as
+	// ".."), and the template re-escapes a decoded
+	// separator.
+	escaped := strings.ReplaceAll(u.EscapedPath(), `\`, "/")
+	for _, seg := range strings.Split(escaped, "/") {
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
 		seg = stripControls(foldLookalikes(seg))
 		switch seg {
 		case "", ".":
@@ -737,7 +795,7 @@ func segmentTokens(seg string) []string {
 		}
 	}
 	for i, r := range runes {
-		if r == '-' || r == '_' || r == '.' || r == ';' || r == ':' || r == '=' {
+		if r == '-' || r == '_' || r == '.' || r == ';' || r == ':' || r == '=' || r == '/' || r == '\\' {
 			flush()
 			continue
 		}
@@ -771,16 +829,39 @@ func templateOf(u *url.URL) string {
 			continue
 		}
 		switch {
+		case privateSegments[strings.ToLower(seg)]:
+			// Case spellings of an exact private segment
+			// are one route shape (/Account = /account),
+			// as in cachedeception; other segments keep
+			// their case, paths are case-sensitive.
+			segments = append(segments, strings.ToLower(seg))
 		case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
 			strings.Contains(seg, "@"):
 			segments = append(segments, "{redacted}")
 		case isIDShaped(seg):
 			segments = append(segments, "{id}")
 		default:
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, escapeTemplateSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+// escapeTemplateSegment percent-escapes a rendered
+// segment carrying characters that would change the
+// template's shape (a decoded ?/#/%/space/backslash:
+// /foo%3Fbar must not render as /foo?bar, forging a
+// query). Placeholders pass through unchanged.
+func escapeTemplateSegment(seg string) string {
+	if seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	for _, r := range seg {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune(`/?#%\`, r) {
+			return url.PathEscape(seg)
+		}
+	}
+	return seg
 }
 
 var (
@@ -909,6 +990,12 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	label = strings.ToLower(fields[0])
+	if isRedactedLabel(label) {
+		// Detail re-scrubs stored labels; a redacted /
+		// truncated-hash label must survive unchanged,
+		// not re-hash into a different identity.
+		return label
+	}
 	if containsSecretShape(label) || strings.Contains(label, "@") {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
@@ -918,6 +1005,21 @@ func normalizeLabel(label string) string {
 		return string(runes[:128]) + "~" + hex.EncodeToString(sum[:4])
 	}
 	return label
+}
+
+// isRedactedLabel reports a label already in redacted /
+// truncated-hash form (cachedeception parity).
+func isRedactedLabel(label string) bool {
+	if strings.HasPrefix(label, "{redacted}~") && len(label) == len("{redacted}~")+8 {
+		_, err := hex.DecodeString(label[len("{redacted}~"):])
+		return err == nil
+	}
+	runes := []rune(label)
+	if len(runes) == 137 && runes[128] == '~' {
+		_, err := hex.DecodeString(string(runes[129:]))
+		return err == nil
+	}
+	return false
 }
 
 // normalizeMethod upper-cases a method and drops
@@ -982,7 +1084,17 @@ func canonicalHostname(host string) string {
 	if host == "localhost" {
 		return host
 	}
+	// An IPv6 zone (%25eth0 in a URL, %eth0 decoded)
+	// names an interface, not a different host.
+	if i := strings.Index(host, "%"); i >= 0 && strings.Contains(host, ":") {
+		host = host[:i]
+	}
 	if ip := net.ParseIP(host); ip != nil {
+		// IPv4-mapped IPv6 ([::ffff:127.0.0.1]) is the
+		// IPv4 host it maps.
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+		}
 		if ip.IsLoopback() {
 			return "localhost"
 		}

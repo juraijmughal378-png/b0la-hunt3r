@@ -41,8 +41,21 @@ func scanTags(body string, fn func(htmlTag)) {
 		return
 	}
 	lower := asciiLower(body)
-	templateDepth := 0
-	foreignDepth := 0
+	// Inert contexts nest on a stack, not counters: a
+	// misnested close (</template> around an open <svg>,
+	// </svg> around an open <math>) pops everything up
+	// to its match, as the tree builder does; counters
+	// left the inner context open and swallowed the
+	// real meta after it (wave15).
+	var inert []string
+	foreign := func() bool {
+		for _, n := range inert {
+			if n == "svg" || n == "math" {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -98,21 +111,27 @@ func scanTags(body string, fn func(htmlTag)) {
 		i = end
 		if closing {
 			switch name {
-			case "template":
-				if templateDepth > 0 {
-					templateDepth--
-				}
-			case "svg", "math":
-				if foreignDepth > 0 {
-					foreignDepth--
+			case "template", "svg", "math":
+				for d := len(inert) - 1; d >= 0; d-- {
+					if inert[d] == name {
+						inert = inert[:d]
+						break
+					}
 				}
 			}
 			continue
 		}
-		if name == "plaintext" {
+		if name == "plaintext" && !foreign() {
 			return
 		}
-		if rawTextElements[name] && foreignDepth == 0 {
+		// Script content is script-data even in foreign
+		// content (unless self-closed there, where the
+		// solidus is honoured): a "</svg>" spelled inside
+		// an SVG script is text, not a close that frees
+		// the meta after it (wave15). Other raw/RCDATA
+		// elements are HTML-only spellings.
+		if name == "script" && !(foreign() && selfClosing) ||
+			rawTextElements[name] && !foreign() {
 			close := rawTextClose(lower, name, i)
 			if close < 0 {
 				return // rest is raw text
@@ -124,26 +143,30 @@ func scanTags(body string, fn func(htmlTag)) {
 			i = close + gt + 1
 			continue
 		}
-		if templateDepth > 0 || foreignDepth > 0 {
+		if len(inert) > 0 {
 			switch name {
 			case "template":
-				if foreignDepth == 0 {
-					templateDepth++
+				// A template in foreign content is a
+				// foreign element, not a template
+				// context; the foreign context alone
+				// keeps its content inert.
+				if !foreign() {
+					inert = append(inert, name)
 				}
 			case "svg", "math":
 				if !selfClosing {
-					foreignDepth++
+					inert = append(inert, name)
 				}
 			}
 			continue
 		}
 		switch name {
 		case "template":
-			templateDepth = 1
+			inert = append(inert, name)
 			continue
 		case "svg", "math":
 			if !selfClosing {
-				foreignDepth = 1
+				inert = append(inert, name)
 			}
 			continue
 		}

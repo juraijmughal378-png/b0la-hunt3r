@@ -27,8 +27,9 @@
 //     HTML/SVG-shaped body declared as a non-HTML type.
 //   - contenttypeguard_non_html_body_html_type (loud):
 //     JSON/text/XML-shaped body declared text/html.
-//   - contenttypeguard_missing_content_type (quiet):
-//     headers captured, no Content-Type present.
+//   - contenttypeguard_missing_content_type (quiet, loud
+//     when the body is HTML/SVG-shaped): headers captured,
+//     no Content-Type present — the sniffer decides alone.
 //   - contenttypeguard_missing_charset (quiet): text/*
 //     type with no charset parameter.
 //   - contenttypeguard_declared_sniffed_mismatch
@@ -118,7 +119,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Loud is part of the key: a missing Content-Type
+		// is loud over an HTML/SVG body and quiet over any
+		// other, and the two must not merge into whichever
+		// arrived first (wave 41 CU).
+		loudKey := "quiet"
+		if loud {
+			loudKey = "loud"
+		}
+		key := strings.Join([]string{method, template, verdict, loudKey}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -160,46 +169,73 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		sniffed := sniffCategory(body)
 
-		ct, hasValue := models.HeaderValue(ex.ResponseHeaders, "content-type")
-		if !hasValue {
+		// Duplicate Content-Type records are judged each:
+		// which duplicate a stack reads is stack-dependent,
+		// so judging only the first can miss the loud shape
+		// (wave 12 AD). Identical duplicates count once.
+		values := models.HeaderValues(ex.ResponseHeaders, "content-type")
+		if len(values) == 0 {
 			if models.HasHeader(ex.ResponseHeaders, "content-type") {
 				continue // present, value unrecorded: unjudgeable
 			}
-			add(ex, template, VerdictMissingContentType, false,
+			// No declared type at all leaves the sniffer
+			// fully in charge: an HTML/SVG body here is at
+			// least as loud as one under a wrong type
+			// (wave 41 CU).
+			add(ex, template, VerdictMissingContentType,
+				sniffed == "html" || sniffed == "svg",
 				"declared:absent->"+sniffed)
 			continue
 		}
-		declared := declaredCategory(ct)
-		shape := declared + "->" + sniffed
-		missingCharset := isTextType(ct) && !hasCharsetParam(ct)
-
-		loud := false
-		switch {
-		case (sniffed == "html" && declared != "html") ||
-			(sniffed == "svg" && declared != "svg"):
-			add(ex, template, VerdictHTMLBodyNonHTMLType, true, shape)
-			loud = true
-		case declared == "html" &&
-			(sniffed == "json" || sniffed == "text" || sniffed == "xml"):
-			add(ex, template, VerdictNonHTMLBodyHTMLType, true, shape)
-			loud = true
-		}
-		if missingCharset {
-			add(ex, template, VerdictMissingCharset, false, shape)
-		}
-		if loud {
-			continue
-		}
-		switch {
-		case compatible(declared, sniffed):
-			if !missingCharset {
-				add(ex, template, VerdictTypeMatchesBody, false, shape)
+		seenValue := map[string]bool{}
+		seenAdd := map[string]bool{}
+		addOnce := func(verdict string, loud bool, shape string) {
+			if key := verdict + "\x00" + shape; !seenAdd[key] {
+				seenAdd[key] = true
+				add(ex, template, verdict, loud, shape)
 			}
-		case declared == "other" || sniffed == "binary" || sniffed == "text":
-			// Unknown declared types and generic text /
-			// binary bodies prove no disagreement.
-		default:
-			add(ex, template, VerdictDeclaredMismatch, false, shape)
+		}
+		for _, ct := range values {
+			if seenValue[ct] {
+				continue
+			}
+			seenValue[ct] = true
+			declared := declaredCategory(ct)
+			shape := declared + "->" + sniffed
+			missingCharset := isTextType(ct) && !hasCharsetParam(ct)
+
+			loud := false
+			switch {
+			case (sniffed == "html" && declared != "html") ||
+				(sniffed == "svg" && declared != "svg"):
+				addOnce(VerdictHTMLBodyNonHTMLType, true, shape)
+				loud = true
+			case declared == "html" &&
+				(sniffed == "json" || sniffed == "text" || sniffed == "xml"):
+				addOnce(VerdictNonHTMLBodyHTMLType, true, shape)
+				loud = true
+			}
+			if missingCharset {
+				addOnce(VerdictMissingCharset, false, shape)
+			}
+			if loud {
+				continue
+			}
+			switch {
+			case compatible(declared, sniffed):
+				if !missingCharset {
+					addOnce(VerdictTypeMatchesBody, false, shape)
+				}
+			case declared == "other" || declared == "octet-stream" ||
+				sniffed == "binary":
+				// Unknown/opaque declared types and generic
+				// binary bodies prove no disagreement. A text body
+				// under a known non-text type (image, pdf,
+				// json, media…) does disagree (wave 41 CU:
+				// it was silently suppressed).
+			default:
+				addOnce(VerdictDeclaredMismatch, false, shape)
+			}
 		}
 	}
 
@@ -235,7 +271,9 @@ func declaredCategory(contentType string) string {
 		return "html"
 	case mt == "image/svg+xml":
 		return "svg"
-	case mt == "application/json" || strings.HasSuffix(mt, "+json"):
+	case mt == "application/json" || mt == "text/json" ||
+		mt == "application/x-ndjson" || mt == "application/jsonlines" ||
+		strings.HasSuffix(mt, "+json"):
 		return "json"
 	case mt == "application/xml" || mt == "text/xml" ||
 		strings.HasSuffix(mt, "+xml"):
@@ -249,13 +287,23 @@ func declaredCategory(contentType string) string {
 		mt == "application/x-bzip2" || mt == "application/x-7z-compressed" ||
 		mt == "application/vnd.rar" || mt == "application/zstd":
 		return "archive"
-	case mt == "text/javascript" || mt == "application/javascript":
+	case mt == "text/javascript" || mt == "application/javascript" ||
+		mt == "text/ecmascript" || mt == "application/ecmascript":
 		return "script"
 	case mt == "text/css":
 		return "style"
 	case mt == "text/plain" || mt == "text/csv" ||
 		strings.HasPrefix(mt, "text/"):
 		return "text"
+	case strings.HasPrefix(mt, "audio/") ||
+		strings.HasPrefix(mt, "video/"):
+		return "media"
+	case strings.HasPrefix(mt, "font/") ||
+		mt == "application/font-woff" || mt == "application/font-woff2" ||
+		mt == "application/x-font-ttf" || mt == "application/x-font-otf":
+		return "font"
+	case mt == "application/wasm":
+		return "wasm"
 	case mt == "application/octet-stream":
 		return "octet-stream"
 	default:
@@ -267,6 +315,9 @@ func declaredCategory(contentType string) string {
 // a value that is not a token/token media type at all.
 func mediaTypeOf(contentType string) string {
 	mt, _, _ := strings.Cut(contentType, ";")
+	// BOM/zero-width padding is not part of the type
+	// (wave 15 AO).
+	mt = strings.Trim(mt, " \t\r\n\uFEFF\u200B")
 	mt = strings.ToLower(strings.TrimSpace(mt))
 	typ, subtype, ok := strings.Cut(mt, "/")
 	if !ok || !isMIMEToken(typ) || !isMIMEToken(subtype) {
@@ -308,10 +359,13 @@ func hasCharsetParam(contentType string) bool {
 	}
 	for _, p := range splitMIMEParams(params) {
 		name, value, ok := strings.Cut(p, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+		// BOM/zero-width padding around the parameter name
+		// is padding, as around the media type (wave 41 CU).
+		name = strings.Trim(name, " \t\r\n\uFEFF\u200B")
+		if !ok || !strings.EqualFold(name, "charset") {
 			continue
 		}
-		value = strings.TrimSpace(value)
+		value = strings.Trim(value, " \t\r\n\uFEFF\u200B")
 		if strings.HasPrefix(value, `"`) {
 			if len(value) < 2 || !strings.HasSuffix(value, `"`) {
 				return false
@@ -375,19 +429,42 @@ func sniffCategory(body string) string {
 		strings.HasPrefix(trimmed, "GIF8"),
 		isWebP(trimmed), isFTYPImage(trimmed),
 		strings.HasPrefix(trimmed, "\x00\x00\x01\x00"),
+		strings.HasPrefix(trimmed, "\x00\x00\x02\x00"), // CUR
 		strings.HasPrefix(trimmed, "II*\x00"),
-		strings.HasPrefix(trimmed, "MM\x00*"):
+		strings.HasPrefix(trimmed, "MM\x00*"),
+		isBMP(trimmed),
+		strings.HasPrefix(trimmed, "\xff\x0a"), // JPEG XL codestream
+		strings.HasPrefix(trimmed, "\x00\x00\x00\x0cJXL "):
 		return "image"
 	case strings.HasPrefix(trimmed, "%PDF-"):
 		return "pdf"
 	case strings.HasPrefix(trimmed, "PK\x03\x04"),
+		strings.HasPrefix(trimmed, "PK\x05\x06"), // empty zip
+		strings.HasPrefix(trimmed, "PK\x07\x08"), // spanned zip
 		strings.HasPrefix(trimmed, "\x1f\x8b"),
 		strings.HasPrefix(trimmed, "BZh"),
 		strings.HasPrefix(trimmed, "\xfd7zXZ\x00"),
 		strings.HasPrefix(trimmed, "7z\xbc\xaf\x27\x1c"),
 		strings.HasPrefix(trimmed, "Rar!\x1a\x07"),
-		strings.HasPrefix(trimmed, "\x28\xb5\x2f\xfd"):
+		strings.HasPrefix(trimmed, "\x28\xb5\x2f\xfd"),
+		strings.HasPrefix(trimmed, "\x04\x22\x4d\x18"): // LZ4 frame
 		return "archive"
+	case isFTYPMedia(trimmed),
+		strings.HasPrefix(trimmed, "\x1aE\xdf\xa3"), // WebM/Matroska
+		strings.HasPrefix(trimmed, "ID3"),
+		strings.HasPrefix(trimmed, "\xff\xfb"), // MP3 frame
+		strings.HasPrefix(trimmed, "OggS"),
+		strings.HasPrefix(trimmed, "fLaC"),
+		isWAV(trimmed):
+		return "media"
+	case strings.HasPrefix(trimmed, "wOFF"),
+		strings.HasPrefix(trimmed, "wOF2"),
+		strings.HasPrefix(trimmed, "\x00\x01\x00\x00"), // TTF
+		strings.HasPrefix(trimmed, "OTTO"),
+		strings.HasPrefix(trimmed, "ttcf"):
+		return "font"
+	case strings.HasPrefix(trimmed, "\x00asm"):
+		return "wasm"
 	}
 	if shape, ok := sniffMarkup(trimmed); ok {
 		return shape
@@ -404,6 +481,11 @@ func sniffCategory(body string) string {
 			!strings.HasSuffix(trimmed, "]") {
 			return "json"
 		}
+		// NDJSON: one JSON value per line shapes as JSON,
+		// not generic text (wave 41 CU).
+		if looksNDJSON(trimmed) {
+			return "json"
+		}
 		return "text"
 	}
 	if json.Valid([]byte(trimmed)) {
@@ -415,6 +497,29 @@ func sniffCategory(body string) string {
 	return "text"
 }
 
+// trimLeadingBOMSpace trims only the head: trimming
+// both ends per leading comment rescanned a long
+// trailing space run every iteration (wave 15 AO).
+func trimLeadingBOMSpace(s string) string {
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r != '\ufeff' && !isSpaceRune(r) {
+			return s
+		}
+		s = s[size:]
+	}
+	return s
+}
+
+func isSpaceRune(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\v', '\f', '\r', 0x85, 0xa0,
+		0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000:
+		return true
+	}
+	return r >= 0x2000 && r <= 0x200a
+}
+
 func trimBOMSpace(s string) string {
 	for {
 		trimmed := strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
@@ -423,6 +528,43 @@ func trimBOMSpace(s string) string {
 		}
 		s = trimmed
 	}
+}
+
+// isBMP requires the reserved header bytes to be zero so
+// plain text starting "BM" is not an image (wave 41 CU).
+func isBMP(s string) bool {
+	return len(s) >= 14 && s[:2] == "BM" &&
+		s[6] == 0 && s[7] == 0 && s[8] == 0 && s[9] == 0
+}
+
+func isFTYPMedia(s string) bool {
+	return len(s) >= 12 && s[4:8] == "ftyp" && !isFTYPImage(s)
+}
+
+func isWAV(s string) bool {
+	return len(s) >= 12 && s[:4] == "RIFF" && s[8:12] == "WAVE"
+}
+
+// looksNDJSON reports at least two lines that are each a
+// complete JSON object/array (checking at most the first
+// 16 non-empty lines, so a scan-capped tail cannot veto).
+func looksNDJSON(s string) bool {
+	checked := 0
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if checked >= 16 {
+			break
+		}
+		if !(strings.HasPrefix(line, "{") || strings.HasPrefix(line, "[")) ||
+			!json.Valid([]byte(line)) {
+			return false
+		}
+		checked++
+	}
+	return checked >= 2
 }
 
 func isWebP(s string) bool {
@@ -449,9 +591,9 @@ func decodeUTF16(body string) (string, bool) {
 		littleEndian, body = true, body[2:]
 	case strings.HasPrefix(body, "\xfe\xff"):
 		body = body[2:]
-	case len(body) >= 4 && body[0] == '<' && body[1] == 0 && body[3] == 0:
+	case isUTF16NoBOM(body, true):
 		littleEndian = true
-	case len(body) >= 4 && body[0] == 0 && body[1] == '<' && body[2] == 0:
+	case isUTF16NoBOM(body, false):
 	default:
 		return "", false
 	}
@@ -474,6 +616,26 @@ func decodeUTF16(body string) (string, bool) {
 	return b.String(), true
 }
 
+// isUTF16NoBOM reports the alternating-NUL pattern of
+// UTF-16 text without a BOM: printable ASCII in one
+// byte lane, NUL in the other, for the first pairs
+// (wave 15 AO: JSON/text, not only '<' markup).
+func isUTF16NoBOM(body string, littleEndian bool) bool {
+	if len(body) < 8 {
+		return false
+	}
+	for i := 0; i < 8; i += 2 {
+		lo, hi := body[i], body[i+1]
+		if !littleEndian {
+			lo, hi = hi, lo
+		}
+		if hi != 0 || lo < 0x09 || lo > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // sniffMarkup classifies a body that opens with markup,
 // stepping over comments, processing instructions and
 // doctypes to the root/fragment tag.
@@ -482,7 +644,7 @@ func sniffMarkup(s string) (string, bool) {
 	// the whole remaining body per comment made a body
 	// of many comments quadratic (wave 44).
 	for {
-		s = trimBOMSpace(s)
+		s = trimLeadingBOMSpace(s)
 		switch {
 		case hasPrefixFold(s, "<!--"):
 			rest := s[4:]
@@ -492,14 +654,7 @@ func sniffMarkup(s string) (string, bool) {
 			case strings.HasPrefix(rest, "->"):
 				s = rest[2:] // abrupt close <!--->
 			default:
-				end, width := -1, 3
-				if i := strings.Index(rest, "-->"); i >= 0 {
-					end = i
-				}
-				if i := strings.Index(rest, "--!>"); i >= 0 &&
-					(end < 0 || i < end) {
-					end, width = i, 4
-				}
+				end, width := commentEnd(rest)
 				if end < 0 {
 					return "text", true
 				}
@@ -513,7 +668,7 @@ func sniffMarkup(s string) (string, bool) {
 			s = s[2+end+2:]
 		case hasPrefixFold(s, "<!doctype") &&
 			len(s) > 9 && isMarkupSpace(s[9]):
-			end := strings.IndexByte(s, '>')
+			end := doctypeEnd(s)
 			if end < 0 {
 				return "xml", true
 			}
@@ -540,6 +695,13 @@ root:
 	}
 	if end == 0 {
 		return "", false // "< 3" is text, not markup
+	}
+	// The name must end at a real delimiter: in
+	// <html:foo> / <html=1> the element name runs on
+	// and is not the HTML element (wave 15 AO).
+	if end < len(rest) && !isMarkupSpace(rest[end]) &&
+		rest[end] != '/' && rest[end] != '>' {
+		return "xml", true
 	}
 	name := strings.ToLower(rest[:end])
 	if name == "svg" {
@@ -572,6 +734,61 @@ func hasPrefixFold(s, prefix string) bool {
 	return true
 }
 
+// commentEnd finds the earliest "-->" or abrupt "--!>"
+// closing a comment in one forward scan. Searching the
+// whole remaining body for each spelling per comment
+// made many-comment bodies quadratic (wave 12 AD).
+func commentEnd(rest string) (end, width int) {
+	for i := 0; i < len(rest); {
+		j := strings.Index(rest[i:], "--")
+		if j < 0 {
+			return -1, 3
+		}
+		j += i
+		if j+2 < len(rest) && rest[j+2] == '>' {
+			return j, 3
+		}
+		if j+3 < len(rest) && rest[j+2] == '!' && rest[j+3] == '>' {
+			return j, 4
+		}
+		i = j + 1
+	}
+	return -1, 3
+}
+
+// doctypeEnd finds the '>' closing a doctype, stepping
+// over an internal subset ([ ... ]) and quoted strings:
+// the '>' ending an ENTITY declaration inside the subset
+// must not hide the root element after it (wave 12 AD).
+func doctypeEnd(s string) int {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case '>':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func isMarkupSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
 }
@@ -602,6 +819,28 @@ var htmlTags = map[string]bool{
 	"q": true, "time": true, "data": true, "address": true,
 	"progress": true, "meter": true, "search": true,
 	"menu": true, "dl": true, "dt": true, "dd": true,
+	// <b> and <font> are WHATWG mimesniff HTML signatures
+	// (wave 12 AD: they shaped as xml, never loud).
+	"b": true, "font": true,
+	// Remaining standard/legacy HTML elements (wave 41 CU:
+	// <i onclick>, <td>, <option>, <noscript>… fragments
+	// shaped as xml, so the loud verdict never fired).
+	"i": true, "u": true, "s": true, "tt": true, "big": true,
+	"strike": true, "center": true, "nobr": true, "wbr": true,
+	"acronym": true, "applet": true, "basefont": true,
+	"bgsound": true, "blink": true, "dir": true,
+	"frame": true, "frameset": true, "isindex": true,
+	"keygen": true, "listing": true, "marquee": true,
+	"menuitem": true, "multicol": true, "nextid": true,
+	"noscript": true, "plaintext": true, "spacer": true,
+	"xmp": true, "caption": true, "col": true,
+	"colgroup": true, "thead": true, "tbody": true,
+	"tfoot": true, "tr": true, "td": true, "th": true,
+	"datalist": true, "optgroup": true, "option": true,
+	"ins": true, "del": true, "kbd": true, "samp": true,
+	"var": true, "dfn": true, "bdo": true, "bdi": true,
+	"ruby": true, "rt": true, "rp": true, "hgroup": true,
+	"portal": true,
 }
 
 // jsonClosesEarly reports whether the opening bracket
@@ -663,7 +902,9 @@ func compatible(declared, sniffed string) bool {
 		return sniffed == "text"
 	case "octet-stream":
 		return sniffed == "binary" || sniffed == "archive" ||
-			sniffed == "image" || sniffed == "pdf"
+			sniffed == "image" || sniffed == "pdf" ||
+			sniffed == "media" || sniffed == "font" ||
+			sniffed == "wasm"
 	case "xml":
 		return sniffed == "svg"
 	}
@@ -768,10 +1009,12 @@ func normalizeLabel(label string) string {
 }
 
 // normalizeMethod upper-cases a method and drops
-// whitespace/control characters inside it ("G ET" = GET).
+// whitespace/control characters inside it ("G ET" = GET),
+// including Unicode spaces, line/paragraph separators and
+// zero-widths (wave 12 AD).
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0xa0 {
+		if r <= 0x20 || isSeparatorRune(r) {
 			return -1
 		}
 		return r
@@ -781,9 +1024,20 @@ func normalizeMethod(method string) string {
 
 func stripControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 ||
+			r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+// isSeparatorRune reports Unicode space/separator and
+// zero-width runes that must not split aggregation.
+func isSeparatorRune(r rune) bool {
+	return r == 0x7f || r == 0x85 || r == 0xa0 ||
+		r == 0x1680 || r >= 0x2000 && r <= 0x200d ||
+		r == 0x2028 || r == 0x2029 || r == 0x202f ||
+		r == 0x205f || r == 0x3000 || r == 0xfeff
 }

@@ -48,12 +48,16 @@ package chainleak
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
+	"math/big"
 	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -68,6 +72,13 @@ var (
 	numericRe     = regexp.MustCompile(`^[+-]?\d+$`)
 	compactUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 	dateRe        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}([t ].*)?$`)
+	ulidRe        = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$`)
+	gqlArgRe      = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\[[^\]]*\]|"?-?[A-Za-z0-9][A-Za-z0-9_.-]{3,}"?)`)
+	xmlTagRe      = regexp.MustCompile(`<([A-Za-z_][\w:.-]*)[^>]*>([^<]+)</[A-Za-z_][\w:.-]*>`)
+	xmlAttrRe     = regexp.MustCompile(`([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	xmlCdataRe    = regexp.MustCompile(`(?s)<!\[CDATA\[(.*?)\]\]>`)
+	multipartRe   = regexp.MustCompile(`(?i)content-disposition:\s*form-data;[^\r\n]*?name=(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
+	unicodeEscRe  = regexp.MustCompile(`\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -88,21 +99,51 @@ func placeholderValue(v string) bool {
 	case "undefined", "null", "none", "nil", "true", "false",
 		"anonymous", "guest", "unknown", "missing", "deleted",
 		"default", "password", "changeme", "notset", "not-set",
-		"not_set", "n/a":
+		"not_set", "n/a", "example", "sample", "placeholder",
+		"redacted":
 		return true
 	}
 	if dateRe.MatchString(lower) {
 		return true
 	}
+	// A punctuation-only value ("--------", "........")
+	// carries no identifier at all (wave38).
+	if len(lower) >= 8 {
+		hasAlnum := false
+		for _, r := range lower {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				hasAlnum = true
+				break
+			}
+		}
+		if !hasAlnum {
+			return true
+		}
+	}
 	stripped := strings.NewReplacer("-", "", "_", "", ".", "").Replace(lower)
 	if len(stripped) < 8 {
 		return false
 	}
-	same, ascending, descending := true, true, true
-	for i := 1; i < len(stripped); i++ {
-		if stripped[i] != stripped[0] {
-			same = false
+	// A short pattern repeated to length ("abababab",
+	// "12121212") is a sentinel spelling, not a
+	// distinctive ID (wave38).
+	for period := 1; period*2 <= len(stripped); period++ {
+		if len(stripped)%period != 0 {
+			continue
 		}
+		repeated := true
+		for i := period; i < len(stripped); i++ {
+			if stripped[i] != stripped[i%period] {
+				repeated = false
+				break
+			}
+		}
+		if repeated {
+			return true
+		}
+	}
+	ascending, descending := true, true
+	for i := 1; i < len(stripped); i++ {
 		if stripped[i] != stripped[i-1]+1 {
 			ascending = false
 		}
@@ -110,7 +151,7 @@ func placeholderValue(v string) bool {
 			descending = false
 		}
 	}
-	return same || ascending || descending
+	return ascending || descending
 }
 
 // decodeGlobalID unwraps a Relay-style GraphQL global ID,
@@ -160,6 +201,14 @@ func decodeGlobalID(v string) (string, bool) {
 // global ID wrapping a weak or placeholder value stays
 // quiet and a braced UUID matches its bare spelling.
 func unwrapIDSpelling(v string) string {
+	// Fullwidth/confusable spellings and zero-width splices
+	// of one identifier are the same identifier (wave9).
+	v = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			return -1
+		}
+		return foldLookalikeRune(r)
+	}, v)
 	for i := 0; i < 4; i++ {
 		v = strings.TrimSpace(v)
 		if len(v) >= 2 {
@@ -188,6 +237,12 @@ func unwrapIDSpelling(v string) string {
 // Placeholder/sentinel shapes never qualify.
 func strongValue(v string) bool {
 	v = unwrapIDSpelling(v)
+	// No identifier is kilobytes long; an over-long value
+	// is a blob, and tracking it would copy it through
+	// every map key and encoding check (wave38).
+	if len(v) > 2048 {
+		return false
+	}
 	if placeholderValue(v) {
 		return false
 	}
@@ -197,7 +252,9 @@ func strongValue(v string) bool {
 	if numericRe.MatchString(v) {
 		return len(strings.TrimLeft(v, "+-")) >= 4
 	}
-	return len(v) >= 8
+	// Runes, not bytes: a 4-rune multibyte word is not an
+	// 8-character identifier (wave9).
+	return utf8.RuneCountInString(v) >= 8
 }
 
 // canonicalValue folds spelling variants of the same
@@ -209,6 +266,10 @@ func canonicalValue(v string) string {
 	v = unwrapIDSpelling(v)
 	if uuidRe.MatchString(v) || objectIDRe.MatchString(v) {
 		return strings.ToLower(v)
+	}
+	if ulidRe.MatchString(v) {
+		// ULIDs are case-insensitive Crockford base32.
+		return strings.ToUpper(v)
 	}
 	if compactUUIDRe.MatchString(v) {
 		lower := strings.ToLower(v)
@@ -251,6 +312,13 @@ var confusableLatin = map[rune]rune{
 }
 
 func foldLookalikeRune(r rune) rune {
+	// Non-Latin decimal digit blocks render as the digit
+	// they name, like the fullwidth forms (wave38).
+	for _, zero := range []rune{0x0660, 0x06f0, 0x0966, 0x09e6, 0x0e50} {
+		if r >= zero && r <= zero+9 {
+			return '0' + (r - zero)
+		}
+	}
 	switch {
 	case r >= 0xff01 && r <= 0xff5e: // fullwidth ASCII
 		return r - 0xfee0
@@ -384,8 +452,55 @@ func containsValueVariant(text, value string) bool {
 		return false
 	}
 	variants := []string{text}
-	if decoded, err := url.PathUnescape(text); err == nil && decoded != text {
+	// Percent-decoding repeats: a double-encoded spelling
+	// is as recoverable as a single-encoded one (wave38).
+	decoded := text
+	for i := 0; i < 3; i++ {
+		next, err := url.PathUnescape(decoded)
+		if err != nil || next == decoded {
+			break
+		}
+		decoded = next
 		variants = append(variants, decoded)
+	}
+	if unescaped := html.UnescapeString(text); unescaped != text {
+		variants = append(variants, unescaped)
+	}
+	// \uXXXX / \xXX escape spellings decode the same way.
+	if strings.Contains(text, `\`) {
+		if unescaped := unicodeEscRe.ReplaceAllStringFunc(text, func(m string) string {
+			sub := unicodeEscRe.FindStringSubmatch(m)
+			digits := sub[1]
+			if digits == "" {
+				digits = sub[2]
+			}
+			if n, err := strconv.ParseInt(digits, 16, 32); err == nil {
+				return string(rune(n))
+			}
+			return m
+		}); unescaped != text {
+			variants = append(variants, unescaped)
+		}
+	}
+	// Hex/base64 encodings of the value are recoverable
+	// spellings too: a label or field carrying one must
+	// not print it (wave9). Separators spliced into the
+	// encoding ("31 32 33…", a base64 split over lines)
+	// do not change that, so the comparison runs on the
+	// separator-stripped text as well (wave38).
+	compactText := alnumLower(text)
+	if strings.Contains(compactText, hex.EncodeToString([]byte(value))) {
+		return true
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if encoded := enc.EncodeToString([]byte(value)); len(encoded) >= 8 &&
+			(strings.Contains(text, encoded) ||
+				strings.Contains(compactText, alnumLower(encoded))) {
+			return true
+		}
 	}
 	valueAlnum := alnumLower(value)
 	for _, variant := range variants {
@@ -430,6 +545,25 @@ func sanitizeField(field, value string) string {
 	return field
 }
 
+// secretShapedField reports one label field carrying
+// credential material or an email address.
+func secretShapedField(field string) bool {
+	lower := strings.ToLower(field)
+	for _, prefix := range []string{
+		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
+		"xoxr-", "xoxs-", "akia", "asia", "aiza",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if at := strings.Index(field, "@"); at > 0 && strings.Contains(field[at:], ".") {
+		return true
+	}
+	return false
+}
+
 // normalizeLabel folds identity padding: control/format
 // characters and whitespace runs cannot split aggregation
 // or inject Detail lines, an over-long or token/email-
@@ -451,6 +585,15 @@ func normalizeLabel(label string) string {
 	}
 	if models.FoldPathSegment(label) != label {
 		return "{redacted}"
+	}
+	// A secret-shaped or email-shaped field inside a
+	// multi-word label ("bob alice@example.test") is not
+	// route structure either; the whole-label fold above
+	// misses it behind the space (wave38).
+	for _, field := range strings.Fields(label) {
+		if models.FoldPathSegment(field) != field || secretShapedField(field) {
+			return "{redacted}"
+		}
 	}
 	if runes := []rune(label); len(runes) > 64 {
 		return string(runes[:64]) + "…"
@@ -539,6 +682,43 @@ func idFields(v any, out map[string][]string) {
 		for _, k := range t.Keys {
 			val := t.Values[k]
 			field := cleanFieldName(k)
+			// GraphQL inline argument literals:
+			// {"query":"{ order(id: 123456) }"} uses the
+			// value just as a variables object does (wave9).
+			if lower := strings.ToLower(field); lower == "query" || lower == "mutation" {
+				if query, ok := val.(string); ok {
+					for _, loc := range gqlArgRe.FindAllStringSubmatchIndex(query, 256) {
+						// A $field: Type variable definition
+						// names a type, not a value.
+						if loc[0] > 0 && query[loc[0]-1] == '$' {
+							continue
+						}
+						m := []string{query[loc[0]:loc[1]], query[loc[2]:loc[3]], query[loc[4]:loc[5]]}
+						// List arguments use each element,
+						// and a plural field counts exactly
+						// when list-valued, mirroring the
+						// JSON scalar-plural pin; negative
+						// numeric IDs are IDs too (wave38).
+						raw, isList := m[2], strings.HasPrefix(m[2], "[")
+						if !isIDLike(m[1]) && !(isList && isPluralIDLike(m[1])) {
+							continue
+						}
+						tokens := []string{raw}
+						if isList {
+							tokens = strings.FieldsFunc(strings.Trim(raw, "[]"), func(r rune) bool {
+								return r == ',' || r == ' ' || r == '\t'
+							})
+						}
+						for _, token := range tokens {
+							token = strings.Trim(token, `"'`)
+							if strongValue(token) {
+								name := cleanFieldName(m[1])
+								out[name] = append(out[name], canonicalValue(token))
+							}
+						}
+					}
+				}
+			}
 			if isIDLike(field) {
 				collectIDValues(val, field, out)
 			} else if _, isArray := val.([]any); isArray && isPluralIDLike(field) {
@@ -560,7 +740,25 @@ func scalarString(v any) (string, bool) {
 	case json.Number:
 		s := t.String()
 		if strings.ContainsAny(s, ".eE") {
-			return "", false
+			// Integral float spellings (123456.0, 1.23456e5)
+			// are the same numeric ID; non-integral values
+			// are measurements, not identifiers. Length and
+			// exponent are capped so a hostile exponent
+			// cannot force a huge integer (wave9).
+			if len(s) > 40 {
+				return "", false
+			}
+			if i := strings.IndexAny(s, "eE"); i >= 0 {
+				exp := strings.TrimLeft(s[i+1:], "+-")
+				if len(exp) > 2 {
+					return "", false
+				}
+			}
+			rat, ok := new(big.Rat).SetString(s)
+			if !ok || !rat.IsInt() {
+				return "", false
+			}
+			return rat.Num().String(), true
 		}
 		return s, true
 	}
@@ -578,15 +776,26 @@ func parseFormBody(body string) (map[string][]string, bool) {
 		strings.HasPrefix(trimmed, "[") || !strings.Contains(trimmed, "=") {
 		return nil, false
 	}
-	form, err := url.ParseQuery(trimmed)
+	form, _ := url.ParseQuery(trimmed)
+	// Some stacks separate form pairs with semicolons;
+	// ParseQuery drops those pairs, so merge the
+	// semicolon spelling as well (wave38).
+	if strings.Contains(trimmed, ";") {
+		if alt, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); len(alt) > 0 {
+			if form == nil {
+				form = url.Values{}
+			}
+			for key, vals := range alt {
+				form[key] = append(form[key], vals...)
+			}
+		}
+	}
 	if len(form) == 0 {
-		_ = err
 		return nil, false
 	}
 	out := map[string][]string{}
 	for key, vals := range form {
-		array := strings.HasSuffix(key, "[]")
-		field := cleanFieldName(strings.TrimSuffix(key, "[]"))
+		field, array := formField(key)
 		if !isIDLike(field) && !(array && isPluralIDLike(field)) {
 			continue
 		}
@@ -601,6 +810,100 @@ func parseFormBody(body string) (map[string][]string, bool) {
 	return out, true
 }
 
+// formField extracts the id-shaped field from a form key,
+// including Rails-style nesting (order[order_id],
+// order[order_ids][]) (wave9).
+func formField(key string) (string, bool) {
+	array := strings.HasSuffix(key, "[]")
+	key = strings.TrimSuffix(key, "[]")
+	if open := strings.LastIndex(key, "["); open >= 0 && strings.HasSuffix(key, "]") {
+		key = key[open+1 : len(key)-1]
+	}
+	return cleanFieldName(key), array
+}
+
+func addFieldValue(out map[string][]string, field, raw string, array bool) {
+	if !isIDLike(field) && !(array && isPluralIDLike(field)) {
+		return
+	}
+	for _, candidate := range candidateValues(raw) {
+		if strongValue(candidate) {
+			out[field] = append(out[field], canonicalValue(candidate))
+		}
+	}
+}
+
+// parseXMLBody extracts id-like element text and attribute
+// values from an XML/SOAP body (wave9). Repeated plural
+// elements are a list, so plural spellings count here.
+func parseXMLBody(body string) (map[string][]string, bool) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if !strings.HasPrefix(trimmed, "<") {
+		return nil, false
+	}
+	// CDATA sections carry the element text verbatim.
+	trimmed = xmlCdataRe.ReplaceAllString(trimmed, "$1")
+	out := map[string][]string{}
+	fieldOf := func(name string) string {
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			name = name[i+1:]
+		}
+		return cleanFieldName(name)
+	}
+	for _, m := range xmlTagRe.FindAllStringSubmatch(trimmed, 4096) {
+		addFieldValue(out, fieldOf(m[1]), html.UnescapeString(strings.TrimSpace(m[2])), true)
+	}
+	for _, m := range xmlAttrRe.FindAllStringSubmatch(trimmed, 4096) {
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		addFieldValue(out, fieldOf(m[1]), html.UnescapeString(value), true)
+	}
+	return out, true
+}
+
+// parseMultipartBody extracts id-like form-data fields
+// from a multipart body (wave9).
+func parseMultipartBody(body string) (map[string][]string, bool) {
+	if !strings.HasPrefix(strings.TrimSpace(body), "--") {
+		return nil, false
+	}
+	locs := multipartRe.FindAllStringSubmatchIndex(body, 1024)
+	if len(locs) == 0 {
+		return nil, false
+	}
+	out := map[string][]string{}
+	for _, loc := range locs {
+		// name="…", name='…' and name=token spellings.
+		name := ""
+		for _, pair := range [][2]int{{loc[2], loc[3]}, {loc[4], loc[5]}, {loc[6], loc[7]}} {
+			if pair[0] >= 0 {
+				name = body[pair[0]:pair[1]]
+				break
+			}
+		}
+		field, array := formField(name)
+		rest := body[loc[1]:]
+		sep := strings.Index(rest, "\r\n\r\n")
+		sepLen := 4
+		if sep < 0 {
+			sep, sepLen = strings.Index(rest, "\n\n"), 2
+		}
+		if sep < 0 {
+			continue
+		}
+		value := rest[sep+sepLen:]
+		if end := strings.Index(value, "\r\n--"); end >= 0 {
+			value = value[:end]
+		} else if end := strings.Index(value, "\n--"); end >= 0 {
+			value = value[:end]
+		}
+		addFieldValue(out, field, strings.TrimSpace(value), array)
+	}
+	return out, true
+}
+
 func parseBody(body string) (map[string][]string, bool) {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
 	if trimmed == "" {
@@ -609,6 +912,43 @@ func parseBody(body string) (map[string][]string, bool) {
 	if v, err := jsonx.Parse([]byte(trimmed)); err == nil {
 		out := map[string][]string{}
 		idFields(v, out)
+		return out, true
+	}
+	// JSONP callback wrapper: callback({…}); (wave38).
+	if open := strings.Index(trimmed, "("); open > 0 && strings.HasSuffix(strings.TrimSuffix(trimmed, ";"), ")") &&
+		!strings.ContainsAny(trimmed[:open], "= \t") {
+		inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(trimmed, ";"), ")")[open+1:])
+		if !strings.HasPrefix(inner, "{") && !strings.HasPrefix(inner, "[") {
+			inner = ""
+		}
+		if v, err := jsonx.Parse([]byte(strings.TrimSpace(inner))); err == nil {
+			out := map[string][]string{}
+			idFields(v, out)
+			return out, true
+		}
+	}
+	// NDJSON: one JSON document per line (wave38).
+	if strings.Contains(trimmed, "\n") {
+		out := map[string][]string{}
+		parsed := 0
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if parsed >= 256 || (!strings.HasPrefix(line, "{") && !strings.HasPrefix(line, "[")) {
+				continue
+			}
+			if v, err := jsonx.Parse([]byte(line)); err == nil {
+				idFields(v, out)
+				parsed++
+			}
+		}
+		if parsed > 0 {
+			return out, true
+		}
+	}
+	if out, ok := parseXMLBody(body); ok {
+		return out, true
+	}
+	if out, ok := parseMultipartBody(body); ok {
 		return out, true
 	}
 	return parseFormBody(body)
@@ -747,18 +1087,46 @@ func candidateValues(raw string) []string {
 	}
 	add(raw)
 	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == '/' || r == '\\'
+		return r == ',' || r == ';' || r == '/' || r == '\\' ||
+			r == '|' || r == '&' || r == '.'
 	}) {
 		add(part)
-		// name=value / name:value: the value half may carry
-		// the identifier; the name half is a parameter name
-		// and must not match a disclosed word. An ID-shaped
-		// head (123456:foo) still counts.
-		if i := strings.IndexAny(part, "=:"); i > 0 {
-			if head := part[:i]; idShapedSegment(head) {
-				add(head)
+	}
+	// name=value / name:value, nested (urn:order:123456,
+	// a=b=123456): every value-side suffix may carry the
+	// identifier; a name half is a parameter name and must
+	// not match a disclosed word. An ID-shaped head
+	// (123456:foo) still counts (wave9).
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '/' || r == '\\' ||
+			r == '|' || r == '&'
+	}) {
+		// Bound the suffix expansion: a part spliced with
+		// thousands of separators would otherwise copy a
+		// suffix per separator (quadratic). The first and
+		// last few nestings are the ones that can carry
+		// the identifier (wave38).
+		seps := []int{}
+		for i := 0; i < len(part); i++ {
+			if part[i] == '=' || part[i] == ':' {
+				seps = append(seps, i)
+			}
+		}
+		if len(seps) > 16 {
+			seps = append(seps[:8], seps[len(seps)-8:]...)
+		}
+		for _, i := range seps {
+			if i > 0 {
+				if head := part[:i]; idShapedSegment(head) {
+					add(head)
+				}
 			}
 			add(part[i+1:])
+			for _, sub := range strings.FieldsFunc(part[i+1:], func(r rune) bool {
+				return r == '.' || r == '|' || r == '&'
+			}) {
+				add(sub)
+			}
 		}
 	}
 	for _, v := range append([]string{}, out...) {
@@ -846,7 +1214,7 @@ func (e Entry) Detail() string {
 		cleanDisplay(sanitizeField(e.Field, ""), 64),
 		cleanDisplay(normalizeLabel(e.SourceIdentity), 64),
 		cleanDisplay(templateOf(e.Template), 256),
-		e.Uses, e.Served, e.Refused)
+		max(e.Uses, 0), max(e.Served, 0), max(e.Refused, 0))
 }
 
 // Analyze inventories chained disclosures in recording order.

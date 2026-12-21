@@ -44,6 +44,21 @@ const (
 	ExpectedQuiet  = "quiet"
 )
 
+// Input caps (wave20 hardening). Seeded calibration
+// sets are hundreds of cases; caps keep a wrong file
+// (a HAR dump, a response body) from being parsed as
+// truth/signals, matching benchmanifest's 8 MiB cap.
+// The CLI reads these files uncapped, so the bound
+// belongs here. Analyze caps are looser than the
+// parse cap implies, for direct in-memory callers.
+const (
+	maxInputBytes = 8 << 20
+	maxCases      = 1000000
+	maxSignals    = 1000000
+	maxFieldLen   = 8192
+	maxJSONDepth  = 64
+)
+
 // Case is one seeded ground-truth label.
 type Case struct {
 	ID              string `json:"id"`
@@ -153,14 +168,19 @@ func sanitiseJSONError(err error) error {
 // matches keys case-insensitively, so a file a reviewer
 // reads as expected=quiet (or id=first) could score as
 // signal (or id=second). Exact and case-folded duplicate
-// keys are both rejected, without echoing the key. The
-// decoder's own nesting limit bounds the recursion.
+// keys are both rejected, without echoing the key.
+// Recursion depth is capped (maxJSONDepth).
 func rejectDuplicateKeys(data []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	return scanJSONValue(decoder)
+	return scanJSONValue(decoder, 0)
 }
 
-func scanJSONValue(decoder *json.Decoder) error {
+func scanJSONValue(decoder *json.Decoder, depth int) error {
+	// Schema depth is ~4; cap recursion well below
+	// the decoder's own 10000 nesting limit.
+	if depth > maxJSONDepth {
+		return fmt.Errorf("JSON nested too deeply")
+	}
 	token, err := decoder.Token()
 	if err != nil {
 		return sanitiseJSONError(err)
@@ -188,7 +208,7 @@ func scanJSONValue(decoder *json.Decoder) error {
 				return fmt.Errorf("duplicate JSON object key")
 			}
 			seen[folded] = struct{}{}
-			if err := scanJSONValue(decoder); err != nil {
+			if err := scanJSONValue(decoder, depth+1); err != nil {
 				return err
 			}
 		}
@@ -196,7 +216,7 @@ func scanJSONValue(decoder *json.Decoder) error {
 		return sanitiseJSONError(err)
 	case '[':
 		for decoder.More() {
-			if err := scanJSONValue(decoder); err != nil {
+			if err := scanJSONValue(decoder, depth+1); err != nil {
 				return err
 			}
 		}
@@ -208,6 +228,9 @@ func scanJSONValue(decoder *json.Decoder) error {
 }
 
 func decodeStrict(data []byte, target any) error {
+	if len(data) > maxInputBytes {
+		return fmt.Errorf("input exceeds %d byte cap", maxInputBytes)
+	}
 	// Invalid UTF-8 would be silently rewritten to
 	// U+FFFD by the decoder, collapsing distinct
 	// subjects onto one identity and manufacturing
@@ -292,8 +315,14 @@ func validNote(s string) bool {
 		return false
 	}
 	for _, r := range s {
-		if unicode.Is(unicode.Cf, r) ||
-			(unicode.IsControl(r) && r != '\t' && r != '\n') {
+		// No control characters at all, tab/newline
+		// included: the note is printed raw as one
+		// report line (Entry.Detail), so an embedded
+		// newline forges extra report lines. U+FFFD
+		// is the lone-surrogate collapse, as in
+		// validIdentity.
+		if r == utf8.RuneError || unicode.Is(unicode.Cf, r) ||
+			unicode.IsControl(r) {
 			return false
 		}
 	}
@@ -309,6 +338,12 @@ func normaliseCase(c Case) (Case, error) {
 	c.Note = strings.TrimSpace(c.Note)
 	if c.ID == "" || c.Module == "" || c.Subject == "" {
 		return Case{}, fmt.Errorf("ground-truth case requires id, module and subject")
+	}
+	for _, f := range []string{c.ID, c.Module, c.Subject,
+		c.ExpectedVerdict, c.Note} {
+		if len(f) > maxFieldLen {
+			return Case{}, fmt.Errorf("ground-truth case field exceeds length cap")
+		}
 	}
 	if !validIdentity(c.ID) || !validIdentity(c.Module) ||
 		!validIdentity(c.Subject) || !validIdentity(c.ExpectedVerdict) ||
@@ -329,6 +364,11 @@ func normaliseSignal(s Signal) (Signal, error) {
 	s.Subject = strings.TrimSpace(s.Subject)
 	if s.Module == "" || s.Verdict == "" || s.Subject == "" {
 		return Signal{}, fmt.Errorf("observed signal requires module, verdict and subject")
+	}
+	for _, f := range []string{s.Module, s.Verdict, s.Subject} {
+		if len(f) > maxFieldLen {
+			return Signal{}, fmt.Errorf("observed signal field exceeds length cap")
+		}
 	}
 	if !validIdentity(s.Module) || !validIdentity(s.Verdict) ||
 		!validIdentity(s.Subject) {
@@ -385,6 +425,9 @@ func sortEntries(entries []Entry) {
 // Matching is exact on module+subject after trimming
 // surrounding whitespace. Case sensitivity is preserved.
 func Analyze(cases []Case, signals []Signal) (Report, error) {
+	if len(cases) > maxCases || len(signals) > maxSignals {
+		return Report{}, fmt.Errorf("calibration input exceeds size cap")
+	}
 	report := Report{
 		Modules:           []ModuleReport{},
 		FalsePositives:    []Entry{},
