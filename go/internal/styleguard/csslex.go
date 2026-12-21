@@ -13,6 +13,16 @@ import (
 // while shapes quoted inside a string or comment stay
 // inert. An unterminated string is marked with a NUL so
 // it can never pose as a valid reference.
+//
+// An escape that decodes to punctuation or whitespace
+// (\@, \(, \40, \20) is an identifier character, not
+// syntax: it is emitted as a \x03<hex> marker so
+// \@import and expression\( cannot pose as an at-rule
+// or a function token, while cssRef decodes the marker
+// back inside a captured reference (url(http\://...)
+// still names that URL). Literal \x01-\x03 bytes in the
+// source are marked the same way, so they cannot forge
+// a string placeholder.
 func lexCSS(src string) (string, []string) {
 	var out strings.Builder
 	var literals []string
@@ -34,8 +44,11 @@ func lexCSS(src string) (string, []string) {
 			i = next
 		case c == '\\':
 			decoded, next := decodeCSSEscape(src, i)
-			out.WriteString(decoded)
+			out.WriteString(markEscaped(decoded))
 			i = next
+		case c == '\x01' || c == '\x02' || c == '\x03':
+			out.WriteString(markByte(c))
+			i++
 		default:
 			out.WriteByte(c)
 			i++
@@ -115,8 +128,52 @@ func isHexDigit(c byte) bool {
 		c >= 'A' && c <= 'F'
 }
 
+// markByte encodes one byte as a \x03<hex> marker.
+func markByte(c byte) string {
+	const hex = "0123456789abcdef"
+	return string([]byte{'\x03', hex[c>>4], hex[c&0xf]})
+}
+
+// markEscaped passes an escape's decoded text through
+// when it is identifier characters, and marks it when
+// it is a single punctuation/whitespace/control byte
+// that must not act as CSS syntax.
+func markEscaped(decoded string) string {
+	if len(decoded) == 1 {
+		c := decoded[0]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return markByte(c)
+		}
+	}
+	return decoded
+}
+
+// unmark decodes \x03<hex> markers in a captured raw
+// reference back to the bytes they stand for.
+func unmark(raw string) string {
+	if !strings.Contains(raw, "\x03") {
+		return raw
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\x03' && i+2 < len(raw) &&
+			isHexDigit(raw[i+1]) && isHexDigit(raw[i+2]) {
+			n, err := strconv.ParseUint(raw[i+1:i+3], 16, 8)
+			if err == nil {
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
 // cssRef resolves a captured reference: a placeholder
-// index into literals, or the raw unquoted text.
+// index into literals, or the raw unquoted text with
+// escape markers decoded.
 func cssRef(literals []string, placeholder, raw string) string {
 	if placeholder != "" {
 		if n, err := strconv.Atoi(placeholder); err == nil &&
@@ -125,5 +182,157 @@ func cssRef(literals []string, placeholder, raw string) string {
 		}
 		return ""
 	}
-	return raw
+	return unmark(raw)
+}
+
+// importPreambleOK reports whether an @import at
+// css[upto:] is in a position a browser honours: it must
+// precede all other valid at-rules and style rules,
+// ignoring @charset and empty @layer statements, and it
+// cannot nest inside a block. CDO/CDC tokens around the
+// preamble are ignored, as is an unknown at-rule (dropped
+// for forward compatibility, it does not invalidate a
+// following import); a known at-rule, a style-rule token
+// or a block before the import does.
+func importPreambleOK(css string, upto int) bool {
+	i := 0
+	if strings.HasPrefix(css[:upto], "\ufeff") {
+		i += len("\ufeff")
+	}
+	for i < upto {
+		if c := css[i]; c == ' ' || c == '\t' || c == '\n' ||
+			c == '\f' || c == '\r' {
+			i++
+			continue
+		}
+		if strings.HasPrefix(css[i:upto], "<!--") {
+			i += 4
+			continue
+		}
+		if strings.HasPrefix(css[i:upto], "-->") {
+			i += 3
+			continue
+		}
+		if css[i] != '@' {
+			return false
+		}
+		j := i + 1
+		for j < upto && (css[j] >= 'a' && css[j] <= 'z' ||
+			css[j] >= 'A' && css[j] <= 'Z' ||
+			css[j] >= '0' && css[j] <= '9' ||
+			css[j] == '-' || css[j] == '_' || css[j] >= 0x80) {
+			j++
+		}
+		name := asciiLower(css[i+1 : j])
+		switch name {
+		case "charset", "layer", "import":
+			// Statement form only: a block here is a
+			// @layer block (or invalid charset/import),
+			// which cannot interleave with imports.
+			end, ok := scanStatement(css, j, upto)
+			if !ok {
+				return false
+			}
+			i = end
+		case "namespace", "media", "supports", "font-face",
+			"keyframes", "-webkit-keyframes", "-moz-keyframes",
+			"page", "counter-style", "font-feature-values",
+			"font-palette-values", "property", "container",
+			"scope", "starting-style", "position-try",
+			"view-transition", "document", "-moz-document",
+			"viewport", "-ms-viewport":
+			return false
+		default:
+			// Unknown at-rule: skip its statement or
+			// balanced block; an import inside the
+			// block is nested and invalid.
+			end, ok := scanAtRule(css, j, upto)
+			if !ok {
+				return false
+			}
+			i = end
+		}
+	}
+	return true
+}
+
+// scanStatement returns the index just past the ';'
+// ending a statement at paren depth 0 before upto, or
+// false when a block opens first or the statement runs
+// into the import itself.
+func scanStatement(css string, i, upto int) (int, bool) {
+	depth := 0
+	for ; i < upto; i++ {
+		switch css[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '{':
+			if depth == 0 {
+				return 0, false
+			}
+		case ';':
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// scanAtRule skips an unknown at-rule's statement or
+// balanced block before upto.
+func scanAtRule(css string, i, upto int) (int, bool) {
+	depth := 0
+	for ; i < upto; i++ {
+		switch css[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				return i + 1, true
+			}
+		case '{':
+			if depth == 0 {
+				braces := 1
+				for i++; i < upto && braces > 0; i++ {
+					switch css[i] {
+					case '{':
+						braces++
+					case '}':
+						braces--
+					}
+				}
+				return i, braces == 0
+			}
+		}
+	}
+	return 0, false
+}
+
+// isBadUnquotedURL reports whether the raw (lexed) text
+// of an unquoted url() is a bad-url token: internal
+// whitespace, a quote, a parenthesis or a control makes
+// the declaration drop. Escape markers (\x03<hex>) stand
+// for escaped characters and are not syntax.
+func isBadUnquotedURL(raw string) bool {
+	raw = strings.Trim(raw, " \t\n\f\r")
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\x03' && i+2 < len(raw) {
+			i += 2
+			continue
+		}
+		if c := raw[i]; c <= ' ' || c == 0x7f || c == '"' ||
+			c == '\'' || c == '(' {
+			return true
+		}
+	}
+	return false
 }

@@ -35,7 +35,11 @@ func extractJS(body string) []string {
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	// ASCII-only lowering: strings.ToLower can change
+	// byte length (invalid UTF-8, expanding runes),
+	// which would drift every index taken from lower
+	// into body — up to a slice panic.
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -45,11 +49,7 @@ func extractJS(body string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				break
-			}
-			i += 4 + end + 3
+			i = skipHTMLComment(body, i)
 			sawMarkup = true
 			continue
 		}
@@ -87,12 +87,14 @@ func extractJS(body string) []string {
 			break
 		}
 		sawMarkup = true
+		closing := body[i+1] == '/'
 		attrs := parseAttrs(body[k:end])
 		for attr, value := range attrs {
 			// once/online are plain attributes, not
-			// event handlers; every other on* value
+			// event handlers, and attributes on a closing
+			// tag are ignored; every other on* value
 			// (a script tag's onerror included) is code.
-			if len(attr) > 2 && strings.HasPrefix(attr, "on") &&
+			if !closing && len(attr) > 2 && strings.HasPrefix(attr, "on") &&
 				attr != "once" && attr != "online" {
 				out = append(out, value)
 			}
@@ -314,16 +316,28 @@ func lexJS(src string) (string, []string) {
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	// lineStart tracks "only whitespace since the last line
+	// terminator" for the Annex B HTML-like comments:
+	// <!-- opens a line comment anywhere, --> only at the
+	// start of a line (a-->b stays decrement-compare).
+	lineStart := true
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		lineStart = false
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--") ||
+			lineStart && strings.HasPrefix(src[i:], "-->"):
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i++
+			}
+			out.WriteByte(' ')
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
-			for i < len(src) && src[i] != '\n' {
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
 				i++
 			}
 			out.WriteByte(' ')
@@ -332,6 +346,9 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			if end < 0 {
 				i = len(src)
 			} else {
+				if strings.ContainsAny(src[i:i+2+end], "\n\r") {
+					lineStart = true
+				}
 				i += 2 + end + 2
 			}
 			out.WriteByte(' ')
@@ -342,11 +359,14 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			lineStart = false
 		case c == '/' && regexAllowed(prevSignificant):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
+			lineStart = false
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
 				if decoded == "_" || decoded == "$" ||
@@ -365,15 +385,22 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			r, size := utf8.DecodeRuneInString(src[i:])
 			if unicode.IsSpace(r) || r == '\ufeff' {
 				out.WriteByte(' ')
+				if r == '\u2028' || r == '\u2029' {
+					lineStart = true
+				}
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				lineStart = false
 			}
 			i += size
 		default:
 			out.WriteByte(c)
-			if !isHTMLSpace(c) && c != '\v' {
+			if c == '\n' || c == '\r' {
+				lineStart = true
+			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				lineStart = false
 			}
 			i++
 		}
@@ -562,4 +589,40 @@ func literalValue(literals []string, idx string) string {
 		return ""
 	}
 	return literals[n]
+}
+
+// skipHTMLComment returns the index just past a comment
+// starting at i, honouring abrupt <!--> / <!---> closes
+// and the incorrect --!> close; unterminated swallows rest.
+func skipHTMLComment(body string, i int) int {
+	rest := body[i+4:]
+	if strings.HasPrefix(rest, ">") {
+		return i + 5
+	}
+	if strings.HasPrefix(rest, "->") {
+		return i + 6
+	}
+	end, width := -1, 0
+	if j := strings.Index(rest, "-->"); j >= 0 {
+		end, width = j, 3
+	}
+	if j := strings.Index(rest, "--!>"); j >= 0 && (end < 0 || j < end) {
+		end, width = j, 4
+	}
+	if end < 0 {
+		return len(body)
+	}
+	return i + 4 + end + width
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices into the result index the input.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }

@@ -72,7 +72,7 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
-var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)?(?:<!doctype\s+html(?:\s|>)|<html(?:\s|>|$))`)
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?\s*(?:<!--.*?-->\s*)*(?:<!doctype\s+html(?:\s|>)|<html(?:\s|>|$)|<head(?:\s|>|$)|<body(?:\s|>|$))`)
 
 // Entry is one aggregated trusttypesguard signal. Shapes
 // carries "source:directive:category" only — never
@@ -152,7 +152,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -169,7 +169,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// real meta elements count (htmlscan.go).
 		if !explicitNonHTML(ex) && strings.Contains(asciiLower(body), "<meta") {
 			scanTags(body, func(tag htmlTag) {
-				if tag.name != "meta" {
+				// A meta CSP outside the head (in body
+				// content) is ignored by browsers: it
+				// neither enforces nor suppresses the
+				// absent verdict (wave 42).
+				if tag.name != "meta" || !tag.inHead {
 					return
 				}
 				if !strings.EqualFold(strings.TrimSpace(tag.attrs["http-equiv"]),
@@ -199,12 +203,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if name == "content-security-policy-report-only" {
 				source = "header-report-only"
 			}
-			if h.Value != "" {
+			if strings.TrimSpace(h.Value) != "" {
 				// Unredacted input: full text judgeable.
-				policies = append(policies,
-					parsePolicyText(source, h.Value))
+				// A comma separates policies in a header
+				// value (two policies intersect), unlike
+				// in meta content where it is a token.
+				for _, part := range strings.Split(h.Value, ",") {
+					policies = append(policies,
+						parsePolicyText(source, part))
+				}
 				continue
 			}
+			// Empty/whitespace value is not judgeable
+			// text: fall through to the recorder shape.
 			if h.CSP != nil && h.CSP.TrustedTypes {
 				policies = append(policies, policyResult{
 					source: source, require: true, shaped: true})
@@ -214,6 +225,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		if enforced || anyShape {
 			continue
+		}
+		if ex.Status == 204 || ex.Status == 205 {
+			continue // no document is served to judge
 		}
 		if !isHTML(ex, body) {
 			continue
@@ -295,24 +309,38 @@ func parsePolicyText(source, policy string) policyResult {
 			}
 		case "trusted-types":
 			res.shaped = true
+			// Each token must match a keyword, the exact
+			// wildcard, or a tt-policy-name in its entirety
+			// (ALPHA / DIGIT / "-" / "#" / "=" / "_" / "/"
+			// / "@" / "." / "%"); an invalid token (*X,
+			// 'none'X, !!!) is ignored, leaving an empty
+			// list that blocks policy creation — it is not
+			// a named allowlist. 'none' counts only as the
+			// sole valid expression; beside other valid
+			// tokens browsers ignore it.
+			none, other := false, false
 			for _, v := range fields[1:] {
 				switch {
 				case v == "*":
 					res.list = "wildcard"
+					other = true
 				case strings.EqualFold(v, "'none'"):
-					if res.list == "" {
-						res.list = "none"
-					}
+					none = true
 				case strings.EqualFold(v, "'allow-duplicates'"):
-					// Keyword, not a policy name.
-				default:
+					other = true
+				case validPolicyName(v):
 					if res.list == "" {
 						res.list = "named"
 					}
+					other = true
 				}
 			}
 			if res.list == "" {
-				res.list = "empty"
+				if none && !other {
+					res.list = "none"
+				} else {
+					res.list = "empty"
+				}
 			}
 		}
 	}
@@ -326,6 +354,23 @@ func parsePolicyText(source, policy string) policyResult {
 // wildcard list beside a named/'none' list in another
 // enforcing policy is neutralised, and a report-only
 // wildcard enforces nothing, so neither is loud.
+// validPolicyName reports whether a token is a whole
+// tt-policy-name: 1*( ALPHA / DIGIT / "-" / "#" / "=" /
+// "_" / "/" / "@" / "." / "%" ).
+func validPolicyName(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || strings.ContainsRune("-#=_/@.%", rune(c))) {
+			return false
+		}
+	}
+	return true
+}
+
 func judgePolicies(ex models.Exchange, template string,
 	policies []policyResult, add addFunc) (enforced, anyShape bool) {
 	restrictive := false
@@ -408,10 +453,49 @@ func isHTML(ex models.Exchange, body string) bool {
 	return htmlSniffRe.MatchString(body)
 }
 
+// parsePage parses a recorded page URL. Browsers
+// percent-decode the host before resolving it; Go's
+// parser rejects escapes there, so a host that only
+// parses after decoding is decoded and re-parsed
+// (the decoded host must be plain host characters).
+// Without this a percent-spelled host was skipped
+// entirely, meta policy and all (wave 42).
+func parsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}

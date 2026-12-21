@@ -21,6 +21,21 @@ import (
 type htmlTag struct {
 	name  string
 	attrs map[string]string
+	// inHead reports the tag sits where head content
+	// belongs: before any body content starts. A meta
+	// CSP there is delivered; one in body content is
+	// ignored by browsers.
+	inHead bool
+}
+
+// headElements may appear before body content without
+// starting the body; any other start tag (or non-space
+// text) starts it, after which meta policies are inert.
+var headElements = map[string]bool{
+	"html": true, "head": true, "base": true, "link": true,
+	"meta": true, "title": true, "style": true, "script": true,
+	"noscript": true, "noframes": true, "template": true,
+	"basefont": true, "bgsound": true,
 }
 
 var rawTextElements = map[string]bool{
@@ -38,18 +53,39 @@ func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
 	foreignDepth := 0
+	bodyStarted := false
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
 			return
 		}
+		if templateDepth == 0 && foreignDepth == 0 &&
+			strings.TrimSpace(body[i:i+j]) != "" {
+			bodyStarted = true // text starts the body
+		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
-			if end < 0 {
-				return // unterminated comment: rest is inert
+			// Abrupt closings <!--> and <!---> are complete
+			// comments; --!> also closes one. Missing these
+			// swallowed a real meta policy after them.
+			rest := body[i+4:]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i += 5
+			case strings.HasPrefix(rest, "->"):
+				i += 6
+			default:
+				end := strings.Index(rest, "-->")
+				if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+					(end < 0 || bang < end) {
+					i += 4 + bang + 4
+					continue
+				}
+				if end < 0 {
+					return // unterminated comment: rest is inert
+				}
+				i += 4 + end + 3
 			}
-			i += 4 + end + 3
 			continue
 		}
 		k := i + 1
@@ -79,6 +115,8 @@ func scanTags(body string, fn func(htmlTag)) {
 		i = end
 		if closing {
 			switch name {
+			case "body", "html", "frameset":
+				bodyStarted = true
 			case "template":
 				if templateDepth > 0 {
 					templateDepth--
@@ -94,6 +132,9 @@ func scanTags(body string, fn func(htmlTag)) {
 			return
 		}
 		if rawTextElements[name] && foreignDepth == 0 {
+			if templateDepth == 0 && !headElements[name] {
+				bodyStarted = true
+			}
 			close := rawTextClose(lower, name, i)
 			if close < 0 {
 				return // rest is raw text
@@ -123,12 +164,17 @@ func scanTags(body string, fn func(htmlTag)) {
 			templateDepth = 1
 			continue
 		case "svg", "math":
+			bodyStarted = true
 			if !selfClosing {
 				foreignDepth = 1
 			}
 			continue
 		}
-		fn(htmlTag{name: name, attrs: attrs})
+		inHead := !bodyStarted
+		if !headElements[name] {
+			bodyStarted = true
+		}
+		fn(htmlTag{name: name, attrs: attrs, inHead: inHead})
 	}
 }
 
@@ -256,6 +302,19 @@ func asciiLower(s string) string {
 // one identity or inject a fake detail line. An empty
 // result is not an identity.
 func cleanIdentity(label string) string {
+	// Control bytes (ESC included) become spaces and
+	// zero-width/BOM vanish, so a label cannot inject an
+	// ANSI sequence or fake line into a rendered detail
+	// or split one identity by invisible padding.
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, label)
 	return strings.Join(strings.Fields(label), " ")
 }
 
@@ -264,7 +323,7 @@ func cleanIdentity(label string) string {
 // different method), whitespace collapses, upper case.
 func cleanMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -272,22 +331,30 @@ func cleanMethod(method string) string {
 	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
 }
 
+// isFormatRune reports invisible format characters
+// (zero-width, BOM, bidi controls, word joiner) that
+// must not split one identity/method or spoof a detail.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200d || r == 0xfeff ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x2069 || r == 0x2060
+}
+
 // cleanSegment percent-encodes control bytes in a path
-// segment so a decoded %0A cannot inject a detail line.
+// segment so a decoded %0A cannot inject a detail line,
+// and drops invisible format characters.
 func cleanSegment(seg string) string {
-	if !strings.ContainsAny(seg, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") {
-		return seg
-	}
 	var b strings.Builder
-	for i := 0; i < len(seg); i++ {
-		c := seg[i]
-		if c < 0x20 || c == 0x7f {
+	for _, r := range seg {
+		switch {
+		case isFormatRune(r):
+		case r < 0x20 || r == 0x7f:
 			const hex = "0123456789ABCDEF"
 			b.WriteByte('%')
-			b.WriteByte(hex[c>>4])
-			b.WriteByte(hex[c&0xf])
-		} else {
-			b.WriteByte(c)
+			b.WriteByte(hex[byte(r)>>4])
+			b.WriteByte(hex[byte(r)&0xf])
+		default:
+			b.WriteRune(r)
 		}
 	}
 	return b.String()

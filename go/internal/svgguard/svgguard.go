@@ -67,9 +67,10 @@ var knownSVGEvents = map[string]bool{
 	"onauxclick": true, "onbeforeinput": true,
 	"onbeforematch": true, "onbeforeprint": true,
 	"onbeforetoggle": true, "onbeforeunload": true,
-	"onbegin": true, "onblur": true, "oncancel": true,
+	"onbegin": true, "onbeforexrselect": true,
+	"onblur": true, "oncancel": true,
 	"oncanplay": true, "oncanplaythrough": true,
-	"onchange": true, "onclick": true, "onclose": true,
+	"onchange": true, "onclick": true, "onclose": true, "oncommand": true,
 	"oncontentvisibilityautostatechange": true,
 	"oncontextlost":                      true, "oncontextmenu": true,
 	"oncontextrestored": true, "oncopy": true,
@@ -272,7 +273,9 @@ func isServedSVG(ex models.Exchange, page *url.URL) bool {
 		essence == "image/svg+xml" {
 		return true
 	}
-	return strings.HasSuffix(strings.ToLower(page.Path), ".svg")
+	path := strings.ToLower(page.Path)
+	return strings.HasSuffix(path, ".svg") ||
+		strings.HasSuffix(path, ".svgz")
 }
 
 // xmlMode reports whether the body is parsed as XML (case-
@@ -288,7 +291,9 @@ func xmlMode(ex models.Exchange, page *url.URL) bool {
 		}
 		return false
 	}
-	return strings.HasSuffix(strings.ToLower(page.Path), ".svg")
+	path := strings.ToLower(page.Path)
+	return strings.HasSuffix(path, ".svg") ||
+		strings.HasSuffix(path, ".svgz")
 }
 
 // isJavaScriptTarget judges an HTML attribute value as a
@@ -500,8 +505,55 @@ type svgAttr struct{ name, value string }
 func scanSVG(body, context string, xml bool,
 	add func(verdict string, loud bool, shape string)) {
 	depth := 0
+	mathDepth := 0
 	templateDepth := 0
-	foreignDepth := 0
+	// integration is the stack of HTML integration points
+	// (SVG foreignObject/desc/title, MathML annotation-xml
+	// and text integration points) currently open.
+	// integrationBase is the stack length at entry to the
+	// innermost <svg>: inside a nested svg the outer
+	// integration point no longer makes the content HTML,
+	// and closing that svg restores it. savedBases and
+	// savedMathBases restore the same state for nested
+	// svg/math elements. Effective integration depth is
+	// len(integration)-integrationBase.
+	var integration []string
+	integrationBase := 0
+	var savedBases, savedMathBases []int
+	// foreign is the stack of open svg/math elements with
+	// the state at their entry, so a breakout start tag
+	// (wave 42) can pop foreign content back to the HTML
+	// content or integration point it was opened from.
+	type foreignFrame struct {
+		kind            string
+		fromHTML        bool
+		depth           int
+		mathDepth       int
+		integrationBase int
+		savedBases      int
+		savedMathBases  int
+		integration     int
+	}
+	var foreign []foreignFrame
+	dropForeignFrame := func(kind string) {
+		for k := len(foreign) - 1; k >= 0; k-- {
+			if foreign[k].kind == kind {
+				foreign = foreign[:k]
+				return
+			}
+		}
+	}
+	effective := func() int { return len(integration) - integrationBase }
+	// htmlContent reports whether the parser is in HTML
+	// content (not pure SVG/MathML foreign content), where
+	// raw-text, template, plaintext and bogus-comment
+	// rules apply. Inside pure foreign content a
+	// <textarea>/<title>/<noscript> is an ordinary element
+	// whose children are elements too, and a CDATA section
+	// is real character data.
+	htmlContent := func() bool {
+		return effective() > 0 || depth == 0 && mathDepth == 0
+	}
 	blockFound := false
 	emit := func(verdict string, loud bool, shape string) {
 		add(verdict, loud, context+":"+shape)
@@ -519,11 +571,20 @@ func scanSVG(body, context string, xml bool,
 			i += skipComment(rest, xml)
 			continue
 		case strings.HasPrefix(rest, "<![CDATA["):
-			end := strings.Index(rest[9:], "]]>")
-			if end < 0 {
-				i = len(body)
+			if xml || !htmlContent() {
+				end := strings.Index(rest[9:], "]]>")
+				if end < 0 {
+					i = len(body)
+				} else {
+					i += 9 + end + 3
+				}
+			} else if gt := strings.IndexByte(rest, '>'); gt >= 0 {
+				// In HTML content a CDATA opener is a
+				// bogus comment ending at the first ">":
+				// markup after it is live.
+				i += gt + 1
 			} else {
-				i += 9 + end + 3
+				i = len(body)
 			}
 			continue
 		case strings.HasPrefix(rest, "<!"):
@@ -567,8 +628,7 @@ func scanSVG(body, context string, xml bool,
 		// acknowledged; in HTML content it is ignored, so
 		// <script/> and <template/> still open their
 		// inert content.
-		foreignSelfClosing := selfClosing && depth > 0 &&
-			foreignDepth == 0
+		foreignSelfClosing := selfClosing && !htmlContent()
 		if closing {
 			if !xml && local == "template" && templateDepth > 0 {
 				templateDepth--
@@ -578,16 +638,39 @@ func scanSVG(body, context string, xml bool,
 				continue
 			}
 			if local == "svg" && depth > 0 {
+				dropForeignFrame("svg")
 				depth--
+				integration = integration[:integrationBase]
+				if n := len(savedBases); n > 0 {
+					integrationBase = savedBases[n-1]
+					savedBases = savedBases[:n-1]
+				}
 				if depth == 0 {
 					if !blockFound {
 						add(VerdictCleanSVG, false, context+":clean")
 					}
 					blockFound = false
 				}
+				continue
 			}
-			if isForeignObject(local, xml) && foreignDepth > 0 {
-				foreignDepth--
+			if !xml && local == "math" && mathDepth > 0 {
+				dropForeignFrame("math")
+				mathDepth--
+				if n := len(savedMathBases); n > 0 {
+					integration = integration[:savedMathBases[n-1]]
+					savedMathBases = savedMathBases[:n-1]
+				}
+				continue
+			}
+			if !xml {
+				// Closing an integration point pops it
+				// (and anything opened inside it).
+				for k := len(integration) - 1; k >= integrationBase; k-- {
+					if integration[k] == local {
+						integration = integration[:k]
+						break
+					}
+				}
 			}
 			continue
 		}
@@ -605,8 +688,49 @@ func scanSVG(body, context string, xml bool,
 			continue
 		}
 		isSVG := local == "svg"
+		// A breakout start tag in pure foreign content
+		// (div, p, img, font with color/face/size, ...)
+		// pops the parser out of SVG/MathML back to the
+		// HTML content or integration point the foreign
+		// element was opened from, and is itself an HTML
+		// element: its handlers are not SVG handlers and
+		// what follows is no longer inside the SVG block
+		// (wave 42). At an integration point the same tag
+		// is ordinary HTML content and breaks nothing.
+		brokeOut := false
+		if !xml && !htmlContent() && isBreakoutTag(local, attrs) {
+			brokeOut = true
+			hadSVG := depth > 0
+			if len(foreign) == 0 {
+				depth, mathDepth = 0, 0
+				integration = integration[:integrationBase]
+				savedBases, savedMathBases = nil, nil
+			}
+			for len(foreign) > 0 {
+				frame := foreign[len(foreign)-1]
+				foreign = foreign[:len(foreign)-1]
+				depth, mathDepth = frame.depth, frame.mathDepth
+				integrationBase = frame.integrationBase
+				savedBases = savedBases[:frame.savedBases]
+				savedMathBases = savedMathBases[:frame.savedMathBases]
+				integration = integration[:frame.integration]
+				if frame.fromHTML {
+					break
+				}
+			}
+			if len(foreign) == 0 && depth == 0 && mathDepth == 0 &&
+				effective() == 0 {
+				integration = integration[:integrationBase]
+			}
+			if hadSVG && depth == 0 {
+				if !blockFound {
+					add(VerdictCleanSVG, false, context+":clean")
+				}
+				blockFound = false
+			}
+		}
 		inside := depth > 0 || isSVG
-		if inside {
+		if inside && !brokeOut {
 			for _, attr := range attrs {
 				attrName := attr.name
 				if !xml {
@@ -616,7 +740,7 @@ func scanSVG(body, context string, xml bool,
 					emit(VerdictEventHandler, true,
 						"event-handler:"+attrName)
 				}
-				if (attrName == "href" || attrName == "xlink:href") &&
+				if isHrefAttr(attrName, xml) &&
 					isJavaScriptTargetMode(attr.value, xml) {
 					emit(VerdictJavaScriptHref, true, "javascript-href")
 				}
@@ -632,9 +756,6 @@ func scanSVG(body, context string, xml bool,
 			}
 			if depth > 0 && isForeignObject(local, xml) {
 				emit(VerdictForeignObject, false, "foreign-object")
-				if !selfClosing {
-					foreignDepth++
-				}
 			}
 		}
 		if isSVG {
@@ -646,30 +767,156 @@ func scanSVG(body, context string, xml bool,
 					blockFound = false
 				}
 			} else {
-				if depth == 0 {
-					// blockFound already reflects the
-					// svg tag's own attributes.
+				if !xml {
+					foreign = append(foreign, foreignFrame{
+						kind: "svg", fromHTML: htmlContent(),
+						depth: depth, mathDepth: mathDepth,
+						integrationBase: integrationBase,
+						savedBases:      len(savedBases),
+						savedMathBases:  len(savedMathBases),
+						integration:     len(integration),
+					})
 				}
+				savedBases = append(savedBases, integrationBase)
+				integrationBase = len(integration)
 				depth++
 			}
 			continue
 		}
-		if !xml && local == "plaintext" {
+		if !xml && local == "math" && !selfClosing {
+			foreign = append(foreign, foreignFrame{
+				kind: "math", fromHTML: htmlContent(),
+				depth: depth, mathDepth: mathDepth,
+				integrationBase: integrationBase,
+				savedBases:      len(savedBases),
+				savedMathBases:  len(savedMathBases),
+				integration:     len(integration),
+			})
+			savedMathBases = append(savedMathBases, len(integration))
+			mathDepth++
+			continue
+		}
+		// An integration point opened in pure foreign
+		// content switches its children to HTML rules.
+		// The same tag in HTML content is an ordinary (or
+		// raw-text) HTML element and opens nothing.
+		wasHTML := htmlContent()
+		// Nested integration-named elements inside an
+		// integration point are ordinary HTML elements,
+		// but they are still pushed so their close tag
+		// does not pop the outer integration point.
+		// A title there is RCDATA and raw-skipped below,
+		// so it is not pushed.
+		if !xml && !foreignSelfClosing &&
+			!(wasHTML && local == "title") &&
+			isIntegrationPoint(local, depth, mathDepth, attrs) {
+			integration = append(integration, local)
+		}
+		if !xml && local == "plaintext" && wasHTML {
 			break // the rest of the document is text
 		}
 		if !xml && local == "template" {
-			if !foreignSelfClosing {
+			// Only an HTML template element has inert
+			// contents. A template in pure SVG/MathML
+			// content is an ordinary foreign element
+			// whose children are live elements (wave 42;
+			// this supersedes the wave-61 template-in-svg
+			// pin).
+			if wasHTML && !foreignSelfClosing {
 				templateDepth = 1
 			}
 			continue
 		}
-		if !xml && isRawTextElement(local) && !foreignSelfClosing {
+		if !xml && isRawTextElement(local) && !foreignSelfClosing &&
+			(wasHTML || local == "script") {
+			// Script content is script data in both
+			// worlds. The other raw-text names are
+			// ordinary foreign elements in pure SVG/
+			// MathML content: their children (a script
+			// inside <svg><textarea>, say) are elements
+			// a browser builds, so they are scanned.
 			i += skipRawText(body[i:], local)
 		}
 	}
 	if depth > 0 && !blockFound {
 		add(VerdictCleanSVG, false, context+":clean")
 	}
+}
+
+// isBreakoutTag reports whether a start tag in pure
+// foreign content breaks out of SVG/MathML: the HTML
+// parser's breakout list, plus font carrying a color,
+// face or size attribute (a plain font is an SVG element
+// and stays).
+func isBreakoutTag(local string, attrs []svgAttr) bool {
+	switch local {
+	case "b", "big", "blockquote", "body", "br", "center",
+		"code", "dd", "div", "dl", "dt", "em", "embed",
+		"h1", "h2", "h3", "h4", "h5", "h6", "head", "hr",
+		"i", "img", "li", "listing", "menu", "meta", "nobr",
+		"ol", "p", "pre", "ruby", "s", "small", "span",
+		"strike", "strong", "sub", "sup", "table", "tt",
+		"u", "ul", "var":
+		return true
+	case "font":
+		for _, attr := range attrs {
+			switch asciiLower(attr.name) {
+			case "color", "face", "size":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isIntegrationPoint reports whether an element opened in
+// pure foreign content is an HTML integration point:
+// SVG foreignObject/desc/title, MathML annotation-xml
+// with an HTML encoding, and the MathML text integration
+// points.
+func isIntegrationPoint(local string, depth, mathDepth int,
+	attrs []svgAttr) bool {
+	if depth > 0 {
+		switch local {
+		case "foreignobject", "desc", "title":
+			return true
+		}
+	}
+	if mathDepth > 0 {
+		switch local {
+		case "mi", "mo", "mn", "ms", "mtext":
+			return true
+		case "annotation-xml":
+			enc, ok := attrValue(attrs, "encoding", false)
+			if !ok {
+				return false
+			}
+			decoded, ok := decodeAttrValue(enc, false)
+			if !ok {
+				return false
+			}
+			decoded = asciiLower(strings.TrimSpace(decoded))
+			return decoded == "text/html" ||
+				decoded == "application/xhtml+xml"
+		}
+	}
+	return false
+}
+
+// isHrefAttr reports whether an attribute name is the
+// link target: href or xlink:href in HTML, and in XML any
+// namespace-prefixed href (x:href bound to the xlink
+// namespace is the same attribute; element names are
+// likewise judged by local name in XML mode).
+func isHrefAttr(attrName string, xml bool) bool {
+	if attrName == "href" || attrName == "xlink:href" {
+		return true
+	}
+	if !xml {
+		return false
+	}
+	i := strings.LastIndex(attrName, ":")
+	return i > 0 && attrName[i+1:] == "href"
 }
 
 func isForeignObject(local string, xml bool) bool {
@@ -773,8 +1020,21 @@ func animateJavaScriptHref(attrs []svgAttr, xml bool) bool {
 		return false
 	}
 	target, ok := decodeAttrValue(raw, xml)
-	if !ok || (target != "href" && target != "xlink:href") {
+	if !ok || !isHrefAttr(target, xml) {
 		return false
+	}
+	// attributeType="CSS" animates a CSS property named
+	// href, which does not exist: the link target is
+	// never retargeted.
+	typeAttr := "attributetype"
+	if xml {
+		typeAttr = "attributeType"
+	}
+	if rawType, ok := attrValue(attrs, typeAttr, xml); ok {
+		if decoded, ok := decodeAttrValue(rawType, xml); ok &&
+			decoded == "CSS" {
+			return false
+		}
 	}
 	for _, name := range []string{"values", "to", "from", "by"} {
 		raw, ok := attrValue(attrs, name, xml)
@@ -991,14 +1251,13 @@ func parseTag(rest string, xml bool) (name string, attrs []svgAttr,
 			return name, attrs, selfClosing, i + 1, closing, true
 		}
 		if rest[i] == '/' {
-			// Self-closing only when the slash is the
-			// last thing before >.
-			j := i + 1
-			for j < len(rest) && isTagSpace(rest[j]) {
-				j++
-			}
-			if j < len(rest) && rest[j] == '>' {
-				return name, attrs, true, j + 1, closing, true
+			// Self-closing only when the slash is
+			// immediately before >: <svg / > is an open
+			// svg element (the slash is a parse error
+			// the tokenizer recovers from), in HTML and
+			// XML alike (wave 42).
+			if i+1 < len(rest) && rest[i+1] == '>' {
+				return name, attrs, true, i + 2, closing, true
 			}
 			i++
 			continue
@@ -1074,6 +1333,14 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+				r >= 0x202a && r <= 0x202e || r == 0x2028 ||
+				r == 0x2029 || r >= 0x2060 && r <= 0x2064 {
+				return -1
+			}
+			return r
+		}, seg)
 		if seg == "" {
 			continue
 		}

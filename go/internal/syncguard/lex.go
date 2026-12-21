@@ -134,7 +134,7 @@ func extractJS(body string) []string {
 			break
 		}
 		if !isClose && inertContainers[name] {
-			i = skipInertContent(body, lower, i, name)
+			i = skipInertContent(body, lower, i, name, 0)
 		}
 	}
 	if !sawMarkup {
@@ -176,7 +176,10 @@ var inertContainers = map[string]bool{
 // Template nesting is counted; raw-text elements nested
 // in a template are skipped whole so a close tag quoted
 // in their text cannot end the template early.
-func skipInertContent(body, lower string, from int, name string) int {
+func skipInertContent(body, lower string, from int, name string, depth int) int {
+	if depth > 32 {
+		return len(body)
+	}
 	if name != "template" {
 		close := elementClose(lower, from, name)
 		if close < 0 {
@@ -188,7 +191,7 @@ func skipInertContent(body, lower string, from int, name string) int {
 		}
 		return close + gt + 1
 	}
-	depth := 1
+	nest := 1
 	for i := from; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -231,14 +234,14 @@ func skipInertContent(body, lower string, from int, name string) int {
 		i = end + 1
 		switch {
 		case tag == "template" && !closing:
-			depth++
+			nest++
 		case tag == "template" && closing:
-			depth--
-			if depth == 0 {
+			nest--
+			if nest == 0 {
 				return i
 			}
 		case !closing && (inertContainers[tag] || tag == "script"):
-			i = skipInertContent(body, lower, i, tag)
+			i = skipInertContent(body, lower, i, tag, depth+1)
 		}
 	}
 	return len(body)
@@ -380,7 +383,7 @@ func isASCIIAlnum(c byte) bool {
 func lexJS(src string) (string, []string) {
 	var out strings.Builder
 	var literals []string
-	lexInto(src, &out, &literals)
+	lexInto(src, &out, &literals, 0)
 	code := out.String()
 	code = strings.ReplaceAll(code, "?.[", "[")
 	code = optionalCallRe.ReplaceAllString(code, "(")
@@ -394,6 +397,9 @@ func lexJS(src string) (string, []string) {
 				return m
 			}
 			name += literals[n]
+			if len(name) > 64 {
+				return m
+			}
 		}
 		if !identRe.MatchString(name) {
 			return m
@@ -403,7 +409,7 @@ func lexJS(src string) (string, []string) {
 	return code, literals
 }
 
-func lexInto(src string, out *strings.Builder, literals *[]string) {
+func lexInto(src string, out *strings.Builder, literals *[]string, depth int) {
 	prevSignificant := byte(0)
 	prevWord := ""
 	afterDot := false
@@ -458,7 +464,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			emitLiteral(value)
 			i = next
 		case c == '`':
-			i = scanTemplate(src, i, out, literals, emitLiteral)
+			i = scanTemplate(src, i, out, literals, emitLiteral, depth)
 			prevSignificant = '"'
 		case c == '/' && (regexAllowed(prevSignificant) || regexAfterKeyword(prevWord)):
 			i = scanRegex(src, i)
@@ -494,19 +500,32 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				lineStart = false
 			}
 			i += size
+		case c == '\v' || c == '\f':
+			// JS whitespace Go's \s does not fully cover.
+			out.WriteByte(' ')
+			i++
 		default:
 			out.WriteByte(c)
 			if c == '\n' || c == '\r' {
 				lineStart = true
 				prevWord = ""
 			} else if isIdentByte(c) {
-				if !afterDot {
+				if !afterDot && len(prevWord) < 16 {
+					// Cap: only keyword length matters, and
+					// appending to a body-length identifier
+					// is quadratic.
 					prevWord += string(c)
 				}
 				prevSignificant = c
 				lineStart = false
-			} else if !isHTMLSpace(c) && c != '\v' {
+			} else if !isHTMLSpace(c) {
 				prevSignificant = c
+				if (c == '+' || c == '-') && i > 0 && src[i-1] == c &&
+					(i < 2 || src[i-2] != c) {
+					// x++ / y is division; x + /re/ and
+					// x+++ /re/ keep the regex reading.
+					prevSignificant = 'a'
+				}
 				prevWord = ""
 				afterDot = c == '.'
 				lineStart = false
@@ -532,7 +551,7 @@ func regexAfterKeyword(word string) bool {
 	switch word {
 	case "return", "typeof", "case", "delete", "void", "in",
 		"instanceof", "new", "yield", "await", "else", "do",
-		"throw":
+		"throw", "of":
 		return true
 	}
 	return false
@@ -590,7 +609,26 @@ func scanQuoted(src string, i int) (string, int) {
 // becomes one placeholder; interpolated expressions are
 // real code and are lexed in place between placeholders.
 func scanTemplate(src string, i int, out *strings.Builder,
-	literals *[]string, emitLiteral func(string)) int {
+	literals *[]string, emitLiteral func(string), depth int) int {
+	if depth > 32 {
+		// Pathologically nested templates: consume to the
+		// next unescaped backtick without recursing, so
+		// matching-brace scans cannot go quadratic.
+		j := i + 1
+		for j < len(src) {
+			if src[j] == '\\' {
+				j += 2
+				continue
+			}
+			if src[j] == '`' {
+				j++
+				break
+			}
+			j++
+		}
+		emitLiteral("")
+		return j
+	}
 	var value strings.Builder
 	j := i + 1
 	for j < len(src) {
@@ -602,8 +640,8 @@ func scanTemplate(src string, i int, out *strings.Builder,
 		if c == '$' && j+1 < len(src) && src[j+1] == '{' {
 			emitLiteral(value.String())
 			value.Reset()
-			end := matchingBrace(src, j+1)
-			lexInto(src[j+2:end], out, literals)
+			end := matchingBrace(src, j+1, depth)
+			lexInto(src[j+2:end], out, literals, depth+1)
 			out.WriteByte(' ')
 			j = end + 1
 			continue
@@ -623,27 +661,60 @@ func scanTemplate(src string, i int, out *strings.Builder,
 
 // matchingBrace returns the index of the } matching the {
 // at src[open], honouring nested braces and literals.
-func matchingBrace(src string, open int) int {
-	depth := 0
+func matchingBrace(src string, open, depth int) int {
+	nest := 0
 	for i := open; i < len(src); i++ {
 		switch src[i] {
 		case '\'', '"':
 			_, next := scanQuoted(src, i)
 			i = next - 1
 		case '`':
-			var discard strings.Builder
-			var lits []string
-			i = scanTemplate(src, i, &discard, &lits, func(string) {}) - 1
+			i = skipTemplate(src, i, depth+1) - 1
 		case '{':
-			depth++
+			nest++
 		case '}':
-			depth--
-			if depth == 0 {
+			nest--
+			if nest == 0 {
 				return i
 			}
 		}
 	}
 	return len(src)
+}
+
+// skipTemplate returns the index just past the template
+// literal at i without lexing its interpolations.
+// matchingBrace uses it so nested templates are skipped
+// once, not re-lexed at every nesting level (which made
+// deeply nested templates exponential).
+func skipTemplate(src string, i, depth int) int {
+	j := i + 1
+	if depth > 32 {
+		for j < len(src) {
+			if src[j] == '\\' {
+				j += 2
+				continue
+			}
+			if src[j] == '`' {
+				return j + 1
+			}
+			j++
+		}
+		return j
+	}
+	for j < len(src) {
+		switch {
+		case src[j] == '\\':
+			j += 2
+		case src[j] == '`':
+			return j + 1
+		case src[j] == '$' && j+1 < len(src) && src[j+1] == '{':
+			j = matchingBrace(src, j+1, depth) + 1
+		default:
+			j++
+		}
+	}
+	return j
 }
 
 func decodeEscape(src string, i int) (string, int) {
@@ -661,8 +732,16 @@ func decodeEscape(src string, i int) (string, int) {
 		return "\f", i + 2
 	case 'v':
 		return "\v", i + 2
-	case '0':
-		return "\x00", i + 2
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		// Octal escape (sloppy-mode string spelling):
+		// '\163ync' is the sync member name.
+		v := int(c - '0')
+		j := i + 2
+		for j < len(src) && j < i+4 && src[j] >= '0' && src[j] <= '7' {
+			v = v*8 + int(src[j]-'0')
+			j++
+		}
+		return string(rune(v)), j
 	case '\n':
 		return "", i + 2
 	case '\r':

@@ -69,8 +69,11 @@ func TestWave34BaseHrefRelation(t *testing.T) {
 func TestWave34SpecialSchemeSlashes(t *testing.T) {
 	for _, href := range []string{
 		"///evil.example.test/x",
-		"https:evil.example.test/x",
-		"https:/evil.example.test/x",
+		// Differing scheme: bare spellings name the
+		// authority. Same-scheme bare spellings are
+		// relative paths (wave 40).
+		"http:evil.example.test/x",
+		"http:/evil.example.test/x",
 		"https:///evil.example.test/x",
 		`/\/evil.example.test/x`,
 	} {

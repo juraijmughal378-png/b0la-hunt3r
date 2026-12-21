@@ -118,8 +118,10 @@ func TestWave37EmptyMalformedHugeServedCSS(t *testing.T) {
 		t.Fatalf("huge inert strings: %+v", got)
 	}
 	// Served CSS: string content inert, real import loud.
+	// Wave 42: the import must come first; after a style
+	// rule it is a dropped late import.
 	got := Analyze([]models.Exchange{page("https://app.example.test/x.css",
-		`a{content:"expression(x)"} @import "http://cdn.example.test/y.css";`)})
+		`@import "http://cdn.example.test/y.css"; a{content:"expression(x)"}`)})
 	if len(got) != 1 || got[0].Verdict != VerdictHTTPImport {
 		t.Fatalf("served css: %+v", got)
 	}

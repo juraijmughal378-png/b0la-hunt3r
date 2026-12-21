@@ -76,14 +76,17 @@ func TestWave61InertContextsQuiet(t *testing.T) {
 	if len(entries) != 1 || entries[0].Verdict != VerdictCleanSVG {
 		t.Fatalf("after template entries = %+v, want one clean", entries)
 	}
-	// Template content inside an SVG / foreignObject is
-	// inert too, while the surrounding shapes count.
+	// Template content inside a foreignObject (HTML
+	// content) is inert, while the surrounding shapes
+	// count. A template in pure SVG content is an
+	// ordinary foreign element with live children
+	// (wave 42 supersedes the original template-in-svg
+	// pin here).
 	entries = wave61Entries("https://app.example.test/page", "",
 		`<svg><template><circle onload="x()"/></template>`+
 			`<circle onclick="y()"/></svg>`)
-	if e := verdicts(entries)[VerdictEventHandler]; e.Hits != 1 ||
-		e.Shapes[0] != "inline:event-handler:onclick" {
-		t.Fatalf("template-in-svg entries = %+v", entries)
+	if e := verdicts(entries)[VerdictEventHandler]; e.Hits != 2 {
+		t.Fatalf("template-in-svg entries = %+v, want 2 handler hits", entries)
 	}
 	entries = wave61Entries("https://app.example.test/page", "",
 		`<svg><foreignObject><template>`+loud+

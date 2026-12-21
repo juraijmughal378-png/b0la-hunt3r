@@ -70,13 +70,18 @@
 package upload
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -101,7 +106,7 @@ var (
 	// multipartFilenameRe matches a filename= marker with a
 	// double-quoted, single-quoted or bare value, including
 	// the RFC 5987 filename*= spelling.
-	multipartFilenameRe = regexp.MustCompile(`(?i)filename\*?\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s\r\n]+))`)
+	multipartFilenameRe = regexp.MustCompile(`(?i)filename(?:\*(\d+)\*?|\*)?\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s\r\n&]+))`)
 )
 
 // executableExtensions are the extensions whose acceptance
@@ -119,6 +124,14 @@ var executableExtensions = map[string]bool{
 	// Server config/credential files: uploading one into a
 	// web root reconfigures the server or exposes hashes.
 	"htaccess": true, "htpasswd": true,
+	// .env / web.config class (wave 6): secrets and IIS
+	// configuration riding an upload into a served tree.
+	"env": true, "config": true,
+	// Deployable archives and further server-handler
+	// spellings (wave 32).
+	"war": true, "jar": true, "ear": true, "jhtml": true,
+	"shtm": true, "asa": true, "cer": true, "cfml": true,
+	"pht": true, "fcgi": true,
 }
 
 // knownBenignExtensions are final extensions a server
@@ -140,6 +153,13 @@ var knownBenignExtensions = map[string]bool{
 	"pptx": true, "csv": true, "json": true, "xml": true,
 	"log": true, "bin": true, "dat": true, "bak": true,
 	"tmp": true,
+	// Further handler-known types: shell.php.js is routed
+	// to the JS handler, not the PHP one (wave 32).
+	"js": true, "css": true, "map": true, "avif": true,
+	"heic": true, "heif": true, "mkv": true, "flac": true,
+	"opus": true, "woff": true, "woff2": true, "ttf": true,
+	"otf": true, "eot": true, "wasm": true, "mpg": true,
+	"mpeg": true, "epub": true, "ics": true, "vcf": true,
 }
 
 // uploadSegments are the path-segment tokens that suggest
@@ -150,6 +170,10 @@ var knownBenignExtensions = map[string]bool{
 // /uploads do match.
 var uploadSegments = map[string]bool{
 	"upload": true, "uploads": true,
+	// Lowercase compounds tokenisation cannot split
+	// (wave 6): /fileupload, /uploadfile, /uploader.
+	"fileupload": true, "uploadfile": true,
+	"uploader": true, "uploaders": true,
 	"import": true, "imports": true,
 	"avatar": true, "avatars": true,
 	"attachment": true, "attachments": true,
@@ -164,9 +188,16 @@ var jsonFilenameFields = map[string]bool{
 	"filename": true, "avatar": true, "document": true,
 	"file": true, "attachment": true, "image": true,
 	"photo": true, "upload": true, "name": true,
+	// Framework spellings (wave 32): multer's
+	// originalname, originalFilename, filepath.
+	"originalname": true, "originalfilename": true,
+	"uploadfilename": true, "filepath": true,
 }
 
 func normaliseField(name string) string {
+	// PHP array spelling filename[]=… is the same field
+	// (wave 6).
+	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
 	lowered := strings.ToLower(name)
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
@@ -190,34 +221,39 @@ type Entry struct {
 
 // Detail explains the entry in one sentence. It is
 // value-free: the extension and identity labels only, never
-// a filename.
+// a filename. Hand-built entries are scrubbed the same way
+// Analyze scrubs recorded ones (wave 6): a secret-shaped
+// method, endpoint, extension or identity never prints
+// verbatim.
 func (e Entry) Detail() string {
+	method, endpoint := displayMethod(e.Method), displayEndpoint(e.Endpoint)
+	identities := strings.Join(displayIdentities(e.Identities), ", ")
 	ext := "no recorded extension"
 	if e.Extension != "" {
-		ext = "." + e.Extension
+		ext = "." + displayExtension(e.Extension)
 	}
 	switch e.Verdict {
 	case VerdictExecutableUploadServed:
 		return fmt.Sprintf("%s %s: executable-extension upload (%s) answered 2xx (%d hit(s), identities %s) — signal only: a 2xx does not prove the file was stored under that name, is retrievable or executes, so confirm live; fix if confirmed: allowlist extensions and content types, store outside the web root under a server-generated name, and disable script execution in the upload location",
-			e.Method, e.Endpoint, ext, e.Hits, strings.Join(e.Identities, ", "))
+			method, endpoint, ext, e.Hits, identities)
 	case VerdictSVGUploadServed:
 		return fmt.Sprintf("%s %s: .svg upload answered 2xx (%d hit(s), identities %s) — signal only: confirm whether it is served inline from the application origin, where script inside an SVG is stored XSS; fix if confirmed: sanitise SVGs, or serve them as attachments / with a sandboxing Content-Security-Policy from a separate origin",
-			e.Method, e.Endpoint, e.Hits, strings.Join(e.Identities, ", "))
+			method, endpoint, e.Hits, identities)
 	case VerdictTraversalFilenameServed:
 		return fmt.Sprintf("%s %s: upload whose filename contained a traversal or absolute path (%s) answered 2xx (%d hit(s), identities %s) — signal only: the server may have stripped the path, so confirm the stored location live; fix if confirmed: reduce every filename to its basename, allowlist the extension, and store under a server-generated name inside the upload directory",
-			e.Method, e.Endpoint, ext, e.Hits, strings.Join(e.Identities, ", "))
+			method, endpoint, ext, e.Hits, identities)
 	case VerdictUploadServed:
 		return fmt.Sprintf("%s %s: upload (%s) answered 2xx (%d hit(s), identities %s) — inventoried for coverage; check the extension/content-type allowlist and where the file is stored and served from",
-			e.Method, e.Endpoint, ext, e.Hits, strings.Join(e.Identities, ", "))
+			method, endpoint, ext, e.Hits, identities)
 	case VerdictUploadRefused:
 		return fmt.Sprintf("%s %s: every recorded upload attempt (%s) was refused (%s) — consistent with validation being present",
-			e.Method, e.Endpoint, ext, joinStatuses(e.Statuses))
+			method, endpoint, ext, joinStatuses(e.Statuses))
 	case VerdictUploadInconclusive:
 		return fmt.Sprintf("%s %s: no 2xx serve and not only 4xx refusals for this upload (%s, statuses %s) — cannot be judged from the recording alone",
-			e.Method, e.Endpoint, ext, joinStatuses(e.Statuses))
+			method, endpoint, ext, joinStatuses(e.Statuses))
 	default:
 		return fmt.Sprintf("%s %s: upload shape (%s, statuses %s) could not be judged from the recording",
-			e.Method, e.Endpoint, ext, joinStatuses(e.Statuses))
+			method, endpoint, ext, joinStatuses(e.Statuses))
 	}
 }
 
@@ -400,6 +436,9 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 	for _, name := range jsonFilenames(ex.RequestBody) {
 		addName(name)
 	}
+	for _, name := range formFilenames(ex.RequestBody) {
+		addName(name)
+	}
 	// A filename carried in the query string
 	// (POST /upload?filename=shell.php) is the same shape.
 	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
@@ -445,6 +484,10 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 // shape; they are never stored on an entry.
 func multipartFilenames(body string) []string {
 	var names []string
+	// RFC 2231 continuations (filename*0="shell.";
+	// filename*1="php") are one filename split across
+	// parameters; joined in index order (wave 32).
+	parts := map[int]string{}
 	for _, loc := range multipartFilenameRe.FindAllStringSubmatchIndex(body, -1) {
 		// A field whose name merely ends in "filename"
 		// (xfilename=, data-filename=) is not a multipart
@@ -457,24 +500,74 @@ func multipartFilenames(body string) []string {
 				continue
 			}
 		}
-		match := make([]string, 4)
-		for i := 0; i < 4; i++ {
+		match := make([]string, 5)
+		for i := 0; i < 5; i++ {
 			if loc[2*i] >= 0 {
 				match[i] = body[loc[2*i]:loc[2*i+1]]
 			}
 		}
-		name := match[1]
-		if name == "" {
-			name = match[2]
-		}
+		name := match[2]
 		if name == "" {
 			name = match[3]
+		}
+		if name == "" {
+			name = match[4]
 		}
 		if idx := strings.Index(name, "''"); idx >= 0 {
 			name = name[idx+2:]
 		}
+		if match[1] != "" {
+			if n, err := strconv.Atoi(match[1]); err == nil {
+				parts[n] = name
+				continue
+			}
+		}
 		if strings.TrimSpace(name) != "" {
 			names = append(names, name)
+		}
+	}
+	if len(parts) > 0 {
+		indexes := make([]int, 0, len(parts))
+		for n := range parts {
+			indexes = append(indexes, n)
+		}
+		sort.Ints(indexes)
+		var joined strings.Builder
+		for _, n := range indexes {
+			joined.WriteString(parts[n])
+		}
+		if strings.TrimSpace(joined.String()) != "" {
+			names = append(names, joined.String())
+		}
+	}
+	return names
+}
+
+// formFilenames extracts filename-shaped fields from a
+// urlencoded request body (filename=shell.php&…), the
+// non-multipart form spelling of the same shape
+// (wave 32). Multipart and JSON bodies are left to their
+// own extractors.
+func formFilenames(body string) []string {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || strings.HasPrefix(trimmed, "{") ||
+		strings.HasPrefix(trimmed, "[") ||
+		strings.Contains(strings.ToLower(trimmed), "content-disposition") {
+		return nil
+	}
+	values, err := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&"))
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for key, list := range values {
+		if !jsonFilenameFields[normaliseField(key)] {
+			continue
+		}
+		for _, value := range list {
+			if extensionOf(value) != "" || isTraversalFilename(value) {
+				names = append(names, value)
+			}
 		}
 	}
 	return names
@@ -486,7 +579,8 @@ func multipartFilenames(body string) []string {
 // an upload — or when it is traversal-shaped, so a
 // "../../etc/passwd" filename is not lost for lacking one.
 func jsonFilenames(body string) []string {
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimPrefix(strings.TrimSpace(body), "\ufeff")
+	trimmed = strings.TrimSpace(trimmed)
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return nil
 	}
@@ -536,7 +630,7 @@ func hasExecutableComponent(name string) bool {
 	if idx := strings.IndexByte(base, 0); idx >= 0 {
 		base = base[:idx]
 	}
-	base = strings.TrimRight(base, `/\. `)
+	base = strings.TrimRight(base, `/\. :`)
 	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
 		base = base[idx+1:]
 	}
@@ -593,7 +687,14 @@ func extensionOf(name string) string {
 			name = base
 		}
 	}
-	name = strings.TrimRight(name, ". ")
+	// NTFS named stream (shell.php:evil) names the
+	// shell.php file; a colon before any dot is a drive
+	// spelling (C:evil.png), not a stream (wave 32).
+	if idx := strings.Index(name, ":"); idx > 0 &&
+		strings.Contains(name[:idx], ".") {
+		name = name[:idx]
+	}
+	name = strings.TrimRight(name, ". :")
 	dot := strings.LastIndex(name, ".")
 	if dot < 0 || dot == len(name)-1 {
 		return ""
@@ -626,6 +727,17 @@ func isTraversalFilename(name string) bool {
 	decoded := strings.TrimSpace(decodeRepeatedly(name))
 	decoded = strings.ReplaceAll(decoded, "\xc0\xaf", "/")
 	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", `\`)
+	// Further overlong UTF-8 spellings (wave 32):
+	// %c1%9c is a backslash and %c0%ae a dot to a
+	// decoder that does not reject overlong forms.
+	decoded = strings.ReplaceAll(decoded, "\xc1\x9c", `\`)
+	decoded = strings.ReplaceAll(decoded, "\xc0\xae", ".")
+	// Fullwidth and unicode slash spellings some servers
+	// normalise to separators (wave 6).
+	decoded = strings.NewReplacer(
+		"\uff0f", "/", "\u2215", "/", "\u29f8", "/",
+		"\uff3c", `\`, "\u29f5", `\`,
+	).Replace(decoded)
 	if strings.Contains(decoded, "../") || strings.Contains(decoded, `..\`) ||
 		strings.Contains(decoded, "..;/") || strings.Contains(decoded, `..;\`) ||
 		strings.HasSuffix(decoded, "/..") || strings.HasSuffix(decoded, `\..`) ||
@@ -646,6 +758,7 @@ func isTraversalFilename(name string) bool {
 // last good form is used.
 func decodeRepeatedly(value string) string {
 	for i := 0; i < 3; i++ {
+		value = decodePercentU(value)
 		decoded, err := url.PathUnescape(value)
 		if err != nil || decoded == value {
 			break
@@ -653,6 +766,29 @@ func decodeRepeatedly(value string) string {
 		value = decoded
 	}
 	return value
+}
+
+// decodePercentU decodes the IIS %uXXXX spelling
+// (%u002e%u002e%u002f is ../ to an IIS server, wave 6).
+// Malformed sequences are left untouched.
+func decodePercentU(value string) string {
+	if !strings.Contains(value, "%u") && !strings.Contains(value, "%U") {
+		return value
+	}
+	var b strings.Builder
+	for i := 0; i < len(value); {
+		if value[i] == '%' && i+5 < len(value) &&
+			(value[i+1] == 'u' || value[i+1] == 'U') {
+			if n, err := strconv.ParseInt(value[i+2:i+6], 16, 32); err == nil {
+				b.WriteRune(rune(n))
+				i += 6
+				continue
+			}
+		}
+		b.WriteByte(value[i])
+		i++
+	}
+	return b.String()
 }
 
 // pathSuggestsUpload reports whether any path segment has
@@ -750,27 +886,248 @@ func endpointTemplate(parsed *url.URL) string {
 		normaliseHost(parsed.Scheme, parsed.Host) + "/" + strings.Join(segments, "/")
 }
 
-// normaliseHost lowercases the host, drops a trailing dot
-// and drops the port only when it is the scheme's default:
-// https://host:80 is a distinct origin from https://host
-// (wave 41).
+// normaliseHost lowercases the host, drops trailing dots,
+// folds a token/secret-shaped label (a credential riding
+// in a subdomain) to "{redacted}", numeric-normalises a
+// leading-zero port and drops the port only when it is
+// the scheme's default: https://host:80 is a distinct
+// origin from https://host (wave 41; label/port wave 6).
 func normaliseHost(scheme, host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		port := host[i+1:]
-		if (strings.EqualFold(scheme, "http") && port == "80") ||
-			(strings.EqualFold(scheme, "https") && port == "443") {
-			host = host[:i]
+	host = strings.ToLower(strings.TrimSpace(stripControl(host)))
+	port := ""
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		host, port = h, p
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	host = strings.TrimRight(host, ".")
+	if ip := parseLooseIPv4(host); ip != nil {
+		host = ip.String()
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else if ip4 := ip.To4(); ip4 != nil {
+			host = ip4.String()
+		} else {
+			host = "[" + ip.String() + "]"
+		}
+	} else {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			judged := label
+			if decoded, err := url.PathUnescape(label); err == nil {
+				judged = decoded
+			}
+			if label != "{redacted}" &&
+				(containsSecretShape(judged) || models.IsTokenPathSegment(judged) ||
+					(len(judged) >= 16 && models.FoldPathSegment(judged) != judged)) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	if port != "" {
+		if !isAllDigits(port) {
+			port = "{redacted}"
+		} else {
+			port = strings.TrimLeft(port, "0")
+			if port == "" {
+				port = "0"
+			}
+			if (strings.EqualFold(scheme, "http") && port == "80") ||
+				(strings.EqualFold(scheme, "https") && port == "443") {
+				port = ""
+			}
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (signedurl house rule,
+// wave 6).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) && isAlnumByte(rest[run]) {
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\|,;@`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func redactedWithHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return "{redacted}~" + hex.EncodeToString(sum[:4])
+}
+
+// displayMethod scrubs a method for Detail: letters,
+// digits and hyphen only, credential-shaped or over-long
+// methods redact whole.
+func displayMethod(raw string) string {
+	if raw == "{redacted}" {
+		return raw
+	}
+	if containsSecretShape(raw) {
+		return "{redacted}"
+	}
+	fields := strings.Fields(foldFullwidth(stripControl(raw)))
+	if len(fields) == 0 {
+		return ""
+	}
+	method := strings.Map(func(r rune) rune {
+		r = unicode.ToUpper(r)
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return -1
+	}, fields[0])
+	if len(method) > 16 {
+		return "{redacted}"
+	}
+	return method
+}
+
+// displayExtension scrubs an extension for Detail: the
+// shape extensionOf produces (short alphanumeric) only.
+func displayExtension(ext string) string {
+	ext = strings.ToLower(strings.TrimSpace(stripControl(ext)))
+	if ext == "" || len(ext) > 10 || containsSecretShape(ext) {
+		return "{redacted}"
+	}
+	for _, r := range ext {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return "{redacted}"
+		}
+	}
+	return ext
+}
+
+// displayEndpoint scrubs an endpoint for Detail: scheme
+// validated, userinfo/query/fragment stripped, host
+// labels and path segments folded as Analyze folds them.
+func displayEndpoint(endpoint string) string {
+	endpoint = strings.TrimSpace(stripControl(endpoint))
+	if endpoint == "{redacted}" {
+		return endpoint
+	}
+	scheme, rest, found := strings.Cut(endpoint, "://")
+	if !found {
+		if containsSecretShape(endpoint) {
+			return "{redacted}"
+		}
+		return endpoint
+	}
+	scheme = strings.ToLower(scheme)
+	if scheme == "" || containsSecretShape(scheme) {
+		return "{redacted}"
+	}
+	for i, r := range scheme {
+		ok := (r >= 'a' && r <= 'z') || (i > 0 && ((r >= '0' && r <= '9') || r == '+' || r == '-' || r == '.'))
+		if !ok {
+			return "{redacted}"
+		}
+	}
+	host, path, _ := strings.Cut(rest, "/")
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
+	out := scheme + "://" + normaliseHost(scheme, host)
+	if path != "" {
+		if i := strings.IndexAny(path, "?#"); i >= 0 {
+			path = path[:i]
+		}
+		segments := []string{}
+		for _, seg := range strings.Split(path, "/") {
+			if seg == "" {
+				continue
+			}
+			seg = strings.ToLower(seg)
+			if seg == "{id}" || seg == "{file}" || seg == "{redacted}" {
+				segments = append(segments, seg)
+			} else if extensionOf(seg) != "" {
+				segments = append(segments, "{file}")
+			} else {
+				segments = append(segments, models.FoldPathSegment(seg))
+			}
+		}
+		if len(segments) > 0 {
+			out += "/" + strings.Join(segments, "/")
+		}
+	}
+	return out
+}
+
+func displayIdentities(identities []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, identity := range identities {
+		cleaned := cleanIdentity(identity)
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+	}
+	return out
 }
 
 // stripControl removes control characters so a smuggled
 // %0a cannot forge report lines via an endpoint segment.
 func stripControl(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) ||
+			(r >= 0xfe00 && r <= 0xfe0f) || r == 0x034f {
 			return -1
 		}
 		return r
@@ -778,10 +1135,23 @@ func stripControl(s string) string {
 }
 
 // cleanIdentity normalises an identity label for grouping
-// and display: padding and control characters never split
-// one identity or forge report lines (wave 41).
+// and display: padding and control/format characters never
+// split one identity or forge report lines (wave 41);
+// secret-shaped or over-long labels display redacted with
+// a hash suffix so distinct labels stay distinct (wave 6).
 func cleanIdentity(label string) string {
-	return strings.TrimSpace(stripControl(label))
+	if strings.HasPrefix(label, "{redacted}") {
+		return label
+	}
+	cleaned := strings.ToLower(strings.Join(
+		strings.Fields(foldFullwidth(stripControl(label))), " "))
+	if cleaned == "" {
+		return ""
+	}
+	if containsSecretShape(cleaned) || utf8.RuneCountInString(cleaned) > 64 {
+		return redactedWithHash(cleaned)
+	}
+	return cleaned
 }
 
 func shortIDSegment(seg string) bool {
@@ -801,6 +1171,73 @@ func shortIDSegment(seg string) bool {
 		return true
 	}
 	return hasLetter && len(seg) >= 5 && extensionOf(seg) == ""
+}
+
+// foldFullwidth folds fullwidth spellings to ASCII so
+// identity/method variants group together (wave 32).
+func foldFullwidth(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		if r == '\u3000' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// parseLooseIPv4 reads inet_aton spellings browsers and
+// servers accept (2130706433, 0177.0.0.1, 0x7f.1,
+// 127.1) so they group with the canonical address
+// (wave 32). A single small decimal label stays a
+// hostname.
+func parseLooseIPv4(host string) net.IP {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil
+	}
+	values := make([]uint64, len(parts))
+	loose := len(parts) > 1
+	for i, part := range parts {
+		if part == "" || strings.Contains(part, "_") {
+			return nil
+		}
+		v, err := strconv.ParseUint(part, 0, 64)
+		if err != nil {
+			// ParseUint base 0 rejects leading-zero
+			// decimals containing 8/9; inet_aton
+			// reads those as octal up to the bad
+			// digit, which no canonical form needs.
+			return nil
+		}
+		values[i] = v
+		if strings.HasPrefix(strings.ToLower(part), "0x") ||
+			(len(part) > 1 && part[0] == '0') {
+			loose = true
+		}
+	}
+	if !loose && values[0] <= 255 {
+		return nil
+	}
+	for _, v := range values[:len(values)-1] {
+		if v > 255 {
+			return nil
+		}
+	}
+	last := values[len(values)-1]
+	if last >= uint64(1)<<(8*(5-len(values))) {
+		return nil
+	}
+	ip := make(net.IP, 4)
+	for i, v := range values[:len(values)-1] {
+		ip[i] = byte(v)
+	}
+	for i := 3; i >= len(values)-1; i-- {
+		ip[i] = byte(last)
+		last >>= 8
+	}
+	return ip
 }
 
 func sortedKeys(set map[string]bool) []string {

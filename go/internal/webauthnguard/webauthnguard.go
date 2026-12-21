@@ -139,7 +139,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 var (
 	credDirectRe = regexp.MustCompile(
-		navigatorQualifier + `\s*\.\s*credentials\s*\.\s*(create)\s*\(`)
+		navigatorQualifier + `\s*\.\s*credentials\s*\.\s*(create)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 	// credAliasRe tracks `const x = navigator.credentials` (or a
 	// destructured spelling) so a later x.method() still
 	// inventories, while an untracked receiver stays inert.
@@ -148,16 +148,48 @@ var (
 	credDestructureRe = regexp.MustCompile(
 		`\{\s*credentials(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
 	// assignRe matches a plain or compound assignment to a
-	// bare identifier (not ==, =>, <= or >=).
+	// bare identifier, capturing the operator; the caller
+	// rejects == and => (RE2 has no lookahead, and the
+	// operator must not consume the first RHS character —
+	// that once made every alias copy-from read the wrong
+	// identifier, so copies never tracked).
 	assignRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+=|-=|\*=|/=|%=|\*\*=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\+=|-=|\*=|/=|%=|\*\*=|&&=|\|\|=|\?\?=|=)`)
 	aliasUseRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(create)\s*\(`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(create)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+	// Navigator / PublicKeyCredential aliases (wave 42):
+	// const nav = navigator; nav.credentials.create() and
+	// const P = PublicKeyCredential; P.getClientCapabilities()
+	// are the same ceremonies through a tracked binding.
+	// (A destructured create() is not tracked: calling it
+	// unbound throws Illegal invocation, like the bare
+	// reference the direct shape already leaves inert.)
+	navAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\b`)
+	navDestructureRe = regexp.MustCompile(
+		`\{\s*navigator(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
+	navUseRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*credentials\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+	credFromNavRe = regexp.MustCompile(
+		`\{\s*credentials(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b`)
+	pkcAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + globalQualifier + `PublicKeyCredential\b`)
+	pkcDestructureRe = regexp.MustCompile(
+		`\{\s*PublicKeyCredential(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
+	pkcUseRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+	// Rebinding spellings that invalidate a tracked alias
+	// without a plain assignment to the bare name.
+	forRebindRe       = regexp.MustCompile(`\bfor\s*\(\s*(?:await\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:of|in)\b`)
+	destructureRebind = regexp.MustCompile(`\(\s*\{([^{}]*)\}\s*=`)
+	arrayRebindRe     = regexp.MustCompile(`\[([^\[\]]*)\]\s*=`)
+	incDecRe          = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--)|(?:\+\+|--)\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	identOnlyRe       = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 var (
 	pkcStaticRe = regexp.MustCompile(
-		globalQualifier + `PublicKeyCredential\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)\s*\(`)
+		globalQualifier + `PublicKeyCredential\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 	pkcFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:window|globalThis|self)\b`)
 	pkcTypeofRe = regexp.MustCompile(
@@ -167,6 +199,13 @@ var (
 	pkcQualifiedRe = regexp.MustCompile(
 		`(?:window|globalThis|self)\s*\.\s*PublicKeyCredential`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+)
+
+// Tracked-alias categories: which object a binding holds.
+const (
+	catCred = iota // navigator.credentials
+	catNav         // navigator
+	catPKC         // PublicKeyCredential
 )
 
 // scan inventories one body: executable snippets only,
@@ -221,8 +260,17 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		type aliasEvent struct {
 			pos  int
 			name string
-			kind int // 0 define, 1 invalidate, 2 use, 3 copy-from
-			from string
+			kind int    // 0 define, 1 invalidate, 2 use, 3 assign
+			cat  int    // category defined/used (kind 0/2)
+			from string // copy/conditional source, else ""
+			// fromCat is the category from must hold for a
+			// conditional define, or -1 for unconditional;
+			// for kind 3, fromCredOf names an RHS of the
+			// form fromCredOf.credentials instead.
+			fromCat    int
+			fromCredOf string
+			method     string // PKC static for kind 2 catPKC
+			op         string // assignment operator for kind 3
 		}
 		var events []aliasEvent
 		defPositions := map[int]bool{}
@@ -239,7 +287,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				!strings.Contains(code[m[0]:m[1]], "self") {
 				continue
 			}
-			events = append(events, aliasEvent{m[0], code[m[2]:m[3]], 0, ""})
+			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 0, cat: catCred, fromCat: -1})
 			defPositions[m[0]] = true
 		}
 		for _, m := range credDestructureRe.FindAllStringSubmatchIndex(code, -1) {
@@ -263,12 +311,84 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if m[2] >= 0 {
 				alias = code[m[2]:m[3]]
 			}
-			events = append(events, aliasEvent{m[0], alias, 0, ""})
+			events = append(events, aliasEvent{pos: m[0], name: alias, kind: 0, cat: catCred, fromCat: -1})
+			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+		}
+		qualifiedNav := regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*navigator\b`)
+		for _, m := range navAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue // credentials/member alias, judged elsewhere
+			}
+			if navShadowed && !qualifiedNav.MatchString(code[m[0]:m[1]]) {
+				continue
+			}
+			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 0, cat: catNav, fromCat: -1})
+			defPositions[m[0]] = true
+		}
+		qualifiedPKC := regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*PublicKeyCredential\b`)
+		for _, m := range pkcAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			if pkcShadowed && !qualifiedPKC.MatchString(code[m[0]:m[1]]) {
+				continue
+			}
+			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 0, cat: catPKC, fromCat: -1})
+			defPositions[m[0]] = true
+		}
+		for _, m := range navDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			alias := "navigator"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			events = append(events, aliasEvent{pos: m[0], name: alias, kind: 0, cat: catNav, fromCat: -1})
+			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+		}
+		for _, m := range pkcDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			alias := "PublicKeyCredential"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			events = append(events, aliasEvent{pos: m[0], name: alias, kind: 0, cat: catPKC, fromCat: -1})
+			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+		}
+		// const {credentials: c} = nav, where nav is a
+		// tracked navigator alias: conditional define.
+		for _, m := range credFromNavRe.FindAllStringSubmatchIndex(code, -1) {
+			source := code[m[4]:m[5]]
+			if source == "navigator" || source == "window" ||
+				source == "globalThis" || source == "self" ||
+				!boundaryBefore(code, m[0]) {
+				continue
+			}
+			alias := "credentials"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			events = append(events, aliasEvent{pos: m[0], name: alias,
+				kind: 0, cat: catCred, from: source, fromCat: catNav})
 			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
 		}
 		for _, m := range assignRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) || defPositions[m[0]] {
 				continue
+			}
+			op := code[m[4]:m[5]]
+			if op == "=" && m[1] < len(code) &&
+				(code[m[1]] == '=' || code[m[1]] == '>') {
+				continue // == comparison or => arrow
 			}
 			inDestructure := false
 			for _, span := range destructureSpans {
@@ -279,21 +399,114 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if inDestructure {
 				continue
 			}
-			// A definition event at the same position wins;
-			// a copy from a tracked alias is a definition,
-			// anything else invalidates.
-			rhs := strings.TrimSpace(code[m[1]:])
-			from := ""
-			if fields := strings.FieldsFunc(rhs, func(r rune) bool {
-				return !isIdentByte(byte(r)) && r < 0x80
-			}); len(fields) > 0 {
-				from = fields[0]
+			// Only an exact copy (RHS is one bare or
+			// parenthesised identifier, then a terminator)
+			// carries the binding: d = c.create, d = c || x
+			// and d = other.create are not the credentials
+			// object, however they start.
+			from, fromCredOf := "", ""
+			if op == "=" {
+				rhs := strings.TrimSpace(code[m[1]:])
+				rhs = strings.TrimPrefix(rhs, "(")
+				end := 0
+				for end < len(rhs) && isIdentByte(rhs[end]) {
+					end++
+				}
+				if end > 0 {
+					rest := strings.TrimSpace(rhs[end:])
+					// c = nav.credentials: credentials of a
+					// (possibly tracked) navigator alias.
+					if strings.HasPrefix(rest, ".") {
+						member := strings.TrimSpace(rest[1:])
+						mend := 0
+						for mend < len(member) && isIdentByte(member[mend]) {
+							mend++
+						}
+						tail := strings.TrimSpace(member[mend:])
+						tail = strings.TrimPrefix(tail, ")")
+						tail = strings.TrimSpace(tail)
+						if member[:mend] == "credentials" &&
+							(tail == "" || strings.ContainsRune(";,})]", rune(tail[0]))) {
+							fromCredOf = rhs[:end]
+						}
+					}
+					rest = strings.TrimPrefix(rest, ")")
+					rest = strings.TrimSpace(rest)
+					if rest == "" || strings.ContainsRune(";,})]", rune(rest[0])) {
+						from = rhs[:end]
+					}
+				}
 			}
-			events = append(events, aliasEvent{m[0], code[m[2]:m[3]], 3, from})
+			events = append(events, aliasEvent{pos: m[0],
+				name: code[m[2]:m[3]], kind: 3, from: from,
+				fromCredOf: fromCredOf, op: op})
+		}
+		// Rebindings without a bare assignment invalidate:
+		// for (c of/in ...), ({c} = ...), [c] = ... at a
+		// statement start, and c++/--c (the binding becomes
+		// a number).
+		invalidate := func(pos int, name string) {
+			if identOnlyRe.MatchString(name) {
+				events = append(events, aliasEvent{pos: pos, name: name, kind: 1})
+			}
+		}
+		for _, m := range forRebindRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				invalidate(m[0], code[m[2]:m[3]])
+			}
+		}
+		for _, m := range destructureRebind.FindAllStringSubmatchIndex(code, -1) {
+			for _, part := range strings.Split(code[m[2]:m[3]], ",") {
+				if i := strings.LastIndex(part, ":"); i >= 0 {
+					part = part[i+1:]
+				}
+				part = strings.TrimSpace(strings.SplitN(part, "=", 2)[0])
+				invalidate(m[0], strings.TrimPrefix(part, "..."))
+			}
+		}
+		for _, m := range arrayRebindRe.FindAllStringSubmatchIndex(code, -1) {
+			// A member assignment arr[c] = x rebinds
+			// nothing; only a statement-start [c] = ...
+			// destructures. The byte before, ignoring
+			// space, must start a statement.
+			before := strings.TrimSpace(code[:m[0]])
+			if before != "" && !strings.ContainsRune(";{}(", rune(before[len(before)-1])) {
+				continue
+			}
+			if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
+				continue
+			}
+			for _, part := range strings.Split(code[m[2]:m[3]], ",") {
+				part = strings.TrimSpace(strings.SplitN(part, "=", 2)[0])
+				invalidate(m[0], strings.TrimPrefix(part, "..."))
+			}
+		}
+		for _, m := range incDecRe.FindAllStringSubmatchIndex(code, -1) {
+			if m[2] >= 0 && boundaryBefore(code, m[0]) {
+				invalidate(m[0], code[m[2]:m[3]])
+			} else if m[4] >= 0 && boundaryBefore(code, m[0]) {
+				invalidate(m[0], code[m[4]:m[5]])
+			}
 		}
 		for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
-				events = append(events, aliasEvent{m[0], code[m[2]:m[3]], 2, ""})
+				events = append(events, aliasEvent{pos: m[0],
+					name: code[m[2]:m[3]], kind: 2, cat: catCred})
+			}
+		}
+		for _, m := range navUseRe.FindAllStringSubmatchIndex(code, -1) {
+			if name := code[m[2]:m[3]]; name != "navigator" &&
+				boundaryBefore(code, m[0]) {
+				events = append(events, aliasEvent{pos: m[0],
+					name: name, kind: 2, cat: catNav})
+			}
+		}
+		for _, m := range pkcUseRe.FindAllStringSubmatchIndex(code, -1) {
+			if name := code[m[2]:m[3]]; name != "PublicKeyCredential" &&
+				boundaryBefore(code, m[0]) {
+				events = append(events, aliasEvent{pos: m[0],
+					name: name, kind: 2, cat: catPKC,
+					method: code[m[4]:m[5]]})
 			}
 		}
 		sort.SliceStable(events, func(i, j int) bool {
@@ -302,30 +515,49 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 			return events[i].kind < events[j].kind
 		})
-		tracked := map[string]bool{}
+		tracked := map[string][3]bool{}
 		for _, ev := range events {
 			switch ev.kind {
 			case 0:
-				tracked[ev.name] = true
+				cats := tracked[ev.name]
+				cats[ev.cat] = ev.fromCat < 0 ||
+					tracked[ev.from][ev.fromCat]
+				tracked[ev.name] = cats
+			case 1:
+				tracked[ev.name] = [3]bool{}
 			case 3:
-				// The assignment that defines a tracked
-				// alias was already recorded as kind 0 at
-				// this position; only later assignments
-				// reach here as copies/invalidations.
-				if tracked[ev.name] && ev.from == ev.name {
-					// self-assignment keeps the binding
-				} else if tracked[ev.from] && ev.from != ev.name {
-					tracked[ev.name] = true
-				} else if !tracked[ev.name] {
-					// not tracked: nothing to invalidate,
-					// unless this is the defining copy
-					// handled above
-				} else {
-					tracked[ev.name] = false
+				switch {
+				case ev.op == "&&=" || ev.op == "||=" || ev.op == "??=":
+					// Logical assignment keeps a truthy /
+					// non-nullish tracked object; it
+					// never proves an untracked binding.
+				case ev.op != "=":
+					// Arithmetic compound assignment
+					// (c += c included) destroys the
+					// object binding.
+					tracked[ev.name] = [3]bool{}
+				case ev.fromCredOf != "":
+					var cats [3]bool
+					cats[catCred] = tracked[ev.fromCredOf][catNav]
+					tracked[ev.name] = cats
+				case ev.from != "":
+					// Exact copy carries every category
+					// the source held (none if untracked).
+					tracked[ev.name] = tracked[ev.from]
+				default:
+					tracked[ev.name] = [3]bool{}
 				}
 			case 2:
-				if tracked[ev.name] {
-					emitMethod("create")
+				if tracked[ev.name][ev.cat] {
+					if ev.cat == catPKC {
+						if ev.method == "getClientCapabilities" {
+							emit(VerdictGetClientCapabilities, "PublicKeyCredential.getClientCapabilities")
+						} else {
+							emit(VerdictPublicKeyCredential, "PublicKeyCredential")
+						}
+					} else {
+						emitMethod("create")
+					}
 				}
 			}
 		}
@@ -386,12 +618,6 @@ func literalName(literals []string, expr string) string {
 		name += literalValue(literals, p[1])
 	}
 	return name
-}
-
-// assignmentOnly reports whether a handler match ending
-// at i is an assignment, not a comparison or arrow.
-func assignmentOnly(code string, i int) bool {
-	return i >= len(code) || (code[i] != '=' && code[i] != '>')
 }
 
 // navigatorQualifier is navigator, optionally qualified
@@ -471,6 +697,15 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
+// isFormatRune reports invisible format characters
+// (zero-width, BOM, bidi controls, word joiner) that
+// must not split one identity/method or spoof a detail.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200d || r == 0xfeff ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2066 && r <= 0x2069 || r == 0x2060
+}
+
 // normalizeLabel trims an identity label and drops
 // control characters, so padded spellings of one
 // identity aggregate together and a label cannot
@@ -480,7 +715,7 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -495,7 +730,8 @@ func normalizeLabel(label string) string {
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0x00a0 {
+		if r <= 0x20 || r == 0x7f || r == 0x00a0 ||
+			isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -516,13 +752,39 @@ func shadowedGlobal(code, name string) bool {
 	decls := []string{
 		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
 		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		// import {x as X}, import * as X, import d, {x as X}
+		`\bimport\b[^;\n]*\bas\s+` + q + `\b`,
 		`\bcatch\s*\(\s*` + q + `\b`,
+		// catch ({x: navigator}) / catch ([navigator]):
+		// a destructured catch binding shadows too; the
+		// name followed by ":" is a property, not a binding.
+		`\bcatch\s*\(\s*[\{\[][^}\]]*\b` + q + `\s*(?:[,}\]=])`,
 		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
 		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
 		`\b` + q + `\s*=>`,
+		// let/var with no initialiser (the initialised
+		// spelling is judged below, so let X = window.X
+		// stays the global), including a later declarator.
+		`\b(?:let|var)\s+` + q + `\s*(?:;|,|\)|\bin\b|\bof\b|$)`,
+		`\b(?:let|var)\s+[^;=]*,\s*` + q + `\s*(?:;|,|\)|$)`,
+		// for (const X of/in ...), destructured included.
+		`\bfor\s*\(\s*(?:const|let|var)\b[^)]*\b` + q + `\b[^)]*\b(?:of|in)\b`,
 	}
 	for _, pat := range decls {
 		if regexp.MustCompile(pat).MatchString(code) {
+			return true
+		}
+	}
+	// Method parameters: class/object m(X) { ... }. A call
+	// followed by a block is not a method, and control-flow
+	// heads (if (navigator) { ... }) use the global, so
+	// those names never shadow.
+	methodRe := regexp.MustCompile(
+		`(?:^|[{\s,;])(?:async\s+)?\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`)
+	for _, m := range methodRe.FindAllStringSubmatch(code, -1) {
+		switch m[1] {
+		case "if", "while", "for", "switch", "with", "catch", "function":
+		default:
 			return true
 		}
 	}
@@ -628,7 +890,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || isFormatRune(r) {
 				return -1
 			}
 			return r

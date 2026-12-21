@@ -55,6 +55,7 @@ package webhook
 import (
 	"crypto/sha256"
 	"fmt"
+	"html"
 	"net"
 	"net/url"
 	"regexp"
@@ -65,6 +66,11 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // Kinds of webhook shape.
 const (
@@ -90,7 +96,8 @@ const (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	numericRe  = regexp.MustCompile(`^-?\d+$`)
-	xmlFieldRe = regexp.MustCompile(`<([A-Za-z][A-Za-z0-9_.\-]*)(?:\s[^>]*)?>([^<]*)</[A-Za-z][^>]*>`)
+	xmlFieldRe = regexp.MustCompile(`<(?:[A-Za-z][A-Za-z0-9_.\-]*:)?([A-Za-z][A-Za-z0-9_.\-]*)(?:\s[^>]*)?>(?:<!\[CDATA\[)?([^<]*?)(?:\]\]>)?</(?:[A-Za-z][A-Za-z0-9_.\-]*:)?[A-Za-z][^>]*>`)
+	xmlAttrRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9_.\-]*(?::[A-Za-z][A-Za-z0-9_.\-]*)?)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 )
 
 // callbackParams are normalised field names that register
@@ -107,6 +114,11 @@ var callbackParams = map[string]bool{
 	"webhookendpointurl": true, "destinationurl": true,
 	"receiverurl": true, "eventcallbackurl": true,
 	"notifyendpoint": true, "hookendpoint": true,
+	"listenerurl": true, "subscriptionurl": true,
+	"webhookaddress": true, "callbackaddress": true,
+	"deliveryendpoint": true, "eventendpoint": true,
+	"hookaddress": true, "postback": true,
+	"responseurl": true, "replyurl": true, "inboundurl": true,
 }
 
 // signatureParams are normalised field names that look
@@ -121,6 +133,9 @@ var signatureParams = map[string]bool{
 	"signingkey": true, "clientsecret": true,
 	"apisecret": true, "accesstoken": true,
 	"authtoken": true,
+	"sig":       true, "digest": true, "mac": true,
+	"authorization": true, "auth": true, "apikey": true,
+	"xapikey": true, "bearer": true,
 }
 
 // pathWords mark a webhook-shaped path segment.
@@ -247,7 +262,7 @@ func containsSecretShape(s string) bool {
 // zero-width-padded spelling are one identity in any
 // input order (wave 48).
 func canonicalIdentity(identity string) string {
-	id := strings.ToLower(strings.TrimSpace(foldLookalikes(identity)))
+	id := strings.ToLower(strings.Join(strings.Fields(foldControls(foldLookalikes(identity))), " "))
 	if id == "" {
 		return ""
 	}
@@ -287,15 +302,20 @@ func canonicalMethod(method string) string {
 }
 
 func (e Entry) Detail() string {
-	e.Method = foldControls(e.Method)
-	e.Endpoint = foldControls(e.Endpoint)
+	// A hand-built entry gets the same treatment Analyze
+	// gives a recorded one: controls folded and any
+	// secret-shaped token redacted, wherever it sits.
+	e.Method = scrubDetailText(e.Method)
+	e.Endpoint = scrubDetailText(e.Endpoint)
+	identities := make([]string, len(e.Identities))
 	for i := range e.Identities {
-		e.Identities[i] = foldControls(e.Identities[i])
+		identities[i] = scrubDetailText(e.Identities[i])
 	}
+	e.Identities = identities
 	where := fmt.Sprintf("%s %s", e.Method, e.Endpoint)
 	if e.Param != "" {
 		param := foldControls(e.Param)
-		if containsSecretShape(param) {
+		if containsSecretShape(param) || len([]rune(param)) > 64 {
 			param = "{redacted}"
 		}
 		where += fmt.Sprintf(" field %q", param)
@@ -397,7 +417,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Smallest name wins: params arrive in map
 			// order, so first-seen would be nondeterministic
 			// when several signature fields are present.
-			if (isSignatureName(norm) ||
+			if !hardMetaSignatureName(norm) && (isSignatureName(norm) ||
 				(metaSignatureName(norm) && len(strings.TrimSpace(p.value)) >= 16)) &&
 				(p.present || strings.TrimSpace(p.value) != "") {
 				// Only a canonical field name is recorded:
@@ -447,7 +467,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				r.statuses[ex.Status] = true
 				r.hits++
 			}
-		} else if !callbackSeen {
+		} else if !callbackSeen && !isAssetPath(ex.URL) {
+			// A static asset under a hook mount (app.js)
+			// is not webhook surface on a read.
 			record(method, endpoint, KindEndpoint, "", ex.IdentityLabel, ex.Status, categoryNone)
 		}
 	}
@@ -553,8 +575,64 @@ func onlyRefused(statuses []int) bool {
 // isWebhookPath reports whether any path segment is
 // webhook-shaped (webhook, callbacks, hooks, or a
 // segment containing webhook/callback as a word part).
+// cleanRawURL applies browser URL cleanup: tab/LF/CR
+// vanish anywhere, leading C0/space is stripped,
+// backslashes are slashes, and a percent-encoded plain
+// host character decodes (Go's url.Parse rejects such
+// hosts outright, which would drop the exchange).
+func cleanRawURL(raw string) string {
+	raw = wsStripReplacer.Replace(raw)
+	raw = strings.TrimLeftFunc(raw, func(r rune) bool { return r <= 0x20 })
+	raw = foldLookalikes(raw)
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := len(rest)
+	for j := 0; j < len(rest); j++ {
+		if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+			end = j
+			break
+		}
+	}
+	authority := rest[:end]
+	at := strings.LastIndex(authority, "@")
+	hostport := authority[at+1:]
+	var decoded strings.Builder
+	for j := 0; j < len(hostport); j++ {
+		if hostport[j] == '%' && j+2 < len(hostport) {
+			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				decoded.WriteByte(byte(n))
+				j += 2
+				continue
+			}
+		}
+		decoded.WriteByte(hostport[j]) // bytes, not runes: UTF-8 hosts survive
+	}
+	if decoded.String() == hostport {
+		return raw
+	}
+	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
+}
+
+// scrubDetailText folds controls/format characters and
+// redacts secret-shaped whitespace-delimited tokens.
+func scrubDetailText(s string) string {
+	fields := strings.Fields(foldControls(s))
+	for i, field := range fields {
+		if containsSecretShape(field) {
+			fields[i] = "{redacted}"
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
 func isWebhookPath(rawURL string) bool {
-	parsed, err := url.Parse(strings.ReplaceAll(rawURL, "\\", "/"))
+	parsed, err := url.Parse(cleanRawURL(rawURL))
 	if err != nil {
 		return false
 	}
@@ -596,6 +674,33 @@ func isWebhookPath(rawURL string) bool {
 	return false
 }
 
+var assetExtensions = map[string]bool{
+	".js": true, ".mjs": true, ".css": true, ".map": true,
+	".html": true, ".htm": true, ".json": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true,
+	".svg": true, ".ico": true, ".woff": true, ".woff2": true,
+	".ttf": true, ".txt": true,
+}
+
+func isAssetPath(rawURL string) bool {
+	parsed, err := url.Parse(cleanRawURL(rawURL))
+	if err != nil {
+		return false
+	}
+	last := ""
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg != "" {
+			last = strings.ToLower(seg)
+		}
+	}
+	if i := strings.Index(last, ";"); i >= 0 {
+		last = last[:i]
+	}
+	last = strings.TrimSuffix(last, ".")
+	dot := strings.LastIndex(last, ".")
+	return dot >= 0 && assetExtensions[last[dot:]]
+}
+
 type param struct {
 	name, value string
 	present     bool // non-string, non-null JSON value
@@ -607,11 +712,24 @@ type param struct {
 // destination and never recorded.
 func requestParams(ex models.Exchange) []param {
 	var out []param
-	if parsed, err := url.Parse(ex.URL); err == nil {
-		for name, values := range parsed.Query() {
-			for _, v := range values {
-				out = append(out, param{name: name, value: v})
+	if parsed, err := url.Parse(cleanRawURL(ex.URL)); err == nil {
+		// A semicolon separator must not discard the pair
+		// (ParseQuery drops semicolon pairs wholesale).
+		if values, _ := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); values != nil {
+			for name, vs := range values {
+				for _, v := range vs {
+					out = append(out, param{name: name, value: v})
+				}
 			}
+		}
+		// Matrix parameters (;callback_url=…) ride in the
+		// path and are read by some frameworks like query
+		// parameters; the value runs to the next matrix
+		// separator (its own slashes included).
+		for _, m := range matrixParamRe.FindAllStringSubmatch(parsed.EscapedPath(), -1) {
+			name, _ := url.QueryUnescape(m[1])
+			value, _ := url.QueryUnescape(m[2])
+			out = append(out, param{name: name, value: value})
 		}
 	}
 	body := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
@@ -621,15 +739,47 @@ func requestParams(ex models.Exchange) []param {
 	if body[0] == '{' || body[0] == '[' {
 		if parsed, err := jsonx.Parse([]byte(body)); err == nil {
 			collectJSONParams(parsed, 0, &out)
+		} else {
+			// NDJSON / concatenated objects: judge each
+			// line that parses instead of dropping all.
+			for _, line := range strings.Split(body, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				if parsed, err := jsonx.Parse([]byte(line)); err == nil {
+					collectJSONParams(parsed, 0, &out)
+				}
+			}
 		}
 		return out
 	}
 	if body[0] == '<' {
-		// XML webhook shape: <callback_url>…</callback_url>,
-		// <signature>…</signature>. Tag text only.
+		// XML webhook shapes: <callback_url>…</callback_url>
+		// (namespaced and CDATA spellings included) and
+		// attribute carriers <webhook callback_url="…"/>.
 		for _, m := range xmlFieldRe.FindAllStringSubmatch(body, -1) {
-			out = append(out, param{name: m[1], value: strings.TrimSpace(m[2])})
+			value := html.UnescapeString(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[2]), "]]>")))
+			out = append(out, param{name: m[1], value: value})
 		}
+		for _, m := range xmlAttrRe.FindAllStringSubmatch(body, -1) {
+			name := m[1]
+			if i := strings.LastIndex(name, ":"); i >= 0 {
+				name = name[i+1:]
+			}
+			value := m[2]
+			if value == "" {
+				value = m[3]
+			}
+			out = append(out, param{name: name, value: html.UnescapeString(strings.TrimSpace(value))})
+		}
+		return out
+	}
+	if strings.Contains(strings.ToLower(body), "content-disposition:") {
+		// multipart/form-data: each part's field name and
+		// text value. File parts are skipped — an upload's
+		// content is not a field value.
+		out = append(out, multipartParams(body)...)
 		return out
 	}
 	// A malformed pair or a semicolon separator must not
@@ -640,6 +790,46 @@ func requestParams(ex models.Exchange) []param {
 		for _, v := range vs {
 			out = append(out, param{name: name, value: v})
 		}
+	}
+	return out
+}
+
+var matrixParamRe = regexp.MustCompile(`;([A-Za-z0-9_\-\.\[\]%]+)=([^;]*)`)
+
+var multipartNameRe = regexp.MustCompile(`(?i)content-disposition:[^\r\n]*?\bname=(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))`)
+
+func multipartParams(body string) []param {
+	var out []param
+	for _, loc := range multipartNameRe.FindAllStringSubmatchIndex(body, -1) {
+		lineEnd := strings.IndexAny(body[loc[0]:], "\r\n")
+		if lineEnd < 0 {
+			continue
+		}
+		if strings.Contains(strings.ToLower(body[loc[0]:loc[0]+lineEnd]), "filename=") {
+			continue
+		}
+		rest := body[loc[1]:]
+		blank := strings.Index(rest, "\r\n\r\n")
+		skip := 4
+		if blank < 0 {
+			blank, skip = strings.Index(rest, "\n\n"), 2
+		}
+		if blank < 0 {
+			continue
+		}
+		value := rest[blank+skip:]
+		if i := strings.Index(value, "\r\n--"); i >= 0 {
+			value = value[:i]
+		} else if i := strings.Index(value, "\n--"); i >= 0 {
+			value = value[:i]
+		}
+		name := ""
+		for g := 1; g <= 3; g++ {
+			if loc[2*g] >= 0 {
+				name = strings.TrimSpace(body[loc[2*g]:loc[2*g+1]])
+			}
+		}
+		out = append(out, param{name: name, value: strings.TrimSpace(value)})
 	}
 	return out
 }
@@ -680,6 +870,19 @@ func collectJSONParams(value any, depth int, out *[]param) {
 				collectArrayValues(key, c, depth+1, out)
 			case *jsonx.Object:
 				*out = append(*out, param{name: key, present: len(c.Keys) > 0})
+				// {"callback": {"url": "…"}} registers the
+				// same destination as callback_url.
+				if callbackParams[normalise(key)] {
+					for _, inner := range []string{"url", "uri", "endpoint", "address", "href"} {
+						for _, k := range c.Keys {
+							if strings.EqualFold(k, inner) {
+								if str, ok := c.Values[k].(string); ok {
+									*out = append(*out, param{name: key, value: str})
+								}
+							}
+						}
+					}
+				}
 			default:
 				// A non-string signature field still counts
 				// as present (present flag, empty value).
@@ -718,9 +921,10 @@ func collectArrayValues(key string, arr []any, depth int, out *[]param) {
 func classifyDestination(value string) (hostCategory, bool) {
 	// Browser URL cleanup: tab/LF/CR vanish, backslashes are
 	// slashes in special-scheme URLs.
-	trimmed := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(strings.TrimSpace(value))
+	trimmed := wsStripReplacer.Replace(strings.TrimSpace(value))
 	// Browsers strip leading C0 controls before parsing.
 	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
+	trimmed = foldLookalikes(trimmed)
 	if trimmed == "" || strings.Contains(trimmed, " ") {
 		return categoryNone, false
 	}
@@ -855,6 +1059,8 @@ func canonicalHost(host string) string {
 	}
 	host = strings.Map(func(r rune) rune {
 		switch {
+		case isFormatRune(r) || r <= 0x20 || r == 0x7f:
+			return -1 // %09/%00 glued to a host names that host
 		case r >= '\uff01' && r <= '\uff5e':
 			return r - 0xfee0
 		case r == '\u3002' || r == '\uff61':
@@ -872,10 +1078,18 @@ func canonicalHost(host string) string {
 func classifyIP(ip net.IP) hostCategory {
 	for _, metadata := range []string{
 		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254",
+		"168.63.129.16", // Azure host agent / wire server
 	} {
 		if ip.Equal(net.ParseIP(metadata)) {
 			return categoryMetadata
 		}
+	}
+	// Transition/translation spellings embed the real
+	// IPv4 destination: judge the embedded address, so
+	// NAT64/6to4/Teredo/compatible forms of a metadata
+	// address are metadata, not external.
+	if embedded := embeddedTransitionIPv4(ip); embedded != nil {
+		return classifyIP(embedded)
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
@@ -886,11 +1100,63 @@ func classifyIP(ip net.IP) hostCategory {
 		// IETF special-purpose 192.0.0/24 are not public
 		// destinations a callback should reach.
 		if v4[0] == 198 && v4[1]&0xfe == 18 || v4[0] >= 240 ||
-			v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
+			v4[0] == 192 && v4[1] == 0 && v4[2] == 0 ||
+			v4[0] == 192 && v4[1] == 0 && v4[2] == 2 || // TEST-NET-1
+			v4[0] == 198 && v4[1] == 51 && v4[2] == 100 || // TEST-NET-2
+			v4[0] == 203 && v4[1] == 0 && v4[2] == 113 || // TEST-NET-3
+			v4[0] == 192 && v4[1] == 88 && v4[2] == 99 { // 6to4 relay, deprecated
+			return categoryInternal
+		}
+	}
+	if ip16 := ip.To16(); ip16 != nil && ip.To4() == nil {
+		// Documentation 2001:db8::/32, benchmarking
+		// 2001:2::/48 and discard 100::/64 are not public
+		// destinations.
+		if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x0d && ip16[3] == 0xb8 ||
+			ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x02 ||
+			ip16[0] == 0x01 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+				ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 {
 			return categoryInternal
 		}
 	}
 	return categoryExternal
+}
+
+// embeddedTransitionIPv4 extracts the IPv4 destination
+// embedded in NAT64 (64:ff9b::/96 and local-use
+// 64:ff9b:1::/48), 6to4 (2002::/16), Teredo
+// (2001:0000::/32, client address XORed), SIIT
+// (::ffff:0:0/96) and IPv4-compatible (::a.b.c.d)
+// spellings; nil for anything else.
+func embeddedTransitionIPv4(ip net.IP) net.IP {
+	if ip.To4() != nil {
+		return nil
+	}
+	b := ip.To16()
+	if b == nil {
+		return nil
+	}
+	quad := func(a, c, d, e byte) net.IP { return net.IPv4(a, c, d, e) }
+	switch {
+	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+		b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+		b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0:
+		return quad(b[12], b[13], b[14], b[15]) // NAT64 well-known /96
+	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+		b[4] == 0 && b[5] == 0x01:
+		return quad(b[6], b[7], b[9], b[10]) // NAT64 local-use /48 (RFC 6052)
+	case b[0] == 0x20 && b[1] == 0x02:
+		return quad(b[2], b[3], b[4], b[5]) // 6to4
+	case b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0:
+		return quad(b[12]^0xff, b[13]^0xff, b[14]^0xff, b[15]^0xff) // Teredo
+	case b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0 &&
+		b[0]|b[1]|b[2]|b[3]|b[4]|b[5]|b[6]|b[7] == 0:
+		return quad(b[12], b[13], b[14], b[15]) // SIIT
+	case b[0]|b[1]|b[2]|b[3]|b[4]|b[5]|b[6]|b[7]|b[8]|b[9]|b[10]|b[11] == 0 &&
+		!(b[12]|b[13]|b[14] == 0 && b[15] <= 1):
+		return quad(b[12], b[13], b[14], b[15]) // IPv4-compatible
+	}
+	return nil
 }
 
 // ipShaped reports whether every label is decimal or
@@ -1013,14 +1279,35 @@ func metaSignatureName(norm string) bool {
 	return false
 }
 
+// hardMetaSignatureName reports a field that is about a
+// signature/token and can never itself be one, however
+// long its value: signature_type, token_id,
+// hmac_algorithm, signature_status, secret_question…
+func hardMetaSignatureName(norm string) bool {
+	if strings.Contains(norm, "algorithm") || strings.Contains(norm, "status") {
+		return true
+	}
+	for _, suffix := range []string{
+		"type", "version", "encoding", "format", "verified",
+		"isvalid", "signaturevalid", "present", "checked",
+		"result", "question", "hint", "policy", "id",
+	} {
+		if strings.HasSuffix(norm, suffix) && len(norm) > len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isSignatureName(norm string) bool {
+	if hardMetaSignatureName(norm) || metaSignatureName(norm) {
+		return false
+	}
 	if signatureParams[norm] {
 		return true
 	}
-	if metaSignatureName(norm) {
-		return false
-	}
-	if strings.Contains(norm, "signature") || strings.Contains(norm, "hmac") {
+	if strings.Contains(norm, "signature") || strings.Contains(norm, "hmac") ||
+		strings.Contains(norm, "token") {
 		return true
 	}
 	// client_secret / shared-secret kin carry auth
@@ -1087,12 +1374,13 @@ func normalise(name string) string {
 }
 
 func endpointTemplate(rawURL string) string {
-	parsed, err := url.Parse(strings.ReplaceAll(rawURL, "\\", "/"))
+	parsed, err := url.Parse(cleanRawURL(rawURL))
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+	flatPath := strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(parsed.EscapedPath())
+	for _, seg := range strings.Split(flatPath, "/") {
 		if seg == "" {
 			continue
 		}
@@ -1107,31 +1395,60 @@ func endpointTemplate(rawURL string) string {
 			decoded = d
 		}
 		decoded = foldLookalikes(decoded)
+		if decoded == "." {
+			continue
+		}
+		if decoded == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
 		switch {
 		case len([]rune(decoded)) > 128:
 			segments = append(segments, "{redacted}")
-		case numericRe.MatchString(decoded) || uuidRe.MatchString(decoded):
+		case numericRe.MatchString(decoded) || uuidRe.MatchString(decoded) ||
+			dottedNumericSegment(decoded):
 			segments = append(segments, "{id}")
 		case colonIDSegment(decoded) != "":
-			segments = append(segments, colonIDSegment(decoded))
+			segments = append(segments, strings.ToLower(colonIDSegment(decoded)))
 		default:
-			segments = append(segments, models.FoldPathSegment(decoded))
+			// Case spellings of one route group together;
+			// fold first so token detection keeps its case
+			// signal, then lower the surviving route text.
+			segments = append(segments, strings.ToLower(models.FoldPathSegment(decoded)))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
 		scheme := strings.ToLower(parsed.Scheme)
+		if len(scheme) > 32 || containsSecretShape(scheme) {
+			scheme = "{scheme}"
+		}
 		host := strings.TrimRight(foldLookalikes(strings.ToLower(parsed.Hostname())), ".")
-		if !strings.Contains(host, ":") {
+		host = strings.NewReplacer("\u3002", ".", "\uFF61", ".").Replace(host)
+		host = strings.TrimRight(host, ".")
+		if strings.Contains(host, ":") {
+			// Canonical compressed IPv6, zone dropped:
+			// expanded/compressed spellings group and a
+			// credential-shaped zone is never printed.
+			inside := host
+			if i := strings.Index(inside, "%"); i >= 0 {
+				inside = inside[:i]
+			}
+			if ip := net.ParseIP(inside); ip != nil {
+				host = "[" + ip.String() + "]"
+			} else {
+				host = "[{redacted}]"
+			}
+		} else {
 			labels := strings.Split(host, ".")
 			for i, label := range labels {
-				if containsSecretShape(label) {
+				if len(label) > 63 || containsSecretShape(label) {
 					labels[i] = "{redacted}"
 				}
 			}
 			host = strings.Join(labels, ".")
-		} else {
-			host = "[" + host + "]"
 		}
 		if port := parsed.Port(); port != "" {
 			if n, err := strconv.Atoi(port); err == nil && n <= 65535 &&
@@ -1143,6 +1460,22 @@ func endpointTemplate(rawURL string) string {
 		endpoint = scheme + "://" + host + endpoint
 	}
 	return endpoint
+}
+
+// dottedNumericSegment reports a partial/whole dotted
+// quad segment (254.169.254, 169.254.169.254): address
+// text, never route structure worth printing.
+func dottedNumericSegment(seg string) bool {
+	parts := strings.Split(seg, ".")
+	if len(parts) < 3 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if !numericRe.MatchString(part) {
+			return false
+		}
+	}
+	return true
 }
 
 // colonIDSegment folds an ID glued to a custom method

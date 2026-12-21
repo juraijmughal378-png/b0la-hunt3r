@@ -2,12 +2,19 @@ package webauthnguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
+
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
 // This file is the hardening-wave JS surface shared in
 // shape with the other JS guards: only executable code is
@@ -34,6 +41,10 @@ var (
 
 // extractJS returns the executable JS snippets in a body.
 func extractJS(body string) []string {
+	return extractJSAt(body, 0)
+}
+
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -68,6 +79,21 @@ func extractJS(body string) []string {
 					break
 				}
 				i += 4 + end + 3
+			}
+			sawMarkup = true
+			continue
+		}
+		if strings.HasPrefix(body[i:], "<![CDATA[") {
+			// CDATA content is text, never markup: a
+			// script quoted there does not run. With no
+			// ]]> the opener is a bogus comment in HTML
+			// content, ending at the first ">".
+			if end := strings.Index(body[i+9:], "]]>"); end >= 0 {
+				i += 9 + end + 3
+			} else if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {
+				i += gt + 1
+			} else {
+				break
 			}
 			sawMarkup = true
 			continue
@@ -126,14 +152,37 @@ func extractJS(body string) []string {
 			if _, hasSrc := attrs["src"]; !hasSrc && executableScriptType(attrs["type"]) {
 				out = append(out, content)
 			}
+			// A handler on the script element itself
+			// still runs even when its inline body is
+			// ignored (src present / non-JS type).
+			out = appendHandlers(out, attrs)
 			continue
 		}
-		for attr, value := range attrs {
-			if isEventHandlerAttr(attr) {
-				out = append(out, value)
+		opening := body[i+1] != '/'
+		if opening {
+			// Attributes on a closing tag are ignored
+			// by the parser; only opening-tag handlers
+			// run. javascript: URLs execute on
+			// activation for links, forms and submit
+			// buttons, and an iframe srcdoc is an
+			// inline same-origin document (a sandbox
+			// without allow-scripts keeps it inert).
+			out = appendHandlers(out, attrs)
+			for _, attr := range []string{"href", "action", "formaction"} {
+				value, ok := attrs[attr]
+				if !ok || !javascriptURLAttr(name, attr) {
+					continue
+				}
+				if code, ok := javascriptURLCode(value); ok {
+					out = append(out, code)
+				}
+			}
+			if name == "iframe" && depth < 8 {
+				if srcdoc, ok := attrs["srcdoc"]; ok && srcdocScriptsAllowed(attrs) {
+					out = append(out, extractJSAt(srcdoc, depth+1)...)
+				}
 			}
 		}
-		opening := body[i+1] != '/'
 		i = end + 1
 		if opening {
 			// Content of raw-text/RCDATA elements, template
@@ -155,6 +204,69 @@ func extractJS(body string) []string {
 		return []string{body}
 	}
 	return out
+}
+
+// appendHandlers appends the executable event-handler
+// attribute values of an opening tag, sorted for
+// determinism.
+func appendHandlers(out []string, attrs map[string]string) []string {
+	names := make([]string, 0, len(attrs))
+	for attr := range attrs {
+		if isEventHandlerAttr(attr) {
+			names = append(names, attr)
+		}
+	}
+	sort.Strings(names)
+	for _, attr := range names {
+		out = append(out, attrs[attr])
+	}
+	return out
+}
+
+// javascriptURLAttr reports whether this element/attribute
+// pair runs a javascript: URL on activation.
+func javascriptURLAttr(tag, attr string) bool {
+	switch attr {
+	case "href":
+		return tag == "a" || tag == "area"
+	case "action":
+		return tag == "form"
+	case "formaction":
+		return tag == "button" || tag == "input"
+	}
+	return false
+}
+
+// javascriptURLCode extracts the code of a javascript:
+// URL as a browser reads it: tab/LF/CR stripped anywhere,
+// leading C0/space trimmed, scheme case-insensitive.
+func javascriptURLCode(value string) (string, bool) {
+	value = wsStripReplacer.Replace(value)
+	value = strings.TrimLeft(value, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
+}
+
+// srcdocScriptsAllowed reports whether an iframe's
+// sandbox (if any) permits scripts in its srcdoc.
+func srcdocScriptsAllowed(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.Fields(strings.ToLower(sandbox)) {
+		if token == "allow-scripts" {
+			return true
+		}
+	}
+	return false
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -293,27 +405,29 @@ var eventHandlerAttrs = map[string]bool{}
 
 func init() {
 	for _, name := range strings.Fields(
-		"abort afterprint animationcancel animationend " +
+		"abort activate afterprint animationcancel animationend " +
 			"animationiteration animationstart auxclick beforeinput " +
-			"beforematch beforeprint beforetoggle beforeunload blur " +
+			"beforematch beforeprint beforetoggle beforeunload begin blur " +
 			"cancel canplay canplaythrough change click close " +
-			"contextlost contextmenu contextrestored copy cuechange " +
+			"contentvisibilityautostatechange contextlost contextmenu contextrestored copy cuechange " +
 			"cut dblclick devicemotion deviceorientation drag dragend " +
 			"dragenter dragleave dragover dragstart drop " +
-			"durationchange emptied ended error focus focusin " +
-			"focusout formdata fullscreenchange gamepadconnected " +
+			"durationchange emptied end ended enterpictureinpicture error focus focusin " +
+			"focusout formdata freeze fullscreenchange gamepadconnected " +
 			"gamepaddisconnected gotpointercapture hashchange input " +
 			"invalid keydown keypress keyup languagechange load " +
-			"loadeddata loadedmetadata loadstart lostpointercapture " +
+			"leavepictureinpicture loadeddata loadedmetadata loadstart lostpointercapture " +
 			"message messageerror mousedown mouseenter mouseleave " +
-			"mousemove mouseout mouseover mouseup offline online " +
-			"orientationchange pagehide pageshow paste pause play " +
+			"mousemove mouseout mouseover mouseup mousewheel offline online " +
+			"orientationchange pagehide pagereveal pageshow pageswap paste pause play " +
 			"playing pointercancel pointerdown pointerenter " +
 			"pointerleave pointerlockchange pointerlockerror " +
-			"pointermove pointerout pointerover pointerup popstate " +
-			"progress ratechange readystatechange rejectionhandled " +
-			"reset resize scroll scrollend search " +
-			"securitypolicyviolation seeked seeking select slotchange " +
+			"pointermove pointerout pointerover pointerrawupdate pointerup popstate " +
+			"progress ratechange readystatechange rejectionhandled repeat " +
+			"reset resize resume scroll scrollend scrollsnapchange " +
+			"scrollsnapchanging search " +
+			"securitypolicyviolation seeked seeking select selectionchange " +
+			"selectstart show slotchange " +
 			"stalled storage submit suspend timeupdate toggle " +
 			"touchcancel touchend touchmove touchstart " +
 			"transitioncancel transitionend transitionrun " +
@@ -501,7 +615,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				lineStart = false
 				i += 2
 			case c == '\\' && i+1 < len(src):
-				decoded, next := decodeEscape(src, i)
+				decoded, next := decodeEscape(src, i, true)
 				top.value.WriteString(decoded)
 				i = next
 			default:
@@ -711,7 +825,7 @@ func scanQuoted(src string, i int) (string, int) {
 			return value.String() + "\x00", j
 		}
 		if c == '\\' && j+1 < len(src) {
-			decoded, next := decodeEscape(src, j)
+			decoded, next := decodeEscape(src, j, false)
 			value.WriteString(decoded)
 			j = next
 			continue
@@ -722,8 +836,32 @@ func scanQuoted(src string, i int) (string, int) {
 	return value.String() + "\x00", j
 }
 
-func decodeEscape(src string, i int) (string, int) {
+// decodeEscape decodes one escape at src[i] (a backslash).
+// Octal escapes are Annex B sloppy-mode string syntax
+// ('credentia\154s' is credentials); in a template literal
+// they are a SyntaxError, so there they yield the \x00
+// invalid-literal marker instead of a decoded name.
+func decodeEscape(src string, i int, template bool) (string, int) {
 	c := src[i+1]
+	if c >= '0' && c <= '7' {
+		// \0 not followed by a digit is NUL; otherwise up
+		// to three octal digits (first digit 0-3 allows
+		// three, 4-7 allows two).
+		maxDigits := 2
+		if c <= '3' {
+			maxDigits = 3
+		}
+		n, digits := 0, 0
+		for digits < maxDigits && i+1+digits < len(src) &&
+			src[i+1+digits] >= '0' && src[i+1+digits] <= '7' {
+			n = n*8 + int(src[i+1+digits]-'0')
+			digits++
+		}
+		if template && !(c == '0' && digits == 1) {
+			return "\x00", i + 1 + digits
+		}
+		return string(rune(n)), i + 1 + digits
+	}
 	switch c {
 	case 'n':
 		return "\n", i + 2
@@ -737,8 +875,6 @@ func decodeEscape(src string, i int) (string, int) {
 		return "\f", i + 2
 	case 'v':
 		return "\v", i + 2
-	case '0':
-		return "\x00", i + 2
 	case '\n':
 		return "", i + 2
 	case '\r':

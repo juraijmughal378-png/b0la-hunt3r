@@ -85,6 +85,11 @@ const (
 // segment in its path.
 const VariantUnversioned = "unversioned"
 
+// maxPathSegments bounds a route template: real API
+// paths are far shorter, and an unbounded segment count
+// would print a multi-kilobyte template verbatim.
+const maxPathSegments = 64
+
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
@@ -305,9 +310,14 @@ func exchangeFamily(rawURL string) (origin, template, variant, display string, o
 	}
 	if parsed.Host != "" {
 		scheme := strings.ToLower(parsed.Scheme)
-		if scheme != "http" && scheme != "https" {
+		if scheme != "http" && scheme != "https" && scheme != "" {
 			return "", "", "", "", false
 		}
+		// scheme == "" is a protocol-relative recording
+		// (//host/...): it groups by host under its own
+		// origin and never merges with the http/https
+		// origin of the same host, whose scheme the
+		// recording does not name.
 		if port := parsed.Port(); port != "" {
 			// An out-of-range port is not a recording
 			// of a real service and must not fabricate
@@ -317,13 +327,29 @@ func exchangeFamily(rawURL string) (origin, template, variant, display string, o
 				return "", "", "", "", false
 			}
 		}
-		origin = scheme + "://" + canonicalHostPort(scheme, parsed.Host)
+		canonical := canonicalHostPort(scheme, parsed.Host)
+		if canonical == "" || strings.HasPrefix(canonical, ":") {
+			return "", "", "", "", false
+		}
+		if scheme == "" {
+			origin = "//" + canonical
+		} else {
+			origin = scheme + "://" + canonical
+		}
 	} else if parsed.Scheme != "" {
+		return "", "", "", "", false
+	}
+	segments := canonicalSegments(parsed)
+	if len(segments) > maxPathSegments {
+		// Thousands of segments are a value, not route
+		// structure: skipping the row cannot fabricate
+		// a family the way truncating the template
+		// (merging distinct routes) could.
 		return "", "", "", "", false
 	}
 	template, variant = familyOf(rawURL)
 	display = variant
-	for _, seg := range canonicalSegments(parsed) {
+	for _, seg := range segments {
 		if isVersionSegment(seg) {
 			display = strings.ToLower(seg)
 			break
@@ -345,8 +371,11 @@ func betterDisplay(current, candidate string) string {
 		if strings.Contains(name, ".") {
 			n += 100
 		}
-		if len(name) > 1 && name[1] == '0' && len(name) > 2 {
-			n -= 50 // leading-zero spelling v02
+		for _, part := range strings.Split(
+			strings.TrimPrefix(name, "v"), ".") {
+			if len(part) > 1 && part[0] == '0' {
+				n -= 50 // leading-zero spelling v02 / v2.07
+			}
 		}
 		return n
 	}
@@ -590,7 +619,9 @@ func normalizeLabel(label string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	if containsSecretShape(fields[0]) {
+	if len(fields[0]) > 64 || containsSecretShape(fields[0]) {
+		// Over-long labels redact like over-long
+		// methods: identities are names, not payloads.
 		return "{redacted}"
 	}
 	return strings.ToLower(fields[0])
@@ -644,6 +675,10 @@ func parseBrowserURL(raw string) (*url.URL, error) {
 		}
 		return r
 	}, strings.TrimSpace(raw))
+	if strings.HasPrefix(clean, `\\`) {
+		// A browser resolves \\host as //host.
+		clean = strings.ReplaceAll(clean, "\\", "/")
+	}
 	if i := strings.Index(clean, ":"); i > 0 {
 		scheme := strings.ToLower(clean[:i])
 		if scheme == "http" || scheme == "https" {
@@ -694,7 +729,28 @@ func canonicalHostPort(scheme, hostport string) string {
 	} else {
 		host = strings.Trim(hostport, "[]")
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.Map(func(r rune) rune {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f || isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, host)
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if strings.Contains(host, "xn--") {
+		// A punycode label is the unicode label it
+		// encodes (redirect/cachepoison precedent).
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok &&
+					decoded != "" &&
+					!strings.ContainsAny(decoded, "./:\\") {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	} else if v4, ok := parseWHATWGIPv4(host); ok {
@@ -777,4 +833,89 @@ func parseIPv4Part(part string) (uint64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -155,9 +156,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	// needle (or a \u escape spelling one); bodies
 	// without any cannot match, so skip the lex.
 	lower := strings.ToLower(body)
-	hit := false
+	hit := bracketStringRe.MatchString(body)
 	for _, needle := range scanNeedles {
-		if strings.Contains(lower, needle) {
+		if hit || strings.Contains(lower, needle) {
 			hit = true
 			break
 		}
@@ -246,17 +247,25 @@ func parsePage(raw string) (*url.URL, error) {
 // together and a label cannot inject detail lines.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }
 
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+			r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
 			return -1
 		}
 		return r
@@ -319,32 +328,107 @@ func isAtonLoopback(host string) bool {
 	return values[0] == 127
 }
 
+// bracketStringRe spots string-key member access, which
+// can spell every name here split across concatenated
+// literals (['w'+'akeLock']) with no needle fragment.
+var bracketStringRe = regexp.MustCompile("\\[\\s*['\"`]")
+
 var (
-	wakeDirectRe   = regexp.MustCompile(navigatorQualifier + `\s*\.\s*wakeLock\s*\.\s*request\s*\(`)
-	wakeFeatureRe  = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\b`)
-	wakeReqFeatRe  = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\s*\.\s*wakeLock\b`)
+	// Group 1 (direct) / group 2 (feature) is the global
+	// qualifier, absent for a bare navigator spelling.
+	wakeDirectRe    = regexp.MustCompile(`(?:(window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*wakeLock\s*\.\s*request\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
+	wakeFeatureRe   = regexp.MustCompile(literalExpr + `\s+in\s+(?:(window|globalThis|self)\s*\.\s*)?navigator\b`)
+	wakeReqFeatRe   = regexp.MustCompile(literalExpr + `\s+in\s+(?:(window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*wakeLock\b`)
+	navigatorDeclRe = regexp.MustCompile(
+		`\b(?:const|let|var|class|function)\s+navigator\b|\bfunction\s*[A-Za-z_$]*\s*\([^)]*\bnavigator\b|\bnavigator\s*=>|\([^)]*\bnavigator\b[^)]*\)\s*=>|\bcatch\s*\(\s*navigator\b|\bimport\s+navigator\b|\bimport\s*\{[^}]*\bnavigator\s*[,}]|\b(?:const|let|var)\s*[\[{][^\]}]*\bnavigator\s*[,=\]}]`)
+	navigatorFromGlobalRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+navigator\s*=\s*(?:window|globalThis|self)\s*\.\s*navigator\b|\b(?:const|let|var)\s*\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*)?\s*,\s*)*navigator\s*(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
+	wakeAliasBindRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*wakeLock(?:\s*\.\s*request)?\s*(?:;|,|$)`)
+	wakeDestructureRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*)?\s*,\s*)*wakeLock(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?(?:\s*=[^,{}]*)?(?:\s*,[^{}]*)?\}\s*=\s*(?:(window|globalThis|self)\s*\.\s*)?navigator\b`)
 	sentinelFeatRe = regexp.MustCompile(literalExpr + `\s+in\s+(?:window|globalThis|self)\b`)
-	sentinelTypeof = regexp.MustCompile(`typeof\s*(?:\(\s*)?` + globalQualifier + `WakeLockSentinel`)
-	sentinelInstOf = regexp.MustCompile(`instanceof\s+(?:\(\s*)?` + globalQualifier + `WakeLockSentinel`)
+	sentinelTypeof = regexp.MustCompile(`typeof\s*(?:\(\s*)*` + globalQualifier + `WakeLockSentinel`)
+	sentinelInstOf = regexp.MustCompile(`instanceof\s+(?:\(\s*)*` + globalQualifier + `WakeLockSentinel`)
 	sentinelQualRe = regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*WakeLockSentinel`)
 )
 
 var scanNeedles = []string{"wakelock", "sentinel", "navigator", `\u`}
 
 func scanCode(code string, literals []string, emit func(verdict, shape string)) {
-	for _, m := range wakeDirectRe.FindAllStringIndex(code, -1) {
+	// A local binding of navigator shadows the global for
+	// bare spellings; qualified spellings still count.
+	shadowed := navigatorDeclRe.MatchString(code) &&
+		!navigatorFromGlobalRe.MatchString(code)
+	for _, m := range wakeDirectRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && m[2] < 0 {
+			continue
+		}
 		if boundaryBefore(code, m[0]) {
 			emit(VerdictRequest, "wakeLock.request")
 		}
 	}
 	for _, m := range wakeFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && m[4] < 0 {
+			continue
+		}
 		if boundaryBefore(code, m[0]) && literalName(literals, code[m[2]:m[3]]) == "wakeLock" {
 			emit(VerdictRequest, "navigator.wakeLock")
 		}
 	}
 	for _, m := range wakeReqFeatRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && m[4] < 0 {
+			continue
+		}
 		if boundaryBefore(code, m[0]) && literalName(literals, code[m[2]:m[3]]) == "request" {
 			emit(VerdictRequest, "wakeLock.request")
+		}
+	}
+	// Aliases: const wl = navigator.wakeLock; wl.request()
+	// and const r = navigator.wakeLock.request; r(), order-
+	// and reassignment-checked.
+	for _, m := range wakeAliasBindRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && m[4] < 0 {
+			continue
+		}
+		name := code[m[2]:m[3]]
+		if name == "navigator" {
+			continue
+		}
+		fnAlias := strings.Contains(code[m[0]:m[1]], "request")
+		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*\.\s*request\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
+		if fnAlias {
+			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+				`\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
+		}
+		for _, u := range useRe.FindAllStringIndex(code, -1) {
+			if u[0] < m[1] || reassignedBetween(code, name, m[1], u[0]) {
+				continue
+			}
+			if boundaryBefore(code, u[0]) {
+				emit(VerdictRequest, "wakeLock.request")
+			}
+		}
+	}
+	// Destructured: const {wakeLock} = navigator.
+	for _, m := range wakeDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && m[4] < 0 {
+			continue
+		}
+		name := "wakeLock"
+		if m[2] >= 0 {
+			name = code[m[2]:m[3]]
+		}
+		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*\.\s*request\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
+		for _, u := range useRe.FindAllStringIndex(code, -1) {
+			if u[0] < m[1] || reassignedBetween(code, name, m[1], u[0]) {
+				continue
+			}
+			if boundaryBefore(code, u[0]) {
+				emit(VerdictRequest, "wakeLock.request")
+			}
 		}
 	}
 	for _, m := range sentinelFeatRe.FindAllStringSubmatchIndex(code, -1) {
@@ -360,7 +444,13 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 		}
 	}
 	for _, m := range sentinelQualRe.FindAllStringIndex(code, -1) {
+		// typeof(window.WakeLockSentinel) already counted
+		// above; parentheses between keyword and qualifier
+		// must not double-count it.
 		before := strings.TrimSpace(code[:m[0]])
+		for strings.HasSuffix(before, "(") {
+			before = strings.TrimSpace(strings.TrimSuffix(before, "("))
+		}
 		if strings.HasSuffix(before, "typeof") || strings.HasSuffix(before, "instanceof") {
 			continue
 		}
@@ -370,6 +460,37 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 	}
 }
 
+// reassignedBetween reports whether name is plainly
+// reassigned in code[from:to] (compound assignment,
+// ++/--, destructuring and for-of/in rebinding count;
+// comparison and declaration do not).
+func reassignedBetween(code, name string, from, to int) bool {
+	segment := code[from:to]
+	quoted := regexp.QuoteMeta(name)
+	for _, pattern := range []string{
+		`(?:\+\+|--)\s*` + quoted + `\b`,
+		`\b` + quoted + `\s*(?:\+\+|--)`,
+		`[\[{][^\]}=]*\b` + quoted + `\b[^\]}=]*[\]}]\s*=`,
+		`\bfor\s*\(\s*` + quoted + `\s+(?:of|in)\b`,
+	} {
+		if regexp.MustCompile(pattern).MatchString(segment) {
+			return true
+		}
+	}
+	re := regexp.MustCompile(`\b` + quoted +
+		`\s*(?:\?\?|&&|\|\||\*\*|<<|>>>|>>|[+\-*/%&|^])?=`)
+	for _, m := range re.FindAllStringIndex(segment, -1) {
+		if m[0] == 0 {
+			continue
+		}
+		// ==, === and => are not reassignment.
+		if m[1] < len(segment) && (segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue
+		}
+		return true
+	}
+	return false
+}
 func templateOf(raw string) string {
 	u, err := parsePage(raw)
 	if err != nil || u.Path == "" {

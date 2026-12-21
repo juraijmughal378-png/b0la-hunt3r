@@ -11,6 +11,11 @@ import (
 	"unicode/utf8"
 )
 
+// wsStripReplacer strips ASCII whitespace; hoisted
+// (2026-12-21 speed) so the replacer trie is built
+// once, not per call. Replacer is concurrency-safe.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
+
 // This file is the hardening-wave JS surface shared in
 // shape with the other JS guards (wave 61: copied from
 // opfsguard's wave-58 lexer, package-renamed): only executable code is
@@ -163,9 +168,15 @@ func extractJSAt(body string, depth int) []string {
 		if !isClose {
 			// javascript: URLs execute on activation for
 			// links, forms and submit buttons only.
-			for _, attr := range []string{"href", "action", "formaction"} {
+			for _, attr := range []string{"href", "action", "formaction", "src"} {
 				value, ok := attrs[attr]
 				if !ok || !javascriptURLAttr(name, attr) {
+					continue
+				}
+				// A sandboxed iframe without
+				// allow-scripts does not run its
+				// javascript: src either (wave 41).
+				if name == "iframe" && !srcdocScriptsAllowed(attrs) {
 					continue
 				}
 				if code, ok := javascriptURLCode(value); ok {
@@ -387,6 +398,11 @@ func javascriptURLAttr(tag, attr string) bool {
 		return tag == "form"
 	case "formaction":
 		return tag == "button" || tag == "input"
+	case "src":
+		// An iframe/frame javascript: src executes in
+		// the frame's same-origin context (wave 41);
+		// img/script/embed src javascript: does not.
+		return tag == "iframe" || tag == "frame"
 	}
 	return false
 }
@@ -395,7 +411,7 @@ func javascriptURLAttr(tag, attr string) bool {
 // URL as a browser reads it: tab/LF/CR stripped anywhere,
 // leading C0/space trimmed, scheme case-insensitive.
 func javascriptURLCode(value string) (string, bool) {
-	value = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	value = wsStripReplacer.Replace(value)
 	value = strings.TrimLeft(value, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
 	if len(value) < len("javascript:") ||
 		!strings.EqualFold(value[:len("javascript:")], "javascript:") {

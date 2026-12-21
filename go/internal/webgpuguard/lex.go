@@ -23,8 +23,9 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
+	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
 	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
+	optionalIndexRe = regexp.MustCompile(`\?\.\s*\[`)
 	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
@@ -34,7 +35,11 @@ func extractJS(body string) []string {
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	// ASCII-only lowering: strings.ToLower can change
+	// byte length (invalid UTF-8, expanding runes),
+	// which would drift every index taken from lower
+	// into body — up to a slice panic.
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -84,6 +89,16 @@ func extractJS(body string) []string {
 		sawMarkup = true
 		closing := body[i+1] == '/'
 		attrs := parseAttrs(body[k:end])
+		for attr, value := range attrs {
+			// once/online are plain attributes, not
+			// event handlers, and attributes on a closing
+			// tag are ignored; every other on* value
+			// (a script tag's onerror included) is code.
+			if !closing && len(attr) > 2 && strings.HasPrefix(attr, "on") &&
+				attr != "once" && attr != "online" {
+				out = append(out, value)
+			}
+		}
 		if name == "script" && body[i+1] != '/' {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
@@ -104,11 +119,6 @@ func extractJS(body string) []string {
 				out = append(out, content)
 			}
 			continue
-		}
-		for attr, value := range attrs {
-			if !closing && len(attr) > 2 && strings.HasPrefix(attr, "on") {
-				out = append(out, value)
-			}
 		}
 		i = end + 1
 		// Inert containers: template content and raw-text
@@ -236,6 +246,7 @@ func lexJS(src string) (string, []string) {
 	lexInto(src, &out, &literals)
 	code := out.String()
 	code = optionalCallRe.ReplaceAllString(code, "(")
+	code = optionalIndexRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
@@ -245,21 +256,36 @@ func lexJS(src string) (string, []string) {
 		}
 		return "." + literals[n]
 	})
+	// ?.['name'] becomes ?.name above; fold that too.
+	code = optionalCallRe.ReplaceAllString(code, "(")
+	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	return code, literals
 }
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	// lineStart tracks "only whitespace since the last line
+	// terminator" for the Annex B HTML-like comments:
+	// <!-- opens a line comment anywhere, --> only at the
+	// start of a line (a-->b stays decrement-compare).
+	lineStart := true
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		lineStart = false
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--") ||
+			lineStart && strings.HasPrefix(src[i:], "-->"):
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i++
+			}
+			out.WriteByte(' ')
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
-			for i < len(src) && src[i] != '\n' {
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
 				i++
 			}
 			out.WriteByte(' ')
@@ -268,6 +294,9 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			if end < 0 {
 				i = len(src)
 			} else {
+				if strings.ContainsAny(src[i:i+2+end], "\n\r") {
+					lineStart = true
+				}
 				i += 2 + end + 2
 			}
 			out.WriteByte(' ')
@@ -278,11 +307,14 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			lineStart = false
 		case c == '/' && regexAllowed(prevSignificant):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
+			lineStart = false
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
 				if decoded == "_" || decoded == "$" ||
@@ -301,15 +333,22 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			r, size := utf8.DecodeRuneInString(src[i:])
 			if unicode.IsSpace(r) || r == '\ufeff' {
 				out.WriteByte(' ')
+				if r == '\u2028' || r == '\u2029' {
+					lineStart = true
+				}
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				lineStart = false
 			}
 			i += size
 		default:
 			out.WriteByte(c)
-			if !isHTMLSpace(c) && c != '\v' {
+			if c == '\n' || c == '\r' {
+				lineStart = true
+			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				lineStart = false
 			}
 			i++
 		}
@@ -585,4 +624,16 @@ func indexTagBoundary(lower string, from int, prefix string) int {
 		}
 		from = after
 	}
+}
+
+// asciiLower lower-cases ASCII letters only, preserving
+// byte length so indices into the result index the input.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }

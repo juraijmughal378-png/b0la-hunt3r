@@ -46,6 +46,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/similarity"
@@ -264,14 +265,15 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 	}
 	seen := map[string]bool{}
 	for _, c := range cases {
-		if c.ID == "" || strings.TrimSpace(c.ID) != c.ID ||
+		if c.ID == "" || !utf8.ValidString(c.ID) ||
+			strings.TrimSpace(c.ID) != c.ID ||
 			strings.ContainsFunc(c.ID, func(r rune) bool {
 				// Controls plus bidi/zero-width format
 				// characters, which can visually forge
 				// or reorder report text.
 				return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r)
 			}) {
-			return Report{}, fmt.Errorf("case ID %q is empty, padded or carries control characters", c.ID)
+			return Report{}, fmt.Errorf("case ID %q is empty, padded, not valid UTF-8 or carries control characters", c.ID)
 		}
 		if seen[c.ID] {
 			return Report{}, fmt.Errorf("duplicate case ID %q", c.ID)
@@ -385,11 +387,23 @@ func foldControls(s string) string {
 	}, s)
 }
 
-func formatMetric(v *float64) string {
+// formatMetric renders a metric clamped to the range Run
+// can produce ([0,1] ratios; flags/TP bounded by int counts),
+// so a hand-built Metrics cannot render impossible figures.
+func formatMetric(v *float64, lo, hi float64) string {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return "n/a"
 	}
-	return fmt.Sprintf("%.3f", *v)
+	return fmt.Sprintf("%.3f", math.Min(hi, math.Max(lo, *v)))
+}
+
+// clampSimilarity keeps a hand-built per-case similarity in
+// its documented [0,1] range; NaN renders as 0.
+func clampSimilarity(v float64) float64 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	return math.Min(1, math.Max(0, v))
 }
 
 func clampCount(n int) int {
@@ -403,8 +417,9 @@ func metricsLine(label string, m Metrics) string {
 	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s, recall %s, F1 %s, flags/TP %s\n",
 		label, clampCount(m.TruePositives), clampCount(m.FalsePositives),
 		clampCount(m.FalseNegatives), clampCount(m.TrueNegatives),
-		clampCount(m.Indeterminate), formatMetric(m.Precision),
-		formatMetric(m.Recall), formatMetric(m.F1), formatMetric(m.FlagsPerTP))
+		clampCount(m.Indeterminate), formatMetric(m.Precision, 0, 1),
+		formatMetric(m.Recall, 0, 1), formatMetric(m.F1, 0, 1),
+		formatMetric(m.FlagsPerTP, 0, 1e19))
 }
 
 // Text renders the report as the CLI prints it. Every
@@ -417,11 +432,17 @@ func (r Report) Text() string {
 	// A hand-built Report can carry impossible figures;
 	// render the clamped shape Run would have produced.
 	corpus := clampCount(r.CorpusSize)
+	if corpus < len(r.Cases) {
+		corpus = len(r.Cases)
+	}
 	vulnerable := clampCount(r.VulnerableCount)
 	if vulnerable > corpus {
 		vulnerable = corpus
 	}
 	iterations := clampCount(r.Iterations)
+	if iterations > MaxIterations {
+		iterations = MaxIterations
+	}
 	simElapsed, oracleElapsed := clampElapsed(r.SimilarityElapsed), clampElapsed(r.OracleElapsed)
 	fmt.Fprintf(&b, "  cases: %d (%d ground-truth vulnerable, %d not reportable BOLA)\n",
 		corpus, vulnerable, corpus-vulnerable)
@@ -452,8 +473,10 @@ func (r Report) Text() string {
 			gt = "yes"
 		}
 		fmt.Fprintf(&b, "    %-28s GT %-3s similarity %-14s (sim %.3f)  oracle %s/%s reportable=%v\n",
-			foldControls(c.ID), gt, c.Similarity.Verdict, c.Similarity.Similarity,
-			c.OracleVerdict, foldControls(c.OracleRule), c.OracleReportable)
+			foldControls(c.ID), gt, foldControls(string(c.Similarity.Verdict)),
+			clampSimilarity(c.Similarity.Similarity),
+			foldControls(string(c.OracleVerdict)), foldControls(c.OracleRule),
+			c.OracleReportable)
 	}
 	b.WriteString("  note: second clean run re-judges the same recorded cross response (determinism model, not a live re-request); network and rate-limiter costs are not measured here.\n")
 	return b.String()

@@ -62,10 +62,18 @@ var (
 	// lexCSS) or unquoted text. url(/expression( are
 	// function tokens: the parenthesis must be immediate,
 	// so url ( and expression ( are inert shapes.
+	// An @import target is a string or a url() token:
+	// a bare @import http://... or @import url (...)
+	// (space before the parenthesis) is invalid CSS a
+	// browser drops, not an import.
 	importRe = regexp.MustCompile(
-		`(?is)@import\s*(?:url\(\s*)?(?:\x01([0-9]+)\x02|([^\s;)"']+))`)
+		`(?is)@import\s*(?:url\(\s*(?:\x01([0-9]+)\x02|([^\s;)"']+))\s*\)|\x01([0-9]+)\x02)`)
 	urlRe = regexp.MustCompile(
 		`(?is)(?:^|[^a-zA-Z0-9_-])url\(\s*(?:\x01([0-9]+)\x02|([^)]*))\)`)
+	// An @namespace URI is a name, never fetched: the
+	// url() inside it is not a reference.
+	namespaceRe = regexp.MustCompile(
+		`(?is)@namespace[^a-zA-Z0-9_;{-][^;{]*(?:;|\{)`)
 	expressionRe = regexp.MustCompile(
 		`(?is)(?:^|[^a-zA-Z0-9_-])expression\(`)
 )
@@ -163,7 +171,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Commented, templated, raw-text or quoted
 			// lookalikes (data-style, title text) are inert.
 			for _, tag := range scanTags(body) {
-				if tag.name == "style" {
+				if tag.name == "style" && styleApplies(tag) {
 					chunks = append(chunks, chunk{"style-block", tag.content})
 				}
 				if value, ok := tag.attrs["style"]; ok && value != "" {
@@ -175,7 +183,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for _, c := range chunks {
 			// Keyword prefilter before lexing: escape-only
 			// spellings still carry a backslash.
-			lower := strings.ToLower(c.css)
+			lower := asciiLower(c.css)
 			if !strings.Contains(lower, "import") &&
 				!strings.Contains(lower, "url") &&
 				!strings.Contains(lower, "expression") &&
@@ -186,8 +194,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 			// @import first; remember its spans so the
 			// url() inside an import is not double-counted
-			// as a plain http url reference.
+			// as a plain http url reference. @namespace
+			// spans suppress their never-fetched URI too.
 			var importSpans [][2]int
+			for _, loc := range namespaceRe.FindAllStringIndex(css, -1) {
+				importSpans = append(importSpans, [2]int{loc[0], loc[1]})
+			}
 			for _, loc := range importRe.FindAllStringSubmatchIndex(css, -1) {
 				// @importx is a different at-rule, not an import.
 				if at := loc[0] + len("@import"); at < len(css) &&
@@ -198,10 +210,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					continue
 				}
 				importSpans = append(importSpans, [2]int{loc[0], loc[1]})
-				ref := cssRef(literals, groupAt(css, loc, 1), groupAt(css, loc, 2))
-				ref = strings.TrimSpace(ref)
+				// @import is not a declaration: inside a
+				// style attribute it is invalid and never
+				// fetched (its url() is still suppressed
+				// below via importSpans).
+				if c.context == "inline-style" {
+					continue
+				}
+				// An @import must precede every other rule
+				// (except @charset and empty @layer
+				// statements) and cannot nest inside a
+				// conditional group: a late or nested
+				// @import is dropped and never fetched
+				// (wave 42).
+				if !importPreambleOK(css, loc[0]) {
+					continue
+				}
+				placeholder := groupAt(css, loc, 1)
+				if placeholder == "" {
+					placeholder = groupAt(css, loc, 3)
+				}
+				ref := cssRef(literals, placeholder, groupAt(css, loc, 2))
+				ref = trimC0Space(ref)
 				if ref == "" || strings.Contains(ref, "\x00") ||
-					strings.HasPrefix(strings.ToLower(ref), "data:") {
+					strings.HasPrefix(asciiLower(ref), "data:") {
 					continue
 				}
 				resolved, cross, ok := classify(page, ref)
@@ -232,11 +264,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					continue
 				}
 				ref := cssRef(literals, groupAt(css, loc, 1), groupAt(css, loc, 2))
-				ref = strings.TrimSpace(strings.NewReplacer(
+				ref = trimC0Space(strings.NewReplacer(
 					"\t", "", "\r", "", "\n", "").Replace(ref))
-				if strings.HasPrefix(strings.ToLower(ref), "javascript:") {
+				if strings.HasPrefix(asciiLower(ref), "javascript:") {
 					add(ex, template, VerdictDangerousCSS, true,
 						c.context+":javascript-url")
+					continue
+				}
+				// An unquoted url() with internal
+				// whitespace, a quote or a parenthesis is
+				// a bad-url token: the declaration is
+				// dropped and nothing is fetched. The
+				// javascript: shape above is judged first
+				// because it is a legacy-execution signal,
+				// where url(javascript:alert(1)) is the
+				// canonical spelling.
+				if groupAt(css, loc, 1) == "" &&
+					isBadUnquotedURL(groupAt(css, loc, 2)) {
 					continue
 				}
 				if !strings.EqualFold(page.Scheme, "https") {
@@ -284,14 +328,41 @@ func insideSpans(pos int, spans [][2]int) bool {
 }
 
 // isServedCSS reports whether the response itself is a
-// stylesheet, by content type or .css path, rather than
-// HTML carrying style blocks/attributes.
+// stylesheet rather than HTML carrying style blocks/
+// attributes: a text/css content-type essence, or a
+// .css path with no content type. A .css path served as
+// text/html is an HTML document, and a note parameter
+// mentioning text/css does not make a stylesheet.
 func isServedCSS(ex models.Exchange, page *url.URL) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok &&
-		strings.Contains(strings.ToLower(ct), "text/css") {
-		return true
+	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
+		if i := strings.Index(ct, ";"); i >= 0 {
+			ct = ct[:i]
+		}
+		return asciiLower(strings.TrimSpace(ct)) == "text/css"
 	}
-	return strings.HasSuffix(strings.ToLower(page.Path), ".css")
+	return strings.HasSuffix(asciiLower(page.Path), ".css")
+}
+
+// styleApplies reports whether a <style> element's sheet
+// is applied: no disabled attribute, and a type that is
+// absent, empty or exactly text/css (a parameterised or
+// other type is a data block a browser does not apply).
+func styleApplies(tag htmlTag) bool {
+	if _, disabled := tag.attrs["disabled"]; disabled {
+		return false
+	}
+	typ, ok := tag.attrs["type"]
+	return !ok || typ == "" || asciiLower(typ) == "text/css"
+}
+
+// trimC0Space trims leading/trailing C0 controls and
+// spaces, the URL-parser cleanup. A non-breaking space
+// is not URL whitespace and stays, keeping the target
+// relative.
+func trimC0Space(ref string) string {
+	return strings.Trim(ref,
+		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"+
+			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 }
 
 func firstGroup(groups []string) string {
@@ -317,7 +388,7 @@ func groupAt(css string, loc []int, group int) string {
 }
 
 func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
-	resolved, err := resolveRef(page, strings.TrimSpace(ref))
+	resolved, err := resolveRef(page, trimC0Space(ref))
 	if err != nil {
 		return nil, false, false
 	}
@@ -339,7 +410,7 @@ func normalizedPortOf(u *url.URL) string {
 	if u.Port() != "" && port == "" {
 		port = "0"
 	}
-	switch strings.ToLower(u.Scheme) {
+	switch asciiLower(u.Scheme) {
 	case "https":
 		if port == "" || port == "443" {
 			return ""
@@ -368,7 +439,9 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
+				r >= 0x202a && r <= 0x202e || r == 0x2028 ||
+				r == 0x2029 || r >= 0x2060 && r <= 0x2064 {
 				return -1
 			}
 			return r
@@ -379,13 +452,31 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts,
+				cleanSegment(models.FoldPathSegment(seg)))
 		}
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// cleanSegment percent-encodes control bytes in a path
+// segment so a decoded %0A cannot inject a detail line.
+func cleanSegment(seg string) string {
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		if c := seg[i]; c < 0x20 || c == 0x7f {
+			const hex = "0123456789ABCDEF"
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func isIDShaped(seg string) bool {

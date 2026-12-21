@@ -22,8 +22,9 @@
 // parses as an absolute URL, a protocol-relative URL or a
 // bare host, or any parameter at all whose value parses as
 // an absolute URL with a host. Query parameters and body
-// parameters (JSON fields at any nesting depth, and
-// form-encoded fields) are both read. Relative values
+// parameters (JSON fields at any nesting depth, XML
+// element/attribute fields, and form-encoded fields) are
+// both read. Relative values
 // (/dashboard), bare words (feed=news) and other non-URL
 // parameters are ignored.
 //
@@ -38,8 +39,9 @@
 //     metadata.google.internal or 100.100.100.200, including
 //     nonstandard IP encodings of the two addresses).
 //   - internal_host_referenced: a value named loopback, a
-//     private or link-local IP, localhost, a .local or
-//     .internal host, or a single-label intranet hostname.
+//     private or link-local IP, localhost, a .local,
+//     .internal, .lan, .corp, .intranet or .consul host,
+//     or a single-label intranet hostname.
 //   - url_param_served: only external hosts were named and
 //     at least one attempt was served 2xx — the quiet,
 //     feature-shaped case, inventoried so the surface is
@@ -69,6 +71,7 @@ package ssrf
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"net"
 	"net/url"
@@ -76,6 +79,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -94,7 +98,6 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
-	labelRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]*[a-zA-Z0-9])?$`)
 )
 
 // destinationParams are normalised parameter names that mark
@@ -120,6 +123,12 @@ var destinationParams = map[string]bool{
 	"icon": true, "logo": true, "thumbnail": true,
 	"media": true, "document": true, "address": true,
 	"hostname": true, "avatar": true, "image": true,
+	// Compound destination names whose tail is not a
+	// destination suffix (wave 36).
+	"urlvalue": true, "callbackaddress": true,
+	"destinationaddress": true, "targetaddress": true,
+	"hostaddress": true, "serveraddress": true,
+	"endpointaddress": true,
 }
 
 // destinationSuffixes catch the long tail of destination
@@ -139,28 +148,41 @@ var strongHostParams = map[string]bool{
 
 func normaliseParam(name string) string {
 	lowered := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0xfeff ||
+			r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e {
 			return -1
 		}
 		return r
 	}, strings.ToLower(strings.TrimSpace(name)))
-	lowered = strings.ReplaceAll(lowered, "_", "")
-	lowered = strings.ReplaceAll(lowered, "-", "")
-	lowered = strings.ReplaceAll(lowered, ".", "")
+	// Bracket spellings (url[], config[callback]) name
+	// the same destination field (wave 8).
+	for _, sep := range []string{"_", "-", ".", "[", "]", " "} {
+		lowered = strings.ReplaceAll(lowered, sep, "")
+	}
 	return lowered
 }
 
 func isDestinationParam(name string) bool {
 	normalised := normaliseParam(name)
-	if destinationParams[normalised] {
-		return true
-	}
-	for _, suffix := range destinationSuffixes {
-		if strings.HasSuffix(normalised, suffix) {
+	// Plural spellings (urls, webhooks, endpoints) name
+	// the same destination surface (wave 8).
+	for _, candidate := range []string{normalised, strings.TrimSuffix(normalised, "s")} {
+		if destinationParams[candidate] {
 			return true
+		}
+		for _, suffix := range destinationSuffixes {
+			if strings.HasSuffix(candidate, suffix) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func isStrongHostParam(name string) bool {
+	normalised := normaliseParam(name)
+	return strongHostParams[normalised] ||
+		strongHostParams[strings.TrimSuffix(normalised, "s")]
 }
 
 // hostCategory is all that is ever kept about a parameter
@@ -261,13 +283,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	for _, ex := range exchanges {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		method := normaliseMethod(ex.Method)
 		if method == "" {
 			continue
 		}
@@ -359,12 +375,15 @@ type paramValue struct {
 // parameters in name order. A recording without a host
 // templates to its path alone.
 func endpointAndQuery(rawURL string) (string, []paramValue) {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := parseRecordedURL(rawURL)
 	if err != nil {
 		return "", nil
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	// Backslash is a path separator to browsers on
+	// special schemes: /files\42 groups with /files/42,
+	// not as one short-ID segment (wave 36).
+	for _, seg := range strings.Split(strings.ReplaceAll(parsed.Path, "\\", "/"), "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -419,12 +438,27 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 
 // bodyParams returns the string fields of a request body:
 // JSON object fields at any nesting depth (array elements
-// keep their field's name), or form-encoded fields when the
-// body is not JSON. Field names are as sent; values are
-// classified by the caller and never recorded.
+// keep their field's name), XML element/attribute fields,
+// or form-encoded fields when the body is neither. A
+// nameless string (top-level JSON array/string, plain URL
+// body) is recorded under "{body}". Field names are as
+// sent; values are classified by the caller and never
+// recorded.
 func bodyParams(body string) []paramValue {
-	trimmed := strings.TrimSpace(body)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
 	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "<") {
+		// XML/SOAP importers name destinations in element
+		// text and attributes (wave 36).
+		return xmlParams(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var value string
+		if err := json.Unmarshal([]byte(trimmed), &value); err == nil && value != "" {
+			return []paramValue{{"{body}", value}}
+		}
 		return nil
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
@@ -455,14 +489,15 @@ func bodyParams(body string) []paramValue {
 					walk(item, name, depth-1)
 				}
 			case string:
-				if name != "" {
-					out = append(out, paramValue{name, v})
+				if name == "" {
+					name = "{body}"
 				}
+				out = append(out, paramValue{name, v})
 			case json.Number:
 				// {"host":2130706433} names loopback in
 				// integer form; a bare number under a weak
 				// name is just a number (wave 41).
-				if strongHostParams[normaliseParam(name)] {
+				if isStrongHostParam(name) {
 					out = append(out, paramValue{name, v.String()})
 				}
 			}
@@ -471,6 +506,11 @@ func bodyParams(body string) []paramValue {
 		return out
 	}
 	if !strings.Contains(trimmed, "=") {
+		// A plain URL body is itself the destination
+		// (wave 36); other prose stays ignored.
+		if strings.Contains(trimmed, "://") || strings.HasPrefix(trimmed, "//") {
+			return []paramValue{{"{body}", trimmed}}
+		}
 		return nil
 	}
 	form, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&"))
@@ -495,7 +535,7 @@ func bodyParams(body string) []paramValue {
 // protocol-relative URL or a bare host.
 func classifyParam(name, value string) (hostCategory, bool) {
 	destination := isDestinationParam(name)
-	host, ok := extractHost(value, destination, strongHostParams[normaliseParam(name)])
+	host, ok := extractHost(value, destination, isStrongHostParam(name))
 	if !ok {
 		return categoryNone, false
 	}
@@ -512,9 +552,26 @@ func extractHost(value string, destination, strongHost bool) (string, bool) {
 	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "",
 		"\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(value)
 	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
-	trimmed = strings.TrimSpace(strings.Trim(trimmed, `"'`))
-	if trimmed == "" || strings.Contains(trimmed, " ") {
+	trimmed = strings.TrimSpace(strings.Trim(strings.TrimPrefix(trimmed, "\ufeff"), `"'`))
+	if trimmed == "" {
 		return "", false
+	}
+	if space := strings.Index(trimmed, " "); space >= 0 {
+		// A space in the path/query does not change the
+		// host a fetcher dereferences; prose mentioning a
+		// URL (space before the authority ends) is not a
+		// destination (wave 8).
+		authority := trimmed
+		if i := strings.Index(authority, "://"); i >= 0 {
+			authority = authority[i+3:]
+		} else {
+			authority = strings.TrimPrefix(authority, "//")
+		}
+		cut := strings.IndexAny(authority, "/?#")
+		if cut < 0 || space <= len(trimmed)-len(authority)+cut {
+			return "", false
+		}
+		trimmed = trimmed[:space]
 	}
 	if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
 		return host, true
@@ -632,8 +689,21 @@ func validHost(host string, allowSingleLabel bool) bool {
 		return false
 	}
 	for _, label := range labels {
-		if !labelRe.MatchString(label) {
+		// Unicode (IDNA) labels and underscore-led
+		// intranet labels resolve in fetchers; an
+		// ASCII-only rule dropped them entirely
+		// (wave 36). Hyphens stay interior-only.
+		runes := []rune(label)
+		if len(runes) == 0 {
 			return false
+		}
+		for i, r := range runes {
+			switch {
+			case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
+			case r == '-' && i > 0 && i < len(runes)-1:
+			default:
+				return false
+			}
 		}
 	}
 	return true
@@ -673,9 +743,21 @@ func classifyHost(host string) hostCategory {
 	if ip, ok := parseLooseIP(host); ok {
 		return classifyIP(ip)
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+	if host == "localhost" || host == "home.arpa" {
 		return categoryInternal
+	}
+	// Suffixes that are not public DNS: mDNS/home and
+	// the common intranet/service-discovery endings
+	// (wave 36). Exact-suffix only, so printer.lan
+	// .example stays external.
+	for _, suffix := range []string{
+		".localhost", ".local", ".internal",
+		".localdomain", ".home.arpa", ".lan", ".corp",
+		".intranet", ".consul",
+	} {
+		if strings.HasSuffix(host, suffix) {
+			return categoryInternal
+		}
 	}
 	if !strings.Contains(host, ".") {
 		return categoryInternal
@@ -859,7 +941,24 @@ func stripControl(s string) string {
 // cleanIdentity normalises an identity label for grouping
 // and display (wave 41).
 func cleanIdentity(label string) string {
-	return strings.TrimSpace(stripControl(label))
+	// First field only, zero-width/format characters
+	// dropped and controls turned into field breaks, so
+	// a label cannot forge extra identities or lines in
+	// a rendered detail (wave 8, dirlisting sibling).
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+			r == 0xfeff {
+			return -1
+		}
+		return r
+	}, label)
+	if fields := strings.Fields(label); len(fields) > 0 {
+		return strings.Trim(fields[0], ",;")
+	}
+	return ""
 }
 
 func shortIDSegment(seg string) bool {
@@ -907,4 +1006,123 @@ func canonicalParam(name string) string {
 		return "callback_url"
 	}
 	return normaliseParam(name)
+}
+
+// normaliseMethod takes the leading token run of the
+// first field, upper-cased. Joining fields instead would
+// forge a method the recording never sent ("GET POST"
+// becoming GETPOST, "G ET" becoming GET) (wave 36).
+func normaliseMethod(method string) string {
+	fields := strings.Fields(method)
+	if len(fields) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range fields[0] {
+		switch {
+		case r >= 'a' && r <= 'z':
+			b.WriteRune(r - ('a' - 'A'))
+		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
+			b.WriteRune(r)
+		default:
+			return b.String()
+		}
+	}
+	return b.String()
+}
+
+// parseRecordedURL parses a recorded endpoint the way a
+// browser resolves it: tab/newline bytes stripped, and a
+// percent-encoded host decoded before resolution (Go's
+// parser rejects escapes in the host, which used to drop
+// the whole exchange, body included) (wave 36). The
+// decoded host must be plain host characters.
+func parseRecordedURL(raw string) (*url.URL, error) {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	parsed, err := url.Parse(clean)
+	if err == nil {
+		return parsed, nil
+	}
+	i := strings.Index(clean, "://")
+	if i < 0 {
+		return nil, err
+	}
+	rest := clean[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return nil, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return nil, err
+		}
+	}
+	return url.Parse(clean[:i+3] + userinfo + decoded + suffix)
+}
+
+// xmlParams returns XML element-text and attribute fields
+// (local names, namespaces dropped). Malformed XML yields
+// whatever fields were read before the error; token and
+// depth caps bound a hostile body (wave 36).
+func xmlParams(body string) []paramValue {
+	decoder := xml.NewDecoder(strings.NewReader(body))
+	decoder.Strict = false
+	out := []paramValue{}
+	type frame struct {
+		name string
+		text strings.Builder
+	}
+	stack := []frame{}
+	for tokens := 0; tokens < 20000; tokens++ {
+		token, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		switch tok := token.(type) {
+		case xml.StartElement:
+			for _, attr := range tok.Attr {
+				// Namespace declarations name a vocabulary,
+				// not a fetch destination (wave 36).
+				if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" {
+					continue
+				}
+				if attr.Value != "" {
+					out = append(out, paramValue{attr.Name.Local, attr.Value})
+				}
+			}
+			if len(stack) >= 64 {
+				return out
+			}
+			stack = append(stack, frame{name: tok.Name.Local})
+		case xml.CharData:
+			if len(stack) > 0 {
+				stack[len(stack)-1].text.Write(tok)
+			}
+		case xml.EndElement:
+			if len(stack) == 0 {
+				continue
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if value := strings.TrimSpace(top.text.String()); value != "" {
+				out = append(out, paramValue{top.name, value})
+			}
+		}
+	}
+	return out
 }

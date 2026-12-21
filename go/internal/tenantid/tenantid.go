@@ -55,12 +55,12 @@ package tenantid
 import (
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -104,26 +104,22 @@ var tenantFields = map[string]bool{
 // leak into a report (2026-12-19 hardening).
 func isFormatRune(r rune) bool {
 	switch {
-	case r == 0x00ad || r == 0x061c || r == 0x180e || r == 0xfeff:
+	case unicode.Is(unicode.Cf, r):
+		// All format characters, not only the enumerated
+		// bidi/zero-width subset: tag characters, U+0600,
+		// U+070F etc. split a field/identity the same way
+		// (wave31, mirroring scope.hasUnsafeRune).
 		return true
-	case r >= 0x200b && r <= 0x200f:
-		return true
-	case r >= 0x202a && r <= 0x202e:
-		return true
-	case r >= 0x2060 && r <= 0x2064:
-		return true
-	case r >= 0x2066 && r <= 0x2069:
+	case r == 0x034f || r == 0x17b4 || r == 0x17b5:
 		return true
 	case r >= 0xfe00 && r <= 0xfe0f:
 		return true
-	case r == 0xe0001 || r >= 0xe0020 && r <= 0xe007f:
+	case r >= 0xe0100 && r <= 0xe01ef:
 		return true
 	}
 	return false
 }
 
-// foldRune maps fullwidth and common homoglyph letters to
-// the ASCII letter they imitate.
 func foldRune(r rune) rune {
 	if r >= 0xff01 && r <= 0xff5e {
 		return r - 0xfee0
@@ -217,16 +213,63 @@ func tenantFieldName(name string) (string, bool) {
 	if isTenantField(name) {
 		return clean(name), true
 	}
-	if i := strings.Index(name, "["); i >= 0 && strings.HasSuffix(name, "]") {
-		base, inner := name[:i], name[i+1:len(name)-1]
-		if isTenantField(base) {
-			return clean(base), true
+	// Dotted binding paths carry the field in any segment:
+	// filter.tenant_id and tenant_id.value deliver it the
+	// same way a bare tenant_id does (wave31). Whole-name
+	// spellings above (tenant.id) keep their recorded form.
+	dotted := func(candidate string) (string, bool) {
+		for _, seg := range strings.Split(candidate, ".") {
+			if isTenantField(seg) {
+				return clean(seg), true
+			}
 		}
-		if isTenantField(inner) {
-			return clean(inner), true
-		}
+		return "", false
 	}
-	return "", false
+	if i := strings.Index(name, "["); i >= 0 {
+		// Every bracket level is a carrier a binder may
+		// unwrap: x[tenant_id][], a[b][tenant_id] and
+		// tenant_id[0] all deliver the field (wave4), as
+		// does a dotted suffix after the brackets
+		// (tenant_id[0].x, wave31). Junk glued after the
+		// closing bracket is not a binding path.
+		if field, ok := dotted(name[:i]); ok {
+			// Still require well-formed brackets below.
+			if _, wellFormed := bracketGroups(name[i:]); wellFormed {
+				return field, true
+			}
+			return "", false
+		}
+		groups, wellFormed := bracketGroups(name[i:])
+		if !wellFormed {
+			return "", false
+		}
+		for _, inner := range groups {
+			if field, ok := dotted(inner); ok {
+				return field, true
+			}
+		}
+		return "", false
+	}
+	return dotted(name)
+}
+
+// bracketGroups parses a run of "[...]" groups optionally
+// followed by a dotted suffix (".x.y"); ok is false for an
+// unclosed group or junk after the last group.
+func bracketGroups(rest string) ([]string, bool) {
+	var groups []string
+	for strings.HasPrefix(rest, "[") {
+		j := strings.Index(rest, "]")
+		if j < 0 {
+			return nil, false
+		}
+		groups = append(groups, rest[1:j])
+		rest = rest[j+1:]
+	}
+	if rest != "" && !strings.HasPrefix(rest, ".") {
+		return nil, false
+	}
+	return groups, len(groups) > 0
 }
 
 func isIDShaped(segment string) bool {
@@ -315,15 +358,23 @@ func normalizeLabel(label string) string {
 // '&' and ';' separators (url.Values drops a pair beside
 // a semicolon) and percent-decodes names and values.
 // A pair that does not decode is dropped, never recorded
-// under a mangled value.
-func parsePairs(raw string) [][2]string {
+// under a mangled value. plusAsSpace is true only where
+// the encoding defines '+' as space (query and form
+// bodies); in a path matrix parameter '+' is a literal
+// plus, and decoding it to space merged a+b with a%20b
+// into one tenant (wave31).
+func parsePairs(raw string, plusAsSpace bool) [][2]string {
+	unescape := url.PathUnescape
+	if plusAsSpace {
+		unescape = url.QueryUnescape
+	}
 	var out [][2]string
 	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == '&' || r == ';'
 	}) {
 		name, value, _ := strings.Cut(pair, "=")
-		name, err1 := url.QueryUnescape(name)
-		value, err2 := url.QueryUnescape(value)
+		name, err1 := unescape(name)
+		value, err2 := unescape(value)
 		if err1 != nil || err2 != nil {
 			continue
 		}
@@ -342,15 +393,86 @@ func formTenantFields(body string) map[string][]string {
 	if trimmed == "" || len(trimmed) > 1<<20 {
 		return out
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
+	// An apostrophe is a legal form value character
+	// (name=O'Brien); banning it dropped the whole body
+	// (wave31). Space/markup still mark prose, not form data.
+	if strings.ContainsAny(trimmed, " \t\r\n<>\"") {
 		return out
 	}
-	for _, pair := range parsePairs(trimmed) {
+	for _, pair := range parsePairs(trimmed, true) {
 		if field, ok := tenantFieldName(pair[0]); ok {
 			out[field] = append(out[field], pair[1])
 		}
 	}
 	return out
+}
+
+// canonicalNumber renders a JSON number literal in one
+// exact canonical form (sign, significant digits with no
+// leading/trailing zeros, decimal exponent) so decimal
+// spellings of one number (1.50, 1.5, 15e-1, 1.0, 1e2,
+// 1e100000, 10e99999) are one numeric tenant, while
+// distinct values stay distinct (1 vs 1.0000000000000001,
+// 0 vs 1e-999) with no float rounding. It is pure string
+// work, linear in the literal: the previous big.Rat
+// canonicalisation cost ~2ms per 1e-1000 in denominator
+// factoring, so a 1MiB body holding ~130k such literals
+// inside the wave4 per-number bound still drove minutes
+// of CPU (wave31). An exponent too large for int keeps
+// the raw literal, so distinct spellings stay distinct.
+func canonicalNumber(s string) string {
+	raw := s
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	} else {
+		s = strings.TrimPrefix(s, "+")
+	}
+	mantissa, exp := s, 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		n, err := strconv.Atoi(s[i+1:])
+		if err != nil {
+			return raw
+		}
+		mantissa, exp = s[:i], n
+	}
+	intPart, fracPart, _ := strings.Cut(mantissa, ".")
+	digits := intPart + fracPart
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return raw
+		}
+	}
+	if digits == "" {
+		return raw
+	}
+	// value = digits * 10^k
+	k := exp - len(fracPart)
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "0" // every spelling of zero, -0 included
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	k += len(digits) - len(trimmed)
+	// Plain decimal at ordinary magnitudes, so a JSON
+	// number still merges with its string spelling
+	// (42 == "42", as under big.Rat); scientific form
+	// only past 128 chars, where expanding would mint
+	// the giant keys wave4 guarded against. The choice
+	// is a function of (digits, k) alone and the forms
+	// cannot collide ('e' appears only in scientific).
+	switch {
+	case k >= 0 && len(trimmed)+k <= 128:
+		return sign + trimmed + strings.Repeat("0", k)
+	case k < 0 && -k <= 128:
+		if point := len(trimmed) + k; point > 0 {
+			return sign + trimmed[:point] + "." + trimmed[point:]
+		} else {
+			return sign + "0." + strings.Repeat("0", -point) + trimmed
+		}
+	default:
+		return sign + trimmed + "e" + strconv.Itoa(k)
+	}
 }
 
 // valueString renders a JSON scalar as a comparable string;
@@ -360,48 +482,7 @@ func valueString(value any) (string, bool) {
 	case string:
 		return v, true
 	case json.Number:
-		if n, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
-			return strconv.FormatInt(n, 10), true
-		}
-		// Decimal spellings of one number (1.50, 1.5,
-		// 15e-1, 1.0, 1e2) are one numeric tenant, not
-		// several — canonicalise exactly with big.Rat so
-		// float rounding never merges distinct values
-		// (1 vs 1.0000000000000001, 0 vs 1e-999). The
-		// length/exponent guard keeps a hostile exponent
-		// from minting a giant rational.
-		if len(v.String()) <= 128 {
-			if rat, ok := new(big.Rat).SetString(v.String()); ok {
-				if rat.IsInt() {
-					return rat.Num().String(), true
-				}
-				// Exact decimal expansion: a JSON decimal's
-				// reduced denominator is 2^a*5^b, so
-				// max(a,b) digits render it exactly.
-				den := new(big.Int).Set(rat.Denom())
-				digits := 0
-				for _, prime := range []int64{2, 5} {
-					count := 0
-					q, r := new(big.Int), new(big.Int)
-					for {
-						q.QuoRem(den, big.NewInt(prime), r)
-						if r.Sign() != 0 {
-							break
-						}
-						den.Set(q)
-						count++
-					}
-					if count > digits {
-						digits = count
-					}
-				}
-				if den.Cmp(big.NewInt(1)) == 0 && digits <= 1000 {
-					return rat.FloatString(digits), true
-				}
-				return rat.RatString(), true
-			}
-		}
-		return v.String(), true
+		return canonicalNumber(v.String()), true
 	case bool:
 		return strconv.FormatBool(v), true
 	default:
@@ -414,7 +495,9 @@ func valueString(value any) (string, bool) {
 // sent. Nested objects are walked; arrays too.
 func bodyTenantFields(body string) map[string][]string {
 	out := map[string][]string{}
-	if body == "" {
+	// Same 1MiB cap as form bodies: an unbounded recorded
+	// JSON body must not drive unbounded parse CPU (wave4).
+	if body == "" || len(body) > 1<<20 {
 		return out
 	}
 	parsed, err := jsonx.Parse([]byte(strings.TrimPrefix(body, "\ufeff")))
@@ -507,6 +590,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if value == "" {
 			return
 		}
+		// UUID/ObjectID hex is case-insensitive: an upper
+		// and a lower spelling are one tenant, not two
+		// (generic values stay case-sensitive).
+		if uuidRe.MatchString(value) || objectIDRe.MatchString(value) {
+			value = strings.ToLower(value)
+		}
 		identity = normalizeLabel(identity)
 		// Aggregate by normalised field: alternating
 		// tenant_id/tenantId spellings is one field and
@@ -547,7 +636,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
 		if parsed, err := url.Parse(ex.URL); err == nil {
-			for _, pair := range parsePairs(parsed.RawQuery) {
+			for _, pair := range parsePairs(parsed.RawQuery, true) {
 				if field, ok := tenantFieldName(pair[0]); ok {
 					record(template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
 				}
@@ -557,7 +646,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// exactly like query parameters.
 			for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
 				if i := strings.Index(seg, ";"); i >= 0 {
-					for _, pair := range parsePairs(seg[i+1:]) {
+					for _, pair := range parsePairs(seg[i+1:], false) {
 						if field, ok := tenantFieldName(pair[0]); ok {
 							record(template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
 						}

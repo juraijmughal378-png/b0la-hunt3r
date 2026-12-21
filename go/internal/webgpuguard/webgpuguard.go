@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -162,12 +163,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	for _, snippet := range extractJS(body) {
 		// Keyword prefilter before lexing: a real shape
 		// carries request/Adapter/Device/gpu text, or a
-		// unicode escape spelling one of them.
+		// unicode/hex escape spelling one of them.
 		if !strings.Contains(snippet, "request") &&
 			!strings.Contains(snippet, "Adapter") &&
 			!strings.Contains(snippet, "Device") &&
 			!strings.Contains(snippet, "gpu") &&
-			!strings.Contains(snippet, `\u`) {
+			!strings.Contains(snippet, `\u`) &&
+			!strings.Contains(snippet, `\x`) {
 			continue
 		}
 		code, _ := lexJS(snippet)
@@ -259,6 +261,17 @@ func isIdentByte(c byte) bool {
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
 func parsePage(raw string) (*url.URL, error) {
+	// Browsers strip tab/CR/LF anywhere in a URL and
+	// trim leading/trailing C0 controls and space
+	// before parsing (WHATWG URL), so a recorded
+	// "ht\ttp://…" is still an http page.
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, raw)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -296,19 +309,31 @@ func parsePage(raw string) (*url.URL, error) {
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// isFormatRune reports zero-width / bidi format
+// characters that pad a label or method invisibly.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200f || r == 0x2060 ||
+		r == 0xfeff || r == 0x00ad ||
+		r >= 0x202a && r <= 0x202e
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
+			isFormatRune(r) {
 			return -1
 		}
 		return r

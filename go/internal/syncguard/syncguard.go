@@ -109,7 +109,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -163,7 +165,7 @@ var (
 	// syncFeatureRe is a 'SyncManager' in window style
 	// feature test, literal possibly concatenated.
 	syncFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self|top|parent)\\b")
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	// syncAssignRe tracks variables assigned the
 	// service-worker registration, so r.sync.register
@@ -173,6 +175,43 @@ var (
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?\(?\s*` +
 			globalQualifier +
 			`navigator\s*\.\s*serviceWorker\s*\.\s*(ready\b|register\s*\()`)
+	// readyThenRe / registerThenRe track the registration
+	// parameter of a .then callback on serviceWorker.ready
+	// or serviceWorker.register(...), the common shape
+	// ready.then(r => r.sync.register(...)).
+	callbackParam = `(?:async\s*)?(?:function\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*\(\s*([A-Za-z_$][\w$]*)|\(\s*([A-Za-z_$][\w$]*)\s*(?:,[^)]*)?\)\s*=>|([A-Za-z_$][\w$]*)\s*=>)`
+	readyThenRe   = regexp.MustCompile(globalQualifier +
+		`navigator\s*\.\s*serviceWorker\s*\.\s*ready\s*\.\s*then\s*\(\s*` +
+		callbackParam)
+	registerStartRe = regexp.MustCompile(globalQualifier +
+		`navigator\s*\.\s*serviceWorker\s*\.\s*register\s*\(`)
+	thenCallbackRe = regexp.MustCompile(
+		`^\s*\.\s*then\s*\(\s*` + callbackParam)
+	// destrSyncRe / syncAliasRe track a sync manager taken
+	// directly off the awaited registration:
+	// const {sync} = await navigator.serviceWorker.ready
+	// const s = (await navigator.serviceWorker.ready).sync
+	destrSyncRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{\s*(?:[A-Za-z_$][\w$]*(?:\s*:\s*[A-Za-z_$][\w$]*)?\s*,\s*)*(sync|periodicSync)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:,[^}]*)?\}\s*=\s*(?:await\s*\(?\s*|\(\s*await\s+)` +
+			globalQualifier +
+			`navigator\s*\.\s*serviceWorker\s*\.\s*(ready\b|register\s*\()`)
+	syncAliasRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\(\s*await\s+` +
+			globalQualifier +
+			`navigator\s*\.\s*serviceWorker\s*\.\s*ready\s*\)\s*\.\s*(sync|periodicSync)\b`)
+	// Manager shadowing beyond a plain declaration:
+	// parameters, arrow parameters, catch, import and
+	// destructuring from a non-global object. Snippet-wide
+	// and scope-blind by design: prefer a missed quiet
+	// signal over a loud false positive on http.
+	syncManagerParamShadowRe = regexp.MustCompile(
+		`\bfunction\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\b(SyncManager|PeriodicSyncManager)\b` +
+			`|\((?:[^)]*,\s*)?(SyncManager|PeriodicSyncManager)\s*(?:,[^)]*)?\)\s*=>` +
+			`|\b(SyncManager|PeriodicSyncManager)\s*=>` +
+			`|\bcatch\s*\(\s*(SyncManager|PeriodicSyncManager)\b` +
+			`|\bimport\s+(?:\{[^}]*\b)?(SyncManager|PeriodicSyncManager)\b`)
+	syncManagerDestrShadowRe = regexp.MustCompile(
+		`\b(?:const|let|var)\s*\{[^}]*\b(SyncManager|PeriodicSyncManager)\b[^}]*\}\s*=\s*([A-Za-z_$][\w$]*)`)
 )
 
 // scan inventories one body: executable snippets only,
@@ -192,7 +231,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
-		tracked := map[string]bool{}
+		tr := &regTracker{code: code, reassign: map[string]*regexp.Regexp{}}
 		for _, m := range syncAssignRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
@@ -208,11 +247,86 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			} else if memberAfterCall(code, m[1]-1) {
 				continue
 			}
-			tracked[code[m[2]:m[3]]] = true
+			tr.assigns = append(tr.assigns,
+				trackedAssign{code[m[2]:m[3]], m[1]})
+		}
+		for _, m := range readyThenRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if name := callbackName(code, m); name != "" {
+				tr.assigns = append(tr.assigns, trackedAssign{name, m[1]})
+			}
+		}
+		for _, m := range registerStartRe.FindAllStringIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			callEnd := findCallEnd(code, m[1]-1)
+			if callEnd < 0 {
+				continue
+			}
+			tm := thenCallbackRe.FindStringSubmatchIndex(code[callEnd:])
+			if tm == nil {
+				continue
+			}
+			if name := callbackName(code[callEnd:], tm); name != "" {
+				tr.assigns = append(tr.assigns,
+					trackedAssign{name, callEnd + tm[1]})
+			}
+		}
+		type trackedManager struct {
+			name, verdict, shape string
+			pos                  int
+		}
+		var managers []trackedManager
+		addManager := func(kind, name string, pos int) {
+			if name == "" {
+				name = kind
+			}
+			verdict, shape := VerdictRegister, "sync.register"
+			if kind == "periodicSync" {
+				verdict, shape = VerdictPeriodicRegister, "periodicSync.register"
+			}
+			managers = append(managers, trackedManager{name, verdict, shape, pos})
+		}
+		for _, m := range destrSyncRe.FindAllStringSubmatchIndex(code, -1) {
+			// A member after ready/register(...) means the
+			// destructured value is that member's, not the
+			// registration's.
+			if code[m[6]:m[7]] == "ready" {
+				if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") ||
+					strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+					continue
+				}
+			} else if memberAfterCall(code, m[1]-1) {
+				continue
+			}
+			name := ""
+			if m[4] >= 0 {
+				name = code[m[4]:m[5]]
+			}
+			addManager(code[m[2]:m[3]], name, m[1])
+		}
+		for _, m := range syncAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			addManager(code[m[4]:m[5]], code[m[2]:m[3]], m[1])
+		}
+		if len(managers) > 64 {
+			managers = managers[:64]
+		}
+		for _, mgr := range managers {
+			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(mgr.name) +
+				`\s*\.\s*register\s*\(`)
+			for _, m := range useRe.FindAllStringIndex(code, -1) {
+				if m[0] > mgr.pos && boundaryBefore(code, m[0]) &&
+					!tr.reassignedBetween(mgr.name, mgr.pos, m[0]) {
+					emit(mgr.verdict, mgr.shape)
+				}
+			}
 		}
 		for _, m := range syncRegisterRe.FindAllStringSubmatchIndex(code, -1) {
 			chain := code[m[2]:m[3]]
-			if boundaryBefore(code, m[0]) && registrationReceiver(chain, tracked) {
+			if boundaryBefore(code, m[0]) && registrationReceiver(chain, m[0], tr) {
 				emit(VerdictRegister, "sync.register")
 			}
 		}
@@ -228,13 +342,29 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		for _, m := range periodicRegisterRe.FindAllStringSubmatchIndex(code, -1) {
 			chain := code[m[2]:m[3]]
-			if boundaryBefore(code, m[0]) && registrationReceiver(chain, tracked) {
+			if boundaryBefore(code, m[0]) && registrationReceiver(chain, m[0], tr) {
 				emit(VerdictPeriodicRegister, "periodicSync.register")
 			}
 		}
 		shadowed := map[string]bool{}
 		for _, m := range syncManagerShadowRe.FindAllStringSubmatch(code, -1) {
 			shadowed[m[1]] = true
+		}
+		for _, m := range syncManagerParamShadowRe.FindAllStringSubmatch(code, -1) {
+			for _, name := range m[1:] {
+				if name != "" {
+					shadowed[name] = true
+				}
+			}
+		}
+		for _, m := range syncManagerDestrShadowRe.FindAllStringSubmatch(code, -1) {
+			// const {SyncManager} = window is the platform
+			// interface itself, not a shadow.
+			switch m[2] {
+			case "window", "globalThis", "self", "top", "parent":
+			default:
+				shadowed[m[1]] = true
+			}
 		}
 		for _, m := range syncManagerRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
@@ -274,6 +404,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			name := ""
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
+				if len(name) > 64 {
+					break
+				}
 			}
 			switch name {
 			case "SyncManager":
@@ -285,18 +418,83 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 }
 
+// trackedAssign is a variable bound to the service-worker
+// registration at a position in the snippet.
+type trackedAssign struct {
+	name string
+	pos  int
+}
+
+// regTracker judges tracked-variable uses in one snippet:
+// a use counts only after its binding and only while the
+// variable has not been rebound in between.
+type regTracker struct {
+	code     string
+	assigns  []trackedAssign
+	reassign map[string]*regexp.Regexp
+}
+
+func (tr *regTracker) trackedAt(name string, use int) bool {
+	for _, a := range tr.assigns {
+		if a.name == name && a.pos <= use &&
+			!tr.reassignedBetween(name, a.pos, use) {
+			return true
+		}
+	}
+	return false
+}
+
+// reassignedBetween reports whether name is rebound
+// (assignment, compound assignment, ++/--, or an arrow
+// parameter of the same name) between from and to.
+// Comparisons (==, ===, >=) are not rebinding.
+func (tr *regTracker) reassignedBetween(name string, from, to int) bool {
+	re, ok := tr.reassign[name]
+	if !ok {
+		re = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*(?:\+\+|--|=>|[+\-*/%&|^]?=)`)
+		tr.reassign[name] = re
+	}
+	for _, loc := range re.FindAllStringIndex(tr.code[from:to], -1) {
+		if strings.HasSuffix(tr.code[from+loc[0]:from+loc[1]], "=>") {
+			return true
+		}
+		after := from + loc[1]
+		if after < to && (tr.code[after] == '=' || tr.code[after] == '>') {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// callbackName returns the captured callback parameter
+// name from a readyThenRe/thenCallbackRe match.
+func callbackName(code string, m []int) string {
+	for g := 1; g < len(m)/2; g++ {
+		if m[2*g] >= 0 {
+			return code[m[2*g]:m[2*g+1]]
+		}
+	}
+	return ""
+}
+
 // registrationReceiver reports whether a .sync.register
 // receiver chain carries service-worker registration
-// evidence: a tracked variable, a .registration
+// evidence: a tracked variable as the chain head (foo.r
+// is a property, not the tracked r), a .registration
 // segment, or a reg/registration-named receiver
 // (regulator-style names do not qualify).
-func registrationReceiver(chain string, tracked map[string]bool) bool {
+func registrationReceiver(chain string, use int, tr *regTracker) bool {
 	parts := strings.Split(chain, ".")
 	for i := range parts {
 		parts[i] = strings.TrimSpace(parts[i])
-		if parts[i] == "registration" || tracked[parts[i]] {
+		if parts[i] == "registration" {
 			return true
 		}
+	}
+	if tr.trackedAt(parts[0], use) {
+		return true
 	}
 	last := strings.ToLower(parts[len(parts)-1])
 	return last == "reg" || last == "sw" ||
@@ -307,7 +505,7 @@ func registrationReceiver(chain string, tracked map[string]bool) bool {
 // globalQualifier is an optional global-object qualifier
 // (window., globalThis. or self.); bracket access is
 // normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent)\s*\.\s*)?`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
@@ -434,11 +632,9 @@ func receiverEndsHere(code string, i int) bool {
 		!strings.HasPrefix(rest, "[")
 }
 
-// memberAfterCall reports whether the call whose
-// opening paren is at open is followed by a member
-// access or index, so the assigned value is a member
-// of the result, not the result itself.
-func memberAfterCall(code string, open int) bool {
+// findCallEnd returns the index just past the ) matching
+// the ( at open, or -1 when the call never closes.
+func findCallEnd(code string, open int) int {
 	depth := 0
 	for i := open; i < len(code); i++ {
 		switch code[i] {
@@ -447,13 +643,25 @@ func memberAfterCall(code string, open int) bool {
 		case ')':
 			depth--
 			if depth == 0 {
-				rest := strings.TrimSpace(code[i+1:])
-				return strings.HasPrefix(rest, ".") ||
-					strings.HasPrefix(rest, "[")
+				return i + 1
 			}
 		}
 	}
-	return false
+	return -1
+}
+
+// memberAfterCall reports whether the call whose
+// opening paren is at open is followed by a member
+// access or index, so the assigned value is a member
+// of the result, not the result itself.
+func memberAfterCall(code string, open int) bool {
+	end := findCallEnd(code, open)
+	if end < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(code[end:])
+	return strings.HasPrefix(rest, ".") ||
+		strings.HasPrefix(rest, "[")
 }
 
 // snippetMayMatch is the keyword prefilter: a snippet
@@ -462,7 +670,8 @@ func memberAfterCall(code string, open int) bool {
 // keyword carries a \u), so large benign bodies skip
 // the lexer entirely.
 func snippetMayMatch(snippet string, fragments ...string) bool {
-	if strings.Contains(snippet, `\u`) ||
+	if strings.Contains(snippet, `\u`) || strings.Contains(snippet, `\x`) ||
+		hasOctalEscape(snippet) ||
 		strings.Contains(snippet, "'+") || strings.Contains(snippet, "+'") ||
 		strings.Contains(snippet, `"+`) || strings.Contains(snippet, `+"`) {
 		// Escape-spelled and literal-concatenated
@@ -485,6 +694,20 @@ func snippetMayMatch(snippet string, fragments ...string) bool {
 // (127.1, 0x7f000001, 2130706433) with browser
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
+// hasOctalEscape reports whether the snippet carries a
+// backslash-digit escape, which can spell a keyword
+// letter inside a string literal ('\123\171ncManager')
+// with no plain fragment for the prefilter to see.
+func hasOctalEscape(snippet string) bool {
+	for i := 0; i+1 < len(snippet); i++ {
+		if snippet[i] == '\\' && snippet[i+1] >= '0' &&
+			snippet[i+1] <= '7' {
+			return true
+		}
+	}
+	return false
+}
+
 func isLoopbackHost(host string) bool {
 	host = foldHost(host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
@@ -552,7 +775,7 @@ func templateOf(raw string) string {
 			seg = seg[:i]
 		}
 		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 				return -1
 			}
 			return r

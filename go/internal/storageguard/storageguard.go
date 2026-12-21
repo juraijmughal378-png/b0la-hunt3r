@@ -31,6 +31,8 @@
 package storageguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -39,6 +41,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -66,20 +69,93 @@ type Entry struct {
 }
 
 // Detail renders the human sentence for the entry.
+// Hand-built entries get the same scrubbing Analyze
+// applies, so a secret-shaped method, template,
+// identity or shape never prints (wave 11, mirroring
+// cookieprefix 2026-12-19).
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	method := normalizeMethod(e.Method)
+	template := scrubTemplate(e.Template)
+	var idList []string
+	for _, id := range e.Identities {
+		if id = normalizeLabel(id); id != "" {
+			idList = append(idList, id)
+		}
+	}
+	ids := strings.Join(capDedup(idList), ", ")
+	var shapeList []string
+	for _, s := range e.Shapes {
+		if isKnownShape(s) {
+			shapeList = append(shapeList, s)
+		}
+	}
+	shapes := strings.Join(capDedup(shapeList), ", ")
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	if shapes == "" && len(e.Shapes) > 0 {
+		shapes = "unrecognised shapes"
+	}
 	switch e.Verdict {
 	case VerdictLocalSensitiveKey:
 		return fmt.Sprintf("%s %s writes a sensitive-shaped key to localStorage (%s) — any script on the origin can read it back, so one XSS exfiltrates it and it persists across sessions; signal only: the value may be harmless; fix if confirmed: keep tokens/secrets in HttpOnly cookies, never Web Storage; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictSessionSensitiveKey:
 		return fmt.Sprintf("%s %s writes a sensitive-shaped key to sessionStorage (%s) — readable by any script on the origin while the tab lives; signal only: the value may be harmless; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	default:
 		return fmt.Sprintf("%s %s uses Web Storage (%s) — inventoried so storage surface is visible beside the sensitive-key shapes; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	}
+}
+
+// capDedup de-duplicates a Detail list and caps it, so a
+// hand-built entry with a huge or repeated identity/shape
+// list cannot mint an unbounded Detail line (wave 41,
+// mirroring basetag wave 38).
+func capDedup(list []string) []string {
+	seen := map[string]bool{}
+	out := list[:0]
+	for _, v := range list {
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+		if len(out) == 64 {
+			break
+		}
+	}
+	return out
+}
+
+// isKnownShape reports whether a shape is one scan can
+// emit; Detail prints no other shape string.
+func isKnownShape(shape string) bool {
+	parts := strings.Split(shape, ":")
+	if len(parts) < 2 || len(parts) > 3 || !isStoreName(parts[0]) {
+		return false
+	}
+	switch parts[1] {
+	case "setItem", "getItem", "removeItem", "clear",
+		"property-write", "bracket-write",
+		"token-key", "password-key", "secret-key":
+	default:
+		return false
+	}
+	if len(parts) == 3 {
+		switch parts[2] {
+		case "token-key", "password-key", "secret-key", "dynamic-key":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Analyze inventories Web Storage usage shapes in served HTML/JS responses, loud first, then
@@ -250,17 +326,29 @@ var (
 		`(\?\?=|\|\|=|&&=|\+=|-=|\*\*=|\*=|/=|%=|<<=|>>>=|>>=|&=|\|=|\^=|=)`)
 	bracketAssignRe = regexp.MustCompile(`(` + pathPat + `)\s*\[\s*` +
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" +
-		`\s*\]\s*(\?\?=|\|\|=|&&=|\+=|=)`)
+		`\s*\]\s*(\?\?=|\|\|=|&&=|\+=|-=|\*\*=|\*=|/=|%=|<<=|>>>=|>>=|&=|\|=|\^=|=)`)
 	bracketDynamicRe = regexp.MustCompile(`(` + pathPat + `)\s*\[[^\]]*\]\s*` +
-		`(\?\?=|\|\|=|&&=|\+=|=)`)
-	methodCallRe  = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*(call|apply)\s*\(`)
-	boundCallRe   = regexp.MustCompile(`(` + pathPat + `)\s*\(`)
+		`(\?\?=|\|\|=|&&=|\+=|-=|\*\*=|\*=|/=|%=|<<=|>>>=|>>=|&=|\|=|\^=|=)`)
+	methodCallRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*(call|apply)\s*\(`)
+	reflectSetRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*(set|defineProperty|defineProperties|assign)\s*\(`)
+	incRe        = regexp.MustCompile(`(` + pathPat + `)\s*(\+\+|--)`)
+	prefixIncRe  = regexp.MustCompile(`(\+\+|--)\s*(` + pathPat + `)`)
+	bracketIncRe = regexp.MustCompile(`(` + pathPat + `)\s*\[\s*` +
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" +
+		`\s*\]\s*(\+\+|--)`)
+	boundCallRe = regexp.MustCompile(`(` + pathPat + `)\s*\(`)
+	// recv.method.bind(store)(key, v) and the .call/.apply
+	// spellings of the bound function (wave 41).
+	boundImmediateRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*bind\s*\(\s*(` +
+		pathPat + `)?\s*\)\s*(?:\.\s*(call|apply)\s*)?\(`)
+	bindExprRe = regexp.MustCompile(`^\(?\s*(` + pathPat +
+		`)\s*\.\s*bind\s*\(\s*(` + pathPat + `)?\s*\)\s*\)?$`)
 	destructureRe = regexp.MustCompile(`\{\s*([^{}]*)\}\s*=\s*(` + pathPat + `)`)
 	arrayDestrRe  = regexp.MustCompile(`\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]\s*=\s*\[\s*(` + pathPat + `)\s*\]`)
 	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 	declShadowRe  = regexp.MustCompile(`\b(?:const|let|var|class|function)\s+` +
-		`(localStorage|sessionStorage|window|globalThis|self)\b`)
-	commaShadowRe = regexp.MustCompile(`,\s*(localStorage|sessionStorage|window|globalThis|self)\s*=`)
+		`(localStorage|sessionStorage|window|globalThis|self|Reflect|Object|Storage|String)\b`)
+	commaShadowRe = regexp.MustCompile(`,\s*(localStorage|sessionStorage|window|globalThis|self|Reflect|Object|Storage|String)\s*=`)
 	funcParamsRe  = regexp.MustCompile(`\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(([^)]*)\)|` +
 		`\bfunction\s*\(([^)]*)\)`)
 	arrowParamsRe = regexp.MustCompile(`\(([^()]*)\)\s*=>`)
@@ -270,7 +358,14 @@ var (
 		`(setItem|getItem|removeItem|clear)\s*\.\s*bind\s*\(\s*(` + pathPat + `)\s*\)`)
 	rhsMethodRe = regexp.MustCompile(`^\s*(?:await\s+)?\(?\s*(` + pathPat + `)\s*\.\s*` +
 		`(setItem|getItem|removeItem|clear)\s*\)?\s*(?:$|[;,)\]}]|\|\||\?\?)`)
-	rhsPathRe    = regexp.MustCompile(`^\s*(?:await\s+)?\(?\s*(` + pathPat + `)\s*\)?\s*(?:$|[;,)\]}]|\|\||\?\?)`)
+	rhsPathRe = regexp.MustCompile(`^\s*(?:await\s+)?\(?\s*(` + pathPat + `)\s*\)?\s*(?:$|[;,)\]}]|\|\||\?\?)`)
+	// [store][0], {x: store}.x and {store}.store alias
+	// spellings, and a ternary whose branches agree
+	// (wave 41).
+	rhsArrayRe   = regexp.MustCompile(`^\s*(?:await\s+)?\(?\s*\[\s*(` + pathPat + `)\s*\]\s*\[\s*0\s*\]`)
+	rhsObjectRe  = regexp.MustCompile(`^\s*(?:await\s+)?\(?\s*\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*(` + pathPat + `)\s*\}\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	rhsShortRe   = regexp.MustCompile(`^\s*(?:await\s+)?\(?\s*\{\s*(` + pathPat + `)\s*\}\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	rhsTernaryRe = regexp.MustCompile(`^\s*[^?:;{}]+?\?\s*(` + pathPat + `)\s*:\s*(` + pathPat + `)\s*(?:$|[;,)\]}])`)
 	rhsEmptyRe   = regexp.MustCompile(`^\s*(?:null|undefined)\s*(?:$|[;,)\]}])`)
 	destrEntryRe = regexp.MustCompile(`^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=.*)?$`)
 	identStartRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*`)
@@ -299,6 +394,9 @@ const (
 	evBracketWrite
 	evMethodCall
 	evBoundCall
+	evReflectWrite
+	evIncWrite
+	evBoundImmediate
 )
 
 func (s *scanner) scanCode(code string, literals []string) {
@@ -365,9 +463,42 @@ func (s *scanner) scanCode(code string, literals []string) {
 			path:     normalizePath(code[m[2]:m[3]]),
 			callKind: code[m[4]:m[5]], argAt: m[1]})
 	}
+	for _, m := range reflectSetRe.FindAllStringSubmatchIndex(code, -1) {
+		// Reflect.set / Reflect.defineProperty /
+		// Object.defineProperty(receiver, key, ...) is a
+		// property write on the receiver (wave 11).
+		addEvent(scanEvent{at: m[0], kind: evReflectWrite,
+			path: normalizePath(code[m[2]:m[3]]),
+			name: code[m[4]:m[5]], argAt: m[1]})
+	}
+	for _, m := range boundImmediateRe.FindAllStringSubmatchIndex(code, -1) {
+		e := scanEvent{at: m[0], kind: evBoundImmediate,
+			path: normalizePath(code[m[2]:m[3]]), argAt: m[1]}
+		if m[4] >= 0 {
+			e.source = normalizePath(code[m[4]:m[5]])
+		}
+		if m[6] >= 0 {
+			e.callKind = code[m[6]:m[7]]
+		}
+		addEvent(e)
+	}
 	for _, m := range boundCallRe.FindAllStringSubmatchIndex(code, -1) {
 		addEvent(scanEvent{at: m[0], kind: evBoundCall,
 			path: normalizePath(code[m[2]:m[3]]), argAt: m[1]})
+	}
+	for _, m := range incRe.FindAllStringSubmatchIndex(code, -1) {
+		addEvent(scanEvent{at: m[0], kind: evIncWrite,
+			path: normalizePath(code[m[2]:m[3]])})
+	}
+	for _, m := range prefixIncRe.FindAllStringSubmatchIndex(code, -1) {
+		addEvent(scanEvent{at: m[0], kind: evIncWrite,
+			path: normalizePath(code[m[4]:m[5]])})
+	}
+	for _, m := range bracketIncRe.FindAllStringSubmatchIndex(code, -1) {
+		key, ok := concatLiterals(code[m[4]:m[5]], literals)
+		addEvent(scanEvent{at: m[0], kind: evBracketWrite,
+			path: normalizePath(code[m[2]:m[3]]),
+			key:  key, hasKey: ok, bracket: true})
 	}
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].at != events[j].at {
@@ -384,19 +515,62 @@ func (s *scanner) scanCode(code string, literals []string) {
 		case evOp:
 			if store := s.resolveReceiver(e.path); store != "" {
 				s.emitCall(code, literals, store, e.name, e.callKind, e.argAt)
+			} else if e.callKind != "" && s.isStoragePrototypePath(e.path) {
+				// Storage.prototype.setItem.call(store, key, v):
+				// emitCall verifies the this-argument is a
+				// real storage object and writes that one.
+				s.emitCall(code, literals, "localStorage", e.name, e.callKind, e.argAt)
+			}
+		case evReflectWrite:
+			if s.isReflectPath(e.path, e.name) {
+				if e.name == "assign" || e.name == "defineProperties" {
+					// Object.assign(store, {key: v, ...}) and
+					// Object.defineProperties(store, {key: {...}})
+					// write every own key of the source object
+					// (wave 23).
+					s.emitObjectWrite(code, literals, e.argAt,
+						e.name == "assign")
+				} else {
+					// Same argument shape as setItem.call:
+					// (receiver, key, ...) — emitCall resolves
+					// the receiver and reads the key literal.
+					s.emitCall(code, literals, "localStorage", "setItem", "call", e.argAt)
+				}
+			}
+		case evIncWrite:
+			// localStorage.token++ / --localStorage.token
+			// writes the key back (wave 23).
+			if i := strings.LastIndex(e.path, "."); i > 0 {
+				receiver, prop := e.path[:i], e.path[i+1:]
+				if store := s.resolveReceiver(receiver); store != "" &&
+					!isStorageMember(prop) {
+					s.emitPropWrite(store, prop, true, false)
+				}
 			}
 		case evBracketWrite:
 			if store := s.resolveReceiver(e.path); store != "" {
 				s.emitPropWrite(store, e.key, e.hasKey, true)
 			}
 		case evMethodCall:
-			if ref, ok := s.methodAlias[e.path]; ok {
+			if ref, ok := s.boundAlias[e.path]; ok && ref.store != "" {
+				// A bound method writes its bound store
+				// whatever this-argument call/apply pass.
+				s.emitBoundCall(code, literals, ref, e.callKind, e.argAt)
+			} else if ref, ok := s.methodAlias[e.path]; ok {
 				s.emitCall(code, literals, ref.store, ref.method, e.callKind, e.argAt)
+			} else if e.callKind == "apply" && s.isReflectPath(e.path, "apply") {
+				// Reflect.apply(store.setItem, store, [key, v])
+				// and the Storage.prototype spelling (wave 23).
+				s.emitReflectApply(code, literals, e.argAt)
 			}
 		case evBoundCall:
-			if ref, ok := s.boundAlias[e.path]; ok {
-				key, hasKey := literalExpr(code, literals, e.argAt)
+			if ref, ok := s.boundAlias[e.path]; ok && ref.store != "" {
+				key, hasKey := s.literalExpr(code, literals, e.argAt)
 				s.emitOp(ref.store, ref.method, key, hasKey)
+			}
+		case evBoundImmediate:
+			if ref, ok := s.resolveBindExpr(e.path, e.source); ok {
+				s.emitBoundCall(code, literals, ref, e.callKind, e.argAt)
 			}
 		}
 	}
@@ -460,7 +634,48 @@ func (s *scanner) collectShadows(code string) {
 }
 
 func isShadowName(name string) bool {
-	return name == "localStorage" || name == "sessionStorage" || isQualifier(name)
+	return name == "localStorage" || name == "sessionStorage" ||
+		name == "Reflect" || name == "Object" || name == "Storage" ||
+		name == "String" || isQualifier(name)
+}
+
+// isReflectPath reports whether a path denotes the global
+// Reflect or Object object (bare unshadowed, or qualified
+// through a global path), for Reflect.set /
+// Reflect.defineProperty / Object.defineProperty writes.
+func (s *scanner) isReflectPath(path, name string) bool {
+	switch name {
+	case "set", "apply":
+		if !strings.HasSuffix(path, "Reflect") {
+			return false
+		}
+	case "assign", "defineProperties":
+		if !strings.HasSuffix(path, "Object") {
+			return false
+		}
+	case "defineProperty":
+		if !strings.HasSuffix(path, "Reflect") &&
+			!strings.HasSuffix(path, "Object") {
+			return false
+		}
+	}
+	if i := strings.LastIndex(path, "."); i > 0 {
+		return s.isGlobalPath(path[:i])
+	}
+	return !s.shadowed[path] && !s.knownOther[path]
+}
+
+// isStoragePrototypePath reports whether a path denotes
+// Storage.prototype, whose setItem only writes when
+// called with a real storage this-argument.
+func (s *scanner) isStoragePrototypePath(path string) bool {
+	if path == "Storage.prototype" {
+		return !s.shadowed["Storage"] && !s.knownOther["Storage"]
+	}
+	if strings.HasSuffix(path, ".Storage.prototype") {
+		return s.isGlobalPath(strings.TrimSuffix(path, ".Storage.prototype"))
+	}
+	return false
 }
 
 func isQualifier(name string) bool {
@@ -531,7 +746,8 @@ func (s *scanner) classifyRHS(rhs string) rhsClass {
 	if m := rhsBindRe.FindStringSubmatch(rhs); m != nil {
 		receiver := normalizePath(m[1])
 		thisStore := s.resolveReceiver(normalizePath(m[3]))
-		if s.resolveReceiver(receiver) != "" && thisStore != "" {
+		if (s.resolveReceiver(receiver) != "" ||
+			s.isStoragePrototypePath(receiver)) && thisStore != "" {
 			return rhsClass{kind: "bound",
 				ref: methodRef{store: thisStore, method: m[2]}}
 		}
@@ -542,28 +758,79 @@ func (s *scanner) classifyRHS(rhs string) rhsClass {
 			return rhsClass{kind: "method",
 				ref: methodRef{store: store, method: m[2]}}
 		}
+		if s.isStoragePrototypePath(normalizePath(m[1])) {
+			// Unbound prototype method: only a .call/.apply
+			// with a storage this-argument writes (store "").
+			return rhsClass{kind: "method",
+				ref: methodRef{store: "", method: m[2]}}
+		}
 		return rhsClass{kind: "other"}
 	}
 	if rhsEmptyRe.MatchString(rhs) {
 		return rhsClass{kind: "empty"}
 	}
-	if m := rhsPathRe.FindStringSubmatch(rhs); m != nil {
+	if m := rhsArrayRe.FindStringSubmatch(rhs); m != nil {
+		return s.classifyPathValue(normalizePath(m[1]))
+	}
+	if m := rhsObjectRe.FindStringSubmatch(rhs); m != nil {
+		if m[1] == m[3] {
+			return s.classifyPathValue(normalizePath(m[2]))
+		}
+		return rhsClass{kind: "other"}
+	}
+	if m := rhsShortRe.FindStringSubmatch(rhs); m != nil {
 		path := normalizePath(m[1])
-		if ref, ok := s.boundAlias[path]; ok {
-			return rhsClass{kind: "bound", ref: ref}
+		if tail := path[strings.LastIndex(path, ".")+1:]; tail == m[2] {
+			return s.classifyPathValue(path)
 		}
-		if ref, ok := s.methodAlias[path]; ok {
-			return rhsClass{kind: "method", ref: ref}
+		return rhsClass{kind: "other"}
+	}
+	if m := rhsTernaryRe.FindStringSubmatch(rhs); m != nil {
+		// Only a ternary whose branches denote the same
+		// thing aliases it; disagreeing branches stay
+		// unknown rather than guessed (wave 41).
+		a := s.classifyPathValue(normalizePath(m[1]))
+		b := s.classifyPathValue(normalizePath(m[2]))
+		if a == b && a.kind != "other" {
+			return a
 		}
-		if store := s.resolveReceiver(path); store != "" {
-			return rhsClass{kind: "store", store: store}
+		return rhsClass{kind: "other"}
+	}
+	if m := rhsPathRe.FindStringSubmatch(rhs); m != nil {
+		return s.classifyPathValue(normalizePath(m[1]))
+	}
+	return rhsClass{kind: "other"}
+}
+
+// classifyPathValue classifies a bare path value: tracked
+// alias, storage object, global object, storage method,
+// known-empty, or other.
+func (s *scanner) classifyPathValue(path string) rhsClass {
+	if ref, ok := s.boundAlias[path]; ok {
+		return rhsClass{kind: "bound", ref: ref}
+	}
+	if ref, ok := s.methodAlias[path]; ok {
+		return rhsClass{kind: "method", ref: ref}
+	}
+	if store := s.resolveReceiver(path); store != "" {
+		return rhsClass{kind: "store", store: store}
+	}
+	if s.isGlobalPath(path) {
+		return rhsClass{kind: "global"}
+	}
+	if i := strings.LastIndex(path, "."); i > 0 &&
+		isStorageMethod(path[i+1:]) {
+		if store := s.resolveReceiver(path[:i]); store != "" {
+			return rhsClass{kind: "method",
+				ref: methodRef{store: store, method: path[i+1:]}}
 		}
-		if s.isGlobalPath(path) {
-			return rhsClass{kind: "global"}
+		if s.isStoragePrototypePath(path[:i]) {
+			return rhsClass{kind: "method",
+				ref: methodRef{store: "", method: path[i+1:]}}
 		}
-		if s.knownEmpty[path] {
-			return rhsClass{kind: "empty"}
-		}
+	}
+	if s.knownEmpty[path] {
+		return rhsClass{kind: "empty"}
 	}
 	return rhsClass{kind: "other"}
 }
@@ -599,7 +866,12 @@ func (s *scanner) processAssign(e scanEvent) {
 		receiver, prop := e.path[:i], e.path[i+1:]
 		if store := s.resolveReceiver(receiver); store != "" {
 			switch e.op {
-			case "=", "+=", "??=", "||=", "&&=":
+			// Every compound assignment is a
+			// read-modify-write of the key, not
+			// just += (wave 41).
+			case "=", "+=", "-=", "*=", "/=", "%=", "**=",
+				"<<=", ">>=", ">>>=", "&=", "|=", "^=",
+				"??=", "||=", "&&=":
 				if !isStorageMember(prop) {
 					s.emitPropWrite(store, prop, true, false)
 				}
@@ -699,6 +971,63 @@ func isStorageMethod(name string) bool {
 	return false
 }
 
+// resolveBindExpr resolves fn.bind(thisArg) where fn is a
+// storage method, a Storage.prototype method, or a tracked
+// method/bound alias. The bound store is the this-argument
+// (rebinding a bound function keeps its first store); a
+// bind to a non-storage this throws on call and writes
+// nothing (wave 41).
+func (s *scanner) resolveBindExpr(fn, thisPath string) (methodRef, bool) {
+	if ref, ok := s.boundAlias[fn]; ok && ref.store != "" {
+		return ref, true
+	}
+	store := s.resolveReceiver(thisPath)
+	if store == "" {
+		return methodRef{}, false
+	}
+	if ref, ok := s.methodAlias[fn]; ok {
+		return methodRef{store: store, method: ref.method}, true
+	}
+	if i := strings.LastIndex(fn, "."); i > 0 &&
+		isStorageMethod(fn[i+1:]) &&
+		(s.resolveReceiver(fn[:i]) != "" ||
+			s.isStoragePrototypePath(fn[:i])) {
+		return methodRef{store: store, method: fn[i+1:]}, true
+	}
+	return methodRef{}, false
+}
+
+// emitBoundCall records a bound storage method invocation:
+// plain, .call and .apply spellings all write the bound
+// store, ignoring any this-argument (wave 41).
+func (s *scanner) emitBoundCall(code string, literals []string,
+	ref methodRef, callKind string, argAt int) {
+	switch callKind {
+	case "":
+		key, hasKey := s.literalExpr(code, literals, argAt)
+		s.emitOp(ref.store, ref.method, key, hasKey)
+	case "apply":
+		_, keyAt, ok := splitFirstArg(code, argAt)
+		if !ok {
+			return
+		}
+		keyAt = skipSpace(code, keyAt)
+		if keyAt < len(code) && code[keyAt] == '[' {
+			key, hasKey := s.literalExpr(code, literals, keyAt+1)
+			s.emitOp(ref.store, ref.method, key, hasKey)
+			return
+		}
+		s.emitOp(ref.store, ref.method, "", false)
+	default: // call
+		_, keyAt, ok := splitFirstArg(code, argAt)
+		if !ok {
+			return
+		}
+		key, hasKey := s.literalExpr(code, literals, keyAt)
+		s.emitOp(ref.store, ref.method, key, hasKey)
+	}
+}
+
 // emitCall records a storage method call, resolving the
 // key literal for plain, .call and .apply spellings. For
 // call/apply the this-argument must itself resolve to a
@@ -706,7 +1035,7 @@ func isStorageMethod(name string) bool {
 func (s *scanner) emitCall(code string, literals []string,
 	store, method, callKind string, argAt int) {
 	if callKind == "" {
-		key, hasKey := literalExpr(code, literals, argAt)
+		key, hasKey := s.literalExpr(code, literals, argAt)
 		s.emitOp(store, method, key, hasKey)
 		return
 	}
@@ -721,15 +1050,271 @@ func (s *scanner) emitCall(code string, literals []string,
 	if callKind == "apply" {
 		keyAt = skipSpace(code, keyAt)
 		if keyAt < len(code) && code[keyAt] == '[' {
-			key, hasKey := literalExpr(code, literals, keyAt+1)
+			key, hasKey := s.literalExpr(code, literals, keyAt+1)
 			s.emitOp(thisStore, method, key, hasKey)
 			return
 		}
 		s.emitOp(thisStore, method, "", false)
 		return
 	}
-	key, hasKey := literalExpr(code, literals, keyAt)
+	key, hasKey := s.literalExpr(code, literals, keyAt)
 	s.emitOp(thisStore, method, key, hasKey)
+}
+
+type argRange struct{ start, end int }
+
+// splitArgs splits a call argument list starting just
+// after '(' into top-level argument ranges, bounded so a
+// crafted comma-less call cannot force a quadratic scan.
+func splitArgs(code string, i int) ([]argRange, bool) {
+	limit := i + 16384
+	if limit > len(code) {
+		limit = len(code)
+	}
+	var args []argRange
+	depth, start := 0, i
+	for j := i; j < limit; j++ {
+		switch code[j] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				if code[j] != ')' {
+					return nil, false
+				}
+				return append(args, argRange{start, j}), true
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				args = append(args, argRange{start, j})
+				start = j + 1
+				if len(args) > 16 {
+					return nil, false
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// emitObjectWrite records Object.assign /
+// Object.defineProperties writes onto a storage object:
+// every literal own key of each source object is a
+// property write; a non-literal source or computed key
+// is one dynamic write (wave 23).
+func (s *scanner) emitObjectWrite(code string, literals []string, argAt int, assign bool) {
+	args, ok := splitArgs(code, argAt)
+	if !ok || len(args) < 2 {
+		return
+	}
+	target := normalizePath(strings.TrimSpace(code[args[0].start:args[0].end]))
+	store := s.resolveReceiver(target)
+	if store == "" {
+		return
+	}
+	sources := args[1:]
+	if !assign {
+		sources = sources[:1]
+	}
+	for _, src := range sources {
+		at := skipSpace(code, src.start)
+		if at >= src.end || code[at] != '{' {
+			s.emitPropWrite(store, "", false, true)
+			continue
+		}
+		keys, dynamic := objectLiteralKeys(code, literals, at)
+		for _, key := range keys {
+			s.emitPropWrite(store, key, true, false)
+		}
+		for ; dynamic > 0; dynamic-- {
+			s.emitPropWrite(store, "", false, true)
+		}
+		if len(keys) == 0 && dynamic == 0 {
+			s.emitPropWrite(store, "", false, true)
+		}
+	}
+}
+
+// objectLiteralKeys reads the top-level keys of an object
+// literal at code[start]=='{': identifier, string-literal
+// (concatenated) and computed-literal keys, shorthand and
+// get/set/async spellings included. Spread and computed
+// dynamic keys count as dynamic. Bounded in scan and count.
+func objectLiteralKeys(code string, literals []string, start int) ([]string, int) {
+	return objectLiteralKeysDepth(code, literals, start, 0)
+}
+
+func objectLiteralKeysDepth(code string, literals []string, start, depth int) ([]string, int) {
+	limit := start + 16384
+	if limit > len(code) {
+		limit = len(code)
+	}
+	var keys []string
+	dynamic := 0
+	i := start + 1
+	for i < limit && len(keys)+dynamic < 128 {
+		i = skipSpace(code, i)
+		if i >= limit || code[i] == '}' {
+			break
+		}
+		if code[i] == ',' {
+			i++
+			continue
+		}
+		// {...{access_token: v}} writes the inner
+		// literal's keys; spread of anything else is
+		// dynamic (wave 41).
+		spreadLiteral := false
+		if strings.HasPrefix(code[i:], "...") && depth < 8 {
+			if j := skipSpace(code, i+3); j < limit && code[j] == '{' {
+				inner, innerDynamic := objectLiteralKeysDepth(
+					code, literals, j, depth+1)
+				keys = append(keys, inner...)
+				dynamic += innerDynamic
+				i = j
+				spreadLiteral = true
+			}
+		}
+		if !spreadLiteral {
+			key, hasKey, next := objectKeyAt(code, literals, i)
+			if hasKey {
+				keys = append(keys, key)
+			} else {
+				dynamic++
+			}
+			i = next
+		}
+		// Skip the rest of this entry to its top-level
+		// comma or the object's closing brace.
+		braceDepth := 0
+		for i < limit {
+			switch code[i] {
+			case '(', '[', '{':
+				braceDepth++
+			case ')', ']':
+				if braceDepth > 0 {
+					braceDepth--
+				}
+			case '}':
+				if braceDepth == 0 {
+					return keys, dynamic
+				}
+				braceDepth--
+			case ',':
+				if braceDepth == 0 {
+					i++
+					goto nextEntry
+				}
+			}
+			i++
+		}
+	nextEntry:
+	}
+	return keys, dynamic
+}
+
+// objectKeyAt parses one object-literal key at i,
+// returning the key, whether it is literal, and where
+// the entry remainder begins.
+func objectKeyAt(code string, literals []string, i int) (string, bool, int) {
+	if strings.HasPrefix(code[i:], "...") {
+		return "", false, i + 3
+	}
+	if m := placeholderRe.FindStringSubmatch(code[i:]); m != nil {
+		key := literalValue(literals, m[1])
+		j := skipSpace(code, i+len(m[0]))
+		for j < len(code) && code[j] == '+' {
+			next := skipSpace(code, j+1)
+			m2 := placeholderRe.FindStringSubmatch(code[next:])
+			if m2 == nil {
+				return "", false, j
+			}
+			key += literalValue(literals, m2[1])
+			if len(key) > 65536 {
+				return "", false, next
+			}
+			j = skipSpace(code, next+len(m2[0]))
+		}
+		return key, true, j
+	}
+	if code[i] == '[' {
+		inner := skipSpace(code, i+1)
+		if key, ok, next := objectKeyAt(code, literals, inner); ok {
+			if end := skipSpace(code, next); end < len(code) && code[end] == ']' {
+				return key, true, end + 1
+			}
+		}
+		return "", false, i + 1
+	}
+	if name := identStartRe.FindString(code[i:]); name != "" {
+		j := skipSpace(code, i+len(name))
+		// get/set/async prefixes: the real key follows.
+		if (name == "get" || name == "set" || name == "async") &&
+			j < len(code) && code[j] != ':' && code[j] != ',' &&
+			code[j] != '}' && code[j] != '(' {
+			return objectKeyAt(code, literals, j)
+		}
+		return name, true, j
+	}
+	// Numeric or other key shapes: literal, never sensitive.
+	j := i
+	for j < len(code) && code[j] != ':' && code[j] != ',' && code[j] != '}' {
+		j++
+	}
+	return code[i:j], true, j
+}
+
+// emitReflectApply records Reflect.apply(fn, thisArg,
+// [key, ...]) where fn is a storage method, a
+// Storage.prototype method or a tracked method/bound
+// alias; the this-argument (or the bound store) is the
+// object written (wave 23).
+func (s *scanner) emitReflectApply(code string, literals []string, argAt int) {
+	args, ok := splitArgs(code, argAt)
+	if !ok || len(args) < 3 {
+		return
+	}
+	fnText := strings.TrimSpace(code[args[0].start:args[0].end])
+	fn := normalizePath(strings.Trim(fnText, "()"))
+	var ref methodRef
+	if m := bindExprRe.FindStringSubmatch(fnText); m != nil {
+		// Reflect.apply(store.setItem.bind(store), null,
+		// [key, v]): the bound store is written (wave 41).
+		bound, ok := s.resolveBindExpr(normalizePath(m[1]),
+			normalizePath(m[2]))
+		if !ok {
+			return
+		}
+		ref = bound
+	} else if bound, ok := s.boundAlias[fn]; ok {
+		ref = bound
+	} else if alias, ok := s.methodAlias[fn]; ok {
+		ref = alias
+	} else if i := strings.LastIndex(fn, "."); i > 0 &&
+		isStorageMethod(fn[i+1:]) &&
+		(s.resolveReceiver(fn[:i]) != "" ||
+			s.isStoragePrototypePath(fn[:i])) {
+		ref = methodRef{method: fn[i+1:]}
+	} else {
+		return
+	}
+	store := ref.store
+	if store == "" {
+		thisArg := normalizePath(strings.TrimSpace(
+			code[args[1].start:args[1].end]))
+		store = s.resolveReceiver(thisArg)
+		if store == "" {
+			return
+		}
+	}
+	at := skipSpace(code, args[2].start)
+	if at < args[2].end && code[at] == '[' {
+		key, hasKey := s.literalExpr(code, literals, at+1)
+		s.emitOp(store, ref.method, key, hasKey)
+		return
+	}
+	s.emitOp(store, ref.method, "", false)
 }
 
 // splitFirstArg returns the first argument text and the
@@ -810,7 +1395,26 @@ func (s *scanner) addSensitive(store, category string) {
 // literalExpr reads a string literal or a concatenation
 // of string literals at or after i in lexed code. A
 // literal glued to a dynamic part is dynamic, not a key.
-func literalExpr(code string, literals []string, i int) (string, bool) {
+// String("key") and "key".toString()/.valueOf() name the
+// same literal key (wave 41); a shadowed String does not.
+func (s *scanner) literalExpr(code string, literals []string, i int) (string, bool) {
+	key, end, ok := s.literalExprEnd(code, literals, i, 0)
+	if !ok {
+		return "", false
+	}
+	end = skipSpace(code, end)
+	if end < len(code) && code[end] != ',' && code[end] != ')' &&
+		code[end] != ']' && code[end] != '}' {
+		return "", false
+	}
+	return key, true
+}
+
+func (s *scanner) literalExprEnd(code string, literals []string,
+	i, depth int) (string, int, bool) {
+	if depth > 8 {
+		return "", 0, false
+	}
 	i = skipSpace(code, i)
 	parens := 0
 	for i < len(code) && code[i] == '(' {
@@ -819,33 +1423,69 @@ func literalExpr(code string, literals []string, i int) (string, bool) {
 	}
 	var b strings.Builder
 	for {
-		m := placeholderRe.FindStringSubmatch(code[i:])
-		if m == nil {
-			return "", false
+		part, next, ok := s.literalPart(code, literals, i, depth)
+		if !ok {
+			return "", 0, false
 		}
-		b.WriteString(literalValue(literals, m[1]))
+		b.WriteString(part)
 		if b.Len() > 65536 {
-			return "", false
+			return "", 0, false
 		}
-		i = skipSpace(code, i+len(m[0]))
-		if i < len(code) && code[i] == '+' {
-			next := skipSpace(code, i+1)
-			if placeholderRe.MatchString(code[next:]) {
-				i = next
-				continue
+		i = skipSpace(code, next)
+		// "key".toString() / .valueOf() is the same key.
+		for _, suffix := range []string{".toString()", ".valueOf()"} {
+			if strings.HasPrefix(code[i:], suffix) {
+				i = skipSpace(code, i+len(suffix))
 			}
-			return "", false // dynamic concatenation
 		}
-		for parens > 0 && i < len(code) && code[i] == ')' {
-			parens--
+		if i < len(code) && code[i] == '+' {
 			i = skipSpace(code, i+1)
+			continue
 		}
-		if i < len(code) && code[i] != ',' && code[i] != ')' &&
-			code[i] != ']' && code[i] != '}' {
-			return "", false
-		}
-		return b.String(), true
+		break
 	}
+	for parens > 0 && i < len(code) && code[i] == ')' {
+		parens--
+		i = skipSpace(code, i+1)
+	}
+	if parens > 0 {
+		return "", 0, false
+	}
+	return b.String(), i, true
+}
+
+// literalPart reads one concatenation part: a placeholder
+// literal or a String(...) wrapper around a literal
+// expression.
+func (s *scanner) literalPart(code string, literals []string,
+	i, depth int) (string, int, bool) {
+	if m := placeholderRe.FindStringSubmatch(code[i:]); m != nil {
+		return literalValue(literals, m[1]), i + len(m[0]), true
+	}
+	rest := code[i:]
+	for _, qualifier := range []string{"window.", "globalThis.", "self."} {
+		if strings.HasPrefix(rest, qualifier) &&
+			s.isGlobalPath(strings.TrimSuffix(qualifier, ".")) {
+			rest = rest[len(qualifier):]
+			i += len(qualifier)
+			break
+		}
+	}
+	if strings.HasPrefix(rest, "String") &&
+		!s.shadowed["String"] && !s.knownOther["String"] {
+		j := skipSpace(code, i+len("String"))
+		if j < len(code) && code[j] == '(' {
+			key, end, ok := s.literalExprEnd(code, literals, j+1, depth+1)
+			if !ok {
+				return "", 0, false
+			}
+			end = skipSpace(code, end)
+			if end < len(code) && code[end] == ')' {
+				return key, end + 1, true
+			}
+		}
+	}
+	return "", 0, false
 }
 
 // concatLiterals joins the placeholder literals of a
@@ -897,7 +1537,10 @@ func normalizePath(path string) string {
 // (token_type, jwt_issuer, password_hint) are not
 // sensitive, while accessToken/client_secret/apiKey are.
 func keyCategory(key string) string {
-	segments := keySegments(key)
+	// Fullwidth, homoglyph and format-character spellings
+	// name the same credential shape (tоken, ｔｏｋｅｎ,
+	// tok\u200ben) (wave 23).
+	segments := keySegments(foldLookalikes(key))
 	if len(segments) == 0 {
 		return ""
 	}
@@ -918,6 +1561,8 @@ func keyCategory(key string) string {
 	}{
 		{"password", []string{"password", "passwd", "pwd"}},
 		{"secret", []string{"secret", "apikey", "privatekey",
+			"encryptionkey", "signingkey", "masterkey",
+			"sessionkey", "authkey", "accesskey",
 			"credential", "credentials"}},
 		{"token", []string{"token", "jwt"}},
 	} {
@@ -952,6 +1597,11 @@ var metadataSegments = map[string]bool{
 // Tokenizer, secretary and passwordless match none.
 func segmentMatches(seg, kw string) bool {
 	seg = strings.TrimRight(seg, "0123456789")
+	// Plural key names (tokens, secrets, refreshTokens)
+	// hold the same credential shape (wave 11).
+	if strings.HasSuffix(seg, "s") && segmentMatches(seg[:len(seg)-1], kw) {
+		return true
+	}
 	if seg == kw {
 		return true
 	}
@@ -969,7 +1619,8 @@ func segmentMatches(seg, kw string) bool {
 
 // keySegments splits a key name on non-alphanumerics and
 // camel-case transitions, lower-cased. Adjacent
-// api/private + key segments fuse into apikey/privatekey.
+// api/private/encryption/signing/master/session/auth/
+// access + key segments fuse into the compound.
 func keySegments(key string) []string {
 	var segments []string
 	var cur strings.Builder
@@ -1000,8 +1651,12 @@ func keySegments(key string) []string {
 	flush()
 	fused := segments[:0]
 	for i := 0; i < len(segments); i++ {
-		if (segments[i] == "api" || segments[i] == "private") &&
-			i+1 < len(segments) && segments[i+1] == "key" {
+		if (segments[i] == "api" || segments[i] == "private" ||
+			segments[i] == "encryption" || segments[i] == "signing" ||
+			segments[i] == "master" || segments[i] == "session" ||
+			segments[i] == "auth" || segments[i] == "access") &&
+			i+1 < len(segments) &&
+			(segments[i+1] == "key" || segments[i+1] == "keys") {
 			fused = append(fused, segments[i]+"key")
 			i++
 			continue
@@ -1025,6 +1680,7 @@ func isStorageMember(prop string) bool {
 // parses after decoding is decoded and re-parsed
 // (the decoded host must be plain host characters).
 func parsePage(raw string) (*url.URL, error) {
+	raw = normalizeRawURL(raw)
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -1056,11 +1712,13 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control/format characters, so padded spellings of one
-// identity aggregate together and a label cannot inject
-// lines into a rendered detail. Empty stays "".
+// normalizeLabel folds an identity label: lookalikes and
+// format characters fold so spelling twins aggregate,
+// case folds, and a secret/email-shaped or oversized
+// label renders {redacted}~hash so distinct labels stay
+// distinct without printing (wave 11). Empty stays "".
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) {
 			return ' '
@@ -1070,7 +1728,32 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	label = strings.ToLower(strings.Join(strings.Fields(label), " "))
+	if label == "" {
+		return ""
+	}
+	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		isCredentialPairLabel(label) ||
+		utf8.RuneCountInString(label) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+// isCredentialPairLabel reports whether a label is a
+// credential name=value or name:value pair
+// (token=..., access_token:...), whose value must not
+// print as an identity (wave 41).
+func isCredentialPairLabel(label string) bool {
+	if isSensitiveNameValue(label) {
+		return true
+	}
+	if name, _, ok := strings.Cut(label, ":"); ok &&
+		(keyCategory(name) != "" || isColonCredentialName(name)) {
+		return true
+	}
+	return false
 }
 
 // isFormatRune reports zero-width / bidi format
@@ -1084,9 +1767,10 @@ func isFormatRune(r rune) bool {
 		r >= 0xfe00 && r <= 0xfe0f
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace, control and format characters inside it,
-// so " post " and "P OST" aggregate with POST.
+// normalizeMethod folds a method: fullwidth/format
+// spellings aggregate with the plain verb, and a
+// secret-shaped, oversized or non-method-shaped method
+// renders {redacted} instead of printing (wave 11).
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
@@ -1094,8 +1778,149 @@ func normalizeMethod(method string) string {
 			return -1
 		}
 		return r
-	}, method)
-	return strings.ToUpper(method)
+	}, foldLookalikes(method))
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) || utf8.RuneCountInString(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// homoglyph letters to the Latin letter they imitate and
+// drops format/bidi/variation characters, so spelling
+// twins aggregate and spoofing bytes never print.
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
+		return foldFullwidthFormatRune(r)
+	}, s)
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (𝐭𝐨𝐤𝐞𝐧, ⓣⓞⓚⓔⓝ), so lookalike key names
+// classify like the plain spelling (wave 41). Hostnames
+// deliberately do not use this: a mathematical
+// localhost is not loopback.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
+// foldFullwidthFormat is foldLookalikes without the
+// homoglyph fold, for hostnames.
+func foldFullwidthFormat(s string) string {
+	return strings.Map(foldFullwidthFormatRune, s)
+}
+
+func foldFullwidthFormatRune(r rune) rune {
+	switch {
+	case r >= 0xff01 && r <= 0xff5e:
+		return r - 0xfee0
+	case r == 0x3000:
+		return ' '
+	case r == 0x00ad || r == 0x061c || r == 0x180e ||
+		r >= 0x200b && r <= 0x200f ||
+		r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 ||
+		r >= 0x2066 && r <= 0x206f ||
+		r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+		return -1
+	}
+	return r
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ν': 'v', 'κ': 'k',
+	'ι': 'i', 'ω': 'w', 'χ': 'x',
+}
+
+// containsSecretShape reports whether a string carries a
+// credential shape anywhere: a known provider prefix
+// glued into it, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+		"akia", "asia", "aiza", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' ||
+			r == ',' || r == ';' || r == '{' || r == '}'
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeRawURL applies the WHATWG cleanups a browser
+// applies before navigating: leading/trailing C0-or-space
+// trimmed, tab/CR/LF removed anywhere, and for the
+// special http/https schemes backslashes are slashes and
+// a missing "//" still names a host (wave 11).
+func normalizeRawURL(raw string) string {
+	// A BOM / format-character prefix is recorder drift,
+	// not part of the scheme (wave 41).
+	raw = strings.TrimFunc(raw, func(r rune) bool {
+		return r <= 0x20 || r == 0xfeff || r == 0x200b ||
+			r == 0x2060 || r == 0x00ad
+	})
+	raw = wsStripReplacer.Replace(raw)
+	if i := strings.Index(raw, ":"); i > 0 {
+		scheme := strings.ToLower(raw[:i])
+		if scheme == "http" || scheme == "https" {
+			rest := strings.ReplaceAll(raw[i+1:], "\\", "/")
+			if !strings.HasPrefix(rest, "//") {
+				rest = "//" + strings.TrimLeft(rest, "/")
+			}
+			raw = scheme + ":" + rest
+		}
+	}
+	return raw
 }
 
 // isLoopbackHost reports whether the host is one
@@ -1107,7 +1932,12 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	// Fullwidth and unicode-dot spellings name the same
+	// host in a browser; homoglyphs deliberately do not
+	// fold — a Cyrillic lookalike is external (wave 11).
+	host = foldFullwidthFormat(host)
+	host = strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(host)
+	host = strings.TrimRight(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -1170,28 +2000,105 @@ func templateOf(raw string) string {
 		return "/"
 	}
 	parts := []string{}
-	for _, seg := range strings.FieldsFunc(u.Path, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
+	escaped := u.EscapedPath()
+	if escaped == "" {
+		escaped = u.Path
+	}
+	for _, seg := range strings.Split(escaped, "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		if seg == "" {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			decoded = seg
+		}
+		// Percent-encoded lookalike/format bytes fold
+		// like their literal spellings (wave 23).
+		decoded = foldLookalikes(decoded)
+		if decoded == "" || decoded == "." {
 			continue
 		}
-		switch {
-		case hasControlOrFormat(seg), isSensitiveNameValue(seg):
-			parts = append(parts, "{redacted}")
-		case isIDShaped(seg):
-			parts = append(parts, "{id}")
-		default:
-			parts = append(parts, models.FoldPathSegment(seg))
+		if decoded == ".." {
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
+			}
+			continue
 		}
+		// An encoded slash/backslash is one segment, not
+		// a separator: it neither resolves dot segments
+		// nor groups with the split spelling, and a
+		// credential-shaped part redacts the whole
+		// segment (wave 23).
+		if strings.ContainsAny(decoded, "/\\") {
+			redact := false
+			for _, part := range strings.FieldsFunc(decoded,
+				func(r rune) bool { return r == '/' || r == '\\' }) {
+				if keyCategory(part) != "" ||
+					isSensitiveNameValue(part+"=x") ||
+					containsSecretShape(part) {
+					redact = true
+				}
+			}
+			if redact {
+				parts = append(parts, "{redacted}")
+			} else {
+				seg = strings.NewReplacer("%2f", "%2F", "%5c", "%5C").Replace(seg)
+				parts = append(parts, scrubSegment(seg))
+			}
+			continue
+		}
+		parts = append(parts, scrubSegment(decoded))
 	}
 	if len(parts) == 0 {
 		return "/"
 	}
 	return "/" + strings.Join(parts, "/")
+}
+
+// scrubSegment folds one template segment for display:
+// lookalike spellings aggregate with the plain segment,
+// and oversized, secret-shaped, credential-pair and
+// control/format-bearing segments never print (wave 11).
+func scrubSegment(seg string) string {
+	seg = foldLookalikes(seg)
+	switch {
+	case hasControlOrFormat(seg), isSensitiveNameValue(seg),
+		utf8.RuneCountInString(seg) > 128,
+		containsSecretShape(strings.Trim(seg, "{}")):
+		return "{redacted}"
+	case isIDShaped(seg):
+		return "{id}"
+	}
+	if name, _, ok := strings.Cut(seg, ":"); ok &&
+		(isSensitiveNameValue(name+"=x") ||
+			isColonCredentialName(name)) {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// scrubTemplate applies segment hygiene to a whole
+// template (hand-built entries included).
+func scrubTemplate(template string) string {
+	parts := strings.Split(foldLookalikes(template), "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		parts[i] = scrubSegment(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+// isColonCredentialName names the userinfo-shaped colon
+// pairs (user:secret) that must never print; plain word
+// pairs such as en:us stay route structure.
+func isColonCredentialName(name string) bool {
+	switch strings.ToLower(foldLookalikes(name)) {
+	case "user", "username", "root", "admin":
+		return true
+	}
+	return false
 }
 
 // hasControlOrFormat reports whether a decoded path
