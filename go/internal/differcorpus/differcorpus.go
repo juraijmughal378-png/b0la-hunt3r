@@ -1,0 +1,263 @@
+// Package differcorpus is the labelled calibration corpus for
+// differ's content-type normalisation profiles
+// (differ.ProfileJSON/HTML/XML/Form/Text, Week 5 preparation,
+// 2026-12-22; see internal/differ/profile.go and
+// docs/week5-fp-audit.md).
+//
+// Each Pair is two synthetic bodies with a ground-truth label:
+//
+//   - dynamic-only pairs differ only in content a profile is
+//     meant to mask (request/trace IDs, ad slots, tracking
+//     parameters, server timings, relative times, CSRF tokens,
+//     cache-busters, field/attribute order, …) and must compare
+//     EQUAL under that profile — a miss is false-positive noise
+//     that would drown a real access-control signal;
+//   - private-difference pairs differ in object identity or
+//     private content (owner, note, balance, recommendations,
+//     a canary, presence-vs-absence state, …), usually alongside
+//     rotating dynamic content, and must compare DIFFERENT — a
+//     miss is a false equality, the dangerous direction: private
+//     data of one identity could be waved through as "same body".
+//
+// Score runs every pair through differ.DiffAs and reports the
+// two failure directions separately, overall and per profile,
+// so a profile change that trades one direction for the other
+// is visible instead of hiding inside a single accuracy number.
+//
+// The corpus is calibration/triage evidence only, like the
+// profiles themselves: passing it does not make a profile
+// equality proof-grade, and no pair here is fed to a proof path.
+// All bodies are invented; no real account data, credentials or
+// lab captures are included. Pure and offline: no I/O, no
+// mutation of caller data, deterministic output order.
+package differcorpus
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
+)
+
+// Pair kinds. Kind is descriptive; ExpectEqual is the label
+// Score judges against.
+const (
+	KindDynamicOnly       = "dynamic-only"
+	KindPrivateDifference = "private-difference"
+)
+
+// Pair is one labelled body pair. ContentType is the header
+// value that must map to Profile via
+// differ.ProfileForContentType, so the corpus also pins the
+// content-type routing each pair relies on.
+type Pair struct {
+	ID          string
+	Profile     differ.Profile
+	ContentType string
+	Kind        string
+	A           string
+	B           string
+	ExpectEqual bool
+	Note        string
+}
+
+// Result is the scored outcome of one pair.
+type Result struct {
+	PairID        string
+	Profile       differ.Profile
+	Kind          string
+	ExpectedEqual bool
+	ActualEqual   bool
+	Pass          bool
+	// Differences is how many differences differ.DiffAs
+	// reported (0 when it judged the pair equal).
+	Differences int
+}
+
+// ProfileScore aggregates results for one profile.
+// FalseEqual counts private-difference pairs judged equal
+// (the dangerous miss); FalseDifferent counts dynamic-only
+// pairs judged different (false-positive noise). Accuracy is
+// Passed/Total, 0 when Total is 0.
+type ProfileScore struct {
+	Profile        differ.Profile
+	Total          int
+	Passed         int
+	Failed         int
+	FalseEqual     int
+	FalseDifferent int
+	Accuracy       float64
+}
+
+// Report is the whole-corpus scorecard. ByProfile is in
+// canonical profile order (json, html, xml, form, text, then
+// any other profile alphabetically); Results keep input order;
+// Failures is the failing subset of Results, also in input
+// order. Accuracy is Passed/Total, 0 for an empty input.
+type Report struct {
+	Total          int
+	Passed         int
+	Failed         int
+	FalseEqual     int
+	FalseDifferent int
+	Accuracy       float64
+	ByProfile      []ProfileScore
+	Results        []Result
+	Failures       []Result
+}
+
+// Corpus returns a copy of the built-in labelled pairs:
+// 60 pairs, 12 per profile (JSON, HTML, XML, form, text),
+// half dynamic-only (expect equal) and half
+// private-difference (expect different) in each profile.
+// Callers may mutate the returned slice freely.
+func Corpus() []Pair {
+	out := make([]Pair, len(corpus))
+	copy(out, corpus)
+	return out
+}
+
+// ScoreCorpus scores the built-in corpus.
+func ScoreCorpus() Report {
+	return Score(corpus)
+}
+
+// Score judges each pair with differ.DiffAs(pair.Profile, …)
+// and aggregates the outcome. The input slice is not mutated.
+func Score(pairs []Pair) Report {
+	report := Report{Total: len(pairs)}
+	byProfile := map[differ.Profile]*ProfileScore{}
+	for _, pair := range pairs {
+		diff := differ.DiffAs(pair.Profile, pair.A, pair.B)
+		result := Result{
+			PairID:        pair.ID,
+			Profile:       pair.Profile,
+			Kind:          pair.Kind,
+			ExpectedEqual: pair.ExpectEqual,
+			ActualEqual:   diff.Equal,
+			Pass:          diff.Equal == pair.ExpectEqual,
+			Differences:   len(diff.Differences),
+		}
+		report.Results = append(report.Results, result)
+
+		score, ok := byProfile[pair.Profile]
+		if !ok {
+			score = &ProfileScore{Profile: pair.Profile}
+			byProfile[pair.Profile] = score
+		}
+		score.Total++
+		if result.Pass {
+			report.Passed++
+			score.Passed++
+			continue
+		}
+		report.Failed++
+		score.Failed++
+		report.Failures = append(report.Failures, result)
+		if result.ActualEqual {
+			// Expected different, judged equal.
+			report.FalseEqual++
+			score.FalseEqual++
+		} else {
+			// Expected equal, judged different.
+			report.FalseDifferent++
+			score.FalseDifferent++
+		}
+	}
+	if report.Total > 0 {
+		report.Accuracy = float64(report.Passed) / float64(report.Total)
+	}
+	for _, score := range byProfile {
+		if score.Total > 0 {
+			score.Accuracy = float64(score.Passed) / float64(score.Total)
+		}
+		report.ByProfile = append(report.ByProfile, *score)
+	}
+	sort.Slice(report.ByProfile, func(i, j int) bool {
+		ri, rj := profileRank(report.ByProfile[i].Profile),
+			profileRank(report.ByProfile[j].Profile)
+		if ri != rj {
+			return ri < rj
+		}
+		return report.ByProfile[i].Profile < report.ByProfile[j].Profile
+	})
+	return report
+}
+
+// profileRank orders the known profiles canonically and any
+// other profile after them, alphabetically among themselves
+// via the rank tiebreak in the sort comparator below.
+func profileRank(profile differ.Profile) int {
+	switch profile {
+	case differ.ProfileJSON:
+		return 0
+	case differ.ProfileHTML:
+		return 1
+	case differ.ProfileXML:
+		return 2
+	case differ.ProfileForm:
+		return 3
+	case differ.ProfileText:
+		return 4
+	case differ.ProfileAuto:
+		return 5
+	default:
+		return 6
+	}
+}
+
+// Validate checks the structural invariants Score relies on:
+// unique non-empty IDs, a known kind consistent with
+// ExpectEqual, non-empty bodies that actually differ as raw
+// strings (an identical pair calibrates nothing), and a
+// ContentType that routes to the pair's Profile. It does not
+// check the labels themselves — that is Score's job, so a
+// mislabelled pair fails loudly there instead of being
+// rejected here.
+func Validate(pairs []Pair) error {
+	seen := map[string]bool{}
+	for _, pair := range pairs {
+		switch {
+		case pair.ID == "":
+			return fmt.Errorf("differcorpus: pair with empty ID")
+		case seen[pair.ID]:
+			return fmt.Errorf("differcorpus: duplicate pair ID %q", pair.ID)
+		case pair.A == "" || pair.B == "":
+			return fmt.Errorf("differcorpus: pair %q has an empty body", pair.ID)
+		case pair.A == pair.B:
+			return fmt.Errorf("differcorpus: pair %q has identical bodies", pair.ID)
+		case pair.Kind == KindDynamicOnly && !pair.ExpectEqual:
+			return fmt.Errorf("differcorpus: pair %q is dynamic-only but expects different", pair.ID)
+		case pair.Kind == KindPrivateDifference && pair.ExpectEqual:
+			return fmt.Errorf("differcorpus: pair %q is private-difference but expects equal", pair.ID)
+		case pair.Kind != KindDynamicOnly && pair.Kind != KindPrivateDifference:
+			return fmt.Errorf("differcorpus: pair %q has unknown kind %q", pair.ID, pair.Kind)
+		case differ.ProfileForContentType(pair.ContentType) != pair.Profile:
+			return fmt.Errorf("differcorpus: pair %q content type %q does not route to profile %q",
+				pair.ID, pair.ContentType, pair.Profile)
+		}
+		seen[pair.ID] = true
+	}
+	return nil
+}
+
+// Summary renders the report as a short deterministic
+// scorecard, one line per profile plus the total. Failure
+// directions are spelled out, never folded into accuracy.
+func (r Report) Summary() string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "differ corpus: %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
+		r.Passed, r.Total, r.Accuracy, r.FalseEqual, r.FalseDifferent)
+	for _, score := range r.ByProfile {
+		fmt.Fprintf(&out, "  %-4s %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
+			score.Profile, score.Passed, score.Total, score.Accuracy,
+			score.FalseEqual, score.FalseDifferent)
+	}
+	for _, failure := range r.Failures {
+		fmt.Fprintf(&out, "  FAIL %s (%s, %s): expected equal=%v, got equal=%v\n",
+			failure.PairID, failure.Profile, failure.Kind,
+			failure.ExpectedEqual, failure.ActualEqual)
+	}
+	return out.String()
+}

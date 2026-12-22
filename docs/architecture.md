@@ -20,8 +20,8 @@ live BFLA CONFIRMED 2026-12-17 — Juice Shop
 `GET /api/Users` as a regular user against the
 seeded-admin baseline, see
 [`../labs/verification/live-proof-2026-12-17.md`](../labs/verification/live-proof-2026-12-17.md).
-GraphQL read/write/delete judging (9 read paths incl.
-nodes/alias/batch, delete + second-identifier update)
+GraphQL read/write/delete judging (14 read paths incl.
+nodes/alias/batch/search, delete + second-identifier update)
 is proven in the controlled local lab (2026-12-19/20,
 `gql-live`, also `--serve` demo mode, plus the
 DVGA-shaped probe `gql-live --dvga-url` 2026-12-21,
@@ -35,8 +35,8 @@ checks landed 2026-12-21; the safe-read-body gate
 lives in leaf package `internal/readbody` so the
 replay engine enforces it for every caller.
 
-The Go tree has **204 internal packages**
-(`go/internal/<package>`, counted 2026-12-21) plus the
+The Go tree has **213 internal packages**
+(`go/internal/<package>`, counted 2026-12-22) plus the
 `cmd/b0la-hunt3r` dispatch package. Most internal
 packages are offline signal inventories; the proof
 core and its supporting packages are described below.
@@ -48,21 +48,23 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **190 named
+The binary's dispatch table has **196 named
 subcommands**, plus the bare `<target-url>` scope check
-and `--version` (counted from the built binary's usage
-output 2026-12-16: 184 usage lines including
-`<target-url>`). The three commands added since the
+and `--version` (counted 2026-12-22: 197 usage lines
+including `<target-url>`, see `cli-catalogue.md`). The three commands added since the
 180-command tree are `verify-action` (181st),
 `similarity-bench` (182nd) and `client-report`
 (183rd), all 2026-12-16; `ml-export` (184th) and
 `ml-rank` (185th) joined 2026-12-17, `gql-paths`
-(186th) and `bench-manifest` (187th) on 2026-12-18; `gql-live` (188th) and `autorize-import` (189th) joined 2026-12-19; `delete-live` (190th, controlled local DELETE lab) joined 2026-12-20 evening. (Historical dev-log ordinals call
+(186th) and `bench-manifest` (187th) on 2026-12-18; `gql-live` (188th) and `autorize-import` (189th) joined 2026-12-19; `delete-live` (190th, controlled local DELETE lab) joined 2026-12-20 evening;
+`taxonomy` (191st), `negtest` (192nd), `report-lint`
+(193rd), `soft200-judge` (194th), `verify-pack` (195th)
+and `profile-diff` (196th) joined 2026-12-22. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
 commands. `signals` is the one command outside that
-chain; the true total is 92 (eighteen inventories joined
+chain; the true total was then 92 (eighteen inventories joined
 2026-12-12, thirteen more 2026-12-13: `race-guard`, `amplify`, `path-norm`,
 `csrf-guard`, `cache-poison`, `hpp`, `grpc-guard`,
 `soap-guard`, `rate-limit`, plus extra-session
@@ -87,7 +89,8 @@ output and `cli-catalogue.md` by
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
 | Proof-core offline tools | 8 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths` |
-| **Total** | **190** | |
+| Client deliverables & triage (offline) | 6 | `taxonomy`, `negtest`, `report-lint`, `soft200-judge`, `verify-pack`, `profile-diff` |
+| **Total** | **196** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).

@@ -9,7 +9,14 @@ are the worked verification-first walkthrough on the local
 labs (plant-canary, replay, verify-write, authz-matrix,
 verify-action, similarity-bench, client-report), with expected
 verdicts from the 2026-12-16 live proof and an honest-limits
-section (§23) — local labs only, never a real target.
+section (§24) — local labs only, never a real target.
+Section 25 is the offline client-deliverable chain
+(taxonomy, negtest incl. `--workflow`, report-lint incl.
+`--sarif`, soft200-judge, verify-pack, profile-diff) on
+the bundled samples, plus the calibration corpora behind
+the judges; see `docs/client-deliverables.md`. Commands
+in §25 were re-verified against the built binary on
+2026-12-22 (usage consts in `go/cmd/b0la-hunt3r/`).
 
 Build once (Go 1.23+):
 
@@ -1018,6 +1025,258 @@ plainly so nobody over-claims from it:
   operator's job, as is the licensing decision that
   still gates v1.0 (see `docs/release-checklist.md`).
 
+## 25. Client deliverables: taxonomy → negtest → report-lint → verify-pack → profile-diff (2026-12-22)
+
+Offline, on confirmed findings only — classification and
+regression tests never create a finding. First label
+each finding's operational family (the sample's fifth
+descriptor is shared-by-design and comes back
+unclassified/downgraded, never forced into a family):
+
+```sh
+/tmp/b0la-hunt3r taxonomy examples/taxonomy-findings-sample.json
+echo "exit: $?"
+```
+
+Expected: `BOLA taxonomy (5 findings)` — direct-object
+(medium), action-level (high), graphql-global-id
+(medium), vertical-function (high), unclassified/info
+with `downgraded: shared by design` — then
+`Summary: total=5 classified=4 unclassified=1
+shared_by_design=1`, exit 0. `--json` prints the same
+classifications plus summary machine-readably; usage or
+input errors exit 2.
+
+Next, turn confirmed findings into the negative
+authorization regression suite the client drops into CI
+(unauthenticated refused, cross-identity refused with
+the canary absent, owner still succeeds):
+
+```sh
+/tmp/b0la-hunt3r negtest --out-dir /tmp/negtest-suite \
+  examples/negtest-findings-sample.json
+echo "exit: $?"
+```
+
+Expected: `Negative authorization suite: 2 case(s)`
+listing `bola_negative_test.go`, `bola_negative.sh`
+and `bola_negative_manifest.json`, exit 0. Existing
+artefacts are never overwritten without `--force`
+(refusal, exit 2, nothing half-written); `--json`
+prints only the case count and file names. Tokens and
+canary values are read by the generated suite from the
+environment at run time — they never enter the input
+file or the generated code.
+
+Add `--workflow` (usage:
+`negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>`)
+to also generate the GitHub Actions workflow that runs
+the suite in CI:
+
+```sh
+/tmp/b0la-hunt3r negtest --out-dir /tmp/negtest-suite-workflow \
+  --workflow examples/negtest-findings-sample.json
+echo "exit: $?"
+```
+
+Expected: the same 2 cases, with a fourth artefact
+`bola-negative.yml` listed (all four files mode 0600),
+exit 0. The command writes only the base name into
+`--out-dir`; you place it at
+`.github/workflows/bola-negative.yml` in the target
+repository. Its header lists the repository secrets to
+configure first (for this sample
+`BOLA_NEGTEST_BASE_URL`, the per-case
+`BOLA_NEGTEST_CANARY_*` names and
+`BOLA_NEGTEST_TOKEN_ALICE` / `BOLA_NEGTEST_TOKEN_BOB`),
+pointing at a staging/lab target with dedicated test
+accounts. The workflow triggers on `pull_request`,
+push to `main` and manual dispatch, with
+`permissions: contents: read`, no persisted checkout
+credentials, secrets referenced only as
+`${{ secrets.NAME }}` in the test step's env block, and
+`go test -count=1` so a cached pass cannot stand in for
+a fresh check. Secrets are unavailable to fork pull
+requests, so those runs fail loudly on the missing env
+vars instead of passing vacuously — do not "fix" that
+with a privileged pull-request trigger, which would run
+untrusted fork code with the bearer tokens in scope.
+
+Finally, gate the finished report before delivery.
+There is no bundled report-lint sample, so write a
+minimal one-finding document (note the `taxonomy_family`
+carried over from step one) and lint it:
+
+```sh
+cat > /tmp/report.json <<'JSON'
+{"title":"Access control assessment","client":"Example Co",
+ "executive_summary":"One confirmed object-level authorisation flaw.",
+ "summary":{"total_findings":1,"confirmed_findings":1,
+            "by_severity":{"high":1}},
+ "findings":[{"id":"F-1","title":"Cross-account order read",
+   "class":"object_read","verdict":"CONFIRMED","severity":"high",
+   "endpoint":"/api/orders/{id}","owner_identity":"owner-a",
+   "attacker_identity":"attacker-b","canary_proof":true,
+   "second_clean_run":true,"unauthenticated_control":true,
+   "evidence_refs":["evidence/f-1.json"],
+   "fix_recommendation":"Check object ownership server-side on every order read.",
+   "taxonomy_family":"direct-object"}]}
+JSON
+/tmp/b0la-hunt3r report-lint /tmp/report.json
+echo "exit: $?"
+```
+
+Expected: `Report lint: PASS` with
+`findings=1 errors=0 warnings=0 total=0`, exit 0
+(warnings alone still pass). A CONFIRMED finding
+missing proof elements or a fix, counts that disagree
+with the finding list, placeholder text, or a
+secret-shaped string (reported by redacted location
+only) fails with exit 1; usage/input errors exit 2.
+`--json` prints pass/summary/issues machine-readably.
+
+For CI / code scanning, `--sarif` (usage:
+`report-lint [--json|--sarif] <report.json>`; the two
+flags are mutually exclusive, together they exit 2)
+prints a SARIF 2.1.0 log instead:
+
+```sh
+/tmp/b0la-hunt3r report-lint --sarif /tmp/report.json \
+  > /tmp/report-lint.sarif
+echo "exit: $?"
+```
+
+On the passing report above: exit 0 and a log with
+`"version": "2.1.0"`, driver `B0LA-HUNT3R`, `"rules": []`
+and `"results": []`. On a failing report (try flipping
+`canary_proof` to `false`) the exit code is still 1 and
+each issue becomes one SARIF result — that variant
+yields a single result with ruleId
+`missing_canary_proof` at level `error`. Secret-shaped
+matches stay redacted in SARIF exactly as in text mode.
+
+One related judge: a cross-identity HTTP 200 carrying a
+JSON error body is a refusal, not a bypass.
+
+```sh
+/tmp/b0la-hunt3r soft200-judge examples/soft200-responses-sample.json
+echo "exit: $?"
+```
+
+Expected: `Soft-200 enforcement judge: enforced`,
+`rule=soft200_error_body soft200=true`, exit 0.
+Bypassed (canary marker or identical private body in
+the cross-identity response) exits 1, inconclusive
+exits 3, usage/input errors exit 2. Bodies and the
+canary are never echoed.
+
+
+Then seal the evidence pack before handoff.
+`verify-pack` (CLI 195; usage:
+`verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>`)
+binds the pack files together with a hash-chain
+manifest (`manifest.json`: every file's size and
+SHA-256 in sorted order, plus a `sha256-chain-v1`
+chain hash), so editing, adding, removing or renaming
+any covered file breaks verification. Work on a copy,
+never seal the saved lab artefact in place:
+
+```sh
+mkdir -p /tmp/tutorial-pack
+cp labs/verification/live-2026-12-16/evidence/* /tmp/tutorial-pack/
+/tmp/b0la-hunt3r verify-pack --write-manifest /tmp/tutorial-pack
+echo "exit: $?"
+/tmp/b0la-hunt3r verify-pack /tmp/tutorial-pack
+echo "exit: $?"
+```
+
+Expected (2026-12-22 run): `wrote manifest.json
+covering 5 file(s) (mode 0600, chain sha256 9a6c…)`,
+then `verified: 5 file(s) match manifest.json` with
+the same chain hash, both exit 0. `--json` prints
+`valid` / `files` / `chain_sha256` / `problems`
+(always a list) instead. A pack missing a required
+file (`evidence-pack.json`, `replay.sh`, `report.md`)
+refuses to seal (exit 2); an existing manifest refuses
+without `--force`; `--force` without
+`--write-manifest` is a usage error. Tamper check:
+append a line to `/tmp/tutorial-pack/report.md` and
+re-run — exit 1, `FAILED: 2 problem(s)` naming the
+sha256 and size mismatch. Verification also re-runs
+the proof contract on `evidence-pack.json`, so a pack
+must be internally consistent *and* byte-identical to
+what was sealed. Honest limit, printed by the tool
+itself: the manifest is **unsigned** — it proves
+integrity against the sealed bytes, not authenticity
+against someone who can rewrite the whole directory
+and re-seal it.
+
+One triage helper sits beside the chain:
+`profile-diff` (CLI 196; usage:
+`profile-diff [--profile <auto|json|html|xml|form|text>] [--content-type <type>] [--json] <a-file> <b-file>`)
+compares two recorded bodies under a content-type
+normalisation profile, masking what legitimately
+rotates between fetches (request/trace IDs, ad slots,
+tracking parameters, timings, relative times):
+
+```sh
+printf '{"id":42,"owner":"alice","request_id":"r1","note":"private"}' > /tmp/a.json
+printf '{"note":"private","owner":"alice","id":42,"request_id":"r2"}' > /tmp/b.json
+printf '{"id":43,"owner":"bob","request_id":"r2","note":"private"}' > /tmp/c.json
+/tmp/b0la-hunt3r profile-diff --content-type application/json /tmp/a.json /tmp/b.json
+echo "exit: $?"
+/tmp/b0la-hunt3r profile-diff --profile json /tmp/a.json /tmp/c.json
+echo "exit: $?"
+```
+
+Expected: the first pair is `verdict=equal
+profile=json difference_count=0 triage_only=true`,
+exit 0 (field order and the rotating `request_id` are
+masked); the second is `verdict=different` with
+difference paths `id (changed)` and `owner (changed)`,
+exit 1 (diff-style codes; usage/input errors exit 2).
+`--profile` overrides `--content-type` detection
+(`auto` keeps detection; structured suffixes such as
+`application/vnd.x+json` route to JSON, unknown types
+fall back to auto — never to a stricter profile).
+Text mode prints verdict, profile and difference
+paths/kinds only, never body excerpts; `--json` adds
+the normalised, truncated difference excerpts. Every
+result carries the honesty note: profile equality is
+**triage only**, never identical-private-body proof,
+and must not be fed to a proof path as one — the
+oracle (§§15–20) still decides.
+
+### Calibration corpora behind the judges
+
+Two labelled, synthetic, offline corpora pin the
+judges above so a change that shifts labelled
+behaviour fails as a named mismatch instead of
+drifting silently. They are test fixtures
+(`go test ./internal/differcorpus/ ./internal/soft200corpus/`),
+not CLI commands and not field results:
+
+- `internal/differcorpus` — 60 body pairs, 12 per
+  profile (JSON, HTML, XML, form, text), half
+  dynamic-only (must compare equal; a miss is
+  false-positive noise) and half private-difference
+  (must compare different; a miss is the dangerous
+  false equality). `Score` reports the two failure
+  directions separately, overall and per profile.
+- `internal/soft200corpus` — 80 owner/cross/canary
+  cases across 11 rule families (soft-200 error,
+  GraphQL error, empty result, identical private,
+  generic identical, refusal-with-data, weak canary,
+  canary proof, refused status, unproven, invalid
+  baseline), each pinning verdict, exact rule and the
+  soft-200 flag. Batch first-element authorisation is
+  deliberately not here — that is `JudgeBatch`, a
+  different input shape, calibrated separately.
+
+Passing a corpus is calibration evidence only: it does
+not make profile equality proof-grade, and corpus
+accuracy is not field precision (same caveat as §21).
+
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.
@@ -1032,6 +1291,10 @@ plainly so nobody over-claims from it:
 - `labs/verification/live-proof-2026-12-16.md` — the
   live record every expected verdict above comes from.
 - `docs/usage-signals-reports.md` — the report workflow in depth.
+- `docs/client-deliverables.md` — taxonomy, negtest
+  (incl. `--workflow`), report-lint (incl. `--sarif`),
+  soft200-judge, verify-pack, profile-diff and the
+  calibration corpora in depth (§25).
 - `docs/security.md` — what the tool itself stores, and what it
   refuses to store.
 - `examples/README.md` — a fixture per inventory module.
