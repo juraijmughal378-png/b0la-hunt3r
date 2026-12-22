@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "algorithm": "sha256-chain-v1",
+  "files": [
+    {
+      "name": "evidence-pack.json",
+      "size": 2244,
+      "sha256": "477f5b512dc16fcdcafa15a571a514fc6c1223afc1fa32eabb4735d46ec6062f"
+    },
+    {
+      "name": "replay.sh",
+      "size": 245,
+      "sha256": "4bf821b30729f88d0e72602be92e363d5305c806b5ec20634d2fe36e69f4b7c5"
+    },
+    {
+      "name": "report.md",
+      "size": 440,
+      "sha256": "42fe21d2bcff4f52d722ed57a4526b664fe8e6e7e1b81cbb389c7bfb85d5f17c"
+    }
+  ],
+  "chain_sha256": "611d0ac0370f1cb94c11d00c96a0253be37902c7db230423c815c7d49d9feb72"
+}
