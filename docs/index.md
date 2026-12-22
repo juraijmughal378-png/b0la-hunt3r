@@ -16,7 +16,10 @@ and quickstart, then:
   (§§15–24: plant-canary, replay private-value + canary,
   verify-write, authz-matrix incl. function checks,
   verify-action, similarity-bench, client-report,
-  gql-paths, bench-manifest, gql-live, autorize-import, delete-live), with
+  gql-paths, bench-manifest, gql-live, autorize-import, delete-live;
+  §25: taxonomy, negtest incl. `--workflow`, report-lint
+  incl. `--sarif`, soft200-judge, verify-pack,
+  profile-diff, calibration corpora), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool
@@ -25,6 +28,16 @@ and quickstart, then:
 - [Usage guide — signals, reports, safety-policy,
   proof-contract](usage-signals-reports.md) — the
   offline report workflow.
+- [Client deliverables](client-deliverables.md) — from
+  confirmed finding to CI gate: taxonomy labels
+  (`taxonomy`), generated negative authorization tests
+  plus GitHub Actions workflow (`negtest --workflow`),
+  the report quality gate with SARIF export
+  (`report-lint --sarif`), sealed evidence packs
+  (`verify-pack` manifest), profile-diff triage
+  (`profile-diff`, CLI 196), soft-200 enforcement
+  judging (`soft200-judge`), and the labelled
+  calibration corpora (`differcorpus`, `soft200corpus`).
 - [Write/delete BOLA verification](write-verification.md) — plant-canary,
   verify-write, authz-matrix (incl. function checks) and
   verify-action (BFLA) operator guide.
@@ -48,6 +61,22 @@ and quickstart, then:
   must meet; synthetic schema proposal alongside it.
 - [Examples](../examples/README.md) — sanitised fixtures
   for trying the CLI on a fresh clone.
+- [Client report](client-report.md) — how to read the
+  client report, fix from it and close it.
+- [ML ranking layer](ml-ranking.md) — the model ranks
+  test order only; the deterministic oracle confirms.
+- [Report accessibility](report-accessibility.md) —
+  client-report HTML accessibility and i18n audit
+  (2026-12-22).
+- [GraphQL confirmation prep](graphql-confirmation-prep.md)
+  — preparation only; no third-party GraphQL
+  confirmation has been run or claimed.
+- [Benchmark readiness](benchmark-readiness.md) — Week 6
+  Autorize benchmark readiness checklist; real Burp +
+  Autorize has not been run.
+- [Week 4 oracle audit](week4-oracle-audit.md) and
+  [Week 5 false-positive audit](week5-fp-audit.md) —
+  gap audits dated 2026-12-22.
 
 ## Labs and calibration
 
