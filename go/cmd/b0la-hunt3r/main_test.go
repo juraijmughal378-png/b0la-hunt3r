@@ -2071,8 +2071,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 190 {
-		t.Errorf("dispatch table has %d named subcommands, want 190: %v",
+	if len(dispatch) != 196 {
+		t.Errorf("dispatch table has %d named subcommands, want 196: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)

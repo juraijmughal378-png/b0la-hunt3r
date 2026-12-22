@@ -144,7 +144,13 @@ and the fix (scoped lookup in the data layer, 404 for
 non-owned, two-user regression test). Point at
 `evidence-pack.json`, `report.md`, `report.sarif` and
 `replay.sh` (credential via the `B0LA_ACCESSED_AS_AUTH`
-environment placeholder — never stored). Hashes only:
+environment placeholder — never stored). Since
+2026-12-22 every pack also carries `manifest.json`: a
+SHA-256 hash-chain over all pack files, written last by
+the pack writer, so post-hoc edits are detectable with
+`verify-pack` (CLI 195, add-on below). The manifest is
+**unsigned** — integrity against the sealed bytes, not
+authenticity. Hashes only:
 the raw marker and private values are not in the pack.
 
 ## 4:30–5:00 — Client report close
@@ -217,3 +223,127 @@ proven in the self-built local lab only (not a
 third-party product), and the real Autorize benchmark
 and licensing decision are still open — see
 `docs/release-checklist.md`.
+
+## Optional add-on (2026-12-22) — client deliverables, offline
+
+Six new CLIs (191–196) turn a confirmed finding into
+client-side artefacts (`docs/client-deliverables.md`);
+the five below are demoed here, `profile-diff`
+(CLI 196, normalisation triage) is walked through in
+`docs/tutorial.md` §25.
+All steps below are offline and were run as written
+against the bundled samples; none sends traffic, and
+none creates a finding — they label, package and gate
+findings the oracle already confirmed.
+
+```sh
+# CLI 191 — operational family + fix per finding
+b0la taxonomy examples/taxonomy-findings-sample.json
+# CLI 194 — soft-200 error body is enforced, not a bypass
+b0la soft200-judge examples/soft200-responses-sample.json
+echo "exit: $?"
+# CLI 192 — negative-authorization CI suite (temp dir)
+rm -rf /tmp/demo-negtest
+b0la negtest --out-dir /tmp/demo-negtest \
+  examples/negtest-findings-sample.json
+ls /tmp/demo-negtest
+```
+
+Expected: taxonomy prints 5 findings — direct-object,
+action-level (DELETE), graphql-global-id and
+vertical-function classified with a fix each, the
+shared-by-design post honestly `unclassified` /
+downgraded; exit 0. `soft200-judge` prints
+`enforced`, `rule=soft200_error_body soft200=true`,
+exit 0 (1 = bypassed, 3 = inconclusive) — a 200 with a
+JSON error body is a refusal, never scored as a bypass
+the way status/length comparison does. `negtest` writes
+`bola_negative_test.go`, `bola_negative.sh` and
+`bola_negative_manifest.json` (2 cases; existing files
+are refused without `--force`); tokens are read from
+the environment by the generated suite, never embedded.
+Say the limit: generated tests prove the tested paths
+stay enforced, not that untested endpoints are safe.
+
+```sh
+# CLI 193 — report quality gate (temp dir)
+mkdir -p /tmp/demo-report-lint
+cat > /tmp/demo-report-lint/report.json <<'EOF'
+{
+  "title": "Access control assessment",
+  "client": "Local lab",
+  "executive_summary": "One confirmed object-level authorisation flaw.",
+  "summary": {"total_findings": 1, "confirmed_findings": 1, "by_severity": {"high": 1}},
+  "findings": [{
+    "id": "F-1",
+    "title": "Cross-account order read",
+    "class": "object_read",
+    "verdict": "CONFIRMED",
+    "severity": "high",
+    "endpoint": "/api/orders/{id}",
+    "owner_identity": "alice",
+    "attacker_identity": "bob",
+    "canary_proof": true,
+    "second_clean_run": true,
+    "unauthenticated_control": true,
+    "evidence_refs": ["evidence/f-1.json"],
+    "fix_recommendation": "Check object ownership server-side on every order read.",
+    "taxonomy_family": "direct-object"
+  }]
+}
+EOF
+b0la report-lint /tmp/demo-report-lint/report.json
+echo "exit: $?"
+```
+
+Expected: `Report lint: PASS`,
+`findings=1 errors=0 warnings=0 total=0`, exit 0
+(1 = lint errors, 2 = usage/input). Say what it gates:
+a CONFIRMED finding without canary proof, a second
+clean run, an unauthenticated control, evidence refs or
+a fix fails the gate, as do placeholder text and
+secret-shaped strings (reported by redacted location,
+never echoed) — the report cannot ship claiming more
+than the proof supports.
+
+```sh
+# CLI 195 — evidence pack integrity (temp copy; the
+# recorded 2026-12-16 pack predates manifest.json, so
+# seal the copy first — packs built today already
+# carry manifest.json and verify directly)
+rm -rf /tmp/demo-pack-verify
+cp -r labs/verification/live-2026-12-16/evidence \
+  /tmp/demo-pack-verify
+b0la verify-pack --write-manifest /tmp/demo-pack-verify
+b0la verify-pack /tmp/demo-pack-verify
+echo "exit: $?"
+printf 'tampered\n' >> /tmp/demo-pack-verify/report.md
+b0la verify-pack /tmp/demo-pack-verify
+echo "exit: $?"
+```
+
+Expected: seal writes `manifest.json` covering 5 files
+(mode 0600, chain SHA-256 printed), verify passes
+exit 0, and after the one-line tamper verify **fails**
+exit 1 naming `report.md` (hash and size mismatch).
+Say the honest limit out loud: the manifest is
+unsigned — it proves the pack is byte-identical to
+what was sealed, not authenticity against someone who
+rewrites the whole directory and re-seals it with
+`--write-manifest --force`.
+
+## Honest limits (say these, do not skip)
+
+- Third-party GraphQL proof is still open: the DVGA
+  real run is pending operator approval; until it
+  runs, GraphQL claims stay "controlled local lab
+  (self-built)" only.
+- The real Autorize benchmark is pending Burp (not
+  available in this environment); the similarity
+  baseline and `bench-manifest`/`autorize-import`
+  preparation do not substitute for it.
+- The evidence-pack `manifest.json` is unsigned:
+  integrity, not authenticity (above).
+- Taxonomy families and severity hints are triage
+  aids, not CVSS scores; classification never creates
+  or upgrades a finding.

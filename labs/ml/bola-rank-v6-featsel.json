@@ -1,0 +1,1043 @@
+{
+  "experiment": "v6 group-wise forward feature selection (greedy, AUC gain per feature group)",
+  "status": "complete",
+  "stage": "done",
+  "synthetic_note": "All rows synthetic (source=synthetic-v2); AUC/AP are upper bounds on synthetic structure, not real-world detection performance. ML ranks test order only; deterministic oracle confirms. ~0 gain = redundant given other groups on synthetic data, not useless on real APIs.",
+  "groups": {
+    "method": [
+      "method_write",
+      "method_delete"
+    ],
+    "id_shape": [
+      "id_type",
+      "graphql"
+    ],
+    "path": [
+      "path_depth",
+      "path_user_token",
+      "path_admin_token",
+      "path_collection"
+    ],
+    "status": [
+      "status_owner_2xx",
+      "status_other_2xx",
+      "status_anon_2xx",
+      "status_other_401_403",
+      "status_other_404"
+    ],
+    "similarity_other": [
+      "length_ratio_other",
+      "key_overlap_other"
+    ],
+    "similarity_anon": [
+      "length_ratio_anon",
+      "key_overlap_anon"
+    ],
+    "private_keys": [
+      "private_keys_owner",
+      "private_keys_other",
+      "private_keys_anon",
+      "owner_key_count"
+    ],
+    "heuristic_signal": [
+      "signal_count"
+    ]
+  },
+  "selection_rule": "greedy forward: each round add the group with max holdout AUC (ties: max AP, then group name); 36 candidate fits, not exhaustive over 256 subsets",
+  "caveats": [
+    "Forward gain is order-dependent: correlated groups share credit with whichever enters first; read alongside standalone AUC and leave-one-group-out drop.",
+    "Selection used the same 100k holdout reported here (36 comparisons), so path AUCs are mildly selection-optimistic; bootstrap CIs cover resample noise only, not selection bias.",
+    "One model seed (42) and one 50k train subsample; tail gains near seed-noise scale (v6 seeds AUC std ~0.000065 for the full model) are not decisive."
+  ],
+  "params": {
+    "n_estimators": 200,
+    "learning_rate": 0.06,
+    "num_leaves": 31,
+    "min_child_samples": 20,
+    "subsample": 0.9,
+    "subsample_freq": 1,
+    "colsample_bytree": 0.9,
+    "random_state": 42,
+    "bagging_seed": 42,
+    "feature_fraction_seed": 42,
+    "data_random_seed": 42,
+    "n_jobs": 2
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "selected_before": [],
+      "candidates": [
+        {
+          "group": "similarity_other",
+          "n_features": 2,
+          "auc": 0.8212400261066997,
+          "ap": 0.5425828993744892,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.32124002610669966,
+          "fit_seconds": 70.5
+        },
+        {
+          "group": "similarity_anon",
+          "n_features": 2,
+          "auc": 0.814421801580645,
+          "ap": 0.7304719315643977,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.31442180158064503,
+          "fit_seconds": 23.62
+        },
+        {
+          "group": "private_keys",
+          "n_features": 4,
+          "auc": 0.805956498239736,
+          "ap": 0.5138180074011234,
+          "p_at_1000": 0.897,
+          "auc_gain_vs_current": 0.30595649823973603,
+          "fit_seconds": 115.63
+        },
+        {
+          "group": "status",
+          "n_features": 5,
+          "auc": 0.7142509061795602,
+          "ap": 0.38627189066532464,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.21425090617956022,
+          "fit_seconds": 73.42
+        },
+        {
+          "group": "id_shape",
+          "n_features": 2,
+          "auc": 0.6608788593731167,
+          "ap": 0.3626308082617128,
+          "p_at_1000": 0.631,
+          "auc_gain_vs_current": 0.16087885937311674,
+          "fit_seconds": 50.37
+        },
+        {
+          "group": "heuristic_signal",
+          "n_features": 1,
+          "auc": 0.6596447839142514,
+          "ap": 0.31441616273473993,
+          "p_at_1000": 0.391,
+          "auc_gain_vs_current": 0.1596447839142514,
+          "fit_seconds": 39.29
+        },
+        {
+          "group": "method",
+          "n_features": 2,
+          "auc": 0.6033815606614298,
+          "ap": 0.2703243487391239,
+          "p_at_1000": 0.318,
+          "auc_gain_vs_current": 0.10338156066142978,
+          "fit_seconds": 11.21
+        },
+        {
+          "group": "path",
+          "n_features": 4,
+          "auc": 0.5502944101028282,
+          "ap": 0.27058630665126726,
+          "p_at_1000": 0.41,
+          "auc_gain_vs_current": 0.0502944101028282,
+          "fit_seconds": 64.33
+        }
+      ],
+      "chosen": "similarity_other",
+      "chosen_auc": 0.8212400261066997,
+      "auc_gain": 0.32124002610669966,
+      "runner_up": {
+        "group": "similarity_anon",
+        "auc": 0.814421801580645,
+        "margin_auc": 0.006818224526054628
+      }
+    },
+    {
+      "round": 2,
+      "selected_before": [
+        "similarity_other"
+      ],
+      "candidates": [
+        {
+          "group": "similarity_anon",
+          "n_features": 4,
+          "auc": 0.9360847269920072,
+          "ap": 0.8604373887479296,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.11484470088530752,
+          "fit_seconds": 42.3
+        },
+        {
+          "group": "private_keys",
+          "n_features": 6,
+          "auc": 0.8936489779933228,
+          "ap": 0.7005001522229929,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.07240895188662311,
+          "fit_seconds": 48.58
+        },
+        {
+          "group": "id_shape",
+          "n_features": 4,
+          "auc": 0.8581828983205133,
+          "ap": 0.6338893447024916,
+          "p_at_1000": 0.997,
+          "auc_gain_vs_current": 0.03694287221381365,
+          "fit_seconds": 85.29
+        },
+        {
+          "group": "status",
+          "n_features": 7,
+          "auc": 0.8542339979328898,
+          "ap": 0.6528616150673894,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.03299397182619013,
+          "fit_seconds": 78.28
+        },
+        {
+          "group": "heuristic_signal",
+          "n_features": 3,
+          "auc": 0.847461696008589,
+          "ap": 0.5898137557804617,
+          "p_at_1000": 0.999,
+          "auc_gain_vs_current": 0.026221669901889344,
+          "fit_seconds": 57.51
+        },
+        {
+          "group": "method",
+          "n_features": 4,
+          "auc": 0.8404136473205752,
+          "ap": 0.584043371310632,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.019173621213875558,
+          "fit_seconds": 58.61
+        },
+        {
+          "group": "path",
+          "n_features": 6,
+          "auc": 0.8307705417232354,
+          "ap": 0.5681802014235945,
+          "p_at_1000": 0.999,
+          "auc_gain_vs_current": 0.009530515616535729,
+          "fit_seconds": 66.1
+        }
+      ],
+      "chosen": "similarity_anon",
+      "chosen_auc": 0.9360847269920072,
+      "auc_gain": 0.11484470088530752,
+      "runner_up": {
+        "group": "private_keys",
+        "auc": 0.8936489779933228,
+        "margin_auc": 0.04243574899868441
+      }
+    },
+    {
+      "round": 3,
+      "selected_before": [
+        "similarity_other",
+        "similarity_anon"
+      ],
+      "candidates": [
+        {
+          "group": "private_keys",
+          "n_features": 8,
+          "auc": 0.9599920772164684,
+          "ap": 0.9015793486389234,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.02390735022446122,
+          "fit_seconds": 119.59
+        },
+        {
+          "group": "id_shape",
+          "n_features": 6,
+          "auc": 0.9479234789099326,
+          "ap": 0.8845543350316537,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.011838751917925383,
+          "fit_seconds": 62.79
+        },
+        {
+          "group": "status",
+          "n_features": 9,
+          "auc": 0.9448856018840166,
+          "ap": 0.8800622224496538,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.008800874892009425,
+          "fit_seconds": 41.81
+        },
+        {
+          "group": "heuristic_signal",
+          "n_features": 5,
+          "auc": 0.9426943830539292,
+          "ap": 0.8708859353855797,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.006609656061921987,
+          "fit_seconds": 28.9
+        },
+        {
+          "group": "method",
+          "n_features": 6,
+          "auc": 0.9417242672145114,
+          "ap": 0.8713012756114663,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.005639540222504236,
+          "fit_seconds": 52.53
+        },
+        {
+          "group": "path",
+          "n_features": 8,
+          "auc": 0.9389255533461335,
+          "ap": 0.8662877692180126,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.0028408263541263024,
+          "fit_seconds": 53.18
+        }
+      ],
+      "chosen": "private_keys",
+      "chosen_auc": 0.9599920772164684,
+      "auc_gain": 0.02390735022446122,
+      "runner_up": {
+        "group": "id_shape",
+        "auc": 0.9479234789099326,
+        "margin_auc": 0.012068598306535838
+      }
+    },
+    {
+      "round": 4,
+      "selected_before": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys"
+      ],
+      "candidates": [
+        {
+          "group": "id_shape",
+          "n_features": 10,
+          "auc": 0.9674714568894109,
+          "ap": 0.9188022330808174,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.007479379672942543,
+          "fit_seconds": 103.32
+        },
+        {
+          "group": "status",
+          "n_features": 13,
+          "auc": 0.9653445333282327,
+          "ap": 0.9146668530485866,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.00535245611176427,
+          "fit_seconds": 49.5
+        },
+        {
+          "group": "method",
+          "n_features": 10,
+          "auc": 0.963829910441375,
+          "ap": 0.90966817236166,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.003837833224906606,
+          "fit_seconds": 42.29
+        },
+        {
+          "group": "heuristic_signal",
+          "n_features": 9,
+          "auc": 0.9628510530938665,
+          "ap": 0.9075789746108972,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.00285897587739814,
+          "fit_seconds": 19.21
+        },
+        {
+          "group": "path",
+          "n_features": 12,
+          "auc": 0.9615682714375963,
+          "ap": 0.905399407205425,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.001576194221127869,
+          "fit_seconds": 80.51
+        }
+      ],
+      "chosen": "id_shape",
+      "chosen_auc": 0.9674714568894109,
+      "auc_gain": 0.007479379672942543,
+      "runner_up": {
+        "group": "status",
+        "auc": 0.9653445333282327,
+        "margin_auc": 0.0021269235611782733
+      }
+    },
+    {
+      "round": 5,
+      "selected_before": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape"
+      ],
+      "candidates": [
+        {
+          "group": "status",
+          "n_features": 15,
+          "auc": 0.9715816183605305,
+          "ap": 0.9288369667432784,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.004110161471119533,
+          "fit_seconds": 9.89
+        },
+        {
+          "group": "method",
+          "n_features": 12,
+          "auc": 0.969950486290797,
+          "ap": 0.9239737011185275,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.0024790294013861125,
+          "fit_seconds": 25.72
+        },
+        {
+          "group": "heuristic_signal",
+          "n_features": 11,
+          "auc": 0.9695461165266566,
+          "ap": 0.9228834308582302,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.002074659637245624,
+          "fit_seconds": 26.6
+        },
+        {
+          "group": "path",
+          "n_features": 14,
+          "auc": 0.9675792915366068,
+          "ap": 0.9190676671776364,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.00010783464719588132,
+          "fit_seconds": 14.89
+        }
+      ],
+      "chosen": "status",
+      "chosen_auc": 0.9715816183605305,
+      "auc_gain": 0.004110161471119533,
+      "runner_up": {
+        "group": "method",
+        "auc": 0.969950486290797,
+        "margin_auc": 0.0016311320697334208
+      }
+    },
+    {
+      "round": 6,
+      "selected_before": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status"
+      ],
+      "candidates": [
+        {
+          "group": "method",
+          "n_features": 17,
+          "auc": 0.973553001276428,
+          "ap": 0.9330471114611812,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.0019713829158974905,
+          "fit_seconds": 20.41
+        },
+        {
+          "group": "heuristic_signal",
+          "n_features": 16,
+          "auc": 0.9732010478057659,
+          "ap": 0.9319824262592007,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.0016194294452354097,
+          "fit_seconds": 12.9
+        },
+        {
+          "group": "path",
+          "n_features": 19,
+          "auc": 0.971608764121018,
+          "ap": 0.9290789241752726,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 2.7145760487568005e-05,
+          "fit_seconds": 17.59
+        }
+      ],
+      "chosen": "method",
+      "chosen_auc": 0.973553001276428,
+      "auc_gain": 0.0019713829158974905,
+      "runner_up": {
+        "group": "heuristic_signal",
+        "auc": 0.9732010478057659,
+        "margin_auc": 0.0003519534706620808
+      }
+    },
+    {
+      "round": 7,
+      "selected_before": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method"
+      ],
+      "candidates": [
+        {
+          "group": "heuristic_signal",
+          "n_features": 18,
+          "auc": 0.9752175253806471,
+          "ap": 0.9363152545607711,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 0.0016645241042191339,
+          "fit_seconds": 31.6
+        },
+        {
+          "group": "path",
+          "n_features": 21,
+          "auc": 0.9735957135893124,
+          "ap": 0.9331964555922027,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": 4.2712312884440884e-05,
+          "fit_seconds": 21.77
+        }
+      ],
+      "chosen": "heuristic_signal",
+      "chosen_auc": 0.9752175253806471,
+      "auc_gain": 0.0016645241042191339,
+      "runner_up": {
+        "group": "path",
+        "auc": 0.9735957135893124,
+        "margin_auc": 0.001621811791334693
+      }
+    },
+    {
+      "round": 8,
+      "selected_before": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method",
+        "heuristic_signal"
+      ],
+      "candidates": [
+        {
+          "group": "path",
+          "n_features": 22,
+          "auc": 0.9751661601738224,
+          "ap": 0.9363634607396283,
+          "p_at_1000": 1.0,
+          "auc_gain_vs_current": -5.136520682469392e-05,
+          "fit_seconds": 30.2
+        }
+      ],
+      "chosen": "path",
+      "chosen_auc": 0.9751661601738224,
+      "auc_gain": -5.136520682469392e-05,
+      "runner_up": null
+    }
+  ],
+  "path": [
+    {
+      "step": 1,
+      "added_group": "similarity_other",
+      "groups_in": [
+        "similarity_other"
+      ],
+      "n_features": 2,
+      "auc": 0.8212400261066997,
+      "ap": 0.5425828993744892,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.32124002610669966,
+      "ap_gain": 0.3237128993744892
+    },
+    {
+      "step": 2,
+      "added_group": "similarity_anon",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon"
+      ],
+      "n_features": 4,
+      "auc": 0.9360847269920072,
+      "ap": 0.8604373887479296,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.11484470088530752,
+      "ap_gain": 0.3178544893734404
+    },
+    {
+      "step": 3,
+      "added_group": "private_keys",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys"
+      ],
+      "n_features": 8,
+      "auc": 0.9599920772164684,
+      "ap": 0.9015793486389234,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.02390735022446122,
+      "ap_gain": 0.041141959890993784
+    },
+    {
+      "step": 4,
+      "added_group": "id_shape",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape"
+      ],
+      "n_features": 10,
+      "auc": 0.9674714568894109,
+      "ap": 0.9188022330808174,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.007479379672942543,
+      "ap_gain": 0.017222884441894015
+    },
+    {
+      "step": 5,
+      "added_group": "status",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status"
+      ],
+      "n_features": 15,
+      "auc": 0.9715816183605305,
+      "ap": 0.9288369667432784,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.004110161471119533,
+      "ap_gain": 0.010034733662460993
+    },
+    {
+      "step": 6,
+      "added_group": "method",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method"
+      ],
+      "n_features": 17,
+      "auc": 0.973553001276428,
+      "ap": 0.9330471114611812,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.0019713829158974905,
+      "ap_gain": 0.0042101447179028195
+    },
+    {
+      "step": 7,
+      "added_group": "heuristic_signal",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method",
+        "heuristic_signal"
+      ],
+      "n_features": 18,
+      "auc": 0.9752175253806471,
+      "ap": 0.9363152545607711,
+      "p_at_1000": 1.0,
+      "auc_gain": 0.0016645241042191339,
+      "ap_gain": 0.003268143099589893
+    },
+    {
+      "step": 8,
+      "added_group": "path",
+      "groups_in": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method",
+        "heuristic_signal",
+        "path"
+      ],
+      "n_features": 22,
+      "auc": 0.9751661601738224,
+      "ap": 0.9363634607396283,
+      "p_at_1000": 1.0,
+      "auc_gain": -5.136520682469392e-05,
+      "ap_gain": 4.82061788571464e-05
+    }
+  ],
+  "per_group": {
+    "similarity_other": {
+      "features": [
+        "length_ratio_other",
+        "key_overlap_other"
+      ],
+      "entry_step": 1,
+      "standalone_auc": 0.8212400261066997,
+      "standalone_ap": 0.5425828993744892,
+      "forward_auc_gain_at_entry": 0.32124002610669966,
+      "share_of_total_auc_gain": 0.6760582992467006,
+      "cumulative_auc_after_entry": 0.8212400261066997,
+      "leave_one_group_out_auc_drop": 0.01494662827343285
+    },
+    "similarity_anon": {
+      "features": [
+        "length_ratio_anon",
+        "key_overlap_anon"
+      ],
+      "entry_step": 2,
+      "standalone_auc": 0.814421801580645,
+      "standalone_ap": 0.7304719315643977,
+      "forward_auc_gain_at_entry": 0.11484470088530752,
+      "share_of_total_auc_gain": 0.24169377053975336,
+      "cumulative_auc_after_entry": 0.9360847269920072,
+      "leave_one_group_out_auc_drop": 0.04107663926624927
+    },
+    "private_keys": {
+      "features": [
+        "private_keys_owner",
+        "private_keys_other",
+        "private_keys_anon",
+        "owner_key_count"
+      ],
+      "entry_step": 3,
+      "standalone_auc": 0.805956498239736,
+      "standalone_ap": 0.5138180074011234,
+      "forward_auc_gain_at_entry": 0.02390735022446122,
+      "share_of_total_auc_gain": 0.050313663362970926,
+      "cumulative_auc_after_entry": 0.9599920772164684,
+      "leave_one_group_out_auc_drop": 0.013115578586315402
+    },
+    "id_shape": {
+      "features": [
+        "id_type",
+        "graphql"
+      ],
+      "entry_step": 4,
+      "standalone_auc": 0.6608788593731167,
+      "standalone_ap": 0.3626308082617128,
+      "forward_auc_gain_at_entry": 0.007479379672942543,
+      "share_of_total_auc_gain": 0.015740556251325814,
+      "cumulative_auc_after_entry": 0.9674714568894109,
+      "leave_one_group_out_auc_drop": 0.0034537063836670434
+    },
+    "status": {
+      "features": [
+        "status_owner_2xx",
+        "status_other_2xx",
+        "status_anon_2xx",
+        "status_other_401_403",
+        "status_other_404"
+      ],
+      "entry_step": 5,
+      "standalone_auc": 0.7142509061795602,
+      "standalone_ap": 0.38627189066532464,
+      "forward_auc_gain_at_entry": 0.004110161471119533,
+      "share_of_total_auc_gain": 0.008649945672932556,
+      "cumulative_auc_after_entry": 0.9715816183605305,
+      "leave_one_group_out_auc_drop": 0.003265148339961832
+    },
+    "method": {
+      "features": [
+        "method_write",
+        "method_delete"
+      ],
+      "entry_step": 6,
+      "standalone_auc": 0.6033815606614298,
+      "standalone_ap": 0.2703243487391239,
+      "forward_auc_gain_at_entry": 0.0019713829158974905,
+      "share_of_total_auc_gain": 0.004148828517536542,
+      "cumulative_auc_after_entry": 0.973553001276428,
+      "leave_one_group_out_auc_drop": 0.0016758187526786372
+    },
+    "heuristic_signal": {
+      "features": [
+        "signal_count"
+      ],
+      "entry_step": 7,
+      "standalone_auc": 0.6596447839142514,
+      "standalone_ap": 0.31441616273473993,
+      "forward_auc_gain_at_entry": 0.0016645241042191339,
+      "share_of_total_auc_gain": 0.003503035871936309,
+      "cumulative_auc_after_entry": 0.9752175253806471,
+      "leave_one_group_out_auc_drop": 0.0014313802748683324
+    },
+    "path": {
+      "features": [
+        "path_depth",
+        "path_user_token",
+        "path_admin_token",
+        "path_collection"
+      ],
+      "entry_step": 8,
+      "standalone_auc": 0.5502944101028282,
+      "standalone_ap": 0.27058630665126726,
+      "forward_auc_gain_at_entry": -5.136520682469392e-05,
+      "share_of_total_auc_gain": -0.00010809946315601222,
+      "cumulative_auc_after_entry": 0.9751661601738224,
+      "leave_one_group_out_auc_drop": 6.198691416314794e-05
+    }
+  },
+  "bootstrap_path_gain_ci": {
+    "method": "paired bootstrap, 500 resamples of stratified 20000-row holdout subset (seed 20261227); same resample all stages; step-1 gain is vs 0.5 (no-feature AUC)",
+    "steps": [
+      {
+        "step": 1,
+        "added_group": "similarity_other",
+        "auc_gain_full_holdout": 0.32124002610669966,
+        "bootstrap_gain_mean": 0.3285825768237671,
+        "bootstrap_gain_ci95": [
+          0.32261073456572054,
+          0.33427459923636443
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 2,
+        "added_group": "similarity_anon",
+        "auc_gain_full_holdout": 0.11484470088530752,
+        "bootstrap_gain_mean": 0.10784477870973935,
+        "bootstrap_gain_ci95": [
+          0.10280560144195557,
+          0.1129634627229174
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 3,
+        "added_group": "private_keys",
+        "auc_gain_full_holdout": 0.02390735022446122,
+        "bootstrap_gain_mean": 0.02449876520460518,
+        "bootstrap_gain_ci95": [
+          0.022086273676916034,
+          0.02743276127370565
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 4,
+        "added_group": "id_shape",
+        "auc_gain_full_holdout": 0.007479379672942543,
+        "bootstrap_gain_mean": 0.007531265031997927,
+        "bootstrap_gain_ci95": [
+          0.0061620450721064784,
+          0.008862994469977426
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 5,
+        "added_group": "status",
+        "auc_gain_full_holdout": 0.004110161471119533,
+        "bootstrap_gain_mean": 0.0031070077154890553,
+        "bootstrap_gain_ci95": [
+          0.0022813674840368088,
+          0.003880627811312673
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 6,
+        "added_group": "method",
+        "auc_gain_full_holdout": 0.0019713829158974905,
+        "bootstrap_gain_mean": 0.0021672282579957318,
+        "bootstrap_gain_ci95": [
+          0.0015028267028412646,
+          0.002897295122207183
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 7,
+        "added_group": "heuristic_signal",
+        "auc_gain_full_holdout": 0.0016645241042191339,
+        "bootstrap_gain_mean": 0.0016267404996078857,
+        "bootstrap_gain_ci95": [
+          0.0009475050158094579,
+          0.0023362917844802263
+        ],
+        "ci_covers_zero": false
+      },
+      {
+        "step": 8,
+        "added_group": "path",
+        "auc_gain_full_holdout": -5.136520682469392e-05,
+        "bootstrap_gain_mean": -0.0001439202801032622,
+        "bootstrap_gain_ci95": [
+          -0.0004618611207574924,
+          0.00017472235392965158
+        ],
+        "ci_covers_zero": true
+      }
+    ]
+  },
+  "minimal_prefix": {
+    "within_0.001_auc_of_full": {
+      "steps": 7,
+      "groups": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method",
+        "heuristic_signal"
+      ],
+      "n_features": 18,
+      "auc": 0.9752175253806471,
+      "auc_shortfall_vs_full": -5.136520682469392e-05
+    },
+    "within_0.0005_auc_of_full": {
+      "steps": 7,
+      "groups": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method",
+        "heuristic_signal"
+      ],
+      "n_features": 18,
+      "auc": 0.9752175253806471,
+      "auc_shortfall_vs_full": -5.136520682469392e-05
+    },
+    "within_0.0001_auc_of_full": {
+      "steps": 7,
+      "groups": [
+        "similarity_other",
+        "similarity_anon",
+        "private_keys",
+        "id_shape",
+        "status",
+        "method",
+        "heuristic_signal"
+      ],
+      "n_features": 18,
+      "auc": 0.9752175253806471,
+      "auc_shortfall_vs_full": -5.136520682469392e-05
+    }
+  },
+  "leave_one_group_out": [
+    {
+      "group": "similarity_anon",
+      "auc_without": 0.9340895209075731,
+      "ap_without": 0.816085039119174,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.04107663926624927,
+      "fit_seconds": 32.39
+    },
+    {
+      "group": "similarity_other",
+      "auc_without": 0.9602195319003896,
+      "ap_without": 0.9046545656207533,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.01494662827343285,
+      "fit_seconds": 14.7
+    },
+    {
+      "group": "private_keys",
+      "auc_without": 0.962050581587507,
+      "ap_without": 0.9113237672264671,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.013115578586315402,
+      "fit_seconds": 52.79
+    },
+    {
+      "group": "id_shape",
+      "auc_without": 0.9717124537901554,
+      "ap_without": 0.9281484887446142,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.0034537063836670434,
+      "fit_seconds": 26.31
+    },
+    {
+      "group": "status",
+      "auc_without": 0.9719010118338606,
+      "ap_without": 0.9280772520759315,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.003265148339961832,
+      "fit_seconds": 6.7
+    },
+    {
+      "group": "method",
+      "auc_without": 0.9734903414211438,
+      "ap_without": 0.9326960777250062,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.0016758187526786372,
+      "fit_seconds": 37.01
+    },
+    {
+      "group": "heuristic_signal",
+      "auc_without": 0.9737347798989541,
+      "ap_without": 0.9334542222365967,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 0.0014313802748683324,
+      "fit_seconds": 15.4
+    },
+    {
+      "group": "path",
+      "auc_without": 0.9751041732596593,
+      "ap_without": 0.9361005780590015,
+      "p_at_1000_without": 1.0,
+      "auc_drop": 6.198691416314794e-05,
+      "fit_seconds": 25.41
+    }
+  ],
+  "elapsed_seconds": 781.4,
+  "time_cap_seconds": 2400.0,
+  "data": {
+    "train_csv": "bola-rank-v4-train.csv",
+    "holdout_csv": "bola-rank-v4-holdout.csv",
+    "train_rows_total": 600000,
+    "train_rows_used": 50000,
+    "train_subsample": "fixed stratified 50000 rows, subsample_seed=20261221 (same rows as v6_seed_stability/v6_explain)",
+    "train_prevalence_used": 0.22002,
+    "holdout_rows": 100000,
+    "holdout_prevalence": 0.21887,
+    "features": [
+      "method_write",
+      "method_delete",
+      "id_type",
+      "path_depth",
+      "path_user_token",
+      "path_admin_token",
+      "path_collection",
+      "graphql",
+      "status_owner_2xx",
+      "status_other_2xx",
+      "status_anon_2xx",
+      "status_other_401_403",
+      "status_other_404",
+      "length_ratio_other",
+      "length_ratio_anon",
+      "key_overlap_other",
+      "key_overlap_anon",
+      "private_keys_owner",
+      "private_keys_other",
+      "private_keys_anon",
+      "owner_key_count",
+      "signal_count"
+    ],
+    "n_groups": 8
+  },
+  "resume": {
+    "resumed": true,
+    "prior_status": "running",
+    "prior_stage": "forward_selection",
+    "prior_elapsed_seconds": 1483.4,
+    "rounds_reused": 3,
+    "partial_candidates_reused": [
+      "id_shape",
+      "method",
+      "path"
+    ],
+    "note": "cap applies to resumed segment; reused candidate metrics are verbatim from the prior run (same data/params/seed); path models refit only for bootstrap scores"
+  },
+  "full_model": {
+    "auc": 0.9751661601738224,
+    "ap": 0.9363634607396283,
+    "p_at_1000": 1.0,
+    "n_features": 22
+  }
+}
