@@ -20,6 +20,11 @@ bob's thing 43.
   the list), 0 inconclusive.
 - `identities.example.yaml` — the config shape, with placeholder
   tokens. Never commit a filled copy with real credentials.
+- `login-flows.example.yaml` + `credentials.example.yaml` —
+  the `login` subcommand's flow and credentials shapes
+  (placeholder values only). Copy them, point them at your
+  own lab, and keep the filled credentials file gitignored;
+  never commit real passwords.
 - `bulk-sample-spec.json` + `bulk-sample-export.json` — the `bulk`
   subcommand: a public batch op with a 207 and a secured bulk-update
   op without one.
@@ -485,3 +490,55 @@ alice's thing 42 content).
   `b0la-hunt3r client-report --title Access-control-audit-example --client Example-local-lab-fixture --date 2026-12-16 --owner admin --as bob --matrix examples/client-report-sample-matrix.json --format md --out /tmp/client-report-sample.md examples/client-report-sample-pack.json`
   → `1 confirmed finding(s), 2 matrix check(s)`.
   The pack also passes `proof-contract` offline.
+- `taxonomy-findings-sample.json` — the `taxonomy`
+  subcommand (2026-12-22): five confirmed-finding
+  descriptors (direct-object read, action-level delete,
+  GraphQL global-id read, vertical-function read, and a
+  shared-by-design community post that comes back
+  unclassified/downgraded, never forced into a family).
+  `b0la-hunt3r taxonomy examples/taxonomy-findings-sample.json`
+  → `total=5 classified=4 unclassified=1
+  shared_by_design=1`, exit 0.
+- `negtest-findings-sample.json` — the `negtest`
+  subcommand (2026-12-22): two confirmed findings
+  (order read, feedback delete) turned into a negative
+  authorization regression suite.
+  `b0la-hunt3r negtest --out-dir /tmp/negtest-suite --force examples/negtest-findings-sample.json`
+  writes `bola_negative_test.go`, `bola_negative.sh`
+  and `bola_negative_manifest.json` (2 cases, exit 0);
+  existing artefacts refuse without `--force` (exit 2).
+  Tokens/canary values come from the environment at
+  suite run time, never from this file.
+- `soft200-responses-sample.json` — the `soft200-judge`
+  subcommand (2026-12-22): owner 200 with a private
+  body, cross-identity 200 with a JSON error body.
+  `b0la-hunt3r soft200-judge examples/soft200-responses-sample.json`
+  → `enforced`, rule `soft200_error_body`,
+  `soft200=true`, exit 0 — a soft-200 refusal is
+  enforced, never a bypass.
+- `verify-pack-sample/` — the `verify-pack`
+  subcommand (2026-12-22): a text-only sample pack
+  (no binary artefacts) holding the labelled
+  proof-contract fixture as `evidence-pack.json`, a
+  `report.md` stating it is not a real finding, a
+  `replay.sh` that sends no request, and the
+  `manifest.json` hash chain sealing all three.
+  `b0la-hunt3r verify-pack examples/verify-pack-sample`
+  → `verified: 3 file(s) match manifest.json`,
+  exit 0. The manifest is unsigned: this proves
+  integrity against the sealed bytes, not
+  authenticity against a full directory rewrite.
+  Seal a pack of your own with
+  `verify-pack --write-manifest <pack-dir>` before
+  handoff, then verify it the same way.
+- `profile-diff-a.json` + `profile-diff-b.json` —
+  the `profile-diff` subcommand (2026-12-22): the
+  same synthetic thing-42 JSON body recorded twice,
+  differing only in key order and the rotating
+  `request_id`.
+  `b0la-hunt3r profile-diff --content-type application/json examples/profile-diff-a.json examples/profile-diff-b.json`
+  → `verdict=equal profile=json
+  difference_count=0 triage_only=true`, exit 0.
+  Triage only: profile equality is never proof the
+  two bodies carry identical private data (a real
+  difference exits 1, a usage/input error exits 2).

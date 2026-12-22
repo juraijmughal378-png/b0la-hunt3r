@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output; last updated 2026-12-20 (190 commands). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+Generated from the binary usage output; last updated 2026-12-22 (196 commands). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -195,6 +195,12 @@ Usage:
   b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> [--json]
   b0la-hunt3r delete-live [--mode <mode>|--all] [--json] | --list-modes [--json]
   b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>
+  b0la-hunt3r taxonomy [--json] <findings.json>
+  b0la-hunt3r negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>
+  b0la-hunt3r report-lint [--json|--sarif] <report.json>
+  b0la-hunt3r soft200-judge [--json] <responses.json>
+  b0la-hunt3r verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>
+  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```

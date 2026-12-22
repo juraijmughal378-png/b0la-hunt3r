@@ -382,6 +382,13 @@ func writeEvidencePack(dir string, pack evidence.Pack) error {
 			return err
 		}
 	}
+	// Integrity manifest last (2026-12-22): binds every
+	// pack file by SHA-256 + chain hash so post-hoc edits
+	// to report/replay artefacts are detectable with
+	// verify-pack. Unsigned: integrity, not authenticity.
+	if _, err := evidence.WriteManifest(dir); err != nil {
+		return err
+	}
 	return nil
 }
 
