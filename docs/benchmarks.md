@@ -327,3 +327,32 @@ Markerless delete judge: `BenchmarkJudgeMarkerlessDelete`
 ≈8.6 µs/op (10,000 iterations, 2026-12-21) — token
 counting over the owner view dominates; negligible
 beside network round-trips.
+
+## Micro-benchmark optimisations (2026-12-22)
+
+Before/after medians measured 2026-12-22 on this
+development VM (Linux x86_64, 1.5 shared CPUs; same
+machine-local caveat as the top of this page — figures
+will differ on other hardware, under load, and between
+runs, and are not a performance claim or a comparison
+against any other tool). Method: Go micro-benchmarks
+(`go test -bench`) over synthetic inputs only — the
+500 KB differ body and the soft200 identical body are
+synthetic fixtures, and the reportlint/negtest batches
+are generated inputs. These are offline engine timings,
+not live-target, lab-proof, or field numbers; no
+field performance is claimed. Reproduce before quoting.
+
+| Benchmark (synthetic input) | Before (median) | After (median) |
+|---|---:|---:|
+| reportlint `Lint100` | 24.77 ms | 1.96 ms |
+| negtest `Generate100` | 8.75 ms | 3.21 ms |
+| differ `NormalizeBody`, 500 KB synthetic body | 1.388 s | 32.3 ms |
+| differ `Diff`, 500 KB synthetic body | 3.277 s | 69.4 ms |
+| soft200 identical-body (synthetic body) | 573 µs | 512 µs |
+
+The differ figures show the large-synthetic-body path
+is no longer second-scale on this VM; the soft200
+change is small and within the range where run-to-run
+noise on a shared-CPU VM matters, so treat it as
+roughly unchanged rather than a proven gain.

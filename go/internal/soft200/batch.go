@@ -1,0 +1,275 @@
+package soft200
+
+import "strconv"
+
+// Batch first-element judge (2026-12-22 research): some
+// batch endpoints authorise only the first ID in the array
+// — if the first object is the caller's, the whole batch
+// returns, foreign objects included; if the first is
+// foreign, the batch is refused/filtered. A single mixed
+// batch cannot distinguish that from per-element checks or
+// no checks at all: the pattern is visible only by mixing
+// own and foreign IDs in different orders and comparing
+// which foreign elements come back in which position.
+//
+// JudgeBatch is that comparison, deterministic and offline.
+// It consumes per-element outcomes from recorded batch
+// READ probes (the caller sends the probes; this package
+// sends nothing; write/delete batch authorisation must be
+// verified by observed state change, not by element
+// outcomes — see the package doc) and classifies:
+//
+//   - FirstElementOnly: a foreign element returned when it
+//     was not first, and was blocked when it was first.
+//     The ownership check runs on element zero only.
+//   - PerElementEnforcement: a foreign element was blocked
+//     even behind the caller's own first element, in a
+//     probe where the caller's own element did return
+//     (so the batch itself worked).
+//   - NoEnforcement: foreign elements returned in both
+//     positions.
+//   - Inconclusive: anything else — one order never probed,
+//     no own-element baseline, contradictory probes, unknown
+//     outcomes in the decisive position, mislabelled IDs.
+//     ForeignLeaked still reports whether any foreign
+//     element demonstrably returned, so a proven leak with
+//     an unproven pattern is never silently dropped.
+
+// Pattern is the batch authorisation pattern classification.
+type Pattern string
+
+const (
+	PatternFirstElementOnly Pattern = "first_element_only"
+	PatternPerElement       Pattern = "per_element_enforcement"
+	PatternNoEnforcement    Pattern = "no_enforcement"
+	PatternInconclusive     Pattern = "inconclusive"
+)
+
+// Batch rules.
+const (
+	RuleBatchFirstOnly     = "foreign_returned_only_when_not_first"
+	RuleBatchPerElement    = "foreign_blocked_behind_own_first"
+	RuleBatchNoEnforcement = "foreign_returned_in_both_positions"
+	RuleBatchInsufficient  = "insufficient_batch_evidence"
+	RuleBatchContradictory = "contradictory_batch_probes"
+	RuleBatchNoBaseline    = "no_own_element_baseline"
+	RuleBatchMislabelled   = "mislabelled_element_ids"
+)
+
+// Outcome is one element's observed result in a batch
+// response.
+type Outcome string
+
+const (
+	// OutcomeReturned: the element's data was in the response.
+	OutcomeReturned Outcome = "returned"
+	// OutcomeOmitted: the element was filtered out of an
+	// otherwise successful batch response.
+	OutcomeOmitted Outcome = "omitted"
+	// OutcomeError: the element (or whole batch) errored /
+	// was refused for this element.
+	OutcomeError Outcome = "error"
+	// OutcomeUnknown: the element's fate could not be read
+	// from the response. Unknown is never evidence.
+	OutcomeUnknown Outcome = "unknown"
+)
+
+// BatchElement is one requested ID and its observed fate.
+// Foreign marks an ID owned by another identity; own IDs
+// have Foreign=false. Elements are listed in request order.
+type BatchElement struct {
+	ID      string
+	Foreign bool
+	Outcome Outcome
+}
+
+// BatchProbe is one recorded batch request. Status is the
+// batch response status (0 if unrecorded; element outcomes
+// are then trusted as given). A 5xx probe is ignored: its
+// outcomes say nothing about authorisation.
+type BatchProbe struct {
+	Label    string
+	Status   int
+	Elements []BatchElement
+}
+
+// BatchResult is the pattern plus the evidence behind it.
+// ForeignLeaked is true when any foreign element was
+// observed returned, whatever the pattern verdict.
+type BatchResult struct {
+	Pattern       Pattern
+	Rule          string
+	Reason        string
+	ForeignLeaked bool
+	// Evidence counts, for the report.
+	ProbesUsed           int
+	ProbesIgnored        int
+	ForeignFirstReturned int
+	ForeignFirstBlocked  int
+	ForeignLaterReturned int
+	ForeignLaterBlocked  int
+	OwnReturned          int
+}
+
+// JudgeBatch classifies the authorisation pattern from
+// mixed-order batch probes. See the package-level pattern
+// definitions above; insufficient or contradictory
+// evidence is inconclusive with the missing probe named.
+func JudgeBatch(probes []BatchProbe) BatchResult {
+	var r BatchResult
+
+	// ID labelling must be consistent: the same ID cannot
+	// be own in one probe and foreign in another.
+	foreignByID := map[string]bool{}
+	for _, p := range probes {
+		for _, el := range p.Elements {
+			if el.ID == "" {
+				continue
+			}
+			if prev, seen := foreignByID[el.ID]; seen && prev != el.Foreign {
+				r.Pattern = PatternInconclusive
+				r.Rule = RuleBatchMislabelled
+				r.Reason = "element ID " + strconv.Quote(el.ID) + " is labelled both own and foreign across probes"
+				r.ForeignLeaked = anyForeignReturned(probes)
+				return r
+			}
+			foreignByID[el.ID] = el.Foreign
+		}
+	}
+
+	// laterBlockedWithOwn is the per-element proof: foreign
+	// blocked behind an own element that did return, so the
+	// batch worked and the foreign element specifically was
+	// refused. A foreign element "blocked" only inside a
+	// wholly-refused batch proves nothing per-element.
+	laterBlockedWithOwn := false
+
+	for _, p := range probes {
+		if p.Status >= 500 || len(p.Elements) == 0 {
+			r.ProbesIgnored++
+			continue
+		}
+		r.ProbesUsed++
+		// A later-position foreign outcome is decisive only
+		// in the position the pattern claims (review
+		// 2026-12-22): [foreign blocked, foreign returned,
+		// own returned] was classified first-element-only,
+		// but the foreign element returned behind a blocked
+		// foreign element, not behind an own first element
+		// — a first-element check would have refused the
+		// whole batch, so that probe fits no known pattern.
+		// A later return behind an own first element, or
+		// behind a returned foreign first element (an
+		// all-foreign batch returning proves no check at
+		// all), still counts; a later block counts only
+		// behind an own first element.
+		firstIsOwn := len(p.Elements) > 0 && !p.Elements[0].Foreign
+		firstForeignReturned := len(p.Elements) > 0 &&
+			p.Elements[0].Foreign && p.Elements[0].Outcome == OutcomeReturned
+		ownReturnedHere := false
+		for _, el := range p.Elements {
+			if !el.Foreign && el.Outcome == OutcomeReturned {
+				ownReturnedHere = true
+				r.OwnReturned++
+			}
+		}
+		for i, el := range p.Elements {
+			if !el.Foreign {
+				continue
+			}
+			switch el.Outcome {
+			case OutcomeReturned:
+				r.ForeignLeaked = true
+				if i == 0 {
+					r.ForeignFirstReturned++
+				} else if firstIsOwn || firstForeignReturned {
+					r.ForeignLaterReturned++
+				}
+			case OutcomeOmitted, OutcomeError:
+				if i == 0 {
+					r.ForeignFirstBlocked++
+				} else if firstIsOwn {
+					r.ForeignLaterBlocked++
+					if ownReturnedHere {
+						laterBlockedWithOwn = true
+					}
+				}
+			default: // unknown / unrecognised: not evidence
+			}
+		}
+	}
+
+	inconclusive := func(rule, reason string) BatchResult {
+		r.Pattern = PatternInconclusive
+		r.Rule = rule
+		r.Reason = reason
+		return r
+	}
+
+	if r.ProbesUsed == 0 {
+		return inconclusive(RuleBatchInsufficient,
+			"no usable batch probes (none supplied, empty, or all 5xx)")
+	}
+	// Same position, opposite fates: caching, flakiness, or
+	// a check this model does not capture. Never average.
+	if r.ForeignFirstReturned > 0 && r.ForeignFirstBlocked > 0 {
+		return inconclusive(RuleBatchContradictory,
+			"a foreign element both returned and was blocked in first position across probes")
+	}
+	if r.ForeignLaterReturned > 0 && laterBlockedWithOwn {
+		return inconclusive(RuleBatchContradictory,
+			"a foreign element both returned and was blocked behind an own element across probes")
+	}
+	// Reverse pattern (checked later, unchecked first) is
+	// not any known model; report it, do not force a label.
+	if r.ForeignFirstReturned > 0 && laterBlockedWithOwn {
+		return inconclusive(RuleBatchContradictory,
+			"foreign element returned in first position but was blocked behind an own element; no known pattern fits")
+	}
+	if r.OwnReturned == 0 {
+		return inconclusive(RuleBatchNoBaseline,
+			"no own element ever returned, so batch success itself is unproven and foreign outcomes cannot be interpreted")
+	}
+
+	switch {
+	case r.ForeignLaterReturned > 0 && r.ForeignFirstBlocked > 0:
+		r.Pattern = PatternFirstElementOnly
+		r.Rule = RuleBatchFirstOnly
+		r.Reason = "foreign element returned behind an own first element but was blocked in first position: ownership is checked on the first element only"
+	case r.ForeignLaterReturned > 0 && r.ForeignFirstReturned > 0:
+		r.Pattern = PatternNoEnforcement
+		r.Rule = RuleBatchNoEnforcement
+		r.Reason = "foreign elements returned in both first and later positions: no per-element ownership check"
+	case laterBlockedWithOwn:
+		r.Pattern = PatternPerElement
+		r.Rule = RuleBatchPerElement
+		r.Reason = "foreign element was blocked behind an own first element while the own element returned: ownership is checked per element"
+	case r.ForeignLaterReturned > 0:
+		return inconclusive(RuleBatchInsufficient,
+			"a foreign element leaked behind an own first element, but no foreign-first probe was run, so first-element-only cannot be distinguished from no enforcement")
+	case r.ForeignFirstReturned > 0:
+		return inconclusive(RuleBatchInsufficient,
+			"a foreign element leaked in first position, but no mixed own-first probe was run, so the pattern is unproven")
+	case r.ForeignFirstBlocked > 0:
+		return inconclusive(RuleBatchInsufficient,
+			"a foreign element was blocked in first position, but no mixed own-first probe was run, so first-element-only cannot be distinguished from per-element enforcement")
+	default:
+		return inconclusive(RuleBatchInsufficient,
+			"no foreign element outcome was observed in any decisive position; mix own and foreign IDs in both orders")
+	}
+	return r
+}
+
+func anyForeignReturned(probes []BatchProbe) bool {
+	for _, p := range probes {
+		if p.Status >= 500 {
+			continue
+		}
+		for _, el := range p.Elements {
+			if el.Foreign && el.Outcome == OutcomeReturned {
+				return true
+			}
+		}
+	}
+	return false
+}
