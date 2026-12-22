@@ -1,0 +1,7 @@
+{"findings":[
+ {"method":"GET","path":"/api/orders/{id}","identifier_location":"path","action_kind":"read","privilege_direction":"horizontal"},
+ {"method":"DELETE","path":"/api/feedback/{id}","identifier_location":"path","action_kind":"delete","privilege_direction":"horizontal"},
+ {"method":"POST","path":"/graphql","identifier_location":"graphql-global-id","action_kind":"read","privilege_direction":"horizontal"},
+ {"method":"GET","path":"/api/Users","identifier_location":"","action_kind":"read","privilege_direction":"vertical"},
+ {"method":"GET","path":"/community/posts/{id}","identifier_location":"path","action_kind":"read","privilege_direction":"horizontal","shared_by_design":true}
+]}

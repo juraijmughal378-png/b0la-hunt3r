@@ -211,6 +211,61 @@ var (
 	textJWTRe = regexp.MustCompile(
 		`eyJ[A-Za-z0-9_+/=-]+(?:\.[A-Za-z0-9_+/=-]*){2,}`)
 	textHexRe = regexp.MustCompile(`[0-9a-fA-F]{32,}`)
+	// Provider-issued credential shapes (review3
+	// 2026-12-22): a GitHub/AWS/Slack/OpenAI-style token
+	// under an innocuous key ("note") or used as an object
+	// key is still a credential. Before this, only
+	// secret-NAMED fields and JWT/hex shapes were masked,
+	// so profile-diff excerpts republished these verbatim.
+	providerTokenRe = regexp.MustCompile(
+		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
+			`glpat-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|` +
+			`xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|` +
+			`AIza[A-Za-z0-9_-]{35}|[sr]k_live_[A-Za-z0-9]{16,})\b`)
+)
+
+// providerTokenNeedles are substrings every providerTokenRe
+// match must contain, so the regex only runs on candidate
+// text (same prefilter discipline as the text path).
+var providerTokenNeedles = []string{
+	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+	"glpat-", "AKIA", "ASIA", "xox", "sk-", "AIza",
+	"sk_live_", "rk_live_",
+}
+
+func mayContainProviderToken(s string) bool {
+	for _, n := range providerTokenNeedles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func maskProviderTokens(s string) string {
+	if !mayContainProviderToken(s) {
+		return s
+	}
+	return providerTokenRe.ReplaceAllString(s, MaskSecret)
+}
+
+// Anchored (^) forms for the candidate-window text path
+// (2026-12-22). The (?i) alternations above have no literal
+// prefix, so a whole-body scan tries hundreds of NFA states at
+// every byte: on a 500KB text body secretKeyRe alone took
+// ~0.93s of a ~1.39s NormalizeBody. The anchored forms are
+// attempted only at candidate starts a match must begin at
+// (see replaceSecretKey / replaceAtFoldCandidates), which is
+// outcome-identical to the whole-body scan. Derived from the
+// originals via String() so the patterns cannot drift.
+var (
+	bearerAnchoredRe      = regexp.MustCompile("^" + bearerRe.String())
+	secretKeyAnchoredRe   = regexp.MustCompile("^" + secretKeyRe.String())
+	authHeaderAnchoredRe  = regexp.MustCompile("^" + authHeaderRe.String())
+	epochParamAnchoredRe  = regexp.MustCompile("^" + epochParamRe.String())
+	isoParamAnchoredRe    = regexp.MustCompile("^" + isoParamRe.String())
+	textISOTimeAnchoredRe = regexp.MustCompile("^" + textISOTimeRe.String())
+	textRFC1123AnchoredRe = regexp.MustCompile("^" + textRFC1123Re.String())
 )
 
 // snakeKey normalises a field name for classification only:
@@ -662,72 +717,79 @@ func maskEmbeddedSegment(s string) string {
 }
 
 func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
-	out := htmlNameValueRe.ReplaceAllStringFunc(s, func(match string) string {
-		groups := htmlNameValueRe.FindStringSubmatch(match)
-		if groups == nil || groups[2] != groups[4] {
-			return match
-		}
-		return groups[1] + groups[2] + MaskSecret + groups[4]
-	})
-	out = htmlValueNameRe.ReplaceAllStringFunc(out, func(match string) string {
-		groups := htmlValueNameRe.FindStringSubmatch(match)
-		if groups == nil || groups[2] != groups[4] {
-			return match
-		}
-		return groups[1] + groups[2] + MaskSecret + groups[4] + groups[5]
-	})
-	out = htmlNameValueUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
-	out = htmlNameValueOpenRe.ReplaceAllString(out, "${1}"+MaskSecret)
-	out = authHeaderRe.ReplaceAllString(out, "$1 "+MaskSecret)
-	if strings.Contains(strings.ToLower(out), "digest") {
-		out = digestResponseRe.ReplaceAllString(out, "${1}"+MaskSecret)
-	}
-	if strings.Contains(strings.ToLower(out), "hawk") {
-		out = hawkMacRe.ReplaceAllString(out, "${1}"+MaskSecret)
-	}
-	if !keepJWT {
-		out = textJWTRe.ReplaceAllString(out, MaskJWT)
-	}
-	out = bearerRe.ReplaceAllString(out, "$1 "+MaskSecret)
-	out = userinfoRe.ReplaceAllString(out, "://"+MaskSecret+"@")
-	out = userinfoRelRe.ReplaceAllString(out, "${1}//"+MaskSecret+"@")
-	out = epochParamRe.ReplaceAllString(out, "${1}"+MaskEpoch)
-	out = isoParamRe.ReplaceAllStringFunc(out, func(match string) string {
-		groups := isoParamRe.FindStringSubmatch(match)
-		if groups == nil || !validISOTime(groups[2]) {
-			return match
-		}
-		return groups[1] + MaskTime
-	})
-	out = textRFC1123Re.ReplaceAllStringFunc(out, func(match string) string {
-		if validRFC1123(match) {
-			return MaskTime
-		}
-		return match
-	})
-	out = cookieQuotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
-	out = cookieBareRe.ReplaceAllString(out, "${1}"+MaskSecret+"${3}")
-	out = secretKeyRe.ReplaceAllStringFunc(out, func(match string) string {
-		groups := secretKeyRe.FindStringSubmatch(match)
-		if groups == nil {
-			return match
-		}
-		value := strings.Trim(groups[2], `"'`)
-		if value == MaskSecret {
-			return match // already masked, not a value
-		}
-		// Scheme words after Authorization: are not values;
-		// the credential after them is masked above.
-		for _, scheme := range []string{
-			"bearer", "basic", "token", "apikey", "api-key",
-			"digest", "hawk", "aws4-hmac-sha256",
-		} {
-			if strings.EqualFold(value, scheme) {
+	out := maskProviderTokens(s)
+	// HTML secret fields need a name= and a value=/content=
+	// attribute; skip the four scans when either is absent.
+	if len(out) <= prefilterMin ||
+		(containsFold(out, "name", true) &&
+			(containsFold(out, "value", true) ||
+				containsFold(out, "content", true))) {
+		out = htmlNameValueRe.ReplaceAllStringFunc(out, func(match string) string {
+			groups := htmlNameValueRe.FindStringSubmatch(match)
+			if groups == nil || groups[2] != groups[4] {
 				return match
 			}
-		}
-		return groups[1] + MaskSecret
-	})
+			return groups[1] + groups[2] + MaskSecret + groups[4]
+		})
+		out = htmlValueNameRe.ReplaceAllStringFunc(out, func(match string) string {
+			groups := htmlValueNameRe.FindStringSubmatch(match)
+			if groups == nil || groups[2] != groups[4] {
+				return match
+			}
+			return groups[1] + groups[2] + MaskSecret + groups[4] + groups[5]
+		})
+		out = htmlNameValueUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
+		out = htmlNameValueOpenRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	}
+	out = replaceAtFoldCandidates(out, authHeaderAnchoredRe,
+		[]string{"authorization"},
+		func(match string, groups []int) string {
+			return match[groups[2]:groups[3]] + " " + MaskSecret
+		})
+	// containsFold(..., false) replicates the historical
+	// Contains(ToLower(out), ...) gate without allocating a
+	// lowercased copy of a large body.
+	if containsFold(out, "digest", false) {
+		out = digestResponseRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	}
+	if containsFold(out, "hawk", false) {
+		out = hawkMacRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	}
+	if !keepJWT && strings.Contains(out, "eyJ") {
+		out = textJWTRe.ReplaceAllString(out, MaskJWT)
+	}
+	out = replaceAtFoldCandidates(out, bearerAnchoredRe,
+		[]string{"bearer", "basic"},
+		func(match string, groups []int) string {
+			return match[groups[2]:groups[3]] + " " + MaskSecret
+		})
+	// Userinfo needs an @ and a // before it.
+	if len(out) <= prefilterMin ||
+		(strings.IndexByte(out, '@') >= 0 &&
+			strings.Contains(out, "//")) {
+		out = userinfoRe.ReplaceAllString(out, "://"+MaskSecret+"@")
+		out = userinfoRelRe.ReplaceAllString(out, "${1}//"+MaskSecret+"@")
+	}
+	// expires/expiry both start with the exp candidate.
+	out = replaceAtFoldCandidates(out, epochParamAnchoredRe,
+		[]string{"exp", "iat", "nbf"},
+		func(match string, groups []int) string {
+			return match[groups[2]:groups[3]] + MaskEpoch
+		})
+	out = replaceAtFoldCandidates(out, isoParamAnchoredRe,
+		[]string{"expires", "expiry"},
+		func(match string, groups []int) string {
+			if !validISOTime(match[groups[4]:groups[5]]) {
+				return match
+			}
+			return match[groups[2]:groups[3]] + MaskTime
+		})
+	out = maskTextRFC1123(out)
+	if mayContainFold(out, "cookie") {
+		out = cookieQuotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
+		out = cookieBareRe.ReplaceAllString(out, "${1}"+MaskSecret+"${3}")
+	}
+	out = replaceSecretKey(out)
 	return out
 }
 
@@ -735,7 +797,7 @@ func maskEmbeddedSecrets(s string) string {
 	// Cheap trigger check: embedded secrets need a JWT, an
 	// assignment separator, userinfo, or a scheme word.
 	if !strings.ContainsAny(s, "=:") && !strings.Contains(s, "eyJ") &&
-		!bearerRe.MatchString(s) {
+		!mayContainProviderToken(s) && !bearerRe.MatchString(s) {
 		return s
 	}
 	return mapCanarySegments(s, maskEmbeddedSegment)
@@ -745,7 +807,8 @@ func maskEmbeddedSecrets(s string) string {
 // values: explicit embedded secrets mask, a JWT shape does
 // not (it is the identifier).
 func maskEmbeddedSecretsKeepJWT(s string) string {
-	if !strings.ContainsAny(s, "=:") && !bearerRe.MatchString(s) {
+	if !strings.ContainsAny(s, "=:") && !mayContainProviderToken(s) &&
+		!bearerRe.MatchString(s) {
 		return s
 	}
 	return mapCanarySegments(s, func(segment string) string {
@@ -760,14 +823,9 @@ func maskEmbeddedSecretsKeepJWT(s string) string {
 func normalizeText(body string) string {
 	return mapCanarySegments(body, func(segment string) string {
 		out := maskEmbeddedSegment(segment)
-		out = textUUIDRe.ReplaceAllString(out, MaskUUID)
-		out = textISOTimeRe.ReplaceAllStringFunc(out, func(match string) string {
-			if validISOTime(match) {
-				return MaskTime
-			}
-			return match
-		})
-		out = textHexRe.ReplaceAllString(out, MaskHex)
+		out = maskTextUUIDs(out)
+		out = maskTextISOTimes(out)
+		out = maskLongHexRuns(out)
 		return out
 	})
 }
@@ -786,6 +844,7 @@ func normalizeText(body string) string {
 func secretShapedKey(key string) bool {
 	trimmed := strings.TrimSpace(key)
 	return (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
+		(mayContainProviderToken(key) && providerTokenRe.MatchString(key)) ||
 		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) ||
 		textJWTRe.MatchString(key) ||
 		(strings.ContainsAny(key, "=:") && secretKeyRe.MatchString(key)) ||
@@ -1280,7 +1339,12 @@ func escapeKey(key string) string {
 		case '\t':
 			out.WriteString(`\t`)
 		default:
-			if r < 0x20 || r == 0x7f {
+			// Control AND format/bidi characters are
+			// escaped (review3 2026-12-22): a U+202E in
+			// a key would otherwise spoof the printed
+			// path in terminal/log output.
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) ||
+				r == '\u2028' || r == '\u2029' {
 				hex := strconv.FormatInt(int64(r), 16)
 				out.WriteString(`\u` + strings.Repeat("0", 4-len(hex)) + hex)
 			} else {
@@ -1435,13 +1499,10 @@ func writeJSONStringBounded(out *strings.Builder, s string) {
 		case '\t':
 			writeRawBounded(out, `\t`)
 		default:
-			if r < 0x20 {
-				writeRawBounded(out, `\u00`)
+			if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) ||
+				r == '\u2028' || r == '\u2029' {
 				hex := strconv.FormatInt(int64(r), 16)
-				if len(hex) == 1 {
-					hex = "0" + hex
-				}
-				writeRawBounded(out, hex)
+				writeRawBounded(out, `\u`+strings.Repeat("0", 4-len(hex))+hex)
 			} else {
 				writeRawBounded(out, string(r))
 			}
