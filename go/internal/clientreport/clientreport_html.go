@@ -29,7 +29,7 @@ func HTML(r Report) string {
 	}
 	b.WriteString("<li>Tool: B0LA-HUNT3R (verification-first access-control testing)</li>\n")
 	b.WriteString("<li>Proof standard: confirmed findings only — see Methodology</li>\n</ul>\n</header>\n")
-	b.WriteString("<main id=\"main\">\n")
+	b.WriteString("<main id=\"main\" tabindex=\"-1\">\n")
 
 	b.WriteString("<section aria-labelledby=\"summary-heading\">\n<h2 id=\"summary-heading\">Executive summary</h2>\n")
 	if len(r.Findings) == 0 {
@@ -107,11 +107,13 @@ func HTML(r Report) string {
 			"never stored or printed)</li>\n", html.EscapeString(safeHash(p.Canary.MarkerSHA256)))
 		fmt.Fprintf(&b, "<li>Reproductions: %d (second clean run confirmed: %t)</li>\n</ul>\n",
 			p.Reproduction.Runs, p.Reproduction.SecondRunConfirmed)
-		b.WriteString("<h4>Comparison matrix</h4>\n<div class=\"table-wrap\" role=\"region\" " +
-			"aria-label=\"Comparison matrix\" tabindex=\"0\">\n<table>\n<caption>Comparison matrix</caption>\n" +
+		fmt.Fprintf(&b, "<h4>Comparison matrix</h4>\n<div class=\"table-wrap\" role=\"region\" "+
+			"aria-label=\"Comparison matrix for finding F%d\" tabindex=\"0\">\n"+
+			"<table>\n<caption>Comparison matrix for finding F%d</caption>\n", i+1, i+1)
+		b.WriteString(
 			"<thead><tr><th scope=\"col\">Leg</th><th scope=\"col\">Identity</th>" +
-			"<th scope=\"col\">Request</th><th scope=\"col\">Status</th>" +
-			"<th scope=\"col\">Response SHA-256</th></tr></thead>\n<tbody>\n")
+				"<th scope=\"col\">Request</th><th scope=\"col\">Status</th>" +
+				"<th scope=\"col\">Response SHA-256</th></tr></thead>\n<tbody>\n")
 		for _, ex := range p.Exchanges {
 			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s %s</td><td class=\"num\">%d</td>"+
 				"<td><code>%s</code></td></tr>\n",
@@ -220,7 +222,7 @@ func HTML(r Report) string {
 				b.WriteString("<ul class=\"warnings\">\n")
 				warned = true
 			}
-			fmt.Fprintf(&b, "<li>⚠ Cleanup not verified for <strong>%s</strong> (%s): the test "+
+			fmt.Fprintf(&b, "<li><span aria-hidden=\"true\">⚠</span> Cleanup not verified for <strong>%s</strong> (%s): the test "+
 				"object may not have been restored; verify or restore it manually before "+
 				"retesting or handing the target back.</li>\n", esc(row.Name), esc(row.Method))
 		}
@@ -364,13 +366,20 @@ body {
   line-height: 1.55; margin: 0 auto; max-width: 60rem; padding: 1.5rem 1rem 3rem;
 }
 h1, h2, h3, h4 { line-height: 1.25; }
+/* Dynamic values may be RTL (e.g. Urdu/Arabic client or
+   finding text) inside this English (lang="en") chrome:
+   plaintext bidi lets each block take its own base
+   direction; alignment uses start, not left. */
+p, li, td, th, caption, h1, h2, h3, h4 { unicode-bidi: plaintext; }
+a { color: var(--accent); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 h2 { border-bottom: 2px solid var(--border); padding-bottom: .3rem; margin-top: 2rem; }
 article { border: 1px solid var(--border); border-radius: .5rem; padding: 1rem 1.25rem; margin: 1rem 0; }
 code { background: var(--surface); padding: .1em .3em; border-radius: .25rem; overflow-wrap: anywhere; }
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; margin: 1rem 0; min-width: 100%; }
-caption { text-align: left; font-weight: 600; padding: .4rem 0; }
-th, td { border: 1px solid var(--border); padding: .4rem .6rem; text-align: left; vertical-align: top; }
+caption { text-align: start; font-weight: 600; padding: .4rem 0; }
+th, td { border: 1px solid var(--border); padding: .4rem .6rem; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
 th { background: var(--surface); }
 td.num { text-align: right; }
 .warning, .warnings li {
@@ -378,11 +387,21 @@ td.num { text-align: right; }
   padding: .6rem .9rem;
 }
 .skip-link { position: absolute; left: -9999px; }
-.skip-link:focus { left: 1rem; top: 1rem; background: var(--surface); padding: .5rem 1rem; }
+.skip-link:focus { left: 1rem; top: 1rem; z-index: 1; color: var(--accent); background: var(--surface); padding: .5rem 1rem; }
 footer { color: var(--muted); margin-top: 2.5rem; font-size: .9em; }
 @media print {
-  :root { --bg: #ffffff; --fg: #000000; --surface: #ffffff; --border: #999999; }
+  /* Reset every variable: a dark-scheme reader printing
+     otherwise kept dark --muted/--accent on white
+     (~2.3:1 / ~2.1:1, below WCAG AA 4.5:1). */
+  :root {
+    --bg: #ffffff; --fg: #000000; --muted: #444444;
+    --surface: #ffffff; --border: #999999; --accent: #0b5394;
+    --warning-bg: #ffffff; --warning-border: #8a5200;
+  }
   body { max-width: none; }
   article { break-inside: avoid; }
+}
+@media (forced-colors: active) {
+  .warning, .warnings li { border: 1px solid CanvasText; border-left: 4px solid CanvasText; }
 }
 `

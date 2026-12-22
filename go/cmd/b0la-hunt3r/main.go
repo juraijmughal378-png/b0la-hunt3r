@@ -461,6 +461,12 @@
 //	gql-live [--mode M] [--json] | --serve [--port N]  controlled local GraphQL lab proof/demo (loopback)
 //	delete-live [--mode M|--all] [--json] | --list-modes  controlled local DELETE lab proof (loopback)
 //	autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>  normalise/score Autorize verdicts (--truth-from-manifest --emit-truth writes sealed ground truth)
+//	taxonomy [--json] <findings.json>  operational BOLA family classification + summary (CLI 191, 2026-12-22)
+//	negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>  generate negative-authorization CI tests (CLI 192)
+//	report-lint [--json|--sarif] <report.json>  client report quality gate (CLI 193)
+//	soft200-judge [--json] <responses.json>  soft-200 enforcement judge (CLI 194)
+//	verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>  evidence pack integrity verify/seal (CLI 195)
+//	profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -1066,6 +1072,18 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdDeleteLive(argv[1:], stdout, stderr)
 		case "autorize-import":
 			return cmdAutorizeImport(argv[1:], stdout, stderr)
+		case "taxonomy":
+			return cmdTaxonomy(argv[1:], stdout, stderr)
+		case "negtest":
+			return cmdNegtest(argv[1:], stdout, stderr)
+		case "report-lint":
+			return cmdReportLint(argv[1:], stdout, stderr)
+		case "soft200-judge":
+			return cmdSoft200Judge(argv[1:], stdout, stderr)
+		case "verify-pack":
+			return cmdVerifyPack(argv[1:], stdout, stderr)
+		case "profile-diff":
+			return cmdProfileDiff(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -1288,6 +1306,12 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r delete-live [--mode <mode>|--all] [--json] | --list-modes [--json]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r taxonomy [--json] <findings.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r report-lint [--json|--sarif] <report.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r soft200-judge [--json] <responses.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0

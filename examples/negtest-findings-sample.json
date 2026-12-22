@@ -1,0 +1,4 @@
+{"findings":[
+ {"id":"order-read","method":"GET","url_template":"/api/orders/{id}","object_id":"ord-1001","owner":"alice","attacker":"bob","enforced_statuses":[403,404]},
+ {"id":"feedback-delete","method":"DELETE","url_template":"/api/feedback/{id}","object_id":"fb-2002","owner":"alice","attacker":"bob","enforced_statuses":[403,404],"owner_statuses":[200,204]}
+]}
