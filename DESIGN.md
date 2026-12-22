@@ -72,6 +72,61 @@ verified findings, false positives, wall-clock time, and cost (Strix needs a
 paid LLM API key; B0LA-HUNT3R costs nothing per run). The numbers go in the
 README whatever they are.
 
+## Client deliverables layer (built 2026-12-22)
+
+Downstream of the Oracle, never upstream of it: this layer
+packages, gates and regression-tests findings the Oracle has
+already confirmed — it creates no finding of its own, and no
+LLM sits in any of its verdicts. Detail: `docs/client-deliverables.md`.
+
+- **Taxonomy** (`go/internal/bolataxonomy`, CLI `taxonomy`, 191) —
+  classifies a confirmed finding into an operational family
+  (direct-object, action-level, GraphQL global-id, nested-object,
+  batch-element, vertical-function, unauthenticated-object) with a
+  per-family fix. Informed by the 2026 disclosed-BOLA study
+  (arXiv:2605.25865); explicitly not that paper's exact scheme,
+  and severity hints are triage aids, not CVSS scores.
+- **Negative tests** (`go/internal/negtest`, CLI `negtest`, 192) —
+  generates Go tests, a curl script, a JSON manifest and
+  (with `--workflow`) a GitHub Actions workflow for the client's
+  CI. Each case asserts unauthenticated refused, cross-identity
+  refused with the canary absent, and owner still succeeding, so
+  a broken endpoint cannot pass vacuously. Tokens/canaries come
+  from environment variables only; no secret is embedded, and
+  existing artefacts are not overwritten without `--force`.
+- **Report lint** (`go/internal/reportlint`, CLI `report-lint`,
+  193) — deterministic quality gate before a report ships: every
+  CONFIRMED finding must carry canary/private-value proof, a
+  second clean run, an unauthenticated control, evidence
+  references and a fix; shared-by-design objects must be
+  downgraded with an analyst note; placeholder and secret-shaped
+  text fails (locations redacted, secrets never echoed).
+  `--sarif` exports the same issues as SARIF 2.1.0 for CI.
+- **Soft-200 judge** (`go/internal/soft200`, CLI `soft200-judge`,
+  194) — judges enforcement by body shape, not status/length:
+  an error-shaped 2xx body is enforced, never a bypass, while a
+  canary in the cross-identity body is a bypass regardless of
+  status. Also detects batch endpoints that check ownership only
+  on the first array element.
+- **Pack verify** (`go/internal/packverify`, CLI `verify-pack`,
+  195) — seals an evidence pack with a hash-chain `manifest.json`
+  (per-file size + SHA-256, `sha256-chain-v1`) and verifies it,
+  re-running the proof contract on `evidence-pack.json`. The
+  manifest is unsigned: integrity against the sealed bytes, not
+  authenticity against a full rewrite and re-seal.
+- **Profile diff** (`go/internal/profilediff` over
+  `differ.DiffAs`, CLI `profile-diff`, 196) — compares two
+  recorded bodies under a content-type normalisation profile
+  (JSON/HTML/XML/form/text) that masks what legitimately rotates.
+  Equality is triage only, never identical-private-body proof.
+
+Honest limits: generated CI tests prove the tested paths stay
+enforced, not that untested endpoints are safe; the calibration
+corpora pinning these judges (`soft200corpus`, `differcorpus`)
+are labelled synthetic fixtures, so corpus scores are not field
+precision; and none of this substitutes for the outstanding
+third-party GraphQL (DVGA) or real Autorize benchmark runs.
+
 ## Module contracts (Week 2 build order)
 
 The Week 2 build implements `identities.py`, `recorder.py` and `ownership.py`

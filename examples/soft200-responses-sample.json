@@ -1,0 +1,1 @@
+{"owner":{"status":200,"body":"{\"id\":1001,\"total\":42,\"owner\":\"alice\"}"},"cross":{"status":200,"body":"{\"error\":\"forbidden\"}"},"canary":"canary-marker-example"}

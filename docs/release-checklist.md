@@ -1,6 +1,6 @@
 # Release-readiness checklist (local, honest)
 
-State as of 2026-12-17 (daily build, local-only). This is a
+State as of 2026-12-22 (daily build, local-only). This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
@@ -47,16 +47,30 @@ decision are the remaining v1.0 blockers.
       (unauthenticated 401, reflection clean, second
       clean run, evidence pack written). Write BOLA
       re-confirmed the same day on the fresh lab DB.
+- [x] Evidence-pack integrity manifest (2026-12-22):
+      every pack written by `replay`/`verify-write`/
+      `verify-action` now ends with `manifest.json`, a
+      SHA-256 hash-chain over all pack files;
+      `verify-pack` (CLI 195) verifies a pack against
+      it or seals one with `--write-manifest`
+      (`--force` to re-seal). The manifest is
+      **unsigned** — integrity against the sealed
+      bytes, not authenticity against a full directory
+      rewrite and re-seal.
 - [ ] Live GraphQL confirmation on a third-party lab.
       Engine half closed 2026-12-19, extended
-      2026-12-20: `gql-live` (CLI 188) proves 9 read
+      2026-12-20 evening: `gql-live` (CLI 188) proves 14 read
       paths (document/node/viewer/nodes/alias/batch/
-      fragment/literal/connection) plus delete and
+      fragment/literal/connection/search/directive
+      variants) plus delete and
       second-identifier update mutations over HTTP in
       vulnerable/defended/partial modes, reviewer-
       hardened against manufactured proof
       (`docs/graphql-live-lab.md`); `gql-paths` planning
-      shipped 2026-12-18 (CLI 186).
+      shipped 2026-12-18 (CLI 186). The DVGA real run
+      is prepared but **pending operator approval** —
+      not run, no third-party GraphQL claim until it
+      is.
 
 Live claims may cover exactly the confirmed proofs
 above (read, write, delete, BFLA), labelled as local-lab
@@ -87,9 +101,9 @@ has run.
       Preparation only, no result.
 - [ ] Live crAPI/Juice benchmark against Autorize
       itself (the named comparator) on the same seeded
-      cases — not run, no Burp in this environment.
-      The similarity baseline above does not substitute
-      for it.
+      cases — **pending Burp**: not run, no Burp in
+      this environment. The similarity baseline above
+      does not substitute for it.
 - [ ] Held-out calibration on traffic the author did not
       construct (lab scorecards and the synthetic set in
       `labs/calibration/synthetic/` are consistency checks,
@@ -123,16 +137,39 @@ has run.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (190 named
+- [x] README quickstart, CLI catalogue (196 named
       subcommands), architecture and usage docs.
 - [x] Runnable 5-minute demo script
-      (`docs/demo-script.md`, updated 2026-12-16 to
-      today's live proof flow; every command checked
-      against the real CLI).
+      (`docs/demo-script.md`, updated 2026-12-22 with
+      the client-deliverables add-on; every command
+      checked against the real CLI usage strings and
+      run against the bundled samples/temp dirs).
 - [x] Client-grade report aggregation (`client-report`,
       183rd CLI): confirmed-only findings from
       evidence packs + optional matrix coverage,
       Markdown/HTML, redaction asserted by tests.
+- [x] Client deliverables (2026-12-22,
+      `docs/client-deliverables.md`): `taxonomy`
+      (CLI 191, operational family + fix per confirmed
+      finding; shared-by-design downgraded, never
+      forced), `negtest` (CLI 192, generated negative-
+      authorization Go tests + curl script + manifest
+      for client CI; tokens from environment only),
+      `report-lint` (CLI 193, pre-delivery quality
+      gate: proof elements, count agreement, no
+      placeholders or secret-shaped strings),
+      `soft200-judge` (CLI 194, soft-200 error bodies
+      judged enforced, bypass only on deterministic
+      proof), `verify-pack` (CLI 195, above) and
+      `profile-diff` (CLI 196, content-type
+      normalisation triage over `differ.DiffAs`;
+      equality is triage only, never proof).
+      Calibration corpora: `differcorpus` (60 pairs)
+      and `soft200corpus` (80 cases), synthetic/offline.
+      Bundled samples:
+      `examples/taxonomy-findings-sample.json`,
+      `examples/negtest-findings-sample.json`,
+      `examples/soft200-responses-sample.json`.
 - [x] Bundled examples verified by test (every
       `examples/*.json` parses; every documented example
       command runs).
@@ -252,14 +289,32 @@ jwtalg 98.3% → 99.4%, loginthrottle 98.5% →
 100%, main CLI 98.2% → 99.1% (full table in
 README). Every package ≥ 97.0%.
 
+## Honest limits (2026-12-22)
+
+- DVGA real run pending operator approval: no
+  third-party GraphQL claim until it runs; GraphQL
+  proof remains controlled-local-lab only.
+- Autorize real run pending Burp: no benchmark claim
+  against Autorize until Autorize itself has run; the
+  similarity baseline is a reimplementation.
+- Evidence-pack `manifest.json` is unsigned:
+  integrity against the sealed bytes, not authenticity
+  against a full directory rewrite and re-seal.
+- Taxonomy/severity hints are triage aids, not CVSS
+  scores; generated `negtest` suites prove tested
+  paths stay enforced, not that untested endpoints
+  are safe.
+
 ## Release gate
 
 v1.0 ships when the proof core (live read + write done
-2026-12-16, live BFLA done 2026-12-17; GraphQL
+2026-12-16, live BFLA done 2026-12-17, live
+third-party delete done 2026-12-21; GraphQL
 read+delete proven in the controlled local lab
-2026-12-19, third-party delete/GraphQL still open),
+2026-12-19, third-party GraphQL/DVGA still open),
 the live Autorize benchmark (similarity baseline built;
-Autorize itself not run) and the licensing decision
+Autorize itself not run, pending Burp) and the
+licensing decision
 (pending the user) are done — in that order of honesty,
 whatever the calendar says. The planned date
 (31 Jan 2027) does not waive any item above.
