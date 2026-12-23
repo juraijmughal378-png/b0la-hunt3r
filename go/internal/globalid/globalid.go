@@ -250,16 +250,25 @@ func validType(s string) bool {
 	if last := s[len(s)-1]; last == '.' || last == '-' {
 		return false // "User." / "User-" are not type names
 	}
+	hasLetter := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z':
+		case 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z':
+			hasLetter = true
+		case c == '_':
 		case i > 0 && ('0' <= c && c <= '9' || c == '.' || c == '-'):
+			// No doubled separators: "Us..er", "Us.-er"
+			// are not type names (lane N).
+			if (c == '.' || c == '-') && (s[i-1] == '.' || s[i-1] == '-') {
+				return false
+			}
 		default:
 			return false
 		}
 	}
-	return true
+	// "_" alone names no type.
+	return hasLetter
 }
 
 // validLocal: a plausible object ID — printable ASCII
@@ -269,18 +278,23 @@ func validLocal(s string) bool {
 	if s == "" || len(s) > MaxLocalLen {
 		return false
 	}
+	hasContent := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if isAlnum(c) {
+		if isAlnum(c) || c == '_' || c == '~' {
+			hasContent = true
 			continue
 		}
 		switch c {
-		case '-', '_', '.', ':', '~', '=':
+		case '-', '.', ':', '=':
 		default:
 			return false
 		}
 	}
-	return true
+	// A structural-separator-only local ("====", "::",
+	// "..", "-") names no object (lane N). "~"/"_" opaque
+	// locals stay valid (pinned alphabet fixture).
+	return hasContent
 }
 
 var (
@@ -756,7 +770,8 @@ func itoa(i int) string {
 }
 
 type envelope struct {
-	Query string `json:"query"`
+	Query         string `json:"query"`
+	OperationName string `json:"operationName"`
 	// Variables stays raw so a non-object variables value
 	// cannot blind the query scan; it is decoded separately.
 	Variables json.RawMessage `json:"variables"`
@@ -820,6 +835,9 @@ func ScanBody(body string) []Reference {
 		if rawQuery, ok := fields["query"]; ok {
 			_ = json.Unmarshal(rawQuery, &env.Query)
 		}
+		if rawName, ok := fields["operationName"]; ok {
+			_ = json.Unmarshal(rawName, &env.OperationName)
+		}
 		return env, true
 	}
 	var envelopes []envelope
@@ -879,7 +897,7 @@ func ScanBody(body string) []Reference {
 				byVariable[r.Variable] = append(byVariable[r.Variable], r)
 			}
 		}
-		for _, r := range ScanQuery(env.Query) {
+		for _, r := range ScanQuery(effectiveQuery(env.Query, env.OperationName)) {
 			if r.Variable != "" && r.Value == "" {
 				resolved := byVariable[r.Variable]
 				if len(resolved) == 0 {
@@ -904,4 +922,198 @@ func ScanBody(body string) []Reference {
 		}
 	}
 	return out
+}
+
+var (
+	opDefScanRe   = regexp.MustCompile(`\b(query|mutation|subscription)\b\s*([A-Za-z_][A-Za-z0-9_]*)?`)
+	fragDefScanRe = regexp.MustCompile(`\bfragment\s+([A-Za-z_][A-Za-z0-9_]*)\s+on\s+[A-Za-z_][A-Za-z0-9_]*`)
+	spreadScanRe  = regexp.MustCompile(`\.\.\.\s*([A-Za-z_][A-Za-z0-9_]*)`)
+)
+
+// effectiveQuery reduces a document to the operation that
+// actually executes — the operationName-selected (or sole)
+// operation, header included so variable defaults survive,
+// plus the fragments it transitively spreads. References
+// in an unselected operation or unspread fragment never
+// reach the server and must not inventory (lane N). An
+// operationName matching nothing executes nothing. A
+// document with no operation definition is returned
+// unchanged for ScanQuery to judge.
+func effectiveQuery(query, opName string) string {
+	masked := maskForScan(query)
+	spanEnd := func(open int) int {
+		depth := 0
+		for i := open; i < len(masked); i++ {
+			switch masked[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return len(masked)
+	}
+	selectionBrace := func(rest string) int {
+		paren := 0
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case '(':
+				paren++
+			case ')':
+				paren--
+			case '{':
+				if paren == 0 {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	braceDepth := func(prefix string) int {
+		depth := 0
+		for i := 0; i < len(prefix); i++ {
+			switch prefix[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+		}
+		return depth
+	}
+	type def struct {
+		name       string
+		start, end int
+	}
+	var defs []def
+	for _, m := range opDefScanRe.FindAllStringSubmatchIndex(masked, -1) {
+		if braceDepth(masked[:m[0]]) != 0 {
+			continue
+		}
+		open := selectionBrace(masked[m[1]:])
+		if open < 0 {
+			continue
+		}
+		name := ""
+		if m[4] >= 0 {
+			name = masked[m[4]:m[5]]
+		}
+		defs = append(defs, def{name, m[0], spanEnd(m[1] + open)})
+	}
+	if len(defs) == 0 {
+		if opName != "" {
+			return ""
+		}
+		return query
+	}
+	chosen := defs[0]
+	if opName != "" {
+		found := false
+		for _, d := range defs {
+			if d.name == opName {
+				chosen, found = d, true
+				break
+			}
+		}
+		if !found {
+			return ""
+		}
+	}
+	frags := map[string]def{}
+	for _, m := range fragDefScanRe.FindAllStringSubmatchIndex(masked, -1) {
+		if braceDepth(masked[:m[0]]) != 0 {
+			continue
+		}
+		open := selectionBrace(masked[m[1]:])
+		if open < 0 {
+			continue
+		}
+		start := m[1] + open
+		frags[masked[m[2]:m[3]]] = def{masked[m[2]:m[3]], start, spanEnd(start)}
+	}
+	parts := []string{query[chosen.start:chosen.end]}
+	seen := map[string]bool{}
+	queue := []string{masked[chosen.start:chosen.end]}
+	for len(queue) > 0 {
+		text := queue[0]
+		queue = queue[1:]
+		for _, m := range spreadScanRe.FindAllStringSubmatch(text, -1) {
+			name := m[1]
+			if name == "on" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			if fd, ok := frags[name]; ok {
+				parts = append(parts, query[fd.start:fd.end])
+				queue = append(queue, masked[fd.start:fd.end])
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// maskForScan blanks string, block-string and comment
+// contents to spaces, preserving length and newlines.
+func maskForScan(query string) string {
+	b := []byte(query)
+	blank := func(i int) {
+		if b[i] != '\n' {
+			b[i] = ' '
+		}
+	}
+	for i := 0; i < len(b); i++ {
+		switch {
+		case b[i] == '#':
+			for i < len(b) && b[i] != '\n' {
+				blank(i)
+				i++
+			}
+			i--
+		case b[i] == '"' && i+2 < len(b) && b[i+1] == '"' && b[i+2] == '"':
+			j := i + 3
+			for j+2 < len(b) {
+				if b[j] == '\\' && j+3 < len(b) &&
+					b[j+1] == '"' && b[j+2] == '"' && b[j+3] == '"' {
+					j += 4
+					continue
+				}
+				if b[j] == '"' && b[j+1] == '"' && b[j+2] == '"' {
+					break
+				}
+				j++
+			}
+			end := j + 3
+			if end > len(b) {
+				end = len(b)
+			}
+			for k := i; k < end; k++ {
+				blank(k)
+			}
+			i = end - 1
+		case b[i] == '"':
+			j := i + 1
+			for j < len(b) {
+				if b[j] == '\\' {
+					j += 2
+					continue
+				}
+				if b[j] == '"' {
+					break
+				}
+				j++
+			}
+			end := j + 1
+			if end > len(b) {
+				end = len(b)
+			}
+			for k := i; k < end; k++ {
+				blank(k)
+			}
+			i = end - 1
+		}
+	}
+	return string(b)
 }

@@ -212,6 +212,27 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if !pre.Exists || !pre.MarkerPresent {
 		return Result{}, fmt.Errorf("%w: owner pre-state status %d markerPresent=%v", ErrNotCanaryObject, pre.Status, pre.MarkerPresent)
 	}
+	if reason := preStateShapeRefusal(pre, in.Read.URL); reason != "" {
+		// The marker is present only inside a shape that
+		// does not prove a live canary object (soft-error
+		// or null envelope echoing it, GraphQL errors, a
+		// partial 206 read, or a body naming a different
+		// numeric object than the read URL). JudgeWrite
+		// would call this no-pre-state; sending the write
+		// anyway could destroy a non-canary object and
+		// manufacture a verdict from the echo.
+		return Result{
+			Decision: oracle.Decision{
+				Verdict: oracle.Inconclusive, Rule: oracle.RuleNoPreState,
+				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				MarkerHash: pre.MarkerHash, Class: writeClass(method),
+				Reason: reason + "; plant a fresh canary, no write sent",
+			},
+			Pre: pre, Post: pre, PreRead: preRead, PostRead: preRead,
+			CleanupVerified: true,
+			CleanupDetail:   "no write sent; object untouched",
+		}, nil
+	}
 	// Stability control: a second owner read must show
 	// the identical canonical state. If background
 	// workers/cron mutate the object between reads, a
@@ -222,7 +243,15 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		return Result{}, fmt.Errorf("pre-state stability snapshot: %w", err)
 	}
 	stability := oracle.SnapshotFrom(stabilityRead, in.Marker)
-	if !stability.Exists || !stability.MarkerPresent || stability.ContentHash != pre.ContentHash {
+	// Full snapshot equality, not hash equality: the
+	// canonical hash strips volatile fields, so a
+	// background soft-delete (deleted_at only) or a
+	// version/etag bump between the owner reads hashes
+	// identical — and a post-write soft-delete would
+	// then be falsely attributed to B (lane K,
+	// 2026-12-23: that shape confirmed a delete B never
+	// made). Any field moving means the state is moving.
+	if !sameSnapshot(pre, stability) {
 		return Result{
 			Decision: oracle.Decision{
 				Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
@@ -273,11 +302,12 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			break
 		}
 		extra := oracle.SnapshotFrom(extraRead, in.Marker)
-		if extra.Exists != post.Exists || extra.MarkerPresent != post.MarkerPresent ||
-			extra.ContentHash != post.ContentHash || extra.ObjectNull != post.ObjectNull ||
-			extra.SoftDeleted != post.SoftDeleted || extra.Status != post.Status ||
-			extra.GraphQLError != post.GraphQLError || extra.BodyEmpty != post.BodyEmpty ||
-			extra.TransportErr != post.TransportErr {
+		// Full equality: a version/etag flap between
+		// settle reads hashes identical (volatile-stripped)
+		// but is still a moving state — a final read that
+		// happens to match the pre-state must not judge
+		// NOT_CONFIRMED over it.
+		if !sameSnapshot(post, extra) {
 			flapping = true
 		}
 		post, postRead = extra, extraRead
@@ -338,9 +368,13 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// report cleanup failure), never claim "unchanged".
 	altered := decision.Verdict == oracle.Confirmed ||
 		post.TransportErr != "" || post.Status >= 500 ||
+		post.Status == 206 || post.GraphQLError ||
+		post.AmbiguousNull || post.SoftError ||
 		!post.Exists || !post.MarkerPresent ||
 		post.ObjectNull || post.SoftDeleted ||
-		post.ContentHash != pre.ContentHash
+		post.ContentHash != pre.ContentHash ||
+		(pre.MarkerPath != "" && post.MarkerPath != "" && pre.MarkerPath != post.MarkerPath) ||
+		(pre.ObjectID != "" && post.ObjectID != "" && pre.ObjectID != post.ObjectID)
 	if altered && in.Restore != nil {
 		res.RestoreAttempted = true
 		restoreRes, rerr := in.Engine.Replay(ctx, relabel(*in.Restore, in.As.Label), in.Owner)
@@ -355,12 +389,30 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			return res, nil
 		}
 		final := oracle.SnapshotFrom(finalRead, in.Marker)
+		// A second verification read must agree in full:
+		// one read can be a stale replica showing the
+		// pre-state while the restore failed, or land
+		// before an async delete worker removes the
+		// restored object. Either way a single read
+		// over-claims cleanup.
+		final2Read, ferr := in.Engine.Replay(ctx, relabel(in.Read, in.As.Label), in.Owner)
+		if ferr != nil {
+			res.CleanupDetail = "CLEANUP FAILED: second cleanup verification read refused: " + ferr.Error()
+			return res, nil
+		}
+		final2 := oracle.SnapshotFrom(final2Read, in.Marker)
+		if !sameSnapshot(final, final2) {
+			res.CleanupDetail = "CLEANUP FAILED: cleanup verification reads disagree (stale replica, async worker or resurrection?); canary state is moving, manual cleanup required"
+			return res, nil
+		}
 		if final.Exists && final.MarkerPresent && !final.SoftDeleted &&
+			final.Status != 206 && !final.GraphQLError &&
+			!final.AmbiguousNull && !final.SoftError && !final.ObjectNull &&
 			final.ContentHash == pre.ContentHash {
 			res.CleanupVerified = true
-			res.CleanupDetail = "canary object restored and verified identical to pre-state in owner read"
+			res.CleanupDetail = "canary object restored and verified identical to pre-state in two agreeing owner reads"
 		} else if final.Exists && final.MarkerPresent {
-			res.CleanupDetail = fmt.Sprintf("CLEANUP FAILED: marker present after restore but object differs from pre-state (softDeleted=%v, hash %s != %s) — canary left altered; manual cleanup required", final.SoftDeleted, final.ContentHash[:min(12, len(final.ContentHash))], pre.ContentHash[:min(12, len(pre.ContentHash))])
+			res.CleanupDetail = fmt.Sprintf("CLEANUP FAILED: marker present after restore but object is not verified identical to pre-state (status %d, softDeleted=%v, hash %s vs %s) — canary may be left altered; manual cleanup required", final.Status, final.SoftDeleted, final.ContentHash[:min(12, len(final.ContentHash))], pre.ContentHash[:min(12, len(pre.ContentHash))])
 		} else {
 			res.CleanupDetail = fmt.Sprintf("CLEANUP FAILED: after restore, owner read status %d markerPresent=%v — canary object may be left altered/deleted; manual cleanup required", final.Status, final.MarkerPresent)
 		}
@@ -373,14 +425,24 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		return res, nil
 	}
 	// Altered/deleted with no restore supplied: cleanup
-	// is verified only when nothing is left behind
-	// (object gone). An altered-but-present object is a
-	// cleanup failure until the operator restores it.
-	if post.ObjectNull || (!post.Exists && (post.Status == 404 || post.Status == 410)) {
+	// is verified only when nothing is left behind.
+	// That needs a stable (non-flapping) gone post-state
+	// with the marker absent, reached by a delete-shaped
+	// write: a PUT/PATCH that 404s the owner view is an
+	// ownership transfer (the canary may live on under
+	// B), a POST that 404s may be an archive, and a
+	// flapping gone state already resurrected once
+	// inside the settle window. A GraphQL POST whose
+	// post-state explicitly nulls the object is the
+	// delete shape and still verifies.
+	gone := !post.MarkerPresent &&
+		(post.ObjectNull || (!post.Exists && (post.Status == 404 || post.Status == 410)))
+	deleteShaped := method == "DELETE" || (method == "POST" && post.ObjectNull)
+	if gone && deleteShaped && !flapping {
 		res.CleanupVerified = true
 		res.CleanupDetail = "canary object deleted by the write under test; nothing left behind (re-plant before any second run)"
 	} else {
-		res.CleanupDetail = "CLEANUP FAILED: canary object left altered and no restore exchange was supplied; manual cleanup required"
+		res.CleanupDetail = "CLEANUP FAILED: canary object left altered, transferred, archived or unstable and no restore exchange was supplied; manual cleanup required"
 	}
 	return res, nil
 }
@@ -398,6 +460,68 @@ func writeClass(method string) oracle.Class {
 	default:
 		return oracle.ClassObjectWrite
 	}
+}
+
+// sameSnapshot reports full snapshot equality. The
+// canonical ContentHash strips volatile fields
+// (deleted_at, version, etag, timestamps), so hash
+// equality alone cannot prove a state is stable: a
+// background soft-delete or version bump hashes
+// identical. Stability, settle-flap and cleanup-pair
+// checks therefore compare every field.
+func sameSnapshot(a, b oracle.Snapshot) bool {
+	return a.Exists == b.Exists && a.Status == b.Status &&
+		a.MarkerPresent == b.MarkerPresent && a.MarkerHash == b.MarkerHash &&
+		a.MarkerPath == b.MarkerPath && a.ContentHash == b.ContentHash &&
+		a.ETag == b.ETag && a.Version == b.Version &&
+		a.TransportErr == b.TransportErr && a.SoftDeleted == b.SoftDeleted &&
+		a.ObjectNull == b.ObjectNull && a.BodyEmpty == b.BodyEmpty &&
+		a.GraphQLError == b.GraphQLError && a.ObjectID == b.ObjectID &&
+		a.JSONBody == b.JSONBody && a.AmbiguousNull == b.AmbiguousNull &&
+		a.SoftError == b.SoftError
+}
+
+// preStateShapeRefusal returns why a marker-bearing
+// pre-state still does not prove a live canary object,
+// or "" when it does. Mirrors JudgeWrite's no-pre-state
+// shapes, enforced before any write traffic instead of
+// after it. The numeric-id check is deliberately
+// narrow: a slug/UUID read URL beside a numeric body
+// id is a common alias shape, but /notes/1 returning
+// {"id":2,...} names a different object than the one
+// the write would hit.
+func preStateShapeRefusal(pre oracle.Snapshot, readURL string) string {
+	switch {
+	case pre.Status == 206:
+		return "canary pre-state is partial content (206); a truncated baseline cannot prove the write target"
+	case pre.ObjectNull || pre.AmbiguousNull:
+		return "canary pre-state already nulls the object (marker merely echoed); write proof has no baseline"
+	case pre.SoftError:
+		return "canary pre-state is a soft-error envelope echoing the marker, not the canary object"
+	case pre.GraphQLError:
+		return "canary pre-state carries GraphQL errors; a partial/error baseline cannot prove the write target"
+	}
+	if u, err := url.Parse(readURL); err == nil && pre.ObjectID != "" {
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		last := parts[len(parts)-1]
+		if isAllDigits(last) && isAllDigits(pre.ObjectID) &&
+			strings.TrimLeft(last, "0") != strings.TrimLeft(pre.ObjectID, "0") {
+			return fmt.Sprintf("canary pre-state body names object %s but the read URL addresses object %s; refusing a write at an unproven target", pre.ObjectID, last)
+		}
+	}
+	return ""
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // relabel returns ex with IdentityLabel set to label.
@@ -427,7 +551,14 @@ func authShaped(name string) bool {
 		switch seg {
 		case "token", "secret", "session", "auth", "apikey",
 			"password", "passwd", "credential", "credentials",
-			"cookie", "authorization", "bearer":
+			"cookie", "authorization", "bearer",
+			// Identity-asserting headers: x-user-id and kin
+			// present an identity just as a token does. (A
+			// shared tenant header is not identity: two
+			// users of one tenant differ by credential.)
+			"user", "userid", "username", "account", "accountid",
+			"principal", "identity", "customer", "customerid",
+			"member", "memberid", "owner", "ownerid":
 			return true
 		case "api":
 			if i+1 < len(segments) && segments[i+1] == "key" {
@@ -445,21 +576,39 @@ func authShaped(name string) bool {
 }
 
 // credentialValues collects an identity's credential
-// values, normalised (trimmed, Bearer prefix stripped),
-// from auth-shaped headers and cookies.
+// values, normalised, from auth-shaped headers and
+// cookies. Spellings that present the same credential
+// collapse: Bearer/Basic scheme prefixes, quoting,
+// percent-encoding, and cookie-pair form (a session
+// cookie among others in a Cookie header is the same
+// credential as the cookie map entry).
 func credentialValues(id models.Identity) map[string]bool {
 	out := map[string]bool{}
-	add := func(v string) {
+	var add func(v string)
+	add = func(v string) {
 		v = strings.TrimSpace(v)
-		// "Bearer\ttoken" and quoted-cookie spellings
-		// present the same credential as "Bearer token".
-		if len(v) > 6 && strings.EqualFold(v[:6], "bearer") &&
-			(v[6] == ' ' || v[6] == '\t') {
-			v = strings.TrimSpace(v[6:])
+		if fields := strings.Fields(v); len(fields) == 2 {
+			switch strings.ToLower(fields[0]) {
+			case "bearer", "basic", "token":
+				v = fields[1]
+			}
 		}
 		v = strings.Trim(v, "\"")
-		if v != "" {
-			out[v] = true
+		if v == "" {
+			return
+		}
+		out[v] = true
+		if un, err := url.PathUnescape(v); err == nil && un != v {
+			out[un] = true
+		}
+		// Cookie-pair spelling: "theme=dark; session=x"
+		// presents session=x among the pairs.
+		if strings.Contains(v, ";") {
+			for _, pair := range strings.Split(v, ";") {
+				if _, value, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
+					add(value)
+				}
+			}
 		}
 	}
 	for name, value := range id.AuthHeaders {
@@ -467,8 +616,16 @@ func credentialValues(id models.Identity) map[string]bool {
 			add(value)
 		}
 	}
-	for _, value := range id.Cookies {
+	for name, value := range id.Cookies {
 		add(value)
+		// The map entry also presents as its pair spelling,
+		// matching a Cookie header carrying the same pair.
+		if !strings.Contains(value, ";") {
+			add(name + "=" + value)
+			if _, pairValue, ok := strings.Cut(value, "="); ok {
+				add(pairValue)
+			}
+		}
 	}
 	return out
 }
@@ -506,11 +663,46 @@ func unsafePathSegments(path string) bool {
 	return false
 }
 
-// sameObjectTarget reports whether two URLs address
-// the same object: same scheme+host and paths equal
-// or parent/child at a segment boundary. A root read
-// binds nothing (every path is its "child"), and
-// traversing paths bind nothing either.
+// idLikeSegment reports whether a path segment names an
+// object rather than a collection: it carries a digit or
+// a separator (note-1, Addresss/7, a UUID), or is a long
+// token. A short pure-alpha segment (notes, alice) is a
+// collection or username: what sits beneath it is not
+// thereby the canary object.
+func idLikeSegment(seg string) bool {
+	if len(seg) >= 20 {
+		return true
+	}
+	for _, c := range seg {
+		if (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			return true
+		}
+	}
+	return false
+}
+
+// encodedSeparator reports whether the escaped path
+// carries an encoded slash/backslash: servers disagree
+// on whether %2F is a separator or segment data, so the
+// binder must not trust either reading.
+func encodedSeparator(u *url.URL) bool {
+	esc := strings.ToLower(u.EscapedPath())
+	return strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c")
+}
+
+// sameObjectTarget reports whether the write URL (b)
+// addresses the object the read URL (a) proves is a
+// canary: same scheme+host, identical query (the query
+// may carry the object id — /notes?id=1 vs ?id=2 are
+// different objects at the same path), and paths equal
+// or the write path a child of an id-like read path
+// (item read vs /trash suffix). Directional: a parent
+// collection write under an item read, and an item write
+// under a collection read, are both unbound — the marker
+// in a collection body does not prove which item it is,
+// and a collection write can destroy far more than the
+// canary. Traversing or encoded-separator paths bind
+// nothing.
 func sameObjectTarget(a, b string) bool {
 	ua, errA := url.Parse(a)
 	ub, errB := url.Parse(b)
@@ -521,7 +713,11 @@ func sameObjectTarget(a, b string) bool {
 		!strings.EqualFold(ua.Host, ub.Host) {
 		return false
 	}
-	if unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) {
+	if ua.RawQuery != ub.RawQuery {
+		return false
+	}
+	if unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) ||
+		encodedSeparator(ua) || encodedSeparator(ub) {
 		return false
 	}
 	pa := strings.TrimSuffix(ua.Path, "/")
@@ -532,7 +728,11 @@ func sameObjectTarget(a, b string) bool {
 	if pa == pb {
 		return true
 	}
-	return strings.HasPrefix(pb, pa+"/") || strings.HasPrefix(pa, pb+"/")
+	if !strings.HasPrefix(pb, pa+"/") {
+		return false
+	}
+	parts := strings.Split(strings.Trim(pa, "/"), "/")
+	return idLikeSegment(parts[len(parts)-1])
 }
 
 // bodyAddressesObject covers the GraphQL shape: REST
@@ -548,7 +748,15 @@ func bodyAddressesObject(readURL string, leg models.Exchange) bool {
 	if errA != nil || errB != nil ||
 		!strings.EqualFold(ua.Scheme, ub.Scheme) ||
 		!strings.EqualFold(ua.Host, ub.Host) ||
-		unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) {
+		unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) ||
+		encodedSeparator(ua) || encodedSeparator(ub) {
+		return false
+	}
+	// A query carrier on either leg can name a different
+	// operation/object than the body the binder inspected
+	// (GraphQL-over-GET mutation beside a benign body, an
+	// ?id= overriding the path id): refuse, do not guess.
+	if ua.RawQuery != "" || ub.RawQuery != "" {
 		return false
 	}
 	parts := strings.Split(strings.Trim(ua.Path, "/"), "/")
@@ -556,7 +764,7 @@ func bodyAddressesObject(readURL string, leg models.Exchange) bool {
 		return false
 	}
 	id := parts[len(parts)-1]
-	if len(id) < 2 {
+	if len(id) < 2 || !idLikeSegment(id) {
 		return false
 	}
 	isIDChar := func(c byte) bool {
@@ -601,7 +809,8 @@ func nestedSwapTarget(readURL, writeURL string) bool {
 		!strings.EqualFold(ua.Host, ub.Host) {
 		return false
 	}
-	if unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) {
+	if unsafePathSegments(ua.Path) || unsafePathSegments(ub.Path) ||
+		encodedSeparator(ua) || encodedSeparator(ub) {
 		return false
 	}
 	// Query/fragment carriers and trailing action

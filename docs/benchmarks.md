@@ -16,9 +16,14 @@ quoting.
 
 ## Results (2026-12-10, wave 3)
 
-Largest available input is the crAPI lab recording pair
-(25 + 25 = 50 exchanges); the bundled example exports
-are all ≤ 14 exchanges.
+Largest available input then was the crAPI lab recording
+pair (25 + 25 = 50 exchanges); the bundled example
+exports were all ≤ 14 exchanges then. (Historical
+inputs: the current saved crAPI pair is 18 + 18 = 36
+exchanges and the largest bundled example list is now
+26 exchanges — see the 2026-12-22 evening verification
+at the end of this page. Dated rows below are snapshots
+of their day, not current figures.)
 
 | Input | Exchanges | Signals/iter | ms/iteration | ms/exchange |
 |---|---:|---:|---:|---:|
@@ -95,6 +100,15 @@ go test ./internal/signals/ -run TestCollectLargeInputStress -v
 go test ./internal/signals/ -bench Collect10k -run '^$'
 # BenchmarkCollect10k-4   3   ~1.94e9 ns/op (machine-local)
 ```
+
+Update 2026-12-23: the roll-up now runs its 153
+module scans on a bounded worker pool (order-preserving,
+identical output, 4,802 signals on the current stress
+fixture). Same-conditions A/B on this VM:
+BenchmarkCollect10k ≈21.1 s/op sequential → ≈10.6 s/op
+parallel (~2× wall; total CPU work unchanged, the
+deeper cost is ~3 GB/op of allocations across the
+module scans). The 30 s stress bound is unchanged.
 
 Per-module benchmarks for the wave-7 modules
 (1,000 exchanges, 100 iterations, machine-local):
@@ -189,7 +203,7 @@ precision.
 | Tool | TP | FP | FN | TN | Indeterminate | Precision | Recall | F1 | Flags/TP |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Similarity baseline (primary: "Is enforced??" = triage flag) | 6 | 11 | 4 | 9 | 2 | 0.353 | 0.600 | 0.444 | 2.833 |
-| Deterministic oracle (reportable only, confirmed twice) | 8 | 0 | 2 | 10 | 10 | 1.000 | 0.800 | 0.889 | 1.000 |
+| Deterministic oracle (reportable only, confirmed twice) | 9 | 0 | 1 | 10 | 10 | 1.000 | 0.900 | 0.947 | 1.000 |
 
 Reading the table: the similarity row's indeterminate
 count overlaps its TP/FP counts (primary analysis
@@ -210,9 +224,9 @@ Where each tool misses, honestly: the baseline
 false-positives on identical public, reflected,
 cache-leak and public-access bodies and misses leaks
 in a 403 error body, a small private-value body and a
-list/collection leak. The oracle misses two vulnerable cases with
-no usable proof token (none planted/extracted; marker
-returned base64-encoded) and stays indeterminate on 10
+list/collection leak. The oracle misses one vulnerable case with
+no usable proof token (none planted/extracted; a marker
+returned base64-encoded now confirms, wave 14C) and stays indeterminate on 10
 negative shapes (reflected, field-stripped, cache,
 public-access, shared-baseline/feed, empty, redirect, 500)
 rather than calling them findings or clean negatives.
@@ -345,14 +359,67 @@ field performance is claimed. Reproduce before quoting.
 
 | Benchmark (synthetic input) | Before (median) | After (median) |
 |---|---:|---:|
-| reportlint `Lint100` | 24.77 ms | 1.96 ms |
-| negtest `Generate100` | 8.75 ms | 3.21 ms |
-| differ `NormalizeBody`, 500 KB synthetic body | 1.388 s | 32.3 ms |
-| differ `Diff`, 500 KB synthetic body | 3.277 s | 69.4 ms |
-| soft200 identical-body (synthetic body) | 573 µs | 512 µs |
+| reportlint `Lint100` (shorthand — exact funcs are `BenchmarkLint100FindingsClean` / `BenchmarkLint100FindingsWithIssues`; which variant this row measured was not recorded, so reproduce both before quoting) | 24.77 ms | 1.96 ms |
+| negtest `BenchmarkGenerate100` | 8.75 ms | 3.21 ms |
+| differ `BenchmarkNormalizeBodyText500K`, ~500 KB synthetic text body | 1.388 s | 32.3 ms |
+| differ `BenchmarkDiffText500K`, ~500 KB synthetic text body | 3.277 s | 69.4 ms |
+| soft200 `BenchmarkJudgeIdenticalBodyNoCanary` (synthetic body) | 573 µs | 512 µs |
 
 The differ figures show the large-synthetic-body path
 is no longer second-scale on this VM; the soft200
 change is small and within the range where run-to-run
 noise on a shared-CPU VM matters, so treat it as
 roughly unchanged rather than a proven gain.
+
+## Evening verification (2026-12-22, wave 16D, docs only)
+
+Every number on this page was re-checked against the
+evening tree. What holds, and what is only a dated
+snapshot:
+
+- **Deterministic counts verified in code/fixtures:**
+  similarity corpus 30 cases (10 vulnerable / 20 not,
+  `internal/verdictbench/corpus.go`; the table above
+  matches the pinned test — similarity TP6/FP11/FN4/TN9
+  + 2 indeterminate, oracle TP9/FP0/FN1/TN10 + 10
+  indeterminate, P/R/F1/flags-per-TP arithmetic
+  re-derived); GraphQL lab 14 read paths (+ delete +
+  update = 16 judged, `internal/gqllab` reads list);
+  delete lab 18 modes (`stateverify.DeleteLabModes`);
+  signals roll-up 153 `Analyze` calls in
+  `internal/signals/signals.go`; saved recordings
+  crAPI 18 + 18 = 36 exchanges, Juice Shop 5 + 5 = 10;
+  `examples/sample-export.json` 9 exchanges; 179
+  `examples/**/*.json` parse, largest example list 26
+  exchanges; CLI catalogue 197 usage lines (196 named
+  + `<target-url>`). All ms/exchange and ratio figures
+  on this page re-derive from their inputs within
+  rounding.
+- **Dated snapshots, not current figures:** the
+  2026-12-10/12/13/14/18/20/21 timing rows and the
+  10,051-signal stress count describe their day's
+  recordings, module set and machine load. The stress
+  fixture's signal count has since moved (a single run
+  of the 16:11 UTC `signals.test` binary logged 4,802
+  signals over the 10,000 synthetic exchanges); its
+  timing that run is discarded — the VM was under
+  heavy parallel load (load average ≈15), far past the
+  stress test's 30 s bound, so no evening timing is
+  quoted here. Re-measure on a quiet machine with a
+  fresh binary before quoting any current timing or
+  stress count.
+- **Drift fixed in this wave:** README's similarity
+  bullet still quoted the original 27-case corpus
+  (now 30, metrics above); the micro-benchmark table
+  now names the exact benchmark functions (reportlint
+  variant unrecorded, flagged in the table); the
+  `BenchmarkCollectCrAPI` code comment said 50
+  exchanges (current saved pair: 36). No code
+  behaviour change, no new CLI. Benchmark-function
+  count was still moving between evening lanes when
+  checked (99 `func Benchmark…` at 16:53 UTC vs the
+  98 in the wave-13D snapshot); the wave-21D final
+  recount (2026-12-22 17:17 UTC) confirms 99
+  benchmarks alongside 7,985 Go test functions and
+  184 fuzz targets — parent recounts before push if
+  any lane lands after that snapshot.

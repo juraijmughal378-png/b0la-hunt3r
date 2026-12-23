@@ -58,11 +58,15 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	}
 	dlRow(&b, in, "Oracle verdict", fmt.Sprintf("%s (rule: %s)", d.Verdict, d.Rule))
 	dlRow(&b, in, "Finding class", class)
-	dlRow(&b, in, "Reproductions", fmt.Sprintf("%d (second clean run confirmed)", d.Reproductions))
-	proofHash := d.MarkerHash
+	dlRow(&b, in, "Reproductions", fmt.Sprintf("%d (second clean run confirmed)", pack.Reproduction.Runs))
+	if pack.GeneratedAt != "" {
+		dlRow(&b, in, "Generated at", pack.GeneratedAt)
+	}
+	proofHash := pack.ProofValueSHA256()
 	proofLabel := "Canary marker SHA-256"
-	if in.Function != nil {
-		proofHash = in.Function.ProofHash
+	if pack.Proof != nil && pack.Proof.Kind == proofcontract.ProofKindPrivateValue {
+		proofLabel = "Private-value proof SHA-256"
+	} else if in.Function != nil {
 		proofLabel = "Proof value SHA-256"
 	}
 	fmt.Fprintf(&b, "<dt>%s</dt><dd><code>%s</code></dd>\n", esc(proofLabel), escRedacted(in, proofHash))
@@ -70,7 +74,7 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	b.WriteString("<h3>What happened</h3>\n")
 	reason := d.Reason
 	if in.Function != nil {
-		reason = redactValues(reason, in.Function.RedactValues)
+		reason = redactValues(reason, redactValuesFor(in))
 	}
 	fmt.Fprintf(&b, "<p>%s</p>\n", escRedacted(in, reason))
 	b.WriteString("</section>\n")
@@ -99,13 +103,15 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	proofCol := "Canary present"
 	if in.Function != nil {
 		proofCol = "Proof present"
+	} else if pack.Proof != nil && pack.Proof.Kind == proofcontract.ProofKindPrivateValue {
+		proofCol = "Private value present"
 	}
 	b.WriteString("<thead><tr><th scope=\"col\">Leg</th><th scope=\"col\">Request</th>" +
 		"<th scope=\"col\">Status</th><th scope=\"col\">" + proofCol + "</th></tr></thead>\n<tbody>\n")
 	if in.Function != nil {
 		for _, leg := range in.Function.Legs {
 			matrixRow(&b, in, leg.Name+" ("+leg.Identity+")", upperRedacted(in, leg.Method),
-				scrubEvidenceURL(redactValues(leg.URL, in.Function.RedactValues)), leg.Status, leg.ProofPresent)
+				scrubEvidenceURL(redactValues(leg.URL, redactValuesFor(in))), leg.Status, leg.ProofPresent)
 		}
 	} else {
 		matrixRow(&b, in, "A -> A (owner baseline)",

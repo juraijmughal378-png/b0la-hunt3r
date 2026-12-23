@@ -574,8 +574,9 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 		if dupGroups, batch, ok := dupEnvelopeOps(body); ok {
 			groups = dupGroups
 			m.batch = batch
-		} else if formGroups, ok := formEnvelopeOps(body); ok {
+		} else if formGroups, formBatch, ok := formEnvelopeOps(body); ok {
 			groups = formGroups
+			m.batch = formBatch
 		} else if raw, ok := rawGraphQLDocument(body); ok {
 			groups = [][]gqlOp{{{raw, ""}}}
 		} else {
@@ -629,6 +630,20 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 			for field, n := range counts {
 				if isSensitiveField(field) && executions[field] > n {
 					counts[field] = n + 1
+				}
+			}
+			// A plain sensitive execution with no alias
+			// in this operation still executes once —
+			// plain repeats merge within one operation,
+			// but across a batch each operation is a
+			// separate execution: three batch operations
+			// each running verifyOtp plainly is the same
+			// brute-force shape as three aliases
+			// (2026-12-23).
+			for field, n := range executions {
+				if n > 0 && counts[field] == 0 &&
+					isSensitiveField(field) {
+					counts[field] = 1
 				}
 			}
 			sensitive := 0
@@ -815,18 +830,72 @@ func anyNonEmpty(values []string) bool {
 
 // formEnvelopeOps extracts a form-encoded GraphQL
 // envelope (query=...&operationName=...), which many
-// GraphQL servers accept beside JSON. Only a body that
-// is not JSON-shaped and carries a query field counts.
-func formEnvelopeOps(body string) ([][]gqlOp, bool) {
+// GraphQL servers accept beside JSON, and the Apollo
+// upload shape: an "operations" field (urlencoded or
+// multipart form-data) carrying the JSON envelope or
+// batch itself (2026-12-23). Only a body that is not
+// JSON-shaped and carries a query or operations field
+// counts. batch is the operations array length, else 0.
+func formEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
-		return nil, false
+		return nil, 0, false
+	}
+	if operations, ok := multipartField(body, "operations"); ok {
+		groups, batch, ok := dupEnvelopeOps(strings.TrimSpace(operations))
+		return groups, batch, ok
 	}
 	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
+	for _, operations := range formValues(values, "operations") {
+		if groups, batch, ok := dupEnvelopeOps(
+			strings.TrimSpace(operations)); ok {
+			return groups, batch, true
+		}
+	}
 	queries := formValues(values, "query")
 	if !anyNonEmpty(queries) {
-		return nil, false
+		return nil, 0, false
 	}
-	return [][]gqlOp{envelopeVariants(queries, formValues(values, "operationName"))}, true
+	return [][]gqlOp{envelopeVariants(queries,
+		formValues(values, "operationName"))}, 0, true
+}
+
+var multipartNameRe = regexp.MustCompile(
+	`(?i)content-disposition:\s*form-data;[^\r\n]*?name=(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
+
+// multipartField returns one form-data field's value
+// from a multipart body, bounded by the next boundary.
+func multipartField(body, want string) (string, bool) {
+	if !strings.HasPrefix(strings.TrimSpace(body), "--") {
+		return "", false
+	}
+	for _, loc := range multipartNameRe.FindAllStringSubmatchIndex(body, 1024) {
+		name := ""
+		for _, pair := range [][2]int{{loc[2], loc[3]}, {loc[4], loc[5]}, {loc[6], loc[7]}} {
+			if pair[0] >= 0 {
+				name = body[pair[0]:pair[1]]
+				break
+			}
+		}
+		if !strings.EqualFold(name, want) {
+			continue
+		}
+		rest := body[loc[1]:]
+		sep, sepLen := strings.Index(rest, "\r\n\r\n"), 4
+		if sep < 0 {
+			sep, sepLen = strings.Index(rest, "\n\n"), 2
+		}
+		if sep < 0 {
+			return "", false
+		}
+		value := rest[sep+sepLen:]
+		if end := strings.Index(value, "\r\n--"); end >= 0 {
+			value = value[:end]
+		} else if end := strings.Index(value, "\n--"); end >= 0 {
+			value = value[:end]
+		}
+		return value, true
+	}
+	return "", false
 }
 
 func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {

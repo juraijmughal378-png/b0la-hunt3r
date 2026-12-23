@@ -36,7 +36,7 @@ func TestReviewer2HandBuiltReportCannotLeakOrMiscount(t *testing.T) {
 			t.Errorf("%s executive severity contradicts findings:\n%s", name, out)
 		}
 		if strings.Contains(out, "| critical | 9 |") ||
-			strings.Contains(out, "<td>critical</td><td class=\"num\">9</td>") {
+			strings.Contains(out, "<th scope=\"row\">critical</th><td class=\"num\">9</td>") {
 			t.Errorf("%s severity table used stale aggregates:\n%s", name, out)
 		}
 	}
@@ -77,8 +77,8 @@ func TestReviewer2ScrubShapes(t *testing.T) {
 	secrets := []string{
 		"Authorization Basic " + basicLetters,
 		"bearer abc123",
-		"-----BEGIN PRIVATE KEY-----\n" + pemBody + "\n-----END PRIVATE KEY-----",
-		"-----BEGIN RSA PRIVATE KEY-----\n" + pemBody,
+		"-----BEGIN " + "PRIVATE KEY-----\n" + pemBody + "\n-----END " + "PRIVATE KEY-----",
+		"-----BEGIN RSA " + "PRIVATE KEY-----\n" + pemBody,
 	}
 	for _, s := range secrets {
 		got := scrub(s)

@@ -82,7 +82,10 @@ func IssuesToSARIF(issues []Issue) *sarif.Log {
 	copy(sorted, issues)
 	sort.SliceStable(sorted, func(i, j int) bool {
 		a, b := sorted[i], sorted[j]
-		if ea, eb := a.Severity == SeverityError, b.Severity == SeverityError; ea != eb {
+		// Wave12B: sort by the mapped level, so a hand-built
+		// "ERROR" severity sorts (and renders) as an error.
+		if ea, eb := sarifLevel(a.Severity) == "error",
+			sarifLevel(b.Severity) == "error"; ea != eb {
 			return ea
 		}
 		if a.Code != b.Code {
@@ -170,9 +173,12 @@ func IssuesToSARIF(issues []Issue) *sarif.Log {
 
 // sarifLevel maps a lint severity to a SARIF level. Only
 // SeverityError is "error"; everything else, recognised or
-// not, is "warning".
+// not, is "warning". Wave12B: the comparison folds case
+// and surrounding space, so a hand-built "ERROR" is not
+// silently downgraded to a warning.
 func sarifLevel(sev IssueSeverity) string {
-	if sev == SeverityError {
+	if strings.EqualFold(strings.TrimSpace(string(sev)),
+		string(SeverityError)) {
 		return "error"
 	}
 	return "warning"
@@ -203,10 +209,24 @@ func sarifRuleID(code string) string {
 		}
 	}
 	out := strings.Trim(b.String(), "_.-")
-	if out == "" {
-		return "unknown_issue"
+	if out == code {
+		return out
 	}
-	return out
+	// Wave12B: folding/truncation must not merge distinct
+	// hand-built codes into one rule ("Missing Fix!" and
+	// "missing_fix" collapsed, and the merged rule took
+	// the weaker level). A deterministic hash of the
+	// original code keeps them distinct; real lint codes
+	// are already in-charset and return verbatim above.
+	sum := sha256.Sum256([]byte(code))
+	suffix := "-" + hex.EncodeToString(sum[:6])
+	if out == "" {
+		return "unknown_issue" + suffix
+	}
+	if len(out) > 128-len(suffix) {
+		out = strings.Trim(out[:128-len(suffix)], "_.-")
+	}
+	return out + suffix
 }
 
 // sarifMessage renders an issue message: verbatim unless
@@ -229,6 +249,27 @@ func sarifMessage(message, code string) string {
 		strings.Contains(lower, "<insert") ||
 		strings.Contains(message, "{{") {
 		return "[redacted]"
+	}
+	// Wave3A 2026-12-22: ESC/control/bidi content is
+	// terminal injection for consumers that print decoded
+	// SARIF messages; redact whole (newline/tab stay, they
+	// are ordinary multi-line message text).
+	if !utf8.ValidString(message) {
+		return "[redacted]"
+	}
+	for _, r := range message {
+		// Wave12B: C1 controls (0x9b is CSI), ZWSP/BOM/
+		// soft-hyphen/word-joiner and the Arabic letter
+		// mark rode through; ZWJ/ZWNJ stay (emoji/scripts).
+		if (r < 0x20 && r != '\n' && r != '\t') || r == 0x7f ||
+			(r >= 0x80 && r <= 0x9f) ||
+			r == 0x00ad || r == 0x061c || r == 0x200b ||
+			r == 0x200e || r == 0x200f ||
+			(r >= 0x202a && r <= 0x202e) ||
+			r == 0x2060 || (r >= 0x2066 && r <= 0x2069) ||
+			r == 0xfeff {
+			return "[redacted]"
+		}
 	}
 	if utf8.RuneCountInString(message) > 4096 {
 		message = string([]rune(message)[:4096]) + "…"

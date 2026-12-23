@@ -41,8 +41,13 @@ package signals
 
 import (
 	"fmt"
+	"html"
+	"net/url"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -215,1026 +220,1408 @@ type Signal struct {
 
 // Collect runs every recordings-side inventory over the
 // exchanges and rolls up the non-quiet verdicts, loud
-// first, then module, subject, verdict and detail. When
-// spec is non-nil,
+// first, then module, subject, verdict and detail. Exact
+// duplicates are collapsed (see the dedupe at the end of
+// Collect). When spec is non-nil,
 // the spec-side shadow and bulk inventories join the
 // roll-up.
 func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
-	out := []Signal{}
-	add := func(module, verdict, subject, detail string, loud bool) {
-		out = append(out, Signal{Module: module, Verdict: verdict,
-			Subject: cleanSignalField(subject), Detail: cleanSignalField(detail), Loud: loud})
-	}
-
-	for _, f := range actionlevel.Analyze(exchanges) {
-		switch f.Verdict {
-		case actionlevel.VerdictCrossWriteSucceeded:
-			add("actionlevel", f.Verdict, f.Template, f.Detail(), true)
-		case actionlevel.VerdictCrossWriteInconclusive:
-			add("actionlevel", f.Verdict, f.Template, f.Detail(), false)
-		}
-	}
-	for _, f := range versiondrift.Analyze(exchanges) {
-		if f.Verdict == versiondrift.VerdictAsymmetry {
-			add("versiondrift", f.Verdict, f.Template, f.Detail(), true)
-		}
-	}
-	for _, r := range adminpath.Analyze(exchanges) {
-		switch r.Verdict {
-		case adminpath.VerdictOpen:
-			add("adminpath", r.Verdict, r.Template, r.Detail(), true)
-		case adminpath.VerdictInconclusive:
-			add("adminpath", r.Verdict, r.Template, r.Detail(), false)
-		}
-	}
-	for _, t := range fieldvis.Analyze(exchanges) {
-		switch t.Verdict {
-		case fieldvis.VerdictSensitive:
-			add("fieldvis", t.Verdict, t.Method+" "+t.Template, t.Detail(), true)
-		case fieldvis.VerdictDiffers:
-			add("fieldvis", t.Verdict, t.Method+" "+t.Template, t.Detail(), false)
-		}
-	}
-	for _, e := range tenantid.Analyze(exchanges) {
-		switch e.Verdict {
-		case tenantid.VerdictVaries:
-			add("tenantid", e.Verdict, e.Template+" "+e.Field, e.Detail(), true)
-		case tenantid.VerdictClientSupplied:
-			add("tenantid", e.Verdict, e.Template+" "+e.Field, e.Detail(), false)
-		}
-	}
-	for _, e := range redirect.Analyze(exchanges) {
-		switch e.Verdict {
-		case redirect.VerdictExternalObserved:
-			add("redirect", e.Verdict, e.Template+" "+e.Param, e.Detail(), true)
-		case redirect.VerdictExternalSent:
-			add("redirect", e.Verdict, e.Template+" "+e.Param, e.Detail(), false)
-		}
-	}
-	for _, e := range enumeration.Analyze(exchanges) {
-		switch e.Verdict {
-		case enumeration.VerdictWalk:
-			add("enumeration", e.Verdict, e.Identity+" "+e.Family, e.Detail(), true)
-		case enumeration.VerdictSpread:
-			add("enumeration", e.Verdict, e.Identity+" "+e.Family, e.Detail(), false)
-		}
-	}
-	for _, e := range errorleak.Analyze(exchanges) {
-		if e.Verdict == errorleak.VerdictLeak {
-			add("errorleak", e.Verdict, e.Template, e.Detail(), true)
-		}
-	}
-	for _, e := range methodmix.Analyze(exchanges) {
-		switch e.Verdict {
-		case methodmix.VerdictAsymmetry:
-			add("methodmix", e.Verdict, e.Template, e.Detail(), true)
-		case methodmix.VerdictOpen:
-			add("methodmix", e.Verdict, e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range chainleak.Analyze(exchanges) {
-		switch e.Verdict {
-		case chainleak.VerdictServed:
-			add("chainleak", e.Verdict, e.Template, e.Detail(), true)
-		case chainleak.VerdictInconclusive:
-			add("chainleak", e.Verdict, e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range workflow.Analyze(exchanges) {
-		switch e.Verdict {
-		case workflow.VerdictCrossServed:
-			add("workflow", e.Verdict, e.Template, e.Detail(), true)
-		case workflow.VerdictServed:
-			add("workflow", e.Verdict, e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range rebind.Analyze(exchanges) {
-		switch e.Verdict {
-		case rebind.VerdictCrossServed:
-			add("rebind", e.Verdict, e.Method+" "+e.Template+" "+e.Field, e.Detail(), true)
-		case rebind.VerdictCrossInconclusive, rebind.VerdictUnknownServed:
-			add("rebind", e.Verdict, e.Method+" "+e.Template+" "+e.Field, e.Detail(), false)
-		}
-	}
-	for _, a := range existoracle.Analyze(exchanges) {
-		if a.Verdict == existoracle.VerdictStatusSplit || a.Verdict == existoracle.VerdictBodySplit {
-			add("existoracle", a.Verdict, a.Method+" "+a.Template, a.Detail(), true)
-		}
-	}
-	for _, g := range grants.Analyze(exchanges) {
-		switch g.Verdict {
-		case grants.VerdictOutlivesRevocation:
-			add("grants", g.Verdict, g.Endpoint, g.Detail(), true)
-		case grants.VerdictUnvalidated:
-			add("grants", g.Verdict, g.Endpoint, g.Detail(), false)
-		}
-	}
-	for _, f := range secondpath.Analyze(exchanges) {
-		if f.Verdict == secondpath.VerdictUnchecked {
-			add("secondpath", f.Verdict, f.Primary, f.Detail(), false)
-		}
-	}
-	for _, e := range graphql.Analyze(exchanges) {
-		switch e.Verdict {
-		case graphql.VerdictGlobalIDCrossServed, graphql.VerdictCrossIDServed, graphql.VerdictIntrospectionServed:
-			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), true)
-		case graphql.VerdictTypeConfusion, graphql.VerdictNodeGlobalIDServed,
-			graphql.VerdictGlobalIDServed, graphql.VerdictSensitiveServed, graphql.VerdictMutationMulti:
-			add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), false)
-		}
-	}
-	for _, e := range safetypolicy.Analyze(exchanges, nil) {
-		switch e.Verdict {
-		case safetypolicy.VerdictCredentialCrossHost, safetypolicy.VerdictCredentialHeader,
-			safetypolicy.VerdictSecretInURL,
-			safetypolicy.VerdictRedirectLeavesScope, safetypolicy.VerdictDestructiveWrite:
-			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), true)
-		case safetypolicy.VerdictScopeEscape, safetypolicy.VerdictUnsafeWrite:
-			add("safetypolicy", e.Verdict, e.Subject, e.Detail(), false)
-		}
-	}
-	for _, e := range websocket.Analyze(exchanges) {
-		switch e.Verdict {
-		case websocket.VerdictPlaintextWS, websocket.VerdictTokenInURL:
-			add("websocket", e.Verdict, e.Endpoint, e.Detail(), true)
-		case websocket.VerdictCrossIdentityServed:
-			add("websocket", e.Verdict, e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range recovery.Analyze(exchanges) {
-		switch e.Verdict {
-		case recovery.VerdictResetTokenInResponse, recovery.VerdictResetTokenInURL,
-			recovery.VerdictEnumerationSplit:
-			add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case recovery.VerdictServedCrossIdentity:
-			add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range upload.Analyze(exchanges) {
-		switch e.Verdict {
-		case upload.VerdictExecutableUploadServed, upload.VerdictTraversalFilenameServed:
-			add("upload", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case upload.VerdictSVGUploadServed:
-			add("upload", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range loginthrottle.Analyze(exchanges) {
-		if e.Verdict == loginthrottle.VerdictNoThrottleObserved {
-			add("loginthrottle", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		}
-	}
-	for _, e := range ssrf.Analyze(exchanges) {
-		switch e.Verdict {
-		case ssrf.VerdictMetadataEndpointReferenced, ssrf.VerdictInternalHostReferenced:
-			add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), true)
-		case ssrf.VerdictURLParamServed:
-			add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), false)
-		}
-	}
-	for _, e := range debugpath.Analyze(exchanges) {
-		if e.Verdict == debugpath.VerdictServed {
-			add("debugpath", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		}
-	}
-	for _, e := range xxe.Analyze(exchanges) {
-		if e.Verdict == xxe.VerdictExternalEntityServed {
-			add("xxe", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		}
-	}
-	for _, e := range deserial.Analyze(exchanges) {
-		if e.Verdict == deserial.VerdictDeserializationMarkerServed {
-			add("deserial", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		}
-	}
-	for _, e := range apikeyleak.Analyze(exchanges) {
-		switch e.Verdict {
-		case apikeyleak.VerdictCrossIdentityServed, apikeyleak.VerdictPublicExposure,
-			apikeyleak.VerdictErrorResponse, apikeyleak.VerdictURLServed:
-			add("apikeyleak", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case apikeyleak.VerdictResponseBody:
-			add("apikeyleak", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range corspreflight.Analyze(exchanges) {
-		switch e.Verdict {
-		case corspreflight.VerdictOriginParamReflected:
-			add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case corspreflight.VerdictPreflightServedMultiIdentity:
-			add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range sensitivefile.Analyze(exchanges) {
-		if e.Verdict == sensitivefile.VerdictServed {
-			add("sensitivefile", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		}
-	}
-	for _, e := range cachedeception.Analyze(exchanges) {
-		switch e.Verdict {
-		case cachedeception.VerdictPrivateWithStaticSuffixServed:
-			add("cachedeception", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case cachedeception.VerdictStaticSuffixServed:
-			add("cachedeception", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range oauth.Analyze(exchanges) {
-		switch e.Verdict {
-		case oauth.VerdictImplicitFlowServed, oauth.VerdictExternalRedirectURIServed:
-			add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case oauth.VerdictPKCEMissingServed:
-			add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range jwtalg.Analyze(exchanges) {
-		switch e.Verdict {
-		case jwtalg.VerdictAlgNoneServed, jwtalg.VerdictKidInjectionShapedServed:
-			add("jwtalg", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		}
-	}
-	for _, e := range hostinject.Analyze(exchanges) {
-		switch e.Verdict {
-		case hostinject.VerdictHostParamServed, hostinject.VerdictUserinfoURLServed:
-			add("hostinject", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range protopollution.Analyze(exchanges) {
-		if e.Verdict == protopollution.VerdictProtoKeyServed {
-			add("protopollution", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range apicost.Analyze(exchanges) {
-		switch e.Verdict {
-		case apicost.VerdictLargePageServed, apicost.VerdictUnpaginatedListServed,
-			apicost.VerdictExpensiveGraphQLServe:
-			add("apicost", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case apicost.VerdictLargeResponseServed, apicost.VerdictRepeatedExpensive:
-			add("apicost", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range webhook.Analyze(exchanges) {
-		switch e.Verdict {
-		case webhook.VerdictMetadataCallback, webhook.VerdictInternalCallback:
-			add("webhook", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case webhook.VerdictCrossIdentityServed, webhook.VerdictUnsignedLookingServe:
-			add("webhook", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range signedurl.Analyze(exchanges) {
-		switch e.Verdict {
-		case signedurl.VerdictLongLived:
-			add("signedurl", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		case signedurl.VerdictNoExpiry, signedurl.VerdictExtended:
-			add("signedurl", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range zombieapi.Analyze(exchanges) {
-		switch e.Verdict {
-		case zombieapi.VerdictDeprecatedServed, zombieapi.VerdictOldVersionServed:
-			add("zombieapi", e.Verdict, strings.Join(e.Methods, ",")+" "+e.Template, e.Detail(), true)
-		case zombieapi.VerdictNonProdHost:
-			add("zombieapi", e.Verdict, strings.Join(e.Methods, ",")+" "+e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range bizflow.Analyze(exchanges) {
-		switch e.Verdict {
-		case bizflow.VerdictClientPriced, bizflow.VerdictNegativeQty, bizflow.VerdictStepSkip:
-			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), true)
-		case bizflow.VerdictRepeatedUse:
-			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), bizflow.IsOneTime(e.Flow))
-		case bizflow.VerdictDistributedUse:
-			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), bizflow.IsOneTime(e.Flow))
-		case bizflow.VerdictSensitiveFlow:
-			add("bizflow", e.Verdict, e.Method+" "+e.Flow+" "+e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range pageable.Analyze(exchanges) {
-		switch e.Verdict {
-		case pageable.VerdictLargePage, pageable.VerdictDeepOffset, pageable.VerdictLargeBody:
-			add("pageable", e.Verdict, e.Method+" "+e.Template, e.Detail(), true)
-		case pageable.VerdictListUnpaged:
-			add("pageable", e.Verdict, e.Method+" "+e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range piileak.Analyze(exchanges) {
-		add("piileak", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range searchfilter.Analyze(exchanges) {
-		switch e.Verdict {
-		case searchfilter.VerdictDeepFilter, searchfilter.VerdictWildcard:
-			add("searchfilter", e.Verdict, e.Method+" "+e.Template, e.Detail(), true)
-		case searchfilter.VerdictEndpoint, searchfilter.VerdictSort:
-			add("searchfilter", e.Verdict, e.Method+" "+e.Template, e.Detail(), false)
-		}
-	}
-	for _, e := range headerpolicy.Analyze(exchanges) {
-		switch e.Verdict {
-		case headerpolicy.VerdictPrivatePublicCache, headerpolicy.VerdictPrivateSharedCache,
-			headerpolicy.VerdictCORSWildcardCreds, headerpolicy.VerdictCORSNullOriginCreds,
-			headerpolicy.VerdictSessionCookieNoSecure,
-			headerpolicy.VerdictSessionCookieNoHTTPOnly,
-			headerpolicy.VerdictSessionCookieNoneNoSec:
-			add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
-		default:
-			// Credentialed external CORS, hardening posture
-			// and SameSite shape: real, but ranked below.
-			add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
-		}
-	}
-	for _, e := range raceguard.Analyze(exchanges) {
-		if e.Verdict == raceguard.VerdictRefusedOnly {
-			continue // guard evidence, not triage
-		}
-		add("raceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range amplify.Analyze(exchanges) {
-		add("amplify", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range pathnorm.Analyze(exchanges) {
-		if e.Verdict == pathnorm.VerdictVariantRefused {
-			continue // edge normalising correctly
-		}
-		add("pathnorm", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range csrfguard.Analyze(exchanges) {
-		if !e.Loud {
-			// Defence observed is good news and
-			// unjudgeable (headers not captured) would
-			// flood triage on headerless recordings;
-			// both stay in the module's own command.
-			continue
-		}
-		add("csrfguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range cachepoison.Analyze(exchanges) {
-		add("cachepoison", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range hpp.Analyze(exchanges) {
-		if e.Verdict == hpp.VerdictRefusedOnly {
-			continue // validation working
-		}
-		add("hpp", e.Verdict, e.Method+" "+e.Template+" "+e.Param, e.Detail(), e.Loud)
-	}
-	for _, e := range grpcguard.Analyze(exchanges) {
-		add("grpcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range soapguard.Analyze(exchanges) {
-		add("soapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range ratelimit.Analyze(exchanges) {
-		switch e.Verdict {
-		case ratelimit.VerdictNoEvidenceManyHits, ratelimit.Verdict429WithoutRetryAfter:
-			add("ratelimit", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-		}
-		// Headers/throttle observed is the defence working
-		// and unjudgeable would flood triage on headerless
-		// recordings; both stay in the module's own command,
-		// like csrfguard/sessionfix good news.
-	}
-	for _, e := range sessionfix.Analyze(exchanges) {
-		if !e.Loud {
-			continue // rotation/token/clearing good news and
-			// unjudgeable stay in the module's own command
-		}
-		add("sessionfix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range injectmark.Analyze(exchanges) {
-		if e.Verdict == injectmark.VerdictProbeRefused {
-			continue // validation working
-		}
-		add("injectmark", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range methodoverride.Analyze(exchanges) {
-		if !e.Loud {
-			continue // POST tunnelling / safe / refused shapes
-			// stay in the module's own command
-		}
-		add("methodoverride", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range paramtype.Analyze(exchanges) {
-		if !e.Loud {
-			continue // single-family structure and refused
-			// shapes stay in the module's own command
-		}
-		add("paramtype", e.Verdict, e.Method+" "+e.Template+" "+e.Param, e.Detail(), e.Loud)
-	}
-	for _, e := range sri.Analyze(exchanges) {
-		if !e.Loud {
-			continue // style/passive/integrity-observed shapes
-			// stay in the module's own command
-		}
-		add("sri", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range loginform.Analyze(exchanges) {
-		if !e.Loud {
-			continue // autocomplete / clean-form inventory
-			// stays in the module's own command
-		}
-		add("loginform", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range frameguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // sandboxed / same-origin inventory
-			// stays in the module's own command
-		}
-		add("frameguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range referrerleak.Analyze(exchanges) {
-		if !e.Loud {
-			continue // sensitive-URL / unsafe-policy inventory
-			// stays in the module's own command
-		}
-		add("referrerleak", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range cookieprefix.Analyze(exchanges) {
-		if !e.Loud {
-			continue // kept-contract / unjudgeable inventory
-			// stays in the module's own command
-		}
-		add("cookieprefix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range smuggleguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("smuggleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range cspguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("cspguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range isolationguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("isolationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range captchaguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("captchaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range jsonpguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("jsonpguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range domsink.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("domsink", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range postmessageguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("postmessageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range jslib.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("jslib", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range dirlisting.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("dirlisting", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range samlguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("samlguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range otpguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("otpguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range csvguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("csvguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range passwordpolicy.Analyze(exchanges) {
-		if !e.Loud {
-			continue // quiet inventory stays in the
-			// module's own command
-		}
-		add("passwordpolicy", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range cspreportguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("cspreportguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range trusttypesguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("trusttypesguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range documentdomain.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("documentdomain", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range windowopenguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("windowopenguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range locationguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("locationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range fetchguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("fetchguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range xhrguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("xhrguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range beaconguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("beaconguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range eventsourceguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("eventsourceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range historyguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("historyguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range notificationguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("notificationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range paymentguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("paymentguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range credentialguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("credentialguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range usbguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("usbguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range serialguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("serialguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range filepickerguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("filepickerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range wakelockguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("wakelockguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range shareguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("shareguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range batteryguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("batteryguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range idleguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("idleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range contactsguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("contactsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range presentationguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("presentationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range pipguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("pipguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range screenguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("screenguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range pointerlockguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("pointerlockguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range protocolhandlerguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("protocolhandlerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range midiguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("midiguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range hidguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("hidguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range nfcguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("nfcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range sensorguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("sensorguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range speechguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("speechguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range gamepadguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("gamepadguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range audioguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("audioguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range vibrateguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("vibrateguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range keyboardguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("keyboardguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range locksguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("locksguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range broadcastguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("broadcastguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range pushguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("pushguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range syncguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("syncguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webtransportguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webtransportguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webcodecsguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webcodecsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webgpuguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webgpuguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webnnguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webnnguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range bluetoothguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("bluetoothguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range geolocationguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("geolocationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range motionguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("motionguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range indexeddbguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("indexeddbguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range cachestorageguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("cachestorageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range opfsguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("opfsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range mediarecorderguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("mediarecorderguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range displaymediaguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("displaymediaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webauthnguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webauthnguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range workerguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("workerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range svgguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("svgguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range eventhandler.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("eventhandler", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range styleguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("styleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range importmapguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("importmapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range speculationguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("speculationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range relguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("relguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range fontguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("fontguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range mediaguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("mediaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range storageguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("storageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range deviceguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("deviceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range clipboardguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("clipboardguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webrtcguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webrtcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range mixedcontent.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("mixedcontent", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range formtransport.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("formtransport", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range targetblank.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("targetblank", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range iframesandbox.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("iframesandbox", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range metarefresh.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("metarefresh", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range basetag.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("basetag", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range serviceworker.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("serviceworker", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range webmanifest.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("webmanifest", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range autocompleteguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("autocompleteguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range downloadguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("downloadguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range contenttypeguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("contenttypeguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range charsetguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("charsetguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, e := range pingguard.Analyze(exchanges) {
-		if !e.Loud {
-			continue
-		}
-		add("pingguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
-	}
-	for _, c := range xloc.FindConflicts(exchanges) {
-		add("xloc", c.Kind, c.Method+" "+c.URL, c.Detail(), true)
-	}
-	if spec != nil {
-		report := shadow.Analyze(spec, exchanges)
-		for _, r := range report.Shadow {
+	// Each module roll-up below is registered as an
+	// independent task (2026-12-23 stress fix): Collect
+	// fans 153 pure, read-only Analyze scans over the
+	// same exchanges, and running them sequentially cost
+	// ~13s per 10,000 exchanges isolated on this VM class
+	// (32.9s under full-suite parallel load, over the 30s
+	// stress bound). No single module dominates (top
+	// cumulative ~4% in profile) — the cost is breadth, so
+	// the tasks run on a bounded worker pool. Each task
+	// appends only to its own slot and slots are joined in
+	// registration order, so the pre-sort sequence — and
+	// therefore the sorted, deduped result — is identical
+	// to the sequential roll-up. Small inputs stay
+	// sequential to avoid goroutine overhead.
+	type addFunc func(module, verdict, subject, detail string, loud bool)
+	var tasks []func(add addFunc)
+	task := func(fn func(add addFunc)) { tasks = append(tasks, fn) }
+	task(func(add addFunc) {
+		for _, f := range actionlevel.Analyze(exchanges) {
+			switch f.Verdict {
+			case actionlevel.VerdictCrossWriteSucceeded:
+				add("actionlevel", f.Verdict, f.Template, f.Detail(), true)
+			case actionlevel.VerdictCrossWriteInconclusive:
+				add("actionlevel", f.Verdict, f.Template, f.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, f := range versiondrift.Analyze(exchanges) {
+			if f.Verdict == versiondrift.VerdictAsymmetry {
+				add("versiondrift", f.Verdict, f.Template, f.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, r := range adminpath.Analyze(exchanges) {
 			switch r.Verdict {
-			case shadow.VerdictShadowOpen:
-				add("shadow", r.Verdict, r.Method+" "+r.Template, r.Detail(), true)
-			case shadow.VerdictShadowInconclusive:
-				add("shadow", r.Verdict, r.Method+" "+r.Template, r.Detail(), false)
+			case adminpath.VerdictOpen:
+				add("adminpath", r.Verdict, r.Template, r.Detail(), true)
+			case adminpath.VerdictInconclusive:
+				add("adminpath", r.Verdict, r.Template, r.Detail(), false)
 			}
 		}
-		for _, b := range bulk.Analyze(spec, exchanges) {
-			subject := b.Operation.Method + " " + b.Operation.Path
-			if b.AuthVerdict == bulk.AuthWeaker {
-				add("bulk", b.AuthVerdict, subject, b.Detail(), true)
-			} else if b.Visibility == bulk.VisibilityUnverifiable {
-				add("bulk", b.Visibility, subject, b.Detail(), false)
+	})
+	task(func(add addFunc) {
+		for _, t := range fieldvis.Analyze(exchanges) {
+			switch t.Verdict {
+			case fieldvis.VerdictSensitive:
+				add("fieldvis", t.Verdict, t.Method+" "+t.Template, t.Detail(), true)
+			case fieldvis.VerdictDiffers:
+				add("fieldvis", t.Verdict, t.Method+" "+t.Template, t.Detail(), false)
 			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range tenantid.Analyze(exchanges) {
+			switch e.Verdict {
+			case tenantid.VerdictVaries:
+				add("tenantid", e.Verdict, e.Template+" "+e.Field, e.Detail(), true)
+			case tenantid.VerdictClientSupplied:
+				add("tenantid", e.Verdict, e.Template+" "+e.Field, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range redirect.Analyze(exchanges) {
+			switch e.Verdict {
+			case redirect.VerdictExternalObserved:
+				add("redirect", e.Verdict, e.Template+" "+e.Param, e.Detail(), true)
+			case redirect.VerdictExternalSent:
+				add("redirect", e.Verdict, e.Template+" "+e.Param, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range enumeration.Analyze(exchanges) {
+			switch e.Verdict {
+			case enumeration.VerdictWalk:
+				add("enumeration", e.Verdict, e.Identity+" "+e.Family, e.Detail(), true)
+			case enumeration.VerdictSpread:
+				add("enumeration", e.Verdict, e.Identity+" "+e.Family, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range errorleak.Analyze(exchanges) {
+			if e.Verdict == errorleak.VerdictLeak {
+				add("errorleak", e.Verdict, e.Template, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range methodmix.Analyze(exchanges) {
+			switch e.Verdict {
+			case methodmix.VerdictAsymmetry:
+				add("methodmix", e.Verdict, e.Template, e.Detail(), true)
+			case methodmix.VerdictOpen:
+				add("methodmix", e.Verdict, e.Template, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range chainleak.Analyze(exchanges) {
+			switch e.Verdict {
+			case chainleak.VerdictServed:
+				add("chainleak", e.Verdict, e.Template, e.Detail(), true)
+			case chainleak.VerdictInconclusive:
+				add("chainleak", e.Verdict, e.Template, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range workflow.Analyze(exchanges) {
+			switch e.Verdict {
+			case workflow.VerdictCrossServed:
+				add("workflow", e.Verdict, e.Template, e.Detail(), true)
+			case workflow.VerdictServed:
+				add("workflow", e.Verdict, e.Template, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range rebind.Analyze(exchanges) {
+			switch e.Verdict {
+			case rebind.VerdictCrossServed:
+				add("rebind", e.Verdict, e.Method+" "+e.Template+" "+e.Field, e.Detail(), true)
+			case rebind.VerdictCrossInconclusive, rebind.VerdictUnknownServed:
+				add("rebind", e.Verdict, e.Method+" "+e.Template+" "+e.Field, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, a := range existoracle.Analyze(exchanges) {
+			if a.Verdict == existoracle.VerdictStatusSplit || a.Verdict == existoracle.VerdictBodySplit {
+				add("existoracle", a.Verdict, a.Method+" "+a.Template, a.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, g := range grants.Analyze(exchanges) {
+			switch g.Verdict {
+			case grants.VerdictOutlivesRevocation:
+				add("grants", g.Verdict, g.Endpoint, g.Detail(), true)
+			case grants.VerdictUnvalidated:
+				add("grants", g.Verdict, g.Endpoint, g.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, f := range secondpath.Analyze(exchanges) {
+			if f.Verdict == secondpath.VerdictUnchecked {
+				add("secondpath", f.Verdict, f.Primary, f.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range graphql.Analyze(exchanges) {
+			switch e.Verdict {
+			case graphql.VerdictGlobalIDCrossServed, graphql.VerdictCrossIDServed, graphql.VerdictIntrospectionServed:
+				add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), true)
+			case graphql.VerdictTypeConfusion, graphql.VerdictNodeGlobalIDServed,
+				graphql.VerdictGlobalIDServed, graphql.VerdictSensitiveServed, graphql.VerdictMutationMulti:
+				add("graphql", e.Verdict, e.Operation+" "+e.RootField, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range safetypolicy.Analyze(exchanges, nil) {
+			switch e.Verdict {
+			case safetypolicy.VerdictCredentialCrossHost, safetypolicy.VerdictCredentialHeader,
+				safetypolicy.VerdictSecretInURL,
+				safetypolicy.VerdictRedirectLeavesScope, safetypolicy.VerdictDestructiveWrite:
+				add("safetypolicy", e.Verdict, e.Subject, e.Detail(), true)
+			case safetypolicy.VerdictScopeEscape, safetypolicy.VerdictUnsafeWrite:
+				add("safetypolicy", e.Verdict, e.Subject, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range websocket.Analyze(exchanges) {
+			switch e.Verdict {
+			case websocket.VerdictPlaintextWS, websocket.VerdictTokenInURL:
+				add("websocket", e.Verdict, e.Endpoint, e.Detail(), true)
+			case websocket.VerdictCrossIdentityServed:
+				add("websocket", e.Verdict, e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range recovery.Analyze(exchanges) {
+			switch e.Verdict {
+			case recovery.VerdictResetTokenInResponse, recovery.VerdictResetTokenInURL,
+				recovery.VerdictEnumerationSplit:
+				add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case recovery.VerdictServedCrossIdentity:
+				add("recovery", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range upload.Analyze(exchanges) {
+			switch e.Verdict {
+			case upload.VerdictExecutableUploadServed, upload.VerdictTraversalFilenameServed:
+				add("upload", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case upload.VerdictSVGUploadServed:
+				add("upload", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range loginthrottle.Analyze(exchanges) {
+			if e.Verdict == loginthrottle.VerdictNoThrottleObserved {
+				add("loginthrottle", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range ssrf.Analyze(exchanges) {
+			switch e.Verdict {
+			case ssrf.VerdictMetadataEndpointReferenced, ssrf.VerdictInternalHostReferenced:
+				add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), true)
+			case ssrf.VerdictURLParamServed:
+				add("ssrf", e.Verdict, e.Method+" "+e.Endpoint+" "+e.Param, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range debugpath.Analyze(exchanges) {
+			if e.Verdict == debugpath.VerdictServed {
+				add("debugpath", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range xxe.Analyze(exchanges) {
+			if e.Verdict == xxe.VerdictExternalEntityServed {
+				add("xxe", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range deserial.Analyze(exchanges) {
+			if e.Verdict == deserial.VerdictDeserializationMarkerServed {
+				add("deserial", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range apikeyleak.Analyze(exchanges) {
+			switch e.Verdict {
+			case apikeyleak.VerdictCrossIdentityServed, apikeyleak.VerdictPublicExposure,
+				apikeyleak.VerdictErrorResponse, apikeyleak.VerdictURLServed:
+				add("apikeyleak", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case apikeyleak.VerdictResponseBody:
+				add("apikeyleak", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range corspreflight.Analyze(exchanges) {
+			switch e.Verdict {
+			case corspreflight.VerdictOriginParamReflected:
+				add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case corspreflight.VerdictPreflightServedMultiIdentity:
+				add("corspreflight", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range sensitivefile.Analyze(exchanges) {
+			if e.Verdict == sensitivefile.VerdictServed {
+				add("sensitivefile", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range cachedeception.Analyze(exchanges) {
+			switch e.Verdict {
+			case cachedeception.VerdictPrivateWithStaticSuffixServed:
+				add("cachedeception", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case cachedeception.VerdictStaticSuffixServed:
+				add("cachedeception", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range oauth.Analyze(exchanges) {
+			switch e.Verdict {
+			case oauth.VerdictImplicitFlowServed, oauth.VerdictExternalRedirectURIServed:
+				add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case oauth.VerdictPKCEMissingServed:
+				add("oauth", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range jwtalg.Analyze(exchanges) {
+			switch e.Verdict {
+			case jwtalg.VerdictAlgNoneServed, jwtalg.VerdictKidInjectionShapedServed:
+				add("jwtalg", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range hostinject.Analyze(exchanges) {
+			switch e.Verdict {
+			case hostinject.VerdictHostParamServed, hostinject.VerdictUserinfoURLServed:
+				add("hostinject", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range protopollution.Analyze(exchanges) {
+			if e.Verdict == protopollution.VerdictProtoKeyServed {
+				add("protopollution", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range apicost.Analyze(exchanges) {
+			switch e.Verdict {
+			case apicost.VerdictLargePageServed, apicost.VerdictUnpaginatedListServed,
+				apicost.VerdictExpensiveGraphQLServe:
+				add("apicost", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case apicost.VerdictLargeResponseServed, apicost.VerdictRepeatedExpensive:
+				add("apicost", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webhook.Analyze(exchanges) {
+			switch e.Verdict {
+			case webhook.VerdictMetadataCallback, webhook.VerdictInternalCallback:
+				add("webhook", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case webhook.VerdictCrossIdentityServed, webhook.VerdictUnsignedLookingServe:
+				add("webhook", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range signedurl.Analyze(exchanges) {
+			switch e.Verdict {
+			case signedurl.VerdictLongLived:
+				add("signedurl", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			case signedurl.VerdictNoExpiry, signedurl.VerdictExtended:
+				add("signedurl", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range zombieapi.Analyze(exchanges) {
+			switch e.Verdict {
+			case zombieapi.VerdictDeprecatedServed, zombieapi.VerdictOldVersionServed:
+				add("zombieapi", e.Verdict, strings.Join(e.Methods, ",")+" "+e.Template, e.Detail(), true)
+			case zombieapi.VerdictNonProdHost:
+				add("zombieapi", e.Verdict, strings.Join(e.Methods, ",")+" "+e.Template, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range bizflow.Analyze(exchanges) {
+			// Host is part of the subject (2026-12-23):
+			// bizflow groups per host, and same-template
+			// entries from two hosts must not dedupe
+			// into one signal here.
+			subject := e.Method + " " + e.Flow + " " + e.Template
+			if e.Host != "" {
+				subject += " @" + e.Host
+			}
+			switch e.Verdict {
+			case bizflow.VerdictClientPriced, bizflow.VerdictNegativeQty, bizflow.VerdictStepSkip:
+				add("bizflow", e.Verdict, subject, e.Detail(), true)
+			case bizflow.VerdictRepeatedUse:
+				add("bizflow", e.Verdict, subject, e.Detail(), bizflow.IsOneTime(e.Flow))
+			case bizflow.VerdictDistributedUse:
+				add("bizflow", e.Verdict, subject, e.Detail(), bizflow.IsOneTime(e.Flow))
+			case bizflow.VerdictSensitiveFlow:
+				add("bizflow", e.Verdict, subject, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range pageable.Analyze(exchanges) {
+			switch e.Verdict {
+			case pageable.VerdictLargePage, pageable.VerdictDeepOffset, pageable.VerdictLargeBody:
+				add("pageable", e.Verdict, e.Method+" "+e.Template, e.Detail(), true)
+			case pageable.VerdictListUnpaged:
+				add("pageable", e.Verdict, e.Method+" "+e.Template, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range piileak.Analyze(exchanges) {
+			add("piileak", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range searchfilter.Analyze(exchanges) {
+			switch e.Verdict {
+			case searchfilter.VerdictDeepFilter, searchfilter.VerdictWildcard:
+				add("searchfilter", e.Verdict, e.Method+" "+e.Template, e.Detail(), true)
+			case searchfilter.VerdictEndpoint, searchfilter.VerdictSort:
+				add("searchfilter", e.Verdict, e.Method+" "+e.Template, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range headerpolicy.Analyze(exchanges) {
+			switch e.Verdict {
+			case headerpolicy.VerdictPrivatePublicCache, headerpolicy.VerdictPrivateSharedCache,
+				headerpolicy.VerdictCORSWildcardCreds, headerpolicy.VerdictCORSNullOriginCreds,
+				headerpolicy.VerdictSessionCookieNoSecure,
+				headerpolicy.VerdictSessionCookieNoHTTPOnly,
+				headerpolicy.VerdictSessionCookieNoneNoSec:
+				add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), true)
+			default:
+				// Credentialed external CORS, hardening posture
+				// and SameSite shape: real, but ranked below.
+				add("headerpolicy", e.Verdict, e.Method+" "+e.Endpoint, e.Detail(), false)
+			}
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range raceguard.Analyze(exchanges) {
+			if e.Verdict == raceguard.VerdictRefusedOnly {
+				continue // guard evidence, not triage
+			}
+			add("raceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range amplify.Analyze(exchanges) {
+			add("amplify", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range pathnorm.Analyze(exchanges) {
+			if e.Verdict == pathnorm.VerdictVariantRefused {
+				continue // edge normalising correctly
+			}
+			add("pathnorm", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range csrfguard.Analyze(exchanges) {
+			if !e.Loud {
+				// Defence observed is good news and
+				// unjudgeable (headers not captured) would
+				// flood triage on headerless recordings;
+				// both stay in the module's own command.
+				continue
+			}
+			add("csrfguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range cachepoison.Analyze(exchanges) {
+			add("cachepoison", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range hpp.Analyze(exchanges) {
+			if e.Verdict == hpp.VerdictRefusedOnly {
+				continue // validation working
+			}
+			add("hpp", e.Verdict, e.Method+" "+e.Template+" "+e.Param, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range grpcguard.Analyze(exchanges) {
+			add("grpcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range soapguard.Analyze(exchanges) {
+			add("soapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range ratelimit.Analyze(exchanges) {
+			switch e.Verdict {
+			case ratelimit.VerdictNoEvidenceManyHits, ratelimit.Verdict429WithoutRetryAfter:
+				add("ratelimit", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+			}
+			// Headers/throttle observed is the defence working
+			// and unjudgeable would flood triage on headerless
+			// recordings; both stay in the module's own command,
+			// like csrfguard/sessionfix good news.
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range sessionfix.Analyze(exchanges) {
+			if !e.Loud {
+				continue // rotation/token/clearing good news and
+				// unjudgeable stay in the module's own command
+			}
+			add("sessionfix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range injectmark.Analyze(exchanges) {
+			if e.Verdict == injectmark.VerdictProbeRefused {
+				continue // validation working
+			}
+			add("injectmark", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range methodoverride.Analyze(exchanges) {
+			if !e.Loud {
+				continue // POST tunnelling / safe / refused shapes
+				// stay in the module's own command
+			}
+			add("methodoverride", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range paramtype.Analyze(exchanges) {
+			if !e.Loud {
+				continue // single-family structure and refused
+				// shapes stay in the module's own command
+			}
+			add("paramtype", e.Verdict, e.Method+" "+e.Template+" "+e.Param, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range sri.Analyze(exchanges) {
+			if !e.Loud {
+				continue // style/passive/integrity-observed shapes
+				// stay in the module's own command
+			}
+			add("sri", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range loginform.Analyze(exchanges) {
+			if !e.Loud {
+				continue // autocomplete / clean-form inventory
+				// stays in the module's own command
+			}
+			add("loginform", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range frameguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // sandboxed / same-origin inventory
+				// stays in the module's own command
+			}
+			add("frameguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range referrerleak.Analyze(exchanges) {
+			if !e.Loud {
+				continue // sensitive-URL / unsafe-policy inventory
+				// stays in the module's own command
+			}
+			add("referrerleak", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range cookieprefix.Analyze(exchanges) {
+			if !e.Loud {
+				continue // kept-contract / unjudgeable inventory
+				// stays in the module's own command
+			}
+			add("cookieprefix", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range smuggleguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("smuggleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range cspguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("cspguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range isolationguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("isolationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range captchaguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("captchaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range jsonpguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("jsonpguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range domsink.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("domsink", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range postmessageguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("postmessageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range jslib.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("jslib", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range dirlisting.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("dirlisting", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range samlguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("samlguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range otpguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("otpguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range csvguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("csvguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range passwordpolicy.Analyze(exchanges) {
+			if !e.Loud {
+				continue // quiet inventory stays in the
+				// module's own command
+			}
+			add("passwordpolicy", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range cspreportguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("cspreportguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range trusttypesguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("trusttypesguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range documentdomain.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("documentdomain", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range windowopenguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("windowopenguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range locationguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("locationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range fetchguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("fetchguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range xhrguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("xhrguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range beaconguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("beaconguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range eventsourceguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("eventsourceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range historyguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("historyguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range notificationguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("notificationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range paymentguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("paymentguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range credentialguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("credentialguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range usbguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("usbguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range serialguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("serialguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range filepickerguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("filepickerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range wakelockguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("wakelockguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range shareguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("shareguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range batteryguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("batteryguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range idleguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("idleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range contactsguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("contactsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range presentationguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("presentationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range pipguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("pipguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range screenguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("screenguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range pointerlockguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("pointerlockguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range protocolhandlerguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("protocolhandlerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range midiguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("midiguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range hidguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("hidguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range nfcguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("nfcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range sensorguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("sensorguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range speechguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("speechguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range gamepadguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("gamepadguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range audioguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("audioguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range vibrateguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("vibrateguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range keyboardguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("keyboardguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range locksguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("locksguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range broadcastguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("broadcastguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range pushguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("pushguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range syncguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("syncguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webtransportguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webtransportguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webcodecsguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webcodecsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webgpuguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webgpuguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webnnguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webnnguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range bluetoothguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("bluetoothguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range geolocationguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("geolocationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range motionguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("motionguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range indexeddbguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("indexeddbguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range cachestorageguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("cachestorageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range opfsguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("opfsguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range mediarecorderguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("mediarecorderguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range displaymediaguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("displaymediaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webauthnguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webauthnguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range workerguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("workerguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range svgguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("svgguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range eventhandler.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("eventhandler", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range styleguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("styleguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range importmapguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("importmapguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range speculationguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("speculationguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range relguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("relguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range fontguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("fontguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range mediaguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("mediaguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range storageguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("storageguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range deviceguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("deviceguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range clipboardguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("clipboardguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webrtcguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webrtcguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range mixedcontent.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("mixedcontent", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range formtransport.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("formtransport", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range targetblank.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("targetblank", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range iframesandbox.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("iframesandbox", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range metarefresh.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("metarefresh", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range basetag.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("basetag", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range serviceworker.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("serviceworker", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range webmanifest.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("webmanifest", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range autocompleteguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("autocompleteguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range downloadguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("downloadguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range contenttypeguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("contenttypeguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range charsetguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("charsetguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, e := range pingguard.Analyze(exchanges) {
+			if !e.Loud {
+				continue
+			}
+			add("pingguard", e.Verdict, e.Method+" "+e.Template, e.Detail(), e.Loud)
+		}
+	})
+	task(func(add addFunc) {
+		for _, c := range xloc.FindConflicts(exchanges) {
+			add("xloc", c.Kind, c.Method+" "+c.URL, c.Detail(), true)
+		}
+	})
+	task(func(add addFunc) {
+		if spec != nil {
+			report := shadow.Analyze(spec, exchanges)
+			for _, r := range report.Shadow {
+				switch r.Verdict {
+				case shadow.VerdictShadowOpen:
+					add("shadow", r.Verdict, r.Method+" "+r.Template, r.Detail(), true)
+				case shadow.VerdictShadowInconclusive:
+					add("shadow", r.Verdict, r.Method+" "+r.Template, r.Detail(), false)
+				}
+			}
+			for _, b := range bulk.Analyze(spec, exchanges) {
+				subject := b.Operation.Method + " " + b.Operation.Path
+				if b.AuthVerdict == bulk.AuthWeaker {
+					add("bulk", b.AuthVerdict, subject, b.Detail(), true)
+				} else if b.Visibility == bulk.VisibilityUnverifiable {
+					add("bulk", b.Visibility, subject, b.Detail(), false)
+				}
+			}
+		}
+	})
+
+	slots := make([][]Signal, len(tasks))
+	run := func(i int) {
+		add := func(module, verdict, subject, detail string, loud bool) {
+			slots[i] = append(slots[i], Signal{Module: module, Verdict: verdict,
+				Subject: cleanSignalField(subject), Detail: cleanSignalField(detail), Loud: loud})
+		}
+		tasks[i](add)
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+	if len(exchanges) < 128 || workers <= 1 {
+		for i := range tasks {
+			run(i)
+		}
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1)) - 1
+					if i >= len(tasks) {
+						return
+					}
+					run(i)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	out := []Signal{}
+	for _, slot := range slots {
+		out = append(out, slot...)
+	}
+	sortSignals(out)
+	// Collapse exact duplicates — every field equal,
+	// Detail included — so every renderer counts the
+	// same roll-up. Two distinct findings can become
+	// indistinguishable here: cleanSignalField redacts
+	// token-shaped values, so two secondpath objects
+	// whose IDs both redact to {redacted} arrive as
+	// byte-identical signals (crAPI recordings,
+	// 2026-12-22). The JSON renderer already deduped
+	// these, so text listed 36 while JSON held 35;
+	// deduping once in Collect keeps text, JSON, SARIF
+	// and the reports in agreement. Signals differing
+	// in any field, Detail included, are all kept.
+	deduped := out[:0]
+	for _, s := range out {
+		if len(deduped) == 0 || deduped[len(deduped)-1] != s {
+			deduped = append(deduped, s)
 		}
 	}
-
-	sortSignals(out)
-	return out
+	return deduped
 }
 
 // cleanSignalField is the roll-up boundary guard for
@@ -1249,9 +1636,12 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 // subject (bidi overrides). Whitespace controls become a
 // single space; other C0/C1 controls, DEL, zero-width and
 // bidi/format characters are dropped; invalid UTF-8
-// becomes U+FFFD. Printable text — including non-ASCII —
-// is returned byte-identical, with no allocation when
-// nothing needs cleaning.
+// becomes U+FFFD. A token-shaped word is redacted too
+// (wave 5C): one module letting a credential-shaped
+// identity label or field value into its detail must not
+// put it in the roll-up. Printable text — including
+// non-ASCII — is otherwise returned byte-identical, with
+// no allocation when nothing needs cleaning.
 func cleanSignalField(s string) string {
 	needs := false
 	for i := 0; i < len(s); {
@@ -1263,7 +1653,7 @@ func cleanSignalField(s string) string {
 		i += size
 	}
 	if !needs {
-		return s
+		return redactTokenWords(s)
 	}
 	var b strings.Builder
 	b.Grow(len(s))
@@ -1282,7 +1672,388 @@ func cleanSignalField(s string) string {
 			b.WriteRune(r)
 		}
 	}
+	return redactTokenWords(b.String())
+}
+
+// redactTokenWords replaces every token-shaped
+// space-separated word with {redacted} (wave 5C), folding
+// only the token segment of a path-shaped word so the
+// route shape survives. Ordinary words — verdicts,
+// templates, slugs, identity labels — pass through
+// byte-identical; the input is returned unchanged (no
+// allocation) when no word is token-shaped.
+//
+// Wave 17A: the boundary is stricter than the shared
+// path-segment rule, because Subject/Detail are prose,
+// not routes. The old pre-filter was not a superset of
+// models.IsTokenPathSegment — an upper+lower-only token
+// (no digit, no dot) and a short eyJ JWT (under 24
+// chars, plain, percent-encoded or punctuation-glued)
+// leaked verbatim — and the path rule itself keeps
+// shapes that are only safe as route structure: a
+// 16+ mixed-class value, a 24+ two-class value, a token
+// split into hyphen/underscore parts or embedded in a
+// slug, and a short value named by its context
+// (Bearer …, token=…). All of those fold here; snake_case
+// verdicts, slugs, templates, hostnames, filenames and
+// UUID/ObjectId ID shapes stay byte-identical.
+func redactTokenWords(s string) string {
+	var b strings.Builder
+	changed := false
+	prev := ""
+	for i := 0; i < len(s); {
+		j := strings.IndexByte(s[i:], ' ')
+		var word string
+		if j < 0 {
+			word = s[i:]
+			j = len(s)
+		} else {
+			word = s[i : i+j]
+			j = i + j
+		}
+		replacement := word
+		if signalTokenWord(word) || contextTokenWord(prev, word) {
+			if strings.Contains(word, "/") {
+				replacement = models.RedactPath(word)
+				if replacement == word {
+					replacement = "{redacted}"
+				}
+			} else {
+				replacement = "{redacted}"
+			}
+		}
+		prev = word
+		if replacement != word && !changed {
+			changed = true
+			b.Grow(len(s))
+			b.WriteString(s[:i])
+		}
+		if changed {
+			b.WriteString(replacement)
+			if j < len(s) {
+				b.WriteByte(' ')
+			}
+		}
+		if j >= len(s) {
+			break
+		}
+		i = j + 1
+	}
+	if !changed {
+		return s
+	}
 	return b.String()
+}
+
+// tokenWordCandidate is the cheap pre-filter for
+// signalTokenWord. It must be a superset of every shape
+// the full check can flag (wave 17A — the old version
+// missed upper+lower-only tokens and short JWTs):
+// email-shaped (@), a lookalike spelling (non-ASCII),
+// or 14+ chars mixing at least two of upper/lower/digit.
+// Single-class long words — verdicts, slugs, templates —
+// never pay for the full check. This runs on every
+// subject/detail of every signal Collect emits.
+func tokenWordCandidate(word string) bool {
+	if strings.Contains(word, "@") {
+		return true
+	}
+	if len(word) < 14 {
+		return false
+	}
+	if strings.Contains(word, "%") || strings.Contains(word, "&#") {
+		// An encoded spelling: its plain form may mix
+		// classes the encoded form does not show (a
+		// numeric-entity token is digits and glue only).
+		return true
+	}
+	var upper, lower, digit bool
+	for i := 0; i < len(word); i++ {
+		switch c := word[i]; {
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= '0' && c <= '9':
+			digit = true
+		case c >= 0x80:
+			// A fullwidth/lookalike spelling of a token
+			// is still the token once rendered.
+			return true
+		}
+	}
+	classes := 0
+	for _, present := range []bool{upper, lower, digit} {
+		if present {
+			classes++
+		}
+	}
+	return classes >= 2
+}
+
+// signalTokenWord reports whether one prose word carries
+// a credential-shaped value: the shared path-segment
+// rule, or the stricter prose shapes in opaqueSignalWord
+// (also judged after one percent/entity/fullwidth
+// decoding pass, so an encoded spelling folds too).
+// signalWordCache memoises signalTokenWord: Collect
+// cleans the same subjects/details for every exchange
+// that shares a template. Bounded like models'
+// foldCache — beyond the cap, results are computed but
+// not stored, so hostile word variety cannot grow
+// memory without limit.
+var signalWordCache sync.Map // string -> bool
+var signalWordCacheSize atomic.Int64
+
+const signalWordCacheCap = 50000
+
+func signalTokenWord(word string) bool {
+	if !tokenWordCandidate(word) {
+		return false
+	}
+	if v, ok := signalWordCache.Load(word); ok {
+		return v.(bool)
+	}
+	out := models.IsTokenPathSegment(word) || opaqueSignalWord(word)
+	if !out {
+		for _, decoded := range decodedSignalWords(word) {
+			if models.IsTokenPathSegment(decoded) ||
+				opaqueSignalWord(decoded) {
+				out = true
+				break
+			}
+		}
+	}
+	if signalWordCacheSize.Load() < signalWordCacheCap {
+		if _, loaded := signalWordCache.LoadOrStore(word, out); !loaded {
+			signalWordCacheSize.Add(1)
+		}
+	}
+	return out
+}
+
+// decodedSignalWords returns the plain spellings of an
+// encoded word: percent-decoded, entity-decoded and
+// fullwidth-folded. Only spellings that differ are
+// returned, so ordinary words allocate nothing here.
+func decodedSignalWords(word string) []string {
+	var out []string
+	if strings.Contains(word, "%") {
+		if decoded, err := url.PathUnescape(word); err == nil &&
+			decoded != word {
+			out = append(out, decoded)
+		}
+	}
+	if strings.Contains(word, "&") {
+		if decoded := html.UnescapeString(word); decoded != word {
+			out = append(out, decoded)
+		}
+	}
+	fullwidth := false
+	for _, r := range word {
+		if r >= 0xff01 && r <= 0xff5e {
+			fullwidth = true
+			break
+		}
+	}
+	if fullwidth {
+		out = append(out, strings.Map(func(r rune) rune {
+			if r >= 0xff01 && r <= 0xff5e {
+				return r - 0xfee0
+			}
+			return r
+		}, word))
+	}
+	return out
+}
+
+// opaqueSignalWord judges the token-alphabet runs inside
+// one prose word (punctuation, quotes, NBSP and query
+// glue are separators, not shelter): any single segment
+// that is opaque on its own, or a separator-joined run
+// whose parts are jointly opaque, folds the word.
+func opaqueSignalWord(word string) bool {
+	for _, run := range strings.FieldsFunc(word, func(r rune) bool {
+		return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+			('0' <= r && r <= '9') || r == '-' || r == '_' ||
+			r == '.' || r == '~' || r == '+' || r == '/' ||
+			r == '=')
+	}) {
+		segments := strings.FieldsFunc(run, func(r rune) bool {
+			return !(('a' <= r && r <= 'z') ||
+				('A' <= r && r <= 'Z') ||
+				('0' <= r && r <= '9'))
+		})
+		for _, segment := range segments {
+			if opaqueSignalSegment(segment) {
+				return true
+			}
+		}
+		if opaqueSignalJoined(segments) {
+			return true
+		}
+	}
+	return false
+}
+
+// opaqueSignalSegment is the prose segment rule: 16+
+// chars mixing upper, lower and digit, or 24+ chars of
+// letters with real digit weight (a base36/base62 value
+// the path rule keeps until 32). Hex-only segments up to
+// 32 stay — ObjectId/digest ID shapes are the caller's
+// "{id}" decision, and 32+ hex is the path rule's token.
+func opaqueSignalSegment(segment string) bool {
+	if len(segment) < 16 {
+		return false
+	}
+	var upper, lower, digits, letters, distinct int
+	var seen [256]bool
+	hex := true
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		if !seen[c] {
+			seen[c] = true
+			distinct++
+		}
+		switch {
+		case c >= 'A' && c <= 'Z':
+			upper, letters = upper+1, letters+1
+			if c > 'F' {
+				hex = false
+			}
+		case c >= 'a' && c <= 'z':
+			lower, letters = lower+1, letters+1
+			if c > 'f' {
+				hex = false
+			}
+		case c >= '0' && c <= '9':
+			digits++
+		default:
+			return false
+		}
+	}
+	if hex && len(segment) <= 32 {
+		return false
+	}
+	if upper > 0 && lower > 0 && digits > 0 && distinct >= 10 {
+		return true
+	}
+	return len(segment) >= 24 && digits >= 6 && letters >= 8 &&
+		distinct >= 12
+}
+
+// opaqueSignalJoined catches a token split by -, _ or .
+// into parts that are each too short to flag alone
+// (the path rule's slug guard keeps exactly this shape).
+// A slug stays: its parts are plain words (letters with
+// at most a digit tail, one case), so at least two
+// parts must mix classes internally, with digit weight
+// and distinct characters a route slug does not reach.
+// UUID shape is an ID, not a token, and stays.
+func opaqueSignalJoined(segments []string) bool {
+	if len(segments) < 3 || uuidSignalSegments(segments) {
+		return false
+	}
+	total, digits, mixed, distinct := 0, 0, 0, 0
+	var seen [256]bool
+	for _, segment := range segments {
+		if len(segment) < 4 {
+			return false
+		}
+		var upper, lower, segDigits bool
+		for i := 0; i < len(segment); i++ {
+			c := segment[i]
+			if !seen[c] {
+				seen[c] = true
+				distinct++
+			}
+			switch {
+			case c >= 'A' && c <= 'Z':
+				upper = true
+			case c >= 'a' && c <= 'z':
+				lower = true
+			case c >= '0' && c <= '9':
+				segDigits = true
+				digits++
+			}
+		}
+		total += len(segment)
+		if segDigits && (upper || lower) || upper && lower {
+			mixed++
+		}
+	}
+	return total >= 24 && mixed >= 2 && digits >= 4 &&
+		distinct >= 12
+}
+
+func uuidSignalSegments(segments []string) bool {
+	if len(segments) != 5 {
+		return false
+	}
+	for i, want := range []int{8, 4, 4, 4, 12} {
+		if len(segments[i]) != want {
+			return false
+		}
+		for j := 0; j < len(segments[i]); j++ {
+			c := segments[i][j]
+			if !(('0' <= c && c <= '9') ||
+				('a' <= c && c <= 'f') ||
+				('A' <= c && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// contextTokenWord catches a short value named by its
+// context, which no shape rule can judge alone: the
+// word after Bearer, and a sensitive key=value /
+// key:value pair. The value must still look like a
+// value (12+ chars with a digit or mixed case), so
+// prose like "bearer auth required" or "token in URL"
+// stays byte-identical.
+func contextTokenWord(prev, word string) bool {
+	if strings.EqualFold(strings.Trim(prev, "\"'([{<"), "bearer") {
+		return signalValueShape(word)
+	}
+	key, value, ok := strings.Cut(word, "=")
+	if !ok {
+		key, value, ok = strings.Cut(word, ":")
+	}
+	if !ok || len(key) > 32 {
+		return false
+	}
+	key = strings.ToLower(strings.Trim(key, "\"'([{<?&;,"))
+	for _, marker := range []string{
+		"token", "secret", "password", "passwd", "api-key",
+		"apikey", "api_key", "session", "cookie", "auth",
+		"credential", "private",
+	} {
+		if strings.Contains(key, marker) {
+			return signalValueShape(value)
+		}
+	}
+	return false
+}
+
+func signalValueShape(value string) bool {
+	value = strings.Trim(value, "\"')]}>.,;")
+	if len(value) < 12 {
+		return false
+	}
+	var upper, lower, digit bool
+	for i := 0; i < len(value); i++ {
+		switch c := value[i]; {
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= '0' && c <= '9':
+			digit = true
+		}
+	}
+	return digit && (upper || lower) || upper && lower
 }
 
 // isSignalControl reports whether r must not reach a

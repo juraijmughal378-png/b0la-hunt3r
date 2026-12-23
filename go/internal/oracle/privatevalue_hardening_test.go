@@ -64,8 +64,10 @@ func TestPrivateValueHardeningBelowMinLenNeverConfirms(t *testing.T) {
 		t.Fatalf("short value confirmed next to absent long value: %+v", d)
 	}
 
-	// Boundary: exactly MinPrivateValueLen confirms.
-	exact := strings.Repeat("y", MinPrivateValueLen)
+	// Boundary: exactly MinPrivateValueLen confirms (a
+	// distinctive value; a repeated-rune placeholder at
+	// the same length is filler, not proof — wave 2A).
+	exact := "y7k9q2mz"[:MinPrivateValueLen]
 	d = Judge(Input{
 		OwnerLabel:    "alice",
 		AccessedAs:    "bob",

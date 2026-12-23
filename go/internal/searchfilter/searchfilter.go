@@ -103,6 +103,10 @@ var searchParams = map[string]bool{
 	"keywords": true, "term": true, "search_term": true,
 	"searchterm": true, "search_query": true,
 	"search_text": true, "searchtext": true,
+	// Hyphen and camelCase spellings of the same schema
+	// (wave17B): search-term / searchQuery.
+	"search-term": true, "search-query": true,
+	"search-text": true, "searchquery": true,
 }
 
 // filterParams are query parameter names that carry a
@@ -118,6 +122,9 @@ var sortParams = map[string]bool{
 	"order_by": true, "orderby": true, "order": true,
 	"ordering": true, "sort_field": true,
 	"sort_fields": true, "sorted_by": true,
+	"sort-by": true, "order-by": true,
+	"sort-field": true, "sort-fields": true,
+	"sorted-by": true,
 }
 
 var (
@@ -141,9 +148,17 @@ type Entry struct {
 }
 
 // Detail explains the entry in one sentence, value-free.
+// Identities and the parameter name are folded again here
+// (wave 5C): Detail is a printing boundary, so even a
+// hand-built entry cannot print a token-shaped identity
+// or parameter segment.
 func (e Entry) Detail() string {
+	identities := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		identities[i] = normalizeLabel(id)
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictEndpoint:
 		return fmt.Sprintf("search-shaped endpoint served; %s", seen)
@@ -153,7 +168,7 @@ func (e Entry) Detail() string {
 		}
 		return fmt.Sprintf("%d distinct filter keys in one request, served 2xx; %s", e.MaxFilters, seen)
 	case VerdictSort:
-		return fmt.Sprintf("sort parameter %q served; %s", e.Param, seen)
+		return fmt.Sprintf("sort parameter %q served; %s", foldParam(e.Param), seen)
 	case VerdictWildcard:
 		return fmt.Sprintf("wildcard or empty search term served; %s", seen)
 	}
@@ -183,15 +198,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			byKey[k] = en
 		}
 		en.Hits++
+		// The reported parameter must not depend on
+		// exchange order (wave17B): the deepest filter
+		// wins, ties (and sort parameters, depth 0) keep
+		// the lexicographically smallest spelling.
 		if depth > en.MaxDepth {
 			en.MaxDepth = depth
+			en.Param = param
+		} else if depth == en.MaxDepth && param != "" &&
+			(en.Param == "" || param < en.Param) {
 			en.Param = param
 		}
 		if filters > en.MaxFilters {
 			en.MaxFilters = filters
-		}
-		if param != "" && en.Param == "" {
-			en.Param = param
 		}
 		if id := normalizeLabel(e.IdentityLabel); id != "" && !contains(en.Identities, id) {
 			en.Identities = append(en.Identities, id)
@@ -209,7 +228,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if method != "GET" {
 			continue
 		}
-		u, err := url.Parse(e.URL)
+		// Control/format characters in a recorded URL are
+		// an evasion spelling, not a different request
+		// (wave 5C): browsers strip tab/newline from URLs,
+		// and url.Parse refuses DEL outright, so a served
+		// search spelled sea\nrch or q=*<DEL> was invisible.
+		rawURL := stripControls(e.URL)
+		u, err := url.Parse(rawURL)
 		if err != nil {
 			continue
 		}
@@ -217,7 +242,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !isSearchShaped(u, q) {
 			continue
 		}
-		template := templateOf(e.URL)
+		template := templateOf(rawURL)
 		add(method, template, VerdictEndpoint, "", 0, 0, e)
 		depth, param := deepestFilter(q)
 		n := distinctFilterKeys(q)
@@ -271,7 +296,12 @@ func normalizeLabel(label string) string {
 		return r
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+		// A token-shaped identity label is a credential
+		// that wandered into the label field, not a name
+		// (wave 5C): fold it like a token path segment so
+		// it never reaches a report. Ordinary labels
+		// (alice, bob) pass through unchanged.
+		return models.FoldPathSegment(fields[0])
 	}
 	return ""
 }
@@ -320,7 +350,12 @@ func parseQuery(raw string) url.Values {
 		if err != nil {
 			continue
 		}
-		out[stripControls(decodedName)] = append(out[stripControls(decodedName)], decodedValue)
+		// Fullwidth and padded name spellings are the
+		// same parameter (wave17B, as wave 5C folded
+		// fullwidth path segments): ｑ, filter［a］ and
+		// " q " judge as q / filter[a].
+		paramName := strings.TrimSpace(foldPathSpelling(stripControls(decodedName)))
+		out[paramName] = append(out[paramName], decodedValue)
 	}
 	return out
 }
@@ -372,7 +407,13 @@ func foldParam(name string) string {
 				i = len(rest)
 			}
 			chunk := stripControls(rest[:i])
-			if !first && chunk != "" {
+			if chunk != "" && (!first ||
+				models.FoldPathSegment(chunk) != chunk) {
+				// Later chunks are caller-chosen keys;
+				// the first chunk is schema only when it
+				// is not token-shaped — a plain token
+				// parameter name must not print either
+				// (wave17B).
 				chunk = models.FoldPathSegment(chunk)
 			}
 			b.WriteString(chunk)
@@ -383,26 +424,62 @@ func foldParam(name string) string {
 	return b.String()
 }
 
+func isStrippedControl(r rune) bool {
+	return r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 ||
+		r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
+		r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
+		r >= 0x202a && r <= 0x202e
+}
+
 func stripControls(s string) string {
+	// Fast path: Analyze runs this over every recorded
+	// URL (wave 5C), and almost none carry controls.
+	if strings.IndexFunc(s, isStrippedControl) < 0 {
+		return s
+	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 ||
-			r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
-			r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
-			r >= 0x202a && r <= 0x202e {
+		if isStrippedControl(r) {
 			return -1
 		}
 		return r
 	}, s)
 }
 
+// foldPathSpelling folds a path segment's fullwidth
+// ASCII spelling to ASCII (wave 5C, as authasym's
+// cleanPath does for spec paths), so /ｓｅａｒｃｈ is
+// the /search route, not a second endpoint.
+func foldPathSpelling(seg string) string {
+	if strings.IndexFunc(seg, func(r rune) bool {
+		return r >= '！' && r <= '～'
+	}) < 0 {
+		return seg
+	}
+	return strings.Map(func(r rune) rune {
+		if r >= '！' && r <= '～' {
+			return r - 0xFEE0
+		}
+		return r
+	}, seg)
+}
+
+// isPathSeparator reports whether r separates path
+// segments, including the unicode slash/backslash
+// lookalikes some stacks normalise (wave 5C).
+func isPathSeparator(r rune) bool {
+	switch r {
+	case '/', '\\', '／', '∕', '＼', '⧵':
+		return true
+	}
+	return false
+}
+
 // isSearchShaped reports whether the request is a
 // search: a search token in the path, or a search /
 // filter / sort parameter in the query.
 func isSearchShaped(u *url.URL, q url.Values) bool {
-	for _, seg := range strings.FieldsFunc(u.Path, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
-		seg = stripControls(seg)
+	for _, seg := range strings.FieldsFunc(u.Path, isPathSeparator) {
+		seg = foldPathSpelling(stripControls(seg))
 		// The whole segment too: fulltext/autocomplete
 		// are one token, not a camelCase split.
 		if searchTokens[strings.ToLower(seg)] {
@@ -479,7 +556,10 @@ func deepestFilter(q url.Values) (int, string) {
 		// filter[a].b.c, filter.a[b][c] and
 		// filter[a]={"b":{"c":1}} are all depth 3.
 		// Dots inside brackets are one key, not nesting.
-		d := strings.Count(name, "[")
+		// Only closed bracket groups count (wave 5C):
+		// filter[a][b][c is a malformed key, not nesting
+		// the server accepted as a structure.
+		d := 0
 		depthBracket := 0
 		for _, r := range name {
 			switch r {
@@ -488,6 +568,7 @@ func deepestFilter(q url.Values) (int, string) {
 			case ']':
 				if depthBracket > 0 {
 					depthBracket--
+					d++
 				}
 			case '.':
 				if depthBracket == 0 {
@@ -510,8 +591,46 @@ func deepestFilter(q url.Values) (int, string) {
 	return best, bestName
 }
 
-// distinctFilterKeys counts distinct filter parameter
-// names (bracket keys included) in one request.
+// filterKeyPath canonicalises one filter parameter name
+// to its logical key path (wave 5C): filter[a][b],
+// filter.a.b and a JSON top-level key "a" spelled in a
+// filter value are the same key, so one key spelled two
+// ways counts once. A plain container name (filter,
+// where) keeps its own identity, as before.
+func filterKeyPath(name string) string {
+	base := paramBase(name)
+	rest := name[len(base):]
+	var parts []string
+	for rest != "" {
+		switch rest[0] {
+		case '[':
+			j := strings.Index(rest, "]")
+			if j < 0 {
+				return name
+			}
+			parts = append(parts, rest[1:j])
+			rest = rest[j+1:]
+		case '.':
+			rest = rest[1:]
+			i := strings.IndexAny(rest, "[.")
+			if i < 0 {
+				i = len(rest)
+			}
+			parts = append(parts, rest[:i])
+			rest = rest[i:]
+		default:
+			return name
+		}
+	}
+	if len(parts) == 0 {
+		return "name\x00" + strings.ToLower(base)
+	}
+	return "path\x00" + strings.Join(parts, "\x00")
+}
+
+// distinctFilterKeys counts distinct filter keys
+// (bracket/dot paths and JSON top-level keys) in one
+// request.
 func distinctFilterKeys(q url.Values) int {
 	seen := map[string]bool{}
 	for name := range q {
@@ -525,12 +644,12 @@ func distinctFilterKeys(q url.Values) int {
 		jsonKeys := 0
 		for _, value := range q[name] {
 			for _, k := range jsonTopKeys(value) {
-				seen["json\x00"+k] = true
+				seen["path\x00"+k] = true
 				jsonKeys++
 			}
 		}
 		if jsonKeys == 0 {
-			seen[name] = true
+			seen[filterKeyPath(name)] = true
 		}
 	}
 	return len(seen)
@@ -540,8 +659,15 @@ func distinctFilterKeys(q url.Values) int {
 // object filter value (or the union over an array of
 // objects), bounded like jsonDepth. Key names are
 // schema, counted only, never recorded.
+// trimJSONValue trims whitespace and a UTF-8 BOM
+// (wave17B): a BOM-prefixed filter object is still the
+// JSON filter the server parsed.
+func trimJSONValue(value string) string {
+	return strings.TrimPrefix(strings.TrimSpace(value), "\ufeff")
+}
+
 func jsonTopKeys(value string) []string {
-	value = strings.TrimSpace(value)
+	value = trimJSONValue(value)
 	if len(value) == 0 || len(value) > 1<<20 ||
 		value[0] != '{' && value[0] != '[' {
 		return nil
@@ -594,14 +720,25 @@ func isWildcardSearch(q url.Values) bool {
 			continue
 		}
 		for _, raw := range q[name] {
-			trimmed := stripControls(strings.TrimSpace(raw))
-			// Lone wildcard, empty, or a regex
-			// match-all (.* / .+): none bounds the
-			// result set. ** stays a real term, per
-			// the established lone-wildcard rule.
-			if trimmed == "" || trimmed == "*" || trimmed == "%" ||
-				trimmed == ".*" || trimmed == ".+" ||
-				trimmed == "^.*$" || trimmed == "^.+$" {
+			trimmed := foldPathSpelling(stripControls(strings.TrimSpace(raw)))
+			// Lone wildcard, empty, or a regex/SQL
+			// match-all: none bounds the result set.
+			// ** stays a real term, per the established
+			// lone-wildcard rule. Wave 5C adds the
+			// anchored, lazy, flag-prefixed and
+			// character-class spellings of the same
+			// match-all, plus SQL %% — a term that
+			// merely contains one (widget.*) is still
+			// a real search.
+			switch trimmed {
+			case "", "*", "%", "%%", "%_%",
+				".*", ".+", ".*?", ".+?",
+				"^.*", "^.+", ".*$", ".+$",
+				"^.*$", "^.+$", "^.*?$", "^.+?$",
+				"(?s).*", "(?s).+", "(?i).*", "(?i).+",
+				"(.*)", "(.+)", "(?:.*)", "(?:.+)",
+				"(?s:.*)", "(?s:.+)", `\A.*\z`, `\A.+\z`,
+				`[\s\S]*`, `[\s\S]+`, "[^]*", "[^]+":
 				return true
 			}
 		}
@@ -613,7 +750,7 @@ func isWildcardSearch(q url.Values) bool {
 // JSON filter value, capped in size and depth so a
 // hostile value stays cheap. 0 when not JSON.
 func jsonDepth(value string) int {
-	value = strings.TrimSpace(value)
+	value = trimJSONValue(value)
 	if len(value) == 0 || len(value) > 1<<20 ||
 		value[0] != '{' && value[0] != '[' {
 		return 0
@@ -653,18 +790,16 @@ func jsonDepth(value string) int {
 // to {id} and folds token-shaped segments, so one entry
 // covers every object of a search endpoint.
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(stripControls(rawURL))
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
-	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
+	for _, seg := range strings.FieldsFunc(parsed.Path, isPathSeparator) {
+		seg = foldPathSpelling(stripControls(seg))
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = stripControls(seg)
 		switch seg {
 		case "", ".":
 			continue

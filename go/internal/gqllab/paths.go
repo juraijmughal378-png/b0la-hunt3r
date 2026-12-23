@@ -61,6 +61,13 @@ type selField struct {
 type fragmentDef struct {
 	TypeName  string
 	Selection []selField
+	// expandedRoot marks a root fragment already
+	// inlined into an operation's fields, so the
+	// amplification counters count it through those
+	// fields and not again through its definition;
+	// an unexpanded (unused) root fragment still
+	// counts once as written.
+	expandedRoot bool
 }
 
 // enumValue is an unquoted GraphQL enum literal. It is
@@ -461,11 +468,37 @@ func tokeniseGraphQL(doc string) ([]gqlToken, error) {
 	return toks, nil
 }
 
+// MaxDocumentDepth caps recursive-descent nesting
+// (selection sets, inline fragments, list/object
+// values, list types) and fragment-spread chains.
+// The 64 KiB body cap alone allows ~16k nested
+// inline fragments or ~30k nested lists: recursion
+// depth, directive-slice copying on root inline
+// propagation (quadratic in depth) and seen-map
+// copying on spread chains all scale with it, long
+// before the node/directive caps are consulted.
+// The lab schema's deepest legitimate selection is
+// single digits; 64 is generous headroom, not a
+// modelling constraint.
+const MaxDocumentDepth = 64
+
 type gqlParser struct {
 	toks      []gqlToken
 	pos       int
+	depth     int
 	fragments map[string]fragmentDef
 }
+
+// enter/leave bracket one recursive-descent level.
+func (p *gqlParser) enter() error {
+	p.depth++
+	if p.depth > MaxDocumentDepth {
+		return fmt.Errorf("gqllab: document too deep")
+	}
+	return nil
+}
+
+func (p *gqlParser) leave() { p.depth-- }
 
 func (p *gqlParser) peek() (gqlToken, bool) {
 	if p.pos < len(p.toks) {
@@ -561,6 +594,10 @@ func (p *gqlParser) parseValue() (any, error) {
 		}
 		return enumValue(t.text), nil
 	case t.kind == "punct" && t.text == "[":
+		if err := p.enter(); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		var out []any
 		for {
 			if nt, ok := p.peek(); ok && nt.kind == "punct" && nt.text == "]" {
@@ -574,6 +611,10 @@ func (p *gqlParser) parseValue() (any, error) {
 			out = append(out, v)
 		}
 	case t.kind == "punct" && t.text == "{":
+		if err := p.enter(); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		out := map[string]any{}
 		for {
 			if nt, ok := p.peek(); ok && nt.kind == "punct" && nt.text == "}" {
@@ -637,6 +678,10 @@ func (p *gqlParser) parseArgs() (map[string]any, error) {
 // into selFields (aliases, directives, fragment
 // spreads and inline fragments recorded).
 func (p *gqlParser) parseNestedSelection() ([]selField, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
 	if err := p.expectPunct("{"); err != nil {
 		return nil, err
 	}
@@ -738,6 +783,10 @@ func (p *gqlParser) parseNestedSelection() ([]selField, error) {
 // fields. opType is query|mutation for inline-fragment
 // type-condition validation.
 func (p *gqlParser) parseSelectionSet(opType string) ([]rootField, error) {
+	if err := p.enter(); err != nil {
+		return nil, err
+	}
+	defer p.leave()
 	if err := p.expectPunct("{"); err != nil {
 		return nil, err
 	}
@@ -857,6 +906,13 @@ type gqlOperation struct {
 	defaults map[string]any
 	required map[string]bool
 	defined  map[string]bool
+	// varTypes records each declared variable's base
+	// type ("Boolean", "String", "[]Boolean" for a
+	// list) so Boolean positions — @skip/@include
+	// conditions, includeDeprecated — can refuse a
+	// variable declared with another type even when
+	// the envelope supplies a JSON boolean (wave15A).
+	varTypes map[string]string
 }
 
 // parseVariableDefinitions reads ($id: ID! = "x",
@@ -864,38 +920,44 @@ type gqlOperation struct {
 // variable with a default is not missing when the
 // envelope omits it, and the default is the value a
 // real server executes with.
-func (p *gqlParser) parseVariableDefinitions() (map[string]any, map[string]bool, map[string]bool, error) {
+func (p *gqlParser) parseVariableDefinitions() (map[string]any, map[string]bool, map[string]bool, map[string]string, error) {
 	if err := p.expectPunct("("); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defaults := map[string]any{}
 	required := map[string]bool{}
 	defined := map[string]bool{}
+	varTypes := map[string]string{}
 	for {
 		if t, ok := p.peek(); ok && t.kind == "punct" && t.text == ")" {
 			if len(defined) == 0 {
-				return nil, nil, nil, fmt.Errorf("gqllab: empty variable definitions")
+				return nil, nil, nil, nil, fmt.Errorf("gqllab: empty variable definitions")
 			}
 			p.next()
-			return defaults, required, defined, nil
+			return defaults, required, defined, varTypes, nil
 		}
 		if err := p.expectPunct("$"); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		name, ok := p.next()
 		if !ok || name.kind != "name" {
-			return nil, nil, nil, fmt.Errorf("gqllab: variable name expected")
+			return nil, nil, nil, nil, fmt.Errorf("gqllab: variable name expected")
 		}
 		if defined[name.text] {
-			return nil, nil, nil, fmt.Errorf("gqllab: duplicate variable definition")
+			return nil, nil, nil, nil, fmt.Errorf("gqllab: duplicate variable definition")
 		}
 		defined[name.text] = true
 		if err := p.expectPunct(":"); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
-		nonNull, err := p.skipType()
+		base, isList, nonNull, err := p.skipType()
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
+		}
+		if isList {
+			varTypes[name.text] = "[]" + base
+		} else {
+			varTypes[name.text] = base
 		}
 		if nonNull {
 			required[name.text] = true
@@ -904,44 +966,63 @@ func (p *gqlParser) parseVariableDefinitions() (map[string]any, map[string]bool,
 			p.next()
 			v, err := p.parseValue()
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
+			}
+			// A Boolean variable with a non-boolean
+			// (or non-constant) default is invalid
+			// even when the envelope later supplies a
+			// boolean; null stays valid for a nullable
+			// Boolean and is judged at the use site.
+			if varTypes[name.text] == "Boolean" && v != nil {
+				if _, isBool := v.(bool); !isBool {
+					return nil, nil, nil, nil, fmt.Errorf("gqllab: boolean variable type mismatch")
+				}
 			}
 			defaults[name.text] = v
 			delete(required, name.text)
 		}
 		if directives, err := p.parseDirectives(); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		} else if len(directives) > 0 {
-			return nil, nil, nil, fmt.Errorf("gqllab: directives on variable definitions are not modelled")
+			return nil, nil, nil, nil, fmt.Errorf("gqllab: directives on variable definitions are not modelled")
 		}
 	}
 }
 
 // skipType skips a GraphQL type: Name, [Type], with
-// optional ! at each level. Reports whether the
+// optional ! at each level. Reports the base type
+// name, whether it is a list, and whether the
 // outermost type is non-null (required variable).
-func (p *gqlParser) skipType() (bool, error) {
+func (p *gqlParser) skipType() (string, bool, bool, error) {
+	if err := p.enter(); err != nil {
+		return "", false, false, err
+	}
+	defer p.leave()
 	t, ok := p.next()
 	if !ok {
-		return false, fmt.Errorf("gqllab: type expected")
+		return "", false, false, fmt.Errorf("gqllab: type expected")
 	}
+	base, isList := "", false
 	switch {
 	case t.kind == "name":
+		base = t.text
 	case t.kind == "punct" && t.text == "[":
-		if _, err := p.skipType(); err != nil {
-			return false, err
+		inner, _, _, err := p.skipType()
+		if err != nil {
+			return "", false, false, err
 		}
 		if err := p.expectPunct("]"); err != nil {
-			return false, err
+			return "", false, false, err
 		}
+		base, isList = inner, true
 	default:
-		return false, fmt.Errorf("gqllab: type expected")
+		return "", false, false, fmt.Errorf("gqllab: type expected")
 	}
 	if t, ok := p.peek(); ok && t.kind == "punct" && t.text == "!" {
 		p.next()
-		return true, nil
+		return base, isList, true, nil
 	}
-	return false, nil
+	return base, isList, false, nil
 }
 
 // parseRootFields returns the root fields of the
@@ -974,13 +1055,14 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 				p.next()
 			}
 			if nt, ok := p.peek(); ok && nt.kind == "punct" && nt.text == "(" {
-				defaults, required, defined, err := p.parseVariableDefinitions()
+				defaults, required, defined, varTypes, err := p.parseVariableDefinitions()
 				if err != nil {
 					return "", nil, nil, nil, nil, nil, err
 				}
 				op.defaults = defaults
 				op.required = required
 				op.defined = defined
+				op.varTypes = varTypes
 			}
 			if directives, err := p.parseDirectives(); err != nil {
 				return "", nil, nil, nil, nil, nil, err
@@ -1095,6 +1177,21 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 			}
 		}
 	}
+	// Directives are validated document-wide, like
+	// field names and operation types above: an
+	// unknown directive or an ill-typed @skip/@include
+	// condition in an unused root fragment or an
+	// unselected operation must not ride along
+	// unexamined while the selected operation runs.
+	// (Variable conditions are shape-checked here;
+	// their supplied boolean value is judged for the
+	// selected operation at execution.)
+	if err := validateDocumentDirectives(ops, p.fragments); err != nil {
+		return "", nil, nil, nil, nil, nil, err
+	}
+	if err := validateBooleanVariableTypes(ops, p.fragments); err != nil {
+		return "", nil, nil, nil, nil, nil, err
+	}
 	seenOps := map[string]bool{}
 	for _, op := range ops {
 		if op.name == "" && len(ops) > 1 {
@@ -1145,6 +1242,134 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 	return ops[0].opType, ops[0].fields, ops[0].defaults, ops[0].required, ops[0].defined, p.fragments, nil
 }
 
+// validateDocumentDirectives checks every directive
+// written in the document — all operations (selected
+// or not) and all fragment definitions (used or not,
+// root fragments included): only @skip/@include, each
+// with an if: condition that is a boolean literal or
+// a $variable. Spreads are not followed here; the
+// definition they name is checked once in the
+// fragment pass, so the walk stays linear in the
+// written document.
+func validateDocumentDirectives(ops []gqlOperation, fragments map[string]fragmentDef) error {
+	check := func(dirs []gqlDirective) error {
+		for _, d := range dirs {
+			if d.Name != "skip" && d.Name != "include" {
+				return fmt.Errorf("gqllab: unknown directive")
+			}
+			switch d.If.(type) {
+			case bool, varRef:
+			default:
+				return fmt.Errorf("gqllab: directive condition must be a boolean")
+			}
+		}
+		return nil
+	}
+	var walkSel func(sel []selField) error
+	walkSel = func(sel []selField) error {
+		for _, f := range sel {
+			if err := check(f.Directives); err != nil {
+				return err
+			}
+			if err := walkSel(f.Children); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, op := range ops {
+		for _, f := range op.fields {
+			if err := check(f.Directives); err != nil {
+				return err
+			}
+			if err := walkSel(f.Selection); err != nil {
+				return err
+			}
+		}
+	}
+	for _, def := range fragments {
+		if err := walkSel(def.Selection); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateBooleanVariableTypes refuses a variable
+// used in a Boolean position — a @skip/@include
+// condition or fields/enumValues(includeDeprecated:) —
+// when the operation declares it with any other type
+// (String, Int, [Boolean], ...), even if the envelope
+// supplies a JSON boolean: a validating server checks
+// the declaration, not just the supplied value
+// (wave15A). Undeclared variables are left to the
+// undefined-variable judgement for the selected
+// operation; only fragments an operation actually
+// spreads are judged against its declarations.
+func validateBooleanVariableTypes(ops []gqlOperation, fragments map[string]fragmentDef) error {
+	for _, op := range ops {
+		check := func(v any) error {
+			ref, isRef := v.(varRef)
+			if !isRef {
+				return nil
+			}
+			if declared, ok := op.varTypes[ref.name]; ok && declared != "Boolean" {
+				return fmt.Errorf("gqllab: boolean variable type mismatch")
+			}
+			return nil
+		}
+		checkDirs := func(dirs []gqlDirective) error {
+			for _, d := range dirs {
+				if err := check(d.If); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		budget := 0
+		var walkSel func(sel []selField, seen map[string]bool) error
+		walkSel = func(sel []selField, seen map[string]bool) error {
+			for _, f := range sel {
+				budget++
+				if budget > maxSelectionNodes {
+					return nil // complexity cap refuses it later
+				}
+				if err := checkDirs(f.Directives); err != nil {
+					return err
+				}
+				if raw, ok := f.Args["includeDeprecated"]; ok {
+					if err := check(raw); err != nil {
+						return err
+					}
+				}
+				if f.Spread != "" && !seen[f.Spread] && len(seen) < MaxDocumentDepth {
+					next := map[string]bool{}
+					for k := range seen {
+						next[k] = true
+					}
+					next[f.Spread] = true
+					if err := walkSel(fragments[f.Spread].Selection, next); err != nil {
+						return err
+					}
+				}
+				if err := walkSel(f.Children, seen); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		for _, f := range op.fields {
+			if err := checkDirs(f.Directives); err != nil {
+				return err
+			}
+			if err := walkSel(f.Selection, map[string]bool{}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // expandRootSpreads inlines root fragment spreads
 // (query { ...Q } fragment Q on Query { node {...} }).
 func expandRootSpreadsBudget(fields []rootField, opType string, fragments map[string]fragmentDef, seen map[string]bool, budget *int) ([]rootField, error) {
@@ -1165,6 +1390,13 @@ func expandRootSpreadsBudget(fields []rootField, opType string, fragments map[st
 		if seen[f.SpreadName] {
 			return nil, fmt.Errorf("gqllab: fragment cycle at root")
 		}
+		if len(seen) >= MaxDocumentDepth {
+			// Spread chains recurse and copy the
+			// propagated directive slice per level;
+			// the node budget alone permits a
+			// ~1000-deep chain from one document.
+			return nil, fmt.Errorf("gqllab: selection too complex")
+		}
 		def, ok := fragments[f.SpreadName]
 		if !ok {
 			return nil, fmt.Errorf("gqllab: unknown fragment spread")
@@ -1172,6 +1404,8 @@ func expandRootSpreadsBudget(fields []rootField, opType string, fragments map[st
 		if def.TypeName != want {
 			return nil, fmt.Errorf("gqllab: root fragment type does not match operation root")
 		}
+		def.expandedRoot = true
+		fragments[f.SpreadName] = def
 		seen[f.SpreadName] = true
 		var inner []rootField
 		for _, sf := range def.Selection {

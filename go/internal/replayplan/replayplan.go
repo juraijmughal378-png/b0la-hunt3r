@@ -159,7 +159,7 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 		// after the last id is classified, never drafted
 		// as part of the object URL. Auth segments refuse
 		// the whole exchange inside splitTrailingAction.
-		action, objectURL, ok := splitTrailingAction(cleaned)
+		action, actionSegment, objectURL, ok := splitTrailingAction(cleaned)
 		if !ok {
 			continue
 		}
@@ -175,7 +175,19 @@ func Draft(exchanges []models.Exchange, ownerLabel string) []DraftCheck {
 			firstObjectURL[template] = objectURL
 		}
 		sameObject := firstObjectURL[template] == objectURL
-		actionURL := objectURL + "/" + action
+		// Draft the action segment as recorded
+		// (export.json, export;format=pdf), not the
+		// normalised word, and keep the sanitised
+		// query (export?format=pdf): dropping either
+		// replays a different request than recorded.
+		// cleanDraftURL already stripped credential
+		// and carrier parameters from that query
+		// (wave 7A).
+		actionURL := objectURL + "/" +
+			strings.ReplaceAll(actionSegment, " ", "%20")
+		if u, err := url.Parse(cleaned); err == nil && u.RawQuery != "" {
+			actionURL += "?" + u.RawQuery
+		}
 		// Recorded-method direction only: never invent
 		// a POST share from a GET recording, never fall
 		// back to GET export from a POST/unsafe QUERY.
@@ -372,7 +384,11 @@ func isAuthSegment(seg string) bool {
 // camel humps. The ';' split catches matrix-parameter
 // spellings ("login;jsessionid=…"), the brackets nested
 // parameter names ("user[token]") and ':' namespaced
-// ones ("ns:token") — wave 20BD.
+// ones ("ns:token") — wave 20BD. Wave 7A adds space,
+// tab, '/', '\\', '=', '&', '?' and '+': a QUERY body
+// key spelled " token " or "api/key" names the same
+// credential a trimming/splitting server would read,
+// so it must strip as sensitive too.
 func segmentWords(seg string) []string {
 	var words []string
 	var cur []rune
@@ -385,7 +401,9 @@ func segmentWords(seg string) []string {
 	}
 	for _, r := range seg {
 		if r == '-' || r == '_' || r == '.' || r == ';' ||
-			r == '[' || r == ']' || r == ':' {
+			r == '[' || r == ']' || r == ':' ||
+			r == ' ' || r == '\t' || r == '/' || r == '\\' ||
+			r == '=' || r == '&' || r == '?' || r == '+' {
 			flush()
 			prevLower = false
 			continue
@@ -464,8 +482,13 @@ func cleanDraftURL(raw string) string {
 		for _, pair := range strings.FieldsFunc(u.RawQuery,
 			func(r rune) bool { return r == '&' || r == ';' }) {
 			name, value, _ := strings.Cut(pair, "=")
-			decoded, err := url.QueryUnescape(name)
-			if err != nil || sensitiveParam(decoded) {
+			// Decode repeatedly for detection (wave 18B):
+			// a double-percent-encoded name or value
+			// (%2574oken, Bearer%2520…) is still read as
+			// the credential by a decoding server, and
+			// Basic credentials leak exactly like Bearer.
+			decoded, ok := repeatedlyUnescape(name, true)
+			if !ok || sensitiveParam(decoded) {
 				continue
 			}
 			// Carrier params (_method tunnel, GraphQL
@@ -477,9 +500,8 @@ func cleanDraftURL(raw string) string {
 				"extensions", "persistedquery", "action":
 				continue
 			}
-			if v, err := url.QueryUnescape(value); err == nil &&
-				(strings.Contains(strings.ToLower(v), "b0la-canary-") ||
-					strings.Contains(strings.ToLower(v), "bearer ")) {
+			if v, ok := repeatedlyUnescape(value, true); !ok ||
+				credentialShaped(v) || markerShaped(v) {
 				continue
 			}
 			kept = append(kept, pair)
@@ -492,11 +514,11 @@ func cleanDraftURL(raw string) string {
 			parts := strings.Split(seg, ";")
 			kept := parts[:1]
 			for _, param := range parts[1:] {
-				name, _, _ := strings.Cut(param, "=")
-				if decoded, err := url.PathUnescape(name); err == nil {
-					name = decoded
-				}
-				if !sensitiveParam(name) {
+				name, value, _ := strings.Cut(param, "=")
+				decodedName, nameOK := repeatedlyUnescape(name, false)
+				decodedValue, valueOK := repeatedlyUnescape(value, false)
+				if nameOK && valueOK && !sensitiveParam(decodedName) &&
+					!credentialShaped(decodedValue) && !markerShaped(decodedValue) {
 					kept = append(kept, param)
 				}
 			}
@@ -505,6 +527,32 @@ func cleanDraftURL(raw string) string {
 		u.Path = strings.Join(segs, "/")
 	}
 	return u.String()
+}
+
+// repeatedlyUnescape percent-decodes s until it stops
+// changing (bounded), for credential detection only: the
+// drafted URL keeps its recorded encoding, but a value
+// that only becomes "Bearer …" or "token" after a second
+// decode must still strip (wave 18B). ok is false when a
+// decode fails — the value cannot be proven safe.
+func repeatedlyUnescape(s string, query bool) (string, bool) {
+	for i := 0; i < 4; i++ {
+		var decoded string
+		var err error
+		if query {
+			decoded, err = url.QueryUnescape(s)
+		} else {
+			decoded, err = url.PathUnescape(s)
+		}
+		if err != nil {
+			return "", false
+		}
+		if decoded == s {
+			return s, true
+		}
+		s = decoded
+	}
+	return s, true
 }
 
 // canonicalHost folds host spellings a server treats as

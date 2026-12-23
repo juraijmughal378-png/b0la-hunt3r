@@ -2,6 +2,8 @@ package clientreport
 
 import (
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -31,6 +33,40 @@ var classImpact = map[string]string{
 	"access_control":   "cross an access-control boundary the application was meant to enforce",
 }
 
+// classDisplay is the client-facing class name: plain
+// English first, the stable machine code in parentheses
+// so an engineer can still grep for it. Screen readers
+// otherwise read "object_read" as one underscore word,
+// and a non-technical reader should not need the code
+// table to follow the executive summary. Unknown
+// (hand-built) classes return as-is; callers escape.
+var classDisplayNames = map[string]string{
+	"object_read":      "Object read — BOLA (object_read)",
+	"object_write":     "Object write — BOLA (object_write)",
+	"object_delete":    "Object delete — BOLA (object_delete)",
+	"function_level":   "Function-level — BFLA (function_level)",
+	"state_transition": "State transition (state_transition)",
+	"cache_leak":       "Cache leak (cache_leak)",
+	"access_control":   "Access control (access_control)",
+}
+
+func classDisplay(class string) string {
+	if s, ok := classDisplayNames[class]; ok {
+		return s
+	}
+	return class
+}
+
+// matrixClassDisplay humanises a matrix row's class when
+// it is a known code; unknown operator text passes
+// through for the caller to escape, empty stays "-".
+func matrixClassDisplay(class string) string {
+	if knownClasses[class] {
+		return classDisplay(class)
+	}
+	return dash(class)
+}
+
 func impactFor(class string) string {
 	if s, ok := classImpact[class]; ok {
 		return s
@@ -38,8 +74,10 @@ func impactFor(class string) string {
 	return classImpact["access_control"]
 }
 
-// highestSeverity returns the gravest confirmed severity
-// present, or "" when there are no findings.
+// highestSeverity returns the gravest recognised
+// confirmed severity present, or "" when there are no
+// findings or none carries a recognised severity
+// (hand-built Report bypassing Build's contract check).
 func (r Report) highestSeverity() string {
 	for _, sev := range severityOrder {
 		if r.severityCounts()[sev] > 0 {
@@ -47,6 +85,95 @@ func (r Report) highestSeverity() string {
 		}
 	}
 	return ""
+}
+
+// severityLabel is the executive-summary severity text:
+// a recognised severity verbatim, anything else labelled
+// unrecognised rather than echoed. Echoing operator
+// severity text let a hand-built pack spoof a fix-first
+// entry ("severe; F99 fake (critical") and a blank
+// highest-severity line hid the finding's rank entirely
+// (wave 16B).
+func severityLabel(f Finding) string {
+	sev := canonicalSeverity(f.Pack.Finding.Severity)
+	if _, ok := severityRank[sev]; ok {
+		return sev
+	}
+	return "unrecognised severity"
+}
+
+func (r Report) unrecognisedSeverityCount() int {
+	n := 0
+	for _, f := range r.Findings {
+		if _, ok := severityRank[canonicalSeverity(f.Pack.Finding.Severity)]; !ok {
+			n++
+		}
+	}
+	return n
+}
+
+// priorityIndices orders findings for the decision
+// layer: recognised severity first (critical to info),
+// unrecognised last and flagged unranked in the highest
+// line, stable within a rank. Build already sorts this
+// way; a hand-built Report may not, and "fix first, in
+// this order" must not quietly mean list order (wave
+// 16B). F labels keep the Findings-section numbering.
+func (r Report) priorityIndices() []int {
+	idx := make([]int, len(r.Findings))
+	for i := range idx {
+		idx[i] = i
+	}
+	rank := func(i int) int {
+		if v, ok := severityRank[canonicalSeverity(r.Findings[i].Pack.Finding.Severity)]; ok {
+			return v
+		}
+		return len(severityOrder)
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return rank(idx[a]) < rank(idx[b]) })
+	return idx
+}
+
+// execLabelColonRe neutralises "label:" / "label="
+// inside an executive-summary title. The title is
+// scrubbed on its own first, but each renderer scrubs
+// the composed line again: a surviving "authorization:"
+// made the header redaction run to end of line and eat
+// every fix-first entry after it (wave 16B).
+var execLabelColonRe = regexp.MustCompile(`(?i)\b(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)\s*[:=]`)
+
+// execTitle renders a finding title for the fix-first
+// list: scrubbed on its own (so a header/secret in it
+// cannot redact past the title), whitespace folded,
+// list separators and quote delimiters neutralised so
+// the title cannot spoof another entry, truncated so
+// the decision layer stays a summary (the full title is
+// under Findings), and quoted so its boundaries are
+// unambiguous. A trailing full stop is attached inside
+// the quote so a title ending in a secret label word
+// ("... password") cannot make whole-line scrubbing
+// redact the severity that follows it.
+func execTitle(title string) string {
+	s := strings.Join(strings.Fields(scrub(title)), " ")
+	s = strings.ReplaceAll(s, ";", ",")
+	s = strings.NewReplacer("“", "'", "”", "'").Replace(s)
+	s = execLabelColonRe.ReplaceAllString(s, "$1 -")
+	if s == "" {
+		return "(untitled finding)"
+	}
+	const maxRunes = 120
+	if runes := []rune(s); len(runes) > maxRunes {
+		s = strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+	}
+	s = strings.TrimRight(s, " :=")
+	if s == "" {
+		return "(untitled finding)"
+	}
+	if !strings.HasSuffix(s, ".") && !strings.HasSuffix(s, "!") &&
+		!strings.HasSuffix(s, "?") && !strings.HasSuffix(s, "…") {
+		s += "."
+	}
+	return "“" + s + "”"
 }
 
 // executiveLines is the decision layer of the executive
@@ -60,23 +187,49 @@ func (r Report) executiveLines() []string {
 				"it means no supplied evidence met the confirmation bar, and surface " +
 				"that was not exercised was not tested (see Limitations).",
 		}
-		rep, cand, inc, _, _ := r.matrixCounts()
+		// Every open bucket is named (wave 16B): the
+		// previous first-match switch dropped candidate,
+		// inconclusive, other/unclassified and excluded
+		// triage whenever a reportable row existed, and
+		// ignored other/unclassified rows entirely.
+		rep, cand, inc, _, other := r.matrixCounts()
+		var actions []string
+		if rep > 0 {
+			actions = append(actions, fmt.Sprintf(
+				"supply evidence packs for the %d reportable matrix row(s) "+
+					"(or re-run them to a pack)", rep))
+		}
+		if cand > 0 {
+			actions = append(actions, fmt.Sprintf(
+				"resolve the %d candidate check(s) with a clean confirming run", cand))
+		}
+		if inc > 0 {
+			actions = append(actions, fmt.Sprintf(
+				"resolve the %d inconclusive check(s) with a clean confirming run", inc))
+		}
+		if other > 0 {
+			actions = append(actions, fmt.Sprintf(
+				"resolve the %d other/unclassified check(s) "+
+					"(indeterminate/error/unclassified verdicts) with a clean "+
+					"confirming run", other))
+		}
+		if len(r.Excluded) > 0 {
+			actions = append(actions, fmt.Sprintf(
+				"re-run the %d excluded non-confirmed pack(s) under clean "+
+					"controls (a single or dirty-control run is a candidate, "+
+					"not a closure)", len(r.Excluded)))
+		}
 		switch {
-		case rep > 0:
+		case len(actions) > 0:
+			lines = append(lines, "Recommended next step: "+
+				strings.Join(actions, "; ")+
+				", before treating this assessment as closed.")
+		case len(r.Matrix) > 0:
 			lines = append(lines, fmt.Sprintf(
-				"Recommended next step: supply evidence packs for the %d reportable "+
-					"matrix row(s) (or re-run them to a pack) before treating this "+
-					"assessment as closed.", rep))
-		case cand+inc > 0:
-			lines = append(lines, fmt.Sprintf(
-				"Recommended next step: resolve the %d candidate/inconclusive "+
-					"check(s) with a clean confirming run before treating this "+
-					"assessment as closed.", cand+inc))
-		case len(r.Excluded) > 0:
-			lines = append(lines,
-				"Recommended next step: re-run the excluded non-confirmed pack(s) "+
-					"under clean controls; a single or dirty-control run is a "+
-					"candidate, not a closure.")
+				"Recommended next step: no open triage in the %d supplied "+
+					"matrix check(s); widen coverage (more endpoints, methods, "+
+					"roles and object types) before drawing any assurance "+
+					"conclusion.", len(r.Matrix)))
 		default:
 			lines = append(lines,
 				"Recommended next step: widen coverage (more endpoints, methods, "+
@@ -86,15 +239,37 @@ func (r Report) executiveLines() []string {
 	}
 
 	highest := r.highestSeverity()
-	lines := []string{fmt.Sprintf(
-		"Highest confirmed severity: %s (%d of %d confirmed finding(s) at that level).",
-		highest, r.severityCounts()[highest], len(r.Findings))}
+	unranked := r.unrecognisedSeverityCount()
+	var highestLine string
+	if highest == "" {
+		highestLine = fmt.Sprintf(
+			"Highest confirmed severity: unrecognised (%d of %d confirmed "+
+				"finding(s) carry a severity outside "+
+				"critical|high|medium|low|info, so none can be ranked). "+
+				"Treat them as unranked, not low: assign a recognised "+
+				"severity before triage.",
+			unranked, len(r.Findings))
+	} else {
+		highestLine = fmt.Sprintf(
+			"Highest confirmed severity: %s (%d of %d confirmed finding(s) at that level).",
+			highest, r.severityCounts()[highest], len(r.Findings))
+		if unranked > 0 {
+			highestLine += fmt.Sprintf(
+				" %d finding(s) with unrecognised severity are unranked "+
+					"(outside critical|high|medium|low|info) and are listed "+
+					"after ranked findings in Fix first — assign a recognised "+
+					"severity before triage.", unranked)
+		}
+	}
+	lines := []string{highestLine}
 
+	priority := r.priorityIndices()
 	// What it means: unique proven capabilities, in
-	// finding (severity) order.
+	// priority (severity) order.
 	seen := map[string]bool{}
 	var caps []string
-	for _, f := range r.Findings {
+	for _, i := range priority {
+		f := r.Findings[i]
 		if !seen[classOf(f)] {
 			seen[classOf(f)] = true
 			caps = append(caps, impactFor(classOf(f)))
@@ -106,25 +281,85 @@ func (r Report) executiveLines() []string {
 			"user data was accessed or that the flaw has been exploited in production.",
 		strings.Join(caps, "; ")))
 
-	// Fix first: severity order is the priority order.
+	// Fix first: priority order, original F labels.
 	const maxListed = 5
 	var order []string
-	for i, f := range r.Findings {
-		if i == maxListed {
-			order = append(order, fmt.Sprintf("and %d more in Findings order",
-				len(r.Findings)-maxListed))
+	for n, i := range priority {
+		if n == maxListed {
+			order = append(order, fmt.Sprintf("and %d more in priority order (see Findings)",
+				len(priority)-maxListed))
 			break
 		}
+		f := r.Findings[i]
 		order = append(order, fmt.Sprintf("F%d %s (%s, %s)", i+1,
-			f.Pack.Finding.Title, canonicalSeverity(f.Pack.Finding.Severity), classOf(f)))
+			execTitle(f.Pack.Finding.Title), severityLabel(f),
+			classDisplay(classOf(f))))
 	}
 	lines = append(lines, "Fix first, in this order: "+strings.Join(order, "; ")+".")
+	lines = append(lines, r.stillOpenLine())
 	lines = append(lines,
 		"Recommended decision: fix the confirmed finding(s) above, then retest each "+
 			"one with its per-finding instructions (two identities, second clean run) "+
 			"before closure. Candidates and inconclusive checks are triage, not "+
 			"closure blockers and not confirmed issues.")
 	return lines
+}
+
+// stillOpenLine is the executive summary's "what was not
+// proven" line when findings exist. Without it a client
+// can read the confirmed count as the whole picture and
+// miss candidate/inconclusive checks, reportable matrix
+// rows with no pack, or excluded packs — and, when no
+// matrix was supplied at all, miss that coverage is only
+// the packs handed over. It never promotes any of those
+// to findings; it counts them as open triage.
+func (r Report) stillOpenLine() string {
+	rep, cand, inc, _, other := r.matrixCounts()
+	var open []string
+	if gap := rep - len(r.Findings); gap > 0 {
+		open = append(open, fmt.Sprintf(
+			"%d reportable matrix row(s) with no evidence pack supplied (unproven "+
+				"until their packs are supplied)", gap))
+	}
+	if cand > 0 {
+		open = append(open, fmt.Sprintf("%d candidate check(s)", cand))
+	}
+	if inc > 0 {
+		open = append(open, fmt.Sprintf("%d inconclusive check(s)", inc))
+	}
+	if other > 0 {
+		open = append(open, fmt.Sprintf("%d other/unclassified check(s)", other))
+	}
+	if len(r.Excluded) > 0 {
+		open = append(open, fmt.Sprintf(
+			"%d non-confirmed pack(s) excluded from findings", len(r.Excluded)))
+	}
+	// Counts alone cannot prove a reportable row maps to
+	// a supplied pack: correspondence is not recorded, so
+	// rep <= findings must not read as "every reportable
+	// row has its pack" (wave 16B).
+	correspondence := ""
+	if rep > 0 && rep <= len(r.Findings) {
+		correspondence = " Row-to-pack correspondence is not recorded, so " +
+			"the counts alone do not prove each reportable row maps to a " +
+			"supplied pack."
+	}
+	if len(open) > 0 {
+		return "Still open (not findings): " + strings.Join(open, "; ") +
+			". These need a clean confirming run (and a pack) before they can be " +
+			"reported as issues, and they are not closed by fixing the confirmed " +
+			"finding(s) above." + correspondence
+	}
+	if len(r.Matrix) == 0 {
+		return "Coverage note: no authorization matrix was supplied, so this summary " +
+			"covers only the evidence pack(s) handed over. Endpoints, methods, roles " +
+			"or object types not exercised were not tested; absence of more findings " +
+			"here is not evidence they are safe."
+	}
+	return fmt.Sprintf(
+		"Still open (not findings): none in the %d supplied matrix check(s) by count.%s "+
+			"That covers only the checks run — surface not exercised was not tested.",
+		len(r.Matrix), correspondence)
 }
 
 // fixRecommendations is the standard fix pattern for a

@@ -142,7 +142,13 @@ func canonicalClass(class string) (canonical string, known bool) {
 // labelled a plain object read, and vice versa. A
 // function check with no recorded class is labelled
 // function_level, the only class that kind produces.
+// Only a CONFIRMED verdict earns a class label at all
+// (wave8A): a recorded or kind-implied class beside
+// INCONCLUSIVE / NOT_CONFIRMED reads like a finding.
 func classLabel(row Row) string {
+	if !verdictIs(row.Verdict, "CONFIRMED") {
+		return "-"
+	}
 	canonical, known := canonicalClass(row.Class)
 	kind := strings.ToLower(strings.TrimSpace(row.Kind))
 	kindKnown := kind == "read" || kind == "write" || kind == "function" || kind == "markerless-delete"

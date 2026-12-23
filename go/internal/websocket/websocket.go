@@ -26,7 +26,13 @@
 //   - plaintext_ws: ws:// to a non-loopback host.
 //   - token_in_url: a credential-shaped query parameter
 //     name (token, access_token, auth, jwt, session,
-//     api_key, …) was present. Names only, never values.
+//     api_key, reset_token, JSESSIONID, …), a credential
+//     in the fragment, or a credential value segment
+//     (/ws/token/<value>) was present. Names only, never
+//     values. A segment after a topic-collection segment
+//     (/ws/room/<name>, /ws/users/<name>) is an object
+//     reference and folds to {id} in the template, so one
+//     endpoint is not split per room or user.
 //   - cross_identity_served: the same endpoint was served
 //     (101 or 200) to two or more identities — a signal to
 //     check per-identity authorisation on channels and
@@ -102,7 +108,7 @@ var (
 // /hubs/<name>).
 var socketSegments = map[string]bool{
 	"ws": true, "websocket": true, "websockets": true,
-	"socket.io": true, "sockjs": true,
+	"socket": true, "socket.io": true, "sockjs": true,
 	"cable": true, "hub": true, "hubs": true,
 }
 
@@ -137,7 +143,32 @@ var sensitiveParams = map[string]bool{
 	"xauthtoken": true, "jwttoken": true, "secretkey": true,
 	"privatetoken": true, "personalaccesstoken": true,
 	"apitoken": true, "sessionkey": true, "csrftoken": true,
-	"pwd": true,
+	"pwd": true, "passphrase": true, "privatekey": true,
+	"accesskey": true, "authcode": true, "key": true,
+	"jsessionid": true, "phpsessid": true, "connectsid": true,
+	"otp": true, "totp": true,
+}
+
+// isSensitiveParam reports whether a normalised parameter
+// name carries credential material: the curated list, or
+// a compound name ending in token/secret/password
+// (reset_token, remember_token, app_secret,
+// user_password) — the exact list alone missed every
+// compound a client invented after it was written.
+// Pagination cursors (page_token, next_token, …) are not
+// credentials and stay quiet.
+func isSensitiveParam(normalised string) bool {
+	if sensitiveParams[normalised] {
+		return true
+	}
+	switch normalised {
+	case "pagetoken", "nexttoken", "prevtoken",
+		"previoustoken", "continuationtoken":
+		return false
+	}
+	return (strings.HasSuffix(normalised, "token") && len(normalised) > len("token")) ||
+		(strings.HasSuffix(normalised, "secret") && len(normalised) > len("secret")) ||
+		(strings.HasSuffix(normalised, "password") && len(normalised) > len("password"))
 }
 
 func normaliseParam(name string) string {
@@ -196,6 +227,10 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s: served (101/200) to multiple identities (%s) — signal only: shared/public channels look identical and headers are not judged by this module, so check per-identity authorisation on channel joins and messages live; fix if confirmed: authorise every subscribe/join and message against the identity, not only the handshake",
 			e.Endpoint, strings.Join(e.ServedTo, ", "))
 	case VerdictServed:
+		if len(e.ServedTo) == 0 {
+			return fmt.Sprintf("%s: served (101/200) with no identity recorded — inventoried for coverage; an unlabelled serve cannot be told from an anonymous one in the recording",
+				e.Endpoint)
+		}
 		return fmt.Sprintf("%s: served (101/200) to a single identity (%s) — inventoried for coverage; no cross-identity serve observed",
 			e.Endpoint, strings.Join(e.ServedTo, ", "))
 	case VerdictRefused:
@@ -228,6 +263,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		statuses    map[int]bool
 		tokenParams map[string]bool
 		plaintext   bool
+		served      bool // any 101/200, labelled identity or not
 	}
 	groups := map[string]*entryAgg{}
 	for _, ex := range exchanges {
@@ -253,8 +289,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
-		if (ex.Status == 101 || ex.Status == 200) && label != "" {
-			agg.servedTo[label] = true
+		if ex.Status == 101 || ex.Status == 200 {
+			// A serve with no identity recorded is still
+			// a serve, not inconclusive: an unlabelled
+			// 101 is exactly the anonymous-serve shape.
+			agg.served = true
+			if label != "" {
+				agg.servedTo[label] = true
+			}
 		}
 		if strings.EqualFold(parsed.Scheme, "ws") && !isLoopbackHost(parsed.Hostname()) {
 			agg.plaintext = true
@@ -279,10 +321,46 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				return r == ';' || r == '&'
 			}) {
 				name, value, _ := strings.Cut(pair, "=")
-				if sensitiveParams[normaliseParam(name)] &&
+				if isSensitiveParam(normaliseParam(name)) &&
 					strings.TrimSpace(value) != "" {
 					agg.tokenParams[normaliseParam(name)] = true
 				}
+			}
+		}
+		// A credential as a path segment (/ws/token/<value>,
+		// /ws/session/<value>) rides in the URL exactly like
+		// ?token=; the template redacts the value segment,
+		// so record the credential segment's name here.
+		pathSegs := strings.Split(parsed.Path, "/")
+		for i := 0; i+1 < len(pathSegs); i++ {
+			if credentialValueSegment(pathSegs[i], pathSegs[i+1]) {
+				agg.tokenParams[normaliseParam(pathSegs[i])] = true
+			}
+		}
+		// A credential in the fragment (#access_token=…,
+		// the OAuth implicit-flow shape) never reaches the
+		// server, but the recorded URL still carries it into
+		// logs and history; judge the names, never values.
+		fragment := parsed.Fragment
+		if i := strings.Index(fragment, "?"); i >= 0 {
+			fragment = fragment[i+1:]
+		}
+		for _, pair := range strings.FieldsFunc(fragment, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, found := strings.Cut(pair, "=")
+			if !found {
+				continue
+			}
+			if unescaped, err := url.QueryUnescape(name); err == nil {
+				name = unescaped
+			}
+			if unescaped, err := url.QueryUnescape(value); err == nil {
+				value = unescaped
+			}
+			if isSensitiveParam(normaliseParam(name)) &&
+				strings.TrimSpace(value) != "" {
+				agg.tokenParams[normaliseParam(name)] = true
 			}
 		}
 		query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
@@ -290,7 +368,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// one pair is malformed; keep them.
 		if values, _ := url.ParseQuery(query); values != nil {
 			for name, list := range values {
-				if !sensitiveParams[normaliseParam(name)] {
+				if !isSensitiveParam(normaliseParam(name)) {
 					continue
 				}
 				for _, value := range list {
@@ -315,7 +393,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entry.Verdict = VerdictTokenInURL
 		case len(entry.ServedTo) >= 2:
 			entry.Verdict = VerdictCrossIdentityServed
-		case len(entry.ServedTo) == 1:
+		case agg.served:
 			entry.Verdict = VerdictServed
 		case onlyRefused(entry.Statuses):
 			entry.Verdict = VerdictRefused
@@ -448,6 +526,7 @@ func pathSuggestsSocket(path string) bool {
 // of one endpoint group together.
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
+	prev := ""
 	flatPath := strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(parsed.Path)
 	for _, seg := range strings.Split(flatPath, "/") {
 		if seg == "" || seg == "." {
@@ -457,6 +536,7 @@ func endpointTemplate(parsed *url.URL) string {
 			if len(segments) > 0 {
 				segments = segments[:len(segments)-1]
 			}
+			prev = ""
 			continue
 		}
 		if i := strings.Index(seg, ";"); i >= 0 {
@@ -466,14 +546,28 @@ func endpointTemplate(parsed *url.URL) string {
 			continue
 		}
 		seg = foldLookalikes(strings.ToLower(seg))
-		if len([]rune(seg)) > 128 {
+		switch {
+		case len([]rune(seg)) > 128:
 			segments = append(segments, "{redacted}")
-		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
-			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
+		case credentialValueSegment(prev, seg):
+			// /ws/token/<value>: the value is a credential,
+			// never route structure, however plain it looks.
+			segments = append(segments, "{redacted}")
+		case topicObjectSegment(prev, seg):
+			// /ws/room/<name>, /ws/users/<name>: a
+			// subscription topic / object reference. The
+			// name itself is object data (a private room
+			// or user slug), and keeping it splits one
+			// endpoint per object, hiding the
+			// cross-identity serve.
 			segments = append(segments, "{id}")
-		} else {
+		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+			objectIDRe.MatchString(seg) || shortIDSegment(seg):
+			segments = append(segments, "{id}")
+		default:
 			segments = append(segments, models.FoldPathSegment(seg))
 		}
+		prev = seg
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme == "https" {
@@ -482,6 +576,69 @@ func endpointTemplate(parsed *url.URL) string {
 		scheme = "ws"
 	}
 	return scheme + "://" + normaliseHost(scheme, parsed.Host) + "/" + strings.Join(segments, "/")
+}
+
+// routeWords are segment spellings that are route
+// structure after a credential or collection segment
+// (/auth/login, /rooms/list, /users/me), never an object
+// reference or credential value.
+var routeWords = map[string]bool{
+	"login": true, "logout": true, "callback": true,
+	"refresh": true, "verify": true, "register": true,
+	"signup": true, "signin": true, "connect": true,
+	"disconnect": true, "handshake": true, "check": true,
+	"validate": true, "renew": true, "exchange": true,
+	"info": true, "status": true, "health": true,
+	"ping": true, "list": true, "search": true,
+	"new": true, "create": true, "join": true,
+	"leave": true, "subscribe": true, "unsubscribe": true,
+	"me": true, "self": true, "current": true,
+}
+
+// credentialValueSegment reports whether seg is a
+// credential value riding after a credential-named
+// segment (/ws/token/<value>). A short or route-word
+// segment is structure, not a value.
+func credentialValueSegment(prev, seg string) bool {
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = seg[:i]
+	}
+	seg = foldLookalikes(strings.ToLower(seg))
+	if len([]rune(seg)) < 6 || routeWords[seg] {
+		return false
+	}
+	return isSensitiveParam(normaliseParam(prev))
+}
+
+// topicCollections are collection segments whose next
+// segment names the subscribed object: a room, channel,
+// topic, user, tenant, conversation and the like.
+var topicCollections = map[string]bool{
+	"room": true, "rooms": true, "channel": true,
+	"channels": true, "topic": true, "topics": true,
+	"user": true, "users": true, "account": true,
+	"accounts": true, "tenant": true, "tenants": true,
+	"conversation": true, "conversations": true,
+	"chat": true, "chats": true, "group": true,
+	"groups": true, "team": true, "teams": true,
+	"workspace": true, "workspaces": true,
+	"subscription": true, "subscriptions": true,
+	"stream": true, "streams": true, "board": true,
+	"boards": true, "project": true, "projects": true,
+	"document": true, "documents": true,
+	"customer": true, "customers": true,
+	"member": true, "members": true,
+	"profile": true, "profiles": true,
+	"order": true, "orders": true, "file": true,
+	"files": true, "device": true, "devices": true,
+	"organization": true, "organizations": true,
+	"org": true, "orgs": true,
+}
+
+// topicObjectSegment reports whether seg is the object
+// reference after a topic-collection segment.
+func topicObjectSegment(prev, seg string) bool {
+	return topicCollections[prev] && !routeWords[seg]
 }
 
 // normaliseHost lowercases the host and drops the
@@ -785,7 +942,7 @@ func scrubDetailText(s string) string {
 		// provider prefix to catch; redact by name.
 		fields[i] = sensitiveValueRe.ReplaceAllStringFunc(field, func(pair string) string {
 			name, _, _ := strings.Cut(pair, "=")
-			if sensitiveParams[normaliseParam(name)] {
+			if isSensitiveParam(normaliseParam(name)) {
 				return name + "={redacted}"
 			}
 			return pair

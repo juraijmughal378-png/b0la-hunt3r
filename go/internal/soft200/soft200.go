@@ -20,9 +20,10 @@
 // The discipline is the project's usual one. A bypass is
 // declared only on deterministic proof: the owner's canary
 // marker in the cross-identity body (whatever the status;
-// the marker must be at least MinCanaryLength characters —
-// a shorter marker substring-matches generic bodies and is
-// reported inconclusive, never as proof), or a
+// the marker must be at least MinCanaryLength characters
+// and not low-entropy — a shorter marker, a plain word, an
+// all-digit or near-repeated marker matches generic bodies
+// and is reported inconclusive, never as proof), or a
 // cross-identity body identical to the owner's after
 // masking only per-request values that legitimately rotate
 // between fetches (request/trace IDs, response timestamps,
@@ -67,6 +68,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -104,8 +106,10 @@ const (
 	RuleBodyTooLarge    = "body_too_large"
 	RuleAmbiguous4xx    = "ambiguous_4xx"
 	// RuleWeakCanary: the supplied canary matched but is
-	// shorter than MinCanaryLength, so the match is not
-	// proof (review 2026-12-22 R1).
+	// shorter than MinCanaryLength, low-entropy, or only
+	// glued inside a longer token, so the match is not
+	// proof (review 2026-12-22 R1; adversarial review
+	// 2026-12-23).
 	RuleWeakCanary = "weak_canary_marker"
 	// RuleRefusalWithData: a 401/403/404 whose body carries
 	// data-shaped content; a partial leak under a refusal
@@ -189,13 +193,36 @@ func JudgeEnforcement(in Input) Result {
 	// had its chance to decide independently; it is never
 	// silently ignored into an enforced verdict, because
 	// the body may in fact carry the planted marker.
-	weakCanaryMatched := false
-	if canary := strings.TrimSpace(in.Canary); canary != "" && containsCanary(in.Cross.Body, canary) {
-		if utf8.RuneCountInString(canary) >= MinCanaryLength {
+	weakCanaryReason := ""
+	if canary := strings.TrimSpace(in.Canary); canary != "" {
+		proofMatch := containsCanary(in.Cross.Body, canary)
+		anyMatch := proofMatch || containsCanarySubstring(in.Cross.Body, canary)
+		switch {
+		case proofMatch &&
+			utf8.RuneCountInString(canary) >= MinCanaryLength &&
+			!weakCanaryEntropy(canary):
 			return Result{Bypassed, RuleCanaryMarker,
 				"cross-identity body contains the owner's canary marker", false}
+		case anyMatch &&
+			utf8.RuneCountInString(canary) < MinCanaryLength:
+			weakCanaryReason = "cross-identity body contains the supplied canary, but the canary is shorter than " +
+				strconv.Itoa(MinCanaryLength) + " characters and a marker that short matches generic bodies, so the match is not proof; plant a unique marker of at least " +
+				strconv.Itoa(MinCanaryLength) + " characters (longer and high-entropy preferred) and re-probe"
+		case anyMatch && weakCanaryEntropy(canary):
+			// Adversarial review 2026-12-23: length alone
+			// is not entropy. "password", "username",
+			// "aaaaaaaa" and "12345678" are all at least
+			// MinCanaryLength long and all match generic
+			// bodies (a field name in an error, an ID, a
+			// repeated-character placeholder), so a match
+			// manufactured a bypass from boilerplate.
+			weakCanaryReason = "cross-identity body contains the supplied canary, but the canary is low-entropy (a plain word, all digits, or near-repeated characters) and matches generic bodies, so the match is not proof; plant a unique high-entropy marker mixing letters, digits and separators and re-probe"
+		case anyMatch:
+			// Wave 3B: a pure-alphanumeric marker found only
+			// glued inside a longer token (a hash/ID that
+			// happens to contain it) is not proof either.
+			weakCanaryReason = "cross-identity body contains the supplied canary only as a substring of a longer token, which a hash or ID can contain by coincidence, so the match is not proof; plant a marker with separators or higher entropy and re-probe"
 		}
-		weakCanaryMatched = true
 	}
 
 	// 2. Baseline: without a known-good owner response
@@ -216,11 +243,8 @@ func JudgeEnforcement(in Input) Result {
 			"cross-identity body is identical to the owner's after masking rotating fields", false}
 	}
 
-	if weakCanaryMatched {
-		return Result{Inconclusive, RuleWeakCanary,
-			"cross-identity body contains the supplied canary, but the canary is shorter than " +
-				strconv.Itoa(MinCanaryLength) + " characters and a marker that short matches generic bodies, so the match is not proof; plant a unique marker of at least " +
-				strconv.Itoa(MinCanaryLength) + " characters (longer and high-entropy preferred) and re-probe", false}
+	if weakCanaryReason != "" {
+		return Result{Inconclusive, RuleWeakCanary, weakCanaryReason, false}
 	}
 
 	status := in.Cross.Status
@@ -382,6 +406,18 @@ func shapeOf(body string) bodyShape {
 		}
 		return shapeData
 	}
+	// Duplicate object keys make the body ambiguous across
+	// readers (wave 12C): last-wins parsing reads
+	// {"error":"forbidden","data":{...private...},"data":null}
+	// as a clean refusal while a first-wins reader sees the
+	// private payload. An ambiguous body is never a clean
+	// error/empty/no-data shape; it is data-shaped, so the
+	// verdict fails safe to inconclusive. (Identical-body
+	// proof already rejected duplicate keys in wave 3B.)
+	if (trimmed[0] == '{' || trimmed[0] == '[') &&
+		hasDuplicateJSONKeys(trimmed) {
+		return shapeData
+	}
 	return shapeOfValue(v, 0)
 }
 
@@ -437,19 +473,43 @@ func shapeOfValue(v any, depth int) bodyShape {
 // however error-flavoured one field looks. Keys are compared
 // folded (see foldKey), so separators/case do not matter.
 var metaKeys = map[string]bool{
-	"error": true, "errors": true, "err": true,
+	"error": true, "errors": true, "err": true, "fault": true,
 	"message": true, "msg": true, "detail": true, "details": true,
-	"title": true, "type": true, "code": true, "status": true,
-	"statuscode": true, "success": true, "ok": true,
+	"title": true, "type": true, "typename": true, "code": true,
+	"status": true, "statuscode": true, "success": true, "ok": true,
 	"data": true, "result": true, "results": true, "items": true,
-	"records": true, "payload": true, "total": true, "count": true,
+	"records": true, "payload": true, "content": true, "value": true,
+	"entries": true, "rows": true, "list": true, "response": true,
+	"embedded": true,
+	"total":    true, "count": true,
 	"timestamp": true, "path": true, "traceid": true,
 	"requestid": true, "correlationid": true, "instance": true,
 	"errorscode": true, "errorcode": true,
+	// Pagination / structured bookkeeping (wave 12C): Spring
+	// Page, OData and JSON:API/HAL-style envelopes. The
+	// structured values are content-checked in
+	// metaContentPresent, so private content cannot hide
+	// under meta/pagination/pageable/sort/links/extensions.
+	"page": true, "perpage": true, "pagesize": true,
+	"totalpages": true, "totalelements": true,
+	"numberofelements": true, "number": true, "size": true,
+	"offset": true, "limit": true, "hasnext": true,
+	"hasprevious": true, "first": true, "last": true,
+	"empty": true, "meta": true, "pagination": true,
+	"pageable": true, "sort": true, "links": true,
+	"extensions": true, "@odatacontext": true,
 }
 
-// wrapperKeys hold the payload in envelope-style APIs.
-var wrapperKeys = []string{"data", "result", "payload", "items", "results", "records"}
+// wrapperKeys hold the payload in envelope-style APIs:
+// data/result/payload (generic), items/results/records/
+// entries/rows/list (collections), content (Spring Page),
+// value (OData), response (wrapped RPC-style replies),
+// embedded (HAL _embedded).
+var wrapperKeys = []string{
+	"data", "result", "payload", "items", "results", "records",
+	"content", "value", "entries", "rows", "list", "response",
+	"embedded",
+}
 
 func shapeOfObject(obj map[string]any, depth int) bodyShape {
 	if len(obj) == 0 {
@@ -472,13 +532,44 @@ func shapeOfObject(obj map[string]any, depth int) bodyShape {
 	sort.Strings(keys)
 	folded := make(map[string]any, len(obj))
 	childShape := make(map[string]bodyShape, len(obj))
+	// Folded-key collisions (wave 12C): {"data":null,
+	// "DATA":{...private...}} sorts DATA first, so the null
+	// wins the folded map and the private payload vanishes
+	// from every later check — a clean no-data verdict over
+	// a body carrying data. Whether a colliding value
+	// carries data is decided during this single walk,
+	// reusing the cached child shape for object values:
+	// re-walking colliding subtrees after the loop is
+	// exponential when every nesting level collides (the
+	// same blow-up the childShape cache exists to prevent;
+	// found by fuzzing this wave). The sorted winner still
+	// decides when no colliding value carries data, so the
+	// verdict stays deterministic.
+	foldCount := make(map[string]int, len(obj))
+	collisionData := false
 	// All-nullish object ({"user":null,"posts":[]}, the
 	// GraphQL data payload of a refused field) is empty
 	// whatever its keys. false/0 are values, not nullish.
+	// A lone __typename beside nullish fields is GraphQL
+	// bookkeeping, not data (wave 12C).
 	allNullish := true
 	for _, k := range keys {
 		v := obj[k]
 		fk := foldKey(k)
+		collides := foldCount[fk] > 0
+		if collides && !collisionData {
+			// The value about to be overwritten: judge it
+			// from the cached child shape (objects), a
+			// cheap string check, or one array walk —
+			// array subtrees are not walked elsewhere in
+			// this loop, so the walk stays linear.
+			if s, ok := childShape[fk]; ok {
+				collisionData = s == shapeData || s == shapePartial
+			} else {
+				collisionData = collisionCarriesData(folded[fk], depth)
+			}
+		}
+		foldCount[fk]++
 		folded[fk] = v
 		// A later key folding to the same name replaces the
 		// value, so any cached shape for the earlier value
@@ -487,7 +578,7 @@ func shapeOfObject(obj map[string]any, depth int) bodyShape {
 		switch t := v.(type) {
 		case nil:
 		case string:
-			if strings.TrimSpace(t) != "" {
+			if fk != "typename" && strings.TrimSpace(t) != "" {
 				allNullish = false
 			}
 		case []any:
@@ -500,12 +591,30 @@ func shapeOfObject(obj map[string]any, depth int) bodyShape {
 			if s != shapeEmpty {
 				allNullish = false
 			}
+			if collides && (s == shapeData || s == shapePartial) {
+				collisionData = true
+			}
 		default:
 			allNullish = false
+		}
+		if collides && !collisionData {
+			if _, isMap := v.(map[string]any); !isMap {
+				collisionData = collisionCarriesData(v, depth)
+			}
 		}
 	}
 	if allNullish {
 		return shapeEmpty
+	}
+	// A colliding folded key whose losing value carries
+	// data (wave 12C) defeats any clean refusal/empty
+	// reading of the winner: partial beside an error
+	// indicator, data otherwise — never enforced.
+	if collisionData {
+		if hasErrorIndicator(folded) {
+			return shapePartial
+		}
+		return shapeData
 	}
 	// shapeOfFolded returns the shape of a folded key's
 	// value, reusing the cached walk for nested objects.
@@ -545,6 +654,18 @@ func shapeOfObject(obj map[string]any, depth int) bodyShape {
 		if !present {
 			continue
 		}
+		// A bool or boilerplate-string payload
+		// ({"success":true,"data":true}, {"result":"ok"})
+		// is an outcome spelling, not object data (wave
+		// 12C); a substantive string or a number payload
+		// stays data.
+		if _, isBool := payload.(bool); isBool {
+			continue
+		}
+		if s, isStr := payload.(string); isStr &&
+			genericEnvelopeText(strings.TrimSpace(s)) {
+			continue
+		}
 		switch shapeOfFolded(wk, payload) {
 		case shapeData, shapePartial:
 			// Payload carries data. An error indicator
@@ -558,6 +679,31 @@ func shapeOfObject(obj map[string]any, depth int) bodyShape {
 			return shapeError
 		}
 		// Empty payload: fall through to indicator checks.
+	}
+
+	// Apigee-style fault envelope (wave 12C):
+	// {"fault":{"faultstring":"Access denied","detail":{...}}}
+	// is an error envelope, unless the faultstring carries
+	// substantive extra content beyond the refusal.
+	if fault, present := folded["fault"]; present {
+		if fo, isObj := fault.(map[string]any); isObj {
+			for k, v := range fo {
+				if foldKey(k) != "faultstring" {
+					continue
+				}
+				if s, isStr := v.(string); isStr &&
+					strings.TrimSpace(s) != "" {
+					if utf8.RuneCountInString(strings.TrimSpace(s)) >= 32 &&
+						nonGenericWordCount(s) >= 3 {
+						return shapePartial
+					}
+					if metaContentPresent(folded) {
+						return shapePartial
+					}
+					return shapeError
+				}
+			}
+		}
 	}
 
 	// All-meta keys do not guarantee no content (review
@@ -601,6 +747,27 @@ func shapeOfObject(obj map[string]any, depth int) bodyShape {
 	return shapeNoData
 }
 
+// collisionCarriesData reports whether one value of a
+// folded-key collision carries data the folded winner may
+// hide (wave 12C): a substantive non-boilerplate string, or
+// a data/partial-shaped structure. Bool/number/null/empty
+// spellings ({"success":false,"Success":true}) carry
+// nothing and keep the deterministic winner.
+func collisionCarriesData(v any, depth int) bool {
+	switch t := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(t)
+		return utf8.RuneCountInString(trimmed) >= 4 &&
+			!genericEnvelopeText(trimmed) &&
+			!plainTextRefusal(trimmed)
+	case map[string]any, []any:
+		s := shapeOfValue(v, depth+1)
+		return s == shapeData || s == shapePartial
+	default:
+		return false
+	}
+}
+
 func onlyMetaKeys(folded map[string]any) bool {
 	for k := range folded {
 		if !metaKeys[k] {
@@ -634,19 +801,48 @@ func strongErrorIndicator(folded map[string]any) bool {
 	for _, k := range []string{"error", "errors", "err"} {
 		if v, present := folded[k]; present && nonEmptyValue(v) {
 			// {"error": false} / {"error": 0} are success
-			// spellings in some APIs, not errors.
+			// spellings in some APIs, not errors; so are
+			// the string spellings "false"/"0"/"none"
+			// (wave 12C).
 			if b, isBool := v.(bool); isBool && !b {
 				continue
 			}
 			if n, isNum := v.(json.Number); isNum && (n.String() == "0" || n.String() == "0.0") {
 				continue
 			}
+			if s, isStr := v.(string); isStr {
+				switch foldKey(s) {
+				case "false", "0", "none", "null":
+					continue
+				}
+			}
 			return true
 		}
 	}
 	for _, k := range []string{"success", "ok"} {
-		if b, isBool := folded[k].(bool); isBool && !b {
-			return true
+		// false, 0 and "false"/"0" are all failure
+		// spellings (wave 12C: {"success":"false",...}
+		// and {"ok":0,...} beside a data payload are
+		// partial, not clean data).
+		switch v := folded[k].(type) {
+		case bool:
+			if !v {
+				return true
+			}
+		case json.Number:
+			if f, err := v.Float64(); err == nil && f == 0 {
+				return true
+			}
+		case string:
+			// Adversarial review 2026-12-23: "failed"/
+			// "error" spellings beside a data payload
+			// read as clean data instead of partial.
+			switch foldKey(v) {
+			case "false", "0", "no", "failed", "failure",
+				"error", "denied", "forbidden",
+				"unauthorized", "unauthorised", "notfound":
+				return true
+			}
 		}
 	}
 	for _, k := range []string{"code", "statuscode", "errorcode", "errorscode"} {
@@ -698,6 +894,18 @@ var genericEnvelopeWords = map[string]bool{
 	"this": true, "that": true, "with": true, "from": true,
 	"belong": true, "belongs": true, "another": true,
 	"insufficient": true, "permitted": true, "only": true,
+	// Error-envelope boilerplate (adversarial review
+	// 2026-12-23): words from clean refusal/validation
+	// messages ("the requested document could not be
+	// found", "cannot query field", "enter a valid ...")
+	// so error-field prose checks below do not turn clean
+	// refusals into partial data.
+	"be": true, "cannot": true, "could": true,
+	"requested": true, "query": true, "field": true,
+	"fields": true, "validation": true, "submitted": true,
+	"credentials": true, "provided": true,
+	"privileges": true, "enter": true, "valid": true,
+	"action": true, "were": true,
 }
 
 // envelopeWords tokenises s into lower-case alphanumeric
@@ -765,24 +973,76 @@ func metaContentPresent(folded map[string]any) bool {
 			if len(t) > 0 {
 				return true
 			}
+		case json.Number:
+			// A numeric message/detail/title is not
+			// envelope boilerplate (adversarial review
+			// 2026-12-23: {"message":12345678} read as a
+			// no-data envelope); it may be a leaked
+			// numeric value. Zero is an outcome spelling.
+			if f, err := t.Float64(); err == nil && f != 0 {
+				return true
+			}
+		}
+	}
+	// Private prose hiding in the error value itself
+	// (adversarial review 2026-12-23): message/detail/title
+	// were content-checked but error/errors/err were not, so
+	// {"error":"alice secret diary reminder for friday"},
+	// the same under errors:[...] / errors:{...}, and a
+	// nested {"error":{"message":"<private>"}} all read as
+	// clean enforced refusals unless the text happened to
+	// match an owner string exactly.
+	if errorFieldContent(folded) {
+		return true
+	}
+	// Prose in bookkeeping fields that never legitimately
+	// carry prose (same review): a type/typename/timestamp/
+	// trace-or-request-id/path/instance value with spaces
+	// and substantive words is content, not bookkeeping.
+	// URIs, ISO timestamps and UUIDs have no such prose and
+	// stay clean; a slug path without spaces is an echo of
+	// the requested resource and also stays clean.
+	for _, k := range []string{
+		"type", "typename", "timestamp", "traceid",
+		"requestid", "correlationid", "path", "instance",
+	} {
+		if s, isStr := folded[k].(string); isStr &&
+			strings.Contains(strings.TrimSpace(s), " ") &&
+			utf8.RuneCountInString(strings.TrimSpace(s)) >= 16 &&
+			alphaNonGenericWordCount(s) >= 3 {
+			return true
 		}
 	}
 	if s, isStr := folded["status"].(string); isStr {
-		switch foldKey(s) {
-		case "", "ok", "success", "successful", "true", "false",
-			"error", "failed", "failure", "denied", "forbidden",
-			"unauthorized", "unauthorised", "notfound":
-		default:
-			if !errorWord(s) {
-				return true // resource state, e.g. "active"
+		// String-typed numeric status (wave 12C):
+		// "200" is a success envelope, "403" an error
+		// code — neither is resource-state content.
+		if f, ok := numericString(s); ok {
+			if f != 0 && (f < 200 || f >= 300) && f < 400 {
+				return true
+			}
+		} else {
+			switch foldKey(s) {
+			case "", "ok", "success", "successful", "true", "false",
+				"error", "failed", "failure", "denied", "forbidden",
+				"unauthorized", "unauthorised", "notfound":
+			default:
+				if !errorWord(s) {
+					return true // resource state, e.g. "active"
+				}
 			}
 		}
 	}
 	for _, k := range []string{"code", "statuscode"} {
 		if s, isStr := folded[k].(string); isStr {
+			if f, ok := numericString(s); ok {
+				if f != 0 && (f < 200 || f >= 300) && f < 400 {
+					return true
+				}
+				continue
+			}
 			switch foldKey(s) {
-			case "", "ok", "success", "successful", "0", "200",
-				"201", "202", "204":
+			case "", "ok", "success", "successful":
 			default:
 				if !errorWord(s) {
 					return true // e.g. "PENDING"
@@ -790,9 +1050,201 @@ func metaContentPresent(folded map[string]any) bool {
 			}
 		}
 	}
-	for _, k := range []string{"count", "total"} {
-		if n, isNum := folded[k].(json.Number); isNum {
-			if f, err := n.Float64(); err == nil && f > 0 {
+	// A positive count/total beside an empty payload
+	// asserts records exist; string-typed counts count
+	// too (wave 12C: {"items":[],"total":"5"}).
+	for _, k := range []string{
+		"count", "total", "totalelements", "totalpages",
+		"numberofelements",
+	} {
+		switch v := folded[k].(type) {
+		case json.Number:
+			if f, err := v.Float64(); err == nil && f > 0 {
+				return true
+			}
+		case string:
+			if f, ok := numericString(v); ok && f > 0 {
+				return true
+			}
+		}
+	}
+	// Pagination scalars are bookkeeping only as
+	// numbers/bools/numeric strings (wave 12C): a
+	// substantive string under first/last/page/size is a
+	// resource field ({"first":"Alice","last":"Smith"}
+	// is a person, not a page envelope).
+	for _, k := range []string{
+		"page", "perpage", "pagesize", "number", "size",
+		"offset", "limit", "hasnext", "hasprevious",
+		"first", "last", "empty",
+	} {
+		switch v := folded[k].(type) {
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if _, ok := numericString(trimmed); ok {
+				continue
+			}
+			switch foldKey(trimmed) {
+			case "", "true", "false", "yes", "no":
+				continue
+			}
+			if utf8.RuneCountInString(trimmed) >= 4 &&
+				!genericEnvelopeText(trimmed) {
+				return true
+			}
+		case map[string]any:
+			if len(v) > 0 {
+				return true
+			}
+		case []any:
+			if len(v) > 0 {
+				return true
+			}
+		}
+	}
+	// Structured bookkeeping (meta/pagination/pageable/
+	// sort/links/extensions) must not hide private
+	// content (wave 12C): a substantive prose string or a
+	// positive nested total inside it is content. IDs,
+	// URLs and code words are not.
+	for _, k := range []string{
+		"meta", "pagination", "pageable", "sort", "links",
+		"extensions",
+	} {
+		if v, present := folded[k]; present &&
+			structuredMetaContent(v, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// errorFieldContent reports substantive private-looking
+// prose inside an error/errors/err/fault value, at any
+// nesting (adversarial review 2026-12-23). Two shapes: a
+// refusal phrase carrying substantive extra content
+// ("Access denied to the secret diary of alice", the same
+// thresholds as errorMessageExtraContent), or prose with
+// no refusal phrase at all and at least four non-boilerplate
+// words ("alice secret diary reminder for friday"). Clean
+// refusal/validation messages stay clean: their words are
+// boilerplate ("you do not have permission to access this
+// resource", "the requested document could not be found",
+// "cannot query field", "validation failed for the
+// submitted request" all fall below the thresholds).
+// Collection is bounded in strings visited and depth.
+func errorFieldContent(folded map[string]any) bool {
+	var strs []string
+	var collect func(v any, depth int)
+	collect = func(v any, depth int) {
+		if depth > maxDepth || len(strs) >= 32 {
+			return
+		}
+		switch t := v.(type) {
+		case string:
+			strs = append(strs, t)
+		case map[string]any:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				collect(t[k], depth+1)
+			}
+		case []any:
+			for _, el := range t {
+				collect(el, depth+1)
+			}
+		}
+	}
+	for _, k := range []string{"error", "errors", "err", "fault"} {
+		if v, present := folded[k]; present {
+			collect(v, 0)
+		}
+	}
+	for _, s := range strs {
+		trimmed := strings.TrimSpace(s)
+		if !strings.Contains(trimmed, " ") {
+			continue // code word / single token, not prose
+		}
+		if authzOrErrorPhrase(trimmed) {
+			if utf8.RuneCountInString(trimmed) >= 32 &&
+				nonGenericWordCount(trimmed) >= 3 {
+				return true
+			}
+			continue
+		}
+		if utf8.RuneCountInString(trimmed) >= 18 &&
+			nonGenericWordCount(trimmed) >= 4 {
+			return true
+		}
+	}
+	return false
+}
+
+// alphaNonGenericWordCount counts all-letter words of at
+// least three letters outside the boilerplate set, so
+// numeric/date/UUID fragments do not count as prose.
+func alphaNonGenericWordCount(s string) int {
+	n := 0
+	for _, w := range envelopeWords(s) {
+		if len(w) < 3 || genericEnvelopeWords[w] {
+			continue
+		}
+		alpha := true
+		for i := 0; i < len(w); i++ {
+			if w[i] < 'a' || w[i] > 'z' {
+				alpha = false
+				break
+			}
+		}
+		if alpha {
+			n++
+		}
+	}
+	return n
+}
+
+// structuredMetaContent walks a structured bookkeeping
+// value (wave 12C) for private-looking content: a prose
+// string of at least 16 characters with spaces that is not
+// envelope boilerplate, or a positive count/total. Token-
+// and URL-shaped strings (request IDs, hrefs, cursors) have
+// no spaces and do not count.
+func structuredMetaContent(v any, depth int) bool {
+	if depth > maxDepth {
+		return true // undecidable is not clean bookkeeping
+	}
+	switch t := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(t)
+		return utf8.RuneCountInString(trimmed) >= 16 &&
+			strings.Contains(trimmed, " ") &&
+			!genericEnvelopeText(trimmed)
+	case map[string]any:
+		for k, val := range t {
+			switch foldKey(k) {
+			case "count", "total", "totalelements",
+				"totalpages", "numberofelements":
+				switch n := val.(type) {
+				case json.Number:
+					if f, err := n.Float64(); err == nil && f > 0 {
+						return true
+					}
+				case string:
+					if f, ok := numericString(n); ok && f > 0 {
+						return true
+					}
+				}
+			}
+			if structuredMetaContent(val, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, el := range t {
+			if structuredMetaContent(el, depth+1) {
 				return true
 			}
 		}
@@ -850,9 +1302,26 @@ func errorCodeValue(v any) bool {
 			return f >= 400
 		}
 	case string:
+		// String-typed codes are common (wave 12C):
+		// {"code":"403"} is an error code, not content.
+		if f, ok := numericString(t); ok {
+			return f >= 400
+		}
 		return errorWord(t)
 	}
 	return false
+}
+
+// numericString parses a string that is exactly a number
+// ("403", " 200 ", "5.0"), for string-typed envelope
+// code/count fields (wave 12C).
+func numericString(s string) (float64, bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(trimmed, 64)
+	return f, err == nil
 }
 
 var errorWords = []string{
@@ -1047,33 +1516,172 @@ func plainTextRefusal(s string) bool {
 // envelope, or an error-plus-data envelope no longer trips
 // it. A `"data":` spelling inside a giant error message
 // string also defeats it, which fails safe to inconclusive.
+// Wave 12C: the first key may also be success/ok false, an
+// error status/code, a refusal message, or a fault
+// envelope (any spacing), and any non-meta key carrying a
+// truthy value in the prefix defeats the sniff, not just
+// wrapper payloads.
 func looksLikeErrorHead(head string) bool {
 	s := strings.TrimSpace(strings.ToLower(head))
 	if !strings.HasPrefix(s, "{") {
 		return false
 	}
-	if headHasDataPayload(s) {
+	if headHasDataPayload(s) || headHasNonMetaKey(s) {
 		return false
 	}
-	s = strings.TrimSpace(s[1:])
-	for _, key := range []string{`"error"`, `"errors"`} {
-		if strings.HasPrefix(s, key) {
-			rest := strings.TrimSpace(s[len(key):])
-			if !strings.HasPrefix(rest, ":") {
-				return false
-			}
-			rest = strings.TrimSpace(rest[1:])
-			// Truthy error value only: a non-empty string,
-			// true, an object, or a non-empty array.
-			return strings.HasPrefix(rest, `{"`) ||
-				strings.HasPrefix(rest, "[{") ||
-				strings.HasPrefix(rest, `["`) ||
-				strings.HasPrefix(rest, "true") ||
-				(len(rest) > 1 && rest[0] == '"' && rest[1] != '"')
-		}
+	// First key decides (wave 12C: spacing/casing variants
+	// of success/ok, and status/code/message-first error
+	// envelopes, sniff the same as error-first).
+	key, value, ok := headFirstKeyValue(s)
+	if !ok {
+		return false
 	}
-	for _, frag := range []string{`"success":false`, `"success": false`, `"ok":false`, `"ok": false`} {
-		if strings.HasPrefix(s, frag) {
+	switch foldKey(key) {
+	case "error", "errors", "err":
+		// Truthy error value only: a non-empty string,
+		// true, an object, or a non-empty array. Success
+		// spellings ("false", "0") are not errors.
+		if strings.HasPrefix(value, `"false"`) ||
+			strings.HasPrefix(value, `"0"`) ||
+			strings.HasPrefix(value, `"none"`) {
+			return false
+		}
+		return headValueTruthy(value)
+	case "success", "ok":
+		return strings.HasPrefix(value, "false") ||
+			strings.HasPrefix(value, `"false"`) ||
+			strings.HasPrefix(value, `"0"`) ||
+			value == "0" || strings.HasPrefix(value, "0,") ||
+			strings.HasPrefix(value, "0}")
+	case "status", "code", "statuscode", "errorcode":
+		// Numeric (or numeric-string) error code, or an
+		// error word.
+		v := strings.Trim(value, `"`)
+		if i := strings.IndexAny(v, ",}"); i >= 0 {
+			v = v[:i]
+		}
+		if f, ok := numericString(strings.Trim(v, `"`)); ok {
+			return f >= 400
+		}
+		return errorWord(v)
+	case "message", "msg", "detail", "title":
+		// Message-first envelope: only a refusal phrase
+		// in the opening of the message value sniffs as
+		// an error head.
+		v := value
+		if len(v) > 200 {
+			v = v[:200]
+		}
+		return authzOrErrorPhrase(v)
+	case "fault":
+		return strings.Contains(s, `"faultstring"`)
+	}
+	return false
+}
+
+// headFirstKeyValue extracts the first `"key": value` of a
+// lower-cased object head. value is the trimmed remainder
+// starting at the value. Escaped key spellings do not match
+// the plain key names and fail safe to no sniff.
+func headFirstKeyValue(s string) (key, value string, ok bool) {
+	rest := strings.TrimSpace(s[1:])
+	if !strings.HasPrefix(rest, `"`) {
+		return "", "", false
+	}
+	end := strings.Index(rest[1:], `"`)
+	if end < 0 {
+		return "", "", false
+	}
+	key = rest[1 : 1+end]
+	rest = strings.TrimSpace(rest[1+end+1:])
+	if !strings.HasPrefix(rest, ":") {
+		return "", "", false
+	}
+	return key, strings.TrimSpace(rest[1:]), true
+}
+
+// headValueTruthy reports a non-empty value at the start of
+// a lower-cased head remainder: non-empty object/array/
+// string, true, or a number. null/false/0/""/{}/[] are not.
+func headValueTruthy(value string) bool {
+	switch {
+	case strings.HasPrefix(value, `{"`),
+		strings.HasPrefix(value, "true"):
+		return true
+	case strings.HasPrefix(value, "["):
+		rest := strings.TrimLeft(value[1:], " \t\r\n")
+		return rest != "" && !strings.HasPrefix(rest, "]")
+	case len(value) > 1 && value[0] == '"' && value[1] != '"':
+		return true
+	case len(value) > 0 && value[0] >= '1' && value[0] <= '9':
+		return true
+	}
+	return false
+}
+
+// headMetaKeys are keys allowed in an oversized error head
+// (wave 12C): the envelope meta keys plus nested
+// error/bookkeeping spellings. Any other key carrying a
+// truthy value in the sniff prefix — {"error":"forbidden",
+// "invoice":{...private...}} — defeats the error sniff, so
+// a data payload beside the error cannot read as a clean
+// enforced refusal. A `"key":` spelling inside an error
+// message string also defeats it, which fails safe to
+// inconclusive.
+var headMetaKeys = func() map[string]bool {
+	m := make(map[string]bool, len(metaKeys)+24)
+	for k := range metaKeys {
+		m[k] = true
+	}
+	for _, k := range []string{
+		"faultstring", "locations", "line", "column",
+		"field", "fields", "violations", "reason", "cause",
+		"name", "exception", "stack", "stacktrace",
+		"href", "rel", "self", "next", "previous",
+		"cursor", "nextcursor", "property", "direction",
+		"ascending", "descending", "sorted", "unsorted",
+		"paged", "unpaged", "pagenumber",
+	} {
+		m[k] = true
+	}
+	return m
+}()
+
+func headHasNonMetaKey(lower string) bool {
+	for from := 0; from < len(lower); {
+		i := strings.IndexByte(lower[from:], '"')
+		if i < 0 {
+			return false
+		}
+		start := from + i + 1
+		// Closing quote, skipping escaped quotes: an odd
+		// number of \" inside an earlier string value
+		// otherwise shifts quote pairing and hides a
+		// later structural key (wave 12C).
+		end := -1
+		for j := start; j < len(lower); j++ {
+			if lower[j] == '\\' {
+				j++
+				continue
+			}
+			if lower[j] == '"' {
+				end = j - start
+				break
+			}
+		}
+		if end < 0 {
+			return false
+		}
+		key := lower[start : start+end]
+		rest := strings.TrimLeft(lower[start+end+1:], " \t\r\n")
+		from = start + end + 1
+		if !strings.HasPrefix(rest, ":") {
+			continue // a string value, not a key
+		}
+		if headMetaKeys[foldKey(key)] {
+			continue
+		}
+		if headValueTruthy(strings.TrimLeft(rest[1:], " \t\r\n")) {
 			return true
 		}
 	}
@@ -1091,12 +1699,12 @@ func headHasDataPayload(lower string) bool {
 			if i < 0 {
 				break
 			}
-			rest := strings.TrimSpace(lower[from+i+len(needle):])
+			rest := strings.TrimLeft(lower[from+i+len(needle):], " \t\r\n")
 			from += i + len(needle)
 			if !strings.HasPrefix(rest, ":") {
 				continue
 			}
-			rest = strings.TrimSpace(rest[1:])
+			rest = strings.TrimLeft(rest[1:], " \t\r\n")
 			if strings.HasPrefix(rest, `{"`) ||
 				strings.HasPrefix(rest, "[{") ||
 				strings.HasPrefix(rest, `["`) ||
@@ -1157,6 +1765,16 @@ func identicalPrivateBody(ownerBody, crossBody string) bool {
 		// enough varied content that equality is not a
 		// generic padding/repeat artefact.
 		return ownerBody == crossBody && oversizedDistinctive(ownerBody)
+	}
+	// Duplicate object keys make the parsed form depend on
+	// the reader's duplicate rule (wave 3B): last-wins
+	// parsing can manufacture equality with the owner while
+	// a first-wins reader sees a different object. An
+	// ambiguous body is not deterministic proof, on either
+	// side. (Byte-identical oversized bodies above are
+	// exempt: the same bytes read the same way for both.)
+	if hasDuplicateJSONKeys(ownerBody) || hasDuplicateJSONKeys(crossBody) {
+		return false
 	}
 	ownerVal, ownerOK := parseJSON(strings.TrimSpace(strings.TrimPrefix(ownerBody, "\ufeff")))
 	crossVal, crossOK := parseJSON(strings.TrimSpace(strings.TrimPrefix(crossBody, "\ufeff")))
@@ -1253,16 +1871,43 @@ var privateKeySubstrings = []string{
 	"diagnosis", "salary", "medical",
 }
 
-func privateKey(folded string) bool {
+// privateKeyQualifiers are folded suffixes that turn a
+// private-looking compound name into bookkeeping about the
+// private thing rather than the thing itself (adversarial
+// review 2026-12-23): balance_currency, email_domain,
+// phone_verified_at, password_strength and
+// password_policy identical across identities are shared
+// attributes, not a leak. Suffixes, not substrings:
+// account_balance contains "count" but is the private
+// value itself.
+var privateKeyQualifiers = []string{
+	"currency", "domain", "verified", "verifiedat", "changedat",
+	"expiresat", "createdat", "updatedat", "strength",
+	"policy", "required", "enabled", "count", "type",
+}
+
+// privateKeyStrength: 2 for an exact private field name,
+// 1 for a compound name merely containing a private
+// substring (user_email, account_balance), 0 otherwise.
+// Compound matches are weaker evidence — balance_currency
+// and email_domain also contain one — so they need a more
+// substantive value (see substantiveCompoundPrivateValue)
+// and qualifier compounds above never qualify.
+func privateKeyStrength(folded string) int {
 	if privateKeys[folded] {
-		return true
+		return 2
+	}
+	for _, q := range privateKeyQualifiers {
+		if strings.HasSuffix(folded, q) {
+			return 0
+		}
 	}
 	for _, sub := range privateKeySubstrings {
 		if strings.Contains(folded, sub) {
-			return true
+			return 1
 		}
 	}
-	return false
+	return 0
 }
 
 // genericKeys are folded field names whose values are
@@ -1302,31 +1947,70 @@ func distinctiveValue(v any) bool {
 	case map[string]any, []any:
 		var st distinctStats
 		st.walk(v, 0)
+		// Bare array strings face a higher bar than keyed
+		// fields (adversarial review 2026-12-23):
+		// ["technology","science"] is a shared tag list
+		// every identity legitimately receives identical,
+		// while keyed substantive fields name whose data
+		// it is. A list of several long strings still
+		// qualifies.
 		return st.private ||
-			(st.fields >= 2 && st.score >= 16 && st.maxString >= 8)
+			(st.fields >= 2 && st.score >= 16 && st.maxString >= 8) ||
+			(st.arrayFields >= 3 && st.arrayScore >= 32 &&
+				st.arrayMaxString >= 12)
 	default:
 		return false
 	}
 }
 
 type distinctStats struct {
-	private   bool
-	fields    int
-	score     int
-	maxString int
+	private        bool
+	fields         int
+	score          int
+	maxString      int
+	arrayFields    int
+	arrayScore     int
+	arrayMaxString int
+	seen           map[string]bool
 }
 
-func (st *distinctStats) addString(s string) {
-	n := utf8.RuneCountInString(strings.TrimSpace(s))
-	if n < 3 {
+// addString counts one substantive string value. Envelope
+// boilerplate never counts under any key (adversarial
+// review 2026-12-23: {"status_text":"operation completed
+// successfully","result_text":"operation completed
+// successfully"} was identical-body proof, because the
+// boilerplate check only applied to meta keys), and the
+// same value repeated under several keys counts once
+// ({"city":"muzaffarabad","region":"muzaffarabad"} is one
+// shared fact, not two substantive fields).
+func (st *distinctStats) addString(s string, fromArray bool) {
+	trimmed := strings.TrimSpace(s)
+	n := utf8.RuneCountInString(trimmed)
+	if n < 3 || genericEnvelopeText(trimmed) {
+		return
+	}
+	if st.seen == nil {
+		st.seen = map[string]bool{}
+	}
+	key := strings.ToLower(trimmed)
+	if st.seen[key] {
+		return
+	}
+	st.seen[key] = true
+	capped := n
+	if capped > 32 {
+		capped = 32
+	}
+	if fromArray {
+		st.arrayFields++
+		st.arrayScore += capped
+		if n > st.arrayMaxString {
+			st.arrayMaxString = n
+		}
 		return
 	}
 	st.fields++
-	if n > 32 {
-		st.score += 32
-	} else {
-		st.score += n
-	}
+	st.score += capped
 	if n > st.maxString {
 		st.maxString = n
 	}
@@ -1343,14 +2027,21 @@ func (st *distinctStats) walk(v any, depth int) {
 			if volatileKeys[fk] {
 				continue
 			}
-			if privateKey(fk) && substantivePrivateValue(val) {
-				st.private = true
+			switch privateKeyStrength(fk) {
+			case 2:
+				if substantivePrivateValue(val) {
+					st.private = true
+				}
+			case 1:
+				if substantiveCompoundPrivateValue(val) {
+					st.private = true
+				}
 			}
-			switch val.(type) {
+			switch val := val.(type) {
 			case map[string]any, []any:
 				st.walk(val, depth+1)
 			case string:
-				s := val.(string)
+				s := val
 				// Meta text counts only when it is
 				// substantive non-boilerplate content
 				// (a private title/message, R3); generic
@@ -1359,22 +2050,29 @@ func (st *distinctStats) walk(v any, depth int) {
 					continue
 				}
 				if metaKeys[fk] &&
-					(utf8.RuneCountInString(strings.TrimSpace(s)) < 12 ||
-						genericEnvelopeText(s)) {
+					utf8.RuneCountInString(strings.TrimSpace(s)) < 12 {
 					continue
 				}
-				st.addString(s)
+				st.addString(s, false)
 			case json.Number:
 				if metaKeys[fk] || genericKeys[fk] {
 					continue
 				}
 				digits := 0
-				for _, r := range val.(json.Number).String() {
+				for _, r := range val.String() {
 					if r >= '0' && r <= '9' {
 						digits++
 					}
 				}
 				if digits > 0 {
+					if st.seen == nil {
+						st.seen = map[string]bool{}
+					}
+					key := "num:" + canonicalNumber(val.String())
+					if st.seen[key] {
+						continue
+					}
+					st.seen[key] = true
 					st.fields++
 					if digits > 16 {
 						digits = 16
@@ -1385,11 +2083,11 @@ func (st *distinctStats) walk(v any, depth int) {
 		}
 	case []any:
 		for _, el := range t {
-			switch el.(type) {
+			switch el := el.(type) {
 			case map[string]any, []any:
 				st.walk(el, depth+1)
 			case string:
-				st.addString(el.(string))
+				st.addString(el, true)
 			}
 		}
 	}
@@ -1417,22 +2115,61 @@ func substantivePrivateValue(v any) bool {
 	}
 }
 
-// unwrapVariants yields v plus its envelope payload / sole
-// array element, so wrapper differences do not hide proof.
+// substantiveCompoundPrivateValue is the bar for a
+// compound private-looking name (privateKeyStrength 1): a
+// string of at least 12 non-boilerplate characters, a
+// non-zero number, or a non-empty structure. The higher
+// string bar keeps shared compound attributes
+// (email_domain "example.com", secret_question_set
+// "yes indeed") from proving a bypass on their own, while
+// user_email / account_balance values still qualify.
+func substantiveCompoundPrivateValue(v any) bool {
+	if s, isStr := v.(string); isStr {
+		trimmed := strings.TrimSpace(s)
+		return utf8.RuneCountInString(trimmed) >= 12 &&
+			!genericEnvelopeText(trimmed)
+	}
+	return substantivePrivateValue(v)
+}
+
+// unwrapVariants yields v plus its envelope payloads /
+// sole array elements, recursively to a bounded depth, so
+// wrapper differences do not hide proof (wave 12C:
+// {"data":{"data":{...owner...}}} and {"content":{...}}
+// unwrap to the owner object). Breadth and depth are
+// capped so a body stacked with wrapper keys cannot fan
+// out canonicalisation work.
 func unwrapVariants(v any) []any {
+	const maxVariants = 16
+	const maxUnwrapDepth = 4
 	out := []any{v}
-	if obj, isObj := v.(map[string]any); isObj {
-		for k, val := range obj {
-			fk := foldKey(k)
-			for _, wk := range wrapperKeys {
-				if fk == wk {
-					out = append(out, val)
+	frontier := []any{v}
+	for depth := 0; depth < maxUnwrapDepth && len(out) < maxVariants; depth++ {
+		var next []any
+		for _, cur := range frontier {
+			if obj, isObj := cur.(map[string]any); isObj {
+				keys := make([]string, 0, len(obj))
+				for k := range obj {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					fk := foldKey(k)
+					for _, wk := range wrapperKeys {
+						if fk == wk && len(out) < maxVariants {
+							out = append(out, obj[k])
+							next = append(next, obj[k])
+						}
+					}
 				}
 			}
+			if arr, isArr := cur.([]any); isArr && len(arr) == 1 &&
+				len(out) < maxVariants {
+				out = append(out, arr[0])
+				next = append(next, arr[0])
+			}
 		}
-	}
-	if arr, isArr := v.([]any); isArr && len(arr) == 1 {
-		out = append(out, arr[0])
+		frontier = next
 	}
 	return out
 }
@@ -1575,12 +2312,25 @@ func refusalBodyCarriesData(body string) bool {
 
 // plainTextRefusalBody recognises non-JSON refusal pages
 // that shapeOf calls data only because they are long or
-// phrased unusually: short plain text (a refusal message,
-// not a payload — owner-string overlap is checked
-// separately), and HTML pages naming a refusal early (the
-// WAF shape). Structured-looking text (starting {, [ or ")
-// is never a plain refusal page, however short: a truncated
-// JSON payload under a 403 is data-shaped.
+// phrased unusually: short plain text that reads as a
+// refusal message rather than a payload, and HTML pages
+// naming a refusal early (the WAF shape) whose text
+// carries no substantive content beyond the refusal.
+// Structured-looking text (starting {, [ or ") is never a
+// plain refusal page, however short: a truncated JSON
+// payload under a 403 is data-shaped.
+//
+// Adversarial review 2026-12-23: any short plain text and
+// any HTML page with "forbidden" in its first kilobyte
+// read as a clean refusal, so a 403 carrying
+// "bob@example.test balance 9876", a short private phrase,
+// or a forbidden page with private content appended after
+// padding all judged enforced (owner-string overlap is
+// checked separately, but content that is not an exact
+// owner string was invisible). Short text is now a refusal
+// only when it is not data-like, and an HTML refusal page
+// only when its stripped text has few distinct
+// non-boilerplate words and no email-shaped content.
 func plainTextRefusalBody(body string) bool {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" {
@@ -1594,7 +2344,7 @@ func plainTextRefusalBody(body string) bool {
 		return false
 	}
 	if len(trimmed) <= 80 {
-		return true
+		return !dataLikeShortText(trimmed)
 	}
 	if strings.HasPrefix(trimmed, "<") {
 		head := strings.ToLower(trimmed)
@@ -1607,11 +2357,91 @@ func plainTextRefusalBody(body string) bool {
 			"forbidden", "unauthorized", "unauthorised", "not found",
 		} {
 			if strings.Contains(head, p) {
-				return true
+				return !strings.Contains(trimmed, "@") &&
+					distinctNonGenericWordCount(stripHTMLText(trimmed), 8) < 8
 			}
 		}
 	}
 	return false
+}
+
+// dataLikeShortText reports short plain text that reads as
+// a payload rather than a refusal message: an email-shaped
+// value, a long digit run (an account/balance/ID value),
+// or at least three distinct non-boilerplate words
+// ("secret diary reminder"). "not here", "gone" and
+// "403 Forbidden - request blocked by policy" stay
+// refusals.
+func dataLikeShortText(s string) bool {
+	if plainTextRefusal(s) || genericEnvelopeText(s) {
+		return false
+	}
+	if strings.Contains(s, "@") {
+		return true
+	}
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			run++
+			if run >= 5 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return distinctNonGenericWordCount(s, 3) >= 3
+}
+
+// distinctNonGenericWordCount counts distinct
+// non-boilerplate words (pure-number words excluded: a
+// status code or year is not content), stopping early at
+// cap so a huge body is not fully tokenised once the
+// answer is decided.
+func distinctNonGenericWordCount(s string, cap int) int {
+	seen := map[string]bool{}
+	for _, w := range envelopeWords(s) {
+		if genericEnvelopeWords[w] || seen[w] {
+			continue
+		}
+		numeric := true
+		for i := 0; i < len(w); i++ {
+			if w[i] < '0' || w[i] > '9' {
+				numeric = false
+				break
+			}
+		}
+		if numeric {
+			continue
+		}
+		seen[w] = true
+		if len(seen) >= cap {
+			return len(seen)
+		}
+	}
+	return len(seen)
+}
+
+// stripHTMLText removes <...> tag spans, leaving the
+// page's text. An unterminated tag keeps the remainder as
+// text, so content hidden after a broken tag still counts
+// toward the word total instead of vanishing.
+func stripHTMLText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '<' {
+			end := strings.IndexByte(s[i:], '>')
+			if end < 0 {
+				b.WriteString(s[i:])
+				break
+			}
+			i += end
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // ownerDataInBody reports whether a refusal-shaped cross
@@ -1622,13 +2452,13 @@ func plainTextRefusalBody(body string) bool {
 // in number; the scan covers the full cross body, raw or
 // JSON-escaped, like the canary scan.
 func ownerDataInBody(ownerBody, crossBody string) bool {
-	if utf8.RuneCountInString(strings.TrimSpace(crossBody)) < 12 {
+	if utf8.RuneCountInString(strings.TrimSpace(crossBody)) < 8 {
 		return false
 	}
 	vals := ownerStringValues(ownerBody)
-	limit := 16
+	limit := 32
 	if len(crossBody) > MaxParseBytes {
-		limit = 4 // bound scans over a huge body
+		limit = 8 // bound scans over a huge body
 	}
 	if len(vals) > limit {
 		vals = vals[:limit]
@@ -1651,7 +2481,10 @@ func ownerDataInBody(ownerBody, crossBody string) bool {
 }
 
 // ownerStringValues collects substantive string values from
-// the owner baseline: at least 12 characters, not envelope
+// the owner baseline: at least 8 characters (adversarial
+// review 2026-12-23: a 9-character private note echoed in
+// a refusal body was invisible at the old 12-character
+// floor), not envelope
 // boilerplate, not under volatile/error/status/code keys.
 // Meta text values (title/message/detail) are included —
 // they are exactly what leaks into refusal messages.
@@ -1662,7 +2495,7 @@ func ownerStringValues(ownerBody string) []string {
 	var vals []string
 	add := func(s string) {
 		s = strings.TrimSpace(s)
-		if utf8.RuneCountInString(s) < 12 || seen[s] ||
+		if utf8.RuneCountInString(s) < 8 || seen[s] ||
 			genericEnvelopeText(s) {
 			return
 		}
@@ -1729,6 +2562,70 @@ func ownerStringValues(ownerBody string) []string {
 
 // --- helpers ----------------------------------------------------
 
+// hasDuplicateJSONKeys reports whether a JSON body repeats
+// an object key at any level (escaped spellings count: the
+// decoder unescapes keys before comparison). Bodies not
+// starting with { or [ report false — they take the text
+// path, where no key ambiguity exists. Invalid JSON inside
+// a structure and nesting past a generous depth report
+// true: undecidable is not proof, and a wedged decoder
+// must never spin the parent loop (wave 12C).
+func hasDuplicateJSONKeys(body string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	var walk func(depth int) bool
+	walk = func(depth int) bool {
+		if depth > 1000 {
+			return true
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			// Invalid JSON mid-structure (wave 12C,
+			// fuzz-found): returning false here left the
+			// parent array/object loop calling dec.More()
+			// on a wedged decoder forever. Ambiguous is
+			// true, the fail-safe direction everywhere
+			// this is used.
+			return true
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return false // scalar value: nothing nested
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return true // ambiguous, see above
+				}
+				key, _ := keyTok.(string)
+				if seen[key] {
+					return true
+				}
+				seen[key] = true
+				if walk(depth + 1) {
+					return true
+				}
+			}
+			_, _ = dec.Token() // closing }
+		case '[':
+			for dec.More() {
+				if walk(depth + 1) {
+					return true
+				}
+			}
+			_, _ = dec.Token() // closing ]
+		}
+		return false
+	}
+	return walk(0)
+}
+
 func parseJSON(s string) (any, bool) {
 	if s == "" || (s[0] != '{' && s[0] != '[' && s[0] != '"' &&
 		s[0] != 't' && s[0] != 'f' && s[0] != 'n' &&
@@ -1776,17 +2673,203 @@ func foldKey(k string) string {
 	return b.String()
 }
 
+// canaryVariants is the body raw plus its decoded forms
+// (JSON escapes, percent-encoding, HTML entities), so an
+// encoder between the object and the cross identity cannot
+// hide leaked proof. Decoders run only when their trigger
+// byte is present.
+func canaryVariants(body string) []string {
+	variants := []string{body}
+	if strings.Contains(body, `\`) {
+		variants = append(variants, unescapeJSONEscapes(body))
+	}
+	if strings.Contains(body, "%") {
+		variants = append(variants, percentDecode(body))
+	}
+	if strings.Contains(body, "&") {
+		variants = append(variants, htmlEntityDecode(body))
+	}
+	return variants
+}
+
 // containsCanary scans the full body (never truncated) for
-// the marker, raw or JSON-escaped (\uXXXX, \/, \", \\), so
-// an encoder's escaping cannot hide leaked proof.
+// the marker at proof strength. A pure-alphanumeric marker
+// must appear as its own token (wave 3B): a substring inside
+// a longer token — an 8-character marker inside a hash or ID
+// that happens to contain those characters — is coincidence,
+// not the planted marker, and must not manufacture a bypass.
+// A marker carrying separators ("canary-abc-123") is
+// distinctive as a substring wherever it lands.
 func containsCanary(body, canary string) bool {
-	if strings.Contains(body, canary) {
+	pureWord := true
+	for i := 0; i < len(canary); i++ {
+		if !isWordByte(canary[i]) {
+			pureWord = false
+			break
+		}
+	}
+	for _, variant := range canaryVariants(body) {
+		if pureWord {
+			if containsCanaryToken(variant, canary) {
+				return true
+			}
+		} else if strings.Contains(variant, canary) {
+			return true
+		}
+	}
+	return false
+}
+
+// weakCanaryEntropy reports a marker that is long enough
+// but not distinctive (adversarial review 2026-12-23): at
+// most two distinct runes ("aaaaaaaa", "a1a1a1a1"), all
+// digits ("12345678" matches an ID), letters only with no
+// digit or separator ("password", "username", "forbidden"
+// are field names and boilerplate words, and a planted
+// marker that is one plain word cannot be told apart from
+// them), or a common weak-password spelling. A match of
+// such a marker is inconclusive, never proof. Markers
+// mixing letters with digits or separators
+// ("canary-abc-123", "abc12345") are unaffected.
+func weakCanaryEntropy(canary string) bool {
+	switch strings.ToLower(canary) {
+	case "password123", "qwerty123", "abcd1234", "letmein123",
+		"admin1234", "welcome123":
 		return true
 	}
-	if !strings.Contains(body, `\`) {
+	distinct := map[rune]bool{}
+	allDigits, allLetters := true, true
+	for _, r := range canary {
+		distinct[r] = true
+		if r < '0' || r > '9' {
+			allDigits = false
+		}
+		if !unicode.IsLetter(r) {
+			allLetters = false
+		}
+	}
+	return len(distinct) <= 2 || allDigits || allLetters
+}
+
+// containsCanarySubstring is the weak-match scan: any
+// substring occurrence, raw or encoded. It only ever feeds
+// an inconclusive weak-canary report, never proof.
+func containsCanarySubstring(body, canary string) bool {
+	for _, variant := range canaryVariants(body) {
+		if strings.Contains(variant, canary) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsCanaryToken reports an occurrence of canary whose
+// word-character edges are not glued to another word
+// character ([A-Za-z0-9_]). A non-word edge (the "/" in
+// "canary/abc/123") imposes no constraint on that side.
+func containsCanaryToken(body, canary string) bool {
+	if canary == "" {
 		return false
 	}
-	return strings.Contains(unescapeJSONEscapes(body), canary)
+	for from := 0; ; {
+		i := strings.Index(body[from:], canary)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		end := start + len(canary)
+		if isWordByte(canary[0]) && start > 0 && isWordByte(body[start-1]) {
+			from = start + 1
+			continue
+		}
+		if isWordByte(canary[len(canary)-1]) && end < len(body) &&
+			isWordByte(body[end]) {
+			from = start + 1
+			continue
+		}
+		return true
+	}
+}
+
+func isWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '_'
+}
+
+// percentDecode resolves %XX escapes; malformed escapes are
+// left as-is. "+" is not a space here: in a path/echo it is
+// a literal plus, and decoding it could manufacture a match.
+func percentDecode(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if n, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// htmlEntityDecode resolves numeric character references
+// (&#45; / &#x2d;) and the handful of named entities that
+// can appear inside a marker. Anything else is left as-is.
+func htmlEntityDecode(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '&' {
+			b.WriteByte(s[i])
+			continue
+		}
+		// Bound the ';' search to the longest valid
+		// entity (&#x10FFFF;): scanning to end-of-body at
+		// every '&' is quadratic on an ampersand-heavy
+		// body with no semicolons (wave 12C, fuzz-found).
+		window := s[i:]
+		if len(window) > 11 {
+			window = window[:11]
+		}
+		semi := strings.IndexByte(window, ';')
+		if semi < 0 {
+			b.WriteByte(s[i])
+			continue
+		}
+		entity := s[i+1 : i+semi]
+		switch entity {
+		case "amp":
+			b.WriteByte('&')
+		case "lt":
+			b.WriteByte('<')
+		case "gt":
+			b.WriteByte('>')
+		case "quot":
+			b.WriteByte('"')
+		case "apos":
+			b.WriteByte('\'')
+		default:
+			var n uint64
+			var err error
+			if strings.HasPrefix(entity, "#x") || strings.HasPrefix(entity, "#X") {
+				n, err = strconv.ParseUint(entity[2:], 16, 32)
+			} else if strings.HasPrefix(entity, "#") {
+				n, err = strconv.ParseUint(entity[1:], 10, 32)
+			} else {
+				err = strconv.ErrSyntax
+			}
+			if err != nil || !utf8.ValidRune(rune(n)) {
+				b.WriteByte(s[i])
+				continue
+			}
+			b.WriteRune(rune(n))
+		}
+		i += semi
+	}
+	return b.String()
 }
 
 // unescapeJSONEscapes resolves JSON string escapes anywhere

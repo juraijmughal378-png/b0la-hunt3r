@@ -68,9 +68,12 @@ decision are the remaining v1.0 blockers.
       hardened against manufactured proof
       (`docs/graphql-live-lab.md`); `gql-paths` planning
       shipped 2026-12-18 (CLI 186). The DVGA real run
-      is prepared but **pending operator approval** —
-      not run, no third-party GraphQL claim until it
-      is.
+      is prepared (operator-attested preflight checklist
+      and `--dvga-operator-ack` gate,
+      `docs/graphql-confirmation-prep.md`) but **pending
+      operator approval** — not run, no third-party
+      GraphQL claim until it is; the preflight is
+      preparation, not proof.
 
 Live claims may cover exactly the confirmed proofs
 above (read, write, delete, BFLA), labelled as local-lab
@@ -97,8 +100,12 @@ has run.
       frozen into `docs/autorize-benchmark-protocol.md`;
       `bench-manifest` (CLI 187) validates/seals the
       case manifest (unlabelled/duplicate/one-sided
-      refused, seal hash) and scores external labels.
-      Preparation only, no result.
+      refused, seal hash) and scores external labels;
+      `autorize-import` (CLI 189) parses Autorize
+      verdict exports (incl. CSV dialects), derives
+      ground truth from the sealed manifest and verifies
+      the seal. Preparation only, no result — parsing a
+      verdict format is not running Autorize.
 - [ ] Live crAPI/Juice benchmark against Autorize
       itself (the named comparator) on the same seeded
       cases — **pending Burp**: not run, no Burp in
@@ -141,9 +148,14 @@ has run.
       subcommands), architecture and usage docs.
 - [x] Runnable 5-minute demo script
       (`docs/demo-script.md`, updated 2026-12-22 with
-      the client-deliverables add-on; every command
-      checked against the real CLI usage strings and
-      run against the bundled samples/temp dirs).
+      the client-deliverables add-on and re-checked the
+      same evening, wave 10D: explicit
+      `plant-canary --create-method POST`, current
+      `client-report` output line, `negtest --workflow`,
+      `report-lint` on the bundled sample incl.
+      `--sarif`; offline add-on commands run against
+      the bundled samples/temp dirs, live segments
+      still labelled by their recorded proof dates).
 - [x] Client-grade report aggregation (`client-report`,
       183rd CLI): confirmed-only findings from
       evidence packs + optional matrix coverage,
@@ -154,10 +166,12 @@ has run.
       finding; shared-by-design downgraded, never
       forced), `negtest` (CLI 192, generated negative-
       authorization Go tests + curl script + manifest
-      for client CI; tokens from environment only),
+      for client CI, plus a GitHub Actions workflow
+      with `--workflow`; tokens from environment only),
       `report-lint` (CLI 193, pre-delivery quality
       gate: proof elements, count agreement, no
-      placeholders or secret-shaped strings),
+      placeholders or secret-shaped strings; `--sarif`
+      export for code scanning),
       `soft200-judge` (CLI 194, soft-200 error bodies
       judged enforced, bypass only on deterministic
       proof), `verify-pack` (CLI 195, above) and
@@ -169,7 +183,15 @@ has run.
       Bundled samples:
       `examples/taxonomy-findings-sample.json`,
       `examples/negtest-findings-sample.json`,
+      `examples/reportlint-sample.json`,
       `examples/soft200-responses-sample.json`.
+      Evening hardening (2026-12-22, no new CLI, still
+      196): client-report executive summary +
+      accessibility fixes, `internal/safefile`
+      symlink/FIFO-safe pack opens and the evidence-
+      manifest artefact allowlist, DVGA preflight and
+      Autorize-import preparation above — none of it
+      upgrades any unproven claim.
 - [x] Bundled examples verified by test (every
       `examples/*.json` parses; every documented example
       command runs).
@@ -187,8 +209,11 @@ has run.
 - [x] Scope allowlist in code; out-of-scope targets
       refused before traffic.
 - [x] Owned test identities only; no credential guessing.
-- [x] Secrets never printed or stored in exports, signals
-      or reports; fuzz targets pin the no-leak invariants.
+- [x] Auth material never stored in exports; secret
+      values not printed by signals/reports; fuzz targets
+      pin the no-leak invariants. (URLs/bodies are
+      recorded verbatim — recordings and packs are
+      sensitive files; gaps itemised in `security.md`.)
 - [ ] Pre-release safety review of the replay/write
       paths (write exclusion, rate limits, kill switch)
       — the engine exists and ran live 2026-12-16, but
@@ -207,7 +232,14 @@ has run.
 - [ ] First paying client. None yet; no revenue claim
       may be made.
 
-## Coverage snapshot (2026-12-10, wave 11)
+## Coverage snapshots (historical, 2026-12-10/11)
+
+The three snapshots below are dated records, not the
+current tree's coverage; test/package counts move with
+every wave and are recounted by the parent session
+before any push, so no current count is quoted here.
+
+### Coverage snapshot (2026-12-10, wave 11)
 
 `go test -coverprofile ./...` over all 66 packages:
 **92.4% of statements** in total (92.2% at wave 10).
@@ -220,7 +252,7 @@ retry, RecordAll error map). No package remains under
 80%; coverage is a floor check, not proof of
 correctness.
 
-## Coverage snapshot (2026-12-11, daily build)
+### Coverage snapshot (2026-12-11, daily build)
 
 `go test -coverprofile ./...` over all 68 packages:
 **93.7% of statements** in total (92.4% at wave 11;
@@ -235,7 +267,7 @@ grants 87.4% → 95.5%, bulk 87.3% → 94.7%, session
 87.8% → 91.0%, coverage 88.1% → 99.0%, graphql
 88.4% → 93.6%. Every package ≥ 88%.
 
-## Coverage snapshot (2026-12-11, extra session)
+### Coverage snapshot (2026-12-11, extra session)
 
 `go test -coverprofile ./...` over all 71 packages:
 **99.6% of statements** in total (12136/12190; the

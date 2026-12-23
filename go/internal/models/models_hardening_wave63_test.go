@@ -196,7 +196,7 @@ func TestWave63RedactURLHostTokenAndDeepEncoding(t *testing.T) {
 	}
 	// Huge inputs stay linear and deterministic.
 	huge := strings.Repeat("Ab3dEf6h", 20000)
-	if FoldPathSegment(huge) != "{redacted}" || FoldPathSegment(huge) != FoldPathSegment(huge) {
+	if got := FoldPathSegment(huge); got != "{redacted}" || got != FoldPathSegment(huge) {
 		t.Fatalf("huge token segment not deterministically redacted")
 	}
 	if shape := ParseCSPShape(strings.Repeat("script-src 'self'; ", 20000)); shape.ScriptUnsafeInline {

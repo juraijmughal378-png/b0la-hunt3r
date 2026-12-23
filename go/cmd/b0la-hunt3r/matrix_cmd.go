@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,7 +119,7 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	}
 	rawPlan, err := os.ReadFile(fs.values["--plan"])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: read plan: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: read plan: %s\n", errNoEcho(err, fs.values["--plan"]))
 		return 2
 	}
 	lintPlan, err := planlint.Parse(rawPlan)
@@ -156,7 +155,7 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	// may name their own admin/as identities from it.
 	allIdentities, err := identities.LoadIdentities(fs.values["--identities"])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, fs.values["--identities"]))
 		return 2
 	}
 	byLabel := make(map[string]models.Identity, len(allIdentities))
@@ -165,12 +164,12 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	}
 	owner, ok := byLabel[ownerLabel]
 	if !ok {
-		fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", ownerLabel, fs.values["--identities"])
+		fmt.Fprintf(stderr, "ERROR: identity %q not in the identities file\n", ownerLabel)
 		return 2
 	}
 	as, ok := byLabel[asLabel]
 	if !ok {
-		fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", asLabel, fs.values["--identities"])
+		fmt.Fprintf(stderr, "ERROR: identity %q not in the identities file\n", asLabel)
 		return 2
 	}
 	engine := fs.engine(true)
@@ -247,16 +246,18 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	reportable, candidates, inconclusive := 0, 0, 0
 	for _, row := range rows {
 		switch {
-		case row.Reportable:
+		case row.Reportable && row.Verdict == string(oracle.Confirmed):
 			reportable++
-		case row.Candidate:
+		case row.Candidate && row.Verdict == string(oracle.Confirmed):
 			candidates++
 		case row.Verdict == string(oracle.Inconclusive):
 			inconclusive++
 		}
 		fmt.Fprintf(stdout, "  %s | %s | %s | %s | %v | %v | %d\n",
-			row.Name, row.Method, row.Verdict, classOrDash(row.Class),
-			row.Reportable, row.CleanupVerified, row.DurationMillis)
+			row.Name, row.Method, row.Verdict,
+			classOrDash(honestClass(oracle.Verdict(row.Verdict), oracle.Class(row.Class))),
+			row.Reportable && row.Verdict == string(oracle.Confirmed),
+			row.CleanupVerified, row.DurationMillis)
 		fmt.Fprintf(stdout, "    %s\n", row.Detail)
 	}
 	fmt.Fprintf(stdout, "  reportable findings: %d  candidates (confirmed once): %d  inconclusive: %d  total: %d\n",
@@ -267,11 +268,11 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 			reportRows[i] = matrixreport.Row(r)
 		}
 		md := matrixreport.Markdown(reportRows, ownerLabel, asLabel)
-		if err := os.WriteFile(out, []byte(md), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write md-out: %v\n", err)
+		if err := writeFileAtomicPerm(out, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write md-out: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "  matrix report written to %s\n", out)
+		fmt.Fprintln(stdout, "  matrix report written")
 	}
 	if out := fs.values["--json-out"]; out != "" {
 		raw, err := json.MarshalIndent(rows, "", "  ")
@@ -279,17 +280,17 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(out, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write json-out: %v\n", err)
+		if err := writeFileAtomicPerm(out, append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write json-out: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "  matrix JSON written to %s\n", out)
+		fmt.Fprintln(stdout, "  matrix JSON written")
 	}
 	if storePath := fs.values["--store"]; storePath != "" {
 		store := &findingstore.Store{}
 		if raw, err := os.ReadFile(storePath); err == nil {
 			if err := store.Load(raw); err != nil {
-				fmt.Fprintf(stderr, "ERROR: finding store %s: %v\n", storePath, err)
+				fmt.Fprintf(stderr, "ERROR: finding store: %s\n", errNoEcho(err, storePath))
 				return 1
 			}
 		}
@@ -330,10 +331,10 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if err := writeFileAtomic0600(storePath, raw); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write store: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: write store: %s\n", errNoEcho(err, storePath))
 			return 1
 		}
-		fmt.Fprintf(stdout, "  finding store: %d new, %d total in %s\n", newFindings, store.Len(), storePath)
+		fmt.Fprintf(stdout, "  finding store: %d new, %d total\n", newFindings, store.Len())
 	}
 	switch {
 	case reportable > 0:
@@ -343,6 +344,21 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	default:
 		return 0
 	}
+}
+
+// honestClass is the class a verdict may print/export:
+// only CONFIRMED earns a finding class. The oracle keeps
+// the would-be class internally on INCONCLUSIVE (and some
+// NOT_CONFIRMED) decisions; printing or exporting it
+// beside a non-confirmed verdict reads like a finding
+// (wave8A: matrix/action/write cleared it only beside
+// NOT_CONFIRMED, so INCONCLUSIVE leaked it; wave19A:
+// replay_cmd had the same leftover and now uses this).
+func honestClass(verdict oracle.Verdict, class oracle.Class) string {
+	if verdict != oracle.Confirmed {
+		return ""
+	}
+	return string(class)
 }
 
 func classOrDash(c string) string {
@@ -392,7 +408,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		return runMatrixMarkerlessCheck(engine, owner, as, ownerLabel, check, row, start)
 	}
 	if row.Name == "" {
-		row.Name = row.Method + " " + check.WriteURL
+		row.Name = row.Method + " " + models.RedactURL(check.WriteURL)
 	}
 	markerFile := check.MarkerFile
 	if markerFile == "" {
@@ -401,7 +417,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	marker, err := canaryfile.Read(markerFile)
 	if err != nil {
 		row.Verdict = string(oracle.Inconclusive)
-		row.Detail = "marker file unreadable or invalid: " + err.Error()
+		row.Detail = "marker file unreadable or invalid: " + errNoEcho(err, markerFile)
 		row.DurationMillis = time.Since(start).Milliseconds()
 		return row
 	}
@@ -435,13 +451,8 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		return row
 	}
 	row.Verdict = string(res.Decision.Verdict)
-	row.Class = string(res.Decision.Class)
+	row.Class = honestClass(res.Decision.Verdict, res.Decision.Class)
 	row.Rule = res.Decision.Rule
-	if res.Decision.Verdict == oracle.NotConfirmed {
-		// No finding class beside NOT_CONFIRMED
-		// (same rule as verify-write/gql-live).
-		row.Class = ""
-	}
 	row.CleanupVerified = res.CleanupVerified
 	row.Detail = res.Decision.Reason + " | cleanup: " + res.CleanupDetail
 	if res.Decision.Verdict != oracle.Confirmed {
@@ -460,13 +471,17 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		return row
 	}
 	decision := oracle.ConfirmTwice(res.Decision, second.Decision)
+	// The combined verdict replaces run 1's: a write not
+	// reproduced on the second clean run is INCONCLUSIVE,
+	// and must not keep run 1's CONFIRMED verdict, class,
+	// candidate flag or confirmed-reason detail.
+	row.Verdict = string(decision.Verdict)
+	row.Class = honestClass(decision.Verdict, decision.Class)
 	row.Rule = decision.Rule
 	row.Reportable = decision.Reportable
-	row.Candidate = !decision.Reportable
+	row.Candidate = decision.Verdict == oracle.Confirmed && !decision.Reportable
 	row.CleanupVerified = second.CleanupVerified
-	if decision.Reportable {
-		row.Detail = decision.Reason + " | cleanup: " + second.CleanupDetail
-	}
+	row.Detail = decision.Reason + " | cleanup: " + second.CleanupDetail
 	return row
 }
 
@@ -559,12 +574,13 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 			return row
 		}
 	}
-	judge := func(res replay.Result, neg, unauth string) oracle.Decision {
+	judge := func(res replay.Result, neg, unauth string, negFailed, unauthFailed bool) oracle.Decision {
 		return oracle.Judge(oracle.Input{
 			OwnerLabel: ownerLabel, AccessedAs: as.Label,
 			Replay: res, Registry: registry,
 			PrivateValues:       privateValues,
 			NegativeControlBody: neg, UnauthenticatedBody: unauth,
+			NegativeControlFailed: negFailed, UnauthenticatedFailed: unauthFailed,
 			OwnerStatus: ownerStatus,
 		})
 	}
@@ -582,31 +598,53 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 		row.DurationMillis = time.Since(start).Milliseconds()
 		return row
 	}
-	decision := oracle.ConfirmTwice(judge(first, "", ""), judge(second, "", ""))
+	decision := confirmTwiceBound(judge(first, "", "", false, false), judge(second, "", "", false, false), first.Exchange.URL, second.Exchange.URL)
 	if decision.Reportable {
-		negBody, unauthBody := "", ""
+		// Wave 14C fail-closed controls (see replay):
+		// an errored/refused/5xx control leg or a missing
+		// probe downgrades, never confirms past.
+		negBody, negFailed := "", true
 		// Probe reflection with whatever decided: the
 		// marker, or the deciding private value when the
-		// marker is absent from the replayed body.
+		// marker is absent from the replayed body in any
+		// spelling the oracle accepts.
 		probe := marker
-		if !strings.Contains(first.Exchange.ResponseBody, marker) &&
-			len(privateValues) > 0 {
+		if !oracle.ContainsValue(first.Exchange.ResponseBody, marker) && len(privateValues) > 0 {
 			probe = decidingProbe(decision, first.Exchange.ResponseBody, privateValues)
 		}
-		if u, err := parseControlURL(check.ReadURL, probe); err == nil {
-			junk := jsonExchange(ownerLabel, "GET", u, "")
-			if res, err := engine.Replay(context.Background(), junk, as); err == nil {
-				negBody = res.Exchange.ResponseBody
+		if probe != "" {
+			if u, err := parseControlURL(check.ReadURL, probe); err == nil {
+				junk := jsonExchange(ownerLabel, "GET", u, "")
+				res, err := engine.Replay(context.Background(), junk, as)
+				var negRes *replay.Result
+				if err == nil {
+					negRes = &res
+				}
+				negBody, negFailed = controlLegOutcome(negRes, err, true)
 			}
 		}
 		anon := models.Identity{Label: "unauthenticated"}
-		if res, err := engine.Replay(context.Background(), read, anon); err == nil {
-			unauthBody = res.Exchange.ResponseBody
+		unauthRes, unauthErr := engine.Replay(context.Background(), read, anon)
+		var unauthPtr *replay.Result
+		if unauthErr == nil {
+			unauthPtr = &unauthRes
 		}
-		decision = oracle.ConfirmTwice(judge(first, negBody, unauthBody), judge(second, negBody, unauthBody))
+		unauthBody, unauthFailed := controlLegOutcome(unauthPtr, unauthErr, false)
+		decision = confirmTwiceBound(
+			judge(first, negBody, unauthBody, negFailed, unauthFailed),
+			judge(second, negBody, unauthBody, negFailed, unauthFailed),
+			first.Exchange.URL, second.Exchange.URL)
 		if decision.Reportable {
-			if fresh, err := engine.ReplayFresh(context.Background(), read, as); err == nil {
-				decision = oracle.ClassifyCache(decision, judge(fresh, negBody, unauthBody))
+			fresh, err := engine.ReplayFresh(context.Background(), read, as)
+			if err != nil {
+				decision = oracle.ClassifyCache(decision, oracle.Decision{
+					Verdict: oracle.Inconclusive, Rule: oracle.RuleTransportError,
+					OwnerLabel: ownerLabel, AccessedAs: as.Label,
+					Reason: "cache-busted fresh leg could not run",
+				})
+			} else {
+				decision = oracle.ClassifyCache(decision,
+					judge(fresh, negBody, unauthBody, negFailed, unauthFailed))
 			}
 		}
 	}
@@ -631,11 +669,8 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 		}
 	}
 	row.Verdict = string(decision.Verdict)
-	row.Class = string(decision.Class)
+	row.Class = honestClass(decision.Verdict, decision.Class)
 	row.Rule = decision.Rule
-	if decision.Verdict == oracle.NotConfirmed {
-		row.Class = ""
-	}
 	row.Reportable = decision.Reportable
 	row.Candidate = decision.Verdict == oracle.Confirmed && !decision.Reportable
 	row.CleanupVerified = true
@@ -661,7 +696,7 @@ func runMatrixFunctionCheck(engine *replay.Engine, owner, as models.Identity, ch
 	}
 	row.Method = method
 	if row.Name == "" {
-		row.Name = method + " " + maskMatrixProof(check.URL, check.ExpectContains, check.ExpectAbsent)
+		row.Name = method + " " + models.RedactURL(maskMatrixProof(check.URL, check.ExpectContains, check.ExpectAbsent))
 	}
 	admin, low, err := resolveFunctionIdentities(check, owner, as, byLabel)
 	if err != nil {
@@ -686,7 +721,7 @@ func runMatrixFunctionCheck(engine *replay.Engine, owner, as models.Identity, ch
 		m, err := canaryfile.Read(markerFile)
 		if err != nil {
 			row.Verdict = string(oracle.Inconclusive)
-			row.Detail = "marker file unreadable or invalid: " + err.Error() +
+			row.Detail = "marker file unreadable or invalid: " + errNoEcho(err, markerFile) +
 				" (or declare expect_contains/expect_absent for this function check)"
 			row.DurationMillis = time.Since(start).Milliseconds()
 			return row
@@ -719,11 +754,8 @@ func runMatrixFunctionCheck(engine *replay.Engine, owner, as models.Identity, ch
 	}
 	d := res.Decision
 	row.Verdict = string(d.Verdict)
-	row.Class = string(d.Class)
+	row.Class = honestClass(d.Verdict, d.Class)
 	row.Rule = d.Rule
-	if d.Verdict == oracle.NotConfirmed {
-		row.Class = ""
-	}
 	row.Reportable = d.Reportable
 	row.Candidate = d.Verdict == oracle.Confirmed && !d.Reportable
 	row.CleanupVerified = res.CleanupVerified
@@ -763,25 +795,7 @@ func matrixReadMethod(check matrixCheck) string {
 // file + rename at 0600: the finding store is client
 // data at rest, and a crash mid-write must not tear it.
 func writeFileAtomic0600(path string, raw []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".finding-store-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return writeFileAtomicPerm(path, raw, 0o600)
 }
 
 // readURLCarrierRefusal refuses read-check URLs carrying
@@ -833,7 +847,7 @@ func readURLCarrierRefusal(rawURL string) string {
 func runMatrixMarkerlessCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel string, check matrixCheck, row matrixRow, start time.Time) matrixRow {
 	row.Method = "DELETE"
 	if row.Name == "" {
-		row.Name = "DELETE " + check.WriteURL
+		row.Name = "DELETE " + models.RedactURL(check.WriteURL)
 	}
 	run := func(writeURL, objectToken string) (stateverify.MarkerlessResult, error) {
 		return stateverify.RunMarkerlessDelete(context.Background(), stateverify.MarkerlessInput{
@@ -852,11 +866,8 @@ func runMatrixMarkerlessCheck(engine *replay.Engine, owner, as models.Identity, 
 		return row
 	}
 	row.Verdict = string(first.Decision.Verdict)
-	row.Class = string(first.Decision.Class)
+	row.Class = honestClass(first.Decision.Verdict, first.Decision.Class)
 	row.Rule = first.Decision.Rule
-	if first.Decision.Verdict == oracle.NotConfirmed {
-		row.Class = ""
-	}
 	row.CleanupVerified = first.CleanupVerified
 	row.Detail = first.Decision.Reason
 	if first.Decision.Verdict != oracle.Confirmed {
@@ -876,13 +887,10 @@ func runMatrixMarkerlessCheck(engine *replay.Engine, owner, as models.Identity, 
 	}
 	combined := oracle.CombineMarkerless(first.Decision, second.Decision)
 	row.Verdict = string(combined.Verdict)
-	row.Class = string(combined.Class)
+	row.Class = honestClass(combined.Verdict, combined.Class)
 	row.Rule = combined.Rule
-	if combined.Verdict == oracle.NotConfirmed {
-		row.Class = ""
-	}
 	row.Reportable = combined.Reportable && first.CleanupVerified && second.CleanupVerified
-	row.Candidate = !row.Reportable
+	row.Candidate = combined.Verdict == oracle.Confirmed && !row.Reportable
 	row.CleanupVerified = first.CleanupVerified && second.CleanupVerified
 	row.Detail = combined.Reason
 	return row

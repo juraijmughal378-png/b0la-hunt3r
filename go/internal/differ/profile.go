@@ -18,21 +18,25 @@ package differ
 //
 //   - JSON: request/trace/correlation IDs, server timing
 //     fields (server_time, duration_ms, …), ad-slot containers
-//     (ad, advertisement, sponsored_content, …) and tracking
-//     parameters (utm_*, gclid, fbclid, …), on top of every
-//     mask NormalizeBody already applies;
+//     (ad, advertisement, sponsored_content, …), tracking
+//     parameters (utm_*, gclid, fbclid, …), A/B-test variant /
+//     feature-flag bucket assignments and server/pod hostname
+//     fields, on top of every mask NormalizeBody already
+//     applies;
 //   - HTML: ad-slot elements and ad-network URLs, data-ad-*
 //     attributes, request-ID assignments, asset cache-busters,
 //     relative times ("2 minutes ago") and keyword-bound
 //     durations ("generated in 0.123 seconds"), plus tag/attr
-//     name case, attribute order and inter-tag whitespace;
+//     name case, attribute order, entity-spelling variants and
+//     text-node whitespace (never inside pre/textarea/script);
 //   - XML: leaf elements and attributes named for request IDs,
 //     CSRF/nonce, timestamps, timings and ad slots, the XML
 //     declaration, and inter-tag whitespace (UUID/hex object
 //     IDs in element text are NOT shape-masked here);
 //   - form (application/x-www-form-urlencoded): pair order,
 //     CSRF/session/secret, request-ID, tracking, ad and timing
-//     fields, with every other value preserved exactly;
+//     fields, and the legacy ';' separator before a key=value
+//     field, with every other value preserved exactly;
 //   - text: NormalizeBody's text masks plus relative times,
 //     keyword-bound durations, request-ID assignments and
 //     cache-buster parameters.
@@ -335,7 +339,7 @@ func normalizeJSONProfile(body string) (any, string, bool) {
 	if err != nil {
 		return nil, "", false
 	}
-	tree := NormalizeValue(profileMaskValue(parsed, 0))
+	tree := NormalizeValue(profileMaskValue(parsed, 0, ""))
 	canonical, err := jsonx.Canonical(tree)
 	if err != nil {
 		return nil, "", false
@@ -346,8 +350,11 @@ func normalizeJSONProfile(body string) (any, string, bool) {
 // profileMaskValue returns a copy of a parsed tree with
 // profile-masked fields replaced by their placeholder. States
 // (null, bool, empty/blank string) and canary-carrying values
-// are preserved; the input tree is never mutated.
-func profileMaskValue(value any, depth int) any {
+// are preserved; the input tree is never mutated. parentKey
+// is the enclosing field name, used only by the JSON residual
+// classes (an assignment child of an experiment object, a
+// name child of a pod object); array items inherit it.
+func profileMaskValue(value any, depth int, parentKey string) any {
 	if depth > maxNormalizeDepth {
 		return value
 	}
@@ -359,7 +366,7 @@ func profileMaskValue(value any, depth int) any {
 		out := &jsonx.Object{Values: make(map[string]any, len(v.Keys))}
 		for _, key := range v.Keys {
 			out.Keys = append(out.Keys, key)
-			out.Values[key] = profileMaskField(key, v.Values[key], depth)
+			out.Values[key] = profileMaskField(key, v.Values[key], depth, parentKey)
 		}
 		return out
 	case map[string]any:
@@ -368,13 +375,13 @@ func profileMaskValue(value any, depth int) any {
 		}
 		out := make(map[string]any, len(v))
 		for key, child := range v {
-			out[key] = profileMaskField(key, child, depth)
+			out[key] = profileMaskField(key, child, depth, parentKey)
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = profileMaskValue(item, depth+1)
+			out[i] = profileMaskValue(item, depth+1, parentKey)
 		}
 		return out
 	default:
@@ -382,10 +389,10 @@ func profileMaskValue(value any, depth int) any {
 	}
 }
 
-func profileMaskField(key string, child any, depth int) any {
-	placeholder := profileMaskForKey(key)
+func profileMaskField(key string, child any, depth int, parentKey string) any {
+	placeholder := jsonProfileMaskForKey(key, parentKey)
 	if placeholder == "" {
-		return profileMaskValue(child, depth+1)
+		return profileMaskValue(child, depth+1, key)
 	}
 	switch c := child.(type) {
 	case nil, bool:
@@ -397,7 +404,18 @@ func profileMaskField(key string, child any, depth int) any {
 		return maskedScalar(c, placeholder)
 	default:
 		if containsCanaryValue(child, depth+1) {
-			return profileMaskValue(child, depth+1)
+			return profileMaskValue(child, depth+1, key)
+		}
+		if placeholder == MaskExperiment || placeholder == MaskHost {
+			switch child.(type) {
+			case *jsonx.Object, map[string]any, []any:
+				// Residual classes mask scalar assignment/
+				// hostname values only. A container under
+				// such a key can carry private nested data,
+				// so it is recursed into, never collapsed
+				// wholesale like an ad slot.
+				return profileMaskValue(child, depth+1, key)
+			}
 		}
 		// Numbers and containers (an ad slot is usually an
 		// object/array) collapse to the placeholder; presence
@@ -493,7 +511,11 @@ func normalizeHTMLProfile(body string) string {
 	})
 	out = maskDynamicText(normalizeText(out))
 	out = sortHTMLAttrs(out)
-	out = interTagSpaceRe.ReplaceAllString(out, "><")
+	// Entity spellings and text-node whitespace (residual
+	// 2026-12-23); this also drops whitespace-only nodes
+	// between tags, the old inter-tag rule, while keeping
+	// <pre>/<textarea>/<script> content uncollapsed.
+	out = canonicalizeHTMLResidual(out)
 	return strings.TrimSpace(out)
 }
 
@@ -749,7 +771,9 @@ func xmlLeafPlaceholder(name string) string {
 // canonically, so "+" and "%20" spellings compare equal). A
 // bare key (no '=') stays distinct from key= (empty value).
 // Duplicate keys keep their multiplicity; their relative order
-// is not treated as semantic.
+// is not treated as semantic. The legacy ';' separator splits
+// only before a plain key=value field (splitFormChunks), so a
+// semicolon inside a value stays value content.
 func normalizeFormProfile(body string) string {
 	body = strings.TrimSpace(body)
 	if body == "" {
@@ -760,7 +784,7 @@ func normalizeFormProfile(body string) string {
 		hasEq      bool
 	}
 	var pairs []pair
-	for _, chunk := range strings.Split(body, "&") {
+	for _, chunk := range splitFormChunks(body) {
 		if chunk == "" {
 			continue
 		}
@@ -768,9 +792,25 @@ func normalizeFormProfile(body string) string {
 		key := formUnescape(rawKey)
 		value := formUnescape(rawValue)
 		if hasEq && strings.TrimSpace(value) != "" {
-			if placeholder := formMaskForKey(key); placeholder != "" {
+			if placeholder := formMaskForKey(key, value); placeholder != "" {
 				value = maskedScalar(value, placeholder)
+			} else if isIDSnake(snakeKey(key)) {
+				// Wave 13A: embedded credentials mask
+				// as in a JSON string leaf; a bare JWT
+				// under an ID-shaped field is identifier
+				// signal and stays, also as in JSON.
+				value = maskEmbeddedSecretsKeepJWT(value)
+			} else {
+				value = maskEmbeddedSecrets(value)
 			}
+		}
+		// Wave 13A: a secret-shaped key (provider token,
+		// secret assignment, JWT, …) is hashed, as in
+		// JSON — the key material never echoes, and
+		// distinct keys stay distinct. Classification
+		// above used the original key.
+		if secretShapedKey(key) {
+			key = hashKeyName(key)
 		}
 		pairs = append(pairs, pair{key, value, hasEq})
 	}
@@ -807,13 +847,14 @@ func formUnescape(s string) string {
 // formMaskForKey is profileMaskForKey plus the base classes
 // (session/secret/volatile), which the form profile must apply
 // itself because there is no base JSON/text pass.
-func formMaskForKey(key string) string {
+func formMaskForKey(key, value string) string {
 	if placeholder := profileMaskForKey(key); placeholder != "" {
 		return placeholder
 	}
 	snake := snakeKey(key)
 	switch {
-	case isSessionCredentialSnake(snake), isSecretSnake(snake):
+	case isSessionCredentialSnake(snake), isSecretSnake(snake),
+		isLongCodeValue(snake, value):
 		return MaskSecret
 	case sessionvalues.IsSessionField(key) && !isMetadataSnake(snake):
 		return MaskSession

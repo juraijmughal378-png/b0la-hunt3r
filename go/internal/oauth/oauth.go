@@ -74,6 +74,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -340,12 +341,15 @@ func normaliseParam(name string) string {
 	return lowered
 }
 
-// splitValues splits a space/comma/plus separated
+// splitValues splits a whitespace/comma/plus separated
 // parameter value (response_type and scope are
-// space-delimited lists; "+" is the form spelling).
+// space-delimited lists; "+" is the form spelling, and
+// a newline/tab spelling reaches stacks that split on
+// any whitespace, 2026-12-23).
 func splitValues(value string) []string {
 	return strings.FieldsFunc(value, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == ',' || r == '+'
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
+			r == '\v' || r == '\f' || r == ',' || r == '+'
 	})
 }
 
@@ -396,31 +400,44 @@ func addBodyParams(params *flowParams, body string) {
 		return
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		var decoded any
-		if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+		// Duplicate keys are a parser differential:
+		// first-wins and last-wins stacks disagree on
+		// response_type/redirect_uri, so every duplicate
+		// value is fed to add, exactly as duplicate
+		// query/form parameters already are. A plain
+		// Unmarshal into a map silently kept only the
+		// last spelling and could hide an implicit or
+		// external-redirect duplicate (2026-12-23).
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		root, ok := parseJSONNode(dec)
+		if !ok {
 			return
 		}
-		var walk func(value any, depth int)
-		walk = func(value any, depth int) {
+		if _, err := dec.Token(); err != io.EOF {
+			return // trailing garbage: not one JSON body
+		}
+		var walk func(node jsonNode, depth int)
+		walk = func(node jsonNode, depth int) {
 			if depth <= 0 {
 				return
 			}
-			switch v := value.(type) {
-			case map[string]any:
-				for key, item := range v {
-					switch normaliseParam(key) {
+			switch node.kind {
+			case '{':
+				for _, pair := range node.pairs {
+					switch normaliseParam(pair.key) {
 					case "responsetype", "granttype", "scope", "redirecturi", "postlogoutredirecturi", "redirecturl", "codechallenge", "codechallengemethod":
-						addJSONValue(params, key, item)
+						addJSONNodeValue(params, pair.key, pair.value)
 					}
-					walk(item, depth-1)
+					walk(pair.value, depth-1)
 				}
-			case []any:
-				for _, item := range v {
+			case '[':
+				for _, item := range node.elems {
 					walk(item, depth-1)
 				}
 			}
 		}
-		walk(decoded, 6)
+		walk(root, 6)
 		return
 	}
 	if values, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); values != nil {
@@ -429,6 +446,95 @@ func addBodyParams(params *flowParams, body string) {
 				params.add(name, value)
 			}
 		}
+	}
+}
+
+// jsonNode is one JSON value with object pairs kept in
+// order, duplicates included (2026-12-23). Only string
+// scalars carry flow parameters; other scalars reduce
+// to their kind.
+type jsonNode struct {
+	kind  byte // '{', '[', 's' string, 'x' other scalar
+	str   string
+	pairs []jsonPair
+	elems []jsonNode
+}
+
+type jsonPair struct {
+	key   string
+	value jsonNode
+}
+
+// parseJSONNode reads one JSON value from the token
+// stream. The decoder itself bounds nesting; a
+// malformed value reports false.
+func parseJSONNode(dec *json.Decoder) (jsonNode, bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return jsonNode{}, false
+	}
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			node := jsonNode{kind: '{'}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return jsonNode{}, false
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return jsonNode{}, false
+				}
+				value, ok := parseJSONNode(dec)
+				if !ok {
+					return jsonNode{}, false
+				}
+				node.pairs = append(node.pairs, jsonPair{key, value})
+			}
+			if _, err := dec.Token(); err != nil {
+				return jsonNode{}, false
+			}
+			return node, true
+		case '[':
+			node := jsonNode{kind: '['}
+			for dec.More() {
+				value, ok := parseJSONNode(dec)
+				if !ok {
+					return jsonNode{}, false
+				}
+				node.elems = append(node.elems, value)
+			}
+			if _, err := dec.Token(); err != nil {
+				return jsonNode{}, false
+			}
+			return node, true
+		}
+		return jsonNode{}, false
+	case string:
+		return jsonNode{kind: 's', str: v}, true
+	default:
+		return jsonNode{kind: 'x'}, true
+	}
+}
+
+func addJSONNodeValue(params *flowParams, name string, node jsonNode) {
+	switch node.kind {
+	case 's':
+		addJSONValue(params, name, node.str)
+	case '[':
+		items := make([]any, 0, len(node.elems))
+		for _, item := range node.elems {
+			if item.kind == 's' {
+				items = append(items, item.str)
+			} else {
+				items = append(items, nil)
+			}
+		}
+		addJSONValue(params, name, items)
+	default:
+		addJSONValue(params, name, nil)
 	}
 }
 
@@ -610,9 +716,51 @@ func parseOAuthExchange(ex models.Exchange) (*url.URL, bool) {
 		return nil, false
 	}
 	if !pathSuggestsOAuth(parsed.Path) {
-		return nil, false
+		// An asset-shaped tail (authorize.html,
+		// token.html) carrying flow parameters is a
+		// flow endpoint wearing a page extension, not
+		// a consent-page logo: the parameters, not the
+		// extension, decide (2026-12-23). A bare asset
+		// with no flow parameters still does not count.
+		if !oauthSegmentPresent(parsed.Path) ||
+			!hasFlowParams(paramsOf(parsed, ex)) {
+			return nil, false
+		}
 	}
 	return parsed, true
+}
+
+// hasFlowParams reports whether an exchange carries any
+// inventoried flow parameter.
+func hasFlowParams(params *flowParams) bool {
+	return len(params.responseTypes) > 0 || len(params.grantTypes) > 0 ||
+		len(params.scopes) > 0 || len(params.redirectCategories) > 0 ||
+		params.redirectPresent || params.codeChallenge ||
+		params.challengeMethod != ""
+}
+
+// oauthSegmentPresent reports whether any path segment
+// is an OAuth/OIDC marker, ignoring the asset-tail rule.
+func oauthSegmentPresent(path string) bool {
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		seg = strings.ToLower(seg)
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if dot := strings.LastIndex(seg, "."); dot > 0 {
+			seg = seg[:dot]
+		}
+		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '-' || r == '_'
+		}) {
+			if oauthSegments[part] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pathSuggestsOAuth reports whether any path segment is
@@ -1045,7 +1193,14 @@ func hostCategory(host string) string {
 			return RedirectPrivate
 		default:
 			if ip4 := ip.To4(); ip4 != nil &&
-				(ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127)) {
+				(ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) ||
+					// Benchmarking, IETF special-purpose,
+					// reserved and broadcast ranges are not
+					// a public host a code could be
+					// delivered to (2026-12-23).
+					(ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) ||
+					(ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0) ||
+					ip4[0] >= 240) {
 				return RedirectPrivate
 			}
 			return RedirectExternal

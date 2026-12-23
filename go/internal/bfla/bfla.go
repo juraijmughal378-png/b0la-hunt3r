@@ -383,8 +383,15 @@ func (in Input) validate() error {
 		return fmt.Errorf("%w: supply a canary marker or an expected-absent value, not both", ErrInvalidInput)
 	}
 	for name, v := range map[string]string{"expect-contains": in.ExpectContains, "expect-absent": in.ExpectAbsent} {
-		if v != "" && utf8.RuneCountInString(v) < oracle.MinPrivateValueLen {
-			return fmt.Errorf("%w: %s value is shorter than %d characters; short values collide with ordinary content and prove nothing", ErrInvalidInput, name, oracle.MinPrivateValueLen)
+		// The floor counts the trimmed value: an
+		// all-whitespace value (or a short core padded
+		// with spaces) collides with ordinary formatting
+		// exactly like a short one — pretty-printed admin
+		// and low bodies share indentation a compact
+		// control body may lack (review 2026-12-23;
+		// planlint already refused this shape).
+		if v != "" && utf8.RuneCountInString(strings.TrimSpace(v)) < oracle.MinPrivateValueLen {
+			return fmt.Errorf("%w: %s value is shorter than %d non-whitespace characters; short or whitespace values collide with ordinary content and prove nothing", ErrInvalidInput, name, oracle.MinPrivateValueLen)
 		}
 	}
 	if in.ExpectAbsent != "" && !in.stateMode() {
@@ -579,8 +586,12 @@ func stripAuthScheme(v string) string {
 // values, normalised (trimmed, surrounding quotes and
 // auth scheme stripped), from auth-shaped headers and
 // cookies. Both spellings are kept so an exact match
-// under any scheme still collides.
-func credentialValues(id models.Identity) map[string]bool {
+// under any scheme still collides. With includeNonAuth
+// every header value is collected too, so a credential
+// one side declares under an auth name still collides
+// when the other side carries the same value under an
+// innocuous name (review 2026-12-23).
+func credentialValues(id models.Identity, includeNonAuth bool) map[string]bool {
 	out := map[string]bool{}
 	add := func(v string) {
 		v = strings.TrimSpace(v)
@@ -629,7 +640,7 @@ func credentialValues(id models.Identity) map[string]bool {
 		}
 	}
 	for name, value := range id.AuthHeaders {
-		if authShaped(name) {
+		if includeNonAuth || authShaped(name) {
 			add(value)
 		}
 	}
@@ -640,15 +651,25 @@ func credentialValues(id models.Identity) map[string]bool {
 }
 
 // sharedCredential reports whether both identities
-// present the same credential value under any
-// auth-shaped header or cookie name, in any Bearer
+// present the same credential value, in any Bearer
 // spelling: the "low-privilege" replay would really
-// be the admin, manufacturing proof. Shared non-auth
-// headers (a tenant selector) do not count.
+// be the admin, manufacturing proof. A value one side
+// carries under an auth-shaped name (or as a cookie)
+// counts as a credential wherever the other side
+// carries it, including under an innocuous header name
+// a backend might read as auth. A value both sides
+// carry only under non-auth names (a tenant selector)
+// does not count.
 func sharedCredential(a, b models.Identity) bool {
-	bValues := credentialValues(b)
-	for v := range credentialValues(a) {
-		if bValues[v] {
+	aAuth, bAuth := credentialValues(a, false), credentialValues(b, false)
+	aAll, bAll := credentialValues(a, true), credentialValues(b, true)
+	for v := range aAuth {
+		if bAll[v] {
+			return true
+		}
+	}
+	for v := range bAuth {
+		if aAll[v] {
 			return true
 		}
 	}
@@ -1140,6 +1161,15 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		return p.finish(), err
 	}
 	p.res.Unauth = unauthRes
+	// Wave 14C: the public-access control sees encoded
+	// spellings too. Proof presence on the low leg stays
+	// raw-spelling (no new confirmations), but an
+	// unauthenticated body carrying the proof base64/hex/
+	// entity-encoded is public access, not a clean control.
+	if proof := in.fixedProof(); proof != "" && unauthRes.TransportErr == "" &&
+		oracle.ContainsControlValue(unauthRes.Exchange.ResponseBody, proof) {
+		unauthObs.ProofPresent = true
+	}
 
 	reflEcho, reflFailed, reflRes, err := p.reflection(ctx)
 	if err != nil {
@@ -1251,7 +1281,10 @@ func (p *probe) reflection(ctx context.Context) (echo, failed bool, res replay.R
 	if err != nil {
 		return false, false, replay.Result{}, err
 	}
-	echo = strings.Contains(res.Exchange.ResponseBody, value)
+	// Encoded echo is still echo (wave 14C): a control
+	// endpoint that base64/entity-encodes the junk value
+	// reflects input just as a raw echo does.
+	echo = oracle.ContainsControlValue(res.Exchange.ResponseBody, value)
 	// A refused control (401/403) never tested echo:
 	// it is not a clean control. A 404 with no echo is
 	// clean — the server processed the junk parameter
@@ -1267,6 +1300,23 @@ func (p *probe) reflection(ctx context.Context) (echo, failed bool, res replay.R
 	return echo, failed, res, nil
 }
 
+// validProofHash reports whether s is a non-empty hex
+// string, the shape hashOf produces. Length is not
+// pinned: short hex hashes in older records still bind
+// consistently across the two runs ConfirmTwice compares.
+func validProofHash(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !('0' <= r && r <= '9' || 'a' <= r && r <= 'f' ||
+			'A' <= r && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 // JudgeRun classifies one low-privilege run against
 // the admin baseline and controls. Deterministic only:
 // CONFIRMED requires the proof value or the
@@ -1276,8 +1326,31 @@ func (p *probe) reflection(ctx context.Context) (echo, failed bool, res replay.R
 // requires the second clean run via oracle.ConfirmTwice.
 func JudgeRun(obs RunObservation) oracle.Decision {
 	d := oracle.Decision{
-		Class: oracle.ClassFunctionLevel, OwnerLabel: obs.AdminLabel,
-		AccessedAs: obs.LowLabel,
+		Class:      oracle.ClassFunctionLevel,
+		OwnerLabel: strings.TrimSpace(obs.AdminLabel),
+		AccessedAs: strings.TrimSpace(obs.LowLabel),
+	}
+	// A self-access confirms nothing, however the proof
+	// flags read (mirrors oracle.Judge; ConfirmTwice also
+	// downgrades it, but a single-run CONFIRMED candidate
+	// naming one identity on both sides is already false).
+	if d.OwnerLabel == "" || d.AccessedAs == "" ||
+		strings.EqualFold(d.OwnerLabel, d.AccessedAs) {
+		d.Verdict, d.Rule = oracle.Inconclusive, oracle.RuleSameIdentity
+		d.Reason = "admin and low-privilege labels must be distinct named identities; a self-replay proves nothing"
+		return d
+	}
+	// A proof-kind run must bind the admin proof value by
+	// hash: an empty or non-hex hash names nothing the low
+	// identity can be said to have received, and must not
+	// ride raw into the reason string.
+	switch obs.ProofKind {
+	case ProofCanary, ProofPrivate, ProofState:
+		if !validProofHash(obs.ProofHash) {
+			d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
+			d.Reason = "proof value is not bound by a valid proof hash; privileged proof cannot be attributed"
+			return d
+		}
 	}
 	if obs.ProofKind == ProofCanary || obs.ProofKind == ProofState {
 		d.MarkerHash = obs.ProofHash
@@ -1335,7 +1408,7 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 			}
 			d.Verdict, d.Rule = oracle.Confirmed, RulePrivilegedProof
 			d.Reason = fmt.Sprintf("%s (low-privilege) received the privileged proof value (sha256 %s) that only the %s baseline serves; unauthenticated and reflection controls are clean (low-privilege status %d)",
-				obs.LowLabel, obs.ProofHash, obs.AdminLabel, low.Status)
+				d.AccessedAs, obs.ProofHash, d.OwnerLabel, low.Status)
 			return d
 		}
 		switch {
@@ -1408,7 +1481,7 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 		}
 		d.Verdict, d.Rule = oracle.Confirmed, RuleStateEffect
 		d.Reason = fmt.Sprintf("%s (low-privilege) achieved the privileged effect: admin verify read-back shows it after the %s action (status %d) and did not before; unauthenticated control achieved no effect",
-			obs.LowLabel, obs.Method, low.Status)
+			d.AccessedAs, obs.Method, low.Status)
 		return d
 	}
 	switch {

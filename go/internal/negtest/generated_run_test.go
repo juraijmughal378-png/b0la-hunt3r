@@ -27,7 +27,7 @@ const (
 	runCanary       = "CANARY-OWNER-ONLY-7f3a"
 	runOwnerToken   = "owner-test-token"
 	runAttackToken  = "attacker-test-token"
-	runChecksPerRun = 15 // 3 cases x 5 checks in the shell suite
+	runChecksPerRun = 16 // 3 cases x 5 checks + owner-canary-present on the GET case (lane G)
 )
 
 func runFindings() []Finding {

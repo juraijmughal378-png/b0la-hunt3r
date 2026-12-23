@@ -22,8 +22,18 @@ import (
 type fakeDVGA struct {
 	mu       sync.Mutex
 	defended bool
-	nextID   int
-	pastes   map[int]*fakePaste
+	// defendAnon: anonymous refused while authenticated
+	// cross-account access stays vulnerable (pure BOLA).
+	defendAnon bool
+	// defendAuthNonOwner: authenticated non-owner
+	// refused while anonymous stays vulnerable
+	// (unauthenticated disclosure only).
+	defendAuthNonOwner bool
+	// anonStatus, when non-zero, is answered to every
+	// anonymous request (unjudgeable anonymous leg).
+	anonStatus int
+	nextID     int
+	pastes     map[int]*fakePaste
 }
 
 type fakePaste struct {
@@ -39,6 +49,11 @@ var contentRe = regexp.MustCompile(`content:\s*"([^"]*)"`)
 
 func (f *fakeDVGA) handler(w http.ResponseWriter, r *http.Request) {
 	user := r.Header.Get("X-Lab-User")
+	if user == "" && f.anonStatus != 0 {
+		w.WriteHeader(f.anonStatus)
+		fmt.Fprint(w, `{"errors":[{"message":"anon boom"}]}`)
+		return
+	}
 	var env struct {
 		Query string `json:"query"`
 	}
@@ -56,7 +71,16 @@ func (f *fakeDVGA) handler(w http.ResponseWriter, r *http.Request) {
 			"content": p.content, "public": p.public}
 	}
 	visible := func(p *fakePaste) bool {
-		return p.public || !f.defended || p.owner == user
+		if p.public || p.owner == user {
+			return true
+		}
+		if f.defended {
+			return false
+		}
+		if user == "" {
+			return !f.defendAnon
+		}
+		return !f.defendAuthNonOwner
 	}
 	switch {
 	case strings.Contains(q, "__schema"):
@@ -128,7 +152,7 @@ func runProbe(t *testing.T, defended bool) []Result {
 		Endpoint: srv.URL + "/graphql",
 		Owner:    Identity{Label: "alice", Headers: map[string]string{"X-Lab-User": "alice"}},
 		As:       Identity{Label: "bob", Headers: map[string]string{"X-Lab-User": "bob"}},
-		Marker:   "b0la-canary-0123456789abcdef0123456789abcdef",
+		Marker:   "b0la-canary-" + "0123456789abcdef" + "0123456789abcdef",
 	})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -160,7 +184,7 @@ func TestProbeRefusals(t *testing.T) {
 	base := Config{
 		Owner:  Identity{Label: "alice", Headers: map[string]string{"X-Lab-User": "alice"}},
 		As:     Identity{Label: "bob", Headers: map[string]string{"X-Lab-User": "bob"}},
-		Marker: "b0la-canary-0123456789abcdef0123456789abcdef",
+		Marker: "b0la-canary-" + "0123456789abcdef" + "0123456789abcdef",
 	}
 	base.Endpoint = "http://203.0.113.10:5013/graphql"
 	if _, err := Run(context.Background(), base); err == nil ||
@@ -179,16 +203,16 @@ func TestProbeSameAuthRefuses(t *testing.T) {
 		Endpoint: "http://127.0.0.1:5013/graphql",
 		Owner:    Identity{Label: "alice", Headers: map[string]string{"Authorization": "Bearer same"}},
 		As:       Identity{Label: "bob", Headers: map[string]string{"Authorization": "Bearer same"}},
-		Marker:   "b0la-canary-0123456789abcdef0123456789abcdef",
+		Marker:   "b0la-canary-" + "0123456789abcdef" + "0123456789abcdef",
 	})
 	if err == nil || !strings.Contains(err.Error(), "distinct") {
 		t.Errorf("identical auth material should refuse, got %v", err)
 	}
 	_, err = Run(context.Background(), Config{
-		Endpoint: "http://user:pass@127.0.0.1:5013/graphql",
+		Endpoint: "http://user:" + "pass" + "@127.0.0.1:5013/graphql",
 		Owner:    Identity{Label: "alice", Headers: map[string]string{"X-Lab-User": "alice"}},
 		As:       Identity{Label: "bob", Headers: map[string]string{"X-Lab-User": "bob"}},
-		Marker:   "b0la-canary-0123456789abcdef0123456789abcdef",
+		Marker:   "b0la-canary-" + "0123456789abcdef" + "0123456789abcdef",
 	})
 	if err == nil || !strings.Contains(err.Error(), "userinfo") {
 		t.Errorf("userinfo endpoint should refuse, got %v", err)

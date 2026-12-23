@@ -1,35 +1,57 @@
 // Package proofcontract is the offline evidence-pack
-// contract: the second extra-session build of 2026-12-10.
+// contract: what an evidence pack must contain before
+// anything may be called a finding.
 //
-// B0LA-HUNT3R's thesis is "signals are cheap, findings
-// need evidence". The Week 3 replay engine and Week 4
-// oracle (both stopped by the user) will one day produce
-// findings; this package defines, in advance and in code,
-// what an evidence pack must contain before anything may
-// be called a finding — so the proof bar cannot quietly
-// lower itself when the engine arrives:
+// The replay engine (Week 3) and the deterministic oracle
+// (Week 4) are built and live-proven — confirmed read,
+// write, delete and function-level (BFLA) findings on lab
+// targets — and internal/evidence builds packs under this
+// contract, validating before anything is shipped. This
+// package is the bar those packs must clear, checked
+// offline without trusting the tool or re-hitting the
+// target, so the proof standard cannot quietly lower
+// itself:
 //
 //   - identity binding: an owner identity and a distinct
 //     accessed-as identity, named in the pack;
-//   - canary binding: the canary marker present only as a
-//     SHA-256 hash, never the raw marker;
+//   - proof binding: the proof value (canary marker,
+//     owner private value, or state-change value) present
+//     only as a SHA-256 hash, never raw. Schema v2 names
+//     the proof kind (and, for a private value, the field
+//     it came from) so a private-value hash is never
+//     mislabelled as a canary marker; the hash also stays
+//     in the legacy canary.marker_sha256 slot so v1
+//     consumers (index, dedupe, SARIF) keep working, and
+//     validation requires the two to agree;
 //   - exchange evidence: owner-baseline, accessed and
 //     reproduction exchanges, each with method, URL,
 //     status and SHA-256 hashes of the redacted request
-//     and response — verifiable offline without trusting
-//     the tool or re-hitting the target;
+//     and response;
 //   - oracle verdict: confirmed / refused / inconclusive
 //     with the deterministic rule that decided it;
 //   - reproduction: a confirmed verdict requires at
 //     least two runs with the second run independently
-//     confirming;
+//     confirming; v2 packs record the actual run count
+//     and a generated-at timestamp (UTC, RFC 3339);
+//   - write evidence (v2, write/delete findings): the
+//     write method, owner pre/post state hashes and
+//     statuses, and whether cleanup was verified — in
+//     the machine-readable pack, not only in prose;
 //   - safety attestation: scope hosts, allowed methods,
 //     redirects not followed out of scope, writes
-//     excluded — and every exchange URL's host must
-//     actually be inside the declared scope;
+//     excluded where claimed — and every exchange URL's
+//     host must actually be inside the declared scope;
 //   - redaction attestation: every exchange marked
 //     redacted, with the redacted field list named;
 //   - remediation: a fix recommendation, always.
+//
+// Schema versions: v1 is the original contract; v2 adds
+// the optional generated_at, proof and write sections.
+// A v1 pack (no v2 fields) still parses and validates
+// exactly as before. A pack carrying v2 fields must
+// declare schema_version 2, so an old reader fails
+// closed on fields it does not understand instead of
+// silently ignoring the proof/write record.
 //
 // This is contract and validation only. Nothing here
 // replays a request, runs an oracle, or confirms a
@@ -50,11 +72,25 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 )
 
-const SchemaVersion = 1
+// SchemaVersion is the current pack schema, emitted by
+// internal/evidence. LegacySchemaVersion packs (no
+// generated_at/proof/write sections) remain valid.
+const (
+	SchemaVersion       = 2
+	LegacySchemaVersion = 1
+)
+
+// Proof kinds: what the bound SHA-256 hash is a hash of.
+const (
+	ProofKindCanaryMarker = "canary_marker"
+	ProofKindPrivateValue = "private_value"
+	ProofKindStateChange  = "state_change"
+)
 
 const (
 	VerdictConfirmed    = "confirmed"
@@ -70,17 +106,66 @@ const (
 
 // Pack is one evidence pack under the contract.
 type Pack struct {
-	SchemaVersion int          `json:"schema_version"`
-	Tool          Tool         `json:"tool"`
-	Finding       Finding      `json:"finding"`
-	Identities    Identities   `json:"identities"`
-	Canary        Canary       `json:"canary"`
-	Exchanges     []Exchange   `json:"exchanges"`
-	Oracle        Oracle       `json:"oracle"`
-	Reproduction  Reproduction `json:"reproduction"`
-	Safety        Safety       `json:"safety"`
-	Redaction     Redaction    `json:"redaction"`
-	Remediation   string       `json:"remediation"`
+	SchemaVersion int `json:"schema_version"`
+	// GeneratedAt is when the pack was generated (UTC,
+	// RFC 3339). Schema v2; empty in legacy v1 packs.
+	GeneratedAt  string       `json:"generated_at,omitempty"`
+	Tool         Tool         `json:"tool"`
+	Finding      Finding      `json:"finding"`
+	Identities   Identities   `json:"identities"`
+	Canary       Canary       `json:"canary"`
+	Proof        *Proof       `json:"proof,omitempty"`
+	Exchanges    []Exchange   `json:"exchanges"`
+	Oracle       Oracle       `json:"oracle"`
+	Reproduction Reproduction `json:"reproduction"`
+	Write        *Write       `json:"write,omitempty"`
+	Safety       Safety       `json:"safety"`
+	Redaction    Redaction    `json:"redaction"`
+	Remediation  string       `json:"remediation"`
+}
+
+// Proof binds the finding to its proof value by hash
+// only (schema v2). Kind says what ValueSHA256 is a hash
+// of; Field names the owner field a private value came
+// from (recorded for private_value when known — the
+// object-level builder requires it; a function-level
+// proof may have no field name — empty otherwise).
+// The raw proof value never appears in a pack.
+// ValueSHA256 must equal Canary.MarkerSHA256: that slot
+// is the legacy binding every v1 consumer reads, and
+// Proof exists to label it honestly, not to fork it.
+type Proof struct {
+	Kind        string `json:"kind"`
+	Field       string `json:"field,omitempty"`
+	ValueSHA256 string `json:"value_sha256"`
+}
+
+// Write is the machine-readable state-verification
+// record of a write/delete finding (schema v2): owner
+// pre/post canonical state hashes and statuses, and
+// whether cleanup (restore/re-plant) was verified.
+// CleanupVerified serialises even when false, so
+// "recorded, not verified" is distinguishable from
+// "not recorded" (no write section at all).
+type Write struct {
+	Method          string `json:"method"`
+	PreStateSHA256  string `json:"pre_state_sha256"`
+	PostStateSHA256 string `json:"post_state_sha256"`
+	PreStatus       int    `json:"pre_status"`
+	PostStatus      int    `json:"post_status"`
+	CleanupVerified bool   `json:"cleanup_verified"`
+	CleanupDetail   string `json:"cleanup_detail,omitempty"`
+}
+
+// ProofValueSHA256 returns the hash binding this pack's
+// proof value: the v2 proof section when present, else
+// the legacy canary slot (the same value in any valid
+// pack that carries both).
+func (p Pack) ProofValueSHA256() string {
+	if p.Proof != nil && p.Proof.ValueSHA256 != "" {
+		return p.Proof.ValueSHA256
+	}
+	return p.Canary.MarkerSHA256
 }
 
 type Tool struct {
@@ -144,6 +229,11 @@ type Result struct {
 	Valid    bool
 	Problems []string
 }
+
+// maxReproductionRuns bounds the recorded run count to
+// something a real session could have produced; a pack
+// claiming more is corrupt or fabricated, not stronger.
+const maxReproductionRuns = 100000
 
 var (
 	hashRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -442,8 +532,20 @@ func Validate(pack Pack) Result {
 		problems = append(problems, redactMarkers(fmt.Sprintf(format, args...)))
 	}
 
-	if pack.SchemaVersion != SchemaVersion {
-		add("schema_version must be %d, got %d", SchemaVersion, pack.SchemaVersion)
+	if pack.SchemaVersion != LegacySchemaVersion && pack.SchemaVersion != SchemaVersion {
+		add("schema_version must be %d or %d, got %d",
+			LegacySchemaVersion, SchemaVersion, pack.SchemaVersion)
+	}
+	if pack.SchemaVersion == LegacySchemaVersion &&
+		(pack.GeneratedAt != "" || pack.Proof != nil || pack.Write != nil) {
+		// A v1 label on v2 fields would let an old reader
+		// validate a pack while ignoring its proof/write
+		// record. Downgrading the label is tampering.
+		add("schema_version %d packs must not carry v2 fields (generated_at/proof/write); declare schema_version %d",
+			LegacySchemaVersion, SchemaVersion)
+	}
+	if pack.GeneratedAt != "" && !validGeneratedAt(pack.GeneratedAt) {
+		add("generated_at must be a UTC RFC 3339 timestamp (e.g. 2026-12-23T10:00:00Z), got %q", pack.GeneratedAt)
 	}
 	if strings.TrimSpace(pack.Tool.Name) == "" {
 		add("tool.name is required")
@@ -488,6 +590,9 @@ func Validate(pack Pack) Result {
 	if !hashRe.MatchString(pack.Canary.MarkerSHA256) {
 		add("canary.marker_sha256 must be a lowercase SHA-256 hex hash (never the raw marker)")
 	}
+	if pack.Proof != nil {
+		validateProof(pack, add)
+	}
 
 	scopeHosts := map[string]bool{}
 	for _, h := range pack.Safety.ScopeHosts {
@@ -515,6 +620,9 @@ func Validate(pack Pack) Result {
 	}
 	if pack.Safety.RedirectsFollowed {
 		add("safety.redirects_followed must be false: proof traffic must not follow redirects out of scope")
+	}
+	if pack.Write != nil {
+		validateWrite(pack, allowedMethods, add)
 	}
 
 	roles := map[string]int{}
@@ -593,6 +701,10 @@ func Validate(pack Pack) Result {
 	if pack.Reproduction.Runs < 0 {
 		add("reproduction.runs must not be negative, got %d", pack.Reproduction.Runs)
 	}
+	if pack.Reproduction.Runs > maxReproductionRuns {
+		add("reproduction.runs %d is implausible (max %d); record the actual run count",
+			pack.Reproduction.Runs, maxReproductionRuns)
+	}
 	if pack.Oracle.Verdict == VerdictConfirmed {
 		if pack.Reproduction.Runs < 2 {
 			add("a confirmed verdict requires reproduction.runs >= 2, got %d", pack.Reproduction.Runs)
@@ -635,6 +747,97 @@ func Validate(pack Pack) Result {
 	return Result{Valid: len(problems) == 0, Problems: problems}
 }
 
+// validGeneratedAt reports whether s is a canonical UTC
+// RFC 3339 timestamp naming a real generation time.
+// Validation never compares against the wall clock (an
+// offline check must not change its answer tomorrow), so
+// a future timestamp is the producer's claim to defend,
+// but the zero time and non-UTC offsets are malformed.
+func validGeneratedAt(s string) bool {
+	if !strings.HasSuffix(s, "Z") {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil || t.IsZero() {
+		return false
+	}
+	// Canonical spelling only: no leap-second or
+	// trimmed-zero variants a second reader might
+	// interpret differently.
+	return t.Format(time.RFC3339Nano) == s ||
+		t.Format(time.RFC3339) == s
+}
+
+// validateProof checks the v2 proof binding: known kind,
+// hash-only value, field discipline, agreement with the
+// legacy canary slot, and agreement with the oracle rule
+// when the rule is one of the known deterministic names.
+func validateProof(pack Pack, add func(string, ...any)) {
+	proof := pack.Proof
+	switch proof.Kind {
+	case ProofKindCanaryMarker, ProofKindPrivateValue, ProofKindStateChange:
+	default:
+		add("proof.kind must be canary_marker|private_value|state_change, got %q", proof.Kind)
+	}
+	if !hashRe.MatchString(proof.ValueSHA256) {
+		add("proof.value_sha256 must be a lowercase SHA-256 hex hash (never the raw proof value)")
+	} else if hashRe.MatchString(pack.Canary.MarkerSHA256) &&
+		proof.ValueSHA256 != pack.Canary.MarkerSHA256 {
+		add("proof.value_sha256 must equal canary.marker_sha256 (one proof binding, labelled by proof.kind)")
+	}
+	field := strings.TrimSpace(proof.Field)
+	if proof.Field != "" && field == "" {
+		add("proof.field must not be blank")
+	}
+	if proof.Kind != ProofKindPrivateValue && field != "" {
+		add("proof.field must be empty unless proof.kind is private_value, got %q", proof.Field)
+	}
+	if len(proof.Field) > 256 {
+		add("proof.field is implausibly long (%d chars)", len(proof.Field))
+	}
+	// A known oracle rule names its proof kind; a pack
+	// whose proof section disagrees is mislabelled.
+	switch strings.TrimSpace(pack.Oracle.Rule) {
+	case "owner_private_value_match":
+		if proof.Kind != ProofKindPrivateValue {
+			add("oracle.rule is owner_private_value_match but proof.kind is %q, want private_value", proof.Kind)
+		}
+	case "canary_marker_match":
+		if proof.Kind != ProofKindCanaryMarker {
+			add("oracle.rule is canary_marker_match but proof.kind is %q, want canary_marker", proof.Kind)
+		}
+	}
+}
+
+// validateWrite checks the v2 write/cleanup record:
+// a real write method the safety section admits to,
+// hash-only pre/post state, real statuses. Cleanup may
+// honestly be unverified — that is recorded, not
+// rejected — but it may not contradict writes_excluded.
+func validateWrite(pack Pack, allowedMethods map[string]bool, add func(string, ...any)) {
+	w := pack.Write
+	if !writeMethods[w.Method] {
+		add("write.method must be an uppercase write method (POST|PUT|PATCH|DELETE), got %q", w.Method)
+	} else if len(allowedMethods) > 0 && !allowedMethods[w.Method] {
+		add("write.method %q is not in safety.methods", w.Method)
+	}
+	if pack.Safety.WritesExcluded {
+		add("write section present but safety.writes_excluded is true")
+	}
+	if !hashRe.MatchString(w.PreStateSHA256) {
+		add("write.pre_state_sha256 must be a lowercase SHA-256 hex hash")
+	}
+	if !hashRe.MatchString(w.PostStateSHA256) {
+		add("write.post_state_sha256 must be a lowercase SHA-256 hex hash")
+	}
+	if w.PreStatus < 100 || w.PreStatus > 599 {
+		add("write.pre_status must be an HTTP status, got %d", w.PreStatus)
+	}
+	if w.PostStatus < 100 || w.PostStatus > 599 {
+		add("write.post_status must be an HTTP status, got %d", w.PostStatus)
+	}
+}
+
 // packTextFields names every free-text string in the pack
 // for the raw-marker scan.
 func packTextFields(pack Pack) map[string]string {
@@ -651,6 +854,15 @@ func packTextFields(pack Pack) map[string]string {
 		"oracle.rule":            pack.Oracle.Rule,
 		"oracle.detail":          pack.Oracle.Detail,
 		"remediation":            pack.Remediation,
+		"generated_at":           pack.GeneratedAt,
+	}
+	if pack.Proof != nil {
+		fields["proof.kind"] = pack.Proof.Kind
+		fields["proof.field"] = pack.Proof.Field
+	}
+	if pack.Write != nil {
+		fields["write.method"] = pack.Write.Method
+		fields["write.cleanup_detail"] = pack.Write.CleanupDetail
 	}
 	for i, h := range pack.Safety.ScopeHosts {
 		fields[fmt.Sprintf("safety.scope_hosts[%d]", i)] = h

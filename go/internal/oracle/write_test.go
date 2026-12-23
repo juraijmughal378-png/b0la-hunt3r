@@ -75,7 +75,9 @@ func TestFieldStrippedClassAndCacheClassify(t *testing.T) {
 		t.Fatalf("field stripped: got %+v", d)
 	}
 	_ = c
-	plain := Decision{Verdict: Confirmed, Class: ClassObjectRead, Reportable: true}
+	plain := Decision{Verdict: Confirmed, Class: ClassObjectRead, Rule: RuleCanaryMarker,
+		OwnerLabel: "alice", AccessedAs: "bob", MarkerHash: strings.Repeat("a", 64),
+		Reportable: true, Reproductions: 2}
 	fresh := Decision{Verdict: NotConfirmed}
 	out := ClassifyCache(plain, fresh)
 	if out.Class != ClassCacheLeak || out.Verdict != Inconclusive || out.Reportable {

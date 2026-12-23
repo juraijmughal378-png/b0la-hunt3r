@@ -181,8 +181,14 @@ func TestWave60PaddingSecretsAggregation(t *testing.T) {
 	}
 	ex := wave60Page("https://app.example.test/a%0AFAKE-LINE", wave60Cross)
 	got = Analyze([]models.Exchange{ex})
-	if len(got) != 1 || strings.Contains(got[0].Detail(), "\n") ||
-		!strings.Contains(got[0].Template, "%0A") {
+	// Wave 7B superseded the original wave-60 %0A-preserving
+	// pin: models.FoldPathSegment now folds any segment
+	// carrying a control character (here the decoded %0A)
+	// to {redacted}, so neither the newline nor the forged
+	// line text reaches the template or Detail at all.
+	if len(got) != 1 || got[0].Template != "/{redacted}" ||
+		strings.Contains(got[0].Detail(), "\n") ||
+		strings.Contains(got[0].Detail(), "FAKE") {
 		t.Fatalf("template newline survived: %+v", got)
 	}
 	secret := "SECRET60-VALUE"
