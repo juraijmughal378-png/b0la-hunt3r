@@ -34,6 +34,8 @@ const (
 	KindDirect       = "direct_field"
 	KindMutation     = "mutation"
 	KindDeleteLike   = "delete_mutation"
+	KindWriteLike    = "write_like"
+	KindUnknown      = "unknown_operation"
 	KindIntrospect   = "introspection"
 	KindSubscription = "subscription"
 )
@@ -77,9 +79,29 @@ type Probe struct {
 // lowercase and re-admit the false friends.
 var deleteLikeRe = regexp.MustCompile(
 	`^(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop)([A-Z_]|$)` +
-		`|(?i:delete|remove|destroy|erase)$` +
-		`|[a-z](Delete|Remove|Destroy|Erase|Wipe)([A-Z_]|$)` +
-		`|_(?i:delete|remove|destroy|erase|wipe)(_|$)`)
+		`|(?i:delete|remove|destroy|erase|purge|archive|trash|wipe|drop)$` +
+		`|[a-z](Delete|Remove|Destroy|Erase|Wipe|Purge|Archive|Trash|Drop)([A-Z_]|$)` +
+		`|_(?i:delete|remove|destroy|erase|wipe|purge|archive|trash|drop)(_|$)`)
+
+// writeLikeRe is deleteLikeRe's sibling for the other
+// write verbs (lane N): a query/subscription root named
+// updateInvoice, cancelInvoice or createInvoice was
+// planned as a direct read and rendered into the aliased
+// read query, although the delete-named case already
+// established that bad-but-real APIs mutate on query.
+// Same segment boundaries, so createdAt, updatedAt,
+// cancelledInvoices, paymentMethods, settings and
+// address stay reads.
+var writeLikeRe = regexp.MustCompile(
+	`^(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge)([A-Z_]|$)` +
+		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge)([A-Z_]|$)` +
+		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge)(_|$)`)
+
+func isWriteLike(field string) bool {
+	// changeLog is a read listing, not a write verb
+	// segment; "change" is deliberately not a verb here.
+	return writeLikeRe.MatchString(field)
+}
 
 // Plan builds the probe list from inventory entries.
 // Refused-only and inconclusive-only paths stay on the
@@ -127,8 +149,24 @@ func Plan(entries []graphql.Entry) []Probe {
 			p.Kind, p.Priority, p.StateChanging = KindDeleteLike, 15, true
 			p.Proof = "owner post-state shows the canary object gone/soft-deleted after the other identity's delete-named query, reproduced on a fresh canary (stateverify)"
 		case op == "mutation":
+			// Mutation authority wins over every field
+			// label: a mutation node/__schema is still
+			// state-changing.
 			p.Kind, p.Priority, p.StateChanging = KindMutation, 40, true
 			p.Proof = "owner pre/post state change under the other identity's mutation (stateverify), reproduced twice; mutation payload echo is not proof"
+		case op != "query" && op != "subscription":
+			// Unknown operation authority (persisted,
+			// empty, anything else, lane N): the server
+			// may run a mutation behind it, so it is
+			// never planned or rendered as a read.
+			p.Kind, p.Priority, p.StateChanging = KindUnknown, 40, true
+			p.Proof = "resolve the operation type first (persisted/unknown operations may be mutations); until proven a query, treat as state-changing and confirm via owner pre/post state (stateverify)"
+		case isWriteLike(field):
+			// Write-named query/subscription: same
+			// reasoning as delete-named, never rendered
+			// into the aliased read query.
+			p.Kind, p.Priority, p.StateChanging = KindWriteLike, 15, true
+			p.Proof = "owner pre/post state change after the other identity's write-named query/subscription, reproduced on a fresh canary (stateverify); a served payload alone proves nothing"
 		case op == "subscription":
 			p.Kind, p.Priority = KindSubscription, 60
 			p.Proof = "owner's canary marker delivered to the other identity's subscription, absent from that identity's baseline, reproduced twice"
@@ -291,7 +329,7 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 		label := stripControls(p.RootField)
 		op := strings.ToLower(strings.TrimSpace(p.Operation))
 		if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) ||
-			(op != "" && op != "query") || deleteLikeRe.MatchString(p.RootField) {
+			op != "query" || deleteLikeRe.MatchString(p.RootField) || isWriteLike(p.RootField) {
 			skipped = append(skipped, label+" ("+stripControls(p.Kind)+")")
 			continue
 		}
@@ -331,7 +369,7 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 func readArg(p Probe) (string, bool) {
 	op := strings.ToLower(strings.TrimSpace(p.Operation))
 	if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) ||
-		(op != "" && op != "query") || deleteLikeRe.MatchString(p.RootField) ||
+		op != "query" || deleteLikeRe.MatchString(p.RootField) || isWriteLike(p.RootField) ||
 		!fieldNameRe.MatchString(p.RootField) {
 		return "", false
 	}

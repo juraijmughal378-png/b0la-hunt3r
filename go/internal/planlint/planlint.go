@@ -314,7 +314,11 @@ func HasErrors(problems []Problem) bool {
 // absolute http(s), is whitespace-padded, carries
 // embedded credentials or an out-of-range port; a
 // write check whose method is not PUT/PATCH/DELETE/
-// POST or that has no write_url; an invalid
+// POST or that has no write_url; a write/restore leg
+// not bound to the read_url canary object (same object,
+// one nested parent-id swap for write only, or the
+// object id in the leg body; endpoint bodies naming a
+// different id than the snapshot); an invalid
 // restore_method; blank (whitespace-only) restore/
 // verify URLs or identity labels; {{marker}} in a
 // write_body or in a read/write check URL (never
@@ -437,10 +441,12 @@ func Lint(plan Plan) []Problem {
 		if rm := strings.ToUpper(strings.TrimSpace(check.ReadMethod)); rm != "" && rm != "GET" && rm != "POST" && rm != "QUERY" {
 			add(label, SeverityError, "read_method must be GET, POST (GraphQL query) or QUERY")
 		}
-		if strings.TrimSpace(check.ReadBody) != "" && !stateverify.IsSafeReadBody(check.ReadMethod, check.ReadBody) {
+		if strings.TrimSpace(check.ReadBody) != "" &&
+			(!stateverify.IsSafeReadBody(check.ReadMethod, check.ReadBody) ||
+				queryBodyDestructiveAction(check.ReadMethod, check.ReadBody)) {
 			add(label, SeverityError, "read_body is not a safe read body (single GraphQL query, or QUERY with a mutation-free JSON filter); mutation/subscription/batch documents are refused")
 		}
-		if markerLike.MatchString(check.ReadBody) {
+		if readBodyHasMarker(check.ReadBody) {
 			add(label, SeverityError, "read_body contains {{marker}}: the marker must never be sent in a read leg")
 		}
 		if kind == "markerless-delete" {
@@ -468,10 +474,22 @@ func Lint(plan Plan) []Problem {
 				add(label, SeverityError, "second_object_token equals object_token: the second run needs a fresh object")
 			}
 		}
-		if kind == "read" {
+		// The read_url leg is a snapshot read for write
+		// and markerless-delete kinds too, not only for
+		// read kind: a destructive snapshot URL mutates
+		// as owner/other identity and manufactures or
+		// destroys proof (wave 7A). Function checks name
+		// their read leg verify_url instead.
+		if kind == "read" || kind == "write" || kind == "markerless-delete" {
 			if act := destructiveActionSegment(check.ReadURL); act != "" {
 				add(label, SeverityError,
-					"read check targets a destructive action (%s); use write/function kind with restore, a read leg must never mutate", act)
+					"read_url targets a destructive action (%s); use write/function kind with restore, a read leg must never mutate", act)
+			}
+		}
+		if kind == "function" && strings.TrimSpace(check.VerifyURL) != "" {
+			if act := destructiveActionSegment(check.VerifyURL); act != "" {
+				add(label, SeverityError,
+					"verify_url targets a destructive action (%s); the verify leg is a read and must never mutate", act)
 			}
 		}
 		if strings.TrimSpace(check.WriteURL) != "" {
@@ -618,14 +636,48 @@ func lintWrite(add addFunc, label string, check Check) {
 		add(label, SeverityError, "write check is missing write_url")
 	}
 
+	// Target binding (wave 18A): mirror stateverify's
+	// pre-traffic refusal offline. The write leg must
+	// address the canary object read_url proves — same
+	// object, a nested parent swap (exactly one earlier
+	// id segment differs, child id identical), or the
+	// object id delimited in the write body (GraphQL
+	// mutation endpoint). Restore never swaps: it must
+	// address the owner object itself. Only judged when
+	// both URLs are individually lint-valid, so a broken
+	// URL reports its own error without cascade.
+	if bindableURL(check.ReadURL) && bindableURL(check.WriteURL) {
+		if !sameObjectTarget(check.ReadURL, check.WriteURL) &&
+			!nestedSwapTarget(check.ReadURL, check.WriteURL) &&
+			!bodyAddressesObject(check.ReadURL, check.WriteURL, check.WriteBody) {
+			add(label, SeverityError,
+				"write_url does not address the canary object read_url addresses (same object, one nested parent-id swap, or the object id in write_body); the runner refuses an unbound write target")
+		} else if bodyIDSwap(check.ReadURL, check.ReadBody, check.WriteBody) {
+			add(label, SeverityError,
+				"write_body names a different object id than read_body: the snapshot proves one object and the write would mutate another")
+		}
+	}
+	if hasRestore && bindableURL(check.ReadURL) && bindableURL(check.RestoreURL) {
+		if !sameObjectTarget(check.ReadURL, check.RestoreURL) &&
+			!bodyAddressesObject(check.ReadURL, check.RestoreURL, check.RestoreBody) {
+			add(label, SeverityError,
+				"restore_url does not address the canary object read_url addresses; restore must address the owner object itself, never the swapped peer-parent URL")
+		} else if bodyIDSwap(check.ReadURL, check.ReadBody, check.RestoreBody) {
+			add(label, SeverityError,
+				"restore_body names a different object id than read_body: cleanup would mutate a different object than the snapshot proves")
+		}
+	}
+
 	if method == "DELETE" && !hasRestore {
 		add(label, SeverityWarning,
 			"DELETE without restore_url: a confirmed delete is candidate only (no second clean run possible; re-plant or supply restore)")
 	}
-	if method == "POST" && !hasRestore {
+	// PUT/PATCH to a custom action mutate just as POST
+	// does; DELETE already warned above (wave 7A).
+	if (method == "POST" || method == "PUT" || method == "PATCH") && !hasRestore {
 		if act := destructiveActionSegment(check.WriteURL); act != "" {
 			add(label, SeverityWarning,
-				"POST to destructive action (%s) without restore_url: a confirmed action is candidate only (no second clean run possible; re-plant or supply restore)", act)
+				"%s to destructive action (%s) without restore_url: a confirmed action is candidate only (no second clean run possible; re-plant or supply restore)", method, act)
 		}
 	}
 
@@ -649,34 +701,376 @@ func lintWrite(add addFunc, label string, check Check) {
 // Duplicated so planlint stays dependency-free.
 const minExpectLen = 8
 
-// destructiveActionSegment reports whether the URL's
-// last path segment names a destructive custom action
-// (exact segment or hyphen/underscore word, so
-// "delete-export" counts but "deleted-items" and
-// "shareholder-report" do not).
+// destructiveWords name state-changing custom actions
+// when they appear as a whole word in a path segment,
+// a query/matrix carrier value, or a QUERY body action
+// value. Whole-word only: "deleted-items" and
+// "shareholder-report" stay clean.
+var destructiveWords = map[string]bool{
+	"delete": true, "remove": true, "destroy": true,
+	"wipe": true, "purge": true, "transfer": true,
+	"grant": true, "revoke": true, "reset": true,
+	"share": true, "archive": true, "publish": true,
+	"duplicate": true, "clone": true, "star": true,
+	"pin": true,
+	// Wave 7A: approve/reject/restore/undelete mutate
+	// just as share does (approve was already a
+	// destructive QUERY body value in readbody).
+	"approve": true, "reject": true, "restore": true,
+	"undelete": true,
+}
+
+// actionWords splits s into lower-cased words on every
+// non-alphanumeric separator and on lower-to-upper
+// camel humps: "deleteNote", "delete-note",
+// "notes:delete" and "/delete" all yield a "delete"
+// word, while "deleted" stays one word.
+func actionWords(s string) []string {
+	var words []string
+	var cur []rune
+	prevLower := false
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9') {
+			flush()
+			prevLower = false
+			continue
+		}
+		if prevLower && r >= 'A' && r <= 'Z' {
+			flush()
+		}
+		cur = append(cur, r)
+		prevLower = r >= 'a' && r <= 'z'
+	}
+	flush()
+	return words
+}
+
+// decodeSegment repeatedly percent-decodes a path
+// segment (bounded), so a double-encoded spelling
+// ("%2564elete") is judged as the action a
+// double-decoding server would route.
+func decodeSegment(seg string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || decoded == seg {
+			return seg
+		}
+		seg = decoded
+	}
+	return seg
+}
+
+// carrierAction judges one query/matrix parameter: an
+// action-shaped name whose value names a destructive
+// action, or a method-tunnel name carrying a mutating
+// method, returns the offending word.
+func carrierAction(name, value string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "action", "operation", "op", "cmd", "command",
+		"verb", "intent":
+		for _, w := range actionWords(value) {
+			if destructiveWords[w] {
+				return w
+			}
+		}
+	case "_method", "method":
+		switch strings.ToUpper(strings.TrimSpace(value)) {
+		case "PUT", "PATCH", "DELETE", "POST":
+			return strings.ToLower(strings.TrimSpace(value))
+		}
+	}
+	return ""
+}
+
+// carrierParams splits a query or matrix parameter
+// string on '&' and ';' (some stacks treat ';' as a
+// separator) and judges each decoded pair.
+func carrierParams(params string) string {
+	for _, pair := range strings.FieldsFunc(params,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		name, value, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			value = decoded
+		}
+		if act := carrierAction(decodeSegment(name), decodeSegment(value)); act != "" {
+			return act
+		}
+	}
+	return ""
+}
+
+// segmentAction judges one path segment: matrix
+// parameters are carriers, a format extension
+// (.json/.xml/.html) is routing decoration, and the
+// remaining name is word-split.
+func segmentAction(seg string) string {
+	name, matrix, hasMatrix := strings.Cut(seg, ";")
+	if hasMatrix {
+		if act := carrierParams(matrix); act != "" {
+			return act
+		}
+	}
+	name = decodeSegment(strings.TrimSpace(name))
+	for _, ext := range []string{".json", ".xml", ".html"} {
+		if strings.HasSuffix(strings.ToLower(name), ext) {
+			name = name[:len(name)-len(ext)]
+			break
+		}
+	}
+	for _, w := range actionWords(name) {
+		if destructiveWords[w] {
+			return w
+		}
+	}
+	return ""
+}
+
+// idLikeSegment mirrors replayplan's id test (digits,
+// UUID, or a long letter+digit token, extension
+// ignored) so the action zone after an object id can
+// be told from a collection name before it.
+func idLikeSegment(seg string) bool {
+	name, _, _ := strings.Cut(seg, ";")
+	name = decodeSegment(strings.TrimSpace(name))
+	for _, ext := range []string{".json", ".xml", ".html"} {
+		if strings.HasSuffix(strings.ToLower(name), ext) {
+			name = name[:len(name)-len(ext)]
+			break
+		}
+	}
+	if name == "" {
+		return false
+	}
+	digits := true
+	for _, r := range name {
+		if r < '0' || r > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits {
+		return true
+	}
+	if len(name) == 36 && name[8] == '-' && name[13] == '-' &&
+		name[18] == '-' && name[23] == '-' {
+		return true
+	}
+	if len(name) < 16 {
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	for _, r := range name {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			hasLetter = true
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+// destructiveActionSegment reports whether the URL
+// names a destructive custom action: a query/matrix
+// carrier (?action=delete, ?_method=DELETE), any
+// segment in the action zone after the first object
+// id (/notes/1/delete/confirm, /notes/1/delete/.),
+// or — with no id segment — the last meaningful
+// segment. Spellings a routing layer normalises
+// (format extension, matrix params, camelCase,
+// double percent-encoding) are judged decoded
+// (wave 7A).
 func destructiveActionSegment(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return ""
 	}
-	segs := strings.FieldsFunc(u.Path, func(r rune) bool { return r == '/' })
+	if act := carrierParams(u.RawQuery); act != "" {
+		return act
+	}
+	var segs []string
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		segs = append(segs, seg)
+	}
 	if len(segs) == 0 {
 		return ""
 	}
-	last := strings.ToLower(segs[len(segs)-1])
-	words := strings.FieldsFunc(last, func(r rune) bool {
-		return r == '-' || r == '_'
-	})
-	for _, w := range words {
-		switch w {
-		case "delete", "remove", "destroy", "wipe",
-			"purge", "transfer", "grant", "revoke", "reset",
-			"share", "archive", "publish", "duplicate",
-			"clone", "star", "pin":
-			return w
+	// Matrix carriers ride any segment, including the
+	// id segment itself (/notes/1;action=delete), which
+	// is never an action candidate below.
+	for _, seg := range segs {
+		if _, matrix, hasMatrix := strings.Cut(seg, ";"); hasMatrix {
+			if act := carrierParams(matrix); act != "" {
+				return act
+			}
+		}
+	}
+	candidates := segs[len(segs)-1:]
+	for i, seg := range segs {
+		if idLikeSegment(seg) {
+			if i+1 < len(segs) {
+				candidates = segs[i+1:]
+			} else {
+				candidates = nil
+			}
+			break
+		}
+	}
+	// A confirmation tail executes the action named
+	// before it even with no id segment
+	// (/admin/delete/confirm).
+	if len(segs) >= 2 {
+		if words := actionWords(decodeSegment(segs[len(segs)-1])); len(words) == 1 {
+			switch words[0] {
+			case "confirm", "confirmation", "execute",
+				"perform", "proceed", "apply":
+				candidates = append([]string{segs[len(segs)-2]}, candidates...)
+			}
+		}
+	}
+	for _, seg := range candidates {
+		if act := segmentAction(seg); act != "" {
+			return act
 		}
 	}
 	return ""
+}
+
+// readBodyHasMarker reports whether the read body
+// carries {{marker}} in any spelling, including a
+// JSON-escaped one ("{{mar\u006ber}}") that decodes
+// to the placeholder the runner substitutes.
+func readBodyHasMarker(body string) bool {
+	if markerLike.MatchString(body) {
+		return true
+	}
+	var v any
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &v) != nil {
+		return false
+	}
+	var walk func(any) bool
+	walk = func(v any) bool {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, val := range t {
+				if markerLike.MatchString(k) || walk(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, val := range t {
+				if walk(val) {
+					return true
+				}
+			}
+		case string:
+			return markerLike.MatchString(t)
+		}
+		return false
+	}
+	return walk(v)
+}
+
+// queryBodyDestructiveAction closes the QUERY filter
+// shapes the shared readbody gate word-splits too
+// narrowly (wave 7A): an action-shaped key whose
+// value is an array/object carrying the destructive
+// name, or a string spelling it with '/'/':'/' '
+// separators ("/delete", "notes:delete"). GraphQL
+// envelopes are exempt: their variables are query
+// arguments, already gated as a single query.
+func queryBodyDestructiveAction(method, body string) bool {
+	if !strings.EqualFold(strings.TrimSpace(method), "QUERY") {
+		return false
+	}
+	var v any
+	if json.Unmarshal([]byte(strings.TrimSpace(body)), &v) != nil {
+		return false
+	}
+	if top, ok := v.(map[string]any); ok {
+		for key := range top {
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "query", "mutation", "operationname", "variables":
+				return false
+			}
+		}
+	}
+	destructiveValue := func(s string) bool {
+		for _, w := range actionWords(s) {
+			if destructiveWords[w] {
+				return true
+			}
+			switch w {
+			case "update", "create", "put", "patch",
+				"post", "mutation":
+				return true
+			}
+		}
+		return false
+	}
+	var valueHas func(any) bool
+	valueHas = func(v any) bool {
+		switch t := v.(type) {
+		case map[string]any:
+			for _, val := range t {
+				if valueHas(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, val := range t {
+				if valueHas(val) {
+					return true
+				}
+			}
+		case string:
+			return destructiveValue(t)
+		}
+		return false
+	}
+	var walk func(any) bool
+	walk = func(v any) bool {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, val := range t {
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "action", "operation", "op", "cmd",
+					"command", "verb", "type", "kind",
+					"intent":
+					if valueHas(val) {
+						return true
+					}
+				}
+				if walk(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, val := range t {
+				if walk(val) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(v)
 }
 
 // lintIgnoredFunctionFields warns when a read/write
@@ -1012,6 +1406,304 @@ func lintURL(add addFunc, label, field, raw string) {
 		add(label, SeverityWarning,
 			"%s has a fragment; fragments are never sent, so anything after # is ignored", field)
 	}
+}
+
+// bindableURL reports whether raw is individually
+// lint-valid enough to judge target binding against:
+// absolute http(s) with a host, unpadded, no embedded
+// credentials, no marker placeholder, sane port.
+// Anything else already earns its own lintURL error.
+func bindableURL(raw string) bool {
+	if raw == "" || raw != strings.TrimSpace(raw) || markerLike.MatchString(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return true
+}
+
+// unsafeBindPath mirrors stateverify: backslashes and
+// dot segments bind nothing, servers normalise them
+// differently.
+func unsafeBindPath(path string) bool {
+	if strings.Contains(path, "\\") {
+		return true
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func encodedBindSeparator(u *url.URL) bool {
+	esc := strings.ToLower(u.EscapedPath())
+	return strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c")
+}
+
+// canaryIDSegment mirrors stateverify's id test for
+// binding (digit, separator, or long token), which is
+// looser than idLikeSegment above: "note-1" names an
+// object here even though it is not a swap id.
+func canaryIDSegment(seg string) bool {
+	if len(seg) >= 20 {
+		return true
+	}
+	for _, c := range seg {
+		if c >= '0' && c <= '9' || c == '-' || c == '_' {
+			return true
+		}
+	}
+	return false
+}
+
+// sameObjectTarget mirrors stateverify: same
+// scheme+host, identical query, paths equal or the
+// target a child of an id-like read path (custom
+// action suffix). Directional on purpose.
+func sameObjectTarget(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) {
+		return false
+	}
+	if ua.RawQuery != ub.RawQuery {
+		return false
+	}
+	if unsafeBindPath(ua.Path) || unsafeBindPath(ub.Path) ||
+		encodedBindSeparator(ua) || encodedBindSeparator(ub) {
+		return false
+	}
+	pa := strings.TrimSuffix(ua.Path, "/")
+	pb := strings.TrimSuffix(ub.Path, "/")
+	if pa == "" || pb == "" {
+		return false
+	}
+	if pa == pb {
+		return true
+	}
+	if !strings.HasPrefix(pb, pa+"/") {
+		return false
+	}
+	parts := strings.Split(strings.Trim(pa, "/"), "/")
+	return canaryIDSegment(parts[len(parts)-1])
+}
+
+// nestedSwapTarget mirrors stateverify: read
+// /users/7/notes/42, write /users/9/notes/42. Same
+// scheme/host, same segment count, non-id segments
+// identical, last segment an identical id, exactly one
+// earlier id segment differs, no query/fragment carrier.
+func nestedSwapTarget(readURL, writeURL string) bool {
+	ua, errA := url.Parse(readURL)
+	ub, errB := url.Parse(writeURL)
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) {
+		return false
+	}
+	if unsafeBindPath(ua.Path) || unsafeBindPath(ub.Path) ||
+		encodedBindSeparator(ua) || encodedBindSeparator(ub) {
+		return false
+	}
+	if ua.RawQuery != "" || ub.RawQuery != "" ||
+		ua.Fragment != "" || ub.Fragment != "" {
+		return false
+	}
+	pa := strings.Split(strings.Trim(ua.Path, "/"), "/")
+	pb := strings.Split(strings.Trim(ub.Path, "/"), "/")
+	if len(pa) != len(pb) || len(pa) < 4 {
+		return false
+	}
+	// Strict swap-id shapes (digits, UUID/long token):
+	// slugs with punctuation are not ids.
+	swapID := func(seg string) bool {
+		if seg == "" {
+			return false
+		}
+		digits := true
+		for _, c := range seg {
+			if c < '0' || c > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits {
+			return true
+		}
+		if len(seg) < 16 {
+			return false
+		}
+		hasDigit, hasLetter := false, false
+		for _, c := range seg {
+			switch {
+			case c >= '0' && c <= '9':
+				hasDigit = true
+			case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+				hasLetter = true
+			case c == '-' || c == '_':
+			default:
+				return false
+			}
+		}
+		return hasDigit && hasLetter
+	}
+	last := len(pa) - 1
+	if !swapID(pa[last]) || pa[last] != pb[last] {
+		return false
+	}
+	differing := 0
+	for i := range pa {
+		if pa[i] == pb[i] {
+			continue
+		}
+		if i == last || !swapID(pa[i]) || !swapID(pb[i]) {
+			return false
+		}
+		differing++
+	}
+	return differing == 1
+}
+
+// bodyAddressesObject mirrors stateverify's GraphQL
+// shape: the read path's last segment is the object id
+// and must appear in the leg body as a delimited token,
+// same scheme+host, no query carrier on either leg.
+func bodyAddressesObject(readURL, legURL, legBody string) bool {
+	ua, errA := url.Parse(readURL)
+	ub, errB := url.Parse(legURL)
+	if errA != nil || errB != nil ||
+		!strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) ||
+		unsafeBindPath(ua.Path) || unsafeBindPath(ub.Path) ||
+		encodedBindSeparator(ua) || encodedBindSeparator(ub) {
+		return false
+	}
+	if ua.RawQuery != "" || ub.RawQuery != "" {
+		return false
+	}
+	parts := strings.Split(strings.Trim(ua.Path, "/"), "/")
+	if len(parts) == 0 {
+		return false
+	}
+	id := parts[len(parts)-1]
+	if len(id) < 2 || !canaryIDSegment(id) {
+		return false
+	}
+	isIDChar := func(c byte) bool {
+		return c == '-' || c == '_' || c == '.' ||
+			c >= '0' && c <= '9' || c >= 'a' && c <= 'z' ||
+			c >= 'A' && c <= 'Z'
+	}
+	for from := 0; ; {
+		idx := strings.Index(legBody[from:], id)
+		if idx < 0 {
+			return false
+		}
+		start := from + idx
+		end := start + len(id)
+		beforeOK := start == 0 || !isIDChar(legBody[start-1])
+		afterOK := end == len(legBody) || !isIDChar(legBody[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		from = start + 1
+	}
+}
+
+// bodyIDSwap catches the endpoint shape the URL binder
+// cannot see: read_url is a GraphQL endpoint (last
+// segment not an object id), the snapshot body names
+// the object under an "id"/"ids" variable, and the leg
+// body names only different ids. Values are compared,
+// never echoed. Bodies that do not parse, or name no
+// id, are not judged.
+func bodyIDSwap(readURL, readBody, legBody string) bool {
+	u, err := url.Parse(readURL)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) == 0 || canaryIDSegment(parts[len(parts)-1]) {
+		return false
+	}
+	readIDs := bodyObjectIDs(readBody)
+	legIDs := bodyObjectIDs(legBody)
+	if len(readIDs) == 0 || len(legIDs) == 0 {
+		return false
+	}
+	for id := range legIDs {
+		if readIDs[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func bodyObjectIDs(body string) map[string]bool {
+	dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(body)))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return nil
+	}
+	ids := map[string]bool{}
+	var walk func(any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, val := range t {
+				switch k {
+				case "id", "ID":
+					switch s := val.(type) {
+					case string:
+						if s != "" {
+							ids[s] = true
+						}
+					case json.Number:
+						ids[s.String()] = true
+					}
+				case "ids", "IDs":
+					if arr, ok := val.([]any); ok {
+						for _, e := range arr {
+							switch s := e.(type) {
+							case string:
+								if s != "" {
+									ids[s] = true
+								}
+							case json.Number:
+								ids[s.String()] = true
+							}
+						}
+					}
+				}
+				walk(val)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	return ids
 }
 
 // strongMarkerlessToken mirrors the oracle rule:

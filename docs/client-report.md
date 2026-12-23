@@ -24,13 +24,32 @@ Read top-down; it answers four questions in order:
 3. **What do we fix first?** A fix-first list in severity
    order (`F1`, `F2`, …), mirrored by the
    *Fix recommendations (priority order)* table.
-4. **What was not proven?** Candidates/inconclusive
-   checks, any reportable-matrix-row gap, and the
-   Limitations section. "No confirmed findings" is never
+4. **What was not proven?** The executive summary
+   carries this on its face, not only in Limitations:
+   a *Still open (not findings)* line counts reportable
+   matrix rows with no pack, candidate/inconclusive/
+   unclassified checks and excluded packs (none of them
+   promoted to findings, none closed by fixing the
+   confirmed ones); with no matrix supplied it prints
+   a coverage note instead — the summary covers only
+   the packs handed over. Class names render in plain
+   English with the machine code kept for engineers
+   (e.g. "Object read — BOLA (object_read)",
+   "Function-level — BFLA (function_level)") identically
+   in Markdown and HTML, including matrix rows. "No confirmed findings" is never
    a clean bill of health: it means no supplied evidence
    met the confirmation bar, and unexercised surface was
    not tested. The summary names the recommended next
    step for that case instead of implying assurance.
+   The next step names every open bucket (reportable,
+   candidate, inconclusive, other/unclassified,
+   excluded), the fix-first list is severity priority
+   with quoted, truncated titles that cannot spoof
+   another entry, an unrecognised severity is labelled
+   unranked rather than echoed or blanked, and a
+   still-open "none" is by count only — row-to-pack
+   correspondence is not recorded, so it does not prove
+   each reportable row maps to a supplied pack.
 
 ## Fix recommendations
 
@@ -108,7 +127,13 @@ Proof is hash-only: proof-value and response SHA-256s
 bind the report to the redacted evidence-pack captures;
 raw canary markers, private values and credentials are
 never stored or printed, and operator text is scrubbed
-before rendering in both Markdown and HTML. Reviewers
+before rendering in both Markdown and HTML. The scrub
+is pattern-based (markers, bearer/JWT/labelled-secret
+shapes, emails; URLs query-stripped and token-folded),
+so an unlabelled phone number or address in free text
+can pass through — read the report before sending it
+([`security.md`](security.md), "Redaction and hash-only
+proof"). Reviewers
 who need content re-run the pack's `replay.sh` against
 an authorised target with the credential supplied via
 environment placeholder.

@@ -25,7 +25,8 @@
 // declared) on the same resource, on this ladder:
 //
 //	secured / global (auth declared) > undeclared (not written down)
-//	> public (explicitly no auth)
+//	> public / optional (explicitly no auth, or an empty
+//	security alternative that lets anonymous callers in)
 //
 // A flag is a signal, not a finding: declared auth is paperwork,
 // and the spec may lie. It becomes a finding only when the Week 4
@@ -68,7 +69,8 @@ type Asymmetry struct {
 	WriteState  string
 	// Kind names the shape: write-public-while-read-secured,
 	// write-undeclared-while-read-secured,
-	// write-public-while-read-undeclared, or the honest
+	// write-public-while-read-undeclared,
+	// write-optional-while-read-*, or the honest
 	// write-unknown-while-read-* for an unrecognised state.
 	Kind string
 }
@@ -85,14 +87,58 @@ func (a Asymmetry) Detail() string {
 // cleanDetail folds control and format characters in a
 // spec-supplied string so a hostile path cannot forge
 // report lines or spoof its reading order (bidi controls,
-// zero-width characters, C1 controls such as NEL).
+// zero-width characters, C1 controls such as NEL). A
+// token-shaped path segment is folded too (wave 5C):
+// Detail is a printing boundary, so even a hand-built
+// asymmetry cannot print a credential segment.
 func cleanDetail(value string) string {
-	return strings.Map(func(r rune) rune {
+	value = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return '�'
 		}
 		return r
 	}, value)
+	if strings.ContainsAny(value, "/\\") {
+		// A hand-built path may still carry a query,
+		// fragment, matrix tail or URL userinfo credential
+		// (FindAsymmetries output is already cleaned, but
+		// Detail is the printing boundary): none of it is
+		// route structure and none may reach a report.
+		// '?'/'#'/';' inside a {template} stay.
+		value = stripAuthority(strings.ReplaceAll(value, "\\", "/"))
+		var b strings.Builder
+		depth := 0
+		for i := 0; i < len(value); i++ {
+			switch value[i] {
+			case '{', '(':
+				depth++
+			case '}', ')':
+				if depth > 0 {
+					depth--
+				}
+			case '?', '#', ';':
+				if depth == 0 {
+					// Cut this segment's tail; later
+					// segments are still route structure.
+					for i < len(value) && value[i] != '/' {
+						i++
+					}
+					i--
+					continue
+				}
+			}
+			b.WriteByte(value[i])
+		}
+		parts := strings.Split(b.String(), "/")
+		for i, part := range parts {
+			parts[i] = stripSegmentTail(part)
+		}
+		return models.RedactPath(strings.Join(parts, "/"))
+	}
+	if models.IsTokenPathSegment(value) {
+		return "{redacted}"
+	}
+	return value
 }
 
 // normalizeToken folds a method or state spelling: case is
@@ -112,15 +158,33 @@ func normalizeToken(value string) string {
 }
 
 // strength ranks a declared-auth state on the ladder
-// secured/global (3) > undeclared (2) > public (1). Unknown states
-// rank 0, so they never hide a weaker write.
+// secured/global (3) > undeclared (2) > public/optional
+// (1). Optional is specsecurity's empty-alternative state
+// (wave 5C): anonymous callers are allowed, so it is
+// public-strength — ranking it unknown manufactured a
+// gap beside a public read and hid one beside a secured
+// read. Unknown states rank 0, so they never hide a
+// weaker write.
 func strength(state string) int {
 	switch state {
 	case "secured", "global":
 		return 3
 	case "undeclared":
 		return 2
-	case "public":
+	case "public", "optional":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// statePreference breaks equal-strength read-baseline
+// ties deterministically (wave17B).
+func statePreference(state string) int {
+	switch state {
+	case "secured", "public":
+		return 2
+	case "global", "optional":
 		return 1
 	default:
 		return 0
@@ -134,7 +198,7 @@ func kindName(readState, writeState string) string {
 		readLabel = "secured"
 	}
 	switch writeState {
-	case "public", "undeclared":
+	case "public", "undeclared", "optional":
 		return "write-" + writeState + "-while-read-" + readLabel
 	default:
 		// An unrecognised state is labelled unknown, never
@@ -210,16 +274,38 @@ func altParamParts(seg string) (prefix, name, suffix string, ok bool) {
 	splitSuffix := func(rest string) (string, string) {
 		// An Express regex constraint `:id(\d+)` may sit
 		// between the name and a dot suffix.
+		var name, suffix string
 		if i := strings.Index(rest, "("); i >= 0 {
+			name = rest[:i]
 			if j := strings.LastIndex(rest, ")"); j > i {
-				return rest[:i], rest[j+1:]
+				suffix = rest[j+1:]
 			}
-			return rest[:i], ""
+		} else if i := strings.Index(rest, "."); i >= 0 {
+			name, suffix = rest[:i], rest[i:]
+		} else {
+			name = rest
 		}
-		if i := strings.Index(rest, "."); i >= 0 {
-			return rest[:i], rest[i:]
+		// A second parameter glued into the same segment
+		// (`:id-:slug`, wave 5C) ends the first name; the
+		// rest is suffix, as with [id]-[slug].
+		for _, sep := range []string{"-:", "_:", "-[", "-<"} {
+			if i := strings.Index(name, sep); i > 0 {
+				suffix = name[i:] + suffix
+				name = name[:i]
+				break
+			}
 		}
-		return rest, ""
+		// Express cardinality modifiers (`:id+`, `:id*`,
+		// `:id?`, also after a regex constraint) do not
+		// change which resource this is (wave 5C).
+		for len(name) > 1 && strings.ContainsRune("+*?", rune(name[len(name)-1])) {
+			name = name[:len(name)-1]
+		}
+		if len(suffix) > 0 && strings.ContainsRune("+*?", rune(suffix[0])) &&
+			(len(suffix) == 1 || suffix[1] == '.') {
+			suffix = suffix[1:]
+		}
+		return name, suffix
 	}
 	nameShaped := func(s string) bool {
 		if s == "" {
@@ -255,7 +341,12 @@ func altParamParts(seg string) (prefix, name, suffix string, ok bool) {
 			}
 			inner := seg[1:end]
 			sfx := seg[end+1:]
-			if strings.HasSuffix(sfx, "]") { // [[...slug]]
+			if strings.HasPrefix(inner, "[") &&
+				strings.HasSuffix(sfx, "]") { // [[...slug]]
+				// Only a segment that opens "[[" is the
+				// optional catch-all; [id]-[slug] is two
+				// parameters and its closing bracket is
+				// not a suffix to eat (wave17B).
 				sfx = sfx[:len(sfx)-1]
 				inner = strings.TrimPrefix(inner, "[")
 			}
@@ -340,6 +431,11 @@ func cleanPath(raw string) (string, bool) {
 		return r
 	}, raw)
 	path = strings.TrimSpace(path)
+	// RFC 6570 operator templates ({;id}, {/id}, {?id},
+	// {#id}, wave 5C) name a parameter segment; without
+	// this the ?/# cut and matrix stripping below ate
+	// them and the write grouped as a different resource.
+	path = normalizeURITemplate(path)
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
@@ -358,6 +454,7 @@ func cleanPath(raw string) (string, bool) {
 		{"%3A", ":"}, {"%3a", ":"}, {"%5B", "["}, {"%5b", "["},
 		{"%5D", "]"}, {"%5d", "]"}, {"%3C", "<"}, {"%3c", "<"},
 		{"%3E", ">"}, {"%3e", ">"}, {"%2A", "*"}, {"%2a", "*"},
+		{"%2B", "+"}, {"%2b", "+"},
 	} {
 		path = strings.ReplaceAll(path, esc[0], esc[1])
 	}
@@ -397,22 +494,44 @@ func cleanPath(raw string) (string, bool) {
 	return strings.ReplaceAll("/"+strings.Join(parts, "/"), "\ue000", "\\"), true
 }
 
+// uriTemplateRe matches an RFC 6570 operator expression
+// ({;id}, {/id}, {?id}, {#id}, {+id}, {.id}, {&id}).
+var uriTemplateRe = regexp.MustCompile(`\{[+#./;?&]([A-Za-z0-9_][A-Za-z0-9_.,*-]*)\}`)
+
+// normalizeURITemplate rewrites an RFC 6570 operator
+// expression to a plain parameter segment (wave 5C):
+// /users{?id} and /users/{;id} are the /users/{id}
+// resource. Only the first variable name is kept (a
+// token-shaped name is folded later by
+// sanitizeParamSegment); explode/prefix modifiers drop.
+func normalizeURITemplate(path string) string {
+	return uriTemplateRe.ReplaceAllStringFunc(path, func(expr string) string {
+		inner := expr[2 : len(expr)-1]
+		if i := strings.IndexAny(inner, ",:*"); i >= 0 {
+			inner = inner[:i]
+		}
+		return "/{" + inner + "}"
+	})
+}
+
 // protectRegexBackslashes swaps raw and percent-encoded
-// backslashes inside parentheses for a private-use
-// placeholder, restored at the end of cleanPath, so the
-// separator folding cannot split an Express regex
-// constraint such as :id(\d+) into two segments.
+// backslashes inside parentheses or braces for a
+// private-use placeholder, restored at the end of
+// cleanPath, so the separator folding cannot split an
+// Express regex constraint such as :id(\d+) or a Spring
+// constraint such as {id:\d+} (wave 5C) into two
+// segments.
 func protectRegexBackslashes(path string) string {
-	if !strings.Contains(path, "(") {
+	if !strings.ContainsAny(path, "({") {
 		return path
 	}
 	var b strings.Builder
 	depth := 0
 	for i := 0; i < len(path); i++ {
 		switch path[i] {
-		case '(':
+		case '(', '{':
 			depth++
-		case ')':
+		case ')', '}':
 			if depth > 0 {
 				depth--
 			}
@@ -591,12 +710,21 @@ func validParamName(name string) bool {
 }
 
 // decodeUnreserved decodes percent-escapes of unreserved
-// characters (%75sers is /users) and percent-encoded
-// UTF-8 (wave38: /caf%C3%A9 grouped apart from /café);
-// other escapes, such as %7B for a parameter brace or
-// %2F, stay encoded. A decoded control or format
-// character (an encoded bidi override, %E2%80%AE) is
-// dropped, never carried into a report.
+// characters (%75sers is /users), percent-encoded
+// UTF-8 (wave38: /caf%C3%A9 grouped apart from /café),
+// literal punctuation that is ordinary segment text
+// (wave17B: a%26b, a%20b and a%2Cb grouped apart from
+// a&b, "a b" and a,b), and %25 itself, so a
+// double-encoded parameter (%257Bid%257D) reaches the
+// parameter check as %7Bid%7D. Structural escapes stay
+// encoded: %3F/%23/%3B tails are stripped by
+// stripSegmentTail after this pass (so a double-encoded
+// tail, %253F, is stripped too), and %2F/%5C were
+// already folded to separators before segment splitting,
+// so decoding %25 cannot manufacture a new separator.
+// A decoded control or format character (an encoded
+// bidi override, %E2%80%AE) is dropped, never carried
+// into a report.
 func decodeUnreserved(seg string) string {
 	if !strings.Contains(seg, "%") {
 		return seg
@@ -608,7 +736,8 @@ func decodeUnreserved(seg string) string {
 				c := byte(n)
 				if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
 					c >= '0' && c <= '9' || c == '-' || c == '.' ||
-					c == '_' || c == '~' {
+					c == '_' || c == '~' || c == '%' ||
+					strings.ContainsRune(" !$&'(),=@^`|", rune(c)) {
 					b.WriteByte(c)
 					i += 2
 					continue
@@ -684,6 +813,13 @@ func isAllDigits(s string) bool {
 var (
 	paramTemplateRe = regexp.MustCompile(`\{[^}]*\}`)
 	encodedParamRe  = regexp.MustCompile(`(?i)%7b[^%]*?(?:%7d)`)
+	// A second parameter glued after a separator inside
+	// one segment (:id-:slug, [id]-[slug], <id>.<slug>):
+	// its name is no more route structure than the
+	// first parameter's (wave17B).
+	gluedAltParamRe = regexp.MustCompile(
+		`([-_.])(?::[A-Za-z_][A-Za-z0-9_-]*(?:\([^)]*\))?[+*?]?` +
+			`|\[[^\]]+\]|<[^>]+>)`)
 )
 
 // normalizedPath replaces parameter names with {} so the
@@ -694,8 +830,9 @@ func normalizedPath(path string) string {
 	parts := strings.Split(path, "/")
 	for i, seg := range parts {
 		if prefix, _, suffix, ok := altParamParts(seg); ok {
-			parts[i] = prefix + "{}" + suffix
+			seg = prefix + "{}" + suffix
 		}
+		parts[i] = gluedAltParamRe.ReplaceAllString(seg, "$1{}")
 	}
 	path = strings.Join(parts, "/")
 	path = paramTemplateRe.ReplaceAllString(path, "{}")
@@ -771,10 +908,16 @@ func FindAsymmetries(inventory []models.OperationSecurity) []Asymmetry {
 			if op.Method == "HEAD" {
 				best = &head
 			}
+			// Ties must not depend on inventory order
+			// (wave17B): within one strength the explicit
+			// state wins (secured over global, public
+			// over optional), then the smallest spelling.
 			better := *best == nil ||
 				strength(op.State) > strength((*best).State) ||
 				(strength(op.State) == strength((*best).State) &&
-					(*best).State == "global" && op.State == "secured")
+					(statePreference(op.State) > statePreference((*best).State) ||
+						(statePreference(op.State) == statePreference((*best).State) &&
+							op.State < (*best).State)))
 			if better {
 				op := op
 				*best = &op

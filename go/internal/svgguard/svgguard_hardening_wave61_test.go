@@ -234,8 +234,8 @@ func TestWave61AggregationAndSecrets(t *testing.T) {
 			t.Fatalf("entry leaks or injects: %+v detail %q", e, e.Detail())
 		}
 	}
-	if handler.Template != "/p%0AFAKE/icon.svg" {
-		t.Fatalf("template = %q, want %%0A-encoded segment", handler.Template)
+	if handler.Template != "/{redacted}/icon.svg" {
+		t.Fatalf("template = %q, want control-bearing segment folded to {redacted}", handler.Template)
 	}
 }
 

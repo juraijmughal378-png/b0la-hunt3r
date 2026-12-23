@@ -184,19 +184,33 @@ func segmentID(seg string) (int64, string, bool) {
 }
 
 // queryID returns the numeric ID carried by an ID-shaped
-// query parameter: exact id first, then the known
-// spellings, then any *_id / *-id / *Id / *ID name in
-// sorted order. Lookalikes (valid, grid) never count.
+// query parameter: exact id / object_id first, then any
+// *_id / *-id / *Id / *ID name in sorted order, with
+// principal/context names (user_id, owner_id, tenant_id…)
+// last — a constant caller or tenant ID must not mask the
+// varying object ID beside it (the grants principal rule).
+// A lone principal ID still counts: walking user IDs is
+// enumeration too. Lookalikes (valid, grid) never count.
 func queryID(parsed *url.URL) (int64, bool) {
 	query := parsed.Query()
-	known := map[string]bool{
-		"user_id": true, "userid": true, "userId": true,
-		"object_id": true, "objectId": true,
+	contextNames := map[string]bool{
+		"user_id": true, "userid": true, "owner_id": true,
+		"ownerid": true, "actor_id": true, "actorid": true,
+		"sender_id": true, "senderid": true,
+		"author_id": true, "authorid": true,
+		"recipient_id": true, "recipientid": true,
+		"follower_id": true, "followerid": true,
+		"subscriber_id": true, "subscriberid": true,
+		"tenant_id": true, "tenantid": true,
+		"org_id": true, "orgid": true,
+		"organization_id": true, "organizationid": true,
+		"account_id": true, "accountid": true,
+		"workspace_id": true, "workspaceid": true,
 	}
 	names := []string{}
 	for name := range query {
 		lower := strings.ToLower(name)
-		if lower == "id" || known[name] ||
+		if lower == "id" || contextNames[lower] ||
 			strings.HasSuffix(lower, "_id") ||
 			strings.HasSuffix(lower, "-id") ||
 			(len(name) > 2 && (strings.HasSuffix(name, "Id") ||
@@ -205,13 +219,15 @@ func queryID(parsed *url.URL) (int64, bool) {
 		}
 	}
 	rank := func(name string) int {
+		lower := strings.ToLower(name)
 		switch {
-		case strings.EqualFold(name, "id"):
+		case lower == "id" || lower == "object_id" ||
+			lower == "objectid":
 			return 0
-		case known[name]:
-			return 1
-		default:
+		case contextNames[lower]:
 			return 2
+		default:
+			return 1
 		}
 	}
 	sort.Slice(names, func(i, j int) bool {
@@ -277,7 +293,15 @@ func credentialPair(seg string) bool {
 }
 
 // secretPrefixes are credential shapes that must never
-// print, however they were labelled or glued.
+// print, however they were labelled or glued. A prefix
+// counts at a boundary (start, or after a non-alphanumeric
+// separator), or glued inside a longer string when the
+// suffix is strong enough to be a credential on its own
+// (xsk-live-…). A bare substring test redacted ordinary
+// words — task-force and risk-management both contain
+// "sk-", asian contains "asia" — and, because the family
+// string is the aggregation key, merged distinct families
+// into one {redacted} family and fabricated walks.
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "akia", "asia", "aiza",
@@ -287,11 +311,53 @@ var secretPrefixes = []string{
 func containsSecretShape(s string) bool {
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
-		if strings.Contains(lowered, prefix) {
-			return true
+		for from := 0; ; {
+			i := strings.Index(lowered[from:], prefix)
+			if i < 0 {
+				break
+			}
+			i += from
+			if secretAt(lowered, i, prefix) {
+				return true
+			}
+			from = i + 1
 		}
 	}
 	return false
+}
+
+// secretAt reports whether the prefix occurrence at i is
+// a credential shape: boundary-anchored, or glued with a
+// suffix no ordinary word carries. The AWS/Google
+// prefixes need their key-shaped suffix even at a
+// boundary, so the route word "asia" and the label
+// "asian-user" stay printable.
+func secretAt(lowered string, i int, prefix string) bool {
+	boundary := i == 0 || !isAlnumByte(lowered[i-1])
+	after := lowered[i+len(prefix):]
+	run := 0
+	for run < len(after) && isAlnumByte(after[run]) {
+		run++
+	}
+	switch prefix {
+	case "akia", "asia":
+		return run >= 12
+	case "aiza":
+		return run >= 20
+	case "-----begin":
+		return true
+	case "sk-":
+		return boundary && run >= 1 || run >= 16 ||
+			strings.HasPrefix(after, "live-") && len(after) > 9 ||
+			strings.HasPrefix(after, "proj-") && len(after) > 9
+	default:
+		return boundary || run >= 8
+	}
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
 }
 
 // isFormatRune reports Unicode format/bidi/variation
@@ -396,6 +462,25 @@ func displayLabel(key string) string {
 }
 
 func shortIDSegment(seg string) bool {
+	// A route word with a single trailing digit (oauth2,
+	// http2, html5) is structure, not an ID value: folding
+	// it merged distinct families (oauth2 + http2) into
+	// one {id} family and fabricated walks. The shared
+	// models rule likewise keeps these segments.
+	if len(seg) >= 4 && isAlnumByte(seg[len(seg)-1]) &&
+		seg[len(seg)-1] >= '0' && seg[len(seg)-1] <= '9' {
+		word := true
+		for i := 0; i < len(seg)-1; i++ {
+			c := seg[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+				word = false
+				break
+			}
+		}
+		if word {
+			return false
+		}
+	}
 	hasLetter, hasDigit := false, false
 	for _, r := range seg {
 		switch {
@@ -441,13 +526,27 @@ type Entry struct {
 // entry cannot leak a secret-shaped label or smuggle
 // format characters into a report.
 func (e Entry) Detail() string {
-	identity := displayLabel(e.Identity)
-	family := strings.Map(func(r rune) rune {
+	// Re-normalise the identity exactly as Analyze does,
+	// so a hand-built label cannot inject lines or format
+	// characters, and re-fold every family segment, so a
+	// secret-shaped or raw-ID segment cannot leak.
+	identity := displayLabel(normalizeLabel(e.Identity))
+	if identity == "" {
+		identity = "(unknown)"
+	}
+	rawFamily := strings.Map(func(r rune) rune {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, e.Family)
+	parts := strings.Split(rawFamily, "/")
+	for i, part := range parts {
+		if part != "" {
+			parts[i] = foldSegment(part)
+		}
+	}
+	family := strings.Join(parts, "/")
 	if runes := []rune(family); len(runes) > 512 {
 		family = string(runes[:512]) + "\u2026"
 	}

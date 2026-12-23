@@ -59,6 +59,8 @@
 package hostinject
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -158,10 +160,36 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	out := fields[0]
+	// A secret- or email-shaped label is not an identity
+	// worth printing (redirect lane pattern); the hash
+	// suffix keeps distinct labels distinct.
+	if secretShapedLabel(out) {
+		sum := sha256.Sum256([]byte(out))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
 	if runes := []rune(out); len(runes) > 64 {
-		out = string(runes[:64])
+		sum := sha256.Sum256([]byte(out))
+		out = string(runes[:64]) + "~" + hex.EncodeToString(sum[:4])
 	}
 	return out
+}
+
+func secretShapedLabel(label string) bool {
+	lower := strings.ToLower(label)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "ghp_", "gho_", "github_pat_",
+		"glpat-", "akia", "asia", "aiza", "xoxb-", "xoxp-",
+		"bearer", "basic",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if strings.Contains(label, "@") &&
+		strings.Contains(label[strings.Index(label, "@"):], ".") {
+		return true
+	}
+	return models.IsTokenPathSegment(label)
 }
 
 // normalizeMethod takes the first field of a method,
@@ -302,7 +330,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		endpoint := endpointTemplate(parsed)
-		if parsed.User != nil && parsed.Host != "" {
+		// Empty userinfo ("https://@host/") is stripped
+		// by browsers and carries no parser confusion;
+		// a username or a password is the shape.
+		if parsed.User != nil && parsed.Host != "" &&
+			(parsed.User.Username() != "" || func() bool {
+				_, hasPassword := parsed.User.Password()
+				return hasPassword
+			}()) {
 			record(method, endpoint, ParamUserinfo, ex.IdentityLabel, ex.Status, true)
 		}
 		for _, param := range queryParams(parsed) {

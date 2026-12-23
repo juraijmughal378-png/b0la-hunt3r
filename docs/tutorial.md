@@ -14,9 +14,14 @@ Section 25 is the offline client-deliverable chain
 (taxonomy, negtest incl. `--workflow`, report-lint incl.
 `--sarif`, soft200-judge, verify-pack, profile-diff) on
 the bundled samples, plus the calibration corpora behind
-the judges; see `docs/client-deliverables.md`. Commands
-in §25 were re-verified against the built binary on
-2026-12-22 (usage consts in `go/cmd/b0la-hunt3r/`).
+the judges; see `docs/client-deliverables.md`. Every offline
+command in this tutorial (§§1–14, the offline parts of
+§§15/18, §§21–23 and §25) was re-smoked against a fresh
+binary on 2026-12-22 evening (wave 14D); the live-lab
+commands (§§15–20) were not re-run that evening — their
+expected verdicts are the recorded 2026-12-16/17/21
+proofs, and a lab that is down yields INCONCLUSIVE /
+refusal, never a verdict.
 
 Build once (Go 1.23+):
 
@@ -45,9 +50,9 @@ Unified signal roll-up
   ! [piileak] GET /api/things/{id} piileak_secret_field
       served responses carry a secret field "secret"; 5 hit(s), identities alice, bob, statuses 200
       fix if confirmed: strip secrets from responses at the serialiser (DTOs, never the full record), rotate any credential that was served, and add a response-shape test that fails if a secret field reappears
-    [piileak] GET /api/things/{id} piileak_pii_value_shape
-      served responses carry email-shaped values; 4 hit(s), identities alice, bob, statuses 200
-      fix if confirmed: return per-role response shapes and strip personal data the caller does not need; a value that looks like a card or SSN must never appear under a generic field name
+    [piileak] GET /api/things/{id} piileak_pii_field
+      served responses carry a personal-data field "owner_email"; 4 hit(s), identities alice, bob, statuses 200
+      fix if confirmed: return per-role response shapes (DTOs/serialisers) instead of the full record, and strip personal data before the response leaves the data layer
   note: signals are not findings — the oracle confirms them (see DESIGN.md)
 ```
 
@@ -64,7 +69,8 @@ the roll-up grows as new inventory modules are added.)
 ```
 
 Same console output as step 1, plus a self-contained report at
-`/tmp/report.html` (5,738 bytes for this sample; title
+`/tmp/report.html` (6,494 bytes for this sample on
+2026-12-22; title
 "B0LA-HUNT3R access-control triage report"). `--md` and
 `--sarif` write the Markdown and SARIF forms the same way;
 `--json` prints the machine-readable roll-up instead.
@@ -409,16 +415,19 @@ auth values are never printed:
 ```
 
 ```text
-Config OK: labs/identities.juice.lab.yaml
-  identities: 2
+Config OK
+  identities: 3
   - alice: auth header names [Authorization], cookie names [(none)]
   - bob: auth header names [Authorization], cookie names [(none)]
+  - admin: auth header names [Authorization], cookie names [(none)]
   (names only — auth values are never printed)
 ```
 
-(The crAPI file prints the same shape with its own path.)
-There is no admin identity in either file — that matters
-in §19.
+The crAPI file prints the same shape with 2 identities
+(alice/bob, no admin). The Juice Shop `admin` identity
+(the lab's seeded admin, added 2026-12-17) is the §19
+baseline; on 2026-12-16 neither file had one, which is
+why the first live proof has no BFLA row.
 
 Exit codes, per command (they are not uniform, so do not
 script against a single table without checking):
@@ -459,18 +468,21 @@ SHA-256 — the raw marker never prints:
 Canary planted and verified by owner read-back
   owner: alice  create: POST http://127.0.0.1:3000/api/Addresss -> <status>  read-back: GET <read-url> -> <status>
   object id: <id printed here>
-  marker sha256: <hash> (raw marker in /tmp/tutorial-juice-marker.txt, mode 0600)
-  owner export written to /tmp/tutorial-juice-alice.json (feed it to: replay --owner alice --as <label>)
+  marker sha256: <hash> (raw marker in the marker file, mode 0600)
+  owner export written (feed it to: replay --owner alice --as <label>)
 ```
 
 Note the printed id as `ADDR_ID` for §§17–18; in the
-2026-12-16 live run the planted address was id 7. Two
-usage-line quirks to know as an operator: `--out-export`
-is a real, accepted flag even though the binary's
-`plant-canary` usage line omits it, and the same is true
-of `authz-matrix --workers` / `--md-out` (§18). Trust
-this tutorial's commands over the usage line where they
-differ, and report the drift rather than guessing flags.
+2026-12-16 live run the planted address was id 7. The
+output lines above deliberately do not echo the marker
+or export paths (paths are operator-chosen and stay out
+of logs); `--out-export <export.json>` is listed in the
+binary usage and `docs/cli-catalogue.md` (wave 20D —
+earlier usage lines omitted this real, accepted flag).
+Remaining accepted-but-unlisted flags to know as an
+operator: `authz-matrix --workers` / `--md-out` /
+`--store` (§18) and `verify-write --json-out` (§17).
+Report any further drift rather than guessing flags.
 
 Plant canaries as leaf resources with no dependent
 records: a vulnerable DELETE may cascade, restore covers
@@ -618,8 +630,13 @@ The DELETE variant is the defended contrast — drop
 `--write-body` and the `--restore-*` flags and use
 `--write-method DELETE` on the same URLs. Live result:
 **NOT_CONFIRMED**, owner post-state identical, marker
-intact, cleanup verified. So live delete confirmation is
-still outstanding; do not claim it. And know the
+intact, cleanup verified — that address DELETE stayed
+defended on every live run. Live delete confirmation
+itself landed later, on other objects (§17.1,
+2026-12-21: feedback + basket-item DELETE CONFIRMED
+twice; card and crAPI video DELETE defended), so claim
+delete proof only for the objects that actually
+confirmed. And know the
 candidate rule before you need it: a confirmed delete
 with no restore cannot get a second clean run, so it
 exits 3 as a `CANDIDATE` until you re-plant a fresh
@@ -675,10 +692,13 @@ if your plant got a different id, lint it offline, then:
 echo "exit: $?"
 ```
 
-`plan-lint` on this plan warns that the DELETE has no
-`restore_url`, so a confirmed delete would be candidate
-only — that warning is the §17 candidate rule arriving
-early, offline. Expected matrix rows (live proof): the
+`plan-lint` on this plan warns twice (exit 3): the DELETE
+has no settle polling (`post_reads<2`, so an
+eventually-consistent delete can read back present once
+and judge NOT_CONFIRMED) and no `restore_url`, so a
+confirmed delete would be candidate only — that second
+warning is the §17 candidate rule arriving early,
+offline. Expected matrix rows (live proof): the
 PUT row CONFIRMED and reportable with cleanup verified,
 the DELETE row NOT_CONFIRMED with cleanup verified,
 exit 1. One stale artefact to recognise: the saved
@@ -739,9 +759,10 @@ a `restore_*` reset for fixed effects), `{{marker}}`
 templating with `verify_url`, or the marker file as the
 canary only the admin baseline serves. This shape is
 verified against test labs (vulnerable CONFIRMED/
-reportable, defended NOT_CONFIRMED); it has **not** been
-proven on the live labs, because neither lab identities
-file has an admin (§19).
+reportable, defended NOT_CONFIRMED); the matrix shape
+itself has **not** been run on the live labs — §19's
+live BFLA proof used standalone `verify-action`, and
+the crAPI identities file still has no admin.
 
 ## 19. Function-level proof with `verify-action` (BFLA)
 
@@ -753,32 +774,39 @@ low-privilege traffic), then as the low-privilege
 identity, unauthenticated, against a reflection control,
 and low-privilege a second clean time.
 
-On today's labs the correct outcome is a refusal, and
-seeing it is part of the walkthrough:
+On 2026-12-16 this section was a refusal: neither lab
+identities file had an admin, and mislabeling alice as
+admin would have proved nothing. That blocker closed
+2026-12-17 — Juice Shop's seeded admin was logged in
+once and recorded as the `admin` identity in the
+gitignored juice file (token never printed) — and the
+live run confirmed BFLA
+(`labs/verification/live-proof-2026-12-17.md`,
+re-confirmed 2026-12-20):
 
 ```sh
 /tmp/b0la-hunt3r verify-action \
   --identities labs/identities.juice.lab.yaml \
   --admin admin --as bob \
-  --url http://127.0.0.1:3000/api/Users
+  --url http://127.0.0.1:3000/api/Users \
+  --expect-contains admin@juice-sh.op
 echo "exit: $?"
 ```
 
-```text
-ERROR: identity "admin" not in labs/identities.juice.lab.yaml
-exit: 2
-```
+Expected (live proof): admin baseline 200 with proof
+present, bob 200 with proof present on both clean runs,
+unauthenticated 401, reflection control clean —
+**CONFIRMED** `function_level`, exit 1. A regular user
+listing every account including the admin is API5:2023
+broken function-level authorization; the fix is a
+server-side role check on the function, not an
+ownership scope. If the lab is down, the admin baseline
+fails first and the verdict is INCONCLUSIVE
+(`admin_baseline_failed`, exit 3) with no low-privilege
+traffic sent — a bob-only result must never be promoted
+to BFLA. The crAPI file still has no admin identity.
 
-Refused before traffic, exit 2. No admin identity exists
-in either lab file and no Juice Shop admin credentials
-are recorded in the repo, so no privileged baseline can
-be established without inventing credentials or
-mislabeling alice as admin. A bob-only result would be
-INCONCLUSIVE at best and must never be promoted to BFLA.
-Unblock: provision/record a real lab admin in the
-gitignored identities file, then re-run.
-
-When an admin does exist, the two proof shapes are
+The two proof shapes are
 (templates from `docs/write-verification.md` — adapt the
 URLs, do not expect these exact routes on the labs):
 
@@ -843,9 +871,9 @@ line is machine-local and will differ):
 
 ```text
 Verdict benchmark: similarity baseline vs deterministic oracle (offline, synthetic + recorded-shape cases)
-  cases: 27 (9 ground-truth vulnerable, 18 not reportable BOLA)
+  cases: 30 (10 ground-truth vulnerable, 20 not reportable BOLA)
   similarity baseline: TP 6, FP 11, FN 4, TN 9, indeterminate 2, precision 0.353, recall 0.600, F1 0.444, flags/TP 2.833
-  deterministic oracle: TP 8, FP 0, FN 2, TN 10, indeterminate 10, precision 1.000, recall 0.800, F1 0.889, flags/TP 1.000
+  deterministic oracle: TP 9, FP 0, FN 1, TN 10, indeterminate 10, precision 1.000, recall 0.900, F1 0.947, flags/TP 1.000
 ```
 
 Read the per-case rows, not just the totals: the
@@ -854,8 +882,8 @@ cache bodies "Bypassed!" at similarity 1.000 (threshold
 tuning cannot fix that shape — 0.75 and 0.95 score
 identically) and misses a marker in a 403 error body,
 while the oracle misses a vulnerable read with no proof
-token and a base64-encoded marker, and stays
-indeterminate on 9 negative shapes instead of calling
+token (a base64-encoded marker now confirms), and stays
+indeterminate on 10 negative shapes instead of calling
 them findings or clean. The baseline is an
 Autorize-equivalent reimplementation — **not** Autorize,
 not Burp; live-lab Autorize itself was not run, the
@@ -880,17 +908,26 @@ Markdown by default, `--format html` for standalone HTML:
 ```
 
 ```text
-client report written to /tmp/tutorial-client-report.md (1 confirmed finding(s), 2 matrix check(s))
+client report written (1 confirmed finding(s), 2 matrix check(s))
 ```
 
-Inside: an executive summary counting **only** CONFIRMED,
+The output line above is current (re-run 2026-12-22,
+wave 20D): it counts confirmed findings and matrix
+checks and does not echo the `--out` path. Inside: an
+executive summary counting **only** CONFIRMED,
 contract-valid packs (here 1 high, class `object_read`
 derived from the pack — the contract has no class field,
-and the report labels it derived), the matrix as coverage
+and the report labels it derived), highest confirmed
+severity, a plain-language "what this means" (proven
+capability against test objects, not evidence real user
+data was accessed), fix-first order, still-open buckets
+and a recommended decision; then the matrix as coverage
 (2 checks: 1 reportable, 1 not confirmed — never added to
 the confirmed count, since a row and a pack may be the
 same issue), per-finding hash-only proof summary,
 comparison matrix, remediation and retest instructions,
+a priority-ordered fix-recommendations table with the
+closure rule (retest passes twice under clean controls),
 plus methodology, scope and limitations. Non-confirmed
 packs are listed as triage, exact duplicates count once,
 a contract-invalid pack refuses the whole report, and
@@ -979,13 +1016,14 @@ plainly so nobody over-claims from it:
   §17, 2026-12-16, re-confirmed 2026-12-17/18/20), and
   BFLA on Juice Shop (`GET /api/Users` as a regular
   user against the seeded-admin baseline, §19,
-  2026-12-17, re-confirmed 2026-12-20). GraphQL
-  read/write/delete judging is proven in the controlled
-  local lab only (2026-12-19/20). **Not proven on a
-  third-party lab:** delete confirmation (Juice address
-  DELETE defended 16–20 Dec, crAPI community-post
-  PUT/DELETE defended), GraphQL confirmation, and the
-  live Autorize benchmark (§21 is an offline
+  2026-12-17, re-confirmed 2026-12-20), and delete on
+  Juice Shop (feedback + basket-item DELETE, §17.1,
+  2026-12-21; address/card DELETE and crAPI
+  community-post/video PUT/DELETE stayed defended).
+  GraphQL read/write/delete judging is proven in the
+  controlled local lab only (2026-12-19/20). **Not
+  proven on a third-party lab:** GraphQL confirmation
+  and the live Autorize benchmark (§21 is an offline
   reimplementation baseline).
 - **The oracle is mechanical.** It cannot know an
   object's intended audience (§16.2 shared forum post),
@@ -994,8 +1032,8 @@ plainly so nobody over-claims from it:
   to private values: extraction covers sensitive-field /
   email-shaped values from the owner's recorded response,
   so a private value in another shape, no proof token at
-  all, or a base64-encoded marker can be a real leak the
-  oracle honestly misses (§21) — absence of CONFIRMED is
+  all can be a real leak the oracle honestly misses
+  (§21) — absence of CONFIRMED is
   not proof of safety.
 - **Controls downgrade, they do not erase.** Public
   access, reflection and cache shapes come back
@@ -1003,9 +1041,10 @@ plainly so nobody over-claims from it:
   endpoint (§16.3) is a real exposure that must be
   reported as broken authentication, not quietly dropped
   because it is not BOLA.
-- **Coverage is what you planted and replayed.** Two
-  identities, the endpoints in your exports/plans, the
-  methods in your matrix. A NOT_CONFIRMED row defends
+- **Coverage is what you planted and replayed.**
+  alice/bob (plus the §19 admin baseline), the
+  endpoints in your exports/plans, the methods in your
+  matrix. A NOT_CONFIRMED row defends
   that check, not the application; signals (§§1–14) are
   triage questions that still need this proof core, and
   the signal roll-up growing is not findings growing.
@@ -1103,26 +1142,12 @@ with a privileged pull-request trigger, which would run
 untrusted fork code with the bearer tokens in scope.
 
 Finally, gate the finished report before delivery.
-There is no bundled report-lint sample, so write a
-minimal one-finding document (note the `taxonomy_family`
-carried over from step one) and lint it:
+The bundled sample is a minimal one-finding document
+(note the `taxonomy_family` carried over from step
+one); lint it:
 
 ```sh
-cat > /tmp/report.json <<'JSON'
-{"title":"Access control assessment","client":"Example Co",
- "executive_summary":"One confirmed object-level authorisation flaw.",
- "summary":{"total_findings":1,"confirmed_findings":1,
-            "by_severity":{"high":1}},
- "findings":[{"id":"F-1","title":"Cross-account order read",
-   "class":"object_read","verdict":"CONFIRMED","severity":"high",
-   "endpoint":"/api/orders/{id}","owner_identity":"owner-a",
-   "attacker_identity":"attacker-b","canary_proof":true,
-   "second_clean_run":true,"unauthenticated_control":true,
-   "evidence_refs":["evidence/f-1.json"],
-   "fix_recommendation":"Check object ownership server-side on every order read.",
-   "taxonomy_family":"direct-object"}]}
-JSON
-/tmp/b0la-hunt3r report-lint /tmp/report.json
+/tmp/b0la-hunt3r report-lint examples/reportlint-sample.json
 echo "exit: $?"
 ```
 
@@ -1141,15 +1166,16 @@ flags are mutually exclusive, together they exit 2)
 prints a SARIF 2.1.0 log instead:
 
 ```sh
-/tmp/b0la-hunt3r report-lint --sarif /tmp/report.json \
+/tmp/b0la-hunt3r report-lint --sarif examples/reportlint-sample.json \
   > /tmp/report-lint.sarif
 echo "exit: $?"
 ```
 
 On the passing report above: exit 0 and a log with
 `"version": "2.1.0"`, driver `B0LA-HUNT3R`, `"rules": []`
-and `"results": []`. On a failing report (try flipping
-`canary_proof` to `false`) the exit code is still 1 and
+and `"results": []`. On a failing report (copy the
+sample and flip `canary_proof` to `false` in the copy)
+the exit code is still 1 and
 each issue becomes one SARIF result — that variant
 yields a single result with ruleId
 `missing_canary_proof` at level `error`. Secret-shaped
@@ -1276,6 +1302,52 @@ not CLI commands and not field results:
 Passing a corpus is calibration evidence only: it does
 not make profile equality proof-grade, and corpus
 accuracy is not field precision (same caveat as §21).
+
+## 26. Mutation round 2 plan: `round2-plan` (2026-12-23)
+
+Round 1 (`mutate-plan`) swaps the object ID inside the
+recorded request shape. Round 2 asks the orthogonal
+questions: does the same object URL answer under a
+different verb (an endpoint that authorises `GET` but
+forgets `PUT`/`DELETE` — or the `QUERY` read verb — is a
+function-level hole), and does the same ID-bearing body
+still bind when it arrives as form, XML or multipart
+instead of JSON? `round2-plan` (CLI 197) prints that
+plan over recorded exports. It is **planning only** —
+no traffic is sent — and the output is redacted
+(kind, methods, media type, safety class, oracle judge
+and ID field names only; never URLs, bodies or ID
+values), so it can be pasted into a report:
+
+```sh
+/tmp/b0la-hunt3r round2-plan examples/round2-plan-sample-export.json
+```
+
+Expected (verified 2026-12-23): `exchanges=2
+total_entries=17 safe=7 destructive=10`, with
+`verb_swap=14` and `content_type_swap=3`. Safe entries
+(`GET`/`HEAD`/`OPTIONS`/`QUERY`) are judged by the read
+oracle; every destructive entry carries
+`requires_allow_writes=true` and is judged by the write
+oracle — owner-side state change, never status alone.
+Executing an entry is the replay engine's job under the
+operator's write gate; a plan is not a finding.
+`--json` emits the same redacted summary structured.
+
+The same planner works from a bare request shape, before
+any recording exists:
+
+```sh
+/tmp/b0la-hunt3r round2-plan --shape --method PUT --path /api/notes/42 \
+  --content-type application/json --body-kind json --allowlisted
+```
+
+Shape entries carry three safety tiers (`read_only`,
+`state_changing`, `destructive` — DELETE is always
+operator-gated, requires cleanup, and confirms only on
+owner-side absence) and a per-entry oracle binding.
+Without `--allowlisted` the planner refuses and names
+the refusal; the path itself is never echoed.
 
 ## Where next
 

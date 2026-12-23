@@ -175,8 +175,8 @@ func isSecretNameFirst(c byte) bool {
 		c += 'a' - 'A'
 	}
 	switch c {
-	case 'a', 'c', 'e', 'i', 'j', 'l', 'm', 'n', 'o', 'p', 'r',
-		's', 't', 'v', 'x':
+	case 'a', 'b', 'c', 'd', 'e', 'i', 'j', 'l', 'm', 'n', 'o',
+		'p', 'r', 's', 't', 'u', 'v', 'w', 'x':
 		return true
 	}
 	return false
@@ -360,7 +360,7 @@ func replaceSecretKey(s string) string {
 			continue
 		}
 		match := s[p : p+loc[1]]
-		replacement := secretKeyReplacement(match, loc)
+		replacement := secretKeyReplacement(match, loc, s[p+loc[1]:])
 		if !matched {
 			out.Grow(len(s))
 			matched = true
@@ -380,9 +380,18 @@ func replaceSecretKey(s string) string {
 // mask the value, except an already-masked value or a scheme
 // word after Authorization: (the credential after it is
 // masked by the bearer/auth passes).
-func secretKeyReplacement(match string, loc []int) string {
+func secretKeyReplacement(match string, loc []int, rest string) string {
 	value := strings.Trim(match[loc[4]:loc[5]], `"'`)
 	if value == MaskSecret {
+		return match
+	}
+	// Wave 3B: a custom Authorization scheme whose credential
+	// the generic-auth pass already masked ("Authorization:
+	// CustomScheme <secret>") keeps its scheme word; a
+	// scheme-less value has no masked credential after it
+	// and is masked itself.
+	if containsFold(match[loc[2]:loc[3]], "authorization", true) &&
+		strings.HasPrefix(strings.TrimLeft(rest, " \t"), MaskSecret) {
 		return match
 	}
 	for _, scheme := range []string{

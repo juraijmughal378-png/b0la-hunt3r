@@ -49,6 +49,11 @@ var AuthzClaimNames = map[string]bool{
 	"is_superuser": true, "superuser": true, "is_staff": true,
 	"privileges": true, "entitlements": true, "clearance": true,
 	"organization_id": true, "workspace_id": true, "company_id": true,
+	// 2026-12-23: singular permission/privilege,
+	// group-membership and super-admin spellings.
+	"permission": true, "privilege": true, "member_of": true,
+	"super_admin": true, "is_super_admin": true,
+	"authorization": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -66,7 +71,7 @@ var IDClaimNames = map[string]bool{
 	"upn": true, "unique_name": true,
 }
 
-var sigRe = regexp.MustCompile(`^[A-Za-z0-9_-]+={0,2}$`)
+var sigRe = regexp.MustCompile(`^[A-Za-z0-9_+\-/]+={0,2}$`)
 
 // maxSegment caps a JWT segment we will decode; a real
 // header/payload is far smaller (wave 43).
@@ -78,7 +83,19 @@ func b64URLDecode(segment string) (map[string]any, bool) {
 	if len(segment) > maxSegment {
 		return nil, false
 	}
+	// Excess padding is not a base64 segment spelling
+	// any issuer emits; accepting "====" made the
+	// header/payload gate looser than the signature
+	// gate (2026-12-23).
+	if len(segment)-len(strings.TrimRight(segment, "=")) > 2 {
+		return nil, false
+	}
 	segment = strings.TrimRight(segment, "=")
+	// Some issuers emit the standard base64 alphabet
+	// instead of base64url; this token came from the
+	// identity's own auth slot, so translate +/ and
+	// let the JSON-object gate decide (2026-12-23).
+	segment = strings.NewReplacer("+", "-", "/", "_").Replace(segment)
 	padded := segment + strings.Repeat("=", (4-len(segment)%4)%4)
 	raw, err := base64.URLEncoding.DecodeString(padded)
 	if err != nil {
@@ -249,7 +266,9 @@ func tokenCandidates(identity models.Identity) []string {
 func tokenFromHeaders(identity models.Identity) []string {
 	out := []string{}
 	for _, name := range sortedNameVariants(identity.AuthHeaders, "authorization") {
-		value := strings.TrimSpace(identity.AuthHeaders[name])
+		// Quoted spelling, as cookie/X-*-Token values
+		// already allow (2026-12-23).
+		value := strings.Trim(strings.TrimSpace(identity.AuthHeaders[name]), `"'`)
 		if fields := strings.Fields(value); len(fields) == 2 &&
 			strings.EqualFold(fields[0], "bearer") {
 			out = append(out, fields[1])
@@ -381,10 +400,7 @@ func InventoryForIdentity(identity models.Identity) *models.JwtClaimInventory {
 	}
 	sort.Strings(authz)
 	sort.Strings(ids)
-	algorithm := ""
-	if alg, ok := header["alg"]; ok {
-		algorithm = normaliseAlg(alg)
-	}
+	algorithm := algorithmFromHeader(header)
 	hasExpiry := false
 	if exp, ok := payload["exp"]; ok {
 		if n, ok := exp.(json.Number); ok {
@@ -619,15 +635,19 @@ func credentialPrefix(lower string) bool {
 }
 
 // tokenShapedName reports whether a name is a long
-// mixed-class token wearing a name's clothes (upper +
-// lower + digit, 20+ chars). Ordinary claim vocabulary
-// (preferred_username, organizationIdentifier) never
-// mixes all three classes at that length (2026-12-19).
+// token wearing a name's clothes (20+ chars). Mixed
+// upper+lower+digit always counts; a single-case
+// letter+digit run with no separator counts too — a
+// 24-char lowercase alphanumeric secret recorded
+// verbatim was the same leak in one case
+// (2026-12-23). Ordinary claim vocabulary either
+// carries a separator (preferred_username) or no
+// digit (organizationIdentifier).
 func tokenShapedName(name string) bool {
 	if len(name) < 20 {
 		return false
 	}
-	var upper, lower, digit bool
+	var upper, lower, digit, separator bool
 	for _, r := range name {
 		switch {
 		case r >= 'A' && r <= 'Z':
@@ -636,9 +656,42 @@ func tokenShapedName(name string) bool {
 			lower = true
 		case r >= '0' && r <= '9':
 			digit = true
+		case r == '_' || r == '-' || r == '.':
+			separator = true
 		}
 	}
-	return upper && lower && digit
+	if upper && lower && digit {
+		return true
+	}
+	return digit && (upper || lower) && !separator
+}
+
+// algorithmFromHeader reads the header alg, judging
+// case-variant spellings ({"Alg":"none"}) worst-first
+// like duplicate keys: a "none" in any spelling is the
+// recorded algorithm, since case-insensitive JSON
+// binders exist on verifier stacks (2026-12-23).
+func algorithmFromHeader(header map[string]any) string {
+	keys := make([]string, 0, len(header))
+	for key := range header {
+		if strings.EqualFold(key, "alg") {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	algorithm := ""
+	for _, key := range keys {
+		if normaliseAlg(header[key]) == "none" {
+			return "none"
+		}
+		if key == "alg" || algorithm == "" {
+			algorithm = normaliseAlg(header[key])
+		}
+	}
+	return algorithm
 }
 
 // foldLookalikes folds fullwidth ASCII and Cyrillic/
@@ -754,6 +807,7 @@ func normalizeLabel(label string) string {
 	// material, not an identity name (2026-12-19).
 	if strings.Contains(fields[0], "@") ||
 		credentialPrefix(strings.ToLower(fields[0])) ||
+		tokenShapedName(fields[0]) ||
 		jwtShaped(fields[0]) {
 		return "{redacted}"
 	}

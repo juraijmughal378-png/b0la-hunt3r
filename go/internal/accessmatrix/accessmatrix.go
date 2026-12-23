@@ -103,7 +103,49 @@ func usableCanary(marker string) bool {
 	for _, r := range runes {
 		distinct[r] = true
 	}
-	return len(distinct) >= 4
+	if len(distinct) < 4 {
+		return false
+	}
+	// Distinct-count alone passes periodic and sequential
+	// spellings ("abcdabcdabcd", "abcd1234abcd1234",
+	// "abcdefgh", "12345678"): a handful of effective
+	// characters repeated or walked in order appears in
+	// unrelated bodies just as "abababab" does (lane M,
+	// 2026-12-23). A real random marker is neither.
+	return !isPeriodicRunes(runes) && !isSequentialRunes(runes)
+}
+
+// isPeriodicRunes reports whether runes is a repetition
+// (final repeat may be partial) of a shorter unit.
+func isPeriodicRunes(runes []rune) bool {
+	for period := 1; period*2 <= len(runes); period++ {
+		ok := true
+		for i := period; i < len(runes); i++ {
+			if runes[i] != runes[i-period] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isSequentialRunes reports whether every step between
+// consecutive runes is the same +1 or -1 codepoint step.
+func isSequentialRunes(runes []rune) bool {
+	step := runes[1] - runes[0]
+	if step != 1 && step != -1 {
+		return false
+	}
+	for i := 2; i < len(runes); i++ {
+		if runes[i]-runes[i-1] != step {
+			return false
+		}
+	}
+	return true
 }
 
 // canaryNeedle is the exact string searched for in a response
@@ -386,62 +428,43 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 }
 
 // isSharedObject reports whether obj itself is shared/public,
-// scoped to the object kind that earned the marking.
-// ownership.IsSharedAt alone is too broad for the downgrade
-// decision: it also fires when a nested sighting of the same
-// number (an owner.id inside another object both identities
-// fetched identically) was marked shared, which would make a
-// private object allowed for everyone. So a shared sighting
-// must additionally be this object: the same source endpoint,
-// or the same endpoint family with — for detail families —
-// this object's ID as the endpoint's ID segment. A shared
-// sighting under a different concrete object (things/43
-// naming owner 42) never downgrades things/42.
+// scoped to the object kind that earned the marking. The
+// decision is made on the family the shared marking was
+// earned in (ownership.SharedFamilies), never on source
+// endpoint equality: a private object learned from a list
+// and a shared nested owner.id sighting from that same list
+// share a source endpoint, and the endpoint test downgraded
+// the private object to allowed-for-everyone (lane M,
+// 2026-12-23). A shared family counts only when it names
+// this object itself: the object's own family (path ID), an
+// element-identity field under it (list element), the
+// detail path of a list-learned object, or the
+// collection/aggregate bridges ResponseContainsObject
+// already trusts. A nested owner.id or foreign-key family
+// never downgrades.
 func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
-	if !own.IsSharedAt(obj.ObjectID, obj.SourceEndpoint) {
-		return false
-	}
 	family := ownership.EndpointFamily(obj.SourceEndpoint, obj.ObjectID)
-	detail := false
-	for _, segment := range strings.Split(family, "/") {
-		if segment == "{id}" {
-			detail = true
-		}
-	}
-	for _, shared := range own.SharedObjects() {
-		if canonicalObjectID(shared.ObjectID) != canonicalObjectID(obj.ObjectID) {
-			continue
-		}
-		if shared.SourceEndpoint == obj.SourceEndpoint {
+	for _, sharedFamily := range own.SharedFamilies(obj.ObjectID) {
+		if sharedFamily == family {
 			return true
 		}
-		if ownership.EndpointFamily(shared.SourceEndpoint, shared.ObjectID) != family {
-			continue
-		}
-		if !detail {
+		// Detail path of a list-learned object, mirroring
+		// refExplainsObject: one more /{id} under a
+		// collection family, never under a detail family.
+		if sharedFamily == family+"/{id}" && family != "{id}" &&
+			!strings.HasSuffix(family, "/{id}") {
 			return true
 		}
-		for _, segment := range endpointPathSegments(shared.SourceEndpoint) {
-			if canonicalObjectID(segment) == canonicalObjectID(obj.ObjectID) {
-				return true
-			}
+		if strings.HasPrefix(sharedFamily, family+"#") &&
+			isElementIdentityField(sharedFamily[len(family)+1:]) {
+			return true
+		}
+		ref := models.ObjectRef{ObjectID: obj.ObjectID, Family: sharedFamily}
+		if collectionBridge(family, ref) || collectionNamedField(family, ref) {
+			return true
 		}
 	}
 	return false
-}
-
-// endpointPathSegments returns the URL path segments of an
-// endpoint ("<METHOD> <url>").
-func endpointPathSegments(endpoint string) []string {
-	raw := strings.TrimSpace(endpoint)
-	if i := strings.Index(raw, " "); i >= 0 {
-		raw = strings.TrimSpace(raw[i+1:])
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return nil
-	}
-	return strings.Split(parsed.Path, "/")
 }
 
 // ResponseContainsObject reports whether exchange's response

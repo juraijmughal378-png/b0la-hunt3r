@@ -34,7 +34,10 @@
 // verify, otp) are the ones where repetition is itself
 // the abuse shape.
 //
-// Signals per (flow, method, template):
+// Signals per (host, flow, method, template): the same
+// path on two hosts is two flow spaces, so repetition,
+// identity spread and step traces never merge across
+// hosts into a fabricated signal.
 //   - bizflow_sensitive_flow: the flow exists in the
 //     recording (inventory, quiet).
 //   - bizflow_repeated_use: one identity hit the same
@@ -62,9 +65,10 @@
 //     legitimately accepts price-shaped keys to
 //     calculate, not to charge (2026-12-11 Gemini panel
 //     review).
-//   - bizflow_negative_quantity: a request body carries
-//     a quantity-shaped key (quantity, qty, units,
-//     count) with a JSON number at or below zero —
+//   - bizflow_negative_quantity: a state-mutating
+//     request to any flow carries a quantity-shaped key
+//     (quantity, qty, units, count) with a JSON number
+//     at or below zero —
 //     the negative-quantity credit shape. The field
 //     name and the shape (negative/zero) are recorded;
 //     the literal number is not. Loud.
@@ -200,10 +204,13 @@ var chains = map[string][]string{
 	"password-reset": {"forgot", "reset"},
 }
 
-// normalizeLabel folds an identity label to its first
-// field, dropping zero-width/format characters and
+// normalizeLabel collapses an identity label's
+// whitespace, dropping zero-width/format characters and
 // blanking controls, so padded spellings aggregate and
-// no label can inject Detail lines.
+// no label can inject Detail lines. The full label is
+// kept: "alice smith" and "alice jones" are two
+// identities, and folding to the first field merged
+// them into a fabricated repeat (2026-12-23 review).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || r == 0x2028 || r == 0x2029 {
@@ -218,10 +225,102 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	return strings.Join(strings.Fields(label), " ")
+}
+
+// displayIdentity renders an identity for reports:
+// email-shaped and token-shaped labels are identifiers,
+// not names, and fold to {redacted} (sibling workflow /
+// actionlevel rule). The internal identity stays
+// distinct, so counting is unaffected.
+func displayIdentity(identity string) string {
+	redact := false
+	if i := strings.Index(identity, "@"); i > 0 &&
+		strings.Contains(identity[i:], ".") {
+		redact = true
 	}
-	return ""
+	if models.IsTokenPathSegment(identity) ||
+		(len(identity) >= 16 && models.FoldPathSegment(identity) != identity) {
+		redact = true
+	}
+	if !redact {
+		return identity
+	}
+	// A short hash keeps distinct redacted identities
+	// distinct records: five email identities must not
+	// collapse to one in a distributed-use count.
+	sum := sha256.Sum256([]byte(identity))
+	return "{redacted}~" + hex.EncodeToString(sum[:4])
+}
+
+func displayIdentities(set map[string]bool) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for id := range set {
+		d := displayIdentity(id)
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// hostOf renders the grouping host: lower-cased, empty
+// labels dropped, the scheme's default port dropped and
+// leading-zero ports normalised, userinfo never
+// included. "" for a relative URL (unknown host groups
+// separately). A token-shaped label never reaches a
+// report; the key keeps the real host so two token
+// subdomains stay two flow spaces.
+func hostOf(rawURL string) (display, key string) {
+	parsed, err := url.Parse(normalizeRawURL(rawURL))
+	if err != nil {
+		return "", ""
+	}
+	hostname := strings.ToLower(parsed.Hostname())
+	if !strings.Contains(hostname, ":") {
+		labels := []string{}
+		for _, label := range strings.Split(hostname, ".") {
+			if label != "" {
+				labels = append(labels, label)
+			}
+		}
+		hostname = strings.Join(labels, ".")
+	}
+	if hostname == "" {
+		return "", ""
+	}
+	displayHost := hostname
+	if !strings.Contains(hostname, ":") {
+		labels := strings.Split(hostname, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) ||
+				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		displayHost = strings.Join(labels, ".")
+	}
+	if strings.Contains(hostname, ":") {
+		hostname = "[" + hostname + "]"
+		displayHost = hostname
+	}
+	port := parsed.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+			if (strings.EqualFold(parsed.Scheme, "http") && n == 80) ||
+				(strings.EqualFold(parsed.Scheme, "https") && n == 443) {
+				port = ""
+			}
+		}
+	}
+	if port == "" {
+		return displayHost, hostname
+	}
+	return displayHost + ":" + port, hostname + ":" + port
 }
 
 // normalizeMethod upper-cases a method and drops all
@@ -327,6 +426,17 @@ func templateOf(rawURL string) string {
 		default:
 			if isIDShaped(seg) {
 				segments = append(segments, "{id}")
+			} else if i := strings.Index(seg, "="); i >= 0 {
+				// name=value: the value half is never
+				// route structure (id=1001,
+				// access_token=... printed verbatim
+				// before the 2026-12-23 review).
+				name := seg[:i]
+				if name == "" || models.FoldPathSegment(name) != name {
+					segments = append(segments, "{redacted}")
+				} else {
+					segments = append(segments, name+"={redacted}")
+				}
 			} else {
 				segments = append(segments, models.FoldPathSegment(seg))
 			}
@@ -515,6 +625,7 @@ func IsOneTime(flow string) bool {
 
 // Entry is one business-flow inventory row.
 type Entry struct {
+	Host       string // canonical grouping host, "" when unknown
 	Flow       string // flow name, e.g. "checkout"
 	Class      string // "money" | "identity" | "automation"
 	Template   string
@@ -530,9 +641,40 @@ type Entry struct {
 }
 
 // Detail explains the entry in one sentence, value-free.
+// Every rendered field is control/format-flattened and
+// identity labels are display-redacted, so a hand-built
+// entry cannot inject lines or leak an email/token label
+// any more than a recorded one can.
 func (e Entry) Detail() string {
+	clean := func(v string) string {
+		return strings.TrimSpace(strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return ' '
+			}
+			return r
+		}, v))
+	}
+	identities := []string{}
+	seenID := map[string]bool{}
+	for _, id := range e.Identities {
+		id = clean(strings.ReplaceAll(displayIdentity(id), ",", " "))
+		if id == "" || seenID[id] {
+			continue
+		}
+		seenID[id] = true
+		identities = append(identities, id)
+	}
+	identityList := strings.Join(identities, ", ")
+	if identityList == "" {
+		identityList = "none"
+	}
+	e.Method, e.Template, e.Flow = clean(e.Method), clean(e.Template), clean(e.Flow)
+	e.Field, e.Shape, e.Step, e.RetryShape = clean(e.Field), clean(e.Shape), clean(e.Step), clean(e.RetryShape)
+	if e.Host != "" {
+		e.Template = clean(e.Host) + e.Template
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, identityList, joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictClientPriced:
 		return fmt.Sprintf("%s %s is a %s flow whose request body carries price key %q (%s) — signal only: the client supplies a price-shaped value the server must recompute, not trust; fix if confirmed: price, discount and currency on the server from item IDs and quantities, in integer minor units",
@@ -579,6 +721,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		statuses   map[int]bool
 	}
 	type agg struct {
+		host       string
 		class      string
 		identities map[string]bool
 		statuses   map[int]bool
@@ -594,6 +737,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// Per-identity chain steps observed, and per-chain
 	// which identities served a later step.
 	type stepSeen struct {
+		identity     string
+		host         string
+		hostKey      string
 		present      map[string]bool // step token -> seen in this identity's trace
 		presentAt    map[string]int  // step token -> first trace index seen
 		served       map[string]bool // step token -> served (2xx) in this identity's trace
@@ -615,13 +761,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// whether or not it is a recognised flow.
 		toks := flowTokens(ex.URL)
 		identity := normalizeLabel(ex.IdentityLabel)
-		st, ok := identSteps[identity]
+		host, hostKey := hostOf(ex.URL)
+		// Step traces are per (host, identity): a cart on
+		// one host does not un-skip a checkout on another,
+		// and another host's earlier step proves nothing.
+		st, ok := identSteps[hostKey+"\x00"+identity]
 		if !ok {
-			st = &stepSeen{present: map[string]bool{}, presentAt: map[string]int{},
+			st = &stepSeen{identity: identity, host: host, hostKey: hostKey,
+				present: map[string]bool{}, presentAt: map[string]int{},
 				served: map[string]bool{}, servedAt: map[string]int{},
 				servedTempl: map[string]string{}, servedMethod: map[string]string{},
 				servedHits: map[string]int{}, servedStatus: map[string]map[int]bool{}}
-			identSteps[identity] = st
+			identSteps[hostKey+"\x00"+identity] = st
 		}
 		for chain, steps := range chains {
 			for _, step := range steps {
@@ -650,13 +801,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						}
 					}
 					if identity != "" {
-						if chainStepIdents[chain] == nil {
-							chainStepIdents[chain] = map[string]map[string]bool{}
+						chainKey := chain + "\x00" + hostKey
+						if chainStepIdents[chainKey] == nil {
+							chainStepIdents[chainKey] = map[string]map[string]bool{}
 						}
-						if chainStepIdents[chain][step] == nil {
-							chainStepIdents[chain][step] = map[string]bool{}
+						if chainStepIdents[chainKey][step] == nil {
+							chainStepIdents[chainKey][step] = map[string]bool{}
 						}
-						chainStepIdents[chain][step][identity] = true
+						chainStepIdents[chainKey][step][identity] = true
 					}
 				}
 			}
@@ -681,10 +833,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			seenFlows[flow] = true
-			key := flow + "\x00" + method + "\x00" + template
+			key := hostKey + "\x00" + flow + "\x00" + method + "\x00" + template
 			a, ok := groups[key]
 			if !ok {
-				a = &agg{class: class, identities: map[string]bool{},
+				a = &agg{host: host, class: class, identities: map[string]bool{},
 					statuses: map[int]bool{}, perIdent: map[string]int{},
 					perIdentSt: map[string]map[int]bool{},
 					prices:     map[string]*fieldAgg{}, quantities: map[string]string{},
@@ -707,6 +859,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				a.bodyHashes[identity] = map[string]bool{}
 			}
 			a.bodyHashes[identity][hex.EncodeToString(sum[:])] = true
+			if mutatingMethods[method] {
+				// Negative quantity is an abuse shape on
+				// any mutating flow (booking seats,
+				// export count), not only money flows;
+				// client pricing stays money-only.
+				for field, shape := range quantities {
+					if shape == "negative" || a.quantities[field] == "" {
+						a.quantities[field] = shape
+					}
+					if a.qtyStats[field] == nil {
+						a.qtyStats[field] = &fieldAgg{identities: map[string]bool{}, statuses: map[int]bool{}}
+					}
+					fa := a.qtyStats[field]
+					fa.hits++
+					if identity != "" {
+						fa.identities[identity] = true
+					}
+					fa.statuses[ex.Status] = true
+				}
+			}
 			if class == "money" && mutatingMethods[method] {
 				seenPrice := map[string]bool{}
 				for _, p := range prices {
@@ -724,30 +896,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					}
 					fa.statuses[ex.Status] = true
 				}
-				for field, shape := range quantities {
-					if shape == "negative" || a.quantities[field] == "" {
-						a.quantities[field] = shape
-					}
-					if a.qtyStats[field] == nil {
-						a.qtyStats[field] = &fieldAgg{identities: map[string]bool{}, statuses: map[int]bool{}}
-					}
-					fa := a.qtyStats[field]
-					fa.hits++
-					if identity != "" {
-						fa.identities[identity] = true
-					}
-					fa.statuses[ex.Status] = true
-				}
 			}
 		}
 	}
 	out := []Entry{}
 	for key, a := range groups {
-		parts := strings.SplitN(key, "\x00", 3)
-		flow, method, template := parts[0], parts[1], parts[2]
+		parts := strings.SplitN(key, "\x00", 4)
+		flow, method, template := parts[1], parts[2], parts[3]
 		base := Entry{
+			Host: a.host,
 			Flow: flow, Class: a.class, Template: template, Method: method,
-			Identities: sortedKeys(a.identities), Statuses: sortedStatuses(a.statuses),
+			Identities: displayIdentities(a.identities), Statuses: sortedStatuses(a.statuses),
 			Hits: a.hits,
 		}
 		// Loudest first: client-priced, negative quantity,
@@ -764,7 +923,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				e.Field = field
 				fa := a.prices[field]
 				e.Hits = fa.hits
-				e.Identities = sortedKeys(fa.identities)
+				e.Identities = displayIdentities(fa.identities)
 				e.Statuses = sortedStatuses(fa.statuses)
 				out = append(out, e)
 			}
@@ -776,7 +935,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			e.Shape = a.quantities[field]
 			if fa := a.qtyStats[field]; fa != nil {
 				e.Hits = fa.hits
-				e.Identities = sortedKeys(fa.identities)
+				e.Identities = displayIdentities(fa.identities)
 				e.Statuses = sortedStatuses(fa.statuses)
 			}
 			out = append(out, e)
@@ -796,7 +955,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			e := cloneEntry(base)
 			e.Verdict = VerdictRepeatedUse
 			e.Hits = maxRepeat
-			e.Identities = repeatIdentities
+			repSet := map[string]bool{}
+			for _, ident := range repeatIdentities {
+				if ident != "" {
+					repSet[ident] = true
+				}
+			}
+			e.Identities = displayIdentities(repSet)
 			repStatuses := map[int]bool{}
 			for _, ident := range repeatIdentities {
 				for st := range a.perIdentSt[ident] {
@@ -836,7 +1001,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// first later step served with no earlier step in
 	// that identity's trace, where the earlier step
 	// exists in another identity's trace.
-	for identity, st := range identSteps {
+	for _, st := range identSteps {
+		identity := st.identity
 		if identity == "" {
 			continue // an unlabelled trace proves no skip
 		}
@@ -867,7 +1033,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// named identity's trace.
 				proven := false
 				for i := 0; i < j && !proven; i++ {
-					for other := range chainStepIdents[chain][steps[i]] {
+					for other := range chainStepIdents[chain+"\x00"+st.hostKey][steps[i]] {
 						if other != identity {
 							proven = true
 							break
@@ -885,12 +1051,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				key := chain + "\x00" + steps[j]
 				out = append(out, Entry{
+					Host: st.host,
 					Flow: flow, Class: class,
 					Template:   st.servedTempl[key],
 					Method:     st.servedMethod[key],
 					Verdict:    VerdictStepSkip,
 					Step:       steps[j],
-					Identities: []string{identity},
+					Identities: []string{displayIdentity(identity)},
 					Hits:       st.servedHits[key],
 					Statuses:   sortedStatuses(st.servedStatus[key]),
 				})
@@ -904,6 +1071,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		if out[i].Flow != out[j].Flow {
 			return out[i].Flow < out[j].Flow
+		}
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
 		}
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template

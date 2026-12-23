@@ -84,6 +84,23 @@ func NewScope(hosts ...string) *Scope {
 	return s
 }
 
+// Clone returns an independent copy of the allowlist:
+// engines snapshot their Scope at construction so later
+// mutation of the caller's map can neither widen a live
+// engine nor race its checks (wave 14A, the crawl
+// precedent). A nil Scope clones to nil, which Check
+// refuses; a nil map clones to a usable empty allowlist.
+func (s *Scope) Clone() *Scope {
+	if s == nil {
+		return nil
+	}
+	hosts := make(map[string]bool, len(s.AllowedHosts))
+	for host, allowed := range s.AllowedHosts {
+		hosts[host] = allowed
+	}
+	return &Scope{AllowedHosts: hosts}
+}
+
 // Check returns the target unchanged when its host is allowlisted,
 // or an *OutOfScopeError otherwise.
 // hasUnsafeRune reports whitespace, control or invisible
@@ -103,6 +120,14 @@ func hasUnsafeRune(target string) bool {
 	if !utf8.ValidString(target) {
 		return true
 	}
+	// A backslash is a slash to browsers in special-scheme
+	// URLs but an ordinary byte to Go's parser: an approved
+	// string carrying one can connect/render to a different
+	// host than the one checked (wave 2B parser-differential
+	// review). Percent-encode it if it is really path data.
+	if strings.ContainsRune(target, '\\') {
+		return true
+	}
 	for _, r := range target {
 		switch {
 		case r < 0x20 || r >= 0x7f && r <= 0x9f || unicode.IsSpace(r):
@@ -110,6 +135,13 @@ func hasUnsafeRune(target string) bool {
 		case unicode.Is(unicode.Cf, r):
 			return true
 		case r == 0x034f || r == 0x17b4 || r == 0x17b5:
+			return true
+		case r == 0x115f || r == 0x1160 || r == 0x3164 ||
+			r == 0xffa0 || r == 0xfffc || r == 0x2065:
+			// Hangul fillers and the object-replacement
+			// character render as nothing/placeholder in
+			// logs and evidence; U+2065 is unassigned in
+			// the format block (wave 5B).
 			return true
 		case r >= 0xfe00 && r <= 0xfe0f:
 			return true

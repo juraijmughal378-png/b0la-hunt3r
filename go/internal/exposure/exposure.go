@@ -46,7 +46,10 @@ package exposure
 
 import (
 	"fmt"
+	"hash/fnv"
+	"net/url"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,11 +88,13 @@ var SensitiveNameTokens = map[string]bool{
 // non-Latin name keeps its separators and stays unmatched.
 var homoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
-	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
-	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'Ѕ': 'S', 'І': 'I', 'Ј': 'J',
+	'Һ': 'H',
 	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
-	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ε': 'e', 'υ': 'u', 'ϲ': 'c',
+	'ɡ': 'g',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
@@ -112,6 +117,10 @@ var homoglyphs = map[rune]rune{
 // fullwidth ASCII, zero-width/format characters, and homoglyph
 // letters. A literal percent that is not valid encoding stays.
 func normalizeFieldName(name string) string {
+	return normalizeFieldNameMode(name, true)
+}
+
+func normalizeFieldNameMode(name string, foldLeet bool) string {
 	for pass := 0; pass < 3; pass++ {
 		decoded, changed := percentDecodeOnce(name)
 		name = decoded
@@ -119,9 +128,10 @@ func normalizeFieldName(name string) string {
 			break
 		}
 	}
+	runes := []rune(name)
 	var b strings.Builder
 	b.Grow(len(name))
-	for _, r := range name {
+	for i, r := range runes {
 		switch {
 		case r >= '！' && r <= '～': // fullwidth ASCII
 			b.WriteRune(r - '！' + '!')
@@ -131,6 +141,15 @@ func normalizeFieldName(name string) string {
 			r == '\u00ad' || r == '\u2060' || r == '\u180e':
 			// Zero-width / format characters join the
 			// surrounding letters instead of splitting.
+		case foldLeet && (r == '@' || r == '$') && leetAdjacent(runes, i):
+			// Leet spellings ("p@ssword", "pa$$word",
+			// "$ecret") fold to the letter they imitate,
+			// as in fieldvis (2026-12-23).
+			if r == '@' {
+				b.WriteRune('a')
+			} else {
+				b.WriteRune('s')
+			}
 		default:
 			if folded, ok := homoglyphs[r]; ok {
 				r = folded
@@ -139,6 +158,32 @@ func normalizeFieldName(name string) string {
 		}
 	}
 	return b.String()
+}
+
+// leetAdjacent reports whether the @/$ at runes[i] touches a
+// letter, possibly through a run of @/$ ("pa$$word"): the
+// run imitates letters, a standalone symbol does not.
+func leetAdjacent(runes []rune, i int) bool {
+	for j := i - 1; j >= 0; j-- {
+		if runes[j] == '@' || runes[j] == '$' {
+			continue
+		}
+		if isASCIILetter(runes[j]) {
+			return true
+		}
+		break
+	}
+	for j := i + 1; j < len(runes); j++ {
+		if runes[j] == '@' || runes[j] == '$' {
+			continue
+		}
+		return isASCIILetter(runes[j])
+	}
+	return false
+}
+
+func isASCIILetter(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
 }
 
 func percentDecodeOnce(s string) (string, bool) {
@@ -193,6 +238,10 @@ func FieldNameTokens(name string) []string {
 // "PINcode" (["pi", "ncode"]) whose plain form is the sensitive
 // token "pincode".
 func fieldNameTokens(name string, acronym bool) []string {
+	return fieldNameTokensMode(name, acronym, true)
+}
+
+func fieldNameTokensMode(name string, acronym, foldLeet bool) []string {
 	tokens := []string{}
 	var current strings.Builder
 	flush := func() {
@@ -201,7 +250,7 @@ func fieldNameTokens(name string, acronym bool) []string {
 			current.Reset()
 		}
 	}
-	runes := []rune(normalizeFieldName(name))
+	runes := []rune(normalizeFieldNameMode(name, foldLeet))
 	for i, r := range runes {
 		switch {
 		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
@@ -244,31 +293,77 @@ const maxSensitiveTokenLen = 13
 
 // tokenForms returns the spellings a token is checked under:
 // as-is, with a trailing digit suffix stripped ("password1"),
-// and with a plural suffix stripped too ("passwords",
-// "api_keys" -> "key"). Checking every level keeps "pass_word"
-// matching at the plain level while the plural level catches
-// the suffixed spellings; no level ever matches a substring,
-// so "passage" and "tokenizer" stay quiet.
+// with a plural suffix stripped too ("passwords",
+// "api_keys" -> "key"), and leet-folded ("passw0rd",
+// "t0ken") with the same suffix strips, including a digit
+// suffix after the leet spelling ("passw0rd1"). Checking
+// every level keeps "pass_word" matching at the plain level
+// while the suffixed/leet levels catch those spellings; no
+// level ever matches a substring, so "passage" and
+// "tokenizer" stay quiet.
 func tokenForms(tokens []string) [][]string {
-	levels := make([][]string, 3)
+	levels := make([][]string, 10)
 	for level := range levels {
 		levels[level] = make([]string, len(tokens))
 		for i, tok := range tokens {
 			form := tok
-			if level >= 1 {
+			switch level {
+			case 1, 2, 3:
 				form = strings.TrimRight(form, "0123456789")
-			}
-			if level >= 2 {
-				if strings.HasSuffix(form, "es") && len(form) > 2 {
-					form = form[:len(form)-2]
-				} else if strings.HasSuffix(form, "s") && len(form) > 1 {
-					form = form[:len(form)-1]
+				if level == 2 {
+					form = stripPlural(form, "s")
+				} else if level == 3 {
+					form = stripPlural(form, "es")
+				}
+			case 4, 5, 6:
+				form = leetFold(form)
+				if level == 5 {
+					form = stripPlural(form, "s")
+				} else if level == 6 {
+					form = stripPlural(form, "es")
+				}
+			case 7, 8, 9:
+				form = leetFold(strings.TrimRight(form, "0123456789"))
+				if level == 8 {
+					form = stripPlural(form, "s")
+				} else if level == 9 {
+					form = stripPlural(form, "es")
 				}
 			}
 			levels[level][i] = form
 		}
 	}
 	return levels
+}
+
+// stripPlural removes one plural suffix; both spellings are
+// tried as separate levels because "passwords" needs the
+// "s" strip while "hashes" needs "es".
+func stripPlural(form, suffix string) string {
+	if strings.HasSuffix(form, suffix) && len(form) > len(suffix) {
+		return form[:len(form)-len(suffix)]
+	}
+	return form
+}
+
+func leetFold(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '0':
+			return 'o'
+		case '1':
+			return 'i'
+		case '3':
+			return 'e'
+		case '4':
+			return 'a'
+		case '5':
+			return 's'
+		case '7':
+			return 't'
+		}
+		return r
+	}, s)
 }
 
 // IsSensitiveName reports whether a field name's tokens mark it
@@ -282,19 +377,21 @@ func tokenForms(tokens []string) [][]string {
 // linear work.
 func IsSensitiveName(name string) bool {
 	for _, acronym := range []bool{false, true} {
-		for _, tokens := range tokenForms(fieldNameTokens(name, acronym)) {
-			for i, tok := range tokens {
-				if SensitiveNameTokens[tok] {
-					return true
-				}
-				joined := tok
-				for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
-					joined += tokens[j]
-					if len(joined) > maxSensitiveTokenLen {
-						break
-					}
-					if SensitiveNameTokens[joined] {
+		for _, foldLeet := range []bool{true, false} {
+			for _, tokens := range tokenForms(fieldNameTokensMode(name, acronym, foldLeet)) {
+				for i, tok := range tokens {
+					if SensitiveNameTokens[tok] {
 						return true
+					}
+					joined := tok
+					for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
+						joined += tokens[j]
+						if len(joined) > maxSensitiveTokenLen {
+							break
+						}
+						if SensitiveNameTokens[joined] {
+							return true
+						}
 					}
 				}
 			}
@@ -411,18 +508,50 @@ func sortedKeys(m map[string]any) []string {
 }
 
 // localRefName returns the component name of a local $ref
-// (#/components/schemas/<Name>), if the schema is one.
+// (#/components/schemas/<Name>[/...]), if the schema is one.
+// The name is JSON-pointer-unescaped (~1, ~0) and
+// percent-decoded, so a component called "My User" resolves
+// from #/components/schemas/My%20User.
 func localRefName(schema map[string]any) (string, bool) {
 	ref, _ := schema["$ref"].(string)
 	if !strings.HasPrefix(ref, "#/components/schemas/") {
 		return "", false
 	}
-	return ref[strings.LastIndex(ref, "/")+1:], true
+	rest := strings.TrimPrefix(ref, "#/components/schemas/")
+	if rest == "" {
+		return "", false
+	}
+	return unescapePointerSegment(strings.Split(rest, "/")[0]), true
 }
 
-// resolve follows local $refs (#/components/schemas/<Name>) with a
-// cycle guard; anything else is returned as-is. Iterative, so a
-// long ref chain cannot grow the stack.
+func unescapePointerSegment(segment string) string {
+	if decoded, err := url.PathUnescape(segment); err == nil {
+		segment = decoded
+	}
+	segment = strings.ReplaceAll(segment, "~1", "/")
+	return strings.ReplaceAll(segment, "~0", "~")
+}
+
+// refSiblings returns the schema's keywords beside $ref
+// (OpenAPI 3.1 evaluates them alongside the target), or an
+// empty map when there are none.
+func refSiblings(schema map[string]any) map[string]any {
+	siblings := make(map[string]any, len(schema))
+	for key, value := range schema {
+		if key != "$ref" {
+			siblings[key] = value
+		}
+	}
+	return siblings
+}
+
+// resolve follows local $refs (#/components/schemas/<Name>,
+// optionally pointing deeper, e.g. .../User/properties/role)
+// with a cycle guard; anything else is returned as-is.
+// Sibling keywords beside a $ref are merged over the target
+// (properties and allOf/oneOf/anyOf union), so a field the
+// sibling declares is not reported undeclared. Iterative,
+// so a long ref chain cannot grow the stack.
 func resolve(schema map[string]any, components map[string]any, seen map[string]bool) map[string]any {
 	for {
 		name, ok := localRefName(schema)
@@ -430,14 +559,62 @@ func resolve(schema map[string]any, components map[string]any, seen map[string]b
 			return schema
 		}
 		if seen[name] {
-			return map[string]any{}
+			return refSiblings(schema)
 		}
+		ref, _ := schema["$ref"].(string)
+		rest := strings.TrimPrefix(ref, "#/components/schemas/")
+		segments := strings.Split(rest, "/")
 		target, _ := components[name].(map[string]any)
+		for _, segment := range segments[1:] {
+			if target == nil {
+				break
+			}
+			target, _ = target[unescapePointerSegment(segment)].(map[string]any)
+		}
 		if target == nil {
-			return map[string]any{}
+			return refSiblings(schema)
 		}
 		seen[name] = true
-		schema = target
+		if len(schema) == 1 {
+			schema = target
+			continue
+		}
+		merged := make(map[string]any, len(target)+len(schema))
+		for key, value := range target {
+			merged[key] = value
+		}
+		for key, value := range schema {
+			if key == "$ref" {
+				continue
+			}
+			switch key {
+			case "properties":
+				mergedProps := make(map[string]any)
+				if existing, ok := merged[key].(map[string]any); ok {
+					for prop, sub := range existing {
+						mergedProps[prop] = sub
+					}
+				}
+				if siblingProps, ok := value.(map[string]any); ok {
+					for prop, sub := range siblingProps {
+						mergedProps[prop] = sub
+					}
+				}
+				merged[key] = mergedProps
+			case "allOf", "oneOf", "anyOf":
+				combined := []any{}
+				if existing, ok := merged[key].([]any); ok {
+					combined = append(combined, existing...)
+				}
+				if siblingBranches, ok := value.([]any); ok {
+					combined = append(combined, siblingBranches...)
+				}
+				merged[key] = combined
+			default:
+				merged[key] = value
+			}
+		}
+		schema = merged
 	}
 }
 
@@ -462,12 +639,102 @@ const (
 	deepWildcardField = "**"
 )
 
+// escapePathComponent renders one field name as a path
+// component that cannot be confused with path structure:
+// literal dots, brackets, stars, backslashes and control
+// characters are escaped, so a key "a.b" (recorded a\.b)
+// never matches the nested path a.b, a key "a[*]" never
+// matches an array path, and a property literally named
+// "*" never acts as the additionalProperties wildcard
+// (2026-12-23). Plain names pass through unchanged.
+func escapePathComponent(name string) string {
+	if !strings.ContainsAny(name, `\.*[]`) && !strings.ContainsFunc(name, func(r rune) bool {
+		return r < 0x20 || r == 0x7f
+	}) {
+		return name
+	}
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r == '\\' || r == '.' || r == '*' || r == '[' || r == ']':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// unescapePathComponent reverses escapePathComponent.
+func unescapePathComponent(component string) string {
+	if !strings.Contains(component, `\`) {
+		return component
+	}
+	var b strings.Builder
+	for i := 0; i < len(component); i++ {
+		if component[i] == '\\' && i+1 < len(component) {
+			if component[i+1] == 'u' && i+5 < len(component) {
+				if n, err := strconv.ParseInt(component[i+2:i+6], 16, 32); err == nil {
+					b.WriteRune(rune(n))
+					i += 5
+					continue
+				}
+			}
+			i++
+			b.WriteByte(component[i])
+			continue
+		}
+		b.WriteByte(component[i])
+	}
+	return b.String()
+}
+
+// joinFieldPath appends one raw field name to a containing
+// path, escaping the name (see escapePathComponent).
+func joinFieldPath(path, name string) string {
+	if path == "" {
+		return escapePathComponent(name)
+	}
+	return path + "." + escapePathComponent(name)
+}
+
+// splitFieldPath splits a path on unescaped dots only.
+func splitFieldPath(path string) []string {
+	segments := []string{}
+	start := 0
+	for i := 0; i < len(path); i++ {
+		if path[i] == '\\' {
+			i++
+			continue
+		}
+		if path[i] == '.' {
+			segments = append(segments, path[start:i])
+			start = i + 1
+		}
+	}
+	return append(segments, path[start:])
+}
+
+// declaredPattern is one patternProperties entry: fields at
+// path whose name matches re are declared, and their
+// subfields are declared under the sentinel child path.
+type declaredPattern struct {
+	path  string
+	re    *regexp.Regexp
+	child string
+}
+
 // DeclaredFieldPairs returns every (containing-path, field name)
 // the schema declares.
 //
 // Paths mirror the response JSON: "" for the root object, "user"
 // for fields of a nested user object, "[*]" for fields of array
-// elements. allOf merges, oneOf / anyOf union — a field declared
+// elements. Field names in paths and pairs are escaped
+// (escapePathComponent), so a dotted or star literal name
+// cannot masquerade as nesting or a wildcard. allOf merges, oneOf / anyOf union — a field declared
 // by any branch counts as declared, because the server may
 // legitimately return it.
 //
@@ -480,7 +747,15 @@ const (
 // reading. An array schema with no items constraint likewise
 // declares its elements unconstrained.
 func DeclaredFieldPairs(schema map[string]any, components map[string]any) map[FieldPair]bool {
+	pairs, _ := declaredFieldPairs(schema, components)
+	return pairs
+}
+
+// declaredFieldPairs is DeclaredFieldPairs plus the
+// patternProperties entries, which a pair set cannot encode.
+func declaredFieldPairs(schema map[string]any, components map[string]any) (map[FieldPair]bool, []declaredPattern) {
 	pairs := make(map[FieldPair]bool)
+	var patterns []declaredPattern
 	type visit struct {
 		node uintptr
 		path string
@@ -563,11 +838,8 @@ func DeclaredFieldPairs(schema map[string]any, components map[string]any) map[Fi
 		}
 		properties, _ := node["properties"].(map[string]any)
 		for _, name := range sortedKeys(properties) {
-			pairs[FieldPair{path, name}] = true
-			child := name
-			if path != "" {
-				child = path + "." + name
-			}
+			pairs[FieldPair{path, escapePathComponent(name)}] = true
+			child := joinFieldPath(path, name)
 			switch sub := properties[name].(type) {
 			case map[string]any:
 				walk(sub, child, refStack, ancestors, depth+1)
@@ -576,6 +848,38 @@ func DeclaredFieldPairs(schema map[string]any, components map[string]any) map[Fi
 				// declares anything below the field.
 				if sub {
 					pairs[FieldPair{child, deepWildcardField}] = true
+				}
+			}
+		}
+		// patternProperties declares fields whose name
+		// matches the pattern (JSON Schema / OpenAPI 3.1);
+		// without this, every x- extension field reads as
+		// undeclared drift. The sub-schema is walked under
+		// a sentinel child path only the declared check's
+		// pattern matching can reach, so subfields are
+		// declared only under pattern-matching keys. A
+		// false pattern schema forbids the field, so it
+		// declares nothing; an uncompilable pattern is a
+		// broken spec and likewise declares nothing.
+		if patternProps, ok := node["patternProperties"].(map[string]any); ok {
+			for index, pattern := range sortedKeys(patternProps) {
+				re, err := regexp.Compile(pattern)
+				if err != nil {
+					continue
+				}
+				child := fmt.Sprintf("\x00pattern%d", index)
+				if path != "" {
+					child = path + "." + child
+				}
+				switch sub := patternProps[pattern].(type) {
+				case map[string]any:
+					patterns = append(patterns, declaredPattern{path, re, child})
+					walk(sub, child, refStack, ancestors, depth+1)
+				case bool:
+					if sub {
+						patterns = append(patterns, declaredPattern{path, re, child})
+						pairs[FieldPair{child, deepWildcardField}] = true
+					}
 				}
 			}
 		}
@@ -595,18 +899,19 @@ func DeclaredFieldPairs(schema map[string]any, components map[string]any) map[Fi
 		}
 	}
 	walk(schema, "", nil, make(map[uintptr]bool), 0)
-	return pairs
+	return pairs, patterns
 }
 
 // declaredChecker answers declared-ness against DeclaredFieldPairs,
 // interpreting the additionalProperties wildcards.
 type declaredChecker struct {
 	pairs     map[FieldPair]bool
+	patterns  []declaredPattern
 	deepBases []string
 }
 
-func newDeclaredChecker(pairs map[FieldPair]bool) *declaredChecker {
-	checker := &declaredChecker{pairs: pairs}
+func newDeclaredChecker(pairs map[FieldPair]bool, patterns []declaredPattern) *declaredChecker {
+	checker := &declaredChecker{pairs: pairs, patterns: patterns}
 	for pair := range pairs {
 		if pair.Name == deepWildcardField {
 			checker.deepBases = append(checker.deepBases, pair.Path)
@@ -617,6 +922,84 @@ func newDeclaredChecker(pairs map[FieldPair]bool) *declaredChecker {
 }
 
 func (c *declaredChecker) declared(pair FieldPair) bool {
+	return c.declaredDepth(pair, 0)
+}
+
+func (c *declaredChecker) declaredDepth(pair FieldPair, depth int) bool {
+	if c.declaredBasic(pair) {
+		return true
+	}
+	if depth > 8 {
+		return false
+	}
+	// patternProperties: the field itself is declared when
+	// its name matches a pattern at its containing path,
+	// and a subfield is declared when the key above it
+	// matches and the pattern's sub-schema declares the
+	// rest (checked under the sentinel child path).
+	for _, pattern := range c.patterns {
+		if pair.Path == pattern.path &&
+			pattern.re.MatchString(unescapePathComponent(pair.Name)) {
+			return true
+		}
+		relative, ok := patternRelative(pattern.path, pair.Path)
+		if !ok || relative == "" {
+			continue
+		}
+		segment, rest := splitFirstSegment(relative)
+		key := unescapePathComponent(strings.TrimSuffix(segment, "[*]"))
+		if !pattern.re.MatchString(key) {
+			continue
+		}
+		if c.declaredDepth(FieldPair{pattern.child + rest, pair.Name}, depth+1) {
+			return true
+		}
+		// An array-valued pattern property declares its
+		// element fields under child+"[*]".
+		if strings.HasSuffix(segment, "[*]") &&
+			c.declaredDepth(FieldPair{pattern.child + "[*]" + rest, pair.Name}, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// patternRelative returns pairPath relative to a pattern's
+// containing path, when pairPath is strictly below it.
+func patternRelative(patternPath, pairPath string) (string, bool) {
+	if patternPath == "" {
+		return pairPath, pairPath != ""
+	}
+	if strings.HasPrefix(pairPath, patternPath+".") {
+		return pairPath[len(patternPath)+1:], true
+	}
+	return "", false
+}
+
+// splitFirstSegment splits a relative path into its first
+// segment and the remainder (starting with "." or "[*]").
+func splitFirstSegment(relative string) (string, string) {
+	for i := 0; i < len(relative); i++ {
+		if relative[i] == '\\' {
+			i++
+			continue
+		}
+		if relative[i] == '.' {
+			return relative[:i], relative[i:]
+		}
+		if relative[i] == '[' && strings.HasPrefix(relative[i:], "[*]") {
+			// An array suffix belongs to the segment;
+			// the remainder starts after it.
+			rest := relative[i+3:]
+			if rest == "" || strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") {
+				return relative[:i+3], rest
+			}
+		}
+	}
+	return relative, ""
+}
+
+func (c *declaredChecker) declaredBasic(pair FieldPair) bool {
 	if c.pairs[pair] || c.pairs[FieldPair{pair.Path, wildcardField}] {
 		return true
 	}
@@ -634,7 +1017,7 @@ func (c *declaredChecker) declared(pair FieldPair) bool {
 	if pair.Path == "" {
 		return false
 	}
-	segments := strings.Split(pair.Path, ".")
+	segments := splitFieldPath(pair.Path)
 	if len(segments) > 8 {
 		for i := range segments {
 			variant := append([]string{}, segments...)
@@ -666,7 +1049,7 @@ func (c *declaredChecker) declared(pair FieldPair) bool {
 // programmatically terminates instead of recursing forever.
 func ResponseFieldPairs(body any) []FieldPair {
 	pairs := []FieldPair{}
-	responseFieldPairsEach(body, func(pair FieldPair, _ string) {
+	responseFieldPairsEach(body, func(pair FieldPair, _, _ string) {
 		pairs = append(pairs, pair)
 	})
 	return pairs
@@ -704,10 +1087,13 @@ func isSSNSegment(segment string) bool {
 // responseFieldPairsEach streams ResponseFieldPairs without
 // materialising the slice, so the scan can deduplicate per
 // exchange as it goes. The second argument is the display
-// field path: the raw path with every key passed through
-// redactFieldComponent, so findings never carry a dynamic
-// key's secret value. Matching always uses the raw pair.
-func responseFieldPairsEach(body any, fn func(FieldPair, string)) {
+// field path: every key passed through redactFieldComponent
+// and escapePathComponent, so findings never carry a dynamic
+// key's secret value and a dotted key cannot read as
+// nesting. The third is the raw field name, which the
+// sensitive-name check judges (escaping must not hide a
+// token). Matching uses the escaped pair.
+func responseFieldPairsEach(body any, fn func(FieldPair, string, string)) {
 	var walk func(node any, path, display string, depth int)
 	walk = func(node any, path, display string, depth int) {
 		if depth > maxResponseDepth {
@@ -716,15 +1102,12 @@ func responseFieldPairsEach(body any, fn func(FieldPair, string)) {
 		switch v := node.(type) {
 		case *jsonx.Object:
 			for _, name := range v.Keys {
-				child := name
-				if path != "" {
-					child = path + "." + name
-				}
-				childDisplay := redactFieldComponent(name)
+				child := joinFieldPath(path, name)
+				childDisplay := escapePathComponent(redactFieldComponent(name))
 				if display != "" {
 					childDisplay = display + "." + childDisplay
 				}
-				fn(FieldPair{path, name}, childDisplay)
+				fn(FieldPair{path, escapePathComponent(name)}, childDisplay, name)
 				walk(v.Values[name], child, childDisplay, depth+1)
 			}
 		case []any:
@@ -772,7 +1155,98 @@ func normalizeMethod(method string) string {
 		}
 		return r
 	}, method)
-	return strings.ToUpper(strings.TrimSpace(cleaned))
+	cleaned = strings.ToUpper(strings.TrimSpace(cleaned))
+	if isRedactedLabel(strings.ToLower(cleaned)) {
+		// Already redacted by an earlier pass; keep the
+		// canonical spelling so aggregation is stable.
+		return strings.ToLower(cleaned)
+	}
+	if containsSecretShape(cleaned) {
+		return redactedLabel(cleaned)
+	}
+	return cleaned
+}
+
+// secretPrefixes are credential shapes that must never print,
+// however they were labelled (the fieldvis/shadow rule).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretShape reports whether a credential shape
+// appears anywhere in s, not only as the whole string: a
+// secret glued to an identity or method label is still the
+// secret, and findings must never carry it (2026-12-23).
+func containsSecretShape(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || strings.ContainsRune(`/:\|,;=`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactedLabel renders a secret-carrying label without the
+// secret; the hash keeps distinct labels distinct records
+// instead of merging them into one.
+func redactedLabel(s string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(s))
+	return fmt.Sprintf("{redacted}~%08x", h.Sum32())
+}
+
+// isRedactedLabel reports the redactedLabel shape, so
+// normalisation stays idempotent.
+func isRedactedLabel(s string) bool {
+	rest, ok := strings.CutPrefix(s, "{redacted}~")
+	if !ok || len(rest) != 8 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if _, ok := hexValue(rest[i]); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// redactOperationLabel folds secret-shaped segments of an
+// operation label ("GET /api/<token>/things",
+// "GET /api/reset/password=<value>"): the URL on a finding
+// is redacted, and the operation label must not re-print
+// what the URL redaction folded. Ordinary template
+// segments, including {param} placeholders, survive.
+func redactOperationLabel(label string) string {
+	method, path, found := strings.Cut(label, " ")
+	if !found {
+		if containsSecretShape(label) {
+			return redactedLabel(label)
+		}
+		return label
+	}
+	segments := strings.Split(path, "/")
+	for i, segment := range segments {
+		if j := strings.Index(segment, ";"); j >= 0 {
+			segment = segment[:j]
+		}
+		if j := strings.Index(segment, "="); j > 0 {
+			segment = segment[:j] + "={redacted}"
+		} else if containsSecretShape(segment) {
+			segment = "{redacted}"
+		}
+		segments[i] = segment
+	}
+	return method + " " + strings.Join(segments, "/")
 }
 
 // normalizeIdentity canonicalises an identity label the same
@@ -780,7 +1254,11 @@ func normalizeMethod(method string) string {
 // breaks, which would otherwise inject report lines) collapse,
 // so " alice " and "alice" are one identity.
 func normalizeIdentity(label string) string {
-	return strings.Join(strings.Fields(label), " ")
+	label = strings.Join(strings.Fields(label), " ")
+	if containsSecretShape(label) {
+		return redactedLabel(label)
+	}
+	return label
 }
 
 // normalizeURL canonicalises a recorded URL for operation
@@ -954,9 +1432,10 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 			if cached, ok := checkers[cacheKey]; ok {
 				declared = cached
 			} else if schema := ResponseSchema(spec, *operation, exchange.Status); schema == nil {
-				noSchema[escapeControls(opLabel)] = true
+				noSchema[escapeControls(redactOperationLabel(opLabel))] = true
 			} else {
-				declared = newDeclaredChecker(DeclaredFieldPairs(schema, components))
+				pairs, patterns := declaredFieldPairs(schema, components)
+				declared = newDeclaredChecker(pairs, patterns)
 				checkers[cacheKey] = declared
 			}
 		}
@@ -967,7 +1446,8 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 		// path. The declared flag is part of the dedup key
 		// so a folded pair cannot hide an undeclared twin.
 		seen := make(map[[3]string]bool)
-		responseFieldPairsEach(body, func(pair FieldPair, fieldPath string) {
+		counted := make(map[[2]string]bool)
+		responseFieldPairsEach(body, func(pair FieldPair, fieldPath, rawName string) {
 			addOnce := func(kind string, declaredFlag *bool) {
 				flag := "unknown"
 				if declaredFlag != nil {
@@ -978,12 +1458,20 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 					return
 				}
 				seen[key] = true
-				addFinding(dedup, exchange, opLabel, fieldPath, kind, declaredFlag)
+				// Occurrences count exchanges: a second
+				// folded twin in the same exchange (same
+				// display path, different declared flag)
+				// merges its flag without counting the
+				// exchange again (2026-12-23).
+				countKey := [2]string{fieldPath, kind}
+				count := !counted[countKey]
+				counted[countKey] = true
+				addFindingCounted(dedup, exchange, opLabel, fieldPath, kind, declaredFlag, count)
 			}
 			if declared != nil && !declared.declared(pair) {
 				addOnce("undeclared_field", boolPtr(false))
 			}
-			if IsSensitiveName(pair.Name) {
+			if IsSensitiveName(rawName) {
 				var declaredFlag *bool
 				if declared != nil {
 					declaredFlag = boolPtr(declared.declared(pair))
@@ -1038,13 +1526,17 @@ func mergeDeclared(a, b *bool) *bool {
 }
 
 func addFinding(dedup map[[3]string]*models.ExposureFinding, exchange models.Exchange, operation, fieldPath, kind string, declared *bool) {
+	addFindingCounted(dedup, exchange, operation, fieldPath, kind, declared, true)
+}
+
+func addFindingCounted(dedup map[[3]string]*models.ExposureFinding, exchange models.Exchange, operation, fieldPath, kind string, declared *bool, count bool) {
 	// Normalise here too, so direct callers get the same
 	// aggregation and redaction as the scan path. All three
 	// are idempotent.
 	identity := normalizeIdentity(exchange.IdentityLabel)
 	method := normalizeMethod(exchange.Method)
 	url := redactFindingURL(exchange.URL)
-	operation = escapeControls(operation)
+	operation = escapeControls(redactOperationLabel(operation))
 	fieldPath = escapeControls(fieldPath)
 
 	key := [3]string{operation, fieldPath, kind}
@@ -1063,7 +1555,9 @@ func addFinding(dedup map[[3]string]*models.ExposureFinding, exchange models.Exc
 		}
 		return
 	}
-	existing.Occurrences++
+	if count {
+		existing.Occurrences++
+	}
 	existing.Declared = mergeDeclared(existing.Declared, declared)
 	// Canonical representative: the lexicographically
 	// smallest (identity, method, URL) seen, so reordering

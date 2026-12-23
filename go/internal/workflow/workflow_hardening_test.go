@@ -487,8 +487,8 @@ func TestHardeningTransitionMatching(t *testing.T) {
 // segment; common transition words outside the list are
 // missed entirely (pinned gap, extend deliberately).
 func TestHardeningTransitionVocabulary(t *testing.T) {
-	if len(Transitions) != 41 {
-		t.Fatalf("len(Transitions) = %d, want 41 (update this pin when extending)", len(Transitions))
+	if len(Transitions) != 42 {
+		t.Fatalf("len(Transitions) = %d, want 42 (update this pin when extending)", len(Transitions))
 	}
 	for word, ok := range Transitions {
 		if !ok {

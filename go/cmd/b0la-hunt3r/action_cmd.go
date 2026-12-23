@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -74,7 +73,7 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 		name, value, found := strings.Cut(raw, ":")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
 		if !found || name == "" {
-			fmt.Fprintf(stderr, "ERROR: --header must be 'Name: value', got %q\n", raw)
+			fmt.Fprintln(stderr, "ERROR: --header must be 'Name: value' (value withheld)")
 			return 2
 		}
 		if strings.EqualFold(name, "Content-Type") {
@@ -91,7 +90,7 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 	if path := fs.values["--marker-file"]; path != "" {
 		m, err := canaryfile.Read(path)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: read marker file: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: read marker file: %s\n", errNoEcho(err, path))
 			return 2
 		}
 		if okPerm, detail := canaryfile.CheckPermissions(path); !okPerm {
@@ -157,10 +156,7 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 			leg.Result.Exchange.Status, leg.ProofPresent)
 	}
 	d := res.Decision
-	classStr := string(d.Class)
-	if d.Verdict == oracle.NotConfirmed {
-		classStr = "" // no finding class beside NOT_CONFIRMED
-	}
+	classStr := honestClass(d.Verdict, d.Class) // only CONFIRMED earns a class
 	fmt.Fprintf(stdout, "  %s (%s, rule %s) — %s\n", d.Verdict, classOrDash(classStr), d.Rule, d.Reason)
 	if res.CleanupApplicable {
 		fmt.Fprintf(stdout, "  cleanup verified: %v — %s\n", res.CleanupVerified, res.CleanupDetail)
@@ -182,11 +178,11 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(out, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write json-out: %v\n", err)
+		if err := writeFileAtomicPerm(out, append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write json-out: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "  verify-action JSON written to %s\n", out)
+		fmt.Fprintln(stdout, "  verify-action JSON written")
 	}
 
 	if d.Reportable {
@@ -222,10 +218,10 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			if err := writeEvidencePack(outDir, pack); err != nil {
-				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, outDir))
 				return 1
 			}
-			fmt.Fprintf(stdout, "    evidence pack written to %s\n", outDir)
+			fmt.Fprintln(stdout, "    evidence pack written")
 		}
 		return 1
 	}

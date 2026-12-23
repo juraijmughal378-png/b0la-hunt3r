@@ -15,16 +15,24 @@
 //   - an equivalent POSIX sh / curl script, and
 //   - a JSON manifest of the cases.
 //
-// Every case asserts three things, in this order:
+// Every case asserts three things:
 //
 //  1. Owner positive control: the owner identity still
-//     succeeds, so a broken or removed endpoint cannot pass
-//     the negative checks vacuously.
+//     succeeds (and, for GET, the response carries the
+//     canary), so a broken or removed endpoint — or a
+//     wrong canary env var — cannot pass the negative
+//     checks vacuously.
 //  2. Unauthenticated: no credentials yields an enforced
-//     status (401/403/404, configurable).
+//     status (401/403/404, configurable) and no canary.
 //  3. Cross-identity: the attacker identity yields an
-//     enforced status AND the response body does not contain
-//     the owner's canary marker.
+//     enforced status (403/404) AND the response body
+//     does not contain the owner's canary marker.
+//
+// Order is owner, unauthenticated, cross-identity —
+// except DELETE, where the owner leg destroys the seeded
+// object, so the negative legs run first and the owner
+// leg last (lane G 2026-12-23); DELETE cases also sort
+// after every non-destructive case.
 //
 // Secret discipline: bearer tokens, the canary marker and the
 // base URL are read from environment variables at run time and
@@ -119,9 +127,13 @@ type Finding struct {
 	// itself never enters a descriptor or an artefact.
 	CanaryEnv string
 	// EnforcedStatuses are the statuses the cross-identity
-	// request must return. Restricted to 401/403/404: a 400
+	// request must return. Restricted to 403/404: a 400
 	// or 500 would let a validation error or a crash
-	// masquerade as authorization. Default [403 404] (404
+	// masquerade as authorization, and a 401 means the
+	// attacker credential itself was rejected (expired or
+	// malformed token), so the authorization check was
+	// never exercised and the leg would pass vacuously
+	// (lane G 2026-12-23). Default [403 404] (404
 	// preferred, so existence is not leaked).
 	EnforcedStatuses []int
 	// UnauthenticatedStatuses overrides
@@ -234,6 +246,12 @@ func Generate(findings []Finding, opts Options) (Suite, error) {
 	if len(findings) > maxFindings {
 		return Suite{}, fmt.Errorf("negtest: %d findings exceeds the %d-case limit", len(findings), maxFindings)
 	}
+	// Before any validator that quotes its input: a
+	// secret-shaped descriptor value is refused with the
+	// value withheld (wave3A 2026-12-22).
+	if err := checkDescriptorSecrets(findings, opts); err != nil {
+		return Suite{}, err
+	}
 
 	pkg := strings.TrimSpace(opts.PackageName)
 	if pkg == "" {
@@ -271,6 +289,14 @@ func Generate(findings []Finding, opts Options) (Suite, error) {
 	// added.
 	sort.Slice(cases, func(i, j int) bool {
 		a, b := cases[i], cases[j]
+		// Destructive cases run last (lane G 2026-12-23):
+		// a DELETE case sharing a seeded object with a
+		// read/write case would otherwise destroy the
+		// seed before those cases run and fail (or,
+		// worse, vacuously pass) them.
+		if da, db := a.Method == "DELETE", b.Method == "DELETE"; da != db {
+			return db
+		}
 		if a.Method != b.Method {
 			return a.Method < b.Method
 		}
@@ -367,7 +393,7 @@ func normalize(f Finding, unauthDefault []int) (Case, error) {
 	}
 
 	var err error
-	if c.EnforcedStatuses, err = statusSet(f.EnforcedStatuses, []int{403, 404}, enforcedStatus, "enforced statuses"); err != nil {
+	if c.EnforcedStatuses, err = statusSet(f.EnforcedStatuses, []int{403, 404}, crossIdentityStatus, "enforced statuses (403/404 only: 401 means the attacker credential was rejected, not that authorization was enforced)"); err != nil {
 		return Case{}, err
 	}
 	if c.UnauthenticatedStatuses, err = statusSet(f.UnauthenticatedStatuses, unauthDefault, enforcedStatus, "unauthenticated statuses"); err != nil {
@@ -437,6 +463,32 @@ func validateTemplate(t string) error {
 			if esc == "2e" || esc == "2f" || esc == "5c" {
 				return fmt.Errorf("url template %q contains a percent-encoded dot, slash or backslash (%%%s), which can smuggle a path segment", t, esc)
 			}
+			// Wave3A 2026-12-22: the same smuggling class
+			// one layer out — encoded ?/#//; turn into a
+			// query, fragment or matrix params after a
+			// decoding proxy, encoded controls (NUL, CRLF,
+			// ESC) into log/header injection, %252e-style
+			// double encoding into a dot segment after a
+			// second decode, and overlong UTF-8 (%c0%ae,
+			// %c0%af, %c1%9c) into ./\ in lenient decoders.
+			// None belongs in a reviewed template; the
+			// variable segment is {id}.
+			decoded := hexVal(t[i+1])<<4 | hexVal(t[i+2])
+			if decoded < 0x20 || decoded == 0x7f ||
+				esc == "3f" || esc == "23" || esc == "3b" {
+				return fmt.Errorf("url template %q contains a percent-encoded control, ?, # or ; (%%%s), which can smuggle a query, fragment or matrix parameter", t, esc)
+			}
+			rest := strings.ToLower(t[i+3:])
+			if esc == "25" && (strings.HasPrefix(rest, "2e") ||
+				strings.HasPrefix(rest, "2f") ||
+				strings.HasPrefix(rest, "5c")) {
+				return fmt.Errorf("url template %q contains a double-encoded dot, slash or backslash, which can smuggle a path segment", t)
+			}
+			if (esc == "c0" && (strings.HasPrefix(rest, "%ae") ||
+				strings.HasPrefix(rest, "%af"))) ||
+				(esc == "c1" && strings.HasPrefix(rest, "%9c")) {
+				return fmt.Errorf("url template %q contains an overlong UTF-8 encoding of a dot, slash or backslash, which can smuggle a path segment", t)
+			}
 			i += 2
 		default:
 			return fmt.Errorf("url template %q contains forbidden character %q (no query, fragment, whitespace, quotes or backslashes)", t, rune(ch))
@@ -454,6 +506,13 @@ func validateTemplate(t string) error {
 		if seg == "." || seg == ".." {
 			return fmt.Errorf("url template %q contains a %q path segment", t, seg)
 		}
+		// Matrix-param disguise (wave3A 2026-12-22):
+		// frameworks that strip ;params route "..;x" as
+		// the ".." segment the check above refused.
+		if head, _, found := strings.Cut(seg, ";"); found &&
+			(head == "." || head == "..") {
+			return fmt.Errorf("url template %q contains a %q path segment with matrix parameters", t, head)
+		}
 	}
 	return nil
 }
@@ -462,8 +521,25 @@ func isHex(ch byte) bool {
 	return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F'
 }
 
+func hexVal(ch byte) int {
+	switch {
+	case ch >= '0' && ch <= '9':
+		return int(ch - '0')
+	case ch >= 'a' && ch <= 'f':
+		return int(ch-'a') + 10
+	default:
+		return int(ch-'A') + 10
+	}
+}
+
 func enforcedStatus(s int) bool { return s == 401 || s == 403 || s == 404 }
-func ownerStatus(s int) bool    { return s >= 200 && s <= 299 }
+
+// crossIdentityStatus is the enforced set for the
+// authenticated cross-identity leg: 403/404 only. A 401
+// there proves authentication failed, not that
+// authorization held (lane G 2026-12-23).
+func crossIdentityStatus(s int) bool { return s == 403 || s == 404 }
+func ownerStatus(s int) bool         { return s >= 200 && s <= 299 }
 
 // statusSet validates, de-duplicates and sorts a status list,
 // applying def when the operator supplied none. The input
@@ -497,7 +573,15 @@ func checkDuplicates(cases []Case) error {
 	seenID := map[string]bool{}
 	envIdentity := map[string]string{}
 	for _, c := range cases {
-		key := strings.Join([]string{c.Method, c.URLTemplate, c.ObjectID, c.Owner, c.Attacker}, "\x00")
+		// Body/content-type/canary/statuses are part of
+		// case identity (lane G 2026-12-23): two GraphQL
+		// operations on POST /graphql differ only in
+		// body and are distinct regression cases, not
+		// duplicates. An exact re-supply still collides.
+		key := strings.Join([]string{c.Method, c.URLTemplate, c.ObjectID, c.Owner, c.Attacker,
+			c.RequestBody, c.ContentType, c.CanaryEnv,
+			fmt.Sprint(c.EnforcedStatuses), fmt.Sprint(c.UnauthenticatedStatuses),
+			fmt.Sprint(c.OwnerStatuses)}, "\x00")
 		if seenCase[key] {
 			return fmt.Errorf("negtest: duplicate case %s %s (owner %q, attacker %q)", c.Method, c.URLTemplate, c.Owner, c.Attacker)
 		}
