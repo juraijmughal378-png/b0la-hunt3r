@@ -51,15 +51,74 @@ var dangerousEnvNames = map[string]bool{
 	"GOSUMDB": true, "GONOSUMDB": true, "GONOSUMCHECK": true,
 	"GOPRIVATE": true, "GOTOOLCHAIN": true,
 	"GOENV": true, "CC": true, "CXX": true,
-	"CGO_ENABLED": true, "CGO_CFLAGS": true,
-	"CGO_CPPFLAGS": true, "CGO_CXXFLAGS": true,
-	"CGO_LDFLAGS": true, "CGO_FFLAGS": true,
+	// Wave3A 2026-12-22 additions: workspace/experiment/
+	// tmp steering and VCS/insecure fetch policy.
+	"GOWORK": true, "GOEXPERIMENT": true, "GOTMPDIR": true,
+	"GOVCS": true, "GOINSECURE": true, "PKG_CONFIG": true,
+	"PKG_CONFIG_PATH": true, "MAKEFLAGS": true,
+	"PERL5LIB": true, "PYTHONBREAKPOINT": true,
+	"LESSOPEN": true, "LESSCLOSE": true, "PAGER": true,
+	"MANPAGER": true,
 	// Network / credential plumbing a test step inherits.
 	"SSH_AUTH_SOCK": true, "DOCKER_HOST": true,
 	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true,
 	"NO_PROXY": true, "SSL_CERT_FILE": true,
 	"SSL_CERT_DIR": true, "REQUESTS_CA_BUNDLE": true,
 	"CURL_HOME": true, "WGETRC": true, "NETRC": true,
+	// Wave3A: OpenSSL config/modules load code, the TLS
+	// key log writes session secrets to a chosen file, and
+	// a swapped CA bundle re-roots trust for curl.
+	"OPENSSL_CONF": true, "OPENSSL_MODULES": true,
+	"OPENSSL_ENGINES": true, "SSLKEYLOGFILE": true,
+	"CURL_CA_BUNDLE": true,
+	// Wave12A 2026-12-22 final hardening. The enumerated
+	// list missed whole steering families a canary/base
+	// name could squat on in the workflow step:
+	//   - Go runtime/toolchain knobs beyond GOFLAGS
+	//     (GOAUTH can name a credential helper command,
+	//     GODEBUG flips runtime/TLS behaviour, GOOS/GOARCH
+	//     retarget the test binary);
+	//   - compiler/linker tool names and flag vars a
+	//     cgo build of the generated suite would honour
+	//     (LD/AR/NM/... are executed, CFLAGS/LDFLAGS are
+	//     spliced into compiler invocations);
+	//   - archive/search option vars (TAR_OPTIONS and
+	//     friends inject flags into tools CI steps run);
+	//   - editor/browser/pager commands other steps may
+	//     spawn, and locale/terminfo/timezone file lookup;
+	//   - credential-file plumbing for databases and
+	//     cloud CLIs (the prefix list covers the families,
+	//     these are the unprefixed spellings);
+	//   - Windows execution names, for completeness when
+	//     the workflow is ported to a Windows runner.
+	"GOAUTH": true, "GODEBUG": true, "GOCOVERDIR": true,
+	"GOOS": true, "GOARCH": true, "GO111MODULE": true,
+	"GCCGO": true, "AR": true, "LD": true, "NM": true,
+	"OBJCOPY": true, "OBJDUMP": true, "RANLIB": true,
+	"READELF": true, "STRIP": true, "AS": true,
+	"CFLAGS": true, "CPPFLAGS": true, "CXXFLAGS": true,
+	"LDFLAGS": true, "LDLIBS": true, "FFLAGS": true,
+	"MAKEFILES": true, "MFLAGS": true,
+	"TAR_OPTIONS": true, "GZIP": true, "ZIPOPT": true,
+	"UNZIPOPT": true, "GREP_OPTIONS": true,
+	"EDITOR": true, "VISUAL": true, "FCEDIT": true,
+	"BROWSER": true, "TERM": true, "TERMINFO": true,
+	"TERMINFO_DIRS": true, "TERMCAP": true, "TZ": true,
+	"LANG": true, "LANGUAGE": true, "LOCPATH": true,
+	"NLSPATH": true, "HOSTALIASES": true,
+	"RESOLV_HOST_CONF": true, "INPUTRC": true,
+	"HISTFILE": true, "MAIL": true, "MAILPATH": true,
+	"PGPASSFILE": true, "PGSERVICEFILE": true,
+	"PGSSLROOTCERT": true, "PGHOST": true, "PGUSER": true,
+	"PGPASSWORD": true, "MYSQL_PWD": true,
+	"MYSQL_HOME": true, "REDISCLI_AUTH": true,
+	"KUBECONFIG": true, "CI": true,
+	"CONTINUOUS_INTEGRATION": true, "WORKSPACE": true,
+	"COMSPEC": true, "PATHEXT": true, "SYSTEMROOT": true,
+	"WINDIR": true, "TEMP": true, "TMP": true,
+	"APPDATA": true, "LOCALAPPDATA": true,
+	"PROGRAMDATA": true, "USERPROFILE": true,
+	"HOMEDRIVE": true, "HOMEPATH": true,
 }
 
 // dangerousEnvPrefixes cover families no suite value may
@@ -68,6 +127,35 @@ var dangerousEnvNames = map[string]bool{
 var dangerousEnvPrefixes = []string{
 	"LD_", "DYLD_", "GITHUB_", "ACTIONS_", "RUNNER_",
 	"GIT_", "BASH_FUNC_", "COMPLUS_",
+	// Wave3A 2026-12-22: the whole CGO flag family (not
+	// just the enumerated spellings), action-input
+	// squatting, and npm config (script-shell steering).
+	"CGO_", "INPUT_", "NPM_CONFIG_",
+	// Wave12A 2026-12-22: reserved namespaces whose
+	// members steer execution, credentials or the CI
+	// platform itself. Squatting any of them exports a
+	// same-named repository secret into the test step
+	// under a meaning the platform/toolchain assigns,
+	// not the suite's. Suite values belong in
+	// suite-specific names (BOLA_NEGTEST_*, ORDER_CANARY,
+	// STAGING_URL stay valid; none of these prefixes
+	// matches them).
+	"CI_", // GitLab CI predefined variables (incl. job token)
+	"AWS_", "AZURE_", "GOOGLE_", "GCP_", "GCLOUD_",
+	"VAULT_", "CONSUL_", "TF_", "ARM_", // cloud / IaC credentials
+	"DOCKER_", "KUBERNETES_", // container / cluster steering
+	"SSH_", "GPG", "GNUPG", "XDG_", "SYSTEMD_", // agent, keyring, config lookup
+	"NODE_", "PYTHON", "RUBY", "PERL", "JAVA_", "JDK_",
+	"DOTNET_", "CARGO_", "RUST", "CMAKE_", "BUNDLE_",
+	"GEM_", "MAVEN_", "GRADLE_", // language runtime/toolchain
+	"BASH_", "ZSH_", "FISH_", "POWERSHELL_", // shell startup
+	"OPENSSL_", "SSL_", "CURL_", "WGET", // TLS / fetch plumbing
+	"LC_", "MYSQL_", // locale files, database credentials
+	"JENKINS_", "BITBUCKET_", "CIRCLE_", "TRAVIS_",
+	"APPVEYOR_", "CODEBUILD_", "TEAMCITY_",
+	"BUILDKITE_", "DRONE_", "GITLAB_", "SYSTEM_",
+	"AGENT_", "PIPELINE_", // other CI platforms
+	"YARN_", "PNPM_", "NPM_", // JS package-manager config
 }
 
 func dangerousEnvName(name string) bool {

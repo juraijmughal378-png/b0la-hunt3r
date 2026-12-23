@@ -191,14 +191,23 @@ func isIDShaped(segment string) bool {
 }
 
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := parseRecordedURL(rawURL)
 	if err != nil {
 		return "/"
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		seg = stripControls(seg)
-		if seg == "" {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
 		if isIDShaped(seg) {
@@ -268,8 +277,15 @@ func classifyValue(value, ownHost, ownScheme string) (shape, host string) {
 				return authority(rest[slashes:], ShapeAbsoluteExternal)
 			case slashes == 1:
 				seg := rest[1:]
-				if j := strings.IndexAny(seg, "/\\?#"); j > 0 &&
-					strings.Contains(seg[:j], ".") {
+				// The dotted first segment is the
+				// authority whether a path follows
+				// it or it stands alone at the end
+				// ("https:/evil.example", wave 14A).
+				first := seg
+				if j := strings.IndexAny(seg, "/\\?#"); j >= 0 {
+					first = seg[:j]
+				}
+				if strings.Contains(first, ".") {
 					return authority(seg, ShapeAbsoluteExternal)
 				}
 				return ShapeRelative, ""
@@ -350,6 +366,20 @@ func hostCandidate(rest string) string {
 			r >= '0' && r <= '9' || r == '-' || r == '.' ||
 			r == '_' || r == '%' || r > 127) {
 			return ""
+		}
+	}
+	// A percent-encoded delimiter (%2f, %40, %3a, %5c,
+	// %20, controls) decodes to a forbidden host code
+	// point: the authority is not a host, and recording
+	// it verbatim would smuggle path/secret text into
+	// the host field (lane AF). Shape stays external;
+	// the host is unnamed.
+	if decoded, err := url.PathUnescape(host); err == nil && decoded != host {
+		for _, r := range decoded {
+			if r <= 0x20 || r == 0x7f || strings.ContainsRune("/@:?#[]\\", r) ||
+				isFormatRune(r) {
+				return ""
+			}
 		}
 	}
 	return canonicalHostname(host)
@@ -532,7 +562,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		template := templateOf(ex.URL)
 		ownHost, ownScheme := "", ""
-		if parsed, err := url.Parse(ex.URL); err == nil {
+		if parsed, err := parseRecordedURL(ex.URL); err == nil {
 			ownHost = parsed.Host
 			ownScheme = parsed.Scheme
 			for name, values := range parsePairs(parsed.RawQuery) {
@@ -640,18 +670,6 @@ func secretShapedLabel(label string) bool {
 		return true
 	}
 	return models.IsTokenPathSegment(label)
-}
-
-// normalizeMethod upper-cases a method and drops
-// whitespace/control characters inside it ("G ET" = GET).
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0xa0 {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
 }
 
 func stripControls(s string) string {
@@ -877,4 +895,61 @@ func foldHostLabels(host string) string {
 		}
 	}
 	return strings.Join(labels, ".")
+}
+
+// parseRecordedURL parses a recorded request URL the way
+// a browser resolves it: tab/newline bytes stripped,
+// backslashes are slashes before the query for http(s)
+// (a backslash inside the query value is data and stays),
+// and a percent-encoded host decodes before resolution
+// (Go's parser rejects escapes in the host). Without
+// this, "https://app%2eexample/login?next=//evil" was
+// dropped whole and a backslash-spelled own host made
+// same-host values classify external (lane AF).
+func parseRecordedURL(raw string) (*url.URL, error) {
+	clean := wsStripReplacer.Replace(strings.TrimSpace(raw))
+	if i := strings.Index(clean, ":"); i > 0 {
+		scheme := strings.ToLower(clean[:i])
+		if scheme == "http" || scheme == "https" {
+			head, tail := clean, ""
+			if j := strings.IndexAny(clean, "?#"); j >= 0 {
+				head, tail = clean[:j], clean[j:]
+			}
+			clean = scheme + strings.ReplaceAll(head[i:], "\\", "/") + tail
+		}
+	}
+	parsed, err := url.Parse(clean)
+	if err == nil {
+		return parsed, nil
+	}
+	start := -1
+	if strings.HasPrefix(clean, "//") {
+		start = 2
+	} else if i := strings.Index(clean, "://"); i > 0 {
+		start = i + 3
+	}
+	if start < 0 {
+		return nil, err
+	}
+	rest := clean[start:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return nil, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == '_' || r == ':' || r == '[' || r == ']' || r > 127) {
+			return nil, err
+		}
+	}
+	return url.Parse(clean[:start] + userinfo + decoded + suffix)
 }

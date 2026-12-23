@@ -70,30 +70,41 @@ func TestHardening20261219FunctionPrivateValueEverywhere(t *testing.T) {
 				`","accessToken":"gql-secret-1"}}`,
 		}
 	}
-	pack, err := Build(Input{
-		Decision: d, Baseline: ex(owner),
-		First:       replay.Result{Exchange: ex(accessed)},
-		Second:      replay.Result{Exchange: ex(accessed)},
-		Remediation: "Fix it; never echo " + private + " or " + marker,
-		Function: &FunctionEvidence{
-			AdminLabel: "admin-" + private, LowLabel: "bob-" + private,
-			ProofKind: "private_value-" + private, ProofHash: hashOf(private),
-			Legs: []FunctionLeg{
-				{Name: "Admin " + private, Identity: owner, Method: "POST",
-					URL:    "http://127.0.0.1:8888/graphql?x=" + encodedPrivate,
-					Status: 200, ProofPresent: "yes-" + private,
-					Trace: "POST /graphql -> 200\nAuthorization: Bearer trace-secret-1\n" +
-						"Cookie: session=cookie-secret-1\n< body: " + private + " " + marker},
-				{Name: "Low-privilege", Identity: accessed, Method: "POST",
-					URL: "http://127.0.0.1:8888/graphql", Status: 200, ProofPresent: "yes"},
-				{Name: "Unauthenticated", Identity: "unauthenticated", Method: "POST",
-					URL: "http://127.0.0.1:8888/graphql", Status: 401, ProofPresent: "no"},
+	build := func(proofKind string) (Pack, error) {
+		return Build(Input{
+			Decision: d, Baseline: ex(owner),
+			First:       replay.Result{Exchange: ex(accessed)},
+			Second:      replay.Result{Exchange: ex(accessed)},
+			Remediation: "Fix it; never echo " + private + " or " + marker,
+			Function: &FunctionEvidence{
+				AdminLabel: "admin-" + private, LowLabel: "bob-" + private,
+				ProofKind: proofKind, ProofHash: hashOf(private),
+				Legs: []FunctionLeg{
+					{Name: "Admin " + private, Identity: owner, Method: "POST",
+						URL:    "http://127.0.0.1:8888/graphql?x=" + encodedPrivate,
+						Status: 200, ProofPresent: "yes-" + private,
+						Trace: "POST /graphql -> 200\nAuthorization: Bearer trace-secret-1\n" +
+							"Cookie: session=cookie-secret-1\n< body: " + private + " " + marker},
+					{Name: "Low-privilege", Identity: accessed, Method: "POST",
+						URL: "http://127.0.0.1:8888/graphql", Status: 200, ProofPresent: "yes"},
+					{Name: "Unauthenticated", Identity: "unauthenticated", Method: "POST",
+						URL: "http://127.0.0.1:8888/graphql", Status: 401, ProofPresent: "no"},
+				},
+				CleanupApplicable: true, CleanupVerified: false,
+				CleanupDetail: "left " + private + " / " + marker + " behind",
+				RedactValues:  []string{private},
 			},
-			CleanupApplicable: true, CleanupVerified: false,
-			CleanupDetail: "left " + private + " / " + marker + " behind",
-			RedactValues:  []string{private},
-		},
-	})
+		})
+	}
+	// Schema v2 (2026-12-23): proof.kind is an enum in the
+	// contract, so a hostile kind carrying the private
+	// value fails closed — and the error must not echo it.
+	if _, err := build("private_value-" + private); err == nil {
+		t.Fatal("hostile proof kind must be refused")
+	} else if strings.Contains(err.Error(), private) {
+		t.Fatalf("proof-kind error echoes private value: %v", err)
+	}
+	pack, err := build("private_value")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,9 +135,22 @@ func TestHardening20261219MarkerEscapingEverywhere(t *testing.T) {
 	in.Second.Exchange.Method = hostileMethod
 	in.Write = &WriteEvidence{
 		Method: "DELETE", PreStatus: 200, PostStatus: 404,
-		PreStateHash:  marker + "`\n## ForgedHash",
+		PreStateHash:  strings.Repeat("a", 64),
 		PostStateHash: strings.Repeat("b", 64),
 		CleanupDetail: "cleaned " + marker + " <script>alert(1)</script>",
+	}
+	// Schema v2 (2026-12-23): the write record is in the
+	// contract and pre/post must be real hashes, so a
+	// hostile "hash" carrying the marker fails closed
+	// without echoing it, instead of rendering escaped.
+	hostile := in
+	hostileWrite := *in.Write
+	hostileWrite.PreStateHash = marker + "`\n## ForgedHash"
+	hostile.Write = &hostileWrite
+	if _, err := Build(hostile); err == nil {
+		t.Fatal("hostile write hash must be refused")
+	} else if strings.Contains(err.Error(), marker) {
+		t.Fatalf("write-hash error echoes marker: %v", err)
 	}
 	pack, err := Build(in)
 	if err != nil {

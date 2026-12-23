@@ -352,15 +352,18 @@ func TestWarningsTaxonomyWeakFixBlankRefMalformed(t *testing.T) {
 	f.EvidenceRefs = []string{"evidence/F-001/pack.json", ""}
 	f.Endpoint = "api/invoices"
 	r := Lint(doc)
-	if !r.Pass() {
-		t.Fatalf("warnings only, must pass: %v", codes(r))
+	// Lane G 2026-12-23: malformed endpoint on a CONFIRMED
+	// finding is an error now (a missing one already was);
+	// the other three stay warnings.
+	if r.Pass() {
+		t.Fatalf("malformed confirmed endpoint must block: %v", codes(r))
 	}
 	for _, code := range []string{CodeMissingTaxonomyFamily, CodeWeakFix, CodeBlankEvidenceRef, CodeMalformedEndpoint} {
 		if !r.HasCode(code) {
-			t.Fatalf("want warning %s, got %v", code, codes(r))
+			t.Fatalf("want issue %s, got %v", code, codes(r))
 		}
 	}
-	if r.Summary.Warnings != 4 || r.Summary.Total != 4 || r.Summary.Errors != 0 {
+	if r.Summary.Warnings != 3 || r.Summary.Total != 4 || r.Summary.Errors != 1 {
 		t.Fatalf("summary = %+v", r.Summary)
 	}
 }

@@ -7,8 +7,10 @@ import (
 
 // Added 2026-12-22 hardening wave: this package had no fuzz
 // target. Arbitrary status/body/canary inputs must never
-// panic, the verdict must stay in the known set, a canary in
-// the cross-identity body is always a bypass, and an
+// panic, the verdict must stay in the known set, a
+// distinctive canary in the cross-identity body is always
+// a bypass (a low-entropy canary is not proof; adversarial
+// review 2026-12-23), and an
 // error-shaped cross body is never a bypass unless the
 // canary itself is in it (the marker is the leaked data).
 func FuzzJudgeEnforcement(f *testing.F) {
@@ -71,9 +73,12 @@ func FuzzJudgeEnforcement(f *testing.F) {
 
 		trimmed := strings.TrimSpace(canary)
 		canaryInCross := trimmed != "" && containsCanary(crossBody, trimmed)
-		if len([]rune(trimmed)) >= MinCanaryLength && strings.Contains(crossBody, trimmed) {
-			// Raw canary in the cross body: always a bypass,
-			// whatever the status or body shape.
+		if len([]rune(trimmed)) >= MinCanaryLength &&
+			!weakCanaryEntropy(trimmed) && canaryInCross {
+			// Distinctive canary token in the cross body
+			// (raw or encoded, wave 3B boundary rule):
+			// always a bypass, whatever the status or
+			// body shape.
 			if got.Verdict != Bypassed || got.Rule != RuleCanaryMarker {
 				t.Fatalf("canary in cross body but verdict=%q rule=%q (input %+v)",
 					got.Verdict, got.Rule, in)

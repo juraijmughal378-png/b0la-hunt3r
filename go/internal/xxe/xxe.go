@@ -93,8 +93,9 @@ const (
 )
 
 var (
-	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe = regexp.MustCompile(`^\d+$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
 
 	// A DOCTYPE must be present before an external entity
 	// declaration counts; the declaration itself is
@@ -117,7 +118,14 @@ var (
 	// reads. An unparsed entity's NDATA tail and a comment
 	// or PI trailing the external identifier still count.
 	externalEntityRe = regexp.MustCompile(`(?i)^<!ENTITY[ \t\r\n]+(?:%[ \t\r\n]+)?(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+NDATA[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*)?[ \t\r\n]*>`)
-	externalDTDRe    = regexp.MustCompile(`(?i)^[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+(?:<!--(?:[^-]|-[^-])*-->|<\?[^?]*\?>))*[ \t\r\n]*$`)
+	// An internal parameter-entity declaration whose
+	// literal is itself markup: <!ENTITY % a "<!ENTITY
+	// x SYSTEM '…'>">. The literal is inert until a
+	// %a; reference between declarations expands it
+	// (wave 6A) — hasExternalEntity tracks both halves.
+	peInternalRe  = regexp.MustCompile(`(?i)^<!ENTITY[ \t\r\n]+%[ \t\r\n]+((?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*)[ \t\r\n]+(?:"([^"]*)"|'([^']*)')[ \t\r\n]*>`)
+	peRefRe       = regexp.MustCompile(`^%((?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*);`)
+	externalDTDRe = regexp.MustCompile(`(?i)^[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+(?:<!--(?:[^-]|-[^-])*-->|<\?[^?]*\?>))*[ \t\r\n]*$`)
 )
 
 // Entry is one (method, endpoint template, marker kind)
@@ -138,9 +146,24 @@ type Entry struct {
 // value-free: the marker kind only, never any part of
 // the body that carried it.
 func (e Entry) Detail() string {
-	where := fmt.Sprintf("%s %s carried a %s marker", e.Method, e.Endpoint, e.Marker)
+	// Hand-built entries are scrubbed the same way
+	// Analyze scrubs recorded ones (2026-12-23).
+	marker := e.Marker
+	if marker != MarkerXMLExternalEntity && marker != MarkerXMLExternalDTD {
+		marker = "{redacted}"
+	}
+	identities := []string{}
+	seenID := map[string]bool{}
+	for _, identity := range e.Identities {
+		if cleaned := normalizeLabel(identity); cleaned != "" && !seenID[cleaned] {
+			seenID[cleaned] = true
+			identities = append(identities, cleaned)
+		}
+	}
+	where := fmt.Sprintf("%s %s carried a %s marker",
+		normalizeMethod(e.Method), endpointTemplate(e.Endpoint), marker)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; body not recorded",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictExternalEntityServed:
 		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the external reference was resolved; confirm live whether the parser fetches it; fix if confirmed: disable DTD processing and external entities in the XML parser",
@@ -480,8 +503,25 @@ func parseDoctype(body string, i int) (head, subset string, next int) {
 // CDATA section or a quoted literal (an internal entity's
 // value, an attribute default), and not one split by a
 // comment, which is not a declaration a parser reads.
+// The one quoted form that does count (wave 6A) is the
+// parameter-entity wrap: <!ENTITY % a "<!ENTITY x SYSTEM
+// '…'>"> %a; — a %name; reference between declarations
+// expands its literal as markup. Declared-but-unreferenced
+// and referenced-before-declared wraps expand nothing.
 func hasExternalEntity(subset string) bool {
+	return hasExternalEntityDepth(subset, 0)
+}
+
+func hasExternalEntityDepth(subset string, depth int) bool {
+	if depth > 4 {
+		return false
+	}
 	lower := asciiLower(subset)
+	peValues := map[string]string{}
+	// Expansion verdicts memoise per name: many
+	// references to one large literal must not rescan
+	// it every time (quadratic on a hostile subset).
+	peExpanded := map[string]bool{}
 	for i := 0; i < len(subset); {
 		switch {
 		case strings.HasPrefix(subset[i:], "<!--"):
@@ -513,7 +553,39 @@ func hasExternalEntity(subset string) bool {
 			if externalEntityRe.MatchString(subset[i:]) {
 				return true
 			}
+			if m := peInternalRe.FindStringSubmatchIndex(subset[i:]); m != nil {
+				name := subset[i+m[2] : i+m[3]]
+				value := ""
+				if m[4] >= 0 {
+					value = subset[i+m[4] : i+m[5]]
+				} else if m[6] >= 0 {
+					value = subset[i+m[6] : i+m[7]]
+				}
+				// The first declaration binds the name.
+				if _, ok := peValues[name]; !ok {
+					peValues[name] = value
+				}
+				i += m[1]
+				continue
+			}
 			i += 8
+		case subset[i] == '%':
+			if m := peRefRe.FindStringSubmatchIndex(subset[i:]); m != nil {
+				name := subset[i+m[2] : i+m[3]]
+				if value, ok := peValues[name]; ok {
+					expanded, seen := peExpanded[name]
+					if !seen {
+						expanded = hasExternalEntityDepth(value, depth+1)
+						peExpanded[name] = expanded
+					}
+					if expanded {
+						return true
+					}
+				}
+				i += m[1]
+				continue
+			}
+			i++
 		default:
 			i++
 		}
@@ -735,13 +807,17 @@ func hex4(s string) (int, bool) {
 }
 
 // endpointTemplate renders scheme://host/path with
-// numeric and UUID segments folded to {id}. The query
-// string, fragment and any userinfo are stripped, so no
-// credential value can land in an entry; scheme and
-// host are lowercased and a trailing slash is dropped
-// so spellings of one endpoint group together. A
-// recording without a host templates to its path alone,
-// and a malformed URL to "/".
+// numeric (negative included), UUID and ObjectId
+// segments folded to {id} (wave 6A: the sibling ID
+// rule). The query string, fragment and any userinfo
+// are stripped, so no credential value can land in an
+// entry; scheme and host are lowercased, dot segments
+// resolve and backslash separates the way servers
+// resolve them, an over-long segment redacts instead
+// of printing verbatim, and a trailing slash is
+// dropped so spellings of one endpoint group together.
+// A recording without a host templates to its path
+// alone, and a malformed URL to "/".
 func endpointTemplate(rawURL string) string {
 	parsed, err := url.Parse(browserURLSpelling(rawURL))
 	if err != nil {
@@ -752,14 +828,30 @@ func endpointTemplate(rawURL string) string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
-		seg = cleanSegment(seg)
-		if seg == "" {
-			continue
-		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+		for _, part := range strings.Split(seg, "\\") {
+			part = cleanSegment(part)
+			switch part {
+			case "":
+				continue
+			case ".":
+				continue
+			case "..":
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+				continue
+			}
+			switch {
+			case containsSecretPrefix(part):
+				segments = append(segments, "{redacted}")
+			case numericRe.MatchString(part) || uuidRe.MatchString(part) ||
+				objectIDRe.MatchString(part):
+				segments = append(segments, "{id}")
+			case len([]rune(part)) > 128:
+				segments = append(segments, "{redacted}")
+			default:
+				segments = append(segments, models.FoldPathSegment(part))
+			}
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")

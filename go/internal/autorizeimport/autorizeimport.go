@@ -9,7 +9,7 @@
 // indeterminate, never silently to either side. Real
 // exports that reach a spreadsheet or a hand-edited
 // file pick up variants (case, spacing, "Is Enforced???",
-// "Not bypassed", full-width punctuation); those are
+// "Not bypassed", full-width forms); those are
 // normalised here, in one audited place, instead of in
 // every operator's spreadsheet.
 //
@@ -30,7 +30,11 @@
 //     indeterminate verdict counts as indeterminate.
 //   - Duplicates are refused even when they agree, and
 //     case IDs differing only by letter case are
-//     refused as ambiguous.
+//     refused as ambiguous. The no-error accessors
+//     (Map/CanonicalMap) poison such hand-built rows
+//     to "" instead of letting row order pick a
+//     verdict, and Counts/Summary tally unknown
+//     labels separately rather than dropping them.
 //   - Credential-bearing columns/row keys
 //     (authorization, cookie, token, jwt, ...) refuse
 //     the whole file: strip session material before
@@ -44,6 +48,14 @@
 //     and case IDs that already passed the strict ID
 //     charset. A token pasted into the wrong column
 //     must not come back out in a log.
+//   - CSV dialects are sniffed from the header row
+//     only (comma, semicolon, tab, pipe, full-width
+//     variants; see dialect.go), an Excel sep= line is
+//     honoured, UTF-16-with-BOM and CR-only exports
+//     decode, and trailing empty spreadsheet columns
+//     are dropped — but a header that reads as verdict
+//     columns under two delimiters is refused as
+//     ambiguous, never guessed.
 package autorizeimport
 
 import (
@@ -117,11 +129,16 @@ type Result struct {
 }
 
 // Counts tallies labels; indeterminate stays its own
-// bucket.
+// bucket. Unknown counts hand-built verdicts whose
+// label is outside the vocabulary (Parse never
+// produces one): it is tallied, never folded into
+// indeterminate and never dropped, so the four
+// buckets always sum to len(r.Verdicts).
 type Counts struct {
 	Positive      int
 	Negative      int
 	Indeterminate int
+	Unknown       int
 }
 
 func (r Result) Counts() Counts {
@@ -134,40 +151,86 @@ func (r Result) Counts() Counts {
 			c.Negative++
 		case Indeterminate:
 			c.Indeterminate++
+		default:
+			c.Unknown++
 		}
 	}
 	return c
 }
 
-// Summary is a deterministic one-line tally.
+// Summary is a deterministic one-line tally. The
+// unknown suffix appears only when a hand-built
+// result carries invalid labels, so a parsed
+// result's summary is unchanged.
 func (r Result) Summary() string {
 	c := r.Counts()
-	return fmt.Sprintf("%d verdict(s): %d positive, %d negative, %d indeterminate",
+	s := fmt.Sprintf("%d verdict(s): %d positive, %d negative, %d indeterminate",
 		len(r.Verdicts), c.Positive, c.Negative, c.Indeterminate)
+	if c.Unknown > 0 {
+		s += fmt.Sprintf(", %d unknown", c.Unknown)
+	}
+	return s
+}
+
+// labelMap is the shared body of Map/CanonicalMap.
+// These accessors cannot return an error, so an
+// invalid hand-built row poisons its own entry to
+// "" — a value downstream scoring refuses — instead
+// of passing as a usable verdict: duplicate case
+// IDs (even agreeing ones, and case-fold clashes,
+// which poison both spellings), an invalid case ID,
+// a label outside the vocabulary, or a Source that
+// disagrees with its label. Last-row-wins would let
+// row order silently flip an uncertain verdict to
+// positive; poisoning cannot. Valid rows, uncertain
+// included, pass through untouched.
+func (r Result) labelMap(canon bool) map[string]string {
+	exact := map[string]int{}
+	fold := map[string]map[string]bool{}
+	for _, v := range r.Verdicts {
+		exact[v.CaseID]++
+		key := strings.ToLower(v.CaseID)
+		if fold[key] == nil {
+			fold[key] = map[string]bool{}
+		}
+		fold[key][v.CaseID] = true
+	}
+	out := make(map[string]string, len(r.Verdicts))
+	for _, v := range r.Verdicts {
+		value := v.Label
+		if canon {
+			value = canonical(v.Label)
+		}
+		if exact[v.CaseID] > 1 || len(fold[strings.ToLower(v.CaseID)]) > 1 ||
+			!validCaseID(v.CaseID) || canonical(v.Label) == "" {
+			value = ""
+		} else if strings.TrimSpace(v.Source) != "" {
+			if label, _, err := NormaliseVerdict(v.Source); err != nil || label != v.Label {
+				value = ""
+			}
+		}
+		out[v.CaseID] = value
+	}
+	return out
 }
 
 // Map returns case ID -> label, ready for
 // benchmanifest.Manifest.ScoreExternal / ScoreAll.
+// Invalid hand-built rows map to "" (see labelMap),
+// which ScoreExternal refuses — never silently to
+// another row's verdict or to indeterminate.
 func (r Result) Map() map[string]string {
-	out := make(map[string]string, len(r.Verdicts))
-	for _, v := range r.Verdicts {
-		out[v.CaseID] = v.Label
-	}
-	return out
+	return r.labelMap(false)
 }
 
 // CanonicalMap returns case ID -> canonical Autorize
 // spelling ("Bypassed!" / "Is enforced!" /
 // "Is enforced??"), the shape of
-// examples/bench-verdicts-sample.json. A hand-built
-// verdict with a label outside the vocabulary maps
-// to "" — never silently to indeterminate.
+// examples/bench-verdicts-sample.json. Invalid
+// hand-built rows map to "" (see labelMap) — never
+// silently to indeterminate.
 func (r Result) CanonicalMap() map[string]string {
-	out := make(map[string]string, len(r.Verdicts))
-	for _, v := range r.Verdicts {
-		out[v.CaseID] = canonical(v.Label)
-	}
-	return out
+	return r.labelMap(true)
 }
 
 // sortedVerdicts validates r (a hand-built Result is
@@ -251,7 +314,7 @@ func canonical(label string) string {
 // canonical Autorize spelling. It accepts the three
 // Autorize verdicts and their export variants (case,
 // spacing, underscore/hyphen separators, full-width
-// punctuation, "?" runs of 1–4 on enforced, "!" runs
+// forms, "?" runs of 1–4 on enforced, "!" runs
 // of 1–4), the protocol's "Not bypassed", and
 // benchmanifest's own synonyms (confirmed /
 // not_confirmed / inconclusive / ...). Mixed "?!"
@@ -261,13 +324,32 @@ func canonical(label string) string {
 // ErrUnknownVerdict. The raw text is never echoed in
 // the error.
 func NormaliseVerdict(raw string) (label, canon string, err error) {
-	if len(raw) > MaxVerdictLen {
-		return "", "", fmt.Errorf("%w: longer than %d bytes", ErrUnknownVerdict, MaxVerdictLen)
+	// The length cap applies to the normalised label,
+	// not the raw cell: spreadsheet padding around a
+	// short verdict ("<80 spaces>Bypassed!" in a quoted
+	// CSV cell or JSON string) is export noise, and the
+	// unquoted CSV form already imports because the CSV
+	// reader trims leading space. A hard raw cap still
+	// bounds the normalisation work for direct callers
+	// (import paths cap fields at MaxFieldBytes first).
+	if len(raw) > MaxFieldBytes {
+		return "", "", fmt.Errorf("%w: longer than %d bytes", ErrUnknownVerdict, MaxFieldBytes)
 	}
 	if !utf8.ValidString(raw) {
 		return "", "", fmt.Errorf("%w: not valid UTF-8", ErrUnknownVerdict)
 	}
 	s := normaliseText(raw)
+	if len(s) > MaxVerdictLen {
+		return "", "", fmt.Errorf("%w: longer than %d bytes", ErrUnknownVerdict, MaxVerdictLen)
+	}
+	// A verdict copied out of a document or forced to
+	// text in a spreadsheet may carry wrapping quotes
+	// ("Bypassed!", 'Is enforced??', “Bypassed!”) or a
+	// lone leading apostrophe (Excel's text marker).
+	// Quotes carry no verdict meaning; stripping one
+	// layer cannot turn a questioned or hedged label
+	// into a decided one.
+	s = stripWrappingQuotes(s)
 	if s == "" {
 		return "", "", fmt.Errorf("%w: empty", ErrUnknownVerdict)
 	}
@@ -348,7 +430,13 @@ func looksAmbiguous(core string) bool {
 	if strings.Contains(core, "bypassed") && strings.Contains(core, "enforced") {
 		return true
 	}
-	for _, hedge := range []string{"maybe", "possibly", "partially", "partial", "unclear", "probably", "likely", "seems", "appears"} {
+	for _, hedge := range []string{
+		"maybe", "possibly", "partially", "partial", "unclear",
+		"probably", "likely", "seems", "appears", "borderline",
+		"not sure", "cannot tell", "can't tell", "undetermined",
+		"needs review", "manual review", "to be determined",
+		"tbd", "pending",
+	} {
 		if strings.Contains(core, hedge) {
 			return true
 		}
@@ -358,20 +446,30 @@ func looksAmbiguous(core string) bool {
 
 // normaliseText folds export artefacts: BOM, zero-width
 // characters, non-breaking/full-width spaces,
-// full-width ! and ?, underscore/hyphen separators,
-// repeated whitespace, and letter case.
+// full-width ASCII forms (letters, !, ?, quotes,
+// underscore/hyphen separators — a CJK-locale
+// spreadsheet writes the whole verdict full-width,
+// not just its punctuation), repeated whitespace,
+// and letter case. Width is not meaning; look-alike
+// letters from other scripts (Cyrillic а, ...) are
+// not folded and stay unrecognised.
 func normaliseText(raw string) string {
 	var b strings.Builder
 	for _, r := range raw {
+		if r >= '\uff01' && r <= '\uff5e' {
+			r -= 0xfee0 // full-width ASCII -> ASCII
+		}
 		switch r {
 		case '\ufeff', '\u200b', '\u200c', '\u200d', '\u2060':
 			// dropped
+		case '‘', '’':
+			// Curly single quotes are typography, not
+			// meaning: "can’t tell" is the same hedged
+			// label as "can't tell" and must classify
+			// the same way.
+			b.WriteByte('\'')
 		case '\u00a0', '\u3000', '\t', '\r', '\n':
 			b.WriteByte(' ')
-		case '！':
-			b.WriteByte('!')
-		case '？':
-			b.WriteByte('?')
 		case '_', '-':
 			b.WriteByte(' ')
 		default:
@@ -379,6 +477,28 @@ func normaliseText(raw string) string {
 		}
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+// stripWrappingQuotes removes one layer of wrapping
+// quotes (straight, curly or guillemets) or a lone
+// leading apostrophe text-marker from normalised
+// verdict text.
+func stripWrappingQuotes(s string) string {
+	pairs := [][2]string{
+		{`"`, `"`}, {"'", "'"}, {"‘", "’"}, {"“", "”"}, {"«", "»"},
+	}
+	for _, p := range pairs {
+		if len(s) > len(p[0])+len(p[1]) &&
+			strings.HasPrefix(s, p[0]) && strings.HasSuffix(s, p[1]) {
+			return strings.TrimSpace(s[len(p[0]) : len(s)-len(p[1])])
+		}
+	}
+	for _, marker := range []string{"'", "’"} {
+		if strings.HasPrefix(s, marker) {
+			return strings.TrimSpace(strings.TrimPrefix(s, marker))
+		}
+	}
+	return s
 }
 
 // validCaseID restricts IDs to the charset sealed
@@ -464,6 +584,15 @@ func readCapped(r io.Reader) ([]byte, error) {
 	if len(raw) > MaxInputBytes {
 		return nil, fmt.Errorf("%w: more than %d bytes", ErrTooLarge, MaxInputBytes)
 	}
+	// Excel's "Unicode Text" export is UTF-16 with a
+	// BOM; decode it here so CSV and JSON inputs both
+	// accept it. BOM-less UTF-16 still fails the NUL
+	// check below: encoding is never guessed.
+	decoded, _, err := decodeUTF16BOM(raw)
+	if err != nil {
+		return nil, err
+	}
+	raw = decoded
 	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return nil, fmt.Errorf("autorizeimport: input contains NUL bytes; not a text export")
@@ -491,8 +620,13 @@ func Parse(r io.Reader) (Result, error) {
 	return parseCSV(raw)
 }
 
-// ParseCSV parses a comma-delimited export with a
-// header row. Recognised columns (case/space/
+// ParseCSV parses a delimited export with a header
+// row. The delimiter is sniffed from the header
+// (comma, semicolon, tab, pipe, full-width variants —
+// see dialect.go), an Excel sep= first line overrides
+// the sniff, and CR-only line endings and trailing
+// empty spreadsheet columns are accepted.
+// Recognised columns (case/space/
 // underscore-insensitive): case_id|case|id and
 // verdict|status|enforcement|enforcement_status|
 // result|label|autorize_verdict. Other columns are
@@ -543,12 +677,36 @@ const (
 )
 
 // normaliseFieldName folds "Case ID", "case_id" and
-// "case-id" together.
+// "case-id" together. It also folds the artefacts a
+// spreadsheet or a hostile export can hide in a field
+// name, because classifyField's credential check is
+// only as strong as this fold: full-width ASCII
+// ("ｔｏｋｅｎ", "ｃａｓｅ＿ｉｄ" from a CJK-locale
+// export, matching the full-width verdict fold),
+// invisible format characters (zero-width, bidi
+// controls, soft hyphen — "tok\u200ben" is a token
+// column, not an extra column), combining marks
+// ("toke\u0301n"), any Unicode space ("case\u00a0id"),
+// and long s ("paſſword", which Go's JSON decoder
+// itself folds onto s). Look-alike letters from other
+// scripts are not folded, as in normaliseText.
 func normaliseFieldName(name string) string {
 	var b strings.Builder
-	for _, r := range strings.TrimSpace(name) {
-		switch r {
-		case ' ', '_', '-', '.', '\ufeff':
+	for _, r := range name {
+		if r >= '\uff01' && r <= '\uff5e' {
+			r -= 0xfee0 // full-width ASCII -> ASCII
+		}
+		switch {
+		case r == '_' || r == '-' || r == '.':
+			// separator: dropped
+		case unicode.IsSpace(r):
+			// dropped
+		case unicode.Is(unicode.Cf, r):
+			// format character: dropped
+		case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r):
+			// combining mark: dropped
+		case r == 'ſ':
+			b.WriteByte('s')
 		default:
 			b.WriteRune(unicode.ToLower(r))
 		}
@@ -579,15 +737,23 @@ func classifyField(name string) fieldKind {
 // session material. As column/row-key names they are
 // credentials and refuse the file. ("author" and
 // friends stay extra: no auth-prefix matching.)
+//
+// The session-ID fragments catch the cookie names
+// real stacks export (PHPSESSID, JSESSIONID,
+// ASP.NET_SessionId, session_id2) that the exact
+// "sessionid" match in isCredentialField missed;
+// as class labels ("sessionid-fixation") they stay
+// legitimate strata, so they live here, field-only.
 func isCredentialFieldName(normalised string) bool {
 	switch normalised {
-	case "pwd", "sid", "otp", "pin", "authz":
+	case "pwd", "sid", "otp", "pin", "authz", "connectsid":
 		return true
 	}
 	for _, frag := range []string{
 		"jwt", "csrf", "xsrf", "accesskey", "signingkey",
-		"authheader", "passphrase", "passcode",
+		"authheader", "passphrase", "passcode", "totp",
 		"sessiondata", "sessionvalue", "sessionkey",
+		"sessionid", "sessid",
 	} {
 		if strings.Contains(normalised, frag) {
 			return true
@@ -613,10 +779,32 @@ func isCredentialField(normalised string) bool {
 }
 
 func parseCSV(raw []byte) (Result, error) {
+	raw = normaliseLineEndings(raw)
+	// An Excel sep= directive is an explicit dialect
+	// declaration and wins over header sniffing. It
+	// occupies line 1, so error line numbers shift.
+	delim, rest, declared, err := stripSepDirective(raw)
+	if err != nil {
+		return Result{}, err
+	}
+	lineOffset := 0
+	if declared {
+		raw = rest
+		lineOffset = 1
+	} else {
+		delim, err = detectDelimiter(raw)
+		if err != nil {
+			return Result{}, err
+		}
+	}
 	r := csv.NewReader(bytes.NewReader(raw))
+	r.Comma = delim
 	r.FieldsPerRecord = -1 // checked manually for a clearer error
 	r.LazyQuotes = false
-	r.TrimLeadingSpace = false
+	// "case-1, \"Bypassed!\"" (space before a quoted
+	// cell, as several writers emit) must parse; the
+	// fields this importer keeps are trimmed anyway.
+	r.TrimLeadingSpace = true
 	r.ReuseRecord = false
 
 	header, err := r.Read()
@@ -624,14 +812,23 @@ func parseCSV(raw []byte) (Result, error) {
 		return Result{}, ErrEmpty
 	}
 	if err != nil {
-		return Result{}, csvErr(err)
+		return Result{}, csvErr(err, lineOffset)
 	}
-	if len(header) == 1 && strings.ContainsAny(header[0], ";\t") {
-		return Result{}, fmt.Errorf("autorizeimport: header looks semicolon/tab-delimited; re-export as comma-delimited CSV")
+	// Trailing empty header columns are a spreadsheet
+	// artefact (a stray trailing delimiter) and are
+	// dropped — but only while every row is empty
+	// there too; data in an unnamed column could be
+	// session material and refuses the file.
+	width := len(header)
+	for width > 0 && strings.TrimSpace(header[width-1]) == "" {
+		width--
+	}
+	if width == 0 {
+		return Result{}, fmt.Errorf("autorizeimport: header column 1 is empty")
 	}
 	idCol, verdictCol := -1, -1
 	seenNames := map[string]int{}
-	for i, name := range header {
+	for i, name := range header[:width] {
 		if len(name) > MaxFieldBytes {
 			return Result{}, fmt.Errorf("autorizeimport: header column %d exceeds %d bytes", i+1, MaxFieldBytes)
 		}
@@ -659,10 +856,10 @@ func parseCSV(raw []byte) (Result, error) {
 		}
 	}
 	if idCol < 0 {
-		return Result{}, fmt.Errorf("autorizeimport: no case_id column in header; add one mapping each row to a sealed manifest case")
+		return Result{}, fmt.Errorf("autorizeimport: no case_id column in %s-delimited header; add one mapping each row to a sealed manifest case", delimiterName(delim))
 	}
 	if verdictCol < 0 {
-		return Result{}, fmt.Errorf("autorizeimport: no verdict column in header (want verdict/status/enforcement/result/label)")
+		return Result{}, fmt.Errorf("autorizeimport: no verdict column in %s-delimited header (want verdict/status/enforcement/result/label)", delimiterName(delim))
 	}
 
 	c := newCollector()
@@ -672,12 +869,17 @@ func parseCSV(raw []byte) (Result, error) {
 			break
 		}
 		if err != nil {
-			return Result{}, csvErr(err)
+			return Result{}, csvErr(err, lineOffset)
 		}
 		line, _ := r.FieldPos(0)
-		where := fmt.Sprintf("line %d", line)
+		where := fmt.Sprintf("line %d", line+lineOffset)
 		if len(record) != len(header) {
 			return Result{}, fmt.Errorf("autorizeimport: %s: %d field(s), header has %d", where, len(record), len(header))
+		}
+		for _, f := range record[width:] {
+			if strings.TrimSpace(f) != "" {
+				return Result{}, fmt.Errorf("autorizeimport: %s: data in an unnamed trailing column; name it or remove it", where)
+			}
 		}
 		empty := true
 		for _, f := range record {
@@ -701,10 +903,10 @@ func parseCSV(raw []byte) (Result, error) {
 // csvErr keeps only position info from encoding/csv
 // errors; they never carry field content, and this
 // keeps it that way if that ever changes.
-func csvErr(err error) error {
+func csvErr(err error, lineOffset int) error {
 	var perr *csv.ParseError
 	if errors.As(err, &perr) {
-		return fmt.Errorf("autorizeimport: CSV parse error at line %d, column %d", perr.Line, perr.Column)
+		return fmt.Errorf("autorizeimport: CSV parse error at line %d, column %d", perr.Line+lineOffset, perr.Column)
 	}
 	return fmt.Errorf("autorizeimport: CSV parse error")
 }

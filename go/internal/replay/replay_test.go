@@ -46,8 +46,7 @@ func labServer(t *testing.T, marker string) *httptest.Server {
 }
 
 var (
-	alice = models.Identity{Label: "alice", AuthHeaders: map[string]string{"Authorization": "Bearer alice-token"}}
-	bob   = models.Identity{Label: "bob", AuthHeaders: map[string]string{"Authorization": "Bearer bob-token"},
+	bob = models.Identity{Label: "bob", AuthHeaders: map[string]string{"Authorization": "Bearer bob-token"},
 		Cookies: map[string]string{"session": "bob-session"}}
 )
 

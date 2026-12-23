@@ -157,7 +157,7 @@ var (
 	// covers protocol-relative //user:pass@host URLs.
 	userinfoRe    = regexp.MustCompile(`://[^\s/]*@`)
 	userinfoRelRe = regexp.MustCompile(`(^|[\s"'(=\[])//[^\s/]*@`)
-	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|mfa[_-]?code|verification[_-]?code|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|authorization|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
+	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|mfa[_-]?code|verification[_-]?code|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|client[_-]?assertion|saml[_-]?response|magic[_-]?link|passcode|pass|mnemonic|assertion|pin|authorization|auth[_-]?header|auth[_-]?value|session[_-]?cookie|cf[_-]?clearance|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp[_-]?code|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
 
 	// Authorization schemes beyond Bearer/Basic (Token, ApiKey,
 	// Digest, Hawk, AWS SigV4): mask scheme + first credential
@@ -187,13 +187,58 @@ var (
 	// form covers a value split by a canary marker (the segment
 	// before the marker has no closing quote) and truncated tags.
 	htmlNameValueRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
 	htmlValueNameRe = regexp.MustCompile(
-		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^"']*["'])`)
+		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'])`)
 	htmlNameValueUnquotedRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
+		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
 	htmlNameValueOpenRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|secret|session|nonce|viewstate|eventvalidation|authenticity|otp)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
+	// Wave 3B: an HTML password input is a credential field
+	// whatever its name= says (field1, q, …). Quoted and
+	// unquoted, type/value in either order, plus the
+	// open-ended form for a value split by a canary marker.
+	htmlPasswordTypeFirstRe = regexp.MustCompile(
+		`(?i)(<input\b[^>]*?\btype\s*=\s*["']?password["']?[^>]*?\bvalue\s*=\s*)(["'])([^"']*)(["'])`)
+	htmlPasswordValueFirstRe = regexp.MustCompile(
+		`(?i)(<input\b[^>]*?\bvalue\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\btype\s*=\s*["']?password["']?)`)
+	htmlPasswordTypeFirstUnquotedRe = regexp.MustCompile(
+		`(?i)(<input\b[^>]*?\btype\s*=\s*["']?password["']?[^>]*?\bvalue\s*=\s*)([^\s>"']+)`)
+	htmlPasswordValueFirstUnquotedRe = regexp.MustCompile(
+		`(?i)(<input\b[^>]*?\bvalue\s*=\s*)([^\s>"']+)((?:\s[^>]*)?\btype\s*=\s*["']?password\b)`)
+	htmlPasswordOpenRe = regexp.MustCompile(
+		`(?i)(<input\b[^>]*?\btype\s*=\s*["']?password["']?[^>]*?\bvalue\s*=\s*["'])[^"']*$`)
+	// Wave 3B: XML secret elements — <password>…</password>
+	// carries the credential as element text, where no
+	// name=value assignment exists for secretKeyRe to mask.
+	// Leaf text or CDATA only; the closing name is checked
+	// against the opening name in maskXMLSecretElements.
+	xmlSecretElementRe = regexp.MustCompile(
+		`(?is)<((?:[a-z0-9_.-]+:)?(?:password|passwd|passcode|pin|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|token|session|csrf|nonce|otp|totp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|mnemonic|assertion|saml[_-]?response|magic[_-]?link|authorization|credentials?|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|auth|pass|cf[_-]?clearance|session[_-]?cookie|otp[_-]?code))(\s[^>]*)?>(<!\[CDATA\[.*?\]\]>|[^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
+	// Wave 3B: PEM private-key blocks, whole or truncated
+	// (no END line — a cut-off key is still key material).
+	// Wave 13A: the PGP spelling carries a BLOCK suffix.
+	pemPrivateKeyRe = regexp.MustCompile(
+		`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemPrivateKeyOpenRe = regexp.MustCompile(
+		`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[A-Za-z0-9+/=\s]*$`)
+	// Wave 3B: any Authorization scheme, not only the known
+	// list — "Authorization: CustomScheme <credential>".
+	// Parameter schemes (Digest/Hawk/AWS4) are left to their
+	// own passes in maskGenericAuthorization.
+	// Scheme capped at 20 chars and (in the pass) the
+	// credential must be credential-length, so a scheme-less
+	// "Authorization: <secret> tail" is not misread as
+	// scheme=<secret> credential=tail.
+	authGenericRe = regexp.MustCompile(
+		`(?i)\b(authorization\s*[:=]\s*)([a-z][a-z0-9_-]{0,19})\s+([^\s,;&}\]<"']+)`)
+	authGenericAnchoredRe = regexp.MustCompile("^" + authGenericRe.String())
+	// Wave 3B: long code/key/state query values are OAuth
+	// codes, API keys and CSRF state; short ones (code=200,
+	// key=US, state=open) are content. The length bound is
+	// the discriminator.
+	longCodeQueryRe = regexp.MustCompile(
+		`(?i)([?&](?:code|key|state)=)[a-z0-9._~+/=-]{16,}`)
 	// HTTP-date (RFC 1123), the Date-header timestamp spelling.
 	rfc1123Re     = regexp.MustCompile(`^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} [A-Z]{2,5}$`)
 	textRFC1123Re = regexp.MustCompile(`[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} [A-Z]{2,5}`)
@@ -220,8 +265,24 @@ var (
 	providerTokenRe = regexp.MustCompile(
 		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
 			`glpat-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|` +
-			`xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|` +
-			`AIza[A-Za-z0-9_-]{35}|[sr]k_live_[A-Za-z0-9]{16,})\b`)
+			`xox[baprse]-[A-Za-z0-9-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|` +
+			`AIza[A-Za-z0-9_-]{35}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|` +
+			// Wave 3B: more provider shapes that were echoed
+			// verbatim under innocuous keys / in text.
+			`whsec_[A-Za-z0-9]{16,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|` +
+			`npm_[A-Za-z0-9]{20,}|ya29\.[A-Za-z0-9_-]{10,}|` +
+			`hf_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|` +
+			`dop_v1_[A-Za-z0-9]{32,}|xapp-[A-Za-z0-9-]{10,}|` +
+			`sq0(?:atp|csp)-[A-Za-z0-9_-]{10,}|pplx-[A-Za-z0-9]{20,}|` +
+			// Wave 13A: PyPI/Shopify/Replicate/Xendit
+			// tokens and the prefixed-hex API keys
+			// (Twilio SK, Databricks dapi, Mailgun key-)
+			// whose hex tail alone is not the whole
+			// credential in a JSON string.
+			`pypi-[A-Za-z0-9_-]{20,}|shp(?:at|ca|pa|ss)_[A-Za-z0-9]{16,}|` +
+			`r8_[A-Za-z0-9]{20,}|xnd_(?:development|public)_[A-Za-z0-9]{16,}|` +
+			`SK[0-9a-fA-F]{32}|dapi[0-9a-fA-F]{32}|key-[0-9a-fA-F]{32}|` +
+			`[0-9]{8,10}:AA[A-Za-z0-9_-]{30,})\b`)
 )
 
 // providerTokenNeedles are substrings every providerTokenRe
@@ -230,10 +291,20 @@ var (
 var providerTokenNeedles = []string{
 	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 	"glpat-", "AKIA", "ASIA", "xox", "sk-", "AIza",
-	"sk_live_", "rk_live_",
+	"sk_live_", "rk_live_", "sk_test_", "rk_test_",
+	"whsec_", "SG.", "npm_", "ya29.",
+	"hf_", "gsk_", "dop_v1_", "xapp-", "sq0", "pplx-", ":AA",
+	"pypi-", "shp", "r8_", "xnd_", "SK", "dapi", "key-",
 }
 
 func mayContainProviderToken(s string) bool {
+	// Shortest providerTokenRe match is 15 bytes
+	// (xox[baprs]- plus 10, ya29. plus 10); below that
+	// the needle scans cannot pay off. This runs per
+	// object key and per string leaf, most of them short.
+	if len(s) < 15 {
+		return false
+	}
 	for _, n := range providerTokenNeedles {
 		if strings.Contains(s, n) {
 			return true
@@ -274,7 +345,78 @@ var (
 // and every run of non-alphanumerics folded to one underscore
 // with padding trimmed. "owner-id", " owner_id ", "ownerId"
 // and "ｏｗｎｅｒ＿ｉｄ" all classify as owner_id.
+//
+// Hot path (wave 4C benchmarks): this runs per object field,
+// and the original form paid two regex ReplaceAll passes, a
+// ToLower and two builders per key — ~25% of NormalizeBody
+// CPU. Pure-ASCII keys (the overwhelming majority) take a
+// single-pass equivalent below; an already-snake key returns
+// itself with zero allocations. Any non-ASCII byte falls
+// back to snakeKeySlow, the original algorithm verbatim, so
+// fullwidth/zero-width/unicode-letter semantics cannot drift.
+// Equivalence is pinned by TestSnakeKeyASCIIEquivalence,
+// which compares against the regex algorithm on generated
+// keys.
 func snakeKey(key string) string {
+	already := len(key) > 0
+	prevUnderscore := true // leading '_' is padding, not snake
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 0x80 {
+			return snakeKeySlow(key)
+		}
+		switch {
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
+			prevUnderscore = false
+		case c == '_' && !prevUnderscore:
+			prevUnderscore = true
+		default:
+			already = false
+			prevUnderscore = false
+		}
+	}
+	if already && !prevUnderscore {
+		return key
+	}
+	var out strings.Builder
+	out.Grow(len(key) + 4)
+	pendingSep := false
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 'A' && c <= 'Z' {
+			// camelSplit boundary: lower/digit -> upper.
+			// camelAcro boundary: before the last upper
+			// of a run that a lowercase follows
+			// (ownerIDValue -> owner_ID_Value).
+			prev := byte(0)
+			if i > 0 {
+				prev = key[i-1]
+			}
+			nextLower := i+1 < len(key) &&
+				key[i+1] >= 'a' && key[i+1] <= 'z'
+			if prev >= 'a' && prev <= 'z' ||
+				prev >= '0' && prev <= '9' ||
+				prev >= 'A' && prev <= 'Z' && nextLower {
+				pendingSep = true
+			}
+			c += 'a' - 'A'
+		}
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			if pendingSep && out.Len() > 0 {
+				out.WriteByte('_')
+			}
+			pendingSep = false
+			out.WriteByte(c)
+		} else {
+			pendingSep = true
+		}
+	}
+	return out.String()
+}
+
+// snakeKeySlow is the original regex algorithm, kept for
+// non-ASCII keys only (see snakeKey).
+func snakeKeySlow(key string) string {
 	var folded strings.Builder
 	for _, r := range key {
 		switch {
@@ -392,7 +534,7 @@ func isMetadataSnake(snake string) bool {
 	case "type", "count", "hint", "policy", "length", "required",
 		"question", "enabled", "format", "pattern", "expires",
 		"expiry", "id", "uuid", "status", "state", "owner",
-		"issuer", "domain", "path", "scheme", "mode", "name",
+		"issuer", "domain", "path", "scheme", "mode", "method", "name",
 		"algorithm", "alg", "version", "samesite", "secure",
 		"httponly", "provider", "source":
 		return true
@@ -453,7 +595,22 @@ func isSecretSnake(snake string) bool {
 			"client_keys", "mfa_code", "verification_code",
 			"pass_word", "auth_code",
 			"login_code", "security_code", "verify_code",
-			"card_number":
+			"card_number",
+			// Wave 3B credential names.
+			"code_verifier", "device_code", "user_code",
+			"recovery_code", "recovery_codes", "backup_code",
+			"backup_codes", "seed_phrase", "client_assertion",
+			"saml_response", "magic_link", "reset_link",
+			// Wave 13A credential *_key compounds and
+			// auth/cookie names. Generic *_key is not
+			// masked: public_key is content.
+			"recovery_key", "recovery_keys", "decryption_key",
+			"license_key", "licence_key", "consumer_key",
+			"app_key", "application_key", "activation_key",
+			"product_key", "shared_key", "webhook_key",
+			"basic_auth", "proxy_auth", "digest_auth",
+			"bearer_auth", "auth_header", "auth_value",
+			"session_cookie", "otp_code", "cf_clearance":
 			return true
 		}
 	}
@@ -464,8 +621,42 @@ func isSecretSnake(snake string) bool {
 	case "apikey", "apikeys", "accesstoken", "refreshtoken", "authtoken",
 		"idtoken", "privatekey", "secretkey", "clientsecret",
 		"sessiontoken", "password", "passphrase", "onetimecode",
-		"authcode", "securitycode", "cardnumber":
+		"authcode", "securitycode", "cardnumber",
+		"passcode", "codeverifier", "devicecode", "usercode",
+		"recoverycode", "recoverycodes", "backupcode",
+		"backupcodes", "seedphrase", "clientassertion",
+		"samlresponse", "magiclink", "resetlink", "mnemonic",
+		// Wave 13A: separator-less spellings of the
+		// pair names above (accesskey, bearertoken, …),
+		// which the segment checks cannot see.
+		"accesskey", "signingkey", "encryptionkey",
+		"masterkey", "sessionkey", "authkey", "sshkey",
+		"accountkey", "clientkey", "bearertoken",
+		"verificationcode", "sessioncookie", "otpcode",
+		"recoverykey", "decryptionkey", "licensekey",
+		"licencekey", "consumerkey", "appkey",
+		"applicationkey", "activationkey", "productkey",
+		"sharedkey", "webhookkey", "basicauth",
+		"proxyauth", "authheader", "authvalue",
+		"cfclearance", "awssecretaccesskey",
+		"secretaccesskey", "onetimepassword",
+		"dbpass", "userpass", "loginpass", "ftppass",
+		"smtppass", "adminpass", "rootpass", "mailpass":
 		return true
+	}
+	// Wave 13A: "pass" is a password abbreviation bare and
+	// after a credential-ish prefix (db_pass, user_pass);
+	// boarding_pass / passenger_name are content.
+	if snake == "pass" {
+		return true
+	}
+	if len(segments) >= 2 && segments[len(segments)-1] == "pass" {
+		switch segments[len(segments)-2] {
+		case "db", "database", "user", "login", "ftp",
+			"smtp", "admin", "root", "mysql", "postgres",
+			"redis", "mail", "account", "system":
+			return true
+		}
 	}
 	for _, seg := range segments {
 		switch seg {
@@ -473,7 +664,8 @@ func isSecretSnake(snake string) bool {
 			"pwd", "secret", "secrets", "authorization",
 			"cookie", "cookies", "credential", "credentials",
 			"token", "tokens", "bearer", "jwt", "otp", "totp",
-			"cvv", "cvc", "signature":
+			"cvv", "cvc", "signature", "pin", "passcode",
+			"mnemonic", "assertion":
 			return true
 		}
 	}
@@ -483,6 +675,36 @@ func isSecretSnake(snake string) bool {
 		return true
 	}
 	return snake == "auth"
+}
+
+// isLongCodeValue reports a code/key/state field carrying a
+// credential-length token value (wave 3B): an OAuth
+// authorization code, an API key under the bare name "key",
+// or CSRF state. Short values (code=200, key=US, state=open)
+// and prose (spaces) are content; the length bound plus a
+// token alphabet is the discriminator.
+func isLongCodeValue(snake string, child any) bool {
+	switch snake {
+	case "code", "key", "state":
+	default:
+		return false
+	}
+	s, ok := child.(string)
+	if !ok {
+		return false
+	}
+	s = strings.TrimSpace(s)
+	if len(s) < 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || strings.IndexByte("._~+/=-", c) >= 0) {
+			return false
+		}
+	}
+	return true
 }
 
 // looksLikeJWT reports whether s is a JWT/JWE: three or more
@@ -718,12 +940,23 @@ func maskEmbeddedSegment(s string) string {
 
 func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 	out := maskProviderTokens(s)
+	// Wave 3B: PEM private-key blocks and XML secret
+	// elements carry credentials with no assignment shape.
+	if strings.Contains(out, "PRIVATE KEY") {
+		out = pemPrivateKeyRe.ReplaceAllString(out, MaskSecret)
+		out = pemPrivateKeyOpenRe.ReplaceAllString(out, MaskSecret)
+	}
+	if strings.Contains(out, "<") {
+		out = maskXMLSecretElements(out)
+	}
 	// HTML secret fields need a name= and a value=/content=
-	// attribute; skip the four scans when either is absent.
+	// attribute; a password input needs type=+value= instead
+	// (wave 3B). Skip the scans when neither shape is present.
 	if len(out) <= prefilterMin ||
-		(containsFold(out, "name", true) &&
-			(containsFold(out, "value", true) ||
-				containsFold(out, "content", true))) {
+		(containsFold(out, "value", true) &&
+			(containsFold(out, "name", true) ||
+				containsFold(out, "content", true) ||
+				containsFold(out, "password", true))) {
 		out = htmlNameValueRe.ReplaceAllStringFunc(out, func(match string) string {
 			groups := htmlNameValueRe.FindStringSubmatch(match)
 			if groups == nil || groups[2] != groups[4] {
@@ -740,11 +973,48 @@ func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 		})
 		out = htmlNameValueUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
 		out = htmlNameValueOpenRe.ReplaceAllString(out, "${1}"+MaskSecret)
+		// Password inputs, whatever the field name (wave 3B).
+		out = htmlPasswordTypeFirstRe.ReplaceAllStringFunc(out, func(match string) string {
+			groups := htmlPasswordTypeFirstRe.FindStringSubmatch(match)
+			if groups == nil || groups[2] != groups[4] {
+				return match
+			}
+			return groups[1] + groups[2] + MaskSecret + groups[4]
+		})
+		out = htmlPasswordValueFirstRe.ReplaceAllStringFunc(out, func(match string) string {
+			groups := htmlPasswordValueFirstRe.FindStringSubmatch(match)
+			if groups == nil || groups[2] != groups[4] {
+				return match
+			}
+			return groups[1] + groups[2] + MaskSecret + groups[4] + groups[5]
+		})
+		out = htmlPasswordTypeFirstUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
+		out = htmlPasswordValueFirstUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret+"${3}")
+		out = htmlPasswordOpenRe.ReplaceAllString(out, "${1}"+MaskSecret)
 	}
 	out = replaceAtFoldCandidates(out, authHeaderAnchoredRe,
 		[]string{"authorization"},
 		func(match string, groups []int) string {
 			return match[groups[2]:groups[3]] + " " + MaskSecret
+		})
+	// Wave 3B: a custom Authorization scheme's credential.
+	// Parameter schemes keep their own passes below; a
+	// credential containing "=" is a parameter, not a bare
+	// credential token.
+	out = replaceAtFoldCandidates(out, authGenericAnchoredRe,
+		[]string{"authorization"},
+		func(match string, groups []int) string {
+			scheme := match[groups[4]:groups[5]]
+			credential := match[groups[6]:groups[7]]
+			switch strings.ToLower(scheme) {
+			case "digest", "hawk", "aws4-hmac-sha256":
+				return match
+			}
+			if credential == MaskSecret || len(credential) < 8 ||
+				strings.Contains(credential, "=") {
+				return match
+			}
+			return match[groups[2]:groups[3]] + scheme + " " + MaskSecret
 		})
 	// containsFold(..., false) replicates the historical
 	// Contains(ToLower(out), ...) gate without allocating a
@@ -789,15 +1059,71 @@ func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 		out = cookieQuotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
 		out = cookieBareRe.ReplaceAllString(out, "${1}"+MaskSecret+"${3}")
 	}
+	if strings.Contains(out, "=") {
+		out = longCodeQueryRe.ReplaceAllString(out, "${1}"+MaskSecret)
+	}
 	out = replaceSecretKey(out)
 	return out
 }
 
+// maskXMLSecretElements masks the text of secret-named XML
+// elements (wave 3B). The closing tag must repeat the
+// opening name; an empty element is a state and stays, and
+// a canary marker inside is preserved as the marker alone.
+func maskXMLSecretElements(s string) string {
+	return xmlSecretElementRe.ReplaceAllStringFunc(s, func(match string) string {
+		groups := xmlSecretElementRe.FindStringSubmatch(match)
+		if groups == nil || !strings.EqualFold(groups[1], groups[4]) {
+			return match
+		}
+		inner := groups[3]
+		if strings.TrimSpace(inner) == "" || inner == MaskSecret {
+			return match
+		}
+		replacement := MaskSecret
+		if markers := canaryRe.FindAllString(inner, -1); len(markers) > 0 {
+			replacement = strings.Join(markers, " ")
+		}
+		return "<" + groups[1] + groups[2] + ">" + replacement +
+			"</" + groups[1] + ">"
+	})
+}
+
+// mayContainSecretMarkup gates the embedded pass for strings
+// carrying markup/PEM shapes with no assignment separator
+// ("<password>…</password>", a PEM block).
+func mayContainSecretMarkup(s string) bool {
+	if strings.Contains(s, "PRIVATE KEY") {
+		return true
+	}
+	if !strings.Contains(s, "<") {
+		return false
+	}
+	for _, needle := range []string{
+		"password", "passwd", "passcode", "token", "secret",
+		"session", "csrf", "nonce", "otp", "pin", "assertion",
+		"mnemonic", "credential", "authorization", "api",
+		"input", "magic", "seed",
+		// Wave 13A element names with no assignment
+		// separator to trigger the embedded pass.
+		"key", "auth", "pass", "license", "licence",
+		"recovery", "clearance", "webhook", "consumer",
+		"decryption",
+	} {
+		if containsFold(s, needle, true) {
+			return true
+		}
+	}
+	return false
+}
+
 func maskEmbeddedSecrets(s string) string {
 	// Cheap trigger check: embedded secrets need a JWT, an
-	// assignment separator, userinfo, or a scheme word.
+	// assignment separator, userinfo, a scheme word, or
+	// secret markup (wave 3B).
 	if !strings.ContainsAny(s, "=:") && !strings.Contains(s, "eyJ") &&
-		!mayContainProviderToken(s) && !bearerRe.MatchString(s) {
+		!mayContainProviderToken(s) && !mayContainSecretMarkup(s) &&
+		!bearerRe.MatchString(s) {
 		return s
 	}
 	return mapCanarySegments(s, maskEmbeddedSegment)
@@ -808,7 +1134,7 @@ func maskEmbeddedSecrets(s string) string {
 // not (it is the identifier).
 func maskEmbeddedSecretsKeepJWT(s string) string {
 	if !strings.ContainsAny(s, "=:") && !mayContainProviderToken(s) &&
-		!bearerRe.MatchString(s) {
+		!mayContainSecretMarkup(s) && !bearerRe.MatchString(s) {
 		return s
 	}
 	return mapCanarySegments(s, func(segment string) string {
@@ -842,18 +1168,39 @@ func normalizeText(body string) string {
 // userinfo or an HTML secret field. A bare field name
 // ("password", "token_type") is not secret-shaped.
 func secretShapedKey(key string) bool {
+	// Wave 4C: every regex below is gated on a substring
+	// any match must contain. This runs per object key;
+	// ungated, nine regex scans per ordinary field name
+	// ("id", "title") were ~20% of NormalizeBody CPU.
+	// Each gate is a necessary condition of its pattern,
+	// so the outcome is unchanged.
 	trimmed := strings.TrimSpace(key)
 	return (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
 		(mayContainProviderToken(key) && providerTokenRe.MatchString(key)) ||
 		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) ||
-		textJWTRe.MatchString(key) ||
+		(strings.Contains(key, "eyJ") && textJWTRe.MatchString(key)) ||
 		(strings.ContainsAny(key, "=:") && secretKeyRe.MatchString(key)) ||
-		bearerRe.MatchString(key) ||
-		authHeaderRe.MatchString(key) ||
-		userinfoRe.MatchString(key) ||
-		userinfoRelRe.MatchString(key) ||
-		htmlNameValueRe.MatchString(key) ||
-		htmlValueNameRe.MatchString(key)
+		((containsFold(key, "bearer", true) ||
+			containsFold(key, "basic", true)) &&
+			bearerRe.MatchString(key)) ||
+		(containsFold(key, "authorization", true) &&
+			(authHeaderRe.MatchString(key) ||
+				authGenericRe.MatchString(key))) ||
+		(strings.Contains(key, "PRIVATE KEY") &&
+			(pemPrivateKeyRe.MatchString(key) ||
+				pemPrivateKeyOpenRe.MatchString(key))) ||
+		(strings.Contains(key, "<") &&
+			xmlSecretElementRe.MatchString(key)) ||
+		(strings.ContainsAny(key, "?&") &&
+			strings.Contains(key, "=") &&
+			longCodeQueryRe.MatchString(key)) ||
+		(strings.Contains(key, "@") &&
+			(userinfoRe.MatchString(key) ||
+				userinfoRelRe.MatchString(key))) ||
+		(strings.Contains(key, "=") &&
+			containsFold(key, "name", true) &&
+			(htmlNameValueRe.MatchString(key) ||
+				htmlValueNameRe.MatchString(key)))
 }
 
 func maskedKeyName(key string) string {
@@ -1032,7 +1379,7 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 		return normalize(child, ctx, depth+1)
 	case sessionvalues.IsSessionField(key) && !isMetadataSnake(snake):
 		return normalize(child, normCtx{mask: MaskSession}, depth+1)
-	case isSecretSnake(snake):
+	case isSecretSnake(snake), isLongCodeValue(snake, child):
 		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
 	case isContentShapeSnake(snake):
 		if ctx.mask != "" {

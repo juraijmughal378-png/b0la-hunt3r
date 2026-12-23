@@ -2036,13 +2036,19 @@ func TestSSRFCommand(t *testing.T) {
 
 // TestUsageListsEveryCommand pins parity between the
 // dispatch table in main.go, the printed usage, the
-// package header comment and docs/cli-catalogue.md: all
-// four must name exactly the same subcommands. The true
-// count is 92 — the historical ordinal chain calls
-// signed-url the "52nd CLI" because signals (added
-// 2026-12-08) was never given an ordinal, and bench /
-// header-policy / api-key-leak / deserial followed it;
-// this test is what keeps the headline count honest.
+// package header comment, docs/cli-catalogue.md and the
+// docs/architecture.md command-group table: all five
+// must name exactly the same subcommands (197 named
+// subcommands plus the bare <target-url> usage line,
+// counted 2026-12-23). The catalogue usage block
+// must equal the printed usage line for line, in order,
+// so a flag added to a parser but not to the usage (or
+// vice versa) fails here instead of drifting in docs.
+// Historical note: dev-log ordinals call signed-url the
+// "52nd CLI" because signals (added 2026-12-08) was
+// never given an ordinal; this test is what keeps the
+// headline count honest. docs/index.md must also list
+// every docs/*.md page.
 func TestUsageListsEveryCommand(t *testing.T) {
 	code, out, _ := runCLI()
 	if code != 0 {
@@ -2071,8 +2077,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 196 {
-		t.Errorf("dispatch table has %d named subcommands, want 196: %v",
+	if len(dispatch) != 197 {
+		t.Errorf("dispatch table has %d named subcommands, want 197: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2086,6 +2092,75 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	for name, cmds := range surfaces {
 		if strings.Join(cmds, ",") != strings.Join(dispatch, ",") {
 			t.Errorf("%s commands %v != dispatch %v", name, cmds, dispatch)
+		}
+	}
+	// Catalogue usage block == printed usage, line for
+	// line and in order (198 lines incl. <target-url>).
+	usageLines := func(text string) []string {
+		var lines []string
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(line, "  b0la-hunt3r ") {
+				lines = append(lines, strings.TrimRight(line, " \t\r"))
+			}
+		}
+		return lines
+	}
+	printed, listed := usageLines(out), usageLines(string(catalogue))
+	if len(printed) != 198 || len(listed) != 198 {
+		t.Errorf("usage lines printed=%d catalogue=%d, want 198 each",
+			len(printed), len(listed))
+	}
+	for i := range printed {
+		if i < len(listed) && printed[i] != listed[i] {
+			t.Errorf("usage line %d differs:\nprinted:   %q\ncatalogue: %q",
+				i, printed[i], listed[i])
+		}
+	}
+	// Architecture command-group table: each row's count
+	// cell equals the commands it lists, the rows cover
+	// exactly the dispatch set, and the total is 197.
+	arch, err := os.ReadFile("../../../docs/architecture.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowRe := regexp.MustCompile(`(?m)^\| [^|]+\| (\d+) \| (.+) \|$`)
+	cmdRe := regexp.MustCompile("`([a-z][a-z0-9-]*)`")
+	var archCmds []string
+	total := 0
+	for _, row := range rowRe.FindAllStringSubmatch(string(arch), -1) {
+		var want int
+		if _, err := fmt.Sscanf(row[1], "%d", &want); err != nil {
+			t.Fatalf("architecture count cell %q: %v", row[1], err)
+		}
+		var rowCmds []string
+		for _, m := range cmdRe.FindAllStringSubmatch(row[2], -1) {
+			rowCmds = append(rowCmds, m[1])
+		}
+		if len(rowCmds) != want {
+			t.Errorf("architecture row %q lists %d commands, count cell %d",
+				row[0][:min(60, len(row[0]))], len(rowCmds), want)
+		}
+		archCmds = append(archCmds, rowCmds...)
+		total += want
+	}
+	sort.Strings(archCmds)
+	if total != 197 || strings.Join(archCmds, ",") != strings.Join(dispatch, ",") {
+		t.Errorf("architecture groups total=%d cmds=%v, want 197 = dispatch",
+			total, archCmds)
+	}
+	// Docs index lists every docs/*.md page.
+	index, err := os.ReadFile("../../../docs/index.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages, err := filepath.Glob("../../../docs/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range pages {
+		name := filepath.Base(page)
+		if name != "index.md" && !strings.Contains(string(index), "("+name+")") {
+			t.Errorf("docs/index.md does not list %s", name)
 		}
 	}
 }

@@ -351,6 +351,40 @@ func placeholderValue(v string) bool {
 // or case-insensitively — are dropped, since reflection
 // could explain them. Non-JSON and over-cap bodies yield
 // nothing.
+// weakValueShape reports whether a value is filler rather
+// than a person's data: a placeholder (placeholderValue),
+// a periodic repetition ("abcabcabcabc", "ababababab"),
+// or so few distinct runes that ordinary content collides
+// with it. Extraction and Judge share this bar, so a
+// value cannot confirm by being supplied directly that
+// extraction would have rejected.
+func weakValueShape(v string) bool {
+	if placeholderValue(v) {
+		return true
+	}
+	runes := []rune(v)
+	distinct := map[rune]bool{}
+	for _, r := range runes {
+		distinct[r] = true
+	}
+	if len(runes) >= MinPrivateValueLen && len(distinct) <= 3 {
+		return true
+	}
+	for period := 1; period*2 <= len(runes); period++ {
+		periodic := true
+		for i := period; i < len(runes); i++ {
+			if runes[i] != runes[i%period] {
+				periodic = false
+				break
+			}
+		}
+		if periodic {
+			return true
+		}
+	}
+	return false
+}
+
 func ExtractPrivateValues(body string, exclude ...string) []PrivateValue {
 	if len(body) > MaxExtractBodyBytes {
 		return nil
@@ -396,7 +430,7 @@ func ExtractPrivateValues(body string, exclude ...string) []PrivateValue {
 		if len(value) < MinPrivateValueLen || len(value) > MaxPrivateValueLen {
 			return
 		}
-		if seen[value] || placeholderValue(value) {
+		if seen[value] || weakValueShape(value) {
 			return
 		}
 		if len(canary.FindMarkers(value)) > 0 {

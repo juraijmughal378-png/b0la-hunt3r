@@ -41,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -214,15 +215,17 @@ func (f Flagger) Flag(owner, cross Response) Result {
 		statusClass(cross.Status) == statusClass(owner.Status) &&
 		sim >= f.cfg.BypassThreshold:
 		r.Verdict = Bypassed
-		r.Reason = fmt.Sprintf("cross-identity status %d matches the owner's class and normalised-body similarity %.3f >= %.2f",
-			cross.Status, sim, f.cfg.BypassThreshold)
+		simText, thresholdText := formatSimThreshold(sim, f.cfg.BypassThreshold)
+		r.Reason = fmt.Sprintf("cross-identity status %d matches the owner's class and normalised-body similarity %s >= %s",
+			cross.Status, simText, thresholdText)
 	case sim < f.cfg.NotBypassedThreshold:
 		r.Verdict = NotBypassed
-		r.Reason = fmt.Sprintf("normalised-body similarity %.3f < %.2f", sim, f.cfg.NotBypassedThreshold)
+		simText, thresholdText := formatSimThreshold(sim, f.cfg.NotBypassedThreshold)
+		r.Reason = fmt.Sprintf("normalised-body similarity %s < %s", simText, thresholdText)
 	default:
 		r.Verdict = EnforcedUnknown
-		r.Reason = fmt.Sprintf("cross-identity status %d, normalised-body similarity %.3f: neither clearly bypassed nor clearly enforced",
-			cross.Status, sim)
+		r.Reason = fmt.Sprintf("cross-identity status %d, normalised-body similarity %s: neither clearly bypassed nor clearly enforced",
+			cross.Status, formatSim(sim, f.cfg.BypassThreshold, f.cfg.NotBypassedThreshold))
 	}
 	return r
 }
@@ -232,6 +235,70 @@ func (f Flagger) Flag(owner, cross Response) Result {
 func Flag(owner, cross Response) Result {
 	f, _ := New(DefaultConfig()) // DefaultConfig is valid by construction.
 	return f.Flag(owner, cross)
+}
+
+// relation is the sign of a-b: -1, 0 or 1.
+func relation(a, b float64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// formatSim renders sim at the usual three decimals,
+// widening the precision when rounding would move the
+// printed value across (or onto) a threshold it did not
+// cross: similarity 0.8496 must not print as "0.850"
+// beside an "Is enforced??" verdict, and 0.4996 must not
+// print as "0.500". The printed value stays on the same
+// side of every threshold as the real one.
+func formatSim(sim float64, thresholds ...float64) string {
+	for dp := 3; dp <= 17; dp++ {
+		text := fmt.Sprintf("%.*f", dp, sim)
+		printed, err := strconv.ParseFloat(text, 64)
+		if err != nil {
+			break
+		}
+		same := true
+		for _, threshold := range thresholds {
+			if relation(printed, threshold) != relation(sim, threshold) {
+				same = false
+				break
+			}
+		}
+		if same {
+			return text
+		}
+	}
+	return fmt.Sprintf("%.17f", sim)
+}
+
+// formatSimThreshold renders a similarity/threshold pair
+// for a Reason inequality, starting at the usual
+// 3-decimal similarity against the 2-decimal frozen
+// threshold and widening both until the printed
+// inequality is the true one. Fixed rounding printed
+// "similarity 0.500 < 0.50" for a real 0.4996, and a
+// sensitivity threshold such as 0.5049 printed as 0.50
+// could invert the comparison the same way. Thresholds
+// themselves are unchanged; only their rendering widens.
+func formatSimThreshold(sim, threshold float64) (string, string) {
+	for _, dp := range [][2]int{{3, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6},
+		{8, 8}, {10, 10}, {12, 12}, {15, 15}, {17, 17}} {
+		simText := fmt.Sprintf("%.*f", dp[0], sim)
+		thresholdText := fmt.Sprintf("%.*f", dp[1], threshold)
+		printedSim, errSim := strconv.ParseFloat(simText, 64)
+		printedThreshold, errThreshold := strconv.ParseFloat(thresholdText, 64)
+		if errSim == nil && errThreshold == nil &&
+			relation(printedSim, printedThreshold) == relation(sim, threshold) {
+			return simText, thresholdText
+		}
+	}
+	return fmt.Sprintf("%.17f", sim), fmt.Sprintf("%.17f", threshold)
 }
 
 // foldInvisible drops zero-width/format characters

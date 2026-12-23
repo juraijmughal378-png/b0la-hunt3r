@@ -171,7 +171,13 @@ Status words: **READY** = built and usable as-is;
   `Is enforced??` → indeterminate, its own bucket,
   never merged. Unknown/plausible-sounding labels,
   duplicates (even agreeing), case-ID ambiguity and
-  credential-bearing columns refuse the whole file.
+  credential-bearing columns refuse the whole file —
+  including unicode-disguised spellings (zero-width,
+  bidi, combining marks, full-width), fixed 2026-12-23
+  after an adversarial review found them importing
+  cleanly; manifest case IDs are now validated against
+  the scorer's charset at seal time, so a sealed
+  manifest can always be scored.
   Autorize rows are keyed by request, not case: the
   operator must add `case_id` per sealed manifest
   case; rows without one are refused, never guessed

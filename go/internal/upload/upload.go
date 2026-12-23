@@ -132,6 +132,14 @@ var executableExtensions = map[string]bool{
 	"war": true, "jar": true, "ear": true, "jhtml": true,
 	"shtm": true, "asa": true, "cer": true, "cfml": true,
 	"pht": true, "fcgi": true,
+	// Further server-handler and runnable spellings
+	// (2026-12-23 adversarial review): ASP.NET
+	// application/control/Razor handlers, JSP fragments,
+	// ERB templates and Windows runnable scripts.
+	"asax": true, "ascx": true, "cshtml": true,
+	"vbhtml": true, "jspf": true, "jsw": true,
+	"erb": true, "hta": true, "cmd": true, "ps1": true,
+	"vbs": true,
 }
 
 // knownBenignExtensions are final extensions a server
@@ -552,7 +560,13 @@ func formFilenames(body string) []string {
 	trimmed := strings.TrimSpace(body)
 	if trimmed == "" || strings.HasPrefix(trimmed, "{") ||
 		strings.HasPrefix(trimmed, "[") ||
-		strings.Contains(strings.ToLower(trimmed), "content-disposition") {
+		strings.Contains(strings.ToLower(trimmed), "content-disposition") ||
+		// A quoted filename="…" is the multipart spelling,
+		// already read by multipartFilenames; reading it
+		// again as a form field double-counts the upload
+		// under a second, extension-less entry (2026-12-23).
+		strings.Contains(strings.ToLower(trimmed), `filename="`) ||
+		strings.Contains(strings.ToLower(trimmed), "filename='") {
 		return nil
 	}
 	values, err := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&"))
@@ -725,6 +739,19 @@ func extensionOf(name string) string {
 // \\server\share or a Windows drive path.
 func isTraversalFilename(name string) bool {
 	decoded := strings.TrimSpace(decodeRepeatedly(name))
+	// A control byte wedged between ".." and its
+	// separator (..%00/, ..%0d/) is stripped by some
+	// stacks before path resolution (2026-12-23).
+	// Byte-wise, so overlong UTF-8 sequences the
+	// replacements below read are not mangled first.
+	var kept strings.Builder
+	kept.Grow(len(decoded))
+	for i := 0; i < len(decoded); i++ {
+		if decoded[i] >= 0x20 && decoded[i] != 0x7f {
+			kept.WriteByte(decoded[i])
+		}
+	}
+	decoded = kept.String()
 	decoded = strings.ReplaceAll(decoded, "\xc0\xaf", "/")
 	decoded = strings.ReplaceAll(decoded, "\xc0\x9c", `\`)
 	// Further overlong UTF-8 spellings (wave 32):
@@ -873,6 +900,12 @@ func endpointTemplate(parsed *url.URL) string {
 		}
 		seg = strings.ToLower(seg)
 		switch {
+		case containsSecretShape(seg):
+			// A credential-prefixed segment (ghp_…,
+			// sk-…) is short enough to slip past the
+			// token fold; it never prints verbatim
+			// (2026-12-23).
+			segments = append(segments, "{redacted}")
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg) || shortIDSegment(seg):
 			segments = append(segments, "{id}")
@@ -1095,6 +1128,8 @@ func displayEndpoint(endpoint string) string {
 			seg = strings.ToLower(seg)
 			if seg == "{id}" || seg == "{file}" || seg == "{redacted}" {
 				segments = append(segments, seg)
+			} else if containsSecretShape(seg) {
+				segments = append(segments, "{redacted}")
 			} else if extensionOf(seg) != "" {
 				segments = append(segments, "{file}")
 			} else {
@@ -1148,10 +1183,19 @@ func cleanIdentity(label string) string {
 	if cleaned == "" {
 		return ""
 	}
-	if containsSecretShape(cleaned) || utf8.RuneCountInString(cleaned) > 64 {
+	if containsSecretShape(cleaned) || utf8.RuneCountInString(cleaned) > 64 ||
+		isEmailShaped(cleaned) {
 		return redactedWithHash(cleaned)
 	}
 	return cleaned
+}
+
+// isEmailShaped reports an email-address identity label:
+// a name is inventoried, an address is PII and redacts
+// (2026-12-23, xxe sibling rule).
+func isEmailShaped(s string) bool {
+	i := strings.Index(s, "@")
+	return i > 0 && strings.Contains(s[i:], ".")
 }
 
 func shortIDSegment(seg string) bool {

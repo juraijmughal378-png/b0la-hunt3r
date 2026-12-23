@@ -39,15 +39,22 @@
 //
 // Guardrails: pure and offline, no network I/O, inputs
 // never mutated, deterministic sorted problems, file
-// contents never echoed into problems, symlinks and
-// non-regular files refused (a symlinked replay.sh is
-// not the file the manifest hashed), per-file size cap
-// so verification cannot be made to swallow a disk.
+// contents never echoed into problems (and a raw canary
+// marker or credential riding in a file *name* is
+// redacted from problems and errors, wave10C
+// 2026-12-22), symlinks and non-regular files refused
+// (a symlinked replay.sh is not the file the manifest
+// hashed), per-file size cap so verification cannot be
+// made to swallow a disk. File modes and timestamps are
+// not bound by schema v1: chmod of replay.sh alone is
+// not detected.
 package packverify
 
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base32"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,8 +67,10 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safefile"
 )
 
 // ManifestFile is the manifest's own name inside a pack
@@ -101,6 +110,24 @@ const (
 	MaxPackBytes = 256 << 20
 )
 
+// MaxManifestBytes caps the manifest document itself
+// (wave 2D 2026-12-22): 512 entries of at most 255-byte
+// names marshal to well under 256 KiB, so 1 MiB is
+// generous headroom that still refuses a manifest padded
+// with megabytes of whitespace or attacker-sized strings
+// before it is decoded and echoed into problem output.
+const MaxManifestBytes = 1 << 20
+
+// maxVerifyProblems bounds VerifyFiles problem output
+// (lane H 2026-12-23): the pure core accepted a manifest
+// or file map far over the pack caps (ParseManifest and
+// readPackDir cap their paths, a direct caller does
+// not) and emitted one problem per extra file — 5,001
+// lines for a 5,000-file map, unbounded in general.
+// Suppressed problems are counted and reported, never
+// silently dropped.
+const maxVerifyProblems = 2048
+
 var hashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // requiredFiles must be present (and manifest-covered)
@@ -138,13 +165,38 @@ type Result struct {
 // manifest's own name is reserved. The result is
 // deterministic for identical input.
 func BuildManifest(files map[string][]byte) (Manifest, error) {
+	m, err := buildManifest(files)
+	return m, sanitizeErr(err)
+}
+
+func buildManifest(files map[string][]byte) (Manifest, error) {
 	if len(files) == 0 {
 		return Manifest{}, fmt.Errorf("packverify: no files to cover")
 	}
+	// The builder refuses everything its own verifier
+	// would reject (wave 2D 2026-12-22): sealing a
+	// manifest ParseManifest/VerifyFiles then refuse is
+	// a sealing bug surfacing at the wrong end.
+	if len(files) > MaxPackFiles {
+		return Manifest{}, fmt.Errorf("packverify: %d files, over the %d-file pack cap", len(files), MaxPackFiles)
+	}
 	names := make([]string, 0, len(files))
-	for name := range files {
+	folded := map[string]string{}
+	var total int64
+	for name, data := range files {
 		if err := validName(name); err != nil {
 			return Manifest{}, err
+		}
+		if prev, dup := folded[foldKey(name)]; dup {
+			return Manifest{}, fmt.Errorf("packverify: file names %q and %q collide on a case-insensitive filesystem", prev, name)
+		}
+		folded[foldKey(name)] = name
+		if int64(len(data)) > MaxFileBytes {
+			return Manifest{}, fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", name, MaxFileBytes)
+		}
+		total += int64(len(data))
+		if total > MaxPackBytes {
+			return Manifest{}, fmt.Errorf("packverify: pack exceeds the %d-byte total cap", MaxPackBytes)
 		}
 		names = append(names, name)
 	}
@@ -175,6 +227,14 @@ func (m Manifest) Marshal() ([]byte, error) {
 // ParseManifest strictly decodes a manifest: unknown
 // fields and trailing data are errors, never ignored.
 func ParseManifest(data []byte) (Manifest, error) {
+	m, err := parseManifest(data)
+	return m, sanitizeErr(err)
+}
+
+func parseManifest(data []byte) (Manifest, error) {
+	if len(data) > MaxManifestBytes {
+		return Manifest{}, fmt.Errorf("packverify: manifest is %d bytes, over the %d-byte manifest cap", len(data), MaxManifestBytes)
+	}
 	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
 		return Manifest{}, fmt.Errorf("packverify: manifest must be a JSON object")
 	}
@@ -190,7 +250,169 @@ func ParseManifest(data []byte) (Manifest, error) {
 	if len(m.Files) > MaxPackFiles {
 		return Manifest{}, fmt.Errorf("packverify: manifest lists %d files, over the %d-file pack cap", len(m.Files), MaxPackFiles)
 	}
+	// Duplicate keys are parser-ambiguous: Go's decoder
+	// takes the last value, other parsers take the
+	// first, so a manifest whose meaning depends on the
+	// reader is refused (wave 2D 2026-12-22). Key
+	// spelling must also be exact (wave10C 2026-12-22):
+	// encoding/json matches struct fields
+	// case-insensitively, so "SCHEMA_VERSION" beside
+	// "schema_version" silently overrode it (last wins)
+	// despite DisallowUnknownFields, and a lone
+	// case-variant key was accepted as strict. The scan
+	// runs after the strict decode, so the shape is
+	// already known shallow.
+	if err := rejectDuplicateKeys(data); err != nil {
+		return Manifest{}, err
+	}
 	return m, nil
+}
+
+var (
+	manifestKeys = map[string]bool{
+		"schema_version": true, "algorithm": true,
+		"files": true, "chain_sha256": true,
+	}
+	manifestFileKeys = map[string]bool{
+		"name": true, "size": true, "sha256": true,
+	}
+)
+
+// rejectDuplicateKeys walks the JSON token stream and
+// refuses any object that repeats a key, and any
+// manifest/entry key that is not spelled exactly.
+func rejectDuplicateKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("packverify: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("packverify: manifest must be a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("packverify: %w", err)
+		}
+		key, _ := ktok.(string)
+		if seen[key] {
+			return fmt.Errorf("packverify: manifest repeats JSON key %q", truncateEcho(key))
+		}
+		seen[key] = true
+		if !manifestKeys[key] {
+			return fmt.Errorf("packverify: manifest key %q is not spelled exactly", truncateEcho(key))
+		}
+		if key == "files" {
+			if err := scanManifestFiles(dec); err != nil {
+				return err
+			}
+		} else if err := scanJSONValue(dec, 1); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token() // closing delimiter
+	if err != nil {
+		return fmt.Errorf("packverify: %w", err)
+	}
+	return nil
+}
+
+// scanManifestFiles consumes the "files" value: an array
+// (or null, already decoded as no files) of entry
+// objects whose keys must be exact and unrepeated.
+func scanManifestFiles(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("packverify: %w", err)
+	}
+	if tok == nil {
+		return nil // "files": null
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("packverify: manifest files must be an array")
+	}
+	for dec.More() {
+		etok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("packverify: %w", err)
+		}
+		if delim, ok := etok.(json.Delim); !ok || delim != '{' {
+			return fmt.Errorf("packverify: manifest file entry must be an object")
+		}
+		seen := map[string]bool{}
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("packverify: %w", err)
+			}
+			key, _ := ktok.(string)
+			if seen[key] {
+				return fmt.Errorf("packverify: manifest repeats JSON key %q", truncateEcho(key))
+			}
+			seen[key] = true
+			if !manifestFileKeys[key] {
+				return fmt.Errorf("packverify: manifest file key %q is not spelled exactly", truncateEcho(key))
+			}
+			if err := scanJSONValue(dec, 2); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil {
+			return fmt.Errorf("packverify: %w", err)
+		}
+	}
+	_, err = dec.Token() // closing delimiter
+	if err != nil {
+		return fmt.Errorf("packverify: %w", err)
+	}
+	return nil
+}
+
+func scanJSONValue(dec *json.Decoder, depth int) error {
+	if depth > 32 {
+		return fmt.Errorf("packverify: manifest JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("packverify: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil // scalar
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("packverify: %w", err)
+			}
+			key, _ := ktok.(string)
+			if seen[key] {
+				return fmt.Errorf("packverify: manifest repeats JSON key %q", truncateEcho(key))
+			}
+			seen[key] = true
+			if err := scanJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+	case '[':
+		for dec.More() {
+			if err := scanJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("packverify: unexpected JSON delimiter %q", string(delim))
+	}
+	_, err = dec.Token() // closing delimiter
+	if err != nil {
+		return fmt.Errorf("packverify: %w", err)
+	}
+	return nil
 }
 
 // VerifyFiles checks files against the manifest: exact
@@ -200,15 +422,26 @@ func ParseManifest(data []byte) (Manifest, error) {
 // reading and the proof-contract bar.
 func VerifyFiles(m Manifest, files map[string][]byte) Result {
 	problems := []string{}
+	suppressed := 0
 	add := func(format string, args ...any) {
-		problems = append(problems, fmt.Sprintf(format, args...))
+		if len(problems) >= maxVerifyProblems {
+			suppressed++
+			return
+		}
+		// Sanitised as added (wave10C): a marker or
+		// credential riding in a file name must not
+		// echo raw, and sanitising before the sort
+		// keeps problems sorted and deduplicated.
+		problems = append(problems, sanitizeEcho(fmt.Sprintf(format, args...)))
 	}
 
 	if m.SchemaVersion != SchemaVersion {
 		add("manifest schema_version must be %d, got %d", SchemaVersion, m.SchemaVersion)
 	}
 	if m.Algorithm != Algorithm {
-		add("manifest algorithm must be %q, got %q", Algorithm, m.Algorithm)
+		// Bounded echo: the algorithm string is
+		// attacker-sized input, problem lines are not.
+		add("manifest algorithm must be %q, got %q", Algorithm, truncateEcho(m.Algorithm))
 	}
 	if len(m.Files) == 0 {
 		add("manifest covers no files")
@@ -216,13 +449,24 @@ func VerifyFiles(m Manifest, files map[string][]byte) Result {
 	if len(m.Files) > MaxPackFiles {
 		add("manifest lists %d files, over the %d-file pack cap", len(m.Files), MaxPackFiles)
 	}
+	if len(files) > MaxPackFiles {
+		add("pack holds %d files, over the %d-file pack cap", len(files), MaxPackFiles)
+	}
 	if !hashRe.MatchString(m.ChainSHA256) {
 		add("manifest chain_sha256 must be a lowercase SHA-256 hex hash")
 	}
 
 	seen := map[string]bool{}
+	folded := map[string]string{}
 	prev := ""
-	for i, e := range m.Files {
+	// An over-cap manifest is already invalid; checking
+	// only the first cap entries bounds the work a
+	// direct caller can make VerifyFiles do.
+	entries := m.Files
+	if len(entries) > MaxPackFiles {
+		entries = entries[:MaxPackFiles]
+	}
+	for i, e := range entries {
 		if err := validName(e.Name); err != nil {
 			add("manifest files[%d]: %v", i, err)
 			continue
@@ -231,6 +475,11 @@ func VerifyFiles(m Manifest, files map[string][]byte) Result {
 			add("manifest lists %s more than once", e.Name)
 		}
 		seen[e.Name] = true
+		if prevName, dup := folded[foldKey(e.Name)]; dup && prevName != e.Name {
+			add("manifest names %s and %s collide on a case-insensitive filesystem", prevName, e.Name)
+		} else {
+			folded[foldKey(e.Name)] = e.Name
+		}
 		if prev != "" && e.Name <= prev {
 			add("manifest files are not in canonical sorted order (%s after %s)", e.Name, prev)
 		}
@@ -249,11 +498,31 @@ func VerifyFiles(m Manifest, files map[string][]byte) Result {
 		if int64(len(data)) != e.Size {
 			add("%s size is %d, manifest says %d", e.Name, len(data), e.Size)
 		}
+		if int64(len(data)) > MaxFileBytes {
+			// The verifier refuses what the builder
+			// refuses to seal (lane H 2026-12-23): an
+			// over-cap file whose size and hash match an
+			// edited manifest previously verified.
+			add("%s exceeds the %d-byte pack file cap", e.Name, MaxFileBytes)
+			continue
+		}
 		if hashRe.MatchString(e.SHA256) && hashOf(data) != e.SHA256 {
 			add("%s sha256 does not match the manifest (file changed since the pack was built)", e.Name)
 		}
 	}
+	// Sorted, so which problems survive the output cap
+	// is deterministic, and total size is capped like
+	// the builder caps it.
+	names := make([]string, 0, len(files))
 	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var totalBytes int64
+	for _, name := range names {
+		if totalBytes <= MaxPackBytes {
+			totalBytes += int64(len(files[name]))
+		}
 		if err := validName(name); err != nil {
 			add("pack file: %v", err)
 			continue
@@ -262,16 +531,25 @@ func VerifyFiles(m Manifest, files map[string][]byte) Result {
 			add("%s is in the pack but not covered by the manifest", name)
 		}
 	}
+	if totalBytes > MaxPackBytes {
+		add("pack exceeds the %d-byte total cap", MaxPackBytes)
+	}
 	// The chain is checked over the manifest's own
 	// entries as listed, so reordering or editing an
 	// entry breaks it even if every file still matches
 	// its (edited) entry.
-	if hashRe.MatchString(m.ChainSHA256) && len(m.Files) > 0 && chainOf(m.Files) != m.ChainSHA256 {
+	if hashRe.MatchString(m.ChainSHA256) && len(m.Files) > 0 && len(m.Files) <= MaxPackFiles && chainOf(m.Files) != m.ChainSHA256 {
 		add("manifest chain_sha256 does not match its file entries (manifest was edited)")
 	}
 
 	sort.Strings(problems)
 	problems = dedupe(problems)
+	if suppressed > 0 {
+		problems = append(problems, fmt.Sprintf(
+			"problems truncated: %d further problems suppressed", suppressed))
+		sort.Strings(problems)
+		problems = dedupe(problems)
+	}
 	return Result{
 		Valid:       len(problems) == 0,
 		Problems:    problems,
@@ -283,12 +561,12 @@ func VerifyFiles(m Manifest, files map[string][]byte) Result {
 // BuildFromDir reads a pack directory and builds its
 // manifest. A CLI writing a fresh pack calls this after
 // writing the artefacts, then writes Marshal() output to
-// ManifestFile. Symlinks, subdirectories and oversized
-// files are errors, not silently skipped.
+// ManifestFile. Symlinked entries, subdirectories and
+// oversized files are errors, not silently skipped.
 func BuildFromDir(dir string) (Manifest, error) {
 	files, err := readPackDir(dir)
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, sanitizeErr(err)
 	}
 	return BuildManifest(files)
 }
@@ -304,18 +582,47 @@ func BuildFromDir(dir string) (Manifest, error) {
 // reported as verified.
 func VerifyDir(dir string) Result {
 	problems := []string{}
-	files, err := readPackDir(dir)
+	anchored, err := openPackDir(dir)
 	if err != nil {
-		return Result{Problems: []string{err.Error()}}
+		return Result{Problems: []string{sanitizeEcho(err.Error())}}
+	}
+	defer anchored.Close()
+	files, err := readPackFiles(anchored, dir)
+	if err != nil {
+		return Result{Problems: []string{sanitizeEcho(err.Error())}}
 	}
 
+	// The manifest is read through the same anchored
+	// descriptor as the files it covers (lane H
+	// 2026-12-23), so the directory cannot be swapped
+	// between the file reads and the manifest read.
 	var manifestRaw []byte
-	if info, lerr := os.Lstat(filepath.Join(dir, ManifestFile)); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-		err = fmt.Errorf("packverify: %s is a symlink; pack files must be regular files", ManifestFile)
-	} else if lerr == nil {
-		manifestRaw, err = readRegular(filepath.Join(dir, ManifestFile), info)
-	} else {
-		manifestRaw, err = readRegular(filepath.Join(dir, ManifestFile), nil)
+	info, serr := anchored.StatEntry(ManifestFile)
+	switch {
+	case errors.Is(serr, os.ErrNotExist):
+		err = os.ErrNotExist
+	case serr != nil:
+		// StatEntry refuses a symlink entry by failing
+		// the open; classify it for the problem line
+		// (message only — nothing is read by path).
+		if li, lerr := os.Lstat(filepath.Join(dir, ManifestFile)); lerr == nil &&
+			li.Mode()&os.ModeSymlink != 0 {
+			err = fmt.Errorf("packverify: %s is a symlink; pack files must be regular files", ManifestFile)
+		} else {
+			err = fmt.Errorf("packverify: %q: cannot inspect pack file", ManifestFile)
+		}
+	case !info.Mode().IsRegular():
+		// Never open it for reading (wave 2D
+		// 2026-12-22): a FIFO manifest.json must not
+		// wedge verification.
+		err = fmt.Errorf("packverify: %s is not a regular file; pack files must be regular files", ManifestFile)
+	case info.Size() > MaxManifestBytes:
+		err = fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", ManifestFile, MaxManifestBytes)
+	default:
+		manifestRaw, err = anchored.ReadRegular(ManifestFile, MaxManifestBytes)
+		if err != nil {
+			err = fmt.Errorf("packverify: reading %q failed", ManifestFile)
+		}
 	}
 	var manifest Manifest
 	haveManifest := false
@@ -327,7 +634,9 @@ func VerifyDir(dir string) Result {
 	default:
 		m, perr := ParseManifest(manifestRaw)
 		if perr != nil {
-			problems = append(problems, perr.Error())
+			// Name the file: a bare JSON error does not
+			// say which pack artefact is corrupt.
+			problems = append(problems, ManifestFile+": "+perr.Error())
 		} else {
 			manifest, haveManifest = m, true
 		}
@@ -370,6 +679,9 @@ func VerifyDir(dir string) Result {
 		problems = append(problems, PackFile+" is missing from the pack")
 	}
 
+	for i := range problems {
+		problems[i] = sanitizeEcho(problems[i])
+	}
 	sort.Strings(problems)
 	problems = dedupe(problems)
 	return Result{
@@ -380,104 +692,146 @@ func VerifyDir(dir string) Result {
 	}
 }
 
-// readPackDir reads the flat regular files of a pack
-// directory, excluding the manifest itself. Anything
-// else — symlink, subdirectory, device, oversized
-// file — is an error: verification must look at exactly
-// the bytes the manifest hashed, never through a link.
-func readPackDir(dir string) (map[string][]byte, error) {
-	entries, err := os.ReadDir(dir)
+// openPackDir anchors a pack directory by descriptor
+// (lane H 2026-12-23). Path-based reads re-resolved the
+// directory for every file, so swapping the pack
+// directory for a symlink mid-verification redirected
+// the remaining reads — and the manifest read — into
+// whatever the link pointed at. A pack directory the
+// operator reaches through a symlink is still their
+// explicit choice (as with evidenceindex's root): the
+// link is resolved exactly once, then the resolved
+// directory is anchored and cannot be redirected.
+func openPackDir(dir string) (*safefile.Dir, error) {
+	if info, err := os.Lstat(dir); err == nil &&
+		info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, fmt.Errorf("packverify: reading pack directory failed")
+		}
+		dir = resolved
+	}
+	anchored, err := safefile.OpenDir(dir)
 	if err != nil {
 		// No %w: the OS error carries the supplied
 		// directory path verbatim (escapes included).
 		return nil, fmt.Errorf("packverify: reading pack directory failed")
 	}
+	return anchored, nil
+}
+
+// readPackDir reads the flat regular files of a pack
+// directory, excluding the manifest itself.
+func readPackDir(dir string) (map[string][]byte, error) {
+	anchored, err := openPackDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer anchored.Close()
+	return readPackFiles(anchored, dir)
+}
+
+// readPackFiles reads the flat regular files of an
+// anchored pack directory, excluding the manifest
+// itself. Anything else — symlink, subdirectory,
+// device, oversized file — is an error: verification
+// must look at exactly the bytes the manifest hashed,
+// never through a link. dir is used only to classify a
+// refused entry for the error message; no bytes are
+// read by path.
+func readPackFiles(anchored *safefile.Dir, dir string) (map[string][]byte, error) {
+	names, err := anchored.Names()
+	if err != nil {
+		return nil, fmt.Errorf("packverify: reading pack directory failed")
+	}
+	sort.Strings(names)
 	files := map[string][]byte{}
 	var total int64
-	for _, e := range entries {
-		if e.Name() == ManifestFile {
+	for _, name := range names {
+		if name == ManifestFile {
 			continue
 		}
 		if len(files) >= MaxPackFiles {
 			return nil, fmt.Errorf("packverify: pack directory holds more than %d files", MaxPackFiles)
 		}
-		info, err := e.Info() // Lstat semantics via DirEntry
+		info, err := anchored.StatEntry(name)
 		if err != nil {
 			// %q, never %s (review3 2026-12-22): a
 			// crafted filename carrying terminal
 			// escapes/newlines must not inject into
 			// the terminal or logs via the error.
-			return nil, fmt.Errorf("packverify: %q: cannot inspect pack file", e.Name())
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("packverify: %q is a symlink; pack files must be regular files", e.Name())
+			if li, lerr := os.Lstat(filepath.Join(dir, name)); lerr == nil &&
+				li.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("packverify: %q is a symlink; pack files must be regular files", name)
+			}
+			return nil, fmt.Errorf("packverify: %q: cannot inspect pack file", name)
 		}
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("packverify: %q is not a regular file; pack directories are flat", e.Name())
+			return nil, fmt.Errorf("packverify: %q is not a regular file; pack directories are flat", name)
 		}
-		data, err := readRegular(filepath.Join(dir, e.Name()), info)
+		if info.Size() > MaxFileBytes {
+			return nil, fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", name, MaxFileBytes)
+		}
+		data, err := anchored.ReadRegular(name, MaxFileBytes)
 		if err != nil {
-			return nil, err
+			if strings.Contains(err.Error(), "exceeds") {
+				return nil, fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", name, MaxFileBytes)
+			}
+			if strings.Contains(err.Error(), "changed while") {
+				return nil, fmt.Errorf("packverify: %q changed while being read; pack files must be stable regular files", name)
+			}
+			return nil, fmt.Errorf("packverify: %q: cannot open pack file", name)
 		}
 		total += int64(len(data))
 		if total > MaxPackBytes {
 			return nil, fmt.Errorf("packverify: pack exceeds the %d-byte total cap", MaxPackBytes)
 		}
-		files[e.Name()] = data
+		files[name] = data
 	}
 	return files, nil
 }
 
-// readRegular opens path and reads it capped. When want
-// is the Lstat result from before the open, the opened
-// file must be that same regular file (review3
-// 2026-12-22): swapping the entry for a symlink (or a
-// different file) between the directory listing and the
-// open is refused instead of followed, closing the
-// check-then-open race the symlink refusal relies on.
-func readRegular(path string, want os.FileInfo) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("packverify: %q: %w", filepath.Base(path), os.ErrNotExist)
-		}
-		// No raw OS error: it embeds the full supplied
-		// path (escapes included) in problem output.
-		return nil, fmt.Errorf("packverify: %q: cannot open pack file", filepath.Base(path))
-	}
-	defer f.Close()
-	if want != nil {
-		got, err := f.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("packverify: reading %q failed", filepath.Base(path))
-		}
-		if !got.Mode().IsRegular() || !os.SameFile(want, got) {
-			return nil, fmt.Errorf("packverify: %q changed while being read; pack files must be stable regular files", filepath.Base(path))
-		}
-	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("packverify: reading %q failed", filepath.Base(path))
-	}
-	if int64(len(data)) > MaxFileBytes {
-		return nil, fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", filepath.Base(path), MaxFileBytes)
-	}
-	return data, nil
-}
-
 // validName accepts only flat pack filenames: no path
 // separators, traversal, absolute paths, control
-// characters, or the manifest's own reserved name.
+// characters, or the manifest's own reserved name. It
+// also refuses names that cannot survive the trip to
+// another machine (wave 2D 2026-12-22): invalid UTF-8
+// (encoding/json rewrites it to U+FFFD, so distinct
+// names collide in the manifest), over the 255-byte
+// filesystem name limit, trailing dot/space and Windows
+// reserved stems (CON, AUX, NUL, COM1, ...), which
+// Windows strips or refuses so report.md. would collide
+// with report.md on extraction. Wave10C (2026-12-22)
+// adds: a case-variant of the manifest's own name
+// (MANIFEST.JSON is the same file as manifest.json on a
+// case-insensitive filesystem, so sealing it lets the
+// manifest overwrite a covered file), the Windows
+// illegal characters <>:"|?* (a colon is an NTFS
+// alternate-data-stream separator: report.md:hidden
+// hides inside report.md), and combining marks (an NFD
+// name collides with its NFC twin on
+// normalisation-insensitive filesystems; the NFC
+// spelling remains allowed).
 func validName(name string) error {
 	switch {
 	case name == "":
 		return fmt.Errorf("empty file name")
-	case name == ManifestFile:
+	case foldKey(name) == foldKey(ManifestFile):
 		return fmt.Errorf("%s is reserved for the manifest itself", ManifestFile)
+	case strings.ContainsAny(name, `<>:"|?*`):
+		return fmt.Errorf("file name %q contains characters Windows refuses or treats as a stream separator", truncateEcho(name))
 	case strings.ContainsAny(name, "/\\"):
-		return fmt.Errorf("file name %q must be flat (no path separators)", name)
+		return fmt.Errorf("file name %q must be flat (no path separators)", truncateEcho(name))
 	case name == "." || name == "..":
 		return fmt.Errorf("file name %q is not a pack file", name)
+	case !utf8.ValidString(name):
+		return fmt.Errorf("file name is not valid UTF-8")
+	case len(name) > 255:
+		return fmt.Errorf("file name is %d bytes, over the 255-byte filesystem limit", len(name))
+	case strings.HasSuffix(name, ".") || strings.HasSuffix(name, " "):
+		return fmt.Errorf("file name %q must not end in a dot or space", truncateEcho(name))
+	case reservedStem(name):
+		return fmt.Errorf("file name %q is a reserved device name", truncateEcho(name))
 	}
 	for _, r := range name {
 		// Format/bidi characters too (review3
@@ -485,7 +839,10 @@ func validName(name string) error {
 		// a problem line refers to.
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
 			r == '\u2028' || r == '\u2029' {
-			return fmt.Errorf("file name %q contains control or format characters", name)
+			return fmt.Errorf("file name %q contains control or format characters", truncateEcho(name))
+		}
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return fmt.Errorf("file name %q contains combining marks (use the composed spelling)", truncateEcho(name))
 		}
 	}
 	return nil
@@ -516,4 +873,353 @@ func dedupe(sorted []string) []string {
 		}
 	}
 	return out
+}
+
+// reservedStem reports whether name's stem (before the
+// first dot, case-insensitive) is a Windows device name.
+func reservedStem(name string) bool {
+	stem := name
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5",
+		"COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+		"LPT6", "LPT7", "LPT8", "LPT9",
+		// Superscript spellings and the console device
+		// names are reserved on Windows too (lane H
+		// 2026-12-23): COM¹.txt cannot be created there,
+		// so a pack carrying it cannot be extracted.
+		"COM\u00b9", "COM\u00b2", "COM\u00b3",
+		"LPT\u00b9", "LPT\u00b2", "LPT\u00b3",
+		"CONIN$", "CONOUT$":
+		return true
+	}
+	return false
+}
+
+// foldKey is the case-fold canonical form of a name:
+// two names with the same foldKey are the same file on
+// a case-insensitive filesystem.
+func foldKey(name string) string {
+	return strings.Map(func(r rune) rune {
+		// Canonical representative of r's SimpleFold
+		// orbit: its minimum.
+		min := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < min {
+				min = f
+			}
+		}
+		return min
+	}, name)
+}
+
+// truncateEcho bounds an attacker-sized string before
+// it is quoted into a problem or error line.
+func truncateEcho(s string) string {
+	const maxEcho = 64
+	if len(s) <= maxEcho {
+		return s
+	}
+	return s[:maxEcho] + "..."
+}
+
+// Echo sanitising (wave10C 2026-12-22): problem and
+// error lines quote attacker-chosen file names, manifest
+// keys and algorithm strings. A raw canary marker or a
+// credential assignment riding in a name
+// (b0la-canary-<hex>.txt, password=<value>.txt dropped
+// into a sealed pack) was echoed verbatim by VerifyDir,
+// VerifyFiles, BuildManifest and ParseManifest, leaking
+// into terminal, logs and any report quoting them.
+// evidenceindex already redacted its copy; the
+// standalone verifier now does the same at every public
+// boundary. Markers travel only as their SHA-256 hash.
+//
+// Lane H (2026-12-23) found the standalone copy was
+// weaker than evidenceindex's: prefixed credential
+// names (csrf_token=, oauth_token=, webhook_secret=,
+// encryption_key=), sessionid/jsessionid, sig/signature/
+// auth/key assignments, URL userinfo and sensitive query
+// parameters, marker spellings with + # @ % = ; ~
+// separators or Cyrillic/Greek confusable letters,
+// percent/HTML-entity-encoded markers, base64/hex/base32
+// encodings of a marker as a file name, and
+// password-<value> names all echoed raw. The patterns
+// below mirror evidenceindex's coverage for the shapes
+// a file name or manifest string can carry.
+var (
+	// Separator class shared by the marker spellings:
+	// every punctuation a file name can carry between
+	// the marker parts, not just -_ .:/\|.
+	echoMarkerRe = regexp.MustCompile(
+		`(?i)b[0o\x{043e}\x{03bf}]l[a\x{0430}\x{03b1}]` +
+			`[-_ .:/\\|+#@%=;~]+` +
+			`c[a\x{0430}\x{03b1}]n[a\x{0430}\x{03b1}]r[y\x{0443}\x{03b3}]` +
+			`[-_ .:/\\|+#@%=;~]+` +
+			`(?:[0-9a-f][-_ .:/\\|+#@%=;~]?){31}[0-9a-f]`)
+	echoEncodedMarkerRe = regexp.MustCompile(echoEncodedMarkerPattern())
+	echoCookieRe        = regexp.MustCompile(
+		`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s;]+(?:\s*;\s*[^\s;=]+=[^;\s]*)*`)
+	echoAuthHeaderRe = regexp.MustCompile(
+		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|token|apikey|api-key|digest|hmac|negotiate|ntlm|aws4-hmac-sha256)\s+)?[^\s,;]+(?:\s*,\s*[a-z][a-z0-9_-]*=(?:"[^"]*"|[^\s,;]+))*`)
+	echoAssignRe = regexp.MustCompile(
+		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
+			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
+			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
+			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
+			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
+			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
+	echoQuerySecretRe = regexp.MustCompile(
+		`(?i)((?:[?&#;]|%26|%3f|%23)(?:access_token|refresh_token|id_token|api[_-]?key|apikey|` +
+			`client[_-]?secret|private[_-]?key|authorization|password|passwd|pwd|` +
+			`token|secret|auth|jsessionid|phpsessid|asp\.net_sessionid|` +
+			`connect\.sid|sessionid|session|cookie|signature|sig|key|hmac|` +
+			`(?:[a-z0-9]+[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session|auth|signature))` +
+			`(?:=|%3d))[^&\s#;]*`)
+	echoUserinfoRe = regexp.MustCompile(
+		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	echoDashSecretRe = regexp.MustCompile(
+		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
+	echoBearerRe = regexp.MustCompile(
+		`(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=:-]{4,}`)
+	echoKnownTokenRe = regexp.MustCompile(
+		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
+			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
+			`AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
+			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,}|` +
+			`rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|` +
+			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b`)
+	echoJWTRe = regexp.MustCompile(
+		`eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){1,2}`)
+	echoTokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]{40,}`)
+)
+
+// echoEncodedMarkerPattern matches the marker with any
+// character percent-encoded or written as an HTML
+// numeric entity, mixed freely with literal spelling:
+// b0la%2dcanary-…, %62%30%6c…, &#98;&#48;….
+func echoEncodedMarkerPattern() string {
+	var b strings.Builder
+	b.WriteString("(?i)")
+	for _, c := range "b0la" {
+		fmt.Fprintf(&b, "(?:%s|%%%02x|&(?:amp;)?#0*%d;?|&(?:amp;)?#[xX]0*%x;?)",
+			regexp.QuoteMeta(string(c)), c, c, c)
+	}
+	sep := `(?:%[0-9a-f]{2}|&(?:amp;)?#\d+;?|&(?:amp;)?#[xX][0-9a-f]+;?|[-_ .:/\\|+#@%=;~])+`
+	b.WriteString(sep)
+	for _, c := range "canary" {
+		fmt.Fprintf(&b, "(?:%s|%%%02x|&(?:amp;)?#0*%d;?|&(?:amp;)?#[xX]0*%x;?)",
+			regexp.QuoteMeta(string(c)), c, c, c)
+	}
+	b.WriteString(sep)
+	b.WriteString(`(?:(?:[0-9a-f]|%3[0-9]|%[46][1-6]` +
+		`|&(?:amp;)?#0*(?:4[8-9]|5[0-7]|6[5-9]|70|9[7-9]|10[0-2]);?` +
+		`|&(?:amp;)?#[xX]0*(?:3[0-9]|4[1-6]|6[1-6]);?)` +
+		`(?:%[0-9a-f]{2}|&(?:amp;)?#\d+;?|[-_ .:/\\|+#@%=;~])?){31}` +
+		`(?:[0-9a-f]|%3[0-9]|%[46][1-6]` +
+		`|&(?:amp;)?#0*(?:4[8-9]|5[0-7]|6[5-9]|70|9[7-9]|10[0-2]);?` +
+		`|&(?:amp;)?#[xX]0*(?:3[0-9]|4[1-6]|6[1-6]);?)`)
+	return b.String()
+}
+
+// markerHexTail returns the marker's 32 hex characters
+// from the tail of a matched spelling, whatever
+// separators or confusable letters the prefix used.
+func markerHexTail(m string) string {
+	var tail []byte
+	for i := len(m) - 1; i >= 0 && len(tail) < 32; i-- {
+		c := m[i]
+		if ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F') {
+			tail = append(tail, c)
+		}
+	}
+	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
+		tail[i], tail[j] = tail[j], tail[i]
+	}
+	return strings.ToLower(string(tail))
+}
+
+func sanitizeEcho(s string) string {
+	s = echoMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+		return "canary-sha256:" + hashOf([]byte("b0la-canary-"+markerHexTail(m)))
+	})
+	s = echoEncodedMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+		// Peel percent/entity layers to recover the hex
+		// tail; a match that does not decode cleanly
+		// still fails closed.
+		decoded := m
+		for i := 0; i < 4; i++ {
+			next := decodeEchoEntities(decoded)
+			next = decodeEchoPercents(next)
+			if next == decoded {
+				break
+			}
+			decoded = next
+		}
+		if hexPart := markerHexTail(decoded); len(hexPart) == 32 {
+			return "canary-sha256:" + hashOf([]byte("b0la-canary-"+hexPart))
+		}
+		return "[redacted]"
+	})
+	s = echoCookieRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = echoAuthHeaderRe.ReplaceAllString(s, "$1$2$3 [redacted]")
+	s = echoUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
+	s = echoQuerySecretRe.ReplaceAllString(s, "$1[redacted]")
+	s = echoAssignRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = echoDashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := echoDashSecretRe.FindStringSubmatch(m)
+		// Prose compounds (password-reset, token-count,
+		// secret-key) name a concept, not a credential.
+		value := strings.ToLower(parts[3])
+		for _, word := range []string{
+			"reset", "policy", "manager", "field", "input",
+			"hash", "strength", "expired", "change",
+			"recovery", "less", "based", "protected",
+			"count", "key", "token", "secret", "auth",
+			"header", "based", "file", "name", "value",
+		} {
+			if value == word || strings.HasPrefix(value, word+"-") ||
+				strings.HasPrefix(value, word+"_") ||
+				strings.HasPrefix(value, word+".") ||
+				strings.HasPrefix(value, word+"=") {
+				return m
+			}
+		}
+		return parts[1] + parts[2] + "[redacted]"
+	})
+	s = echoBearerRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = echoKnownTokenRe.ReplaceAllString(s, "[redacted]")
+	s = echoJWTRe.ReplaceAllString(s, "[redacted]")
+	s = echoTokenRe.ReplaceAllStringFunc(s, redactEchoEncodedToken)
+	return s
+}
+
+var echoEntityRe = regexp.MustCompile(
+	`&(?:amp;)?#(?:(\d+)|[xX]([0-9a-fA-F]+));?`)
+
+func decodeEchoEntities(s string) string {
+	return echoEntityRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := echoEntityRe.FindStringSubmatch(m)
+		var n int64
+		if parts[1] != "" {
+			n, _ = strconv.ParseInt(parts[1], 10, 32)
+		} else {
+			n, _ = strconv.ParseInt(parts[2], 16, 32)
+		}
+		if n <= 0 || n > unicode.MaxRune {
+			return "\uFFFD"
+		}
+		return string(rune(n))
+	})
+}
+
+var echoPercentRe = regexp.MustCompile(`%([0-9a-fA-F]{2})`)
+
+func decodeEchoPercents(s string) string {
+	return echoPercentRe.ReplaceAllStringFunc(s, func(m string) string {
+		n, err := strconv.ParseInt(m[1:], 16, 32)
+		if err != nil {
+			return m
+		}
+		return string(rune(n))
+	})
+}
+
+// redactEchoEncodedToken replaces a long token that is
+// the base64, hex or base32 encoding of a raw marker
+// (a file named by the encoding) with the marker's hash
+// form. Ordinary long tokens pass through untouched.
+func redactEchoEncodedToken(token string) string {
+	variants := []string{token,
+		strings.ReplaceAll(token, "-", ""),
+		strings.ReplaceAll(token, "_", ""),
+		strings.NewReplacer("-", "", "_", "").Replace(token)}
+	for _, variant := range variants {
+		if decoded, ok := decodeEchoHex(variant); ok {
+			if m := echoMarkerRe.FindString(decoded); m != "" {
+				return "canary-sha256:" + hashOf([]byte("b0la-canary-"+markerHexTail(m)))
+			}
+		}
+		if decoded, ok := decodeEchoBase64(variant); ok {
+			if m := echoMarkerRe.FindString(decoded); m != "" {
+				return "canary-sha256:" + hashOf([]byte("b0la-canary-"+markerHexTail(m)))
+			}
+		}
+		if decoded, ok := decodeEchoBase32(variant); ok {
+			if m := echoMarkerRe.FindString(decoded); m != "" {
+				return "canary-sha256:" + hashOf([]byte("b0la-canary-"+markerHexTail(m)))
+			}
+		}
+	}
+	return token
+}
+
+func decodeEchoHex(token string) (string, bool) {
+	if len(token) > 2 && token[0] == '0' &&
+		(token[1] == 'x' || token[1] == 'X') {
+		token = token[2:]
+	}
+	if len(token) < 88 {
+		return "", false
+	}
+	for _, c := range token {
+		if !(('0' <= c && c <= '9') || ('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F')) {
+			return "", false
+		}
+	}
+	raw, err := hex.DecodeString(token[:len(token)/2*2])
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func decodeEchoBase64(token string) (string, bool) {
+	core := strings.TrimRight(token, "=")
+	if rem := len(core) % 4; rem == 1 {
+		core = core[:len(core)-1]
+	}
+	normalised := strings.NewReplacer("+", "-", "/", "_").Replace(core)
+	raw, err := base64.RawURLEncoding.DecodeString(normalised)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func decodeEchoBase32(token string) (string, bool) {
+	core := strings.TrimRight(token, "=")
+	if len(core) < 70 {
+		return "", false
+	}
+	for _, c := range core {
+		if !(('A' <= c && c <= 'Z') || ('2' <= c && c <= '7')) {
+			return "", false
+		}
+	}
+	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(core)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// sanitizeErr redacts an error's message at a public
+// boundary. The wrapped chain is dropped only when
+// redaction changed the text; otherwise the original
+// error (and errors.Is/As reachability) is preserved.
+func sanitizeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if cleaned := sanitizeEcho(err.Error()); cleaned != err.Error() {
+		return fmt.Errorf("%s", cleaned)
+	}
+	return err
 }

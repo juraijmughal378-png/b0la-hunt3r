@@ -122,14 +122,19 @@ func sanitizeForError(s string) string {
 }
 
 // validLabel reports whether label is a safe identity key:
-// non-empty, unpadded, and free of control/format runes
-// (log spoofing and lookalike identities).
+// non-empty, unpadded, and free of whitespace, control and
+// format runes (log spoofing and lookalike identities).
+// Whitespace anywhere is refused, not just padding: the
+// recorder normalises labels to their first field, so
+// "alice bob" and "alice" would merge into one recorded
+// identity (2026-12-23).
 func validLabel(label string) bool {
 	if label == "" || label != strings.TrimSpace(label) {
 		return false
 	}
 	for _, r := range label {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return false
 		}
 	}
@@ -492,11 +497,21 @@ type SessionManager struct {
 }
 
 // NewSessionManager returns an empty manager. A nil client gets the
-// default direct (no-proxy) client.
+// default direct (no-proxy) client. The scope and client are
+// snapshotted: later mutation of the caller's allowlist map
+// or transport must neither widen nor reroute this manager's
+// logins (2026-12-23; a nil scope stays nil and refuses).
 func NewSessionManager(client *http.Client, s *scope.Scope) *SessionManager {
 	if client == nil {
 		client = defaultClient()
+	} else {
+		snapshot := *client
+		if transport, ok := snapshot.Transport.(*http.Transport); ok {
+			snapshot.Transport = transport.Clone()
+		}
+		client = &snapshot
 	}
+	s = s.Clone()
 	return &SessionManager{
 		client:       client,
 		scope:        s,

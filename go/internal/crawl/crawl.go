@@ -227,6 +227,30 @@ func scrubErrorText(msg string, rawURLs ...string) string {
 		if parsed.Path != parsed.EscapedPath() {
 			sensitive = append(sensitive, parsed.Path)
 		}
+		// Individual long path/fragment segments: a
+		// reset-token segment (/reset/<token>, or the
+		// same inside a hash route) embedded alone in
+		// an error must not survive just because the
+		// whole path did not appear. Short segments
+		// (api, users) stay, so diagnostics keep
+		// their ordinary words; the bound matches
+		// the query-value bound below.
+		segments := strings.Split(parsed.EscapedPath(), "/")
+		segments = append(segments,
+			strings.FieldsFunc(parsed.EscapedFragment(), func(r rune) bool {
+				return r == '/' || r == '&' || r == '=' || r == '?'
+			})...)
+		for _, segment := range segments {
+			if len(segment) < 8 {
+				continue
+			}
+			sensitive = append(sensitive, segment)
+			if decoded, derr := url.PathUnescape(segment); derr == nil &&
+				decoded != segment {
+				sensitive = append(sensitive, decoded,
+					url.QueryEscape(decoded), url.PathEscape(decoded))
+			}
+		}
 		if parsed.User != nil {
 			sensitive = append(sensitive, parsed.User.String(),
 				parsed.User.Username(),

@@ -47,17 +47,20 @@ func HTML(r Report) string {
 	b.WriteString("<table>\n<caption>Confirmed findings by severity</caption>\n<thead><tr>" +
 		"<th scope=\"col\">Severity</th><th scope=\"col\">Confirmed</th></tr></thead>\n<tbody>\n")
 	for _, sev := range severityOrder {
-		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", sev, r.severityCounts()[sev])
+		fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td class=\"num\">%d</td></tr>\n", sev, r.severityCounts()[sev])
+	}
+	if n := r.unrecognisedSeverityCount(); n > 0 {
+		fmt.Fprintf(&b, "<tr><th scope=\"row\">unrecognised</th><td class=\"num\">%d</td></tr>\n", n)
 	}
 	b.WriteString("</tbody>\n</table>\n")
 	b.WriteString("<table>\n<caption>Confirmed findings by class (derived from pack)</caption>\n" +
 		"<thead><tr><th scope=\"col\">Class</th><th scope=\"col\">Confirmed</th></tr></thead>\n<tbody>\n")
 	classCounts := r.classCounts()
 	if len(classCounts) == 0 {
-		b.WriteString("<tr><td>-</td><td class=\"num\">0</td></tr>\n")
+		b.WriteString("<tr><th scope=\"row\">-</th><td class=\"num\">0</td></tr>\n")
 	}
 	for _, class := range sortedClassKeys(classCounts) {
-		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%d</td></tr>\n", esc(class), classCounts[class])
+		fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td class=\"num\">%d</td></tr>\n", esc(classDisplay(class)), classCounts[class])
 	}
 	b.WriteString("</tbody>\n</table>\n")
 	if len(r.Matrix) > 0 {
@@ -95,7 +98,7 @@ func HTML(r Report) string {
 		fmt.Fprintf(&b, "<h3>F%d. %s</h3>\n<ul>\n", i+1, esc(p.Finding.Title))
 		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(canonicalSeverity(p.Finding.Severity)))
 		fmt.Fprintf(&b, "<li>OWASP: %s</li>\n<li>CWE: %s</li>\n", esc(dash(p.Finding.OWASP)), esc(dash(p.Finding.CWE)))
-		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(classOf(f)))
+		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(classDisplay(classOf(f))))
 		fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n<li>Accessed as: %s</li>\n</ul>\n",
 			esc(p.Identities.Owner), esc(p.Identities.AccessedAs))
 		b.WriteString("<h4>Proof summary (hash-only)</h4>\n<ul>\n")
@@ -115,7 +118,7 @@ func HTML(r Report) string {
 				"<th scope=\"col\">Request</th><th scope=\"col\">Status</th>" +
 				"<th scope=\"col\">Response SHA-256</th></tr></thead>\n<tbody>\n")
 		for _, ex := range p.Exchanges {
-			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s %s</td><td class=\"num\">%d</td>"+
+			fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td>%s</td><td>%s %s</td><td class=\"num\">%d</td>"+
 				"<td><code>%s</code></td></tr>\n",
 				esc(ex.Role), esc(ex.Identity), esc(strings.ToUpper(ex.Method)),
 				esc(safeURL(ex.URL)), ex.Status, html.EscapeString(safeHash(ex.ResponseSHA256)))
@@ -154,8 +157,8 @@ func HTML(r Report) string {
 			"<th scope=\"col\">Priority</th><th scope=\"col\">Severity</th>" +
 			"<th scope=\"col\">Class</th><th scope=\"col\">First action</th></tr></thead>\n<tbody>\n")
 		for i, f := range r.Findings {
-			fmt.Fprintf(&b, "<tr><td>F%d</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
-				i+1, esc(canonicalSeverity(f.Pack.Finding.Severity)), esc(classOf(f)),
+			fmt.Fprintf(&b, "<tr><th scope=\"row\">F%d</th><td>%s</td><td>%s</td><td>%s</td></tr>\n",
+				i+1, esc(canonicalSeverity(f.Pack.Finding.Severity)), esc(classDisplay(classOf(f))),
 				esc(firstFixAction(f)))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n" +
@@ -206,10 +209,10 @@ func HTML(r Report) string {
 			"<th scope=\"col\">Candidate</th><th scope=\"col\">Cleanup verified</th>" +
 			"<th scope=\"col\">Detail</th></tr></thead>\n<tbody>\n")
 		for _, row := range r.Matrix {
-			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
+			fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
 				"<td>%t</td><td>%t</td><td>%t</td><td>%s</td></tr>\n",
 				esc(row.Name), esc(dash(row.Kind)), esc(row.Method), esc(row.Verdict),
-				esc(dash(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
+				esc(matrixClassDisplay(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
 				esc(row.Detail))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n")
@@ -303,23 +306,23 @@ func renderMLRankingHTML(s *MLRankingSummary) string {
 		"<table>\n<caption>ML ranking metrics (synthetic evaluation)</caption>\n<thead><tr>" +
 		"<th scope=\"col\">Metric</th><th scope=\"col\">Value</th></tr></thead>\n<tbody>\n")
 	for _, row := range s.mlMetricRows() {
-		fmt.Fprintf(&b, "<tr><td>%s</td><td class=\"num\">%s</td></tr>\n",
+		fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td class=\"num\">%s</td></tr>\n",
 			esc(row[0]), esc(row[1]))
 	}
 	b.WriteString("</tbody>\n</table>\n</div>\n")
 	if s.RankedTestsToFirst < s.UnrankedBaseline {
 		saving := (1 - s.RankedTestsToFirst/s.UnrankedBaseline) * 100
 		fmt.Fprintf(&b, "<p>In this synthetic evaluation, ranked order reached the first "+
-			"oracle-confirmed candidate after %.1f%% fewer tests than the unranked "+
+			"oracle-confirmed candidate after %s fewer tests than the unranked "+
 			"baseline. That is a test-ordering result on synthetic data, not evidence "+
-			"about this target.</p>\n", saving)
+			"about this target.</p>\n", formatPercent1(saving))
 	} else {
 		b.WriteString("<p>In this synthetic evaluation, ranked order did not beat the " +
 			"unranked baseline; no time saving is claimed.</p>\n")
 	}
-	if s.AUC < 0.5 {
-		b.WriteString("<p>Note: AUC below 0.5 is worse than chance on this evaluation; " +
-			"the ranking should not be relied on for ordering.</p>\n")
+	if s.AUC <= 0.5 {
+		b.WriteString("<p>Note: AUC at or below 0.5 is no better than chance on this " +
+			"evaluation; the ranking should not be relied on for ordering.</p>\n")
 	}
 	for _, line := range s.mlCalibrationLines() {
 		fmt.Fprintf(&b, "<p>%s</p>\n", esc(line))
@@ -334,11 +337,7 @@ func renderMLRankingHTML(s *MLRankingSummary) string {
 // mdUnescape reverses mdEscape/inline for the HTML
 // rendering of Markdown-authored retest steps.
 func mdUnescape(s string) string {
-	s = strings.NewReplacer(
-		"&lt;", "<", "&gt;", ">",
-		`\|`, "|", `\[`, "[", `\]`, "]", "\\`", "`",
-		`\*`, "*", `\~`, "~", `\_\_`, "__",
-	).Replace(s)
+	s = mdUnescapeReplacer.Replace(s)
 	return strings.ReplaceAll(s, "\\\\", "\\")
 }
 
@@ -381,6 +380,7 @@ table { border-collapse: collapse; margin: 1rem 0; min-width: 100%; }
 caption { text-align: start; font-weight: 600; padding: .4rem 0; }
 th, td { border: 1px solid var(--border); padding: .4rem .6rem; text-align: start; vertical-align: top; overflow-wrap: anywhere; }
 th { background: var(--surface); }
+th[scope="row"] { font-weight: 600; }
 td.num { text-align: right; }
 .warning, .warnings li {
   background: var(--warning-bg); border-left: 4px solid var(--warning-border);

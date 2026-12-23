@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
 )
@@ -76,10 +77,13 @@ type Result struct {
 }
 
 // ProfileScore aggregates results for one profile.
-// FalseEqual counts private-difference pairs judged equal
-// (the dangerous miss); FalseDifferent counts dynamic-only
-// pairs judged different (false-positive noise). Accuracy is
-// Passed/Total, 0 when Total is 0.
+// FalseEqual counts pairs labelled expect-different
+// (private-difference in a valid corpus) judged equal
+// (the dangerous miss); FalseDifferent counts pairs
+// labelled expect-equal (dynamic-only) judged different
+// (false-positive noise). The direction follows the
+// ExpectEqual label, never the descriptive Kind.
+// Accuracy is Passed/Total, 0 when Total is 0.
 type ProfileScore struct {
 	Profile        differ.Profile
 	Total          int
@@ -108,10 +112,13 @@ type Report struct {
 }
 
 // Corpus returns a copy of the built-in labelled pairs:
-// 60 pairs, 12 per profile (JSON, HTML, XML, form, text),
+// 86 pairs (JSON 20, HTML 24, XML 12, form 18, text 12),
 // half dynamic-only (expect equal) and half
 // private-difference (expect different) in each profile.
-// Callers may mutate the returned slice freely.
+// The 2026-12-23 residual pairs pin entity spellings,
+// text-node whitespace, experiment/hostname fields and the
+// form ';' separator, with still-different controls for
+// each. Callers may mutate the returned slice freely.
 func Corpus() []Pair {
 	out := make([]Pair, len(corpus))
 	copy(out, corpus)
@@ -208,9 +215,11 @@ func profileRank(profile differ.Profile) int {
 }
 
 // Validate checks the structural invariants Score relies on:
-// unique non-empty IDs, a known kind consistent with
-// ExpectEqual, non-empty bodies that actually differ as raw
-// strings (an identical pair calibrates nothing), and a
+// unique non-empty IDs (compared after trimming, so IDs
+// differing only by surrounding space collide), a known
+// kind consistent with ExpectEqual, non-blank bodies that
+// actually differ as raw strings (an identical or
+// whitespace-only pair calibrates nothing), and a
 // ContentType that routes to the pair's Profile. It does not
 // check the labels themselves — that is Score's job, so a
 // mislabelled pair fails loudly there instead of being
@@ -218,12 +227,13 @@ func profileRank(profile differ.Profile) int {
 func Validate(pairs []Pair) error {
 	seen := map[string]bool{}
 	for _, pair := range pairs {
+		id := strings.TrimSpace(pair.ID)
 		switch {
-		case pair.ID == "":
+		case id == "":
 			return fmt.Errorf("differcorpus: pair with empty ID")
-		case seen[pair.ID]:
+		case seen[id]:
 			return fmt.Errorf("differcorpus: duplicate pair ID %q", pair.ID)
-		case pair.A == "" || pair.B == "":
+		case strings.TrimSpace(pair.A) == "" || strings.TrimSpace(pair.B) == "":
 			return fmt.Errorf("differcorpus: pair %q has an empty body", pair.ID)
 		case pair.A == pair.B:
 			return fmt.Errorf("differcorpus: pair %q has identical bodies", pair.ID)
@@ -237,7 +247,7 @@ func Validate(pairs []Pair) error {
 			return fmt.Errorf("differcorpus: pair %q content type %q does not route to profile %q",
 				pair.ID, pair.ContentType, pair.Profile)
 		}
-		seen[pair.ID] = true
+		seen[id] = true
 	}
 	return nil
 }
@@ -245,19 +255,38 @@ func Validate(pairs []Pair) error {
 // Summary renders the report as a short deterministic
 // scorecard, one line per profile plus the total. Failure
 // directions are spelled out, never folded into accuracy.
+// Caller-supplied IDs, profiles and kinds are flattened
+// to one line first (wave8B): a newline or terminal
+// escape in any of them must not forge extra scorecard
+// lines or rewrite the line above.
 func (r Report) Summary() string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "differ corpus: %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
 		r.Passed, r.Total, r.Accuracy, r.FalseEqual, r.FalseDifferent)
 	for _, score := range r.ByProfile {
 		fmt.Fprintf(&out, "  %-4s %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
-			score.Profile, score.Passed, score.Total, score.Accuracy,
+			oneLine(string(score.Profile)), score.Passed, score.Total, score.Accuracy,
 			score.FalseEqual, score.FalseDifferent)
 	}
 	for _, failure := range r.Failures {
 		fmt.Fprintf(&out, "  FAIL %s (%s, %s): expected equal=%v, got equal=%v\n",
-			failure.PairID, failure.Profile, failure.Kind,
+			oneLine(failure.PairID), oneLine(string(failure.Profile)),
+			oneLine(failure.Kind),
 			failure.ExpectedEqual, failure.ActualEqual)
 	}
 	return out.String()
+}
+
+// oneLine replaces every control character (newline,
+// carriage return, tab, ESC, …) with a space, so a
+// caller-supplied string interpolated into Summary
+// stays on its own line and cannot inject terminal
+// escapes. Invalid UTF-8 becomes U+FFFD via Map.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
 }
