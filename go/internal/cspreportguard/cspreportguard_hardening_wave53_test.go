@@ -330,13 +330,17 @@ func TestWave53AggregationIdentityMethodTemplate(t *testing.T) {
 		len(entries[0].Shapes) != 2 {
 		t.Fatalf("hits per exchange: entries = %+v", entries)
 	}
-	// Decoded %0A in the path cannot inject a Detail line.
+	// Decoded %0A in the path cannot inject a Detail line:
+	// the control-bearing segment folds to {redacted}
+	// (models template contract, 2026-12-22) and the
+	// attacker text after it never reaches the output.
 	entries = Analyze([]models.Exchange{
 		mk("alice", "GET", "https://app.example.test/dash%0aFAKE/dashboard"),
 	})
 	if len(entries) != 1 || strings.Contains(entries[0].Template, "\n") ||
 		strings.Contains(entries[0].Detail(), "\n") ||
-		!strings.Contains(entries[0].Template, "%0A") {
+		strings.Contains(entries[0].Detail(), "FAKE") ||
+		entries[0].Template != "/{redacted}/dashboard" {
 		t.Fatalf("template injection: entries = %+v", entries)
 	}
 	// Token-shaped path segment and endpoint/group secrets

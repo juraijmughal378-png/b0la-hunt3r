@@ -9,7 +9,8 @@ import (
 )
 
 // BenchmarkCollectCrAPI profiles the unified roll-up over
-// the saved crAPI lab recordings (50 exchanges). The
+// the saved crAPI lab recordings (36 exchanges in the
+// current saved pair, 18 + 18; count varies by recording). The
 // recordings are gitignored and stay local, so the
 // benchmark skips on a fresh clone without them. Speed is
 // an official requirement (2026-12-05); profile with:

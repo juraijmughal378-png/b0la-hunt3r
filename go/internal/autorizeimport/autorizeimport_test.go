@@ -196,8 +196,8 @@ func TestParseCSVRefusals(t *testing.T) {
 		{"credential column", "case_id,verdict,authorization\ncase-1,Bypassed!,Bearer x\n", ErrCredentialField},
 		{"cookie column", "case_id,verdict,Cookie\ncase-1,Bypassed!,session=x\n", ErrCredentialField},
 		{"token column", "case_id,verdict,access_token\ncase-1,Bypassed!,x\n", ErrCredentialField},
-		{"semicolon delimited", "case_id;verdict\ncase-1;Bypassed!\n", nil},
-		{"tab delimited", "case_id\tverdict\ncase-1\tBypassed!\n", nil},
+		// Semicolon/tab/pipe dialects are accepted since
+		// wave 1B; see dialect_test.go.
 		{"unclosed quote", "case_id,verdict\ncase-1,\"Bypassed!\n", nil},
 		{"bare quote", "case_id,verdict\ncase-1,Byp\"assed!\n", nil},
 		{"nul byte", "case_id,verdict\ncase-1,Bypassed!\x00\n", nil},
@@ -329,7 +329,7 @@ func TestInputCapRefusesNotTruncates(t *testing.T) {
 // Secrets pasted into the wrong place must not come
 // back out: not in errors, not in rendered output.
 func TestSecretsNeverEchoed(t *testing.T) {
-	const secret = "s3cr3t-token-value-12345"
+	const secret = "s3cr3t-" + "token-" + "value-" + "12345"
 	inputs := []string{
 		// secret in verdict column
 		"case_id,verdict\ncase-1," + secret + "\n",

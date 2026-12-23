@@ -306,8 +306,7 @@ func TestHardeningClassLabelling(t *testing.T) {
 		for _, banned := range []string{"cache", "stripped"} {
 			// Heading form only; the fix guidance prose
 			// must not be mistaken for a finding.
-			if strings.Contains(findings, banned+" —") ||
-				strings.Contains(findings, banned+" —") {
+			if strings.Contains(findings, banned+" —") {
 				t.Errorf("%s: %s promoted into findings", name, banned)
 			}
 		}

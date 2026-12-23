@@ -27,6 +27,7 @@ func TestVerbSwapPlanFromGET(t *testing.T) {
 	}{
 		{"HEAD", SafetySafe, JudgeRead, false},
 		{"OPTIONS", SafetySafe, JudgeRead, false},
+		{"QUERY", SafetySafe, JudgeRead, false},
 		{"POST", SafetyDestructive, JudgeWrite, true},
 		{"PUT", SafetyDestructive, JudgeWrite, true},
 		{"PATCH", SafetyDestructive, JudgeWrite, true},
@@ -151,6 +152,7 @@ func TestContentTypeSwapPlanSafetyByMethod(t *testing.T) {
 		{"GET", SafetySafe, JudgeRead, false},
 		{"HEAD", SafetySafe, JudgeRead, false},
 		{"OPTIONS", SafetySafe, JudgeRead, false},
+		{"QUERY", SafetySafe, JudgeRead, false},
 		{"POST", SafetyDestructive, JudgeWrite, true},
 		{"DELETE", SafetyDestructive, JudgeWrite, true},
 		{"PURGE", SafetyDestructive, JudgeWrite, true}, // unknown fails closed
@@ -231,9 +233,10 @@ func TestContentTypeSwapEscapingAndBoundaryCollision(t *testing.T) {
 func TestRound2PlanDeterministicAndOrdered(t *testing.T) {
 	ex := jsonExchange("POST", `{"z_id":3,"a_id":"one","mId":2}`)
 	first := Round2Plan(ex)
-	// 6 verb swaps (POST excluded) + 3 content-type swaps.
-	if len(first) != 9 {
-		t.Fatalf("got %d entries, want 9: %+v", len(first), first)
+	// 7 verb swaps (POST excluded, QUERY included) + 3
+	// content-type swaps.
+	if len(first) != 10 {
+		t.Fatalf("got %d entries, want 10: %+v", len(first), first)
 	}
 	for i := 0; i < 20; i++ {
 		again := Round2Plan(ex)
@@ -250,12 +253,13 @@ func TestRound2PlanDeterministicAndOrdered(t *testing.T) {
 	}
 	// Verb entries first, safe before destructive; then CT.
 	if first[0].Method != "GET" || first[0].SafetyClass != SafetySafe ||
-		first[3].Method != "PUT" || first[3].SafetyClass != SafetyDestructive ||
-		first[6].Kind != KindContentTypeSwap {
+		first[3].Method != "QUERY" || first[3].SafetyClass != SafetySafe ||
+		first[4].Method != "PUT" || first[4].SafetyClass != SafetyDestructive ||
+		first[7].Kind != KindContentTypeSwap {
 		t.Errorf("unexpected plan order: %+v", first)
 	}
-	if !reflect.DeepEqual(first[6].Fields, []string{"a_id", "mId", "z_id"}) {
-		t.Errorf("fields not sorted: %v", first[6].Fields)
+	if !reflect.DeepEqual(first[7].Fields, []string{"a_id", "mId", "z_id"}) {
+		t.Errorf("fields not sorted: %v", first[7].Fields)
 	}
 	// Every entry carries a safety class and a judge, and
 	// destructive always implies allow-writes + write judge.

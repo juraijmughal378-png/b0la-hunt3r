@@ -119,6 +119,17 @@ func GenerateWorkflow(findings []Finding, opts WorkflowOptions) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	// Workflow-only fields get the same secret-shape
+	// refusal as descriptor fields, before the validators
+	// below quote them (wave3A 2026-12-22).
+	for _, field := range []struct{ name, value string }{
+		{"go version", opts.GoVersion},
+		{"package dir", opts.PackageDir},
+	} {
+		if kind := descriptorSecretKind(field.value); kind != "" {
+			return "", fmt.Errorf("negtest: %s contains a secret-shaped string (%s) [value withheld]", field.name, kind)
+		}
+	}
 
 	goVersion := strings.TrimSpace(opts.GoVersion)
 	if goVersion == "" {
@@ -158,6 +169,14 @@ func GenerateWorkflow(findings []Finding, opts WorkflowOptions) (string, error) 
 	for _, e := range reqs {
 		if !envNameRE.MatchString(e.Name) {
 			return "", fmt.Errorf("negtest: env var name %q is not a valid environment variable name", e.Name)
+		}
+		// Wave12A: re-check the execution-steering guard
+		// too, not just the syntax. These names become
+		// step env keys populated from secrets; a name
+		// like BASH_ENV or GOFLAGS must stop here even
+		// if Generate's check ever regresses.
+		if dangerousEnvName(e.Name) {
+			return "", fmt.Errorf("negtest: env var name %q is a reserved execution-affecting name; choose a suite-specific name", e.Name)
 		}
 	}
 

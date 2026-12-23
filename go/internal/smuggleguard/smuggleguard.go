@@ -105,24 +105,75 @@ func (e Entry) Detail() string {
 	// Rendered fields are inert even for a hand-built
 	// Entry: Analyze normalises its inputs, and Detail
 	// strips controls again so no field can inject a
-	// line (or terminal escape) into a report.
+	// line (or terminal escape) into a report. Lists are
+	// deduped and bounded (wave5A, sessionfix precedent)
+	// so a hand-built entry cannot bloat a report.
 	e.Method = displayMethod(normalizeMethod(e.Method))
 	e.Template = scrubTemplate(e.Template)
-	displayIDs := make([]string, 0, len(e.Identities))
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	displayIDs := []string{}
+	seenID := map[string]bool{}
 	for _, id := range e.Identities {
-		if isGeneratedRedactedLabel(id) {
-			displayIDs = append(displayIDs, id)
+		label := id
+		if !isGeneratedRedactedLabel(id) {
+			label = displayLabel(normalizeLabel(id))
+		}
+		if label == "" || seenID[label] {
 			continue
 		}
-		displayIDs = append(displayIDs,
-			displayLabel(normalizeLabel(id)))
+		seenID[label] = true
+		displayIDs = append(displayIDs, label)
+		if len(displayIDs) >= 32 {
+			break
+		}
 	}
 	ids := strings.Join(displayIDs, ", ")
-	displayHeaders := make([]string, 0, len(e.Headers))
+	displayHeaders := []string{}
+	seenHeader := map[string]bool{}
 	for _, h := range e.Headers {
-		displayHeaders = append(displayHeaders, scrubHeaderLabel(h))
+		label := scrubHeaderLabel(h)
+		if seenHeader[label] {
+			continue
+		}
+		seenHeader[label] = true
+		displayHeaders = append(displayHeaders, label)
+		if len(displayHeaders) >= 32 {
+			break
+		}
 	}
 	headers := strings.Join(displayHeaders, ", ")
+	statuses := []int{}
+	seenStatus := map[int]bool{}
+	for _, st := range e.Statuses {
+		if seenStatus[st] {
+			continue
+		}
+		seenStatus[st] = true
+		statuses = append(statuses, st)
+		if len(statuses) >= 32 {
+			break
+		}
+	}
+	e.Statuses = statuses
+	// A quiet obfuscated/duplicate entry whose statuses
+	// are all refusals (hand-built; Analyze drops refused
+	// obfuscated shapes) must not claim it was served.
+	refusedOnly := !e.Loud && len(e.Statuses) > 0
+	for _, st := range e.Statuses {
+		if st < 400 {
+			refusedOnly = false
+		}
+	}
+	if refusedOnly {
+		switch e.Verdict {
+		case VerdictTEObfuscatedName, VerdictCLObfuscatedName,
+			VerdictDuplicateFraming:
+			return fmt.Sprintf("%s %s carried an obfuscated or duplicate framing header (%s) and was refused — the good rejection; %d hit(s), identities %s, statuses %v",
+				e.Method, e.Template, headers, e.Hits, ids, e.Statuses)
+		}
+	}
 	switch e.Verdict {
 	case VerdictCLTEBothServed:
 		return fmt.Sprintf("%s %s was served with both Content-Length and Transfer-Encoding on the request — ambiguous framing a chained parser pair could split differently (CL.TE/TE.CL desync shape); %d hit(s), identities %s, statuses %v — signal only: one consistent parser is safe, desync needs a disagreeing chain; fix: reject requests carrying both headers at the edge",
@@ -168,7 +219,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// same path on two hosts is different framing
 		// evidence and must not merge hits/identities.
 		origin := canonicalOrigin(ex.URL)
-		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
+		key := strings.Join([]string{origin, method, template, verdict, fmt.Sprint(loud)}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -734,19 +785,39 @@ func isGeneratedRedactedLabel(id string) bool {
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
-// browser resolves it before Go parses it: tab/newline
-// characters are stripped, backslashes are path
-// separators for http(s), and a percent-encoded host is
-// decoded (wave15, captchaguard precedent). Without it
-// one origin/route in a browser spelling split into a
-// second entry templated "/".
+// browser resolves it before Go parses it: leading/
+// trailing C0-or-space padding trimmed, tab/newline
+// characters stripped, backslashes are path separators
+// in the head of a special-scheme or protocol-relative
+// URL (https:\\host\\submit, //host\\submit — wave5A),
+// and a percent-encoded host is decoded (wave15,
+// captchaguard precedent). Without it one origin/route
+// in a browser spelling split into a second entry
+// templated "/".
 func browserURLSpelling(raw string) string {
+	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	raw = wsStripReplacer.Replace(raw)
-	lower := strings.ToLower(raw)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		raw = strings.ReplaceAll(raw, `\`, "/")
+	if i := strings.Index(raw, ":"); i > 0 && isSchemeSpelling(raw[:i]) ||
+		strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "\\\\") {
+		head, tail := raw, ""
+		if j := strings.IndexAny(raw, "?#"); j >= 0 {
+			head, tail = raw[:j], raw[j:]
+		}
+		raw = strings.ReplaceAll(head, "\\", "/") + tail
 	}
 	return decodePercentHost(raw)
+}
+
+func isSchemeSpelling(s string) bool {
+	for i, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return s != ""
 }
 
 func decodePercentHost(raw string) string {
@@ -820,6 +891,13 @@ func canonicalOrigin(rawURL string) string {
 		} else {
 			host = ip.String()
 		}
+	} else if isLoopbackAton(host) {
+		// inet_aton loopback spellings (127.1,
+		// 2130706433, 0x7f000001, 0177.0.0.1) name the
+		// same authority as localhost (wave5A,
+		// sessionfix precedent). *.localhost stays a
+		// distinct origin.
+		host = "localhost"
 	}
 	port := parsed.Port()
 	if port != "" {
@@ -835,6 +913,43 @@ func canonicalOrigin(rawURL string) string {
 		host += ":" + port
 	}
 	return scheme + "://" + host
+}
+
+// isLoopbackAton reports whether a hostname is an
+// inet_aton spelling of a 127/8 address.
+func isLoopbackAton(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return false
+		}
+		values = append(values, v)
+	}
+	if len(values) == 1 {
+		return values[0]>>24 == 127 && values[0] <= 0xffffffff
+	}
+	return values[0] == 127
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	return v, err == nil
 }
 
 // stripControls removes control and format characters

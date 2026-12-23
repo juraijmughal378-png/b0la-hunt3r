@@ -16,8 +16,8 @@ edit below AA fails the suite).
   is `aria-labelledby` its `h2`; findings are `article`s.
 - Heading order never skips: one `h1`, then `h2` sections, `h3`
   per finding, `h4` subsections (test-enforced).
-- Every table has a `<caption>`; every `<th>` is `scope="col"`
-  (test-enforced); wide tables sit in a focusable
+- Every table has a `<caption>`; every `<th>` carries `scope="col"` or
+  `scope="row"` (test-enforced); wide tables sit in a focusable
   `role="region"` scroll wrapper with an `aria-label`.
 - Skip link to `#main` is the first focusable element.
 - No JavaScript, no animation (reduced-motion is moot), no external
@@ -89,12 +89,14 @@ Recorded here rather than silently claimed as passing.
   `Report.Lang` because labelling English chrome as another
   language would be wrong. A translated report needs translated
   chrome first, then `lang`/`dir` follow it.
-- **No row headers.** First cells (severity, class, metric,
-  priority `F<n>`, matrix check name) are `<td>`, not
-  `<th scope="row">`. Column association is correct; row
-  association would help screen-reader table navigation.
-  Left unchanged here because an existing reviewer test pins
-  `<td>critical</td>` output — change both together deliberately.
+- ~~**No row headers.**~~ Fixed 2026-12-22 (wave 1D):
+  first cells (severity, class, comparison leg, priority
+  `F<n>`, matrix check name, ML metric) are now
+  `<th scope="row">`; the reviewer test that pinned
+  `<td>critical</td>` and the structure test that counted
+  only `scope="col"` were updated in the same change, and
+  `exec_summary_20261222_test.go` locks the row headers
+  plus the plain-English class labels.
 - **Date is free text**, rendered verbatim (scrubbed/escaped);
   no `<time datetime>` because the operator-supplied format is
   not validated as ISO.

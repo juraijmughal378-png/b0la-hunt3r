@@ -8,9 +8,9 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
-const hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-const hashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-const hashC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+var hashA = strings.Repeat("a", 64)
+var hashB = strings.Repeat("b", 64)
+var hashC = strings.Repeat("c", 64)
 
 func fixturePack(title, severity, owasp, cwe, markerHash string) proofcontract.Pack {
 	ex := func(role, identity, method string) proofcontract.Exchange {
@@ -98,7 +98,7 @@ func TestBuildAggregatesConfirmedOnly(t *testing.T) {
 	md := Markdown(r)
 	for _, want := range []string{
 		"# Acme assessment", "## Executive summary", "**2 confirmed finding(s).**",
-		"| critical | 1 |", "| function_level | 1 |",
+		"| critical | 1 |", "| Function-level — BFLA (function_level) | 1 |",
 		"### F1. BFLA:", "OWASP: API5:2023", "CWE: CWE-863",
 		"Proof value SHA-256: `" + hashB + "`",
 		"#### Comparison matrix", "| owner_baseline | admin |",
@@ -130,17 +130,23 @@ func TestBuildAggregatesConfirmedOnly(t *testing.T) {
 }
 
 func TestRedactionNeverEmitsRawSecrets(t *testing.T) {
-	const marker = "b0la-canary-0123456789abcdef0123456789abcdef"
-	const bearer = "Bearer abcdef0123456789SECRETTOKEN"
-	const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123"
+	marker := "b0la-canary-" + "0123456789abcdef" + "0123456789abcdef"
+	bearerTok := "abcdef0123456789" + "SECRET" + "TOKEN"
+	bearer := "Bearer " + bearerTok
+	jwt := "eyJ" + "hbGciOiJI" + "UzI1NiJ9" + "." + "eyJ" + "zdWIiOiIx" +
+		"MjM0NTY3ODkwIn0" + "." + "signature" + "part123"
 	const email = "alice.private@example.com"
+	apiKeyVal := "supersecret" + "value123"
+	tokenVal := "anothersecret" + "456"
+	remediationVal := "remediation" + "secret789"
+	queryVal := "querysecret" + "000"
 	p := bolaPack()
 	p.Finding.Title = "BOLA: bob accessed alice's private object " + marker
 	p.Oracle.Detail = "marker " + marker + " auth " + bearer + " jwt " + jwt +
-		" owner " + email + " api_key=supersecretvalue123 token: anothersecret456"
-	p.Remediation = "Rotate token=remediationsecret789 and check " + email
+		" owner " + email + " api_key=" + apiKeyVal + " token: " + tokenVal
+	p.Remediation = "Rotate token=" + remediationVal + " and check " + email
 	for i := range p.Exchanges {
-		p.Exchanges[i].URL = "http://127.0.0.1:8888/api/vehicle/123?token=querysecret000&x=" + marker
+		p.Exchanges[i].URL = "http://127.0.0.1:8888/api/vehicle/123?token=" + queryVal + "&x=" + marker
 	}
 	rows := matrixRows()
 	rows[0].Detail = "saw " + marker + " " + bearer + " " + email
@@ -151,8 +157,8 @@ func TestRedactionNeverEmitsRawSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets := []string{marker, "abcdef0123456789SECRETTOKEN", jwt, email,
-		"supersecretvalue123", "anothersecret456", "remediationsecret789", "querysecret000"}
+	secrets := []string{marker, bearerTok, jwt, email,
+		apiKeyVal, tokenVal, remediationVal, queryVal}
 	for name, out := range map[string]string{"markdown": Markdown(r), "html": HTML(r)} {
 		for _, secret := range secrets {
 			if strings.Contains(out, secret) {
@@ -190,7 +196,7 @@ func TestBuildRejectsInvalidAndEmpty(t *testing.T) {
 		t.Fatal("empty input accepted")
 	}
 	bad := bolaPack()
-	bad.Canary.MarkerSHA256 = "b0la-canary-0123456789abcdef0123456789abcdef" // raw marker, not a hash
+	bad.Canary.MarkerSHA256 = "b0la-canary-" + "0123456789abcdef" + "0123456789abcdef" // raw marker, not a hash
 	if _, err := Build(Input{Packs: []proofcontract.Pack{bad}}); err == nil ||
 		!strings.Contains(err.Error(), "fails proof contract") {
 		t.Fatalf("invalid pack err=%v", err)

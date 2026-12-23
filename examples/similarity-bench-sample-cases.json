@@ -58,5 +58,5 @@
       "shape": "defended read: cross-identity request refused"
     }
   ],
-  "note": "Illustrative sample of the case shapes similarity-bench judges. The command takes NO input file (usage: b0la-hunt3r similarity-bench [--iterations N]); its 27-case corpus is built in (internal/verdictbench). This file is documentation of that shape, not an input to feed it. Bodies below are synthetic examples of each shape, not the corpus bodies. Expected verdicts are the rows the built-in corpus prints for these case ids."
+  "note": "Illustrative sample of the case shapes similarity-bench judges. The command takes NO input file (usage: b0la-hunt3r similarity-bench [--iterations N]); its 30-case corpus is built in (internal/verdictbench). This file is documentation of that shape, not an input to feed it. Bodies below are synthetic examples of each shape, not the corpus bodies. Expected verdicts are the rows the built-in corpus prints for these case ids."
 }

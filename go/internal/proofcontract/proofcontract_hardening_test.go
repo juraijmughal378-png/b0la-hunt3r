@@ -86,10 +86,10 @@ func TestHardeningWritesExcludedFalseWithWriteMethod(t *testing.T) {
 }
 
 func TestHardeningUnknownSchemaVersionRejected(t *testing.T) {
-	for _, version := range []int{-1, 0, 2, 999} {
+	for _, version := range []int{-1, 0, 3, 999} {
 		pack := validPack()
 		pack.SchemaVersion = version
-		problemsContain(t, pack, "schema_version must be 1")
+		problemsContain(t, pack, "schema_version must be 1 or 2")
 	}
 	// Current version remains accepted.
 	pack := validPack()

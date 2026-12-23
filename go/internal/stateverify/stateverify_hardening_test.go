@@ -310,8 +310,9 @@ func TestHardeningCleanupFailureRestoreDoesNotBringMarkerBack(t *testing.T) {
 		if strings.Contains(res.CleanupDetail, marker) {
 			t.Fatal("raw marker leaked into cleanup detail")
 		}
-		// pre + stability + post + final verification reads, write + restore puts.
-		if l.count(http.MethodGet) != 4 || l.count(http.MethodPut) != 2 || l.total() != 6 {
+		// pre + stability + post + two agreeing final
+		// verification reads, write + restore puts.
+		if l.count(http.MethodGet) != 5 || l.count(http.MethodPut) != 2 || l.total() != 7 {
 			t.Fatalf("unexpected traffic: counts %v", l.counts)
 		}
 	})

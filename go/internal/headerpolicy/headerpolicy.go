@@ -44,8 +44,9 @@
 //   - cors_null_origin_with_credentials: ACAO: null with
 //     credentials — sandboxed/file origins become trusted.
 //   - cors_credentialed_external_origin: ACAO exactly
-//     equals the recorded request Origin, that origin's
-//     host differs from the target host, and credentials
+//     equals the recorded request Origin, that origin
+//     differs from the target origin (scheme or host),
+//     and credentials
 //     are allowed. May be a legitimate trusted frontend —
 //     ranked non-loud in the roll-up; the operator
 //     confirms the origin is theirs.
@@ -67,11 +68,16 @@
 //     X-Content-Type-Options, or a value other than
 //     nosniff.
 //   - frame_protection_missing / _weak: no X-Frame-
-//     Options DENY/SAMEORIGIN. The CSP value is never
-//     recorded (nonces), so a present Content-Security-
-//     Policy suppresses both verdicts — frame-ancestors
-//     may be doing the job and cannot be verified from
-//     the recording; Coverage.FrameCSPOnly counts those.
+//     Options DENY/SAMEORIGIN and no CSP frame-ancestors.
+//     The CSP value is never recorded (nonces), but its
+//     directive shape is: when every recorded policy's
+//     shape is known and none sets frame-ancestors (which
+//     has no default-src fallback), the verdict fires.
+//     Duplicate policies intersect, so one policy setting
+//     frame-ancestors suppresses it, as does a policy
+//     whose shape was not recorded; Coverage.FrameCSPOnly
+//     counts those suppressed cases. A report-only policy
+//     enforces nothing and never suppresses.
 //   - referrer_policy_missing / _weak: no Referrer-
 //     Policy, or an effective policy of unsafe-url (or
 //     no recognised token at all).
@@ -176,9 +182,9 @@ func (e Entry) Detail() string {
 	case VerdictHSTSWeak:
 		return e.Method + " " + e.Endpoint + " sent Strict-Transport-Security with a max-age under one year (or unparseable) — raise max-age to at least 31536000"
 	case VerdictFrameMissing:
-		return e.Method + " " + e.Endpoint + " sent no X-Frame-Options and no Content-Security-Policy was recorded — the page may be framed for clickjacking; send X-Frame-Options: DENY/SAMEORIGIN or CSP frame-ancestors"
+		return e.Method + " " + e.Endpoint + " sent no X-Frame-Options and no CSP frame-ancestors was recorded — the page may be framed for clickjacking; send X-Frame-Options: DENY/SAMEORIGIN or CSP frame-ancestors"
 	case VerdictFrameWeak:
-		return e.Method + " " + e.Endpoint + " sent an X-Frame-Options value other than DENY/SAMEORIGIN and no Content-Security-Policy was recorded — use DENY/SAMEORIGIN or CSP frame-ancestors"
+		return e.Method + " " + e.Endpoint + " sent an X-Frame-Options value other than DENY/SAMEORIGIN and no CSP frame-ancestors was recorded — use DENY/SAMEORIGIN or CSP frame-ancestors"
 	case VerdictXCTOMissing:
 		return e.Method + " " + e.Endpoint + " sent no X-Content-Type-Options — browsers may MIME-sniff the body into a scriptable type; send X-Content-Type-Options: nosniff"
 	case VerdictXCTOInvalid:
@@ -246,8 +252,27 @@ var (
 	numericRe  = regexp.MustCompile(`^\d+$`)
 )
 
+// cleanRecordedURL applies the WHATWG cleanups a browser
+// applies before navigating: leading/trailing C0-or-space
+// trimmed, tab/CR/LF removed anywhere. A padded recorded
+// URL is the same endpoint, not an unparseable one
+// (2026-12-23 review; cookieprefix/corspreflight already
+// cleaned, this package dropped the HSTS verdict and
+// templated the endpoint as "/").
+func cleanRecordedURL(rawURL string) string {
+	rawURL = strings.TrimFunc(rawURL, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f
+	})
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, rawURL)
+}
+
 func templateOf(rawURL string) string {
-	u, err := url.Parse(rawURL)
+	u, err := url.Parse(cleanRecordedURL(rawURL))
 	if err != nil {
 		// Never echo the raw URL: it may carry userinfo
 		// or a query secret (wave-8 review).
@@ -271,6 +296,12 @@ func templateOf(rawURL string) string {
 		}
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			segments = append(segments, "{id}")
+		} else if containsSecretShape(seg) || looksLikeEmail(seg) {
+			// A credential-pair segment (sessionKey=…)
+			// or an email segment must not print in the
+			// entry endpoint itself, not only in Detail
+			// (2026-12-23 review).
+			segments = append(segments, "{redacted}")
 		} else {
 			segments = append(segments, escapeSegment(models.FoldPathSegment(seg)))
 		}
@@ -386,7 +417,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Cache-Control is a list header: duplicate
 			// records combine before judging.
 			d := cacheDirectives(strings.Join(ccs, ", "))
-			_, noStore := d["no-store"]
+			// no-store takes no argument: a qualified
+			// spelling (no-store="x", no-store=1) is not
+			// the directive a shared cache must honour,
+			// so only the unqualified form suppresses the
+			// verdict, like private/no-cache below
+			// (2026-12-23 review). Permissive directives
+			// (public, s-maxage) still count in any
+			// spelling: some cache will honour them.
+			noStoreVal, hasNoStore := d["no-store"]
+			noStore := hasNoStore && noStoreVal == ""
 			// Field-qualified private/no-cache
 			// (private="Set-Cookie") restricts only
 			// those fields; the rest stays
@@ -412,10 +452,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 
 		// Credentialed CORS: judged only when both ACAO
-		// and ACAC values were recorded.
+		// and ACAC values were recorded, exactly once
+		// each. Duplicate records combine into one field
+		// value a browser's CORS check rejects outright
+		// ("https://a, https://b" is no origin, "true,
+		// false" is not true), so judging the first
+		// record alone claimed an allowance that never
+		// took effect — and flipped with record order
+		// (2026-12-23 review).
 		acao, hasACAO := models.HeaderValue(ex.ResponseHeaders, "access-control-allow-origin")
 		acac, hasACAC := models.HeaderValue(ex.ResponseHeaders, "access-control-allow-credentials")
-		if hasACAO && hasACAC && strings.EqualFold(strings.TrimSpace(acac), "true") {
+		if hasACAO && hasACAC &&
+			presentCount(ex.ResponseHeaders, "access-control-allow-origin") == 1 &&
+			presentCount(ex.ResponseHeaders, "access-control-allow-credentials") == 1 &&
+			strings.EqualFold(strings.TrimSpace(acac), "true") {
 			acao = strings.TrimSpace(acao)
 			switch {
 			case acao == "*":
@@ -480,15 +530,31 @@ func sameOrigin(a, b string) bool {
 }
 
 func externalOrigin(origin, rawURL string) bool {
-	o, err1 := parseURLLoose(origin)
-	u, err2 := parseURLLoose(rawURL)
+	o, err1 := parseURLLoose(strings.TrimSpace(origin))
+	u, err2 := parseURLLoose(cleanRecordedURL(rawURL))
 	if err1 != nil || err2 != nil || o.Host == "" || u.Host == "" {
 		return false
 	}
 	// Host spellings of one authority (default port,
 	// trailing dot, percent-encoded, loopback forms)
-	// are not external (wave 43).
-	return canonicalAuthority(o) != canonicalAuthority(u)
+	// are not external (wave 43). The scheme is part of
+	// the origin, though: a credentialed http origin
+	// trusted by the https service on the same host is
+	// still a cross-origin trust — and a downgrade —
+	// the host-only comparison hid (2026-12-23 review).
+	// ws/wss name the http/https origin of the page.
+	return canonicalScheme(o.Scheme) != canonicalScheme(u.Scheme) ||
+		canonicalAuthority(o) != canonicalAuthority(u)
+}
+
+func canonicalScheme(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "ws":
+		return "http"
+	case "wss":
+		return "https"
+	}
+	return strings.ToLower(scheme)
 }
 
 // canonicalAuthority renders scheme-default-port-folded
@@ -509,6 +575,19 @@ func canonicalAuthority(u *url.URL) string {
 		return host
 	}
 	return host + ":" + port
+}
+
+// presentCount counts present records for one header
+// name, valued or not: a second record whose value was
+// dropped at capture is still a duplicate on the wire.
+func presentCount(headers []models.HeaderRecord, name string) int {
+	n := 0
+	for _, h := range headers {
+		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), name) {
+			n++
+		}
+	}
+	return n
 }
 
 // cookieFlagsOf returns every recorded Set-Cookie flag set.
@@ -533,13 +612,41 @@ func frameStrong(ex models.Exchange) bool {
 	return v == "DENY" || v == "SAMEORIGIN"
 }
 
+// cspFrameState judges what the recorded CSP shapes say
+// about framing. The policy value is never stored, but
+// its directive shape is (models.CSPShape), and
+// frame-ancestors has no default-src fallback: when
+// every present policy's shape is known and none sets
+// frame-ancestors, framing is unprotected by CSP —
+// presence alone used to suppress the verdict anyway
+// (2026-12-23 review). Duplicate policies intersect, so
+// any one policy setting frame-ancestors restricts
+// framing (its source list is unknown, so that stays
+// unjudgeable), and a policy with no recorded shape
+// might set it. Report-only policies enforce nothing
+// and are ignored here.
+func cspFrameState(ex models.Exchange) (present, unjudgeable bool) {
+	for _, h := range ex.ResponseHeaders {
+		if !h.Present ||
+			!strings.EqualFold(strings.TrimSpace(h.Name), "content-security-policy") {
+			continue
+		}
+		present = true
+		if h.CSP == nil || h.CSP.FrameAncestorsSet {
+			unjudgeable = true
+		}
+	}
+	return present, unjudgeable
+}
+
 // frameCSPOnly reports the honest-unjudgeable frame shape:
-// a CSP was recorded (presence only — its value, and thus
-// frame-ancestors, is never stored) and X-Frame-Options is
-// not strong, so framing protection may or may not exist.
+// a CSP was recorded, X-Frame-Options is not strong, and
+// the CSP shapes cannot settle framing (a policy may set
+// frame-ancestors, or one does with an unknown source
+// list), so framing protection may or may not exist.
 func frameCSPOnly(ex models.Exchange) bool {
-	return models.HasHeader(ex.ResponseHeaders, "content-security-policy") &&
-		!frameStrong(ex)
+	present, unjudgeable := cspFrameState(ex)
+	return present && unjudgeable && !frameStrong(ex)
 }
 
 const hstsMinMaxAge = 31536000 // one year
@@ -551,8 +658,13 @@ func hstsWeak(value string) bool {
 			// Compare as digit strings: an overflowing
 			// or zero-padded max-age at/above one year
 			// is strong, not unparseable (wave 43).
-			digits := strings.TrimLeft(
-				strings.Trim(strings.TrimSpace(val), `"`), "0")
+			// delta-seconds is unquoted: a quoted
+			// max-age="31536000" is not a valid STS
+			// directive and browsers ignore it, so the
+			// quote stays and fails the digit check
+			// below instead of earning a strong verdict
+			// (2026-12-23 review).
+			digits := strings.TrimLeft(strings.TrimSpace(val), "0")
 			if digits == "" {
 				return true // zero
 			}
@@ -608,7 +720,7 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		}
 	}
 
-	if u, err := url.Parse(ex.URL); err == nil &&
+	if u, err := url.Parse(cleanRecordedURL(ex.URL)); err == nil &&
 		strings.EqualFold(u.Scheme, "https") {
 		if !models.HasHeader(resp, "strict-transport-security") {
 			add(VerdictHSTSMissing)
@@ -622,9 +734,10 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		!strings.EqualFold(strings.TrimSpace(strings.Join(vs, ", ")), "nosniff") {
 		add(VerdictXCTOInvalid)
 	}
-	// Frame: a recorded CSP suppresses the verdict (its
-	// frame-ancestors cannot be verified); see Coverage.
-	if !models.HasHeader(resp, "content-security-policy") {
+	// Frame: a recorded CSP suppresses the verdict only
+	// when its shapes cannot settle frame-ancestors;
+	// see cspFrameState and Coverage.
+	if _, cspUnjudgeable := cspFrameState(ex); !cspUnjudgeable {
 		if !models.HasHeader(resp, "x-frame-options") {
 			add(VerdictFrameMissing)
 		} else if _, ok := models.HeaderValue(resp, "x-frame-options"); ok && !frameStrong(ex) {
@@ -774,6 +887,9 @@ func containsSecretShape(s string) bool {
 			return true
 		}
 	}
+	if isCredentialPair(s) {
+		return true
+	}
 	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
 		return strings.ContainsRune(" /:\\|,;", r)
 	}) {
@@ -784,9 +900,56 @@ func containsSecretShape(s string) bool {
 	return false
 }
 
+// isCredentialPair reports a name=value / name:value
+// pair whose name names a credential (token=…,
+// sessionKey=…, client_secret:…). The camelCase key
+// compounds printed verbatim before: no separator split
+// them and the value was too short to look token-shaped
+// (2026-12-23 review).
+func isCredentialPair(s string) bool {
+	i := strings.IndexAny(s, "=:")
+	if i <= 0 {
+		return false
+	}
+	name := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, strings.ToLower(s[:i]))
+	switch name {
+	case "key", "token", "secret", "password", "passwd", "pwd",
+		"auth", "session", "sessionid", "sid", "apikey",
+		"credential", "credentials", "privatekey", "bearer",
+		"cookie", "otp", "pin", "user", "username", "root":
+		return true
+	}
+	for _, suffix := range []string{"token", "secret", "password",
+		"passwd", "credential", "credentials", "apikey",
+		"privatekey", "sessionid"} {
+		if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
+			return true
+		}
+	}
+	// *key compounds (sessionKey, encryptionKey,
+	// signingKey…), minus the ordinary words that merely
+	// end in the letters.
+	if strings.HasSuffix(name, "key") && len(name) > 3 {
+		switch name {
+		case "monkey", "turkey", "hockey", "donkey", "whiskey":
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 func looksLikeEmail(s string) bool {
+	// No dot required after the @: alice@intranet is
+	// still an address-shaped label/segment, and
+	// cookieprefix already redacted any @ form.
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".") &&
+	return at > 0 && at < len(s)-1 &&
 		!strings.ContainsAny(s, " /")
 }
 
@@ -858,7 +1021,8 @@ func displayEndpoint(endpoint string) string {
 		seg = stripFormat(seg)
 		switch {
 		case seg == "{id}" || seg == "{redacted}":
-		case len([]rune(seg)) > 128 || containsSecretShape(seg):
+		case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
+			looksLikeEmail(seg):
 			seg = "{redacted}"
 		default:
 			seg = escapeSegment(models.FoldPathSegment(seg))

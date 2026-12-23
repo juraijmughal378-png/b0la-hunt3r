@@ -1,6 +1,6 @@
 # CLI catalogue
 
-Generated from the binary usage output; last updated 2026-12-22 (196 commands). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+The usage block below is byte-identical to the binary usage output (198 lines: `<target-url>` plus 197 named subcommands), pinned line-for-line against the dispatch table, the package header comment and `docs/architecture.md` command groups by `TestUsageListsEveryCommand`; last updated 2026-12-23 (`round2-plan`, CLI 197). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -8,7 +8,7 @@ Usage:
   b0la-hunt3r validate-config <file>        check an identities file
   b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>
   b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]
-  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts
+  b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]   map + matrix + verdicts
   b0la-hunt3r coverage --spec <spec.json> <export.json> [...]
   b0la-hunt3r exposure --spec <spec.json> <export.json> [...]
   b0la-hunt3r jwt-claims <identities.yaml>
@@ -53,7 +53,7 @@ Usage:
   b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]
   b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]
   b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]
-  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>
+  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--out-export <export.json>] [--force]
   b0la-hunt3r lab-recipes [--lab <name>]
   b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>
   b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]
@@ -61,9 +61,9 @@ Usage:
   b0la-hunt3r plan-lint <plan.json> [...]
   b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
   b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]
-  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--marker-file <path>] --plan <plan.json> [--json-out <file>]
-  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <json>] --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>]
-  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>] [--allow-writes] [--out-dir <dir>]
+  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
+  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)
+  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]
   b0la-hunt3r proof-contract <pack.json>
   b0la-hunt3r calibrate <truth.json> <signals.json>
   b0la-hunt3r api-cost <export.json> [...]
@@ -192,15 +192,16 @@ Usage:
   b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
   b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]
   b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]
-  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> [--json]
+  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]
   b0la-hunt3r delete-live [--mode <mode>|--all] [--json] | --list-modes [--json]
-  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>
+  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> --emit-truth
   b0la-hunt3r taxonomy [--json] <findings.json>
   b0la-hunt3r negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>
   b0la-hunt3r report-lint [--json|--sarif] <report.json>
   b0la-hunt3r soft200-judge [--json] <responses.json>
   b0la-hunt3r verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>
   b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>
+  b0la-hunt3r round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```

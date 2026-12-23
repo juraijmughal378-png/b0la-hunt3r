@@ -40,7 +40,9 @@
 //     does set a session-like cookie (the clearing
 //     shape) is inventoried quiet.
 //
-// Verdicts, per (method, template, verdict):
+// Verdicts, per (host, method, template, verdict) — the
+// host scopes grouping (never rendered) so the same route
+// on two hosts is two pieces of evidence (wave5A):
 //   - sessionfix_no_rotation (loud): login success served
 //     with headers captured, no session-like Set-Cookie on
 //     the login response, and a pre-auth session-like
@@ -222,8 +224,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// logout judgement reuse them instead of re-parsing
 	// the URL per check (scale: 10k-exchange roll-ups).
 	templates := make([]string, len(exchanges))
+	hosts := make([]string, len(exchanges))
 	for i, ex := range exchanges {
 		templates[i] = templateOf(ex.URL)
+		hosts[i] = hostOf(ex.URL)
 	}
 	// Hosts where a session-like cookie was set by an
 	// EARLIER exchange (recordings are in order): outside
@@ -237,18 +241,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, shapes []string) {
+	add := func(ex models.Exchange, origin, template, verdict string, loud bool, shapes []string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict, fmt.Sprint(loud)}, "\x00")
+		key := strings.Join([]string{origin, method, template, verdict, fmt.Sprint(loud)}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -271,66 +277,81 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Session ID in URL is judged from the URL alone;
 		// header capture is irrelevant.
 		if params := sessionIDParams(ex.URL); len(params) > 0 && served {
-			add(ex, template, VerdictIDInURL, true, params)
+			add(ex, hosts[i], template, VerdictIDInURL, true, params)
 		}
 		if ex.Status == 0 && (isLoginShaped(ex, template) || isLogout(ex, template)) {
 			// No recorded status: served-ness is unknown,
 			// counted unjudgeable, never silently dropped.
-			add(ex, template, VerdictUnjudgeable, false, []string{"status-not-recorded"})
+			add(ex, hosts[i], template, VerdictUnjudgeable, false, []string{"status-not-recorded"})
 		} else if isLoginSuccess(ex, template) {
 			switch {
 			case ex.ResponseHeaders == nil:
-				add(ex, template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
+				add(ex, hosts[i], template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
 			case setsSessionCookie(ex):
-				add(ex, template, VerdictRotation, false, []string{"session-cookie-set"})
-			case hostOf(ex.URL) != "" && preAuthHosts[hostOf(ex.URL)]:
-				add(ex, template, VerdictNoRotation, true, []string{"pre-auth-cookie", "no-session-cookie-on-login"})
+				add(ex, hosts[i], template, VerdictRotation, false, []string{"session-cookie-set"})
+			case hosts[i] != "" && preAuthHosts[hosts[i]]:
+				add(ex, hosts[i], template, VerdictNoRotation, true, []string{"pre-auth-cookie", "no-session-cookie-on-login"})
 			default:
-				add(ex, template, VerdictTokenLogin, false, []string{"no-session-cookie-anywhere"})
+				add(ex, hosts[i], template, VerdictTokenLogin, false, []string{"no-session-cookie-anywhere"})
 			}
 		} else if isLogout(ex, template) && served {
 			switch {
 			case ex.ResponseHeaders == nil:
-				add(ex, template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
+				add(ex, hosts[i], template, VerdictUnjudgeable, false, []string{"headers-not-captured"})
 			case setsSessionCookie(ex):
-				add(ex, template, VerdictLogoutClear, false, []string{"session-cookie-on-logout"})
+				add(ex, hosts[i], template, VerdictLogoutClear, false, []string{"session-cookie-on-logout"})
 			default:
-				if hostOf(ex.URL) != "" && sessionHosts[hostOf(ex.URL)] {
-					add(ex, template, VerdictLogoutNoClr, true, []string{"no-session-cookie-on-logout", "session-cookie-host"})
+				if hosts[i] != "" && sessionHosts[hosts[i]] {
+					add(ex, hosts[i], template, VerdictLogoutNoClr, true, []string{"no-session-cookie-on-logout", "session-cookie-host"})
 				} else {
-					add(ex, template, VerdictLogoutNoClr, false, []string{"no-session-cookie-on-logout", "no-session-cookie-host"})
+					add(ex, hosts[i], template, VerdictLogoutNoClr, false, []string{"no-session-cookie-on-logout", "no-session-cookie-host"})
 				}
 			}
 		}
 		if setsSessionCookie(ex) {
-			if host := hostOf(ex.URL); host != "" {
+			if host := hosts[i]; host != "" {
 				sessionHosts[host] = true
-				if !isLoginSuccess(ex, template) {
+				// A logout's session cookie is the clearing
+				// shape, not a plantable pre-auth session
+				// supply for the next login (2026-12-23).
+				if !isLoginSuccess(ex, template) && !isLogout(ex, template) {
 					preAuthHosts[host] = true
 				}
 			}
 		}
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -509,9 +530,10 @@ func sessionIDParams(rawURL string) []string {
 		if decoded, err := url.QueryUnescape(name); err == nil {
 			name = decoded
 		}
-		name = paramBaseName(name)
-		if value != "" && isSessionIDName(name) {
-			found[strings.ToLower(foldLookalikes(name))] = true
+		if value != "" {
+			if carrier, ok := sessionParamName(name); ok {
+				found[carrier] = true
+			}
 		}
 	}
 	for _, seg := range strings.Split(parsed.Path, "/") {
@@ -520,9 +542,10 @@ func sessionIDParams(rawURL string) []string {
 			if decoded, err := url.PathUnescape(name); err == nil {
 				name = decoded
 			}
-			name = paramBaseName(name)
-			if value != "" && isSessionIDName(name) {
-				found[";"+strings.ToLower(foldLookalikes(name))] = true
+			if value != "" {
+				if carrier, ok := sessionParamName(name); ok {
+					found[";"+carrier] = true
+				}
 			}
 		}
 	}
@@ -608,10 +631,26 @@ func templateOf(rawURL string) string {
 			seg = decoded
 		}
 		seg = foldLookalikes(seg)
-		if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, escapeSegment(scrubSegment(seg)))
+		// Backslash is a separator in browser-resolved
+		// spellings and dot segments resolve lexically,
+		// so /api\login and /x/../login template and
+		// judge as the login route they are (2026-12-23,
+		// sibling decodedSegments convention).
+		for _, part := range strings.Split(seg, "\\") {
+			switch part {
+			case "", ".":
+				continue
+			case "..":
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+			default:
+				if isIDShaped(part) {
+					segments = append(segments, "{id}")
+				} else {
+					segments = append(segments, escapeSegment(scrubSegment(part)))
+				}
+			}
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -754,17 +793,27 @@ func canonicalHostname(host string) string {
 	return host
 }
 
-// parseURLLoose parses a URL, retrying with a
-// percent-decoded authority so a browser-resolved
-// percent-encoded host still parses (wave 43).
+// wsStripReplacer strips tab/newline; hoisted so the
+// replacer trie is built once, not per URL.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\r", "", "\n", "")
+
+// parseURLLoose parses a URL the way a browser resolves
+// it first: leading/trailing C0-or-space padding trimmed,
+// tab/newline stripped anywhere, and backslashes read as
+// separators in the scheme/authority/path head of a
+// special-scheme or protocol-relative URL
+// (https:\\host\\login, //host\\login — wave5A), then
+// retrying with a percent-decoded authority so a
+// browser-resolved percent-encoded host still parses
+// (wave 43).
 func parseURLLoose(rawURL string) (*url.URL, error) {
-	// Browsers resolve backslashes as separators in the
-	// scheme/authority/path part of special URLs, so
-	// https://host\login is https://host/login (wave5-K).
-	if strings.Contains(rawURL, "://") {
+	rawURL = strings.Trim(rawURL, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	rawURL = wsStripReplacer.Replace(rawURL)
+	if i := strings.Index(rawURL, ":"); i > 0 && isSchemeSpelling(rawURL[:i]) ||
+		strings.HasPrefix(rawURL, "//") || strings.HasPrefix(rawURL, "\\\\") {
 		head, tail := rawURL, ""
-		if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
-			head, tail = rawURL[:i], rawURL[i:]
+		if j := strings.IndexAny(rawURL, "?#"); j >= 0 {
+			head, tail = rawURL[:j], rawURL[j:]
 		}
 		rawURL = strings.ReplaceAll(head, "\\", "/") + tail
 	}
@@ -787,6 +836,18 @@ func parseURLLoose(rawURL string) (*url.URL, error) {
 		return nil, err
 	}
 	return url.Parse(rawURL[:i+3] + decoded + tail)
+}
+
+func isSchemeSpelling(s string) bool {
+	for i, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return s != ""
 }
 
 // escapeSegment percent-escapes a rendered segment
@@ -865,8 +926,9 @@ var homoglyphs = map[rune]rune{
 func containsSecretShape(s string) bool {
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
-		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
+		"sk-live-", "sk_live_", "sk-proj-", "ghp_", "gho_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
+		"dop_v1_", "npm_", "pypi-", "shpat_",
 		"akia", "asia", "aiza", "-----begin",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -884,25 +946,25 @@ func containsSecretShape(s string) bool {
 	return false
 }
 
-// paramBaseName unwraps bracket carriers: sid[] and
-// sid[0] judge as sid, data[sid] as the bracketed name.
-func paramBaseName(name string) string {
-	for {
-		open := strings.Index(name, "[")
-		if open < 0 || !strings.HasSuffix(name, "]") {
-			return name
-		}
-		inner := name[open+1 : len(name)-1]
-		if inner == "" {
-			name = name[:open]
-			continue
-		}
-		if _, err := strconv.Atoi(inner); err == nil {
-			name = name[:open]
-			continue
-		}
-		name = inner
+// sessionParamName resolves a sent parameter name to the
+// session-ID carrier it delivers, including bracket and
+// dotted binding paths a binder unwraps: sid[], sid[0],
+// sid[foo], data[sid][x], data.sid and sid.value all carry
+// sid (wave5A). Whole-name framework spellings
+// (connect.sid, ASP.NET_SessionId) match first, so their
+// recorded shape is unchanged.
+func sessionParamName(name string) (string, bool) {
+	if isSessionIDName(name) {
+		return strings.ToLower(foldLookalikes(name)), true
 	}
+	for _, part := range strings.FieldsFunc(name, func(r rune) bool {
+		return r == '.' || r == '[' || r == ']'
+	}) {
+		if isSessionIDName(part) {
+			return strings.ToLower(foldLookalikes(part)), true
+		}
+	}
+	return "", false
 }
 
 // scrubSegment folds one template segment for display:
@@ -926,11 +988,20 @@ func scrubSegment(seg string) string {
 }
 
 func isCredentialName(name string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+	// Every session-ID carrier name is a credential name
+	// in pair form too: jsessionid=…, PHPSESSID=… and
+	// laravel_session=… carry the session value itself
+	// (2026-12-23).
+	if isSessionIDName(name) {
+		return true
+	}
+	norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "").
 		Replace(strings.ToLower(foldLookalikes(name)))
 	switch norm {
 	case "password", "passwd", "pwd", "token", "secret",
-		"apikey", "auth", "session", "sessionid", "sid",
+		"apikey", "auth", "authtoken", "accesstoken",
+		"refreshtoken", "bearer", "jwt", "otp", "passcode",
+		"privatekey", "clientsecret",
 		"credential", "credentials", "authorization":
 		return true
 	}
@@ -940,6 +1011,11 @@ func isCredentialName(name string) bool {
 // scrubTemplate applies segment hygiene to a whole
 // template (hand-built entries included).
 func scrubTemplate(template string) string {
+	// A template is a path: a hand-built query/fragment
+	// suffix carries values and never prints (wave5A).
+	if i := strings.IndexAny(template, "?#"); i >= 0 {
+		template = template[:i]
+	}
 	parts := strings.Split(foldLookalikes(template), "/")
 	for i, part := range parts {
 		if part == "" || part == "{id}" || part == "{redacted}" {

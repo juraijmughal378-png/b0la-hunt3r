@@ -214,9 +214,18 @@ type Entry struct {
 // value-free: the parameter name and the host category
 // only, never the parameter value, its host or its URL.
 func (e Entry) Detail() string {
-	where := fmt.Sprintf("%s %s parameter %q", e.Method, e.Endpoint, e.Param)
+	// Hand-built entries are scrubbed the same way
+	// Analyze scrubs recorded ones (2026-12-23): a
+	// secret-shaped method, endpoint segment/host,
+	// parameter or identity never prints verbatim.
+	endpoint, _ := endpointAndQuery(e.Endpoint)
+	if endpoint == "" {
+		endpoint = "{redacted}"
+	}
+	where := fmt.Sprintf("%s %s parameter %q",
+		displayMethod(e.Method), endpoint, canonicalParam(e.Param))
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(displayIdentities(e.Identities), ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictMetadataEndpointReferenced:
 		return fmt.Sprintf("%s referenced a cloud metadata endpoint category destination (%s; value not recorded) — signal only: confirm live whether the server fetches it; fix if confirmed: block metadata and link-local egress and allowlist fetch destinations", where, seen)
@@ -401,7 +410,9 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 			continue
 		}
 		seg = strings.ToLower(seg)
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+		if containsSecretPrefix(seg) {
+			segments = append(segments, "{redacted}")
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
 			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
@@ -534,6 +545,12 @@ func bodyParams(body string) []paramValue {
 // a destination-shaped name also qualifies on a
 // protocol-relative URL or a bare host.
 func classifyParam(name, value string) (hostCategory, bool) {
+	// A file: URL names the server's own filesystem,
+	// the local-file arm of SSRF; it carries no host
+	// for extractHost to judge (2026-12-23).
+	if hasFileScheme(value) {
+		return categoryInternal, true
+	}
 	destination := isDestinationParam(name)
 	host, ok := extractHost(value, destination, isStrongHostParam(name))
 	if !ok {
@@ -551,6 +568,10 @@ func classifyParam(name, value string) (hostCategory, bool) {
 func extractHost(value string, destination, strongHost bool) (string, bool) {
 	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "",
 		"\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(value)
+	// Fullwidth spellings (１６９.254…) are mapped to
+	// ASCII by IDNA/UTS46 processing in fetchers
+	// (2026-12-23).
+	trimmed = foldFullwidth(trimmed)
 	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
 	trimmed = strings.TrimSpace(strings.Trim(strings.TrimPrefix(trimmed, "\ufeff"), `"'`))
 	if trimmed == "" {
@@ -584,7 +605,11 @@ func extractHost(value string, destination, strongHost bool) (string, bool) {
 		if err != nil || decoded == trimmed {
 			break
 		}
-		trimmed = strings.TrimSpace(decoded)
+		// A percent-encoded tab/newline in the host
+		// (169.254.169.254%09) is stripped by URL
+		// parsers once decoded, like a literal one.
+		trimmed = strings.TrimSpace(strings.NewReplacer(
+			"\t", "", "\n", "", "\r", "").Replace(foldFullwidth(decoded)))
 		if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
 			return host, true
 		}
@@ -926,7 +951,88 @@ func normaliseHost(scheme, host string) string {
 			host = host[:i]
 		}
 	}
-	return strings.TrimSuffix(host, ".")
+	host = strings.TrimSuffix(host, ".")
+	// A credential-prefixed label riding in a subdomain
+	// never prints verbatim (2026-12-23).
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if containsSecretPrefix(label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (upload sibling rule).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+func containsSecretPrefix(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasFileScheme reports a file: URL spelling, allowing
+// the tab/newline stripping and one decoding round a
+// fetcher applies before dereferencing.
+func hasFileScheme(value string) bool {
+	v := strings.TrimSpace(strings.NewReplacer(
+		"\t", "", "\n", "", "\r", "").Replace(value))
+	v = strings.Trim(v, `"'`)
+	for i := 0; i < 2; i++ {
+		if len(v) >= 5 && strings.EqualFold(v[:5], "file:") {
+			return true
+		}
+		decoded, err := url.QueryUnescape(v)
+		if err != nil || decoded == v {
+			return false
+		}
+		v = strings.TrimSpace(decoded)
+	}
+	return false
+}
+
+func foldFullwidth(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		if r == '\u3000' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func displayMethod(method string) string {
+	method = normaliseMethod(method)
+	if len(method) > 16 || containsSecretPrefix(method) {
+		return "{redacted}"
+	}
+	return method
+}
+
+func displayIdentities(identities []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, identity := range identities {
+		cleaned := cleanIdentity(identity)
+		if cleaned == "" || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, cleaned)
+	}
+	return out
 }
 
 func stripControl(s string) string {
@@ -956,7 +1062,17 @@ func cleanIdentity(label string) string {
 		return r
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return strings.Trim(fields[0], ",;")
+		name := strings.Trim(fields[0], ",;")
+		// An email address or credential-shaped label
+		// is a value, not a name (2026-12-23).
+		if containsSecretPrefix(name) || len(name) > 64 ||
+			(func() bool {
+				i := strings.Index(name, "@")
+				return i > 0 && strings.Contains(name[i:], ".")
+			})() {
+			return "{redacted}"
+		}
+		return name
 	}
 	return ""
 }
@@ -985,7 +1101,8 @@ func canonicalParam(name string) string {
 	// a report verbatim (wave 41); ordinary names, however
 	// long and compound, are recorded normalised.
 	normalised := normaliseParam(name)
-	if len(normalised) > 48 || models.IsTokenPathSegment(strings.TrimSpace(name)) ||
+	if len(normalised) > 48 || containsSecretPrefix(name) ||
+		models.IsTokenPathSegment(strings.TrimSpace(name)) ||
 		models.IsTokenPathSegment(normalised) {
 		return "{redacted}"
 	}

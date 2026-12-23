@@ -99,18 +99,7 @@ func (p Pack) SARIF() ([]byte, error) {
 				PartialFingerprints: map[string]string{
 					"b0la-hunt3r/v1": sarifFingerprint(ruleID, uri, c),
 				},
-				Properties: map[string]any{
-					"owner":        sarifText(c.Identities.Owner),
-					"accessedAs":   sarifText(c.Identities.AccessedAs),
-					"markerSha256": sarifText(c.Canary.MarkerSHA256),
-					"verdict":      sarifText(c.Oracle.Verdict),
-					"oracleRule":   sarifText(c.Oracle.Rule),
-					"severity":     sarifText(c.Finding.Severity),
-					"owasp":        sarifText(c.Finding.OWASP),
-					"cwe":          sarifText(c.Finding.CWE),
-					"method":       sarifText(accessed.Method),
-					"status":       accessed.Status,
-				},
+				Properties: sarifProperties(c, accessed),
 			}},
 		}},
 	}
@@ -119,6 +108,46 @@ func (p Pack) SARIF() ([]byte, error) {
 		return nil, err
 	}
 	return append(raw, '\n'), nil
+}
+
+// sarifProperties carries the pack's binding facts for
+// dashboards: legacy marker hash plus, when the pack
+// records them (schema v2), proof kind/field, generated-at,
+// actual reproduction count and write cleanup outcome.
+// Every string passes sarifText, so a hand-mutated pack
+// still cannot leak a marker or credential through SARIF.
+func sarifProperties(c proofcontract.Pack, accessed *proofcontract.Exchange) map[string]any {
+	props := map[string]any{
+		"owner":            sarifText(c.Identities.Owner),
+		"accessedAs":       sarifText(c.Identities.AccessedAs),
+		"markerSha256":     sarifText(c.Canary.MarkerSHA256),
+		"proofValueSha256": sarifText(c.ProofValueSHA256()),
+		"verdict":          sarifText(c.Oracle.Verdict),
+		"oracleRule":       sarifText(c.Oracle.Rule),
+		"severity":         sarifText(c.Finding.Severity),
+		"owasp":            sarifText(c.Finding.OWASP),
+		"cwe":              sarifText(c.Finding.CWE),
+		"method":           sarifText(accessed.Method),
+		"status":           accessed.Status,
+		"reproductionRuns": c.Reproduction.Runs,
+		"schemaVersion":    c.SchemaVersion,
+	}
+	if c.Proof != nil {
+		props["proofKind"] = sarifText(c.Proof.Kind)
+		if c.Proof.Field != "" {
+			props["proofField"] = sarifText(c.Proof.Field)
+		}
+	}
+	if c.GeneratedAt != "" {
+		props["generatedAt"] = sarifText(c.GeneratedAt)
+	}
+	if c.Write != nil {
+		props["writeMethod"] = sarifText(c.Write.Method)
+		props["writePreStateSha256"] = sarifText(c.Write.PreStateSHA256)
+		props["writePostStateSha256"] = sarifText(c.Write.PostStateSHA256)
+		props["cleanupVerified"] = c.Write.CleanupVerified
+	}
+	return props
 }
 
 // sarifText masks canary markers and credential-shaped

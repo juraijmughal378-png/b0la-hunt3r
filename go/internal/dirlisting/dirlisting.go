@@ -30,6 +30,8 @@
 package dirlisting
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"net/url"
@@ -53,14 +55,23 @@ var (
 	indexOfRe      = regexp.MustCompile(`(?i)\bIndex\s+of\s+/`)
 	apacheFooterRe = regexp.MustCompile(`(?i)Apache\s+Server\s+at`)
 	lastModifiedRe = regexp.MustCompile(`(?i)Last\s+modified`)
-	tagStripRe     = regexp.MustCompile(`(?s)<[^>]*>`)
 )
 
-// innerText renders element content as text: nested tags
-// stripped, entities decoded, whitespace (incl. NBSP)
-// collapsed.
+// innerText renders heading/link content as the text a
+// browser shows: inert nested content (script, style,
+// textarea, template, comments, svg/math) contributes
+// nothing — "<h1><script>Index of /x</script></h1>" is
+// not a listing heading (lane AF) — entities decoded,
+// whitespace collapsed.
 func innerText(content string) string {
-	text := html.UnescapeString(tagStripRe.ReplaceAllString(content, " "))
+	return strings.Join(strings.Fields(visibleText(content)), " ")
+}
+
+// titleText renders <title> RCDATA content: tags inside
+// are literal text, not markup, so "<title><b>Index of
+// /x</title>" does not start with the heading.
+func titleText(content string) string {
+	text := html.UnescapeString(content)
 	return strings.Join(strings.Fields(stripFormatChars(text)), " ")
 }
 
@@ -111,7 +122,7 @@ func shapeOf(body string) pageShape {
 	scanTags(body, func(tag htmlTag) {
 		switch tag.name {
 		case "title":
-			if listingTitle(innerText(tag.content)) {
+			if listingTitle(titleText(tag.content)) {
 				shape.titleMarkers = append(shape.titleMarkers, "title-index-of")
 			}
 		case "h1":
@@ -334,6 +345,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		nginxParent := false
 		parentLink := false
+		fileLinks := map[string]bool{}
 		for _, a := range shape.anchors {
 			href := canonicalHref(a.href)
 			if href == "../" && a.text == "../" {
@@ -345,6 +357,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// scheme or fragment) is the shape (wave 8).
 			if isParentLabel(a.text) && isPathHref(href) {
 				parentLink = true
+				continue
+			}
+			// Only distinct path hrefs count as listed
+			// files: fragment/javascript links and
+			// repeats of the parent href are navigation,
+			// not a listing shape (lane AF).
+			if isPathHref(href) {
+				fileLinks[href] = true
 			}
 		}
 		if nginxParent && lastModifiedRe.MatchString(shape.visible) {
@@ -355,8 +375,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		// Weaker shape: Parent Directory link plus at
-		// least two further links (the listed files).
-		if parentLink && len(shape.anchors) >= 3 {
+		// least two distinct further path links (the
+		// listed files).
+		if parentLink && len(fileLinks) >= 2 {
 			add(ex, template, VerdictParentLink,
 				[]string{"parent-directory-link", "file-listing-links"})
 		}
@@ -555,19 +576,55 @@ func sortedStatuses(m map[int]bool) []int {
 // a rendered detail (wave-34 sibling pattern).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
-			r == 0xfeff {
+		if r == 0xad || r == 0x61c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0xfe00 && r <= 0xfe0f || r == 0xfeff ||
+			r >= 0xe0000 && r <= 0xe007f {
 			return -1
 		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	// A secret- or email-shaped label is not an identity
+	// worth printing (redirect lane pattern); the hash
+	// suffix keeps distinct labels distinct.
+	if secretShapedLabel(label) {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		sum := sha256.Sum256([]byte(label))
+		return string(runes[:128]) + "~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+func secretShapedLabel(label string) bool {
+	lower := strings.ToLower(label)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "ghp_", "gho_", "github_pat_",
+		"glpat-", "akia", "asia", "aiza", "xoxb-", "xoxp-",
+		"bearer", "basic",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if strings.Contains(label, "@") &&
+		strings.Contains(label[strings.Index(label, "@"):], ".") {
+		return true
+	}
+	return models.IsTokenPathSegment(label)
 }
 
 // normalizeMethod takes the leading token run of the

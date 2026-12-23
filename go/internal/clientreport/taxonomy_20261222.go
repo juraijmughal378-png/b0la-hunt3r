@@ -34,10 +34,14 @@ type TaxonomyFindingInput struct {
 // prove, and returns the completed descriptor. Supplied
 // fields always win. Completed, when empty:
 //
-//   - Method and Path, from the accessed exchange (the
+//   - Method and Path, from an accessed exchange (the
 //     path only, through the same URL redaction as the rest
 //     of the report — query, fragment, userinfo and
-//     token-shaped segments never reach the section);
+//     token-shaped segments never reach the section). The
+//     first accessed exchange carrying a real path supplies
+//     both fields together, so a stub exchange cannot lend
+//     its method to a later exchange's path (or vice versa)
+//     and downgrade the classification;
 //   - ActionKind, from the derived class (object_read ->
 //     read, object_write -> write, object_delete -> delete,
 //     state_transition -> custom-action, cache_leak -> read;
@@ -50,18 +54,38 @@ type TaxonomyFindingInput struct {
 // IdentifierLocation and SharedByDesign are left exactly as
 // supplied. The input finding is not mutated.
 func CompleteTaxonomyDescriptor(f Finding, d bolataxonomy.Descriptor) bolataxonomy.Descriptor {
-	if strings.TrimSpace(d.Method) == "" || strings.TrimSpace(d.Path) == "" {
+	needMethod := strings.TrimSpace(d.Method) == ""
+	needPath := strings.TrimSpace(d.Path) == ""
+	if needMethod || needPath {
+		firstMethod := ""
+		chosenByPath := false
 		for _, ex := range f.Pack.Exchanges {
 			if ex.Role != proofcontract.RoleAccessed {
 				continue
 			}
-			if strings.TrimSpace(d.Method) == "" {
-				d.Method = strings.TrimSpace(ex.Method)
+			if firstMethod == "" {
+				firstMethod = strings.TrimSpace(ex.Method)
 			}
-			if strings.TrimSpace(d.Path) == "" {
-				d.Path = taxonomyPath(ex.URL)
+			if !needPath {
+				continue
 			}
-			break
+			if path := taxonomyPath(ex.URL); path != "" {
+				// Method and path from this one exchange,
+				// never mixed across exchanges.
+				d.Path = path
+				if needMethod {
+					d.Method = strings.TrimSpace(ex.Method)
+				}
+				chosenByPath = true
+				break
+			}
+		}
+		if needMethod && !chosenByPath && strings.TrimSpace(d.Method) == "" {
+			// No accessed exchange carried a path (the finding
+			// will classify unclassified on the missing path),
+			// or only the method was needed: the first accessed
+			// method is the honest completion.
+			d.Method = firstMethod
 		}
 	}
 	class := classOf(f)
@@ -93,8 +117,16 @@ func CompleteTaxonomyDescriptor(f Finding, d bolataxonomy.Descriptor) bolataxono
 // classifies unclassified with the reason shown, instead
 // of a fabricated route.
 func taxonomyPath(raw string) string {
-	redacted := safeURL(raw)
-	u, err := url.Parse(redacted)
+	// Judge the supplied URL first: safeURL's redaction folds
+	// an empty, host-only or unparseable URL to "/", which
+	// would fabricate a root route and let the finding
+	// classify (or info-downgrade as shared) on a path the
+	// pack never proved. A genuine "/" path is kept.
+	parsed, err := url.Parse(strings.TrimSpace(scrub(raw)))
+	if err != nil || parsed.EscapedPath() == "" {
+		return ""
+	}
+	u, err := url.Parse(safeURL(raw))
 	if err != nil {
 		return ""
 	}
@@ -113,7 +145,10 @@ func taxonomyPath(raw string) string {
 // a finding. A shared-by-design finding is shown visibly
 // downgraded — unclassified, marked DOWNGRADED in its row
 // and counted separately in the summary lines — never
-// folded into a family count. An unclassifiable finding
+// folded into a family count. A shared-by-design flag on an
+// invalid descriptor is shown as explicitly not downgraded
+// (bolataxonomy precedence: bad data is never info-graded),
+// in its row and in the summary lines. An unclassifiable finding
 // (missing descriptor fields) is likewise shown as
 // unclassified with its reasons, not dropped.
 //
@@ -154,6 +189,16 @@ func RenderTaxonomySection(inputs []TaxonomyFindingInput) string {
 		fmt.Fprintf(&b, "- Shared by design, downgraded (intended sharing, not counted "+
 			"in any family): %d\n", summary.SharedByDesign)
 	}
+	sharedNotDowngraded := 0
+	for i, in := range inputs {
+		if in.Descriptor.SharedByDesign && !classifications[i].Downgraded {
+			sharedNotDowngraded++
+		}
+	}
+	if sharedNotDowngraded > 0 {
+		fmt.Fprintf(&b, "- Shared by design but not downgraded (invalid descriptor; "+
+			"fix the descriptor fields to classify): %d\n", sharedNotDowngraded)
+	}
 	b.WriteString("\n| Family | Findings | Share |\n|---|---:|---:|\n")
 	for _, fc := range summary.Families {
 		if fc.Count == 0 {
@@ -168,6 +213,12 @@ func RenderTaxonomySection(inputs []TaxonomyFindingInput) string {
 		family := cell(c.Family)
 		if c.Downgraded {
 			family += " — **DOWNGRADED (shared by design)**"
+		} else if in.Descriptor.SharedByDesign {
+			family += " — shared by design, not downgraded (invalid descriptor"
+			if len(c.Reasons) > 0 {
+				family += ": " + cell(strings.Join(c.Reasons, "; "))
+			}
+			family += ")"
 		} else if c.Family == bolataxonomy.FamilyUnclassified && len(c.Reasons) > 0 {
 			family += " (" + cell(strings.Join(c.Reasons, "; ")) + ")"
 		}

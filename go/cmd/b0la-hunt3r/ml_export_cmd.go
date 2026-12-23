@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -36,7 +37,7 @@ func cmdMLExport(argv []string, stdout, stderr io.Writer) int {
 		name, value, hasEq := strings.Cut(arg, "=")
 		if !hasEq {
 			if i+1 >= len(argv) {
-				fmt.Fprintf(stderr, "ERROR: %s needs a value\n", name)
+				fmt.Fprintln(stderr, "ERROR: a flag needs a value")
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
@@ -85,7 +86,7 @@ func cmdMLExport(argv []string, stdout, stderr io.Writer) int {
 		}
 		raw, err := os.ReadFile(exportPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: read export: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: read export: %s\n", errNoEcho(err, exportPath))
 			return 2
 		}
 		ex, err := mlrank.ParseExport(raw)
@@ -106,24 +107,27 @@ func cmdMLExport(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	w := stdout
 	if out != "" {
-		f, err := os.Create(out)
-		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: create out: %v\n", err)
+		// Buffer then atomic-write: os.Create
+		// followed a planted symlink at --out and
+		// truncated its target.
+		var buf bytes.Buffer
+		if err := mlrank.WriteCSV(&buf, data); err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 2
 		}
-		defer f.Close()
-		w = f
+		if err := writeFileAtomicPerm(out, buf.Bytes(), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: create out: %s\n", errNoEcho(err, out))
+			return 2
+		}
+		s := mlrank.Summarise(data)
+		fmt.Fprintf(stdout, "ml-export: %d rows (%d confirmed) written\n",
+			s.Rows, s.Positives)
+		return 0
 	}
-	if err := mlrank.WriteCSV(w, data); err != nil {
+	if err := mlrank.WriteCSV(stdout, data); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
-	}
-	if out != "" {
-		s := mlrank.Summarise(data)
-		fmt.Fprintf(stdout, "ml-export: %d rows (%d confirmed) -> %s\n",
-			s.Rows, s.Positives, out)
 	}
 	return 0
 }

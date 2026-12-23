@@ -62,9 +62,11 @@ package recorder
 
 import (
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -182,7 +184,7 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 			// Even a policy value can be filled with
 			// credentials by a hostile peer (an Origin
 			// carrying userinfo); scrub before storing.
-			v := scrubUserinfo(strings.TrimSpace(h.Value))
+			v := scrubAllowlistedValue(strings.TrimSpace(h.Value))
 			switch {
 			case len(v) > maxHeaderValueBytes || hasControlChar(v):
 				// An unstoreable part poisons the join: a
@@ -230,6 +232,25 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 		return nil
 	}
 	return out
+}
+
+// An allowlisted name does not make its value policy: a
+// hostile peer can fill Origin/Cache-Control/Content-Type
+// with a credential pair, Bearer/Basic material, or a raw
+// canary marker, and userinfo scrubbing alone stored it
+// (wave 2B). Scrub those shapes before storage; the
+// genuine policy around them stays readable. A bare
+// unlabelled secret in a policy value remains
+// indistinguishable from a directive — stated limit.
+var (
+	allowlistedCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential)[a-z0-9_-]*)=[^&\s;,>"']+`)
+	allowlistedBearerRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+)
+
+func scrubAllowlistedValue(v string) string {
+	v = canary.MaskMarkers(scrubUserinfo(v))
+	v = allowlistedBearerRe.ReplaceAllString(v, "$1 REDACTED")
+	return allowlistedCredPairRe.ReplaceAllString(v, "$1=REDACTED")
 }
 
 // headerPriority ranks records for the count cap:

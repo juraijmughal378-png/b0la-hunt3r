@@ -114,6 +114,10 @@ var secretFields = map[string]bool{
 	"otp": true, "pin": true, "pincode": true,
 	"credential": true, "authorization": true,
 	"resettoken": true, "tokenreset": true,
+	// One-time / recovery credentials are secrets too:
+	// backupCodes, recovery_code, verificationCode.
+	"backupcode": true, "recoverycode": true,
+	"verificationcode": true,
 }
 
 // piiFields are field names carrying personal data.
@@ -131,7 +135,7 @@ var piiFields = map[string]bool{
 
 var (
 	emailRe = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$`)
-	phoneRe = regexp.MustCompile(`^\+?\(?[0-9][0-9\s\-().]{7,13}[0-9]$`)
+	phoneRe = regexp.MustCompile(`^\+?\(?[0-9][0-9\s\-().]{7,15}[0-9]$`)
 	ssnRe   = regexp.MustCompile(`^\d{3}[- .]\d{2}[- .]\d{4}$`)
 	ibanRe  = regexp.MustCompile(`^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$`)
 )
@@ -236,10 +240,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			secretName, isSecret := fieldMatchName(field, secretFields)
 			piiName, isPII := fieldMatchName(field, piiFields)
 			meta := metadataField(field)
+			// A secret-named descriptor (apiKeyId,
+			// api_key_prefix, ssnLast4) or an empty /
+			// masked value (password:"", password:null,
+			// password:"********") carries no secret
+			// material: quiet inventory, never loud.
+			// Container and numeric values arrive as
+			// sentinels and stay loud.
+			quietSecret := meta || secretDescriptorField(field) ||
+				emptyOrMasked(value)
 			switch {
-			case isSecret && !meta:
+			case isSecret && !quietSecret:
 				add(method, template, VerdictSecretField, displayField(field, secretName), "", true, e)
-			case isSecret && meta:
+			case isSecret && quietSecret:
 				// Metadata about a secret (passwordChangedAt,
 				// hasPassword, secretQuestion) is inventory,
 				// not the secret itself: quiet, never loud.
@@ -348,8 +361,10 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 			// must not vanish into its inner keys. Emit
 			// the field once, then walk the contents
 			// under their own names / as bare values so
-			// nested shapes still surface.
-			fn(field, "")
+			// nested shapes still surface. The sentinel
+			// value keeps a container distinct from an
+			// empty/masked scalar in the callback.
+			fn(field, "\x00container")
 			walk(t, depth+1, nodes, fn)
 			return
 		}
@@ -360,7 +375,12 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 		if isCardNumber(t.String()) {
 			fn(field, t.String())
 		} else {
-			fn(field, "")
+			// Sentinel: a numeric secret (otp:123456)
+			// is material, unlike null/empty; the
+			// digits themselves are never passed on
+			// for shape checks (IDs are not phone
+			// numbers).
+			fn(field, "\x00number")
 		}
 	default:
 		// Non-string scalar: field-name inventory still
@@ -478,15 +498,43 @@ var secretPrefixes = []string{
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
 }
 
+// secretShapeRe matches provider credential shapes in
+// lowercased text with no word boundaries, so glued and
+// exact-segment spellings both count. It is a redaction
+// check only, never a detection pattern: the prefix list
+// alone missed AWS/Google/Stripe-webhook/npm/HF/Groq
+// shapes riding in as an identity, field name or URL
+// segment, which then printed verbatim.
+var secretShapeRe = regexp.MustCompile(
+	`(?:akia|asia)[0-9a-z]{16}` +
+		`|gh[pousr]_[a-z0-9]{36,}` +
+		`|github_pat_[a-z0-9_]{22,}` +
+		`|(?:glpat|glrt)-[a-z0-9_-]{20,}` +
+		`|(?:xox[baprs]|xapp|xoxe)-[a-z0-9-]{10,}` +
+		`|(?:[rs]k_live|whsec)_[a-z0-9]{16,}` +
+		`|aiza[0-9a-z_-]{35}` +
+		`|sk-(?:proj-)?[a-z0-9_-]{20,}` +
+		`|gocspx-[a-z0-9_-]{20,}` +
+		`|sg\.[a-z0-9_-]{22}\.[a-z0-9_-]{43}` +
+		`|npm_[a-z0-9]{36}` +
+		`|pypi-[a-z0-9_-]{32,}` +
+		`|dop_v1_[a-f0-9]{64}` +
+		`|shp(?:at|ca|pa|ss)_[a-f0-9]{32}` +
+		`|hf_[a-z0-9]{34,}` +
+		`|gsk_[a-z0-9]{40,}`)
+
 // containsSecretShape reports whether a string carries a
 // credential shape anywhere: a known prefix glued after
-// other text, or a token-shaped field.
+// other text, a provider shape, or a token-shaped field.
 func containsSecretShape(s string) bool {
-	lowered := strings.ToLower(s)
+	lowered := strings.ToLower(foldText(s))
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lowered, prefix) {
 			return true
 		}
+	}
+	if secretShapeRe.MatchString(lowered) {
+		return true
 	}
 	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(`/:\|,;`, r)
@@ -533,10 +581,10 @@ func splitFieldParts(field string) []string {
 }
 
 // maxSensitiveLen bounds joined-part matching: the longest
-// sensitive name ("socialsecurity") is 14 chars, so longer
+// sensitive name ("verificationcode") is 16 chars, so longer
 // joins can never match and are never built. This keeps a
 // hostile many-part field name linear, not quadratic.
-const maxSensitiveLen = 14
+const maxSensitiveLen = 16
 
 // partVariants returns the spellings of one part that may
 // carry the sensitive token: itself, digit-suffix stripped
@@ -625,6 +673,51 @@ func metadataField(field string) bool {
 		}
 	}
 	return false
+}
+
+// secretDescriptorField reports whether a secret-named
+// field merely describes the secret by a trailing
+// descriptor part: apiKeyId, api_key_prefix, ssnLast4.
+// Only applied to secret matches, so nationalId /
+// internalId (personal-data fields in their own right)
+// are unaffected.
+func secretDescriptorField(field string) bool {
+	if secretFields[normaliseField(field)] {
+		return false // sessionId is the secret name itself
+	}
+	parts := splitFieldParts(field)
+	if len(parts) < 2 {
+		return false
+	}
+	switch parts[len(parts)-1] {
+	case "id", "prefix", "suffix", "last4", "lastfour":
+		return true
+	}
+	return false
+}
+
+// emptyOrMasked reports whether a secret field's value
+// carries no material: empty, null-spelled, or a mask
+// run (********, ••••, xxxxxxxx). Sentinel values for
+// containers/numbers are not empty or masked.
+func emptyOrMasked(value string) bool {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "null", "none", "redacted", "[redacted]", "<redacted>":
+		return true
+	}
+	if len([]rune(v)) < 4 {
+		return false // a short value is material, not a mask
+	}
+	for _, r := range v {
+		if !strings.ContainsRune("*•·xX-._", r) {
+			return false
+		}
+	}
+	return true
 }
 
 // safeFieldName reports whether a field name may be shown
@@ -936,7 +1029,8 @@ func templateOf(rawURL string) string {
 			continue
 		}
 		switch {
-		case strings.Contains(seg, "@") || strings.ContainsFunc(seg, unicode.IsControl):
+		case strings.Contains(seg, "@") || strings.ContainsFunc(seg, unicode.IsControl) ||
+			containsSecretShape(seg):
 			segments = append(segments, "{redacted}")
 		case isIDShaped(seg):
 			segments = append(segments, "{id}")

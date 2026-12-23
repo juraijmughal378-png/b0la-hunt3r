@@ -407,7 +407,17 @@ func idsFromBody(body string, out *[]idTriple) {
 func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 	endpoint := exchange.Method + " " + exchange.URL
 	baseFamily := EndpointFamily(endpoint, "")
-	responseDigest := sha256Hex(exchange.ResponseBody)
+	// A shell body ({}, {"id":7}, {"success":true}, [],
+	// null) carries no object content: identical shells
+	// received by two identities prove both got a shell,
+	// not that the object is public, so a path ref into
+	// one gets no content hash for shared marking — the
+	// same rule body-extracted ID-only slices already had
+	// (lane M, 2026-12-23).
+	responseDigest := ""
+	if bodyCarriesObjectContent(exchange.ResponseBody) {
+		responseDigest = sha256Hex(exchange.ResponseBody)
+	}
 	refs := []models.ObjectRef{}
 	parsedURL, err := url.Parse(exchange.URL)
 	path := ""
@@ -460,6 +470,66 @@ func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 		}
 	}
 	return result
+}
+
+// bodyCarriesObjectContent reports whether a response body
+// carries object content worth fingerprinting for shared
+// marking. A JSON shell — empty object/array, null, a bare
+// bool/number, ID fields only, or envelope keys only
+// ({"success":true}, {"error":null}) — carries none. A bare
+// JSON string is content (a text-valued object).
+// Non-JSON text is content as before: an identical page is
+// the pre-existing shared signal.
+func bodyCarriesObjectContent(body string) bool {
+	if strings.TrimSpace(body) == "" {
+		return false
+	}
+	parsed, err := jsonx.Parse([]byte(body))
+	if err != nil {
+		return true
+	}
+	if s, ok := parsed.(string); ok {
+		return strings.TrimSpace(s) != ""
+	}
+	if _, isObj := parsed.(*jsonx.Object); !isObj {
+		if _, isArr := parsed.([]any); !isArr {
+			return false // null, bare bool/number: a shell
+		}
+	}
+	return hasContentScalar(parsed, "")
+}
+
+// envelopeOnlyKeys are JSON keys that describe the response
+// envelope, not the object: a body carrying only these (and
+// ID fields) is a shell however identical two copies are.
+var envelopeOnlyKeys = map[string]bool{
+	"success": true, "ok": true, "error": true, "errors": true,
+	"message": true, "code": true, "meta": true,
+}
+
+// hasContentScalar is hasNonIDScalar with envelope-only keys
+// also excluded: {"success":true} is not object content.
+func hasContentScalar(value any, key string) bool {
+	switch v := value.(type) {
+	case *jsonx.Object:
+		for _, childKey := range v.Keys {
+			if hasContentScalar(v.Values[childKey], childKey) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range v {
+			if hasContentScalar(item, key) {
+				return true
+			}
+		}
+		return false
+	case nil:
+		return false
+	default:
+		return !isIDField(key) && !envelopeOnlyKeys[strings.ToLower(key)]
+	}
 }
 
 // hasNonIDScalar reports whether a JSON value carries any
@@ -940,6 +1010,24 @@ func (m *OwnershipMap) IsSharedAt(objectID, endpoint string) bool {
 		}
 	}
 	return false
+}
+
+// SharedFamilies returns every endpoint family in which
+// objectID is marked shared (see IsShared), sorted. The
+// family is the scope of the marking: a shared sighting as
+// a nested owner.id (family …#owner.id) says nothing about
+// the object itself, and callers deciding a shared
+// downgrade need the family to tell the two apart —
+// SharedObjects alone cannot (lane M, 2026-12-23).
+func (m *OwnershipMap) SharedFamilies(objectID string) []string {
+	out := []string{}
+	for key := range m.shared {
+		if key[0] == canonicalID(objectID) {
+			out = append(out, key[1])
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // SharedObjects returns every object marked shared (see IsShared),

@@ -12,7 +12,11 @@ import (
 // the shared error contract — exit 2, a usage line naming the
 // command, and a specific ERROR for unreadable/empty inputs —
 // for every command family, so a refactor cannot silently turn
-// a usage error into a panic or a success exit.
+// a usage error into a panic or a success exit. Wave 6B
+// (2026-12-22) changed one part of that contract: error lines
+// no longer echo the operator-supplied path (it can carry a
+// secret in its name and errors get logged), so the wants
+// below pin the message prefix, not the path.
 
 func writeDispatchTemp(t *testing.T, name, text string) string {
 	t.Helper()
@@ -61,7 +65,7 @@ func TestInventoryCommandsRejectMissingExport(t *testing.T) {
 		if code != 2 {
 			t.Errorf("%s missing export: exit=%d, want 2", cmd, code)
 		}
-		if !strings.Contains(errOut, "ERROR: cannot read export "+missing) {
+		if !strings.Contains(errOut, "ERROR: cannot read export:") {
 			t.Errorf("%s missing export: stderr %q missing read error", cmd, errOut)
 		}
 	}
@@ -96,7 +100,7 @@ func TestSpecCommandsErrorPaths(t *testing.T) {
 			{[]string{cmd, "--spec"}, "usage: b0la-hunt3r " + cmd + " "},
 			{[]string{cmd, "--bogus", sample}, "usage: b0la-hunt3r " + cmd + " "},
 			{[]string{cmd, "--spec", spec}, "usage: b0la-hunt3r " + cmd + " "},
-			{[]string{cmd, "--spec", missing, sample}, "ERROR: cannot read spec " + missing},
+			{[]string{cmd, "--spec", missing, sample}, "ERROR: cannot read spec:"},
 		}
 		for _, tc := range cases {
 			code, _, errOut := runCLI(tc.argv...)
@@ -120,7 +124,7 @@ func TestSpecCommandsErrorPaths(t *testing.T) {
 		}{
 			{[]string{cmd}, "usage: b0la-hunt3r " + cmd + " "},
 			{[]string{cmd, "--spec", spec, "extra"}, "usage: b0la-hunt3r " + cmd + " "},
-			{[]string{cmd, "--spec", missing}, "ERROR: cannot read spec " + missing},
+			{[]string{cmd, "--spec", missing}, "ERROR: cannot read spec:"},
 		}
 		for _, tc := range cases {
 			code, _, errOut := runCLI(tc.argv...)
@@ -149,15 +153,15 @@ func TestSignalsErrorPaths(t *testing.T) {
 		{[]string{"signals", "--sarif"}, "usage: b0la-hunt3r signals "},
 		{[]string{"signals", "--calibration"}, "usage: b0la-hunt3r signals "},
 		{[]string{"signals", "--bogus", sample}, "usage: b0la-hunt3r signals "},
-		{[]string{"signals", missing}, "ERROR: cannot read export " + missing},
+		{[]string{"signals", missing}, "ERROR: cannot read export:"},
 		{[]string{"signals", empty}, "no exchanges"},
-		{[]string{"signals", "--spec", missing, sample}, "ERROR: cannot read spec " + missing},
+		{[]string{"signals", "--spec", missing, sample}, "ERROR: cannot read spec:"},
 		{[]string{"signals", "--sarif", noDir + ".sarif", sample}, "ERROR: write SARIF report:"},
 		{[]string{"signals", "--md", noDir + ".md", sample}, "ERROR: write Markdown report:"},
 		{[]string{"signals", "--html", noDir + ".html", sample}, "ERROR: write HTML report:"},
 		{[]string{"signals", "--html", html, "--calibration", "badspec", sample}, "usage: b0la-hunt3r signals "},
-		{[]string{"signals", "--html", html, "--calibration", "lab=" + missing + ":" + signals, sample}, "ERROR: cannot read ground truth " + missing},
-		{[]string{"signals", "--html", html, "--calibration", "lab=" + truth + ":" + missing, sample}, "ERROR: cannot read signals " + missing},
+		{[]string{"signals", "--html", html, "--calibration", "lab=" + missing + ":" + signals, sample}, "ERROR: cannot read ground truth:"},
+		{[]string{"signals", "--html", html, "--calibration", "lab=" + truth + ":" + missing, sample}, "ERROR: cannot read signals:"},
 		{[]string{"signals", "--html", html, "--calibration", "lab=" + bad + ":" + signals, sample}, "ERROR: parse ground truth:"},
 		{[]string{"signals", "--html", html, "--calibration", "lab=" + truth + ":" + bad, sample}, "ERROR: parse signals:"},
 	}
@@ -174,7 +178,7 @@ func TestProofContractErrorAndInvalidPaths(t *testing.T) {
 	bad := writeDispatchTemp(t, "bad.json", "not json\n")
 	emptyPack := writeDispatchTemp(t, "pack.json", "{}\n")
 	if code, _, errOut := runCLI("proof-contract", missing); code != 2 ||
-		!strings.Contains(errOut, "ERROR: cannot read proof pack "+missing) {
+		!strings.Contains(errOut, "ERROR: cannot read proof pack:") {
 		t.Errorf("missing pack = %d/%q", code, errOut)
 	}
 	if code, _, errOut := runCLI("proof-contract", bad); code != 2 ||
@@ -206,8 +210,8 @@ func TestCalibrateErrorPaths(t *testing.T) {
 		argv []string
 		want string
 	}{
-		{[]string{"calibrate", missing, signals}, "ERROR: cannot read ground truth " + missing},
-		{[]string{"calibrate", truth, missing}, "ERROR: cannot read signals " + missing},
+		{[]string{"calibrate", missing, signals}, "ERROR: cannot read ground truth:"},
+		{[]string{"calibrate", truth, missing}, "ERROR: cannot read signals:"},
 		{[]string{"calibrate", bad, signals}, "ERROR: parse ground truth:"},
 		{[]string{"calibrate", truth, bad}, "ERROR: parse signals:"},
 		{[]string{"calibrate", truth, signals, "extra"}, "usage: b0la-hunt3r calibrate "},
@@ -228,12 +232,12 @@ func TestBenchAndSafetyPolicyErrorPaths(t *testing.T) {
 		argv []string
 		want string
 	}{
-		{[]string{"bench", "--spec", missing, sample}, "ERROR: cannot read spec " + missing},
+		{[]string{"bench", "--spec", missing, sample}, "ERROR: cannot read spec:"},
 		{[]string{"bench", empty}, "no exchanges"},
 		{[]string{"safety-policy", "--allow"}, "usage: b0la-hunt3r safety-policy "},
 		{[]string{"safety-policy", "--bogus", sample}, "usage: b0la-hunt3r safety-policy "},
 		{[]string{"safety-policy", "--allow", "example.test"}, "usage: b0la-hunt3r safety-policy "},
-		{[]string{"safety-policy", missing}, "ERROR: cannot read export " + missing},
+		{[]string{"safety-policy", missing}, "ERROR: cannot read export:"},
 		{[]string{"safety-policy", empty}, "no exchanges"},
 	}
 	for _, tc := range cases {
@@ -295,7 +299,7 @@ func TestImportHarFlagErrorPaths(t *testing.T) {
 	// Valid HAR but unwritable destination is a read/write error,
 	// not a usage error.
 	code, _, errOut := runCLI("import-har", harPath, "--as", "alice", "--out", noDirOut)
-	if code != 2 || !strings.Contains(errOut, "ERROR: cannot write export "+noDirOut) {
+	if code != 2 || !strings.Contains(errOut, "ERROR: cannot write export:") {
 		t.Errorf("import-har unwritable out = %d/%q", code, errOut)
 	}
 }
@@ -367,9 +371,9 @@ func TestLoadManagerErrorPaths(t *testing.T) {
 		creds string
 		want  string
 	}{
-		{"missing flows", missing, aliceCreds, "ERROR: cannot load login flows " + missing},
+		{"missing flows", missing, aliceCreds, "ERROR: cannot load login flows:"},
 		{"too few flows", oneFlow, aliceCreds, "login needs at least 2 flows"},
-		{"missing creds", twoFlows, missing, "ERROR: cannot load credentials " + missing},
+		{"missing creds", twoFlows, missing, "ERROR: cannot load credentials:"},
 		{"missing identity creds", twoFlows, aliceCreds, "ERROR: no credentials for identity 'bob'"},
 		{"stray creds refused", twoFlows, strayCreds, "credentials for 'mallory' have no login flow"},
 	}

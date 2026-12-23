@@ -242,7 +242,11 @@ func unescapeRefName(name string) string {
 // without the capital boundary (valids, userids) do not.
 func isIDsName(name string) bool {
 	lowered := strings.ToLower(name)
-	return lowered == "ids" || strings.HasSuffix(lowered, "_ids") ||
+	// A singular "id"/"_id" carrying an ARRAY is the same
+	// bulk shape ({"id":[1,2,3]}); the array check at the
+	// call site keeps a scalar id property out.
+	return lowered == "id" || lowered == "_id" ||
+		lowered == "ids" || strings.HasSuffix(lowered, "_ids") ||
 		strings.HasSuffix(name, "Ids") || strings.HasSuffix(name, "IDs") ||
 		lowered == "id_list" || strings.HasSuffix(lowered, "_id_list") ||
 		strings.HasSuffix(name, "IdList") || strings.HasSuffix(name, "idList") || strings.HasSuffix(name, "IDsList") ||
@@ -347,6 +351,30 @@ func requestBodySchemas(op map[string]any, spec map[string]any) []map[string]any
 // the items are neither — the array is data, not identifiers.
 func itemKindOf(items map[string]any, spec map[string]any) string {
 	items = resolveSchema(items, spec, 5)
+	if schemaType(items) == "" {
+		// A typeless item schema can still declare ID
+		// scalars: format uuid implies a string ID, and
+		// an enum/const of strings or numbers is a closed
+		// set of ID values.
+		if format, _ := items["format"].(string); format == "uuid" {
+			return ItemIDScalars
+		}
+		if values, ok := items["enum"].([]any); ok && len(values) > 0 {
+			scalars := true
+			for _, v := range values {
+				if !idScalarValue(v) {
+					scalars = false
+					break
+				}
+			}
+			if scalars {
+				return ItemIDScalars
+			}
+		}
+		if v, ok := items["const"]; ok && idScalarValue(v) {
+			return ItemIDScalars
+		}
+	}
 	switch schemaType(items) {
 	case "integer", "number", "string":
 		// "number" items are numeric IDs declared
@@ -375,6 +403,20 @@ func itemKindOf(items map[string]any, spec map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// idScalarValue reports whether a schema enum/const value
+// is an ID-shaped scalar (non-empty string or a number).
+func idScalarValue(v any) bool {
+	switch n := v.(type) {
+	case string:
+		return n != ""
+	case float64:
+		return !math.IsNaN(n) && !math.IsInf(n, 0)
+	case int, int64, uint64, json.Number:
+		return true
+	}
+	return false
 }
 
 // cappedBelowBatch reports whether an array schema declares
@@ -428,6 +470,26 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 		// an object with an ids property.
 		return "", "", false
 	}
+	if kind, ok := idsPropertyKind(schema, spec, 4); ok {
+		return ShapeIDsProperty, kind, true
+	}
+	return "", "", false
+}
+
+// idsPropertyKind finds an ids/*_ids array property in an
+// object schema, searching nested wrapper objects too
+// ({"filter":{"ids":[...]}} — the recordings half already
+// counts nested ids arrays in batchSize, so the spec half
+// must inventory the operation they belong to). Depth is
+// bounded: a self-referential schema map cannot loop.
+func idsPropertyKind(schema map[string]any, spec map[string]any, depth int) (string, bool) {
+	if depth <= 0 {
+		return "", false
+	}
+	schema = resolveSchema(schema, spec, 5)
+	if t := schemaType(schema); t != "object" && t != "" {
+		return "", false
+	}
 	props, _ := schema["properties"].(map[string]any)
 	names := make([]string, 0, len(props))
 	for name := range props {
@@ -435,11 +497,10 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		raw := props[name]
 		if !isIDsName(name) {
 			continue
 		}
-		prop, _ := raw.(map[string]any)
+		prop, _ := props[name].(map[string]any)
 		if prop != nil {
 			prop = resolveSchema(prop, spec, 5)
 		}
@@ -453,10 +514,19 @@ func bulkShapeOf(schema map[string]any, spec map[string]any) (shape, itemKind st
 			continue
 		}
 		if kind := itemKindOf(items, spec); kind != "" {
-			return ShapeIDsProperty, kind, true
+			return kind, true
 		}
 	}
-	return "", "", false
+	for _, name := range names {
+		prop, _ := props[name].(map[string]any)
+		if prop == nil {
+			continue
+		}
+		if kind, ok := idsPropertyKind(prop, spec, depth-1); ok {
+			return kind, true
+		}
+	}
+	return "", false
 }
 
 // declares207 reports whether the operation's responses
@@ -708,15 +778,24 @@ func securityAlternatives(op, spec map[string]any) ([][]string, bool) {
 			// forge another scheme/scope pair
 			// ("a\x00b" with no scopes vs scheme "a"
 			// scoped "b" compared equal before).
-			if len(scopes) == 0 {
-				set = append(set, fmt.Sprintf("%d:%s", len(name), name))
-			}
+			kept := 0
 			for _, scope := range scopes {
 				s, ok := scope.(string)
 				if !ok {
 					return nil, false
 				}
-				set = append(set, fmt.Sprintf("%d:%s\x00%s", len(name), name, strings.TrimSpace(s)))
+				// A blank scope names no scope: oauth:[""]
+				// is oauth with no scopes, not a distinct
+				// requirement that reads weaker than the
+				// sibling's oauth:[].
+				if s = strings.TrimSpace(s); s == "" {
+					continue
+				}
+				kept++
+				set = append(set, fmt.Sprintf("%d:%s\x00%s", len(name), name, s))
+			}
+			if kept == 0 {
+				set = append(set, fmt.Sprintf("%d:%s", len(name), name))
 			}
 		}
 		sort.Strings(set)

@@ -48,7 +48,10 @@ func TestJudgeEnforcement(t *testing.T) {
 		{name: "capitalised Error key", cross: `{"Error":"Access Denied"}`, want: Enforced, wantRule: RuleSoft200Error, wantSoft: true},
 		{name: "plain text forbidden 200", cross: `Forbidden`, want: Enforced, wantRule: RuleSoft200Error, wantSoft: true},
 		{name: "plain text access denied 200", cross: "Access denied.", want: Enforced, wantRule: RuleSoft200Error, wantSoft: true},
-		{name: "duplicate keys last wins no data", cross: `{"error":"forbidden","error":null,"data":null}`, want: Enforced, wantSoft: true},
+		// Wave 12C: duplicate keys are ambiguous across
+		// readers (first-wins vs last-wins), so even a
+		// no-data duplicate body is not a clean refusal.
+		{name: "duplicate keys ambiguous", cross: `{"error":"forbidden","error":null,"data":null}`, want: Inconclusive, wantRule: RuleUnproven2xx},
 
 		// --- empty / filtered / no-data: enforced ---
 		{name: "empty object", cross: `{}`, want: Enforced, wantRule: RuleEmptyResult, wantSoft: true},

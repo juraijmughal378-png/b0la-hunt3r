@@ -26,8 +26,9 @@ import (
 // expected to miss: the baseline false-positives on
 // identical public bodies and misses leaks wrapped in
 // error/small bodies; the oracle misses vulnerable cases
-// where no proof token was planted/extracted or the
-// marker returns encoded, and stays indeterminate on
+// where no proof token was planted/extracted (a
+// base64-encoded marker now confirms, wave 14C), and
+// stays indeterminate on
 // reflected/field-stripped/cache/public-access shapes.
 func Corpus() []Case {
 	marker := func(n int) string {

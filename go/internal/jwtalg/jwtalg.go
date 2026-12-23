@@ -95,7 +95,7 @@ var (
 	// recorded as "other" so an attacker-chosen header
 	// string cannot ride into a report.
 	headerValueRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]{0,31}$`)
-	unionRe       = regexp.MustCompile(`(?i)(?:\bunion[ \t\r\n]+(?:all[ \t\r\n]+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
+	unionRe       = regexp.MustCompile(`(?i)(?:\bunion(?:[ \t\r\n]|%20|%09|\+)+(?:all(?:[ \t\r\n]|%20|%09|\+)+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
 	// Boolean/stacked-query kid shapes that need no quote
 	// (2026-12-19): "1 OR 1=1", "x; DROP TABLE keys".
 	orTautologyRe = regexp.MustCompile(`(?i)\bor\s+\d+\s*=\s*\d+`)
@@ -431,14 +431,20 @@ func decodeHeader(token string) (headerShape, bool) {
 			return headerShape{}, false
 		}
 		key, _ := keyToken.(string)
-		switch key {
+		// Case-variant spellings ({"Alg":"none"},
+		// {"Kid":"../../x"}) bind in case-insensitive
+		// JSON deserialisers some verifiers use, so
+		// they are judged like the plain spelling
+		// instead of making the token invisible
+		// (2026-12-23).
+		switch strings.ToLower(key) {
 		case "alg", "typ", "kid":
 			var value any
 			if err := dec.Decode(&value); err != nil {
 				return headerShape{}, false
 			}
 			text, isString := value.(string)
-			switch key {
+			switch strings.ToLower(key) {
 			case "alg":
 				// A non-string duplicate must not hide a
 				// string alg beside it (worst-first, wave
@@ -595,6 +601,12 @@ func kidInjectionShaped(kid string) bool {
 	trimmed := strings.Trim(lowered, " \t\r\n\v\f")
 	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) ||
 		strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) ||
+		// Home-relative ~user/… and a $-operator string
+		// kid ("$gt") are lookup-injection shapes too
+		// (2026-12-23).
+		(len(trimmed) > 2 && trimmed[0] == '~' &&
+			strings.ContainsAny(trimmed[1:], `/\`)) ||
+		strings.HasPrefix(trimmed, "$") ||
 		trimmed == ".." || strings.HasSuffix(trimmed, "/..") ||
 		strings.HasSuffix(trimmed, `\..`) ||
 		strings.HasSuffix(trimmed, "/..;") ||
@@ -628,7 +640,15 @@ func kidInjectionShaped(kid string) bool {
 			return true
 		}
 	}
-	if strings.Contains(kid, "'") {
+	// A NUL byte truncates the kid in C-backed lookups
+	// ("..\x00/secret" reads as ".."), a double quote
+	// is the same SQLi shape as a single quote, and
+	// percent-encoded quotes reach stacks that decode
+	// the kid before querying (2026-12-23).
+	if strings.Contains(kid, "\x00") ||
+		strings.ContainsAny(kid, `'"`) ||
+		strings.Contains(lowered, "%27") ||
+		strings.Contains(lowered, "%22") {
 		return true
 	}
 	return unionRe.MatchString(kid) ||

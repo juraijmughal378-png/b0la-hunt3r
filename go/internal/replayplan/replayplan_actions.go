@@ -2,6 +2,7 @@ package replayplan
 
 import (
 	"encoding/json"
+	"io"
 	"net/url"
 	"strings"
 
@@ -44,17 +45,54 @@ var stateLikeActions = map[string]bool{
 	"share": true, "archive": true, "publish": true,
 	"duplicate": true, "clone": true, "star": true,
 	"pin": true,
+	// Wave 7A: approve/reject are the same custom-
+	// action shape (planlint/readbody already treat
+	// approve as destructive).
+	"approve": true, "reject": true,
+}
+
+// normalizeActionWord judges a trailing segment as an
+// action word: matrix parameters ("export;format=pdf")
+// and a format extension ("export.json") are routing
+// decoration a server strips before dispatch, so the
+// classification strips them too (wave 7A). The
+// original segment is still what gets drafted.
+func normalizeActionWord(seg string) string {
+	name, _, _ := strings.Cut(seg, ";")
+	name = strings.TrimSpace(name)
+	for _, ext := range []string{".json", ".xml", ".html"} {
+		if strings.HasSuffix(strings.ToLower(name), ext) {
+			name = name[:len(name)-len(ext)]
+			break
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // splitTrailingAction returns the trailing action word
 // after the last id segment ("" when the URL ends at
-// the id) and the stripped object URL ending at that
-// id. ok is false when there is no id segment or any
-// segment is an auth segment.
-func splitTrailingAction(cleaned string) (action, objectURL string, ok bool) {
+// the id), the original trailing segment as recorded
+// (extension/matrix spelling preserved for drafting),
+// and the stripped object URL ending at that id. ok is
+// false when there is no id segment or any segment is
+// an auth segment.
+func splitTrailingAction(cleaned string) (action, actionSegment, objectURL string, ok bool) {
 	u, err := url.Parse(cleaned)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
+	}
+	// An encoded separator (%2F, %5C, at any encoding
+	// level) is one segment, not routing structure:
+	// splitting the decoded path invented an export
+	// action from /notes/42%2Fexport and drafted the
+	// parent as the object for
+	// /users/7/notes/42%2Fexport. Fail closed on the
+	// whole exchange (wave 18B).
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if decoded, ok := repeatedlyUnescape(seg, false); ok &&
+			strings.ContainsAny(decoded, "/\\") {
+			return "", "", "", false
+		}
 	}
 	var segments []string
 	for _, seg := range strings.Split(u.Path, "/") {
@@ -65,30 +103,30 @@ func splitTrailingAction(cleaned string) (action, objectURL string, ok bool) {
 	lastID := -1
 	for i, seg := range segments {
 		if isAuthSegment(seg) {
-			return "", "", false
+			return "", "", "", false
 		}
 		if isIDSegment(seg) {
 			lastID = i
 		}
 	}
 	if lastID < 0 {
-		return "", "", false
+		return "", "", "", false
 	}
 	stripped := *u
 	stripped.Path = "/" + strings.Join(segments[:lastID+1], "/")
 	stripped.RawQuery = ""
 	stripped.Fragment = ""
 	if lastID == len(segments)-1 {
-		return "", cleaned, true
+		return "", "", cleaned, true
 	}
 	trailing := segments[lastID+1:]
 	// Only a single trailing segment can be an action;
 	// deeper tails are sub-resources, never drafted
 	// against.
 	if len(trailing) == 1 {
-		return strings.ToLower(trailing[0]), stripped.String(), true
+		return normalizeActionWord(trailing[0]), trailing[0], stripped.String(), true
 	}
-	return "subresource", stripped.String(), true
+	return "subresource", "", stripped.String(), true
 }
 
 // sanitizedQueryBody strips sensitive keys from a
@@ -106,13 +144,29 @@ func sanitizedQueryBody(body string) string {
 	// literal marker). UseNumber preserves big-int IDs
 	// exactly instead of float64 rounding them onto a
 	// different object (reviewer 2026-12-21).
+	// The recorded body itself must pass the safe-read
+	// gate before sanitising: re-marshalling erases
+	// duplicate keys ({"filter":1,"filter":2} would
+	// draft as the last value only, a parser
+	// differential the gate refuses) — wave 7A.
+	if !stateverify.IsSafeReadBody("QUERY", body) {
+		return ""
+	}
 	dec := json.NewDecoder(strings.NewReader(body))
 	dec.UseNumber()
 	var v any
 	if dec.Decode(&v) != nil {
 		return ""
 	}
-	if !scanSafeValues(v) {
+	// Exactly one JSON value: trailing data
+	// ({"filter":1} {"action":"delete"}) is not a
+	// filter shape to draft from, even though only
+	// the first value would be re-marshalled.
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return ""
+	}
+	if !scanSafeValues(v) || queryBodyDestructiveAction(v) {
 		return ""
 	}
 	cleaned := stripSensitiveKeys(v)
@@ -130,13 +184,61 @@ func sanitizedQueryBody(body string) string {
 	return string(raw)
 }
 
-// scanSafeValues refuses credential/marker-shaped string
-// values anywhere in the decoded body.
+// credentialShaped reports whether s carries a
+// Bearer/Basic credential with any separator a header
+// parser might honour ("Bearer\tx", "bearer:x"), not
+// only the single-space spelling. A bare scheme name
+// ("basic", "basic-auth") is a filter value, not a
+// credential, and passes.
+func credentialShaped(s string) bool {
+	lower := strings.ToLower(s)
+	for _, scheme := range []string{"bearer", "basic"} {
+		for from := 0; ; {
+			i := strings.Index(lower[from:], scheme)
+			if i < 0 {
+				break
+			}
+			i += from
+			from = i + len(scheme)
+			if i > 0 && lower[i-1] >= 'a' && lower[i-1] <= 'z' {
+				continue
+			}
+			rest := lower[i+len(scheme):]
+			if rest == "" {
+				continue
+			}
+			switch rest[0] {
+			case ' ', '\t', ':', '=', '/':
+				if strings.Trim(rest, " \t:=/") != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// markerShaped reports whether s carries the canary or
+// the {{marker}} placeholder in any inner spacing.
+func markerShaped(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "b0la-canary-") {
+		return true
+	}
+	compact := strings.NewReplacer(" ", "", "\t", "").Replace(lower)
+	return strings.Contains(compact, "{{marker}}")
+}
+
+// scanSafeValues refuses credential/marker-shaped
+// strings anywhere in the decoded body, keys included:
+// {"{{marker}}":1} would otherwise draft the
+// placeholder as a filter key (wave 7A).
 func scanSafeValues(v any) bool {
 	switch t := v.(type) {
 	case map[string]any:
-		for _, val := range t {
-			if !scanSafeValues(val) {
+		for k, val := range t {
+			if markerShaped(k) || credentialShaped(k) ||
+				!scanSafeValues(val) {
 				return false
 			}
 		}
@@ -147,14 +249,91 @@ func scanSafeValues(v any) bool {
 			}
 		}
 	case string:
-		lower := strings.ToLower(t)
-		if strings.Contains(lower, "b0la-canary-") ||
-			strings.Contains(lower, "{{marker}}") ||
-			strings.Contains(lower, "bearer ") {
+		if markerShaped(t) || credentialShaped(t) {
 			return false
 		}
 	}
 	return true
+}
+
+// queryBodyDestructiveAction closes the QUERY filter
+// shapes the shared readbody gate word-splits too
+// narrowly (wave 7A, mirrors planlint): an
+// action-shaped key whose value is an array/object
+// carrying the destructive name, or a string spelling
+// it with '/'/':' separators. GraphQL envelopes are
+// exempt: variables are query arguments.
+func queryBodyDestructiveAction(v any) bool {
+	if top, ok := v.(map[string]any); ok {
+		for key := range top {
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "query", "mutation", "operationname", "variables":
+				return false
+			}
+		}
+	}
+	destructive := map[string]bool{
+		"delete": true, "remove": true, "destroy": true,
+		"wipe": true, "purge": true, "transfer": true,
+		"grant": true, "revoke": true, "reset": true,
+		"share": true, "archive": true, "publish": true,
+		"duplicate": true, "clone": true, "star": true,
+		"pin": true, "approve": true, "reject": true,
+		"restore": true, "undelete": true,
+		"update": true, "create": true, "put": true,
+		"patch": true, "post": true, "mutation": true,
+	}
+	var valueWalk func(any) bool
+	valueWalk = func(v any) bool {
+		switch t := v.(type) {
+		case map[string]any:
+			for _, val := range t {
+				if valueWalk(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, val := range t {
+				if valueWalk(val) {
+					return true
+				}
+			}
+		case string:
+			for _, w := range segmentWords(t) {
+				if destructive[w] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var walk func(any) bool
+	walk = func(v any) bool {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, val := range t {
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "action", "operation", "op", "cmd",
+					"command", "verb", "type", "kind",
+					"intent":
+					if valueWalk(val) {
+						return true
+					}
+				}
+				if walk(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, val := range t {
+				if walk(val) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(v)
 }
 
 func stripSensitiveKeys(v any) any {
@@ -209,6 +388,13 @@ func DraftWithPeer(exchanges []models.Exchange, ownerLabel, peerLabel string) []
 		idIdx    []int
 		resource string
 	}
+	// Swap URLs strip the ordinary query string, so
+	// peer matching ignores it too (wave 18B): owner
+	// ?view=full pairs with peer ?view=summary.
+	peerKey := func(template string) string {
+		key, _, _ := strings.Cut(template, "?")
+		return key
+	}
 	firstByTemplate := func(label string) map[string]concrete {
 		out := map[string]concrete{}
 		for _, ex := range exchanges {
@@ -219,7 +405,7 @@ func DraftWithPeer(exchanges []models.Exchange, ownerLabel, peerLabel string) []
 				continue
 			}
 			cleaned := cleanDraftURL(ex.URL)
-			_, objectURL, ok := splitTrailingAction(cleaned)
+			_, _, objectURL, ok := splitTrailingAction(cleaned)
 			if !ok {
 				continue
 			}
@@ -227,7 +413,7 @@ func DraftWithPeer(exchanges []models.Exchange, ownerLabel, peerLabel string) []
 			if !ok {
 				continue
 			}
-			if _, dup := out[template]; dup {
+			if _, dup := out[peerKey(template)]; dup {
 				continue
 			}
 			u, err := url.Parse(objectURL)
@@ -248,7 +434,7 @@ func DraftWithPeer(exchanges []models.Exchange, ownerLabel, peerLabel string) []
 			if len(idIdx) < 2 {
 				continue
 			}
-			out[template] = concrete{url: objectURL, segments: segments, idIdx: idIdx, resource: resource}
+			out[peerKey(template)] = concrete{url: objectURL, segments: segments, idIdx: idIdx, resource: resource}
 		}
 		return out
 	}
@@ -266,7 +452,7 @@ func DraftWithPeer(exchanges []models.Exchange, ownerLabel, peerLabel string) []
 			continue
 		}
 		cleaned := cleanDraftURL(ex.URL)
-		_, objectURL, ok := splitTrailingAction(cleaned)
+		_, _, objectURL, ok := splitTrailingAction(cleaned)
 		if !ok {
 			continue
 		}
@@ -275,8 +461,8 @@ func DraftWithPeer(exchanges []models.Exchange, ownerLabel, peerLabel string) []
 			continue
 		}
 		seenTemplate[template] = true
-		own, hasOwn := ownerByTemplate[template]
-		peer, hasPeer := peerByTemplate[template]
+		own, hasOwn := ownerByTemplate[peerKey(template)]
+		peer, hasPeer := peerByTemplate[peerKey(template)]
 		if !hasOwn || !hasPeer {
 			continue
 		}

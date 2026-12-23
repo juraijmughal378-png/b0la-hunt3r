@@ -79,6 +79,17 @@ func FoldPathSegment(segment string) string {
 }
 
 func foldPathSegment(segment string) string {
+	// Template/markup injection (wave 7B, 2026-12-22):
+	// endpoint templates are printed into reports other
+	// tools render, so a segment carrying template-engine
+	// delimiters, markup or control characters folds
+	// instead of printing verbatim. Single-brace
+	// parameter spellings ({id}, {userId}) and Flask-style
+	// <id> are the structure templates exist to print and
+	// stay.
+	if templateInjectionSegment(segment) {
+		return "{redacted}"
+	}
 	if IsTokenPathSegment(segment) {
 		return "{redacted}"
 	}
@@ -772,4 +783,139 @@ func foldHostLabels(host string) string {
 		}
 	}
 	return strings.Join(labels, ".")
+}
+
+// templateDelimiters are the opener/closer spellings of
+// the common template engines (Jinja/Twig/Nunjucks,
+// ERB/EJS, EL/SpEL, Thymeleaf, Ruby/JS interpolation).
+var templateDelimiters = []string{
+	"{{", "}}", "{%", "%}", "${", "#{", "*{",
+	"<%", "%>", "[[", "]]",
+}
+
+// templateInjectionSegment reports whether a segment
+// carries template delimiters, markup, a markdown link,
+// a backtick or control characters — in plain form or in
+// a percent/entity/fullwidth/zero-width spelling that
+// decodes or renders to the same payload.
+func templateInjectionSegment(segment string) bool {
+	// Fast path: no trigger byte and pure ASCII means no
+	// plain or encoded spelling can be present.
+	trigger := false
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		if c < 0x20 || c == 0x7f || c >= 0x80 {
+			trigger = true
+			break
+		}
+		switch c {
+		case '{', '}', '$', '#', '*', '<', '%', '[', ']', '`', '&':
+			trigger = true
+		}
+		if trigger {
+			break
+		}
+	}
+	if !trigger {
+		return false
+	}
+	s := segment
+	for pass := 0; pass < 4; pass++ {
+		if templateInjectionText(s) {
+			return true
+		}
+		next := normalizeLookalikes(s)
+		if decoded, err := url.PathUnescape(next); err == nil {
+			next = decoded
+		}
+		if next == s {
+			return false
+		}
+		s = next
+	}
+	return templateInjectionText(s)
+}
+
+func templateInjectionText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	for _, delim := range templateDelimiters {
+		if strings.Contains(s, delim) {
+			return true
+		}
+	}
+	if strings.Contains(s, "](") || strings.Contains(s, "`") {
+		return true
+	}
+	// Markup: '<' opening a tag/comment/PI. A bare
+	// placeholder (<id>, <int:id>) is route structure;
+	// a bare HTML tag name (<script>) is markup.
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		c := s[i+1]
+		if c == '/' || c == '!' || c == '?' {
+			return true
+		}
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') {
+			// A placeholder-shaped <name>/<converter:name>
+			// glued into a segment (file-<id>) is structure;
+			// anything else tag-shaped is markup.
+			if end := strings.IndexByte(s[i:], '>'); end > 0 &&
+				placeholderSegment(s[i:i+end+1]) {
+				i += end
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// placeholderSegment reports whether the whole segment is
+// a Flask-style parameter placeholder: <name> or
+// <converter:name>, where a bare name is not an HTML tag.
+func placeholderSegment(s string) bool {
+	if len(s) < 3 || s[0] != '<' || s[len(s)-1] != '>' {
+		return false
+	}
+	inner := s[1 : len(s)-1]
+	name := inner
+	if i := strings.Index(inner, ":"); i >= 0 {
+		if !isPlaceholderName(inner[:i]) {
+			return false
+		}
+		name = inner[i+1:]
+	} else if htmlTagNames[strings.ToLower(inner)] {
+		return false
+	}
+	return isPlaceholderName(name)
+}
+
+func isPlaceholderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+var htmlTagNames = map[string]bool{
+	"a": true, "audio": true, "base": true, "body": true,
+	"button": true, "div": true, "embed": true, "form": true,
+	"frame": true, "head": true, "html": true, "iframe": true,
+	"img": true, "input": true, "link": true, "meta": true,
+	"object": true, "p": true, "script": true, "span": true,
+	"style": true, "svg": true, "table": true, "title": true,
+	"video": true,
 }

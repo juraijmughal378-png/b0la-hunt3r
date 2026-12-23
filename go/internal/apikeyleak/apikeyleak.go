@@ -201,6 +201,10 @@ var labelledArrayOpenRe = regexp.MustCompile(
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	numericRe = regexp.MustCompile(`^\d+$`)
+	// stripeNonSecretRe matches Stripe test secret /
+	// restricted keys and publishable keys (live or
+	// test): shapes that are not credentials.
+	stripeNonSecretRe = regexp.MustCompile(`^(?:[rs]k_test|pk_(?:live|test))_[A-Za-z0-9]{8,}$`)
 )
 
 // placeholderFragments mark values that are documentation
@@ -279,7 +283,8 @@ func (e Entry) Detail() string {
 		// identity in the rendered line.
 		identity = normaliseIdentity(identity)
 		if identity == "" || strings.Contains(identity, "@") ||
-			carriesKeyShape(identity) || seenIdentity[identity] {
+			carriesKeyShape(identity) || digitHeavy(identity) ||
+			seenIdentity[identity] {
 			continue
 		}
 		seenIdentity[identity] = true
@@ -315,6 +320,21 @@ func (e Entry) Detail() string {
 	default:
 		return fmt.Sprintf("%s (%s) — unknown verdict, could not be judged", where, seen)
 	}
+}
+
+// digitHeavy reports whether a label carries seven or
+// more digits — phone/SSN/account-number shaped. Such a
+// label is personal data, not a name to print (the
+// piileak inventory applies the same rule); ownership
+// comparison still uses the full label internally.
+func digitHeavy(label string) bool {
+	digits := 0
+	for _, r := range label {
+		if r >= '0' && r <= '9' {
+			digits++
+		}
+	}
+	return digits >= 7
 }
 
 // cleanDetailField drops control/format runes from a
@@ -427,7 +447,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.entry.Hits++
 		}
 		if label := normaliseIdentity(ex.IdentityLabel); label != "" &&
-			!strings.Contains(label, "@") && !carriesKeyShape(label) {
+			!strings.Contains(label, "@") && !carriesKeyShape(label) &&
+			!digitHeavy(label) {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
@@ -620,6 +641,13 @@ func scan(text, location string) []occurrence {
 	}
 	addLabelled := func(value string) {
 		value = strings.TrimRight(value, ".,;!")
+		// Stripe test keys and publishable keys are not
+		// credentials (package doc): the provider pattern
+		// already excludes them, so a secret-named field
+		// must not re-add them as labelled secrets.
+		if stripeNonSecretRe.MatchString(value) {
+			return
+		}
 		// A URL parked in a secret-named field is an
 		// endpoint, not a credential (the interior
 		// colon the bot-token shape needs would
@@ -730,7 +758,26 @@ func isPlaceholder(value string) bool {
 		return false
 	}
 	lowered := strings.ToLower(value)
+	// A short unit repeated to fill the value
+	// (aaaa…, abab…, nullnull…) is filler, not a
+	// credential: no real key is exactly periodic.
+	if len(lowered) >= 16 {
+		for unit := 1; unit <= 8; unit++ {
+			if len(lowered)%unit != 0 {
+				continue
+			}
+			if strings.Repeat(lowered[:unit], len(lowered)/unit) == lowered {
+				return true
+			}
+		}
+	}
 	for _, fragment := range placeholderFragments {
+		// A placeholder word repeated to fill a token
+		// (ghp_exampleexample…) is documentation even
+		// though each occurrence is glued to the next.
+		if strings.Count(lowered, fragment) >= 2 {
+			return true
+		}
 		if fragment == "xxxx" || fragment == "00000000" || fragment == "12345678" || fragment == "abcdefgh" {
 			if strings.HasPrefix(lowered, fragment) || strings.HasSuffix(lowered, fragment) ||
 				strings.Count(lowered, fragment) >= 2 {
