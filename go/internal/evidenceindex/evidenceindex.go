@@ -19,7 +19,19 @@
 // Symlinked subdirectories are not followed.
 //
 // Each pack is parsed strictly (proofcontract.Parse) and
-// validated (proofcontract.Validate). A pack that fails
+// validated (proofcontract.Validate). A pack carrying a
+// packverify manifest (manifest.json, sealed at write
+// time since 2026-12-22) must also pass
+// packverify.VerifyDir: a sealed pack whose artefacts
+// were edited, swapped or added to after generation
+// indexes as invalid with the integrity problems named,
+// however clean evidence-pack.json still looks alone
+// (wave 2D 2026-12-22). A pack with no manifest is a
+// legacy pack: it is indexed on the contract bar alone,
+// exactly as before — stripping a manifest therefore
+// evades the index's integrity bar, and verify-pack
+// (which refuses manifest-less packs outright) remains
+// the hard check before a pack is trusted. A pack that fails
 // to parse yields an invalid entry with the parse error
 // as its sole problem and no summary fields filled in,
 // since nothing in it can be trusted. A pack that parses
@@ -62,7 +74,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safefile"
 )
 
 // PackFile is the file name expected inside each pack
@@ -130,7 +144,7 @@ func Scan(root string) ([]Entry, error) {
 
 	entries := []Entry{}
 	if _, err := os.Lstat(filepath.Join(root, PackFile)); err == nil || !os.IsNotExist(err) {
-		entries = append(entries, scanDir(root))
+		entries = append(entries, scanDir(root, true))
 	}
 
 	dirEntries, err := os.ReadDir(root)
@@ -171,12 +185,12 @@ func Scan(root string) ([]Entry, error) {
 						truncated = true
 						break
 					}
-					entries = append(entries, scanDir(gc))
+					entries = append(entries, scanDir(gc, false))
 				}
 				continue
 			}
 		}
-		entries = append(entries, scanDir(sub))
+		entries = append(entries, scanDir(sub, false))
 	}
 	if truncated {
 		entries = append(entries, redactEntry(Entry{
@@ -254,8 +268,90 @@ func scanError(err error) error {
 }
 
 // scanDir indexes a single pack directory. It never
-// fails: every problem becomes an invalid entry.
-func scanDir(dir string) Entry {
+// fails: every problem becomes an invalid entry. The
+// contract bar runs first; then, when the pack carries
+// a manifest, the packverify integrity bar runs too
+// and its problems merge in (minus the contract
+// problems VerifyDir repeats, which the contract bar
+// already reported in its own wording).
+func scanDir(dir string, isRoot bool) Entry {
+	if !isRoot {
+		// Symlinked subdirectories are skipped at
+		// listing time; one swapped in between the
+		// listing and here must not be followed into
+		// an outside pack either (lane H 2026-12-23).
+		// The root itself may be a symlink: that is
+		// the caller's explicit choice.
+		if info, err := os.Lstat(dir); err == nil &&
+			info.Mode()&os.ModeSymlink != 0 {
+			return redactEntry(Entry{
+				Dir:      dir,
+				Problems: []string{"pack directory is a symlink; not followed"},
+			})
+		}
+	}
+	entry := scanDirContract(dir)
+	if _, err := os.Lstat(filepath.Join(dir, packverify.ManifestFile)); err != nil {
+		if !os.IsNotExist(err) {
+			entry.Problems = append(entry.Problems,
+				fmt.Sprintf("cannot inspect %s; integrity not verified", packverify.ManifestFile))
+			entry.Valid = false
+			entry.Problems = normaliseProblems(entry.Problems)
+		}
+		return entry
+	}
+	res := packverify.VerifyDir(dir)
+	merged := false
+	for _, problem := range res.Problems {
+		if isContractDuplicate(problem, entry.Problems) {
+			continue // contract bar already reported it
+		}
+		entry.Problems = append(entry.Problems, "integrity: "+problem)
+		merged = true
+	}
+	if merged || !res.Valid {
+		entry.Valid = false
+		if len(entry.Problems) == 0 {
+			// Fail closed and visibly (wave10C): an
+			// invalid verdict must always name a
+			// reason in the index, never render as an
+			// unexplained "no".
+			entry.Problems = append(entry.Problems,
+				"integrity: pack verification failed")
+		}
+		entry.Problems = normaliseProblems(entry.Problems)
+	}
+	return entry
+}
+
+// isContractDuplicate reports whether a VerifyDir
+// problem is the contract bar's own finding repeated
+// with VerifyDir's "evidence-pack.json: " prefix, in
+// which case scanDirContract already reported it.
+// Wave10C (2026-12-22): the previous check dropped
+// *every* problem with that prefix, so an integrity
+// problem that merely begins with it (an uncovered
+// file named "evidence-pack.json: evil") was silently
+// swallowed and the tamper reason never reached the
+// index. Only an exact repeat of a problem the
+// contract bar produced is a duplicate: Validate
+// problems verbatim, and the parse error inside
+// "cannot parse evidence-pack.json: <err>".
+func isContractDuplicate(problem string, contractProblems []string) bool {
+	rest, ok := strings.CutPrefix(problem, PackFile+": ")
+	if !ok {
+		return false
+	}
+	for _, p := range contractProblems {
+		if p == rest || strings.HasSuffix(p, PackFile+": "+rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// scanDirContract is the proof-contract half of scanDir.
+func scanDirContract(dir string) Entry {
 	entry := Entry{Dir: dir, Problems: []string{}}
 
 	packPath := filepath.Join(dir, PackFile)
@@ -283,7 +379,11 @@ func scanDir(dir string) Entry {
 			fmt.Sprintf("%s too large: %d bytes exceeds %d byte cap", PackFile, info.Size(), maxPackBytes))
 		return redactEntry(entry)
 	}
-	f, err := os.Open(packPath)
+	// safefile, not os.Open (wave 2D 2026-12-22): a pack
+	// file swapped for a symlink or FIFO between the
+	// Lstat above and here must be refused, not followed
+	// or blocked on, before the SameFile check can run.
+	f, err := safefile.OpenRead(packPath)
 	if err != nil {
 		entry.Problems = append(entry.Problems,
 			fmt.Sprintf("cannot read %s: %v", PackFile, err))
@@ -618,8 +718,18 @@ func unescapeLiteralEscapes(s string) string {
 var (
 	// Raw marker in any case, with separator variants
 	// between the prefix parts and inside the hex body.
+	// Lane H (2026-12-23): the separator class covers
+	// every punctuation a field or directory name can
+	// carry (b0la+canary-…, b0la#canary-… previously
+	// indexed raw and valid), and the prefix letters
+	// accept Cyrillic/Greek confusables (b0la-c\u0430nary-…)
+	// whose hex body is just as readable.
 	markerRe = regexp.MustCompile(
-		`(?i)b0la[-_ .:/\\|]+canary[-_ .:/\\|]+(?:[0-9a-f][-_ .:/\\|]?){31}[0-9a-f]`)
+		`(?i)b[0o\x{043e}\x{03bf}]l[a\x{0430}\x{03b1}]` +
+			`[-_ .:/\\|+#@%=;~]+` +
+			`c[a\x{0430}\x{03b1}]n[a\x{0430}\x{03b1}]r[y\x{0443}\x{03b3}]` +
+			`[-_ .:/\\|+#@%=;~]+` +
+			`(?:[0-9a-f][-_ .:/\\|+#@%=;~]?){31}[0-9a-f]`)
 	encodedMarkerRe = regexp.MustCompile(encodedMarkerPattern())
 
 	cookieRe = regexp.MustCompile(
@@ -630,7 +740,7 @@ var (
 	authHeaderRe = regexp.MustCompile(
 		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|token|apikey|api-key|digest|hmac|negotiate|ntlm|aws4-hmac-sha256)\s+)?[^\s,;]+(?:\s*,\s*[a-z][a-z0-9_-]*=(?:"[^"]*"|[^\s,;]+))*`)
 	bearerRe = regexp.MustCompile(
-		`(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=-]{4,})`)
+		`(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=:-]{4,})`)
 	userinfoRe = regexp.MustCompile(
 		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	encodedUserinfoRe = regexp.MustCompile(
@@ -680,14 +790,31 @@ var (
 	// hex bytes (62:30:6c:… / 62 30 6c …) and base64 in
 	// space-separated groups. Candidates are only
 	// redacted when they actually decode to a marker.
-	hexBytesRe = regexp.MustCompile(`\b(?:[0-9a-fA-F]{2}[-: ]){43,}[0-9a-fA-F]{2}\b`)
+	// Separator-chunked hex bytes with any separator a
+	// field can carry, 0x-prefixed bytes included
+	// (lane H 2026-12-23): 62_30_6c…, 62.30.6c… and
+	// 0x62,0x30,… previously indexed raw. Candidates
+	// are only redacted when they decode to a marker.
+	hexBytesRe = regexp.MustCompile(
+		`\b(?:0[xX])?[0-9a-fA-F]{2}(?:[-: ._/,]+(?:0[xX])?[0-9a-fA-F]{2}){43,}\b`)
 	// A run of space-separated token chunks: base64/hex of
 	// a marker wrapped at any width (4, 16, 32…), possibly
 	// preceded by ordinary long words. redactChunkedEncoded
 	// tries contiguous chunk subsequences, so prose before
 	// the encoding cannot swallow it.
-	chunkedRunRe = regexp.MustCompile(`(?:[A-Za-z0-9+/=_-]{4,} )+[A-Za-z0-9+/=_-]{2,}`)
-	chunkRe      = regexp.MustCompile(`[A-Za-z0-9+/=_-]+`)
+	chunkedRunRe    = regexp.MustCompile(`(?:[A-Za-z0-9+/=_-]{4,} )+[A-Za-z0-9+/=_-]{2,}`)
+	chunkRe         = regexp.MustCompile(`[A-Za-z0-9+/=_-]+`)
+	hexBytesStripRe = regexp.MustCompile(`(?i)0x|[-: ._/,]+`)
+	// Dot-chunked base64/hex of a marker, wrapped at any
+	// width (lane H 2026-12-23).
+	dotChunkedRunRe = regexp.MustCompile(
+		`(?:[A-Za-z0-9+/=_-]{4,}\.)+[A-Za-z0-9+/=_-]{2,}`)
+	// password-<value> / token-<value> names and fields
+	// (lane H 2026-12-23): no [=:] separator, so the
+	// assignment patterns never saw them. Prose
+	// compounds are excluded in redactSecrets.
+	dashSecretRe = regexp.MustCompile(
+		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling
@@ -745,6 +872,26 @@ func markerHashForm(marker string) string {
 	return "canary-sha256:" + canary.Hash(strings.ToLower(marker))
 }
 
+// markerHexTail returns the marker's 32 hex characters
+// from the tail of a matched spelling, whatever
+// separators or confusable letters the prefix used
+// (lane H 2026-12-23: searching the match for the
+// literal "canary" fails on a confusable spelling).
+func markerHexTail(m string) string {
+	var tail []byte
+	for i := len(m) - 1; i >= 0 && len(tail) < 32; i-- {
+		c := m[i]
+		if ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F') {
+			tail = append(tail, c)
+		}
+	}
+	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
+		tail[i], tail[j] = tail[j], tail[i]
+	}
+	return strings.ToLower(string(tail))
+}
+
 // redactSecrets replaces raw canary markers (every
 // spelling above, plus base64/hex encodings of the whole
 // marker) and ordinary secrets/tokens with redacted
@@ -772,21 +919,32 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 	s = schemeRelativeUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
 	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	s = assignRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = dashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := dashSecretRe.FindStringSubmatch(m)
+		value := strings.ToLower(parts[3])
+		for _, word := range []string{
+			"reset", "policy", "manager", "field", "input",
+			"hash", "strength", "expired", "change",
+			"recovery", "less", "based", "protected",
+			"count", "key", "token", "secret", "auth",
+			"header", "file", "name", "value", "bearing",
+		} {
+			if value == word || strings.HasPrefix(value, word+"-") ||
+				strings.HasPrefix(value, word+"_") ||
+				strings.HasPrefix(value, word+".") ||
+				strings.HasPrefix(value, word+"=") {
+				return m
+			}
+		}
+		return parts[1] + parts[2] + "[redacted]"
+	})
 	s = passwordIsRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = jwtRe.ReplaceAllString(s, "[redacted]")
 	s = knownTokenRe.ReplaceAllString(s, "[redacted]")
 	s = pemRe.ReplaceAllString(s, "[redacted]")
 
 	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
-		lower := strings.ToLower(m)
-		rest := lower[strings.Index(lower, "canary")+len("canary"):]
-		var hexPart strings.Builder
-		for _, c := range rest {
-			if ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') {
-				hexPart.WriteRune(c)
-			}
-		}
-		return markerHashForm(canary.MarkerPrefix + hexPart.String())
+		return markerHashForm(canary.MarkerPrefix + markerHexTail(m))
 	})
 	s = encodedMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
 		// Peel mixed percent/entity layers; a match that
@@ -813,13 +971,14 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		return "[redacted]"
 	})
 	s = hexBytesRe.ReplaceAllStringFunc(s, func(m string) string {
-		joined := strings.NewReplacer("-", "", ":", "", " ", "").Replace(m)
+		joined := hexBytesStripRe.ReplaceAllString(m, "")
 		if redacted := redactEncodedToken(joined); redacted != joined {
 			return redacted
 		}
 		return m
 	})
 	s = redactChunkedEncoded(s)
+	s = redactDotChunkedEncoded(s)
 	s = tokenRe.ReplaceAllStringFunc(s, redactEncodedToken)
 
 	if truncatedInput {
@@ -851,8 +1010,18 @@ var chunkedMarkerFragments = []string{
 // through untouched. The fragment prefilter and the
 // joined-length cap bound the work on hostile input.
 func redactChunkedEncoded(s string) string {
-	return chunkedRunRe.ReplaceAllStringFunc(s, func(m string) string {
-		joinedAll := strings.ReplaceAll(m, " ", "")
+	return redactChunkedRun(s, chunkedRunRe, " ")
+}
+
+// redactDotChunkedEncoded is redactChunkedEncoded for
+// dot-separated chunks (lane H 2026-12-23).
+func redactDotChunkedEncoded(s string) string {
+	return redactChunkedRun(s, dotChunkedRunRe, ".")
+}
+
+func redactChunkedRun(s string, runRe *regexp.Regexp, sep string) string {
+	return runRe.ReplaceAllStringFunc(s, func(m string) string {
+		joinedAll := strings.ReplaceAll(m, sep, "")
 		found := false
 		for _, frag := range chunkedMarkerFragments {
 			if strings.Contains(joinedAll, frag) ||
@@ -900,33 +1069,39 @@ func redactChunkedEncoded(s string) string {
 // base64 or hex encoding of text containing a raw marker
 // (or a bearer credential) with the marker's hash form.
 // Ordinary long tokens — hashes, identifiers — decode to
-// no marker and pass through untouched.
+// no marker and pass through untouched. Hyphen/underscore
+// chunk separators are also tried stripped (lane H
+// 2026-12-23): a base64 marker joined with - or _
+// previously failed to decode and indexed raw; a variant
+// is only redacted when it actually decodes to a marker
+// or credential, so base64url tokens that legitimately
+// carry - and _ are untouched unless they decode to one.
 func redactEncodedToken(token string) string {
-	// A 0x-prefixed hex encoding is still a hex encoding.
-	hexToken := token
-	if len(hexToken) > 2 && hexToken[0] == '0' &&
-		(hexToken[1] == 'x' || hexToken[1] == 'X') {
-		hexToken = hexToken[2:]
-	}
-	if decoded, ok := decodeHexToken(hexToken); ok {
-		if m := markerRe.FindString(decoded); m != "" {
-			return markerHashForm(m)
+	variants := []string{token,
+		strings.ReplaceAll(token, "-", ""),
+		strings.ReplaceAll(token, "_", ""),
+		strings.NewReplacer("-", "", "_", "").Replace(token)}
+	for _, variant := range variants {
+		if decoded, ok := decodeHexToken(variant); ok {
+			if m := markerRe.FindString(decoded); m != "" {
+				return markerHashForm(m)
+			}
 		}
-	}
-	if decoded, ok := decodeBase64Token(token); ok {
-		if m := markerRe.FindString(decoded); m != "" {
-			return markerHashForm(m)
+		if decoded, ok := decodeBase64Token(variant); ok {
+			if m := markerRe.FindString(decoded); m != "" {
+				return markerHashForm(m)
+			}
+			if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
+				return "[redacted]"
+			}
 		}
-		if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
-			return "[redacted]"
-		}
-	}
-	if decoded, ok := decodeBase32Token(token); ok {
-		if m := markerRe.FindString(decoded); m != "" {
-			return markerHashForm(m)
-		}
-		if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
-			return "[redacted]"
+		if decoded, ok := decodeBase32Token(variant); ok {
+			if m := markerRe.FindString(decoded); m != "" {
+				return markerHashForm(m)
+			}
+			if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
+				return "[redacted]"
+			}
 		}
 	}
 	return token
@@ -954,6 +1129,11 @@ func decodeBase32Token(token string) (string, bool) {
 }
 
 func decodeHexToken(token string) (string, bool) {
+	// A 0x-prefixed hex encoding is still a hex encoding.
+	if len(token) > 2 && token[0] == '0' &&
+		(token[1] == 'x' || token[1] == 'X') {
+		token = token[2:]
+	}
 	if len(token) < 88 {
 		return "", false
 	}

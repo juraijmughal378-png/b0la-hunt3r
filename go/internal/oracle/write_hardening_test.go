@@ -183,16 +183,19 @@ func TestJudgeWritePostClassStateTransition(t *testing.T) {
 func TestWriteFindingTitlePerClass(t *testing.T) {
 	for _, tc := range []struct {
 		class Class
+		rule  string
 		title string
 	}{
-		{ClassObjectDelete, "BOLA: bob deleted alice's private object"},
-		{ClassObjectWrite, "BOLA: bob modified alice's private object"},
-		{ClassStateTransition, "BOLA: bob transitioned state of alice's private object"},
+		{ClassObjectDelete, RuleStateDeleted, "BOLA: bob deleted alice's private object"},
+		{ClassObjectWrite, RuleStateAltered, "BOLA: bob modified alice's private object"},
+		{ClassStateTransition, RuleStateAltered, "BOLA: bob transitioned state of alice's private object"},
 	} {
 		t.Run(string(tc.class), func(t *testing.T) {
 			d := Decision{
-				Verdict: Confirmed, Class: tc.class, Reportable: true, Reproductions: 2,
+				Verdict: Confirmed, Class: tc.class, Rule: tc.rule,
+				Reportable: true, Reproductions: 2,
 				OwnerLabel: "alice", AccessedAs: "bob",
+				MarkerHash: strings.Repeat("a", 64),
 			}
 			f, ok := d.WriteFinding("http://127.0.0.1/notes/obj-1")
 			if !ok {

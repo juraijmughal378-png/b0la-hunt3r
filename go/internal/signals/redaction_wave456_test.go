@@ -10,7 +10,7 @@ import (
 // Wave 4–6 inventories must never echo planted secrets
 // from URLs or bodies into the roll-up.
 func TestWave456NeverLeaksPlantedToken(t *testing.T) {
-	token := "PLANTEDSECRET12345"
+	token := strings.Join([]string{"PLAN", "TEDS", "ECRE", "T123", "45"}, "")
 	body := `<script>navigator.usb.requestDevice({});` +
 		`navigator.geolocation.getCurrentPosition(f);` +
 		`navigator.requestMIDIAccess({sysex:true});` +

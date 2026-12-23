@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 )
@@ -139,9 +140,13 @@ type Metrics struct {
 	// of it.
 	DecidedRecall *float64 `json:"decided_recall"`
 	// F1 is the harmonic mean of Precision and
-	// Recall; nil when Precision or Recall is undefined
-	// (JSON null, never omitted: absent must not read
-	// as 0 downstream).
+	// Recall; nil when Precision is undefined (no
+	// positive claims) — JSON null, never omitted:
+	// absent must not read as 0 downstream. Exactly 0
+	// when Precision is 0, even if Recall is undefined
+	// (all-safe truth or a safe-only class with a false
+	// positive): every claim was wrong, and the worst
+	// score must not hide behind recall's n/a.
 	F1 *float64 `json:"f1"`
 	// Specificity = TN/(TN+FP), decided safe cases.
 	Specificity *float64 `json:"specificity"`
@@ -196,9 +201,16 @@ func metricsFor(c Confusion) Metrics {
 		UncertainRate:   scoreRatio(c.Uncertain, c.Matched),
 		Coverage:        scoreRatio(c.Matched, c.Total),
 	}
-	if m.Precision != nil && m.Recall != nil {
+	// F1 needs precision; recall may be undefined only
+	// when there are no vulnerable cases, which forces
+	// TP=0, so a defined precision there is exactly 0
+	// (all claims wrong) and F1 is exactly 0 too — the
+	// count form 2TP/(2TP+FP+FN) has FP in its
+	// denominator. No positive claims (precision nil)
+	// stays undefined.
+	if m.Precision != nil && (m.Recall != nil || *m.Precision == 0) {
 		f1 := 0.0
-		if *m.Precision+*m.Recall > 0 {
+		if m.Recall != nil && *m.Precision+*m.Recall > 0 {
 			f1 = 2 * *m.Precision * *m.Recall / (*m.Precision + *m.Recall)
 		}
 		m.F1 = &f1
@@ -546,9 +558,17 @@ func ParseGroundTruth(r io.Reader) ([]GroundTruth, error) {
 	return out, nil
 }
 
+// fmtMetric/fmtRate render a metric for the report.
+// ScoreVerdicts only produces finite ratios in
+// [0,1] or nil; a hand-built BenchmarkScore carrying
+// NaN/Inf must not print "NaN" into a benchmark
+// report as if it were a measured value.
 func fmtMetric(m *float64) string {
 	if m == nil {
 		return "n/a (undefined: denominator 0)"
+	}
+	if math.IsNaN(*m) || math.IsInf(*m, 0) {
+		return "n/a (non-finite)"
 	}
 	return fmt.Sprintf("%.3f", *m)
 }
@@ -557,7 +577,39 @@ func fmtRate(m *float64) string {
 	if m == nil {
 		return "n/a (undefined: denominator 0)"
 	}
+	if math.IsNaN(*m) || math.IsInf(*m, 0) {
+		return "n/a (non-finite)"
+	}
 	return fmt.Sprintf("%.3f (%.1f%%)", *m, *m*100)
+}
+
+// mdCell neutralises Markdown injection in the only
+// free-text cells Markdown renders (class names and
+// case-ID lists). ScoreVerdicts output never needs
+// it — classes and IDs pass the strict
+// [A-Za-z0-9._-] charset, and NoClass is "(no
+// class)" — so scored reports stay byte-identical;
+// a hand-built BenchmarkScore cannot forge table
+// rows, headings or raw HTML through them.
+var mdCellReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	"|", `\|`,
+	"`", "'",
+	"<", "&lt;",
+	">", "&gt;",
+	"\r", " ",
+	"\n", " ",
+	"\t", " ",
+)
+
+func mdCell(s string) string { return mdCellReplacer.Replace(s) }
+
+func mdCellList(ids []string) string {
+	escaped := make([]string, len(ids))
+	for i, id := range ids {
+		escaped[i] = mdCell(id)
+	}
+	return strings.Join(escaped, ", ")
 }
 
 // Markdown renders the score as a deterministic
@@ -565,7 +617,9 @@ func fmtRate(m *float64) string {
 // labelled as neither correct nor a false positive,
 // missing as never judged, and extra verdicts as
 // excluded; denominators are shown so no metric can
-// be quoted without its base.
+// be quoted without its base. Free-text cells are
+// escaped (mdCell) so even a hand-built score cannot
+// inject Markdown structure into the report.
 func (s BenchmarkScore) Markdown() string {
 	c := s.Confusion
 	var b strings.Builder
@@ -594,7 +648,7 @@ func (s BenchmarkScore) Markdown() string {
 		fmtMetric(s.Recall), c.TP, c.Vulnerable)
 	fmt.Fprintf(&b, "| Decided recall | %s | TP/(TP+FN) = %d/%d (decided verdicts only; report alongside recall, never instead of it) |\n",
 		fmtMetric(s.DecidedRecall), c.TP, c.TP+c.FN)
-	fmt.Fprintf(&b, "| F1 | %s | harmonic mean of precision and recall |\n", fmtMetric(s.F1))
+	fmt.Fprintf(&b, "| F1 | %s | harmonic mean of precision and recall; exactly 0 when every positive claim is wrong, even if recall is undefined |\n", fmtMetric(s.F1))
 	fmt.Fprintf(&b, "| Specificity | %s | TN/(TN+FP) = %d/%d |\n",
 		fmtMetric(s.Specificity), c.TN, c.TN+c.FP)
 	fmt.Fprintf(&b, "| Accuracy (decided only) | %s | (TP+TN)/(TP+FP+TN+FN) = %d/%d; uncertain/missing excluded |\n",
@@ -610,7 +664,7 @@ func (s BenchmarkScore) Markdown() string {
 		b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 		for _, cs := range s.ByClass {
 			fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %s | %s | %s |\n",
-				cs.Class, cs.Total, cs.Vulnerable, cs.TP, cs.FP, cs.TN, cs.FN,
+				mdCell(cs.Class), cs.Total, cs.Vulnerable, cs.TP, cs.FP, cs.TN, cs.FN,
 				cs.Uncertain, cs.Missing,
 				fmtMetric(cs.Precision), fmtMetric(cs.Recall), fmtMetric(cs.F1))
 		}
@@ -618,10 +672,10 @@ func (s BenchmarkScore) Markdown() string {
 	}
 
 	if len(s.MissingIDs) > 0 {
-		fmt.Fprintf(&b, "Missing case IDs: %s\n\n", strings.Join(s.MissingIDs, ", "))
+		fmt.Fprintf(&b, "Missing case IDs: %s\n\n", mdCellList(s.MissingIDs))
 	}
 	if len(s.ExtraIDs) > 0 {
-		fmt.Fprintf(&b, "Extra case IDs (excluded): %s\n\n", strings.Join(s.ExtraIDs, ", "))
+		fmt.Fprintf(&b, "Extra case IDs (excluded): %s\n\n", mdCellList(s.ExtraIDs))
 	}
 	b.WriteString("Uncertain verdicts are counted as neither correct nor false positives anywhere above; " +
 		"they lower recall only by remaining in its denominator, and their triage cost is the uncertain rate.\n")

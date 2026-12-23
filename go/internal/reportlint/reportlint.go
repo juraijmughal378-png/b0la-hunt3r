@@ -41,13 +41,19 @@ const (
 // Issue codes. Stable strings: callers and tests may match
 // on them, so do not rename casually.
 const (
-	CodeMissingTitle          = "missing_title"
-	CodeEmptyReportClaims     = "empty_report_claims_findings"
-	CodeNoFindings            = "no_findings"
-	CodeCountsMismatch        = "counts_mismatch"
-	CodeDuplicateFindingID    = "duplicate_finding_id"
-	CodeDuplicateEndpoint     = "duplicate_endpoint_class"
-	CodeMissingFindingID      = "missing_finding_id"
+	CodeMissingTitle       = "missing_title"
+	CodeEmptyReportClaims  = "empty_report_claims_findings"
+	CodeNoFindings         = "no_findings"
+	CodeCountsMismatch     = "counts_mismatch"
+	CodeDuplicateFindingID = "duplicate_finding_id"
+	CodeDuplicateEndpoint  = "duplicate_endpoint_class"
+	CodeMissingFindingID   = "missing_finding_id"
+	// Lane G 2026-12-23: a finding with no title (or no
+	// class) shipped clean; the client deliverable's
+	// finding list and severity-consistency checks both
+	// key off those fields.
+	CodeMissingFindingTitle   = "missing_finding_title"
+	CodeMissingFindingClass   = "missing_finding_class"
 	CodeMissingEndpoint       = "missing_endpoint"
 	CodeMissingIdentities     = "missing_identities"
 	CodeSameIdentity          = "owner_equals_attacker"
@@ -66,6 +72,9 @@ const (
 	CodeSecretShaped          = "secret_shaped_string"
 	CodeBlankEvidenceRef      = "blank_evidence_ref"
 	CodeMalformedEndpoint     = "malformed_endpoint"
+	// Wave12B 2026-12-22: terminal/log injection and
+	// bidi-override content shipped clean in every field.
+	CodeControlCharacters = "control_or_format_characters"
 )
 
 // Finding mirrors the report fields the gate needs. It is a
@@ -140,8 +149,22 @@ type Result struct {
 }
 
 // Pass reports whether the report may ship: no errors.
-// Warnings do not block.
-func (r Result) Pass() bool { return r.Summary.Errors == 0 }
+// Warnings do not block. Wave12B 2026-12-22: a hand-built
+// Result whose Summary was never filled in passed with an
+// error issue sitting in Issues, so the issue list itself
+// is checked too, not only the cached count.
+func (r Result) Pass() bool {
+	if r.Summary.Errors > 0 {
+		return false
+	}
+	for _, is := range r.Issues {
+		if strings.EqualFold(strings.TrimSpace(string(is.Severity)),
+			string(SeverityError)) {
+			return false
+		}
+	}
+	return true
+}
 
 // HasCode reports whether any issue carries code.
 func (r Result) HasCode(code string) bool {
@@ -209,31 +232,42 @@ func Lint(doc Document) Result {
 			"summary claims %d confirmed finding(s) but %d are listed as CONFIRMED",
 			*doc.Summary.ConfirmedFindings, confirmed)
 	}
+	// Wave12B 2026-12-22: aggregate the claimed breakdown
+	// by canonical severity before comparing. Comparing
+	// each raw key separately let {"high":1,"HIGH":1}
+	// pass against one listed finding while the summary
+	// breakdown summed to two.
+	claimedBySeverity := map[string]int{}
 	for _, sev := range sortedKeys(doc.Summary.BySeverity) {
-		want := doc.Summary.BySeverity[sev]
+		// Lane G 2026-12-23: a negative claim cancelled a
+		// positive one in the canonical aggregate
+		// ({"high":2,"HIGH":-1} passed against one listed
+		// finding). Counts cannot be negative.
+		if doc.Summary.BySeverity[sev] < 0 {
+			add(SeverityError, CodeCountsMismatch, "",
+				"summary severity breakdown contains a negative count")
+			continue
+		}
 		canon, ok := canonicalSeverity(sev)
 		if !ok {
 			add(SeverityError, CodeCountsMismatch, "",
 				"summary counts an unknown severity [value redacted]")
 			continue
 		}
-		if want != bySeverity[canon] {
+		claimedBySeverity[canon] += doc.Summary.BySeverity[sev]
+	}
+	for _, sev := range sortedKeys(claimedBySeverity) {
+		if want := claimedBySeverity[sev]; want != bySeverity[sev] {
 			add(SeverityError, CodeCountsMismatch, "",
 				"summary claims %d %s finding(s) but %d are listed",
-				want, canon, bySeverity[canon])
+				want, sev, bySeverity[sev])
 		}
 	}
 	// A severity present in findings but absent from a
 	// non-empty claimed breakdown is also a mismatch.
 	if len(doc.Summary.BySeverity) > 0 {
-		claimedSev := map[string]bool{}
-		for sev := range doc.Summary.BySeverity {
-			if canon, ok := canonicalSeverity(sev); ok {
-				claimedSev[canon] = true
-			}
-		}
 		for _, sev := range sortedKeys(bySeverity) {
-			if !claimedSev[sev] {
+			if _, ok := claimedBySeverity[sev]; !ok {
 				add(SeverityError, CodeCountsMismatch, "",
 					"summary severity breakdown omits %d listed %s finding(s)",
 					bySeverity[sev], sev)
@@ -252,8 +286,13 @@ func Lint(doc Document) Result {
 		// issues carry.
 		displayID := reportableFindingID(id)
 		if id != "" {
-			seenID[id]++
-			if seenID[id] == 2 {
+			// Wave12B: ids differing only by invisible
+			// format characters are the same id on the
+			// printed page, so they key the duplicate map
+			// in stripped form.
+			key := stripFormatChars(id)
+			seenID[key]++
+			if seenID[key] == 2 {
 				add(SeverityError, CodeDuplicateFindingID, displayID,
 					"finding id %q is used more than once", displayID)
 			}
@@ -356,6 +395,17 @@ func lintFinding(f Finding, add addFunc) {
 	if strings.TrimSpace(f.ID) == "" {
 		add(SeverityError, CodeMissingFindingID, "", "finding has no id")
 	}
+	if strings.TrimSpace(f.Title) == "" {
+		sevFor := SeverityWarning
+		if isConfirmed {
+			sevFor = SeverityError
+		}
+		add(sevFor, CodeMissingFindingTitle, id, "finding has no title")
+	}
+	if strings.TrimSpace(f.Class) == "" && isConfirmed {
+		add(SeverityWarning, CodeMissingFindingClass, id,
+			"CONFIRMED finding has no class; severity consistency cannot be checked")
+	}
 	if !knownVerdicts[verdict] {
 		add(SeverityError, CodeUnknownVerdict, id,
 			"verdict is not a recognised verdict [value redacted]")
@@ -379,9 +429,15 @@ func lintFinding(f Finding, add addFunc) {
 			sevFor = SeverityError
 		}
 		add(sevFor, CodeMissingEndpoint, id, "endpoint is empty")
-	} else if ep := strings.TrimSpace(f.Endpoint); !strings.HasPrefix(ep, "/") &&
-		!strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
-		add(SeverityWarning, CodeMalformedEndpoint, id,
+	} else if ep := strings.TrimSpace(f.Endpoint); malformedEndpoint(ep) {
+		// Lane G 2026-12-23: a missing endpoint on a
+		// CONFIRMED finding already errors; a garbage
+		// one ("not a url") only warned and shipped.
+		sevFor := SeverityWarning
+		if isConfirmed {
+			sevFor = SeverityError
+		}
+		add(sevFor, CodeMalformedEndpoint, id,
 			"endpoint is neither a path nor an http(s) URL [value redacted]")
 	}
 
@@ -391,7 +447,10 @@ func lintFinding(f Finding, add addFunc) {
 		if owner == "" || attacker == "" {
 			add(SeverityError, CodeMissingIdentities, id,
 				"CONFIRMED finding must name owner and attacker identities")
-		} else if strings.EqualFold(owner, attacker) {
+		} else if strings.EqualFold(stripFormatChars(owner),
+			stripFormatChars(attacker)) {
+			// Wave12B: "user-a" vs "user-a<ZWSP>" is the
+			// same identity on the printed page.
 			add(SeverityError, CodeSameIdentity, id,
 				"owner and attacker identities are the same; no cross-identity proof")
 		}
@@ -416,7 +475,7 @@ func lintFinding(f Finding, add addFunc) {
 		if strings.TrimSpace(f.FixRecommendation) == "" {
 			add(SeverityError, CodeMissingFix, id,
 				"CONFIRMED finding has no fix recommendation")
-		} else if len(strings.TrimSpace(f.FixRecommendation)) < 20 {
+		} else if weakFixText(f.FixRecommendation) {
 			add(SeverityWarning, CodeWeakFix, id,
 				"fix recommendation is too short to be actionable")
 		}
@@ -508,11 +567,36 @@ func actionOf(f Finding) string {
 	}
 }
 
+// weakFixText reports whether a fix recommendation is
+// too short or content-free to be actionable (lane G
+// 2026-12-23: twenty repeated characters passed the old
+// length-only check with no warning).
+func weakFixText(s string) bool {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) < 20 {
+		return true
+	}
+	if !strings.Contains(s, " ") {
+		return true // one token is not a recommendation
+	}
+	seen := map[rune]bool{}
+	for _, r := range s {
+		seen[r] = true
+	}
+	return len(seen) <= 3
+}
+
 func hasUsableRef(refs []string) bool {
 	for _, r := range refs {
-		if strings.TrimSpace(r) != "" {
-			return true
+		// Lane G 2026-12-23: "n/a" / "none" / "-" as the
+		// sole reference is the absence of evidence
+		// wearing a non-empty string.
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case "", "n/a", "na", "none", "-", "null", "pending",
+			"not available", "not-available":
+			continue
 		}
+		return true
 	}
 	return false
 }
@@ -537,19 +621,49 @@ func claimedTotal(s SummaryClaim) int {
 	return n
 }
 
-// normaliseEndpoint folds trailing slash and case in the
-// scheme/host part only loosely: duplicate detection is a
-// warning, so a simple fold is enough and deterministic.
+// malformedEndpoint reports whether an endpoint is neither
+// a plain path nor an http(s) URL. Wave12B 2026-12-22: a
+// protocol-relative "//host/path" (or "/\host") passed as a
+// path, raw whitespace/backslashes passed anywhere, and a
+// legitimate "HTTPS://" scheme was warned on.
+func malformedEndpoint(ep string) bool {
+	if strings.ContainsAny(ep, " \t\r\n\\") {
+		return true
+	}
+	lower := strings.ToLower(ep)
+	if strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	return !strings.HasPrefix(ep, "/") || strings.HasPrefix(ep, "//")
+}
+
+// normaliseEndpoint folds trailing slashes, fragment, query
+// and repeated slashes: duplicate detection is a warning, so
+// a simple fold is enough and deterministic. Wave12B:
+// "/api/orders//", "/api//orders" and "/api/orders#x" all
+// duplicated "/api/orders" undetected.
 func normaliseEndpoint(ep string) string {
 	ep = strings.TrimSpace(ep)
 	if ep == "" {
 		return ""
 	}
-	if i := strings.Index(ep, "?"); i >= 0 {
+	if i := strings.IndexAny(ep, "?#"); i >= 0 {
 		ep = ep[:i]
 	}
-	ep = strings.TrimSuffix(ep, "/")
-	return strings.ToLower(ep)
+	ep = strings.ToLower(ep)
+	scheme := ""
+	if i := strings.Index(ep, "://"); i >= 0 {
+		scheme, ep = ep[:i+3], ep[i+3:]
+	}
+	for strings.Contains(ep, "//") {
+		ep = strings.ReplaceAll(ep, "//", "/")
+	}
+	ep = scheme + ep
+	if trimmed := strings.TrimRight(ep, "/"); trimmed != "" {
+		ep = trimmed
+	}
+	return ep
 }
 
 func sortedKeys(m map[string]int) []string {
@@ -565,7 +679,17 @@ func sortedKeys(m map[string]int) []string {
 
 var placeholderRe = regexp.MustCompile(
 	`(?i)\b(todo|tbd|fixme|xxx|lorem\s+ipsum|placeholder|coming\s+soon|insert\s+here)\b` +
-		`|\[(insert|todo|tbd)[^\]]*\]|<insert[^>]*>|\{\{[^}]*\}\}`)
+		// Wave12B: "[YOUR NAME]" and a lowercase template
+		// variable "${client_name}" shipped clean; an
+		// uppercase "${API_KEY}" is an env reference in a
+		// fix recommendation and stays clean.
+		`|\[(insert|todo|tbd|your|client|company|name|date)[^\]]*\]` +
+		// Lane G 2026-12-23: "<client name>" / "<your
+		// company>" angle placeholders shipped clean;
+		// only "<insert" was covered. A bare "<id>" path
+		// parameter stays clean (not in the word list).
+		`|<(insert|your|client|company|name|date|todo|tbd)[^>]*>` +
+		`|\{\{[^}]*\}\}|(?-i:\$\{[a-z][a-z0-9_]*\})`)
 
 // Cheap necessary-condition prefilters (perf wave
 // 2026-12-22): profiling Lint100FindingsClean showed ~90%
@@ -621,6 +745,165 @@ func containsAnyFoldASCII(s string, needles []string) bool {
 	return false
 }
 
+// isFormatChar reports whether r is an invisible format /
+// bidi character. Wave12B 2026-12-22: a zero-width space
+// inside "ghp_<ZWSP>..." or "pass<ZWSP>word=..." split
+// every shape detector while rendering as the secret on
+// the printed page.
+func isFormatChar(r rune) bool {
+	return r == 0x00ad || r == 0x061c ||
+		(r >= 0x200b && r <= 0x200f) ||
+		(r >= 0x202a && r <= 0x202e) ||
+		r == 0x2060 || (r >= 0x2066 && r <= 0x2069) ||
+		r == 0xfeff
+}
+
+// stripFormatChars removes invisible format characters.
+// Detection-only: the original text is never rewritten.
+func stripFormatChars(s string) string {
+	if !hasNonASCII(s) || !strings.ContainsAny(s,
+		"\u00ad\u061c\u200b\u200c\u200d\u200e\u200f"+
+			"\u202a\u202b\u202c\u202d\u202e\u2060"+
+			"\u2066\u2067\u2068\u2069\ufeff") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isFormatChar(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// decodeForScan undoes one layer of percent- and numeric-
+// character-reference encoding for detection only:
+// "ghp%5F..." and "password&#61;..." render as the secret
+// in a URL/HTML report. Invalid sequences pass through
+// verbatim; the decoded form is never emitted.
+func decodeForScan(s string) string {
+	if !strings.Contains(s, "%") && !strings.Contains(s, "&#") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '%' && i+2 < len(s) {
+			if v, ok := hexByte(s[i+1], s[i+2]); ok {
+				b.WriteByte(v)
+				i += 3
+				continue
+			}
+		}
+		if s[i] == '&' && i+2 < len(s) && s[i+1] == '#' {
+			j := i + 2
+			base := 10
+			if j < len(s) && (s[j] == 'x' || s[j] == 'X') {
+				base, j = 16, j+1
+			}
+			start, n := j, 0
+			for j < len(s) && j-start < 7 {
+				d := digitVal(s[j], base)
+				if d < 0 {
+					break
+				}
+				n, j = n*base+d, j+1
+			}
+			if j > start && j < len(s) && s[j] == ';' &&
+				n > 0 && n <= 0x10ffff &&
+				!(n >= 0xd800 && n <= 0xdfff) {
+				b.WriteRune(rune(n))
+				i = j + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func hexByte(a, b byte) (byte, bool) {
+	hi, lo := digitVal(a, 16), digitVal(b, 16)
+	if hi < 0 || lo < 0 {
+		return 0, false
+	}
+	return byte(hi<<4 | lo), true
+}
+
+func digitVal(c byte, base int) int {
+	var v int
+	switch {
+	case c >= '0' && c <= '9':
+		v = int(c - '0')
+	case c >= 'a' && c <= 'f':
+		v = int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		v = int(c-'A') + 10
+	default:
+		return -1
+	}
+	if v >= base {
+		return -1
+	}
+	return v
+}
+
+// normalizeForScan is the detection view of a field:
+// format characters stripped, one encoding layer undone,
+// then format characters stripped again (an encoded ZWSP
+// must not re-split the shape).
+func normalizeForScan(s string) string {
+	// Fast path: pure-ASCII text with no encoding markers
+	// is already its own normalized view (every format
+	// character is non-ASCII), so clean fields pay one
+	// byte scan and no allocation.
+	needsWork := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 || s[i] == '%' ||
+			(s[i] == '&' && i+1 < len(s) && s[i+1] == '#') {
+			needsWork = true
+			break
+		}
+	}
+	if !needsWork {
+		return s
+	}
+	return stripFormatChars(decodeForScan(stripFormatChars(s)))
+}
+
+// hasControlOrFormat reports whether text carries content
+// that must not ship in a client report: invalid UTF-8,
+// C0/C1/DEL control characters (terminal/log injection;
+// tab and, in multi-line fields, newline/CRLF are ordinary
+// text) and bidi override/isolate/mark characters. ZWJ/
+// ZWNJ/ZWSP alone are not flagged: they are legitimate in
+// emoji and several scripts, and normalizeForScan already
+// stops them hiding a secret shape.
+func hasControlOrFormat(text string, multiline bool) bool {
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			return true // invalid UTF-8
+		}
+		i += size
+		switch {
+		case r == '\t':
+		case r == '\n' && multiline:
+		case r == '\r' && multiline &&
+			i < len(text) && text[i] == '\n':
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			return true
+		case r == 0x061c || r == 0x200e || r == 0x200f ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069):
+			return true
+		}
+	}
+	return false
+}
+
 var placeholderNeedles = []string{
 	"todo", "tbd", "fixme", "xxx", "lorem",
 	"placeholder", "coming", "insert",
@@ -628,10 +911,15 @@ var placeholderNeedles = []string{
 
 // placeholderIn is placeholderRe.MatchString with the
 // prefilter: every alternative needs one of the needles
-// (folded), a '[', or a '{{'.
+// (folded), a '[', a '{{' or a '${'. The scan runs on the
+// normalized view (wave12B) so an encoded or format-split
+// placeholder cannot slip past.
 func placeholderIn(text string) bool {
+	text = normalizeForScan(text)
 	if !hasNonASCII(text) && !strings.Contains(text, "[") &&
+		!strings.Contains(text, "<") &&
 		!strings.Contains(text, "{{") &&
+		!strings.Contains(text, "${") &&
 		!containsAnyFoldASCII(text, placeholderNeedles) {
 		return false
 	}
@@ -658,18 +946,43 @@ var secretPatterns = []struct {
 	// AKIA is a long-lived key, ASIA a temporary (STS) one;
 	// both are 20 chars and equally secret.
 	{"aws_access_key_id", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), nil, []string{"AKIA", "ASIA"}, false},
-	{"github_token", regexp.MustCompile(`\bghp_[A-Za-z0-9]{20,}\b`), nil, []string{"ghp_"}, false},
+	// Wave3A 2026-12-22: ghp_ is only the personal-access
+	// prefix; OAuth/user/server/refresh tokens (gho_/ghu_/
+	// ghs_/ghr_) shipped unscanned.
+	{"github_token", regexp.MustCompile(`\bgh[opusr]_[A-Za-z0-9]{20,}\b`), nil,
+		[]string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"}, false},
 	{"github_token", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`), nil, []string{"github_pat_"}, false},
+	{"gitlab_token", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`), nil, []string{"glpat-"}, false},
+	{"npm_token", regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`), nil, []string{"npm_"}, false},
+	{"google_api_key", regexp.MustCompile(`\bAIza[A-Za-z0-9_-]{30,}\b`), nil, []string{"AIza"}, false},
+	// Stripe secret/restricted keys; pk_ publishable keys
+	// are public by design and stay clean.
+	{"stripe_secret_key", regexp.MustCompile(`\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b`), nil,
+		[]string{"k_live_", "k_test_"}, false},
+	// Webhook URLs are bearer credentials in URL form.
+	{"slack_webhook", regexp.MustCompile(`(?i)hooks\.slack\.com/services/[A-Za-z0-9/]{20,}`), nil,
+		[]string{"hooks.slack.com"}, true},
+	{"discord_webhook", regexp.MustCompile(`(?i)(?:discord|discordapp)\.com/api/webhooks/[0-9]{10,}/[A-Za-z0-9_-]{20,}`), nil,
+		[]string{"api/webhooks/"}, true},
 	// sk- style API secret keys (OpenAI sk-/sk-proj-,
 	// Anthropic sk-ant- and kin): the hyphenated body is
 	// long and token-charset, so ordinary words stay clean.
 	{"sk_secret_key", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`), nil, []string{"sk-"}, false},
-	{"slack_token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`), nil, []string{"xox"}, false},
+	// Wave12B 2026-12-22: Slack app-level tokens (xapp-),
+	// SendGrid keys and Twilio API-key SIDs shipped clean.
+	{"slack_token", regexp.MustCompile(`\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}\b`), nil,
+		[]string{"xox", "xapp-"}, false},
+	{"sendgrid_key", regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`), nil,
+		[]string{"SG."}, false},
+	{"twilio_api_key", regexp.MustCompile(`\bSK[0-9a-f]{32}\b`), nil, []string{"SK"}, false},
 	// JWT: three base64url segments, the header segment
 	// starting eyJ (base64 for {" ). Segment floors keep
 	// version strings and dotted names out.
 	{"jwt", regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`), nil, []string{"eyJ"}, false},
-	{"bearer_token", regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{8,})`),
+	// Wave12B: the quoted and colon forms ("Bearer \"...\"",
+	// "Bearer: ...") shipped clean; the same prose vetting
+	// keeps "Bearer: authentication" clean.
+	{"bearer_token", regexp.MustCompile(`(?i)\bbearer\s*[:=]?\s*["']?([A-Za-z0-9._~+/=-]{8,})`),
 		func(m []string) bool { return bearerTokenLike(m[1]) },
 		[]string{"bearer"}, true},
 	// Credential assignments: password=, api_key= and kin,
@@ -679,8 +992,15 @@ var secretPatterns = []struct {
 	// redaction vetting in credentialAssignmentLike.
 	{"credential_assignment", regexp.MustCompile(
 		`(?i)(?:^|[^A-Za-z0-9_-])[A-Za-z0-9_-]*` +
+			// Wave12B: refresh/id tokens, private/access/
+			// signing/encryption keys, api/app secrets and
+			// a bare "secret=" shipped clean. Longer forms
+			// precede bare "secret" so secret_key= still
+			// matches whole.
 			`(?:password|passwd|api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|` +
-			`access[_-]?token|auth[_-]?token|client[_-]?secret)` +
+			`access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|` +
+			`private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|` +
+			`client[_-]?secret|api[_-]?secret|app[_-]?secret|secret)` +
 			`["']?\s*([:=])\s*(["']?)([^\s"',;\]}]{4,})`),
 		credentialAssignmentLike,
 		// Exact keyword forms: password/passwd as-is,
@@ -691,8 +1011,41 @@ var secretPatterns = []struct {
 		// /api/ endpoint and "Authorization" mention.
 		[]string{"password", "passwd", "apikey", "api_key", "api-key",
 			"secret", "accesstoken", "access_token", "access-token",
-			"authtoken", "auth_token", "auth-token"}, true},
-	{"private_key", regexp.MustCompile(`-----` + `BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----`), nil, []string{"PRIVATE KEY"}, false},
+			"authtoken", "auth_token", "auth-token",
+			"refreshtoken", "refresh_token", "refresh-token",
+			"idtoken", "id_token", "id-token",
+			"privatekey", "private_key", "private-key",
+			"accesskey", "access_key", "access-key",
+			"signingkey", "signing_key", "signing-key",
+			"encryptionkey", "encryption_key", "encryption-key"}, true},
+	{"private_key", regexp.MustCompile(`-----` + `BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----`), nil, []string{"PRIVATE KEY"}, false},
+	// Wave3A 2026-12-22: credential-bearing forms a shape
+	// list missed — basic-auth URLs (an endpoint field
+	// with userinfo shipped clean), Basic/Cookie headers,
+	// and bare query credentials (?token=, ?session=).
+	// Each is vetted so the redacted/prose form passes.
+	{"basic_auth_url", regexp.MustCompile(`(?i)\bhttps?://([^\s/@:]+):([^\s/@]+)@`),
+		basicAuthURLLike, []string{"://"}, true},
+	{"authorization_basic", regexp.MustCompile(`(?i)\bauthorization\s*:\s*basic\s+([A-Za-z0-9+/=]{8,})`),
+		func(m []string) bool { return bearerTokenLike(m[1]) },
+		[]string{"basic"}, true},
+	{"cookie_header", regexp.MustCompile(`(?i)\b(?:set-)?cookie\s*:\s*[A-Za-z0-9_-]+=([^\s;]{8,})`),
+		func(m []string) bool { return !safeCredentialValue(m[1]) },
+		[]string{"cookie"}, true},
+	{"query_credential", regexp.MustCompile(`(?i)[?&](?:token|session|sessionid|session_id|jwt)=([^\s&#]{4,})`),
+		func(m []string) bool { return queryCredentialLike(m[1]) },
+		[]string{"token=", "session=", "sessionid=", "session_id=", "jwt="}, true},
+	// Wave12B: the same pairs outside a ?query shipped
+	// clean — a fragment "#token=", "?secret="/" ?auth=",
+	// a path parameter ";jsessionid=" and a bare captured
+	// "session=..." cookie pair. The query vetting keeps
+	// state words ("session=active", "auth=basic",
+	// "token=expired") clean.
+	{"credential_pair", regexp.MustCompile(
+		`(?i)(?:^|[^A-Za-z0-9_-])(?:token|session|sessionid|session_id|jsessionid|sid|auth|jwt)=([^\s;,&#"']{4,})`),
+		func(m []string) bool { return queryCredentialLike(m[1]) },
+		[]string{"token=", "session=", "sessionid=", "session_id=",
+			"jsessionid=", "sid=", "auth=", "jwt="}, true},
 }
 
 // secretKindsIn returns the kind of every pattern with at
@@ -701,6 +1054,9 @@ var secretPatterns = []struct {
 // accepted match, so a long field full of rejected prose
 // matches is never materialised as a match list.
 func secretKindsIn(text string) []string {
+	// Wave12B: detect on the normalized view so format-
+	// split or percent/entity-encoded shapes still match.
+	text = normalizeForScan(text)
 	var kinds []string
 	nonASCII := hasNonASCII(text)
 	for _, p := range secretPatterns {
@@ -753,9 +1109,26 @@ func secretKindsIn(text string) []string {
 // shaped, in which case republishing it in FindingID or a
 // scan location would ship the very string the gate exists
 // to stop (review R6). The scan of the id field still errors.
+// Wave3A 2026-12-22: control/ESC/bidi characters, location-
+// breaking brackets and oversized ids are log/terminal
+// injection in the same republication slots, so they are
+// redacted too; ordinary ids (F-001) pass verbatim.
 func reportableFindingID(id string) string {
 	if id == "" {
 		return ""
+	}
+	if len(id) > 128 || !utf8.ValidString(id) ||
+		strings.ContainsAny(id, "[]") {
+		return "[redacted]"
+	}
+	for _, r := range id {
+		// Wave12B: C1 controls (0x9b is CSI) and invisible
+		// format characters are the same injection/spoofing
+		// in an id, which has no legitimate use for either.
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) ||
+			isFormatChar(r) {
+			return "[redacted]"
+		}
 	}
 	if placeholderIn(id) || len(secretKindsIn(id)) > 0 {
 		return "[redacted]"
@@ -837,6 +1210,64 @@ func credentialAssignmentLike(m []string) bool {
 	return true
 }
 
+// safeCredentialValue reports whether a captured credential
+// value is a redaction/placeholder/example form — how a
+// report should write these up — rather than a live value.
+func safeCredentialValue(value string) bool {
+	value = strings.TrimRight(value, ".,)]}>\"'")
+	lower := strings.ToLower(value)
+	if strings.HasPrefix(lower, "$") || strings.HasPrefix(lower, "{{") ||
+		strings.HasPrefix(lower, "<") || strings.HasPrefix(lower, "[") {
+		return true
+	}
+	for _, safe := range []string{
+		"redacted", "changeme", "change-me", "example", "sample",
+		"dummy", "placeholder", "your-", "your_", "insert", "todo",
+		"xxx", "***", "none", "null", "undefined", "required",
+		"optional", "missing", "empty", "unset", "not-set",
+		"not_set", "n/a", "true", "false", "password", "passwd",
+		"pass", "user", "username", "expired", "invalid",
+	} {
+		if lower == safe || strings.HasPrefix(lower, safe+"-") ||
+			strings.HasPrefix(lower, safe+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// basicAuthURLLike vets https://user:pass@host: the
+// documented-example form (user:password@) passes, a real
+// password in userinfo is a shipped credential.
+func basicAuthURLLike(m []string) bool {
+	return !safeCredentialValue(m[2])
+}
+
+// queryCredentialLike vets ?token=/?session= values: a
+// redaction or a plain lowercase state word ("token=
+// expired") is prose; a digit/symbol/mixed-case value is
+// a live credential in a URL that will be logged.
+func queryCredentialLike(value string) bool {
+	value = strings.TrimRight(value, ".,)]}>\"'")
+	if len(value) < 4 || safeCredentialValue(value) {
+		return false
+	}
+	var digit, symbol, upper, lower bool
+	for _, r := range value {
+		switch {
+		case r >= '0' && r <= '9':
+			digit = true
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= 'a' && r <= 'z':
+			lower = true
+		default:
+			symbol = true
+		}
+	}
+	return digit || symbol || (upper && lower && len(value) >= 12)
+}
+
 func scanText(add addFunc, findingID, field, text string) {
 	if text == "" {
 		return
@@ -844,6 +1275,17 @@ func scanText(add addFunc, findingID, field, text string) {
 	loc := field
 	if findingID != "" {
 		loc = "findings[" + findingID + "]." + field
+	}
+	// Wave12B: control/bidi/invalid-UTF-8 content is
+	// terminal/log injection in a shipped report and
+	// errored nowhere before. Multi-line fields may carry
+	// newlines; single-line fields may not.
+	multiline := field == "body" || field == "executive_summary" ||
+		field == "description" || field == "fix_recommendation" ||
+		field == "analyst_downgrade_note"
+	if hasControlOrFormat(text, multiline) {
+		add(SeverityError, CodeControlCharacters, findingID,
+			"control or format characters at %s [redacted]", loc)
 	}
 	if placeholderIn(text) {
 		// Never echo the match (review 2026-12-22): the

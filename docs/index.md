@@ -5,9 +5,11 @@ and quickstart, then:
 
 ## Using the tool
 
-- [Architecture](architecture.md) — command groups,
-  data flow from recordings to signals to reports, and
-  the proof core (canary, replay, oracle, evidence).
+- [Architecture](architecture.md) — command groups
+  (pinned against the dispatch table by test), data
+  flow from recordings to signals to reports, the
+  proof core (canary, replay, oracle, evidence) and
+  the client-deliverables/triage layer (CLI 191–196).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline walkthrough on the
@@ -23,8 +25,12 @@ and quickstart, then:
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool
-  itself: recording handling, header redaction, scope
-  guard, dependency note.
+  itself: recording handling and header redaction, scope
+  guard and `--allow-writes` limits, per-command safety
+  shapes (which proof paths are canary-bound and which
+  are not), hash-only proof gaps, cleanup verification,
+  the shared-content downgrade, offline deliverable
+  handling, operator rules, dependency note.
 - [Usage guide — signals, reports, safety-policy,
   proof-contract](usage-signals-reports.md) — the
   offline report workflow.
@@ -41,6 +47,9 @@ and quickstart, then:
 - [Write/delete BOLA verification](write-verification.md) — plant-canary,
   verify-write, authz-matrix (incl. function checks) and
   verify-action (BFLA) operator guide.
+- [Pitch](pitch.md) — one-page pitch with the claim
+  boundary on its face: proven live vs controlled-lab
+  vs not proven yet, and the scoped-pilot offer.
 - [Demo script](demo-script.md) — five-minute local-lab
   proof-core demo, honestly labelled.
 - [Benchmarks](benchmarks.md) — roll-up timing over the

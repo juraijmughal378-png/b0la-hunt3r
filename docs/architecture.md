@@ -11,8 +11,11 @@ for evidence packs, benchmark harnesses, and the proof
 core: canary planting, cross-identity replay,
 write/delete state verification, function-level (BFLA)
 verification, the deterministic oracle, replayable
-evidence packs and a client-report aggregator (built
-2026-12-14–16; first live-lab CONFIRMED proofs
+evidence packs, a client-report aggregator (built
+2026-12-14–16) and the offline client-deliverables /
+triage layer (taxonomy, negative-test generation,
+report lint, soft-200 judging, pack verification,
+profile diff — CLI 191–196, built 2026-12-22; first live-lab CONFIRMED proofs
 2026-12-16 — crAPI read BOLA and Juice Shop write
 BOLA, see
 [`../labs/verification/live-proof-2026-12-16.md`](../labs/verification/live-proof-2026-12-16.md);
@@ -35,8 +38,9 @@ checks landed 2026-12-21; the safe-read-body gate
 lives in leaf package `internal/readbody` so the
 replay engine enforces it for every caller.
 
-The Go tree has **213 internal packages**
-(`go/internal/<package>`, counted 2026-12-22) plus the
+The Go tree has **214 internal packages**
+(`go/internal/<package>`, counted 2026-12-22,
+wave-21D final recount 17:17 UTC) plus the
 `cmd/b0la-hunt3r` dispatch package. Most internal
 packages are offline signal inventories; the proof
 core and its supporting packages are described below.
@@ -48,9 +52,9 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **196 named
+The binary's dispatch table has **197 named
 subcommands**, plus the bare `<target-url>` scope check
-and `--version` (counted 2026-12-22: 197 usage lines
+and `--version` (counted 2026-12-23: 198 usage lines
 including `<target-url>`, see `cli-catalogue.md`). The three commands added since the
 180-command tree are `verify-action` (181st),
 `similarity-bench` (182nd) and `client-report`
@@ -59,7 +63,8 @@ including `<target-url>`, see `cli-catalogue.md`). The three commands added sinc
 (186th) and `bench-manifest` (187th) on 2026-12-18; `gql-live` (188th) and `autorize-import` (189th) joined 2026-12-19; `delete-live` (190th, controlled local DELETE lab) joined 2026-12-20 evening;
 `taxonomy` (191st), `negtest` (192nd), `report-lint`
 (193rd), `soft200-judge` (194th), `verify-pack` (195th)
-and `profile-diff` (196th) joined 2026-12-22. (Historical dev-log ordinals call
+and `profile-diff` (196th) joined 2026-12-22;
+`round2-plan` (197th) joined 2026-12-23. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -88,9 +93,9 @@ output and `cli-catalogue.md` by
 | Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
-| Proof-core offline tools | 8 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths` |
+| Proof-core offline tools | 9 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan` |
 | Client deliverables & triage (offline) | 6 | `taxonomy`, `negtest`, `report-lint`, `soft200-judge`, `verify-pack`, `profile-diff` |
-| **Total** | **196** | |
+| **Total** | **197** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).
@@ -121,6 +126,10 @@ flowchart LR
     ORACLE --> PACK
     PACK --> CLIENT[Client report<br/>client-report, offline]
     MATRIX[(authz-matrix JSON)] --> CLIENT
+    PACK --> SEAL[Pack integrity<br/>verify-pack manifest,<br/>safefile-safe opens]
+    CLIENT --> LINT[Report quality gate<br/>report-lint, SARIF]
+    CLIENT --> TAX[Taxonomy + negative tests<br/>taxonomy, negtest CI]
+    RESP[(Recorded responses)] --> TRIAGE[Triage judges<br/>soft200-judge,<br/>profile-diff]
     SIM[Similarity baseline<br/>similarity + verdictbench] -.->|calibration only,<br/>never a finding| ORACLE
 ```
 
@@ -152,6 +161,15 @@ Reading the diagram:
   recordings themselves (secrets in URLs, credentials
   across hosts, scope escapes, unsafe-to-replay writes)
   and also joins the roll-up.
+- **Client deliverables** consume only already-judged
+  artefacts (evidence packs, client reports, findings
+  JSON, recorded responses) and never confirm anything
+  themselves: `verify-pack` checks pack integrity,
+  `report-lint` gates report quality, `taxonomy` labels
+  confirmed findings, `negtest` generates regression
+  tests from them, and `soft200-judge` / `profile-diff`
+  are triage over recorded responses. See
+  [client-deliverables.md](client-deliverables.md).
 - **Proof-contract** validates the *shape* of an
   evidence pack (identity/canary binding, exchange
   hashes, oracle verdict, reproduction, redaction). It
@@ -168,17 +186,35 @@ confirm a finding. Its packages under `go/internal/`:
 | Package | Role |
 |---|---|
 | `canary` + `canaryfile` | 128-bit `b0la-canary-<32 hex>` markers planted in owner objects; marker file persisted 0600 (parent dir 0700, atomic replace); reports carry only the SHA-256 hash. `plant-canary` creates the object and reads it back. |
-| `replay` | Cross-identity replay engine: scope allowlist before traffic, non-destructive methods unless `--allow-writes`, redirects captured never followed, total auth swap (recordings carry no usable auth), redacted capture. Drives `replay`. |
-| `oracle` | The deterministic judge — the only code allowed to declare one identity received another's private data. CONFIRMED needs a canary-marker or owner-private-value match; status/body similarity never confirms; reportable only after a second clean run. Also judges write/delete state changes. |
-| `stateverify` | Write/delete verification (`verify-write`, matrix write/delete checks): owner pre-state snapshot must contain the canary (canary objects only, never real user data), cross-identity write, owner post-state, oracle judgement, restore/cleanup attempted and verified. Refuses before traffic without `--allow-writes`. |
+| `replay` | Cross-identity replay engine: scope allowlist before traffic, GET/HEAD/OPTIONS only unless `--allow-writes` (method name, not target safety — a mutating GET passes), redirects captured never followed, total auth swap (recordings carry no usable auth), redacted capture. Drives `replay`. |
+| `oracle` | The deterministic judge — the only code allowed to declare one identity received another's private data. CONFIRMED needs a canary-marker or owner-private-value match; status/body similarity never confirms; reportable only after a second clean run — on read paths bound to the same object identity and proof-value hash (`ConfirmTwiceBound`, 2026-12-23; hash-only, ambiguity is INCONCLUSIVE). Also judges write/delete state changes. |
+| `stateverify` | Write/delete verification (`verify-write`, matrix write/delete checks): owner pre-state snapshot must contain the canary (canary objects only; markerless-delete mode instead binds composite object/control tokens on an owned object), write/restore URL-shape-bound to the read object before traffic, cross-identity write, owner post-state, oracle judgement, restore/cleanup attempted and verified. Refuses before traffic without `--allow-writes`. |
 | `bfla` | Function-level probe (`verify-action`, matrix function-kind checks): admin baseline vs low-privilege replay, unauthenticated public baseline, reflection control, second clean run. Proof is response proof (marker/declared private value) or state proof (admin read-back of the privileged effect); no proof supplied means INCONCLUSIVE at most. |
-| `evidence` | Builds the replayable evidence pack for a reportable decision: proof-contract pack (validated before shipping), Markdown/HTML/SARIF artefacts and a standalone replay script reading the credential from an environment variable. Hash-only markers, no raw auth. |
+| `evidence` | Builds the replayable evidence pack for a reportable decision: proof-contract pack (validated before shipping), Markdown/HTML/SARIF artefacts and a standalone replay script reading the credential from an environment variable. Hash-only markers, no raw auth. Packs seal a `manifest.json` (SHA-256 per file + chain hash; unsigned — integrity, not authenticity) and are opened through `internal/safefile` (`O_NOFOLLOW|O_NONBLOCK`, symlink/FIFO swap refusal). |
 | `clientreport` | Offline aggregator (`client-report`): evidence packs plus an optional `authz-matrix --json-out` file into one Markdown/HTML client deliverable. Only CONFIRMED, contract-valid packs count as findings; matrix rows are coverage, never added to the count; every operator string is scrubbed and URLs redacted before emission. |
 
 `authz-matrix` runs a plan of read/write/delete/function
 checks through the same engines and reports per-check
 rows; `proof-contract` validates pack shape offline and
 confirms nothing by itself.
+
+## Client deliverables and triage layer
+
+Built 2026-12-22 (CLI 191–196), all offline, none of
+them able to confirm a finding — they package, gate or
+triage what the proof core already judged:
+
+| Package | CLI | Role |
+|---|---|---|
+| `bolataxonomy` | `taxonomy` | Operational family classification (direct-object / action-level / graphql-global-id / nested / batch / vertical / unauthenticated) with deterministic precedence; shared-by-design downgrades stay non-reportable. |
+| `negtest` (+ `packnegtest`) | `negtest` | Generated negative-authorization CI tests (Go tests, curl script, JSON manifest, optional GitHub Actions workflow) from confirmed findings, with owner positive control. |
+| `reportlint` | `report-lint` | Pre-delivery quality gate: CONFIRMED findings must carry canary proof, second clean run, unauthenticated control, evidence refs and fix text; `--sarif` export for CI. |
+| `soft200` (+ `soft200corpus`) | `soft200-judge` | Error-shaped 2xx bodies are enforced, never bypassed; identical-private-body proof needs the distinctiveness bar. Calibration corpus: 80 cases, engine calibration only. |
+| `packverify` | `verify-pack` | Evidence-pack integrity: seals/verifies `manifest.json` (tamper/add/remove/rename detection) through `safefile`-safe opens. Unsigned: integrity, not authenticity. |
+| `profilediff` (+ `differ`, `differcorpus`) | `profile-diff` | Content-type normalisation-profile body diff (JSON/HTML/XML/form/text) for triage only — never identical-private-body proof. Calibration corpus: 60 pairs. |
+
+Operator guide: [client-deliverables.md](client-deliverables.md);
+worked examples: [tutorial.md](tutorial.md) §25.
 
 ## Identity roles
 
@@ -211,6 +247,24 @@ are flagged separately, never auto-confirmed).
 Pure and offline: candidates are plans for the
 replay/oracle pipeline, never findings.
 
+## Mutation round 2 planning
+
+`internal/mutation` round 2 (2026-12-22/23) plans the
+orthogonal single-variable mutations round 1 does not:
+verb swaps on the same object URL (including `QUERY`,
+the safe body-carrying read verb) and content-type
+swaps re-encoding the ID fields as form/XML/multipart.
+Exchange-level plans (`Round2Plan`, printed redacted by
+`round2-plan`, CLI 197) carry concrete bodies for the
+replay engine; shape-level plans (`PlanShapeMutations`,
+`round2-plan --shape`) work from method/path/body-kind
+alone with three safety tiers (read-only /
+state-changing / destructive), a per-entry oracle
+binding, refusals as data, and a cap that drops the
+most dangerous entries first. DELETE-tier entries are
+always operator-gated and require cleanup. Planning
+only: no round-2 entry has run against a live lab yet.
+
 ## Similarity baseline and verdict benchmark
 
 `internal/similarity` is an Autorize-equivalent
@@ -233,12 +287,22 @@ against real Burp + Autorize has not been run. See
 ## Guardrails in the architecture
 
 - Scope allowlist is checked before any live traffic;
-  the default scope is local labs only.
+  the default scope is loopback only (`localhost`,
+  `127.0.0.1`, `::1`), and scope authorises a host, not
+  an endpoint. Writes need the explicit `--allow-writes`
+  opt-in, and only `verify-write`/matrix write checks
+  are canary-bound — `replay` writes and `verify-action`
+  targets are not.
 - Only owned test identities are used; no credential
   guessing, no third-party accounts.
-- Secret values are never printed or stored in exports,
-  signals or reports; fuzz targets pin the no-leak
-  invariants for the value-handling modules.
+- Auth material is never stored in exports and secret
+  values are not printed by signals or reports; fuzz
+  targets pin the no-leak invariants for the
+  value-handling modules. URLs and bodies are recorded
+  verbatim, though — a secret in a query string or body
+  is in the recording, and pack redaction does not scrub
+  arbitrary URL/body secrets. The full threat model and
+  its known gaps: [`security.md`](security.md).
 - Exit codes are part of the contract: `0` success /
   no confirmed finding, `1` a confirmed/reportable
   finding or a contract-breaking proof pack (CI

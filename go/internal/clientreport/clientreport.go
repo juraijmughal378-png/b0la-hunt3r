@@ -34,6 +34,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -156,10 +157,8 @@ func Build(in Input) (Report, error) {
 			// A duplicate copy is still evidence about the
 			// same finding: union its scope/write facts so
 			// the report never understates what was
-			// exercised (excluded duplicates stay triage).
-			if idx >= 0 {
-				addScope(pack)
-			}
+			// exercised.
+			addScope(pack)
 			// A duplicate copy carrying a higher severity
 			// must not be silently downgraded by whichever
 			// copy arrived first: keep the graver pack.
@@ -179,6 +178,19 @@ func Build(in Input) (Report, error) {
 		if pack.Oracle.Verdict != proofcontract.VerdictConfirmed {
 			seen[key] = -1
 			r.Excluded = append(r.Excluded, pack)
+			// Lane G 2026-12-23: an excluded pack was
+			// still exercised against the target, so its
+			// hosts/methods/writes belong in the scope
+			// section; previously an excluded-only report
+			// claimed no hosts, no methods and no writes.
+			// It still never counts as a finding.
+			addScope(pack)
+			if r.Owner == "" {
+				r.Owner = pack.Identities.Owner
+			}
+			if r.AccessedAs == "" {
+				r.AccessedAs = pack.Identities.AccessedAs
+			}
 			continue
 		}
 		seen[key] = len(r.Findings)
@@ -371,9 +383,34 @@ func matrixOtherSuffix(other int) string {
 	return fmt.Sprintf(", %d other (indeterminate/unclassified)", other)
 }
 
+// Constant replacers, built once (wave 4C benchmarks:
+// strings.NewReplacer inside mdEscape/cell/inline rebuilt
+// its trie per call and was ~75% of Markdown's allocated
+// bytes for a 100-finding report). Replacer is safe for
+// concurrent use.
+var (
+	verdictFoldReplacer = strings.NewReplacer(" ", "_", "-", "_")
+	mdEscapeReplacer    = strings.NewReplacer(
+		"|", `\|`, "<", "&lt;", ">", "&gt;",
+		"`", "\\`", "[", `\[`, "]", `\]`,
+		// Emphasis/strikethrough in operator text must
+		// render as text, not markup (reviewer second
+		// pass). Single underscores stay: intraword "_"
+		// is not emphasis and identities/roles carry it.
+		"*", `\*`, "~", `\~`,
+	)
+	cellBreakReplacer  = strings.NewReplacer("\n", "<br>", "\r", "<br>")
+	inlineFoldReplacer = strings.NewReplacer("\n", " ", "\r", " ")
+	mdUnescapeReplacer = strings.NewReplacer(
+		"&amp;", "&", "&lt;", "<", "&gt;", ">",
+		`\|`, "|", `\[`, "[", `\]`, "]", "\\`", "`",
+		`\*`, "*", `\~`, "~", `\_\_`, "__", `\_`, "_",
+	)
+)
+
 func verdictIs(verdict, canonical string) bool {
 	n := strings.ToUpper(strings.TrimSpace(verdict))
-	return strings.NewReplacer(" ", "_", "-", "_").Replace(n) == canonical
+	return verdictFoldReplacer.Replace(n) == canonical
 }
 
 var (
@@ -399,7 +436,11 @@ var (
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	querySecretRe = regexp.MustCompile(`(?i)([?&](?:session|auth|key|sig|signature|access_token|token|api_key|password|secret)=)[^\s&]+`)
 	// Well-known token shapes pasted bare into free text.
-	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	// Lane G 2026-12-23: parity with reportlint's shape
+	// list — stripe/gitlab/npm/google/ASIA/xapp/sendgrid/
+	// twilio shapes and slack/discord webhook URLs shipped
+	// verbatim in client deliverables before.
+	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|SK[0-9a-f]{32})\b|(?i)hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|(?i)(?:discord|discordapp)\.com/api/webhooks/[0-9]{10,}/[A-Za-z0-9_-]{20,}`)
 	basicRe      = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})`)
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	// PEM private-key blocks, whole block or truncated
@@ -408,6 +449,44 @@ var (
 	// Short bearer values the {8,} bearerRe misses.
 	bearerShortRe = regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{4,7})\b`)
 )
+
+// containsFoldAny reports whether s may contain any needle
+// (lowercase ASCII) under Unicode simple case folding, as
+// the (?i) scrub regexes see it. Any non-ASCII byte
+// answers true (fold equivalents like ſ~s exist), so a
+// false answer proves every needle absent and the gated
+// regex cannot match. Wave 4C: scrub runs per rendered
+// string and its ungated regex chain was ~92% of the
+// allocation objects in a 100-finding Markdown render.
+func containsFoldAny(s string, needles ...string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	for _, needle := range needles {
+		if len(needle) > len(s) {
+			continue
+		}
+		for i := 0; i+len(needle) <= len(s); i++ {
+			match := true
+			for j := 0; j < len(needle); j++ {
+				c := s[i+j]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				if c != needle[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // scrub masks raw markers, tokens and private values in
 // an operator-supplied string. Hashes the report itself
@@ -419,84 +498,123 @@ var (
 func scrub(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f ||
-			(r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) ||
+			r == 0x00ad || r == 0x061c || r == 0x180e ||
+			(r >= 0x200b && r <= 0x200f) || r == 0x2028 || r == 0x2029 ||
+			(r >= 0x202a && r <= 0x202e) || (r >= 0x2060 && r <= 0x2064) ||
 			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
 			return -1
 		}
 		return r
 	}, s)
-	s = pemRe.ReplaceAllString(s, "[redacted-private-key]")
+	// Each regex below is gated on a substring any match
+	// must contain (see containsFoldAny); the gates are
+	// necessary conditions, so redaction is unchanged.
+	if strings.Contains(s, "PRIVATE KEY") {
+		s = pemRe.ReplaceAllString(s, "[redacted-private-key]")
+	}
 	s = replay.MaskCanaries(s)
-	s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
-	s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
-	s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
-	s = bearerShortRe.ReplaceAllStringFunc(s, func(m string) string {
-		// Short values redact only when credential-shaped
-		// (digit/symbol), so "bearer bonds" stays prose.
-		parts := strings.Fields(m)
-		if len(parts) == 2 && credentialShaped(parts[1]) {
-			return "Bearer [redacted]"
-		}
-		return m
-	})
-	s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
-		// Only redact credential-shaped values, not the
-		// prose phrase "basic authentication". A letters-
-		// only base64 credential (user:pass with no digit
-		// or padding) is still a credential: known prose
-		// words after "basic" are the exception, not the
-		// rule (reviewer second pass, 2026-12-20).
-		parts := strings.Fields(m)
-		if len(parts) != 2 {
+	if containsFoldAny(s, "b0la-canary-") {
+		s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
+	}
+	if containsFoldAny(s, "authorization", "cookie") {
+		s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
+	}
+	if containsFoldAny(s, "bearer") {
+		s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
+		s = bearerShortRe.ReplaceAllStringFunc(s, func(m string) string {
+			// Short values redact only when credential-shaped
+			// (digit/symbol), so "bearer bonds" stays prose.
+			parts := strings.Fields(m)
+			if len(parts) == 2 && credentialShaped(parts[1]) {
+				return "Bearer [redacted]"
+			}
 			return m
-		}
-		switch strings.ToLower(parts[1]) {
-		case "authentication", "auth", "authorization":
+		})
+	}
+	if containsFoldAny(s, "basic") {
+		s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
+			// Only redact credential-shaped values, not the
+			// prose phrase "basic authentication". A letters-
+			// only base64 credential (user:pass with no digit
+			// or padding) is still a credential: known prose
+			// words after "basic" are the exception, not the
+			// rule (reviewer second pass, 2026-12-20).
+			parts := strings.Fields(m)
+			if len(parts) != 2 {
+				return m
+			}
+			switch strings.ToLower(parts[1]) {
+			case "authentication", "auth", "authorization":
+				return m
+			}
+			// Base64 credentials mix case or carry digits/
+			// symbols; a plain lowercase word ("basic
+			// validation") is prose.
+			v := parts[1]
+			if strings.ContainsAny(v, "0123456789+/=") ||
+				(strings.ToLower(v) != v && strings.ToUpper(v) != v) {
+				return "Basic [redacted]"
+			}
 			return m
+		})
+	}
+	if strings.Contains(s, "eyJ") {
+		s = jwtRe.ReplaceAllString(s, "[redacted-jwt]")
+	}
+	if containsFoldAny(s, "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "npm_", "sk-", "k_live_", "k_test_",
+		"akia", "asia", "aiza", "xox", "xapp-", "sg.", "sk",
+		"hooks.slack.com", "api/webhooks/") {
+		// tokenShapeRe is case-sensitive; the fold gate is
+		// a superset, which is the safe direction.
+		s = tokenShapeRe.ReplaceAllString(s, "[redacted-token]")
+	}
+	// Both label regexes need one of the label words; the
+	// JSON form additionally needs a quote and a colon.
+	if containsFoldAny(s, "authorization", "cookie", "api",
+		"access", "refresh", "auth", "token", "password",
+		"passwd", "pwd", "client", "aws", "secret",
+		"session", "private") {
+		if strings.ContainsAny(s, "\"'") && strings.Contains(s, ":") {
+			s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
 		}
-		// Base64 credentials mix case or carry digits/
-		// symbols; a plain lowercase word ("basic
-		// validation") is prose.
-		v := parts[1]
-		if strings.ContainsAny(v, "0123456789+/=") ||
-			(strings.ToLower(v) != v && strings.ToUpper(v) != v) {
-			return "Basic [redacted]"
-		}
-		return m
-	})
-	s = jwtRe.ReplaceAllString(s, "[redacted-jwt]")
-	s = tokenShapeRe.ReplaceAllString(s, "[redacted-token]")
-	s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
-	s = labelledRe.ReplaceAllStringFunc(s, func(m string) string {
-		parts := labelledRe.FindStringSubmatch(m)
-		if len(parts) != 5 {
+		s = labelledRe.ReplaceAllStringFunc(s, func(m string) string {
+			parts := labelledRe.FindStringSubmatch(m)
+			if len(parts) != 5 {
+				return m
+			}
+			sep, value := parts[3], parts[4]
+			label := strings.ToLower(parts[2])
+			// Explicit label syntax (authorization: X,
+			// token=X) always redacts. A bare whitespace
+			// separator is usually prose — "object-level
+			// authorization in the data layer", "token
+			// never stored" — and redacting the next word
+			// mangled client-report remediation text
+			// (found 2026-12-20 generating a report from
+			// live packs). Whitespace-labelled values
+			// redact only when credential-shaped.
+			// Password-family labels always redact: in
+			// free text "password <word>" is far more
+			// likely a credential than prose (third
+			// review, 2026-12-20); the cost is prose
+			// like "password policy" losing one word.
+			passwordLabel := label == "password" || label == "passwd" || label == "pwd"
+			if strings.ContainsAny(sep, ":=") || passwordLabel || credentialShaped(value) {
+				return parts[1] + parts[2] + sep + "[redacted]"
+			}
 			return m
-		}
-		sep, value := parts[3], parts[4]
-		label := strings.ToLower(parts[2])
-		// Explicit label syntax (authorization: X,
-		// token=X) always redacts. A bare whitespace
-		// separator is usually prose — "object-level
-		// authorization in the data layer", "token
-		// never stored" — and redacting the next word
-		// mangled client-report remediation text
-		// (found 2026-12-20 generating a report from
-		// live packs). Whitespace-labelled values
-		// redact only when credential-shaped.
-		// Password-family labels always redact: in
-		// free text "password <word>" is far more
-		// likely a credential than prose (third
-		// review, 2026-12-20); the cost is prose
-		// like "password policy" losing one word.
-		passwordLabel := label == "password" || label == "passwd" || label == "pwd"
-		if strings.ContainsAny(sep, ":=") || passwordLabel || credentialShaped(value) {
-			return parts[1] + parts[2] + sep + "[redacted]"
-		}
-		return m
-	})
-	s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
-	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
-	s = emailRe.ReplaceAllString(s, "[redacted-email]")
+		})
+	}
+	if strings.Contains(s, "://") {
+		s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
+	}
+	if strings.ContainsAny(s, "?&") && strings.Contains(s, "=") {
+		s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
+	}
+	if strings.Contains(s, "@") {
+		s = emailRe.ReplaceAllString(s, "[redacted-email]")
+	}
 	return s
 }
 
@@ -539,6 +657,28 @@ func credentialShaped(v string) bool {
 // contract rejects the pack (proof binding is never
 // fabricated).
 func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
+	// Lane G 2026-12-23: GeneratedAt, the Proof/Write
+	// sections and exchange hashes were neither scrubbed
+	// nor copied — a secret in proof.field shipped in the
+	// stored Report (and validation errors echoed
+	// generated_at verbatim), and the Report aliased the
+	// caller's Proof/Write pointers.
+	pack.GeneratedAt = scrub(pack.GeneratedAt)
+	if pack.Proof != nil {
+		proof := *pack.Proof
+		proof.Kind = scrub(proof.Kind)
+		proof.Field = scrub(proof.Field)
+		proof.ValueSHA256 = scrub(proof.ValueSHA256)
+		pack.Proof = &proof
+	}
+	if pack.Write != nil {
+		write := *pack.Write
+		write.Method = scrub(write.Method)
+		write.PreStateSHA256 = scrub(write.PreStateSHA256)
+		write.PostStateSHA256 = scrub(write.PostStateSHA256)
+		write.CleanupDetail = scrub(write.CleanupDetail)
+		pack.Write = &write
+	}
 	pack.Tool.Name = scrub(pack.Tool.Name)
 	pack.Tool.Version = scrub(pack.Tool.Version)
 	pack.Finding.Title = scrub(pack.Finding.Title)
@@ -563,6 +703,8 @@ func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
 		pack.Exchanges[i].Identity = scrub(pack.Exchanges[i].Identity)
 		pack.Exchanges[i].Method = scrub(pack.Exchanges[i].Method)
 		pack.Exchanges[i].URL = safeURL(pack.Exchanges[i].URL)
+		pack.Exchanges[i].RequestSHA256 = scrub(pack.Exchanges[i].RequestSHA256)
+		pack.Exchanges[i].ResponseSHA256 = scrub(pack.Exchanges[i].ResponseSHA256)
 	}
 	pack.Safety.ScopeHosts = scrubAll(pack.Safety.ScopeHosts)
 	pack.Safety.Methods = scrubAll(pack.Safety.Methods)
@@ -598,6 +740,13 @@ func copyMLRanking(in *MLRankingSummary) *MLRankingSummary {
 		return nil
 	}
 	out := *in
+	// Scrub stored text like every other Report field, so
+	// the Report value itself never carries a raw secret
+	// to another consumer (wave 10B).
+	out.Model = scrub(out.Model)
+	out.DataLabel = scrub(out.DataLabel)
+	out.Notes = scrub(out.Notes)
+	out.CalibrationMethod = scrub(out.CalibrationMethod)
 	for _, p := range []**float64{
 		&out.CalibrationECE, &out.ConformalAlpha, &out.ConformalAbstainRate,
 	} {
@@ -643,11 +792,12 @@ func classOf(f Finding) string {
 }
 
 // classLabel is the Markdown-safe class text: known
-// labels verbatim (underscores are not emphasis
+// classes as plain English plus the machine code
+// (classDisplay; underscores are not emphasis
 // intraword), unknown labels escaped.
 func classLabel(class string) string {
 	if knownClasses[class] {
-		return class
+		return classDisplay(class)
 	}
 	return inline(class)
 }
@@ -717,49 +867,86 @@ func sortedClassKeys(m map[string]int) []string {
 // never as markup, a tracker or a broken table. The
 // backslash is escaped first so an input "\|" cannot
 // smuggle a live cell separator past the pipe escape.
+
+// mdEntityRe matches an HTML entity reference in operator
+// text. Left alone, "&#35;" / "&lt;script&gt;" render as
+// the decoded character, spoofing report structure or
+// markup the escaper just removed (wave 10B). Escaping
+// the ampersand renders the entity literally. A bare
+// "&" ("R&D") is not an entity and stays readable.
+var mdEntityRe = regexp.MustCompile(`&(#\d+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);`)
+
 func mdEscape(s string) string {
 	s = scrub(s)
 	s = strings.ReplaceAll(s, "\\", "\\\\")
-	s = strings.NewReplacer(
-		"|", `\|`, "<", "&lt;", ">", "&gt;",
-		"`", "\\`", "[", `\[`, "]", `\]`,
-		// Emphasis/strikethrough in operator text must
-		// render as text, not markup (reviewer second
-		// pass). Single underscores stay: intraword "_"
-		// is not emphasis and identities/roles carry it.
-		"*", `\*`, "~", `\~`,
-	).Replace(s)
-	s = strings.ReplaceAll(s, "__", `\_\_`)
-	return s
+	s = mdEntityRe.ReplaceAllString(s, "&amp;$1;")
+	s = mdEscapeReplacer.Replace(s)
+	return escapeUnderscores(s)
+}
+
+// escapeUnderscores escapes "_" wherever it could open or
+// close emphasis ("_CONFIRMED_"), while keeping intraword
+// underscores readable ("object_read", "a_b_c"): CommonMark
+// does not treat an underscore flanked by letters/digits
+// on both sides as emphasis (wave 10B; previously only
+// "__" was escaped, so single-underscore emphasis in
+// operator text rendered as markup).
+func escapeUnderscores(s string) string {
+	if !strings.Contains(s, "_") {
+		return s
+	}
+	runes := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i, r := range runes {
+		if r == '_' {
+			intraword := i > 0 && i+1 < len(runes) &&
+				(unicode.IsLetter(runes[i-1]) || unicode.IsDigit(runes[i-1])) &&
+				(unicode.IsLetter(runes[i+1]) || unicode.IsDigit(runes[i+1]))
+			if !intraword {
+				b.WriteByte('\\')
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func cell(s string) string {
 	s = mdEscape(s)
 	s = strings.ReplaceAll(s, "\r\n", "<br>")
-	return strings.NewReplacer("\n", "<br>", "\r", "<br>").Replace(s)
+	return cellBreakReplacer.Replace(s)
 }
 
 func inline(s string) string {
 	s = mdEscape(s)
 	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
+	s = inlineFoldReplacer.Replace(s)
+	// Leading indent has no meaning in a report field and
+	// must not become an indented code block (wave 10B).
+	s = strings.TrimLeft(s, " \t")
 	// A value starting a paragraph must not become a
 	// heading/list/quote structure of its own, nor an
 	// ordered list, thematic break or setext underline.
-	trimmed := strings.TrimLeft(s, " \t")
-	structure := len(trimmed) > 1 &&
-		(trimmed[0] == '#' ||
-			(strings.ContainsRune("-+>", rune(trimmed[0])) && trimmed[1] == ' ') ||
-			strings.HasPrefix(trimmed, "---") ||
-			strings.HasPrefix(trimmed, "==="))
+	trimmed := s
+	// A lone "-" is the empty-scope placeholder and stays
+	// unescaped; a lone "#" would be an empty heading.
+	structure := trimmed == "#" ||
+		(len(trimmed) > 1 &&
+			(trimmed[0] == '#' ||
+				(strings.ContainsRune("-+>", rune(trimmed[0])) && trimmed[1] == ' ') ||
+				strings.HasPrefix(trimmed, "---") ||
+				strings.HasPrefix(trimmed, "===")))
 	if !structure {
-		// "1. item" / "1) item" ordered-list opener.
+		// "1. item" / "1) item" ordered-list opener, and a
+		// bare "1." / "1)" empty ordered item.
 		i := 0
 		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
 			i++
 		}
 		structure = i > 0 && i+1 < len(trimmed) &&
-			(trimmed[i] == '.' || trimmed[i] == ')') && trimmed[i+1] == ' '
+			(trimmed[i] == '.' || trimmed[i] == ')') &&
+			(i+2 == len(trimmed) || trimmed[i+1] == ' ')
 	}
 	if structure {
 		s = "\\" + s
@@ -821,6 +1008,12 @@ func Markdown(r Report) string {
 	b.WriteString("| Severity | Confirmed |\n|---|---:|\n")
 	for _, sev := range severityOrder {
 		fmt.Fprintf(&b, "| %s | %d |\n", sev, r.severityCounts()[sev])
+	}
+	// Lane G 2026-12-23: unrecognised severities (hand-built
+	// Report) vanished from the table, so its rows summed
+	// to less than the confirmed count above it.
+	if n := r.unrecognisedSeverityCount(); n > 0 {
+		fmt.Fprintf(&b, "| unrecognised | %d |\n", n)
 	}
 	b.WriteString("\n| Class (derived from pack) | Confirmed |\n|---|---:|\n")
 	classCounts := r.classCounts()
@@ -934,7 +1127,7 @@ func Markdown(r Report) string {
 		for _, row := range r.Matrix {
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %t | %t | %t | %s |\n",
 				cell(row.Name), cell(dash(row.Kind)), cell(row.Method), cell(row.Verdict),
-				cell(dash(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
+				cell(matrixClassDisplay(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
 				cell(row.Detail))
 		}
 		b.WriteString("\n")

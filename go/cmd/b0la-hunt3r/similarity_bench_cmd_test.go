@@ -14,7 +14,7 @@ func TestSimilarityBenchCommand(t *testing.T) {
 		"Autorize-equivalent similarity baseline (reimplementation — not Autorize, not Burp)",
 		"live-lab Autorize itself was NOT run (no Burp)",
 		"similarity baseline: TP 6, FP 11, FN 4, TN 9",
-		"deterministic oracle: TP 8, FP 0, FN 2, TN 10",
+		"deterministic oracle: TP 9, FP 0, FN 1, TN 10",
 		"public-identical-post",
 	} {
 		if !strings.Contains(out, want) {

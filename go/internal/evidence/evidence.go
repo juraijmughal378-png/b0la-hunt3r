@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -77,6 +78,26 @@ type Input struct {
 	// Markdown gains pre/post state hashes, the write
 	// trace summary, verdict class and cleanup result.
 	Write *WriteEvidence
+	// PrivateValue binds a private-value-only proof
+	// (oracle rule owner_private_value_match) when the
+	// decision carries no marker hash: the pack binds
+	// SHA-256 of the value, and the raw value is masked
+	// in every artefact. Optional when the decision
+	// already carries the hash (oracle.Judge sets
+	// MarkerHash to the value hash); when both are
+	// supplied they must agree.
+	PrivateValue *PrivateValueEvidence
+	// Reproductions is the actual confirmed run count
+	// when the caller ran more than the decision
+	// records. Zero means "use Decision.Reproductions"
+	// (itself at least the honest minimum of 2). A
+	// supplied count below the decision's is refused:
+	// the pack must not understate the run history.
+	Reproductions int
+	// GeneratedAt stamps the pack (schema v2
+	// generated_at). Zero means now (UTC); inject a
+	// fixed time for deterministic packs/tests.
+	GeneratedAt time.Time
 	// Function carries vertical (BFLA) evidence from
 	// internal/bfla: admin baseline vs low-privilege
 	// replay vs unauthenticated control. When set, the
@@ -84,6 +105,16 @@ type Input struct {
 	// function-level remediation, and the comparison
 	// matrix lists every leg the probe ran.
 	Function *FunctionEvidence
+}
+
+// PrivateValueEvidence is an owner private value that
+// proved a read BOLA. Value is raw proof material held
+// in memory only: Build hashes it into the pack binding
+// and masks it (and its encoded forms) in every
+// artefact, exactly like FunctionEvidence.RedactValues.
+type PrivateValueEvidence struct {
+	Field string // owner field the value came from
+	Value string // raw value; never emitted
 }
 
 // FunctionEvidence is the vertical-access record of a
@@ -98,6 +129,9 @@ type FunctionEvidence struct {
 	LowLabel   string
 	ProofKind  string // canary_marker | private_value | state_change
 	ProofHash  string
+	// ProofField names the field a private_value proof
+	// came from, when known (schema v2 proof.field).
+	ProofField string
 	Legs       []FunctionLeg
 	// CleanupApplicable is true when the probe changed
 	// state and a restore/cleanup leg was expected.
@@ -168,13 +202,25 @@ func Build(in Input) (Pack, error) {
 		return Pack{}, fmt.Errorf(
 			"evidence pack requires a second confirmed reproduction, got %d", d.Reproductions)
 	}
-	proofHash := d.MarkerHash
-	if in.Function != nil && in.Function.ProofHash != "" {
-		proofHash = in.Function.ProofHash
+	proof, err := proofBinding(in)
+	if err != nil {
+		return Pack{}, err
 	}
-	if proofHash == "" {
-		return Pack{}, fmt.Errorf("evidence pack requires a canary marker hash (private-value-only proof cannot bind a pack yet)")
+	proofHash := proof.ValueSHA256
+	runs := d.Reproductions
+	if in.Reproductions != 0 {
+		if in.Reproductions < d.Reproductions {
+			return Pack{}, fmt.Errorf(
+				"evidence pack: supplied reproduction count %d understates the decision's %d confirmed runs",
+				in.Reproductions, d.Reproductions)
+		}
+		runs = in.Reproductions
 	}
+	generatedAt := in.GeneratedAt
+	if generatedAt.IsZero() {
+		generatedAt = time.Now()
+	}
+	generatedAt = generatedAt.UTC().Truncate(time.Second)
 	if in.Function != nil && d.Class != oracle.ClassFunctionLevel {
 		// Function detail on an object-level decision would
 		// ship a contradictory title/mapping pair; refuse
@@ -216,6 +262,16 @@ func Build(in Input) (Pack, error) {
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
 	writesUsed := in.WritesUsed
+	if in.Write != nil {
+		// A write record is state-changing evidence even
+		// if the recorded exchanges are reads: the pack
+		// must admit the method and never attest
+		// writes_excluded beside it.
+		writesUsed = true
+		if m := strings.ToUpper(redactValues(in.Write.Method, values)); m != "" {
+			methods[m] = true
+		}
+	}
 	for _, ex := range exchanges {
 		if u, err := url.Parse(ex.URL); err == nil {
 			hosts[u.Host] = true
@@ -232,6 +288,7 @@ func Build(in Input) (Pack, error) {
 
 	pack := proofcontract.Pack{
 		SchemaVersion: proofcontract.SchemaVersion,
+		GeneratedAt:   generatedAt.Format(time.RFC3339),
 		Tool:          proofcontract.Tool{Name: ToolName, Version: ToolVersion},
 		Finding: proofcontract.Finding{
 			Title:    redactValues(findingTitle(d), values),
@@ -241,13 +298,14 @@ func Build(in Input) (Pack, error) {
 		},
 		Identities: proofcontract.Identities{Owner: redactValues(d.OwnerLabel, values), AccessedAs: redactValues(d.AccessedAs, values)},
 		Canary:     proofcontract.Canary{MarkerSHA256: proofHash},
+		Proof:      proof,
 		Exchanges:  exchanges,
 		Oracle: proofcontract.Oracle{
 			Verdict: proofcontract.VerdictConfirmed,
 			Rule:    redactValues(d.Rule, values),
 			Detail:  redactValues(d.Reason, values),
 		},
-		Reproduction: proofcontract.Reproduction{Runs: 2, SecondRunConfirmed: true},
+		Reproduction: proofcontract.Reproduction{Runs: runs, SecondRunConfirmed: true},
 		Safety: proofcontract.Safety{
 			ScopeHosts:        sortedKeys(hosts),
 			Methods:           sortedKeys(methods),
@@ -259,6 +317,18 @@ func Build(in Input) (Pack, error) {
 			Fields:   []string{"authorization", "cookie", "canary_marker"},
 		},
 		Remediation: remediation,
+	}
+	if in.Write != nil {
+		w := in.Write
+		pack.Write = &proofcontract.Write{
+			Method:          strings.ToUpper(redactValues(w.Method, values)),
+			PreStateSHA256:  w.PreStateHash,
+			PostStateSHA256: w.PostStateHash,
+			PreStatus:       w.PreStatus,
+			PostStatus:      w.PostStatus,
+			CleanupVerified: w.CleanupVerified,
+			CleanupDetail:   redactValues(w.CleanupDetail, values),
+		}
 	}
 	if res := proofcontract.Validate(pack); !res.Valid {
 		return Pack{}, fmt.Errorf("generated pack fails proof contract: %s", strings.Join(res.Problems, "; "))
@@ -329,21 +399,33 @@ func markdown(in Input, pack proofcontract.Pack) string {
 		mdRedacted(in, pack.Finding.Severity), mdRedacted(in, pack.Finding.OWASP), mdRedacted(in, pack.Finding.CWE))
 	fmt.Fprintf(&b, "- Owner identity: %s\n- Accessed as: %s\n", mdRedacted(in, d.OwnerLabel), mdRedacted(in, d.AccessedAs))
 	fmt.Fprintf(&b, "- Oracle verdict: %s (rule: %s)\n- Reproductions: %d (second clean run confirmed)\n",
-		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), d.Reproductions)
+		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), pack.Reproduction.Runs)
+	if pack.GeneratedAt != "" {
+		fmt.Fprintf(&b, "- Generated at: %s\n", mdRedacted(in, pack.GeneratedAt))
+	}
 	if d.Class != "" {
 		fmt.Fprintf(&b, "- Finding class: %s\n", mdRedacted(in, string(d.Class)))
 	}
-	fmt.Fprintf(&b, "- Canary marker SHA-256: `%s`\n\n", mdRedacted(in, d.MarkerHash))
+	if pack.Proof != nil && pack.Proof.Kind == proofcontract.ProofKindPrivateValue {
+		fmt.Fprintf(&b, "- Private-value proof SHA-256: `%s` (owner field: %s; raw value never stored)\n\n",
+			mdRedacted(in, pack.Proof.ValueSHA256), mdRedacted(in, pack.Proof.Field))
+	} else {
+		fmt.Fprintf(&b, "- Canary marker SHA-256: `%s`\n\n", mdRedacted(in, pack.ProofValueSHA256()))
+	}
 	b.WriteString("## What happened\n\n")
 	fmt.Fprintf(&b, "%s\n\n", mdRedacted(in, d.Reason))
 	b.WriteString("## Identity manifest\n\n")
 	fmt.Fprintf(&b, "- Owner (victim): %s — credentials redacted, distinct provisioned account\n", mdRedacted(in, d.OwnerLabel))
 	fmt.Fprintf(&b, "- Accessed as (attacker): %s — credentials redacted, distinct provisioned account\n", mdRedacted(in, d.AccessedAs))
 	b.WriteString("- Unauthenticated control: no credentials sent\n\n")
+	proofCol, baselineProof := "Canary present", "yes (planted)"
+	if pack.Proof != nil && pack.Proof.Kind == proofcontract.ProofKindPrivateValue {
+		proofCol, baselineProof = "Private value present", "yes (owner's own value)"
+	}
 	b.WriteString("## Comparison matrix\n\n")
-	b.WriteString("| Leg | Request | Status | Canary present |\n|---|---|---|---|\n")
-	fmt.Fprintf(&b, "| A -> A (owner baseline) | %s %s | %d | yes (planted) |\n",
-		mdText(upperRedacted(in, in.Baseline.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.Baseline.URL, redactValuesFor(in)))), in.Baseline.Status)
+	fmt.Fprintf(&b, "| Leg | Request | Status | %s |\n|---|---|---|---|\n", proofCol)
+	fmt.Fprintf(&b, "| A -> A (owner baseline) | %s %s | %d | %s |\n",
+		mdText(upperRedacted(in, in.Baseline.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.Baseline.URL, redactValuesFor(in)))), in.Baseline.Status, baselineProof)
 	fmt.Fprintf(&b, "| B -> A (cross-identity, run 1) | %s %s | %d | yes at %s |\n",
 		mdText(upperRedacted(in, in.First.Exchange.Method)), mdRedacted(in, scrubEvidenceURL(redactValues(in.First.Exchange.URL, redactValuesFor(in)))), in.First.Exchange.Status, mdRedacted(in, fieldPathOr(d)))
 	fmt.Fprintf(&b, "| B -> A (cross-identity, run 2) | %s %s | %d | yes |\n",
@@ -505,10 +587,129 @@ func fieldPathOr(d oracle.Decision) string {
 // must mask in every artefact (nil for object-level
 // packs, where only canary markers are masked).
 func redactValuesFor(in Input) []string {
+	var values []string
 	if in.Function != nil {
-		return in.Function.RedactValues
+		values = append(values, in.Function.RedactValues...)
 	}
-	return nil
+	if in.PrivateValue != nil && in.PrivateValue.Value != "" {
+		values = append(values, in.PrivateValue.Value)
+	}
+	return values
+}
+
+// proofBinding derives the schema-v2 proof section: what
+// the binding hash is a hash of, and the hash itself.
+// The raw proof value never leaves this function.
+//
+// Object-level private-value proof (gap 3 of the Week 4
+// audit) binds exactly like BFLA's Function.ProofHash:
+// SHA-256 of the proof value, labelled private_value
+// with its field, instead of erroring for want of a
+// canary marker. When the caller supplies the raw value
+// it must be distinctive (the oracle's minimum length)
+// and must agree with any hash the decision already
+// carries; a mismatch is refused, never silently
+// re-bound to a different value.
+func proofBinding(in Input) (*proofcontract.Proof, error) {
+	d := in.Decision
+	values := redactValuesFor(in)
+	if in.Function != nil {
+		kind := strings.TrimSpace(in.Function.ProofKind)
+		if kind == "" {
+			kind = proofcontract.ProofKindCanaryMarker
+		}
+		switch kind {
+		case proofcontract.ProofKindCanaryMarker,
+			proofcontract.ProofKindPrivateValue,
+			proofcontract.ProofKindStateChange:
+		default:
+			// Never echo the supplied kind: it may carry
+			// the raw proof value (hardening 2026-12-19).
+			return nil, fmt.Errorf("evidence pack: function proof kind must be canary_marker|private_value|state_change")
+		}
+		hash := in.Function.ProofHash
+		if hash == "" {
+			hash = d.MarkerHash
+		}
+		if in.PrivateValue != nil {
+			// Raw value supplied beside function evidence:
+			// bind by its hash (agreement required), never
+			// silently ignore supplied proof material.
+			value := strings.TrimSpace(in.PrivateValue.Value)
+			if len(value) < oracle.MinPrivateValueLen {
+				return nil, fmt.Errorf(
+					"evidence pack: private proof value is shorter than the %d-char distinctiveness minimum",
+					oracle.MinPrivateValueLen)
+			}
+			if hash != "" && hash != hashOf(value) {
+				return nil, fmt.Errorf("evidence pack: supplied private value does not hash to the function proof hash; refusing to re-bind")
+			}
+			hash = hashOf(value)
+			if kind == proofcontract.ProofKindPrivateValue &&
+				strings.TrimSpace(in.Function.ProofField) == "" {
+				in.Function.ProofField = in.PrivateValue.Field
+			}
+		}
+		if hash == "" {
+			return nil, fmt.Errorf("evidence pack requires a proof value hash (canary marker, private value or state-change value)")
+		}
+		field := ""
+		if kind == proofcontract.ProofKindPrivateValue {
+			field = strings.TrimSpace(in.Function.ProofField)
+			if field == "" {
+				field = strings.TrimSpace(d.Field)
+			}
+			field = redactValues(field, values)
+		}
+		return &proofcontract.Proof{Kind: kind, Field: field, ValueSHA256: hash}, nil
+	}
+
+	isPrivate := d.Rule == oracle.RulePrivateValue || in.PrivateValue != nil
+	if !isPrivate {
+		if d.MarkerHash == "" {
+			return nil, fmt.Errorf("evidence pack requires a canary marker hash or a private-value proof to bind")
+		}
+		return &proofcontract.Proof{
+			Kind:        proofcontract.ProofKindCanaryMarker,
+			ValueSHA256: d.MarkerHash,
+		}, nil
+	}
+	if d.Rule == oracle.RuleCanaryMarker {
+		return nil, fmt.Errorf("evidence pack: private-value proof supplied for a canary-marker decision; refusing to mislabel the binding")
+	}
+	field := strings.TrimSpace(d.Field)
+	hash := d.MarkerHash
+	if in.PrivateValue != nil {
+		value := strings.TrimSpace(in.PrivateValue.Value)
+		if len(value) < oracle.MinPrivateValueLen {
+			return nil, fmt.Errorf(
+				"evidence pack: private proof value is shorter than the %d-char distinctiveness minimum; its hash would be brute-forceable and the match proves little",
+				oracle.MinPrivateValueLen)
+		}
+		if supplied := strings.TrimSpace(in.PrivateValue.Field); supplied != "" {
+			if field != "" && field != supplied {
+				return nil, fmt.Errorf("evidence pack: private-value field %q disagrees with the decision field %q",
+					redactValues(supplied, values), redactValues(field, values))
+			}
+			field = supplied
+		}
+		valueHash := hashOf(value)
+		if hash != "" && hash != valueHash {
+			return nil, fmt.Errorf("evidence pack: supplied private value does not hash to the decision's proof hash; refusing to re-bind")
+		}
+		hash = valueHash
+	}
+	if field == "" {
+		return nil, fmt.Errorf("evidence pack: private-value proof must name the owner field it came from")
+	}
+	if hash == "" {
+		return nil, fmt.Errorf("evidence pack requires a private-value proof hash or the raw value to hash")
+	}
+	return &proofcontract.Proof{
+		Kind:        proofcontract.ProofKindPrivateValue,
+		Field:       redactValues(field, values),
+		ValueSHA256: hash,
+	}, nil
 }
 
 // mdRedacted renders a dynamic value for Markdown with
@@ -609,7 +810,10 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 	fmt.Fprintf(&b, "- Admin identity (privileged baseline): %s\n", mdRedacted(in, f.AdminLabel))
 	fmt.Fprintf(&b, "- Low-privilege identity: %s\n", mdRedacted(in, f.LowLabel))
 	fmt.Fprintf(&b, "- Oracle verdict: %s (rule: %s)\n- Reproductions: %d (second clean run confirmed)\n",
-		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), d.Reproductions)
+		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), pack.Reproduction.Runs)
+	if pack.GeneratedAt != "" {
+		fmt.Fprintf(&b, "- Generated at: %s\n", mdRedacted(in, pack.GeneratedAt))
+	}
 	fmt.Fprintf(&b, "- Finding class: %s\n- Proof kind: %s\n- Proof value SHA-256: `%s`\n\n",
 		mdRedacted(in, string(d.Class)), mdRedacted(in, f.ProofKind), mdRedacted(in, pack.Canary.MarkerSHA256))
 	b.WriteString("## What happened\n\n")
@@ -627,7 +831,7 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 	for _, leg := range f.Legs {
 		fmt.Fprintf(&b, "| %s | %s | %s %s | %d | %s |\n",
 			mdRedacted(in, leg.Name), mdRedacted(in, leg.Identity), mdText(upperRedacted(in, leg.Method)),
-			mdRedacted(in, scrubEvidenceURL(redactValues(leg.URL, f.RedactValues))), leg.Status, mdRedacted(in, leg.ProofPresent))
+			mdRedacted(in, scrubEvidenceURL(redactValues(leg.URL, redactValuesFor(in)))), leg.Status, mdRedacted(in, leg.ProofPresent))
 	}
 	b.WriteString("\n## Evidence (redacted)\n\n")
 	b.WriteString("| Role | Identity | Request | Status | Response SHA-256 |\n|---|---|---|---|---|\n")
@@ -644,7 +848,7 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 		}
 		fmt.Fprintf(&b, "### %s (%s)\n\n```text\n%s\n```\n\n",
 			mdRedacted(in, leg.Name), mdRedacted(in, leg.Identity),
-			strings.ReplaceAll(redactValues(leg.Trace, f.RedactValues), "```", "` ` `"))
+			strings.ReplaceAll(redactValues(leg.Trace, redactValuesFor(in)), "```", "` ` `"))
 	}
 	b.WriteString("## Reproduce\n\n")
 	b.WriteString("Run `replay.sh` with the low-privilege credential in the environment ")
@@ -669,7 +873,6 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 // credential supplied via environment placeholder only.
 func functionReplayScript(in Input) string {
 	ex := in.First.Exchange
-	f := in.Function
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("# B0LA-HUNT3R BFLA evidence replay — authorised lab targets only.\n")
@@ -680,11 +883,11 @@ func functionReplayScript(in Input) string {
 	b.WriteString("# Set B0LA_LOW_PRIV_AUTH to the low-privilege identity's Authorization header value.\n")
 	b.WriteString("set -eu\n")
 	b.WriteString(": \"${B0LA_LOW_PRIV_AUTH:?set B0LA_LOW_PRIV_AUTH}\"\n")
-	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n", shellMethod(redactValues(ex.Method, f.RedactValues)),
-		shellQuote(scrubEvidenceURL(redactValues(ex.URL, f.RedactValues))))
+	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n", shellMethod(redactValues(ex.Method, redactValuesFor(in))),
+		shellQuote(scrubEvidenceURL(redactValues(ex.URL, redactValuesFor(in)))))
 	b.WriteString("  -H \"Authorization: $B0LA_LOW_PRIV_AUTH\"")
 	if ex.RequestBody != "" {
-		fmt.Fprintf(&b, " \\\n  --data %s", shellQuote(redactValues(ex.RequestBody, f.RedactValues)))
+		fmt.Fprintf(&b, " \\\n  --data %s", shellQuote(redactValues(ex.RequestBody, redactValuesFor(in))))
 	}
 	b.WriteString("\n")
 	return b.String()

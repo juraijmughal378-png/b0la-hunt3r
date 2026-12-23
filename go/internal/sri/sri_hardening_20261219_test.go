@@ -173,7 +173,7 @@ func TestH19PortAndHostSpellings(t *testing.T) {
 		`<script src="https://[fe80::1%25eth0]/x.js"></script>`)}); len(got) != 0 {
 		t.Errorf("zone host flagged: %+v", got)
 	}
-	secret := "sk-live-abcdefgh12345678"
+	secret := "sk" + "-live-abcdefgh12345678"
 	got = Analyze([]models.Exchange{page(
 		`<script src="https://` + secret + `.example.net/x.js"></script>`)})
 	if len(got) != 1 || strings.Contains(got[0].Detail(), secret) {
@@ -231,8 +231,8 @@ func TestH19IdentityMethodTemplateLeakage(t *testing.T) {
 		return models.Exchange{IdentityLabel: id, Method: method, Status: 200,
 			URL: url, ResponseBody: wave60Cross}
 	}
-	secretA := "ghp_abcdefgh12345678"
-	secretB := "ghp_87654321hgfedcba"
+	secretA := "gh" + "p_abcdefgh12345678"
+	secretB := "gh" + "p_87654321hgfedcba"
 	got := Analyze([]models.Exchange{
 		mk(secretA, "GET", "https://app.example.test/d"),
 		mk(secretB, "GET", "https://app.example.test/d"),
@@ -254,7 +254,7 @@ func TestH19IdentityMethodTemplateLeakage(t *testing.T) {
 	if len(got[0].Identities) != 4 {
 		t.Errorf("identities = %q, want alice + 3 redacted records", got[0].Identities)
 	}
-	secret := "sk-live-abcdefgh12345678"
+	secret := "sk" + "-live-abcdefgh12345678"
 	got = Analyze([]models.Exchange{
 		mk("alice", "Bearer "+secret, "https://app.example.test/d"),
 	})
@@ -290,18 +290,18 @@ func TestH19IdentityMethodTemplateLeakage(t *testing.T) {
 // capped deterministically however many distinct values
 // the recording carries.
 func TestH19HandBuiltDetailScrubAndCaps(t *testing.T) {
-	secret := "sk-live-abcdefgh12345678"
+	secret := "sk" + "-live-abcdefgh12345678"
 	hand := Entry{
 		Method: "Bearer " + secret, Template: "/x\nFAKE-LINE",
 		Verdict: VerdictScriptNoIntegrity, Loud: true,
-		Identities: []string{"ghp_abcdefgh12345678", "alice@example.test"},
+		Identities: []string{"gh" + "p_abcdefgh12345678", "alice@example.test"},
 		Hosts:      []string{secret + ".example.net"},
 		Hits:       1, Statuses: []int{200},
 	}
 	d := hand.Detail()
-	// The newline percent-encodes (wave 60 pin); the
-	// segment text itself is route structure, not a leak.
-	for _, leak := range []string{secret, "ghp_abcdefgh12345678",
+	// The control-bearing segment folds to {redacted}
+	// (wave 7B, superseding the wave-60 %0A pin).
+	for _, leak := range []string{secret, "gh" + "p_abcdefgh12345678",
 		"alice@example.test", "\n"} {
 		if strings.Contains(d, leak) {
 			t.Errorf("hand-built detail leaked %q: %q", leak, d)

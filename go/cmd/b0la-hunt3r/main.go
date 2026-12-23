@@ -11,7 +11,7 @@
 //	                           log in every identity and write the identities file
 //	record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]
 //	                           log in, visit each URL as each identity, write one export per identity
-//	analyze <export.json> [...]  ownership map + access matrix +
+//	analyze [--sarif <report.sarif>] <export.json> [...]  ownership map + access matrix +
 //	                           verdicts over recorded traffic
 //	coverage --spec <spec.json> <export.json> [...]
 //	                           spec coverage of the recordings
@@ -144,25 +144,25 @@
 //	                           unified signal roll-up over
 //	                           every inventory module,
 //	                           loudest first (signals only)
-//	plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>
+//	plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--out-export <export.json>] [--force]
 //	                           plant + read-back verify a canary object
 //	lab-recipes [--lab <name>]   lab canary-planting recipes
 //	evidence-index [--out <index.md>] <packs-dir>
 //	                           index + validate evidence packs
-//	mutate-plan --owner-id <id> --other-id <id> <export.json>
+//	mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]
 //	                           draft ID-swap mutations (offline)
-//	draft-plan --owner <label> [--out <plan.json>] <export.json> [...]
+//	draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]
 //	                           draft authz-matrix plan from recordings
 //	plan-lint <plan.json> [...]   offline authz-matrix plan lint
-//	matrix-report --owner <label> --as <label> --in <matrix.json>
+//	matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
 //	                           matrix JSON to client Markdown report
-//	client-report [--matrix <matrix.json>] [--format md|html] [--out <report>] <pack.json> [...]
+//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]
 //	                           evidence packs + matrix JSON to one client report (confirmed only)
-//	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json>
+//	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
 //	                           batch write/delete authorization matrix
-//	verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <json>] --write-method <m> --write-url <url>
+//	verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)
 //	                           write/delete BOLA state verification
-//	verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>]
+//	verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]
 //	                           vertical (BFLA) function-level verification
 //	replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]
 //	                           cross-identity replay + oracle verdicts (Week 3)
@@ -453,20 +453,21 @@
 //	                           per-exchange ms; counts
 //	                           deterministic, timing local)
 //	similarity-bench [--iterations N]
-//	ml-export [--rows N] [--seed S] [--out <dataset.csv>]
+//	ml-export [--v2] [--rows N] [--seed S] [--out <dataset.csv>]
 //	                           ML ranking dataset export (structural features only)
 //	ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]
 //	gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]  GraphQL multi-path probe plan (planning only)
 //	bench-manifest <manifest.json> [arm=verdicts.json ...]  benchmark manifest seal/score
-//	gql-live [--mode M] [--json] | --serve [--port N]  controlled local GraphQL lab proof/demo (loopback)
+//	gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]  controlled local GraphQL lab proof/demo (loopback); DVGA mode is operator-gated prep, real DVGA not yet run
 //	delete-live [--mode M|--all] [--json] | --list-modes  controlled local DELETE lab proof (loopback)
-//	autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>  normalise/score Autorize verdicts (--truth-from-manifest --emit-truth writes sealed ground truth)
+//	autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> --emit-truth  normalise/score Autorize verdicts (--emit-truth writes sealed ground truth)
 //	taxonomy [--json] <findings.json>  operational BOLA family classification + summary (CLI 191, 2026-12-22)
 //	negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>  generate negative-authorization CI tests (CLI 192)
 //	report-lint [--json|--sarif] <report.json>  client report quality gate (CLI 193)
 //	soft200-judge [--json] <responses.json>  soft-200 enforcement judge (CLI 194)
 //	verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>  evidence pack integrity verify/seal (CLI 195)
 //	profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
+//	round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]  verb/content-type mutation plan, planning only, redacted (CLI 197)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -489,8 +490,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -1084,6 +1085,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdVerifyPack(argv[1:], stdout, stderr)
 		case "profile-diff":
 			return cmdProfileDiff(argv[1:], stdout, stderr)
+		case "round2-plan":
+			return cmdMutationPlan(argv[1:], stdout, stderr)
 		case "--version", "-version":
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
@@ -1098,7 +1101,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 	var target string
 	for _, a := range argv {
 		if strings.HasPrefix(a, "-") {
-			fmt.Fprintf(stderr, "unrecognised argument: %s\n", a)
+			fmt.Fprintf(stderr, "unrecognised argument: %s\n", flagNameOnly(a))
 			return 2
 		}
 		target = a
@@ -1119,7 +1122,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r validate-config <file>        check an identities file")
 		fmt.Fprintln(stdout, "  b0la-hunt3r login --flows <f> --creds <c> --out <identities.yaml>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r record --flows <f> --creds <c> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r analyze <export.json> [...]   map + matrix + verdicts")
+		fmt.Fprintln(stdout, "  b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]   map + matrix + verdicts")
 		fmt.Fprintln(stdout, "  b0la-hunt3r coverage --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r jwt-claims <identities.yaml>")
@@ -1164,17 +1167,17 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r safety-policy [--allow <host,host>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r replay --identities <f> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes --create-url <url> --create-body <json> --read-url <url> --marker-file <path>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--out-export <export.json>] [--force]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r lab-recipes [--lab <name>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--out <plan.json>] <export.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --plan <plan.json> [--json-out <file>]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <json>] --write-method <m> --write-url <url> [--restore-url <url>] [--out-dir <dir>]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--marker-file <path>] [--expect-contains <value>] [--verify-url <url>] [--allow-writes] [--out-dir <dir>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)")
+		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r proof-contract <pack.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r calibrate <truth.json> <signals.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r api-cost <export.json> [...]")
@@ -1299,19 +1302,20 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r ping-guard <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r similarity-bench [--iterations N]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r ml-export [--rows N] [--seed S] [--out <dataset.csv>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r ml-export [--v2] [--rows N] [--seed S] [--out <dataset.csv>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r ml-rank --weights <weights.json> --owner <label> --other <label> <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <keys>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r delete-live [--mode <mode>|--all] [--json] | --list-modes [--json]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> --emit-truth")
 		fmt.Fprintln(stdout, "  b0la-hunt3r taxonomy [--json] <findings.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r report-lint [--json|--sarif] <report.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r soft200-judge [--json] <responses.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1321,7 +1325,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "REFUSED: %v\n", err)
 		return 2
 	}
-	fmt.Fprintf(stdout, "Target in scope: %s\n", target)
+	fmt.Fprintf(stdout, "Target in scope: %s\n", models.RedactURL(target))
 	fmt.Fprintln(stdout, "Scope check only — record traffic with the Recorder (see labs/),")
 	fmt.Fprintln(stdout, "then run `b0la-hunt3r analyze <export.json>` over the export.")
 	return 0
@@ -1335,7 +1339,7 @@ func loadExports(paths []string, stderr io.Writer) []models.Exchange {
 	for _, path := range paths {
 		loaded, err := recorder.LoadExchanges(path)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: cannot read export %s: %v\n", path, err)
+			fmt.Fprintf(stderr, "ERROR: cannot read export: %s\n", errNoEcho(err, path))
 			return nil
 		}
 		exchanges = append(exchanges, loaded...)
@@ -1378,7 +1382,7 @@ func parseSpecFlag(argv []string, usage string, stderr io.Writer) (string, []str
 func loadSpec(path string, stderr io.Writer) map[string]any {
 	spec, err := coverage.LoadSpec(path)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot read spec %s: %v\n", path, err)
+		fmt.Fprintf(stderr, "ERROR: cannot read spec: %s\n", errNoEcho(err, path))
 		return nil
 	}
 	return spec
@@ -1564,7 +1568,7 @@ func cmdCoverage(argv []string, stdout, stderr io.Writer) int {
 	}
 	sort.Strings(labels)
 
-	fmt.Fprintf(stdout, "Coverage against %s\n", specPath)
+	fmt.Fprintln(stdout, "Coverage against the supplied spec")
 	fmt.Fprintf(stdout, "  operations in spec: %d\n", len(operations))
 	fmt.Fprintf(stdout, "  covered: %d   uncovered: %d\n", covered, len(report)-covered)
 	fmt.Fprintln(stdout, "  by identity:")
@@ -1620,7 +1624,7 @@ func cmdExposure(argv []string, stdout, stderr io.Writer) int {
 	for _, finding := range report.Findings {
 		counts[finding.Kind]++
 	}
-	fmt.Fprintf(stdout, "Exposure scan against %s\n", specPath)
+	fmt.Fprintln(stdout, "Exposure scan against the supplied spec")
 	fmt.Fprintf(stdout, "  exchanges: %d (scanned %d, skipped non-2xx %d, skipped non-JSON %d)\n",
 		len(exchanges), report.Scanned, report.SkippedNon2xx, report.SkippedNonJSON)
 	fmt.Fprintf(stdout, "  operations without a declared response schema: %d\n", len(report.OperationsWithoutSchema))
@@ -1656,7 +1660,7 @@ func cmdJwtClaims(argv []string, stdout, stderr io.Writer) int {
 	}
 	ids, err := identities.LoadIdentities(argv[0])
 	if err != nil {
-		fmt.Fprintf(stderr, "INVALID CONFIG: %v\n", err)
+		fmt.Fprintf(stderr, "INVALID CONFIG: %s\n", errNoEcho(err, argv[0]))
 		return 2
 	}
 	var inventories []models.JwtClaimInventory
@@ -4133,7 +4137,7 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			})
 		}
 		if err := sarif.WriteSignalLog(sarifPath, inputs); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write SARIF report: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: write SARIF report: %s\n", errNoEcho(err, sarifPath))
 			return 2
 		}
 	}
@@ -4141,8 +4145,8 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		md := report.Markdown(found, report.Meta{
 			ExchangesScanned: len(exchanges), SpecIncluded: spec != nil,
 		})
-		if err := os.WriteFile(mdPath, []byte(md), 0644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write Markdown report: %v\n", err)
+		if err := writeFileAtomicPerm(mdPath, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write Markdown report: %s\n", errNoEcho(err, mdPath))
 			return 2
 		}
 	}
@@ -4157,12 +4161,12 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 			}
 			truthData, err := os.ReadFile(truthPath)
 			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: cannot read ground truth %s: %v\n", truthPath, err)
+				fmt.Fprintf(stderr, "ERROR: cannot read ground truth: %s\n", errNoEcho(err, truthPath))
 				return 2
 			}
 			signalsData, err := os.ReadFile(signalsPath)
 			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: cannot read signals %s: %v\n", signalsPath, err)
+				fmt.Fprintf(stderr, "ERROR: cannot read signals: %s\n", errNoEcho(err, signalsPath))
 				return 2
 			}
 			cases, err := calibrate.ParseTruth(truthData)
@@ -4191,8 +4195,8 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 		html := report.HTMLWithCalibration(found, report.Meta{
 			ExchangesScanned: len(exchanges), SpecIncluded: spec != nil,
 		}, calibrations)
-		if err := os.WriteFile(htmlPath, []byte(html), 0644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write HTML report: %v\n", err)
+		if err := writeFileAtomicPerm(htmlPath, []byte(html), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write HTML report: %s\n", errNoEcho(err, htmlPath))
 			return 2
 		}
 	}
@@ -4273,7 +4277,7 @@ func cmdProofContract(argv []string, stdout, stderr io.Writer) int {
 	}
 	data, err := os.ReadFile(argv[0])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot read proof pack %s: %v\n", argv[0], err)
+		fmt.Fprintf(stderr, "ERROR: cannot read proof pack: %s\n", errNoEcho(err, argv[0]))
 		return 2
 	}
 	pack, err := proofcontract.Parse(data)
@@ -4310,12 +4314,12 @@ func cmdCalibrate(argv []string, stdout, stderr io.Writer) int {
 	}
 	truthData, err := os.ReadFile(argv[0])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot read ground truth %s: %v\n", argv[0], err)
+		fmt.Fprintf(stderr, "ERROR: cannot read ground truth: %s\n", errNoEcho(err, argv[0]))
 		return 2
 	}
 	signalsData, err := os.ReadFile(argv[1])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot read signals %s: %v\n", argv[1], err)
+		fmt.Fprintf(stderr, "ERROR: cannot read signals: %s\n", errNoEcho(err, argv[1]))
 		return 2
 	}
 	cases, err := calibrate.ParseTruth(truthData)
@@ -4416,10 +4420,21 @@ func cmdBench(argv []string, stdout, stderr io.Writer) int {
 }
 
 func formatMetric(value *float64) string {
-	if value == nil {
+	if value == nil || math.IsNaN(*value) || math.IsInf(*value, 0) {
 		return "n/a"
 	}
-	return strconv.FormatFloat(*value, 'f', 3, 64)
+	// Endpoint guard (2026-12-23, verdictbench parity):
+	// 0.9996 must not print as 1.000 beside a non-zero
+	// error count, nor 0.0004 as 0.000.
+	clamped := math.Min(1, math.Max(0, *value))
+	text := strconv.FormatFloat(clamped, 'f', 3, 64)
+	if clamped > 0 && text == "0.000" {
+		return ">" + text
+	}
+	if clamped < 1 && text == "1.000" {
+		return "<" + text
+	}
+	return text
 }
 
 func joinOrNone(values []string) string {
@@ -4449,10 +4464,10 @@ func cmdValidateConfig(argv []string, stdout, stderr io.Writer) int {
 	path := argv[0]
 	ids, err := identities.LoadIdentities(path)
 	if err != nil {
-		fmt.Fprintf(stderr, "INVALID CONFIG: %v\n", err)
+		fmt.Fprintf(stderr, "INVALID CONFIG: %s\n", errNoEcho(err, path))
 		return 2
 	}
-	fmt.Fprintf(stdout, "Config OK: %s\n", path)
+	fmt.Fprintln(stdout, "Config OK")
 	fmt.Fprintf(stdout, "  identities: %d\n", len(ids))
 	for _, id := range ids {
 		fmt.Fprintf(
@@ -4470,7 +4485,7 @@ func cmdValidateConfig(argv []string, stdout, stderr io.Writer) int {
 func loadManager(flowsPath, credsPath string, stderr io.Writer) (*session.SessionManager, int) {
 	flows, err := session.LoadLoginFlows(flowsPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot load login flows %s: %v\n", flowsPath, err)
+		fmt.Fprintf(stderr, "ERROR: cannot load login flows: %s\n", errNoEcho(err, flowsPath))
 		return nil, 2
 	}
 	if len(flows) < identities.MinIdentities {
@@ -4479,7 +4494,7 @@ func loadManager(flowsPath, credsPath string, stderr io.Writer) (*session.Sessio
 	}
 	creds, err := session.LoadCredentials(credsPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot load credentials %s: %v\n", credsPath, err)
+		fmt.Fprintf(stderr, "ERROR: cannot load credentials: %s\n", errNoEcho(err, credsPath))
 		return nil, 2
 	}
 	manager := session.NewSessionManager(nil, scope.DefaultScope())
@@ -4535,7 +4550,7 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 		logged = append(logged, id)
 	}
 	if err := writeIdentitiesFile(logged, outPath); err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot write identities file %s: %v\n", outPath, err)
+		fmt.Fprintf(stderr, "ERROR: cannot write identities file: %s\n", errNoEcho(err, outPath))
 		return 1
 	}
 	var labels []string
@@ -4543,7 +4558,7 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 		labels = append(labels, id.Label)
 	}
 	fmt.Fprintf(stdout, "Logged in: %s\n", strings.Join(labels, ", "))
-	fmt.Fprintf(stdout, "wrote %s\n", outPath)
+	fmt.Fprintln(stdout, "identities file written (path withheld)")
 	fmt.Fprintln(stdout, "(tokens are never printed)")
 	return 0
 }
@@ -4567,7 +4582,7 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 	if seedsFile != "" {
 		fileURLs, err := loadSeedsFile(seedsFile)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: cannot read seeds file %s: %v\n", seedsFile, err)
+			fmt.Fprintf(stderr, "ERROR: cannot read seeds file: %s\n", errNoEcho(err, seedsFile))
 			return 2
 		}
 		urls = append(fileURLs, urls...)
@@ -4592,16 +4607,29 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot create out directory %s: %v\n", outDir, err)
+		fmt.Fprintf(stderr, "ERROR: cannot create out directory: %s\n", errNoEcho(err, outDir))
 		return 1
 	}
 	for _, label := range manager.Labels() {
-		path := filepath.Join(outDir, label+".json")
-		if err := recorder.DumpExchanges(recorded[label], path); err != nil {
-			fmt.Fprintf(stderr, "ERROR: cannot write export %s: %v\n", path, err)
+		// The label comes from the flows file: a
+		// traversal label ("../../evil") must not
+		// walk the export out of --out-dir, and a
+		// planted symlink at the export path must
+		// not redirect it either.
+		path, ok := recordExportPath(outDir, label)
+		if !ok {
+			fmt.Fprintln(stderr, "ERROR: identity label is not a safe export file name; refusing")
 			return 1
 		}
-		fmt.Fprintf(stdout, "Recorded: %s: %d exchanges -> %s\n", label, len(recorded[label]), path)
+		if err := refuseSymlinkTarget(path); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write export: %s\n", errNoEcho(err, path))
+			return 1
+		}
+		if err := recorder.DumpExchanges(recorded[label], path); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write export: %s\n", errNoEcho(err, path))
+			return 1
+		}
+		fmt.Fprintf(stdout, "Recorded: %s: %d exchanges\n", label, len(recorded[label]))
 	}
 	return 0
 }
@@ -4732,7 +4760,7 @@ func writeIdentitiesFile(ids []models.Identity, path string) error {
 			}
 		}
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o600)
+	return writeFileAtomicPerm(path, []byte(b.String()), 0o600)
 }
 
 // cmdImportHar converts a HAR capture into a Recorder export for one
@@ -4773,14 +4801,18 @@ func cmdImportHar(argv []string, stdout, stderr io.Writer) int {
 	}
 	exchanges, err := recorder.LoadHarWithHeaders(file, label, headers)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot import HAR %s: %v\n", file, err)
+		fmt.Fprintf(stderr, "ERROR: cannot import HAR: %s\n", errNoEcho(err, file))
+		return 2
+	}
+	if err := refuseSymlinkTarget(out); err != nil {
+		fmt.Fprintf(stderr, "ERROR: cannot write export: %s\n", errNoEcho(err, out))
 		return 2
 	}
 	if err := recorder.DumpExchanges(exchanges, out); err != nil {
-		fmt.Fprintf(stderr, "ERROR: cannot write export %s: %v\n", out, err)
+		fmt.Fprintf(stderr, "ERROR: cannot write export: %s\n", errNoEcho(err, out))
 		return 2
 	}
-	fmt.Fprintf(stdout, "Imported %d exchanges from %s as '%s' -> %s\n", len(exchanges), file, label, out)
+	fmt.Fprintf(stdout, "Imported %d exchanges as '%s'\n", len(exchanges), label)
 	if headers {
 		fmt.Fprintln(stdout, "  (header names/presence and allowlisted policy values stored; secret values and cookies dropped)")
 	} else {

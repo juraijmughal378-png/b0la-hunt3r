@@ -380,10 +380,24 @@ func normalizeField(field string) string {
 
 var fieldHomoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
-	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
-	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'Ѕ': 'S', 'І': 'I', 'Ј': 'J',
+	'Һ': 'H',
 	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ω': 'w',
+	'ε': 'e', 'υ': 'u', 'ϲ': 'c', 'ɡ': 'g',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
+	'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e',
+	'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o', 'ö': 'o', 'ø': 'o',
+	'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u',
+	'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+	'À': 'A', 'Á': 'A', 'Â': 'A', 'Ã': 'A', 'Ä': 'A', 'Å': 'A',
+	'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E',
+	'Ì': 'I', 'Í': 'I', 'Î': 'I', 'Ï': 'I',
+	'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Õ': 'O', 'Ö': 'O', 'Ø': 'O',
+	'Ù': 'U', 'Ú': 'U', 'Û': 'U', 'Ü': 'U',
+	'Ý': 'Y', 'Ñ': 'N', 'Ç': 'C',
 }
 
 func sameField(a, b string) bool {
@@ -553,6 +567,14 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	}
 	results := make([]models.PropertyProbeResult, 0, len(probes))
 	seenProbes := map[string]bool{}
+	// baselineStale: an earlier probe's update may have
+	// changed the object but its re-read failed or swapped
+	// identity, so the trusted baseline no longer describes
+	// the object. The next probe must re-baseline (and
+	// identity-check the fresh read) before injecting, or
+	// a mirrored plant from the earlier probe reads as
+	// this probe's storage (2026-12-23).
+	baselineStale := false
 	for _, probe := range probes {
 		probe.Field = normalizeField(probe.Field)
 		probeKey := strings.ToLower(probe.Field) + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
@@ -565,17 +587,20 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 			continue
 		}
 		seenProbes[probeKey] = true
-		result, after, err := p.probeOne(update, baseBody, rereadURL, baseline, probe)
+		result, after, stale, err := p.probeOne(update, baseBody, rereadURL, baseline, baselineStale, probe)
 		if err != nil {
 			return nil, err
 		}
 		// Refresh the baseline from the post-probe re-read:
 		// a value mirrored server-side by an earlier probe
 		// must not be claimed as stored by a later one
-		// (wave 41).
+		// (wave 41). A swapped-identity re-read is never
+		// adopted as the baseline: it would poison every
+		// later identity check (2026-12-23).
 		if after != nil {
 			baseline = after
 		}
+		baselineStale = stale
 		results = append(results, result)
 	}
 	return results, nil
@@ -637,7 +662,11 @@ func objectIdentityChanged(baseline, after *jsonx.Object) bool {
 	return true
 }
 
-func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, probe models.PropertyProbe) (models.PropertyProbeResult, *jsonx.Object, error) {
+// probeOne returns the verdict, the re-read to adopt as the
+// new trusted baseline (nil keeps the old one), whether that
+// baseline is stale (the object may have changed without a
+// trustworthy re-read), and any fatal recorder error.
+func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Object, rereadURL string, baseline *jsonx.Object, baselineStale bool, probe models.PropertyProbe) (models.PropertyProbeResult, *jsonx.Object, bool, error) {
 	// Case- or spelling-variant field in the legitimate
 	// body is the same writable property (wave 41).
 	legit := false
@@ -651,7 +680,30 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			Field: probe.Field, PlantedValue: probe.PlantedValue,
 			Verdict: "inconclusive",
 			Detail:  "Field is already in the legitimate update body; the client may write it, so storage proves nothing.",
-		}, nil, nil
+		}, nil, baselineStale, nil
+	}
+	// Re-baseline before injecting when an earlier probe
+	// left the baseline stale. The fresh read must still
+	// be the same object; a swapped or unreadable re-read
+	// means this probe cannot be verified, so nothing is
+	// injected (2026-12-23).
+	var adopt *jsonx.Object
+	if baselineStale {
+		fresh, err := p.reread(rereadURL)
+		if err != nil || objectIdentityChanged(baseline, fresh) {
+			detail := "Baseline could not be refreshed after an earlier probe; storage cannot be judged."
+			if err == nil {
+				detail = "Re-read object identity changed after an earlier probe; its values cannot verify this object."
+			}
+			return models.PropertyProbeResult{
+				Field:        probe.Field,
+				PlantedValue: probe.PlantedValue,
+				Verdict:      "inconclusive",
+				Detail:       detail,
+			}, nil, true, nil
+		}
+		baseline = fresh
+		adopt = fresh
 	}
 	baselineCandidates := lookupCandidates(baseline, probe.Field, 0)
 	for _, baselineValue := range baselineCandidates {
@@ -662,7 +714,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 				UpdateStatus: 0,
 				Verdict:      "inconclusive",
 				Detail:       "Field already held the planted value at baseline.",
-			}, nil, nil
+			}, adopt, false, nil
 		}
 	}
 	if len(baselineCandidates) == 0 && weakPlantedValue(probe.PlantedValue) {
@@ -672,7 +724,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: 0,
 			Verdict:      "inconclusive",
 			Detail:       "Planted value is a generic default (false/0/empty/null) and the field was absent at baseline; its appearance would prove nothing.",
-		}, nil, nil
+		}, adopt, false, nil
 	}
 	body := &jsonx.Object{Keys: append([]string{}, baseBody.Keys...), Values: make(map[string]any, len(baseBody.Values)+1)}
 	for _, key := range baseBody.Keys {
@@ -685,7 +737,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 	sent, err := p.recorder.Request(update.Method, update.URL,
 		map[string]string{"Content-Type": "application/json"}, jsonx.Dumps(body))
 	if err != nil {
-		return models.PropertyProbeResult{}, nil, err
+		return models.PropertyProbeResult{}, nil, baselineStale, err
 	}
 	if sent.Status >= 400 {
 		// A refused/failed update may still have stored
@@ -695,8 +747,13 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 		// itself stays rejected (4xx) or inconclusive
 		// (5xx, wave 41).
 		after, rereadErr := p.reread(rereadURL)
-		if rereadErr != nil {
-			after = nil
+		stale := false
+		if rereadErr != nil || objectIdentityChanged(baseline, after) {
+			// No trustworthy post-update read: keep the
+			// old baseline but mark it stale so the next
+			// probe re-baselines before injecting.
+			after = adopt
+			stale = true
 		}
 		if sent.Status >= 500 {
 			return models.PropertyProbeResult{
@@ -705,7 +762,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 				UpdateStatus: sent.Status,
 				Verdict:      "inconclusive",
 				Detail:       fmt.Sprintf("Update returned status %d; storage cannot be judged.", sent.Status),
-			}, after, nil
+			}, after, stale, nil
 		}
 		return models.PropertyProbeResult{
 			Field:        probe.Field,
@@ -713,7 +770,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "rejected",
 			Detail:       fmt.Sprintf("Update refused with status %d.", sent.Status),
-		}, after, nil
+		}, after, stale, nil
 	}
 	after, err := p.reread(rereadURL)
 	if err != nil {
@@ -723,7 +780,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "inconclusive",
 			Detail:       err.Error(),
-		}, nil, nil
+		}, adopt, true, nil
 	}
 	if objectIdentityChanged(baseline, after) {
 		return models.PropertyProbeResult{
@@ -732,7 +789,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "inconclusive",
 			Detail:       "Re-read object identity changed after the update; its values cannot verify this object.",
-		}, after, nil
+		}, adopt, true, nil
 	}
 	candidates := lookupCandidates(after, probe.Field, 0)
 	plantedCount := 0
@@ -749,7 +806,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "stored",
 			Detail:       "Planted value present on re-read.",
-		}, after, nil
+		}, after, false, nil
 	case plantedCount > 0:
 		// Some copies carry the plant, others a different
 		// value: an echo beside stored state, or a partial
@@ -760,8 +817,23 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "inconclusive",
 			Detail:       "Re-read carries conflicting values for the field; storage cannot be judged.",
-		}, after, nil
+		}, after, false, nil
 	default:
+		// A redirect (or other non-2xx) answer may mean
+		// the update never applied — an auth redirect
+		// looks exactly like POST-redirect-GET here — so
+		// absence after one proves nothing. Presence
+		// above still proves storage: the plant could
+		// only have come from this injection.
+		if sent.Status < 200 || sent.Status >= 300 {
+			return models.PropertyProbeResult{
+				Field:        probe.Field,
+				PlantedValue: probe.PlantedValue,
+				UpdateStatus: sent.Status,
+				Verdict:      "inconclusive",
+				Detail:       fmt.Sprintf("Update returned status %d and the planted value is absent on re-read; whether the update applied cannot be judged.", sent.Status),
+			}, after, false, nil
+		}
 		detail := "Planted value absent on re-read."
 		if len(candidates) > 0 {
 			detail = "Re-read shows a different value, not the planted value (value not recorded)."
@@ -772,7 +844,7 @@ func (p *MassAssignProber) probeOne(update models.Exchange, baseBody *jsonx.Obje
 			UpdateStatus: sent.Status,
 			Verdict:      "not_stored",
 			Detail:       detail,
-		}, after, nil
+		}, after, false, nil
 	}
 }
 

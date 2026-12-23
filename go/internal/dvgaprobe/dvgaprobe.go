@@ -29,10 +29,26 @@
 //   - deletePaste cross-identity delete (owner read-back
 //     explicit null + surviving control paste)
 //
+// Every path is judged on two legs: cross-account (the
+// accessed-as identity) and anonymous (no auth headers
+// at all; a caller cookie jar is stripped so a session
+// cookie cannot authenticate the anonymous leg). The
+// anonymous leg decides the label: if no
+// account is needed, the finding is unauthenticated
+// disclosure, not cross-account BOLA (classify.go). A
+// cross-account confirmation beside an unjudgeable
+// anonymous leg is a candidate only — the control that
+// separates the two labels never ran clean.
+//
 // Introspection is recon only, never a finding. A single
 // confirmation beside an inconclusive run is INCONCLUSIVE
 // (candidate), mirroring oracle.ConfirmTwice; reportable
-// requires two clean confirmations.
+// requires two clean confirmations on the proving leg.
+//
+// ValidatePreflight checks the operator checklist
+// (preflight.go) without traffic; Run enforces it
+// before any request when Config.RequirePreflight is
+// set, as the CLI does.
 package dvgaprobe
 
 import (
@@ -43,9 +59,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
@@ -68,16 +85,27 @@ type Config struct {
 	Marker     string
 	AllowHosts []string
 	Client     *http.Client
+	// Preflight carries the operator attestations;
+	// RequirePreflight makes Run refuse (before any
+	// traffic) unless ValidatePreflight is Ready.
+	Preflight        Preflight
+	RequirePreflight bool
 }
 
-// Result is one judged path.
+// Result is one judged path. Verdict/Class/
+// Classification are the folded outcome of the two
+// legs; the per-leg verdicts stay on the record so a
+// report never has to guess which exposure proved.
 type Result struct {
-	Path            string         `json:"path"`
-	Verdict         oracle.Verdict `json:"verdict"`
-	Class           oracle.Class   `json:"class,omitempty"`
-	Reason          string         `json:"reason"`
-	Reportable      bool           `json:"reportable"`
-	CleanupVerified bool           `json:"cleanup_verified"`
+	Path                string         `json:"path"`
+	Verdict             oracle.Verdict `json:"verdict"`
+	Class               oracle.Class   `json:"class,omitempty"`
+	Classification      Classification `json:"classification"`
+	CrossAccountVerdict oracle.Verdict `json:"cross_account_verdict"`
+	AnonymousVerdict    oracle.Verdict `json:"anonymous_verdict"`
+	Reason              string         `json:"reason"`
+	Reportable          bool           `json:"reportable"`
+	CleanupVerified     bool           `json:"cleanup_verified"`
 }
 
 type probe struct {
@@ -100,58 +128,247 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// canonicalHeaders folds a header map to its wire
+// spelling: canonical names, OWS-trimmed values (a
+// recipient trims field-value whitespace, so
+// "Bearer x" and " Bearer x " are one credential).
+// ok=false when two spellings of one name appear —
+// which value reaches the wire would depend on map
+// iteration order, so the identity itself is ambiguous.
+func canonicalHeaders(h map[string]string) (map[string]string, bool) {
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		name := http.CanonicalHeaderKey(k)
+		if _, dup := out[name]; dup {
+			return nil, false
+		}
+		out[name] = strings.TrimSpace(v)
+	}
+	return out, true
+}
+
+// wireIneffectiveHeaders never reach the server as
+// identity material from the header map: Go takes Host
+// and Content-Length from the request itself, drops
+// Transfer-Encoding/Trailer declarations, and gql
+// forcibly overwrites Content-Type after applying
+// identity headers. They may ride along in a config,
+// but they are not auth material and cannot make two
+// labels two accounts (wave16A).
+var wireIneffectiveHeaders = map[string]bool{
+	"Host": true, "Content-Type": true,
+	"Content-Length": true, "Transfer-Encoding": true,
+	"Trailer": true,
+}
+
+// normalizeHeaderValue folds a value to the credential
+// a recipient sees for comparison: whitespace runs
+// collapse (OWS and the auth-scheme separator are not
+// part of the credential) and a leading scheme word
+// case-folds ("Bearer tok" == "bearer  tok"). The rest
+// of the value — the token — stays case-sensitive.
+// Folding is fail-closed: values that fold together are
+// refused as one account, never confirmed as two.
+func normalizeHeaderValue(v string) string {
+	fields := strings.Fields(v)
+	if len(fields) > 1 {
+		fields[0] = strings.ToLower(fields[0])
+	}
+	return strings.Join(fields, " ")
+}
+
+// effectiveHeaders is canonicalHeaders minus the
+// wire-ineffective names, values normalized: the auth
+// material that actually distinguishes one identity
+// from another on the wire.
+func effectiveHeaders(h map[string]string) (map[string]string, bool) {
+	canonical, ok := canonicalHeaders(h)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]string, len(canonical))
+	for name, value := range canonical {
+		if wireIneffectiveHeaders[name] {
+			continue
+		}
+		out[name] = normalizeHeaderValue(value)
+	}
+	return out, true
+}
+
+// headersEqual compares effective auth material as it
+// reaches the wire, not as spelled in the config:
+// identities whose headers differ only by name case,
+// value padding, auth-scheme case, or wire-ineffective
+// headers are one account with two labels.
 func headersEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
+	ca, okA := effectiveHeaders(a)
+	cb, okB := effectiveHeaders(b)
+	if !okA || !okB || len(ca) != len(cb) {
 		return false
 	}
-	for k, v := range a {
-		if b[k] != v {
+	for k, v := range ca {
+		if cb[k] != v {
 			return false
 		}
 	}
 	return true
 }
 
+// validAuthHeaders reports whether an identity's
+// headers are usable auth material: at least one
+// wire-effective header (Host/Content-Type-only
+// "auth" never reaches the server), every name a valid
+// field name with no duplicate canonical spelling,
+// every value non-empty and free of control characters
+// (an empty-valued "Authorization" is an anonymous
+// request wearing a label; a CRLF value is header
+// injection).
+func validAuthHeaders(h map[string]string) bool {
+	if len(h) == 0 {
+		return false
+	}
+	if effective, ok := effectiveHeaders(h); !ok || len(effective) == 0 {
+		return false
+	}
+	for name, value := range h {
+		if !validHeaderName(name) || strings.TrimSpace(value) == "" {
+			return false
+		}
+		for i := 0; i < len(value); i++ {
+			if c := value[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// maxIdentityLabelRunes bounds a label so a report
+// line stays a line; labels are operator-chosen IDs
+// (alice/bob), not free text.
+const maxIdentityLabelRunes = 128
+
+// labelKey is a label as it renders for comparison:
+// trimmed, with invisible format characters (joiners,
+// BOM, bidi controls — unicode.Cf) stripped, so
+// "anonymous\u200c" is the reserved label and
+// "alice\u200c" is not a second account beside "alice".
+func labelKey(label string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(label))
+}
+
+// validIdentityLabel reports whether a label is safe
+// report surface: valid UTF-8, non-empty once trimmed
+// and stripped of format characters, bounded length,
+// and free of control, bidi-override, zero-width-space
+// and BOM characters that could forge or reorder
+// report lines. Joiners (ZWNJ/ZWJ) stay allowed for
+// names that need them; labelKey strips them for
+// comparison so they cannot manufacture distinction.
+func validIdentityLabel(label string) bool {
+	if !utf8.ValidString(label) ||
+		utf8.RuneCountInString(label) > maxIdentityLabelRunes ||
+		labelKey(label) == "" {
+		return false
+	}
+	for _, r := range label {
+		switch {
+		case unicode.IsControl(r):
+			return false
+		case r == '\u200b' || r == '\ufeff' || r == '\u2060':
+			return false
+		case '\u202a' <= r && r <= '\u202e',
+			'\u2066' <= r && r <= '\u2069':
+			return false
+		}
+	}
+	return true
+}
+
+// distinctNamedIdentities is the shared owner/as label
+// rule for Run and ValidatePreflight: both labels
+// valid, and distinct as rendered (case- and
+// format-insensitively).
+func distinctNamedIdentities(owner, as string) bool {
+	return validIdentityLabel(owner) && validIdentityLabel(as) &&
+		!strings.EqualFold(labelKey(owner), labelKey(as))
+}
+
+// reservedAnonymousLabel reports whether either label
+// renders as the reserved unauthenticated-leg label.
+func reservedAnonymousLabel(owner, as string) bool {
+	return strings.EqualFold(labelKey(owner), AnonymousLabel) ||
+		strings.EqualFold(labelKey(as), AnonymousLabel)
+}
+
 // Run executes the probe. Setup/schema failure is an
 // error (nothing judged); per-path ambiguity is an
 // INCONCLUSIVE result, never a silent skip.
 func Run(ctx context.Context, cfg Config) ([]Result, error) {
+	if cfg.RequirePreflight {
+		if rep := ValidatePreflight(cfg); !rep.Ready {
+			return nil, fmt.Errorf("dvgaprobe: preflight checklist incomplete, refusing before any traffic; missing: %s",
+				strings.Join(rep.Missing, ", "))
+		}
+	}
 	if !canary.Valid(cfg.Marker) {
 		return nil, fmt.Errorf("dvgaprobe: marker not well-formed")
 	}
-	ownerLabel := strings.TrimSpace(cfg.Owner.Label)
-	asLabel := strings.TrimSpace(cfg.As.Label)
-	if ownerLabel == "" || asLabel == "" ||
-		strings.EqualFold(ownerLabel, asLabel) {
-		return nil, fmt.Errorf("dvgaprobe: owner and accessed-as must be distinct named identities")
+	if !distinctNamedIdentities(cfg.Owner.Label, cfg.As.Label) {
+		return nil, fmt.Errorf("dvgaprobe: owner and accessed-as must be distinct named identities (printable labels, distinct as rendered)")
 	}
-	if len(cfg.Owner.Headers) == 0 || len(cfg.As.Headers) == 0 ||
+	if reservedAnonymousLabel(cfg.Owner.Label, cfg.As.Label) {
+		return nil, fmt.Errorf("dvgaprobe: %q is reserved for the unauthenticated leg; rename the provisioned identity", AnonymousLabel)
+	}
+	if !validAuthHeaders(cfg.Owner.Headers) ||
+		!validAuthHeaders(cfg.As.Headers) ||
 		headersEqual(cfg.Owner.Headers, cfg.As.Headers) {
 		return nil, fmt.Errorf("dvgaprobe: identities must carry distinct non-empty auth material; two labels for one (anonymous) account prove nothing")
 	}
-	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("dvgaprobe: endpoint must be an http(s) URL")
+	// Shared with ValidatePreflight (checkEndpoint) so
+	// preflight Ready and Run setup acceptance cannot
+	// diverge on endpoint shape or scope.
+	ep := checkEndpoint(cfg.Endpoint, cfg.AllowHosts)
+	if !ep.wellFormed {
+		return nil, fmt.Errorf("dvgaprobe: endpoint must be an http(s) URL with a hostname, a valid port if present, and no userinfo, query or fragment")
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("dvgaprobe: endpoint must not carry userinfo, query or fragment")
-	}
-	if !isLoopbackHost(u.Hostname()) {
-		allowed := false
-		for _, h := range cfg.AllowHosts {
-			if strings.EqualFold(strings.TrimSpace(h), u.Hostname()) {
-				allowed = true
-			}
-		}
-		if !allowed {
-			return nil, fmt.Errorf("dvgaprobe: endpoint host %q is not loopback and not allowlisted; DVGA must run loopback-only", u.Hostname())
-		}
+	if !ep.loopback && !ep.allowlisted {
+		return nil, fmt.Errorf("dvgaprobe: endpoint host %q is not loopback and not allowlisted; DVGA must run loopback-only", ep.hostname)
 	}
 	client := cfg.Client
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	clone := *client
+	// Auth is explicit per-identity headers; a caller
+	// cookie jar would carry the owner's session cookie
+	// into the cross-account and anonymous legs, making
+	// the "unauthenticated" leg authenticated and the
+	// classification a lie. Strip it on the clone (the
+	// caller's client is untouched), mirroring replay.
+	clone.Jar = nil
 	// Redirects escape the loopback scope check and Go
 	// strips only Authorization/Cookie cross-host, not
 	// custom identity headers. A GraphQL lab POST must
@@ -197,10 +414,13 @@ func (p *probe) gql(ctx context.Context, id Identity, query string) (int, string
 	if err != nil {
 		return 0, "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	for k, v := range id.Headers {
 		req.Header.Set(k, v)
 	}
+	// Forced after identity headers: an identity
+	// carrying its own Content-Type must not change
+	// what the GraphQL endpoint is told it received.
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -351,7 +571,17 @@ func systematicStatus(status int) bool {
 		(status != 0 && status < 200)
 }
 
+// judgeReadPair judges one read path on both legs,
+// each leg reproduced twice on fresh pastes. The
+// anonymous leg sends no auth headers at all.
 func (p *probe) judgeReadPair(ctx context.Context, name string, query func(int) string) Result {
+	crossVerdict, crossReason := p.judgeReadLeg(ctx, p.cfg.As, query)
+	anonVerdict, anonReason := p.judgeReadLeg(ctx, anonymousIdentity(), query)
+	return combineLegs(name, oracle.ClassObjectRead,
+		crossVerdict, crossReason, anonVerdict, anonReason)
+}
+
+func (p *probe) judgeReadLeg(ctx context.Context, actor Identity, query func(int) string) (oracle.Verdict, string) {
 	verdicts := []oracle.Verdict{}
 	reasons := []string{}
 	for run := 0; run < 2; run++ {
@@ -361,7 +591,7 @@ func (p *probe) judgeReadPair(ctx context.Context, name string, query func(int) 
 			reasons = append(reasons, "plant failed")
 			continue
 		}
-		status, body, err := p.gql(ctx, p.cfg.As, query(planted.id))
+		status, body, err := p.gql(ctx, actor, query(planted.id))
 		switch {
 		case err != nil:
 			verdicts = append(verdicts, oracle.Inconclusive)
@@ -371,13 +601,13 @@ func (p *probe) judgeReadPair(ctx context.Context, name string, query func(int) 
 			reasons = append(reasons, fmt.Sprintf("attacker read answered %d; authorization never judged", status))
 		case p.readLeaks(body, planted):
 			verdicts = append(verdicts, oracle.Confirmed)
-			reasons = append(reasons, fmt.Sprintf("%s received %s's private canary paste (id-bound, public=false)", p.cfg.As.Label, p.cfg.Owner.Label))
+			reasons = append(reasons, fmt.Sprintf("%s received %s's private canary paste (id-bound, public=false)", actorName(actor), p.cfg.Owner.Label))
 		default:
 			verdicts = append(verdicts, oracle.NotConfirmed)
 			reasons = append(reasons, "planted private paste absent from attacker response")
 		}
 	}
-	return combine(name, verdicts, oracle.ClassObjectRead, reasons)
+	return combinePair(verdicts, reasons)
 }
 
 // readLeaks binds the marker to the planted id with
@@ -403,6 +633,13 @@ func (p *probe) readLeaks(body string, planted plantedPaste) bool {
 }
 
 func (p *probe) judgeEditPair(ctx context.Context) Result {
+	crossVerdict, crossReason := p.judgeEditLeg(ctx, p.cfg.As)
+	anonVerdict, anonReason := p.judgeEditLeg(ctx, anonymousIdentity())
+	return combineLegs("editPaste write", oracle.ClassObjectWrite,
+		crossVerdict, crossReason, anonVerdict, anonReason)
+}
+
+func (p *probe) judgeEditLeg(ctx context.Context, actor Identity) (oracle.Verdict, string) {
 	verdicts := []oracle.Verdict{}
 	reasons := []string{}
 	for run := 0; run < 2; run++ {
@@ -414,7 +651,7 @@ func (p *probe) judgeEditPair(ctx context.Context) Result {
 		}
 		edited := "b0la-edited-" + canary.Hash(planted.marker)[:12]
 		q := fmt.Sprintf(`mutation { editPaste(id: %d, title: "b0la-probe", content: %q) { id content } }`, planted.id, edited)
-		status, writeBody, err := p.gql(ctx, p.cfg.As, q)
+		status, writeBody, err := p.gql(ctx, actor, q)
 		if err != nil {
 			verdicts = append(verdicts, oracle.Inconclusive)
 			reasons = append(reasons, "transport error on attacker edit")
@@ -434,7 +671,7 @@ func (p *probe) judgeEditPair(ctx context.Context) Result {
 				reasons = append(reasons, "content changed but attacker edit was not cleanly accepted; unattributed")
 			} else {
 				verdicts = append(verdicts, oracle.Confirmed)
-				reasons = append(reasons, fmt.Sprintf("%s's editPaste changed %s's paste content (owner read-back)", p.cfg.As.Label, p.cfg.Owner.Label))
+				reasons = append(reasons, fmt.Sprintf("%s's editPaste changed %s's paste content (owner read-back)", actorName(actor), p.cfg.Owner.Label))
 			}
 		case systematicStatus(status):
 			verdicts = append(verdicts, oracle.Inconclusive)
@@ -444,10 +681,17 @@ func (p *probe) judgeEditPair(ctx context.Context) Result {
 			reasons = append(reasons, "owner read-back unchanged after attacker edit")
 		}
 	}
-	return combine("editPaste write", verdicts, oracle.ClassObjectWrite, reasons)
+	return combinePair(verdicts, reasons)
 }
 
 func (p *probe) judgeDeletePair(ctx context.Context) Result {
+	crossVerdict, crossReason := p.judgeDeleteLeg(ctx, p.cfg.As)
+	anonVerdict, anonReason := p.judgeDeleteLeg(ctx, anonymousIdentity())
+	return combineLegs("deletePaste delete", oracle.ClassObjectDelete,
+		crossVerdict, crossReason, anonVerdict, anonReason)
+}
+
+func (p *probe) judgeDeleteLeg(ctx context.Context, actor Identity) (oracle.Verdict, string) {
 	verdicts := []oracle.Verdict{}
 	reasons := []string{}
 	for run := 0; run < 2; run++ {
@@ -463,7 +707,7 @@ func (p *probe) judgeDeletePair(ctx context.Context) Result {
 			reasons = append(reasons, "control plant failed")
 			continue
 		}
-		status, writeBody, err := p.gql(ctx, p.cfg.As,
+		status, writeBody, err := p.gql(ctx, actor,
 			fmt.Sprintf(`mutation { deletePaste(id: %d) { id } }`, planted.id))
 		if err != nil {
 			verdicts = append(verdicts, oracle.Inconclusive)
@@ -489,7 +733,7 @@ func (p *probe) judgeDeletePair(ctx context.Context) Result {
 		case back == nil && writeOK && !writeErrors && writeObj != nil &&
 			status >= 200 && status < 300:
 			verdicts = append(verdicts, oracle.Confirmed)
-			reasons = append(reasons, fmt.Sprintf("%s's deletePaste removed %s's canary paste (owner explicit null, control intact)", p.cfg.As.Label, p.cfg.Owner.Label))
+			reasons = append(reasons, fmt.Sprintf("%s's deletePaste removed %s's canary paste (owner explicit null, control intact)", actorName(actor), p.cfg.Owner.Label))
 		case back == nil:
 			verdicts = append(verdicts, oracle.Inconclusive)
 			reasons = append(reasons, "paste gone but attacker delete was not cleanly accepted; unattributed")
@@ -501,7 +745,7 @@ func (p *probe) judgeDeletePair(ctx context.Context) Result {
 			reasons = append(reasons, "owner read-back intact after attacker delete")
 		}
 	}
-	return combine("deletePaste delete", verdicts, oracle.ClassObjectDelete, reasons)
+	return combinePair(verdicts, reasons)
 }
 
 // cleanup deletes every planted paste as owner and
@@ -521,8 +765,15 @@ func (p *probe) cleanup(ctx context.Context) bool {
 	return ok
 }
 
-func combine(path string, verdicts []oracle.Verdict, class oracle.Class, reasons []string) Result {
-	r := Result{Path: path, Reason: strings.Join(reasons, "; ")}
+// combinePair folds one leg's reproduced runs into
+// the leg verdict. Class/reportable are decided one
+// level up in classifyLegs, where both legs are known.
+// The legs run exactly twice; the fold is written so
+// extra runs can never outvote a disagreement —
+// [C,C,N] is flapping, not confirmed, and a single
+// run never decides either way.
+func combinePair(verdicts []oracle.Verdict, reasons []string) (oracle.Verdict, string) {
+	reason := strings.Join(reasons, "; ")
 	confirmed, notConfirmed := 0, 0
 	for _, v := range verdicts {
 		switch v {
@@ -533,24 +784,19 @@ func combine(path string, verdicts []oracle.Verdict, class oracle.Class, reasons
 		}
 	}
 	switch {
-	case confirmed == 2:
-		r.Verdict, r.Class, r.Reportable = oracle.Confirmed, class, true
-	case notConfirmed == 2:
-		r.Verdict = oracle.NotConfirmed
-	case confirmed == 1 && notConfirmed == 1:
-		r.Verdict = oracle.Inconclusive
-		r.Reason += " (runs disagree; flapping state)"
-	case confirmed == 1:
-		// Mirror oracle.ConfirmTwice: one confirmation
-		// beside an inconclusive run is a candidate,
-		// judged INCONCLUSIVE, never a finding class.
-		r.Verdict = oracle.Inconclusive
-		r.Reason += " (candidate only: second clean run did not confirm)"
+	case len(verdicts) >= 2 && confirmed == len(verdicts):
+		return oracle.Confirmed, reason
+	case len(verdicts) >= 2 && notConfirmed == len(verdicts):
+		return oracle.NotConfirmed, reason
+	case confirmed > 0 && notConfirmed > 0:
+		return oracle.Inconclusive, reason + " (runs disagree; flapping state)"
+	case confirmed > 0:
+		// Mirror oracle.ConfirmTwice: a confirmation
+		// beside an inconclusive (or missing) run is a
+		// candidate, judged INCONCLUSIVE, never a
+		// finding class.
+		return oracle.Inconclusive, reason + " (candidate only: second clean run did not confirm)"
 	default:
-		r.Verdict = oracle.Inconclusive
+		return oracle.Inconclusive, reason
 	}
-	if r.Verdict != oracle.Confirmed {
-		r.Class = ""
-	}
-	return r
 }

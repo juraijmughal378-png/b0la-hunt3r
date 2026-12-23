@@ -144,9 +144,12 @@ func TestExchangesReturnsACopy(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	snapshot := recorder.Exchanges()
-	snapshot = snapshot[:0]
-	if len(recorder.Exchanges()) != 1 {
-		t.Fatalf("len(exchanges) = %d, want 1", len(recorder.Exchanges()))
+	if len(snapshot) != 1 {
+		t.Fatalf("len(snapshot) = %d, want 1", len(snapshot))
+	}
+	snapshot[0] = models.Exchange{}
+	if got := recorder.Exchanges(); len(got) != 1 || got[0].IdentityLabel != "alice" {
+		t.Fatalf("mutating the snapshot leaked into the recorder: %v", got)
 	}
 }
 

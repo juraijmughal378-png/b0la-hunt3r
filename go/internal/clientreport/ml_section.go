@@ -2,6 +2,7 @@ package clientreport
 
 import (
 	"fmt"
+	"html"
 	"math"
 	"regexp"
 	"strings"
@@ -89,19 +90,151 @@ const (
 // Verb set widened 2026-12-20 (second review): the
 // confirm-only guard was synonym-bypassable ("model
 // identified/detected/proved/found/flagged ...").
+// Wave 10B (2026-12-22): subjects widened beyond
+// ml/ai/model (algorithm/classifier/system/detector/...),
+// the subject-verb gap widened past a parenthetical,
+// reveal/uncover/expose/pinpoint/spot verbs added,
+// weak verbs (show/indicate/demonstrate/...) count with
+// a finding-shaped object, and "model verdict:
+// confirmed" noun forms are caught. Detection runs on
+// normalised text (see normalizeMLText) so zero-width or
+// entity obfuscation cannot hide a claim the renderer
+// would print plainly.
+const mlSubject = `(ml|ai|model|machine[ -]learning|ranker|ranking(?:[ -]system)?|` +
+	`algorithm|classifier|detector|system|tool|engine|` +
+	`gradient[ -]boosting|lightgbm|xgboost|random[ -]forest|neural[ -]net(?:work)?)`
+
+const mlStrongVerb = `(confirm(ed|s|ing)?|detect(ed|s|ing)?|` +
+	`identif(y|ied|ies|ying)|prov(e|ed|es|ing|en)|found|find(s|ing)?|` +
+	`flag(ged|s|ging)?|discover(ed|s|ing)?|reveal(ed|s|ing)?|` +
+	`uncover(ed|s|ing)?|expos(e|ed|es|ing)|pinpoint(ed|s|ing)?|` +
+	`spot(ted|s|ting)?|caught|diagnos(e|ed|es|ing)|recogniz(e|ed|es|ing))`
+
+const mlWeakVerb = `(verif(y|ied|ies|ying)|validat(e|ed|es|ing)|` +
+	`establish(ed|es|ing)?|demonstrat(e|ed|es|ing)|show(s|ed|ing|n)?|` +
+	`indicat(e|ed|es|ing)|determin(e|ed|es|ing)|conclud(e|ed|es|ing))`
+
+const mlFindingObject = `(finding|vulnerabilit|issue|bug|bola|bfla|exploitable|flaw)`
+
 var mlConfirmedClaimRe = regexp.MustCompile(
-	`(?i)\b(ml|ai|model|machine[ -]learning|ranker)\b[^.\n]{0,40}\b(confirm(ed|s|ing)?|detect(ed|s|ing)?|identif(y|ied|ies|ying)|prov(e|ed|es|ing)|found|finds|flag(ged|s|ging)?|discover(ed|s|ing)?)\b` +
-		`|\b(confirm(ed|s|ing)?|detect(ed|s|ing)?|identif(y|ied|ies|ying)|prov(e|ed|es|ing))\b[^.\n]{0,40}\bby\s+(the\s+|our\s+)?(ml|ai|model|machine[ -]learning|ranker)\b` +
-		`|\b(ml|ai|model)[ -](confirmed|detected|identified|proved|found)\b` +
-		// Second pass: verify/validate/establish only
-		// count as a claim with a finding-shaped object,
-		// so "model validated on the synthetic holdout"
-		// stays legitimate; plus the noun form.
-		`|\b(ml|ai|model|machine[ -]learning|ranker)\b[^.\n]{0,40}\b(verif(y|ied|ies|ying)|validat(e|ed|es|ing)|establish(ed|es|ing)?)\b[^.\n]{0,40}\b(finding|vulnerabilit|issue|bug|bola|bfla)` +
-		`|\b(ml|ai|model|machine[ -]learning|ranker)\b[^.\n]{0,20}\bconfirmation\b`)
+	`(?i)\b` + mlSubject + `\b[^.\n;]{0,80}\b` + mlStrongVerb + `\b` +
+		`|\b` + mlSubject + `\b[^.\n;]{0,80}\b` + mlWeakVerb + `\b[^.\n;]{0,40}\b` + mlFindingObject +
+		`|\b` + mlStrongVerb + `\b[^.\n;]{0,40}\bby\s+(the\s+|our\s+)?` + mlSubject + `\b` +
+		`|\b` + mlSubject + `[-_](confirmed|detected|identified|proved|proven|found|verified|validated)\b` +
+		`|\b` + mlSubject + `\b[^.\n;]{0,30}\b(verdict|result|output|decision)\b[^.\n;]{0,20}\b(confirmed|vulnerable|exploitable)\b` +
+		`|\b` + mlSubject + `\b[^.\n;]{0,20}\b(confirmation|detection|identification)\b`)
+
+// mlBareClaimRe catches a confirmation claim with no ML
+// subject at all ("It confirmed the finding", "12
+// findings were confirmed") inside ML free text, where
+// the only actor on stage is the model. A clause that
+// credits the oracle / deterministic replay instead is
+// honest and exempt (see mlClaimInText).
+var mlBareClaimRe = regexp.MustCompile(
+	`(?i)\b(confirmed|detected|identified|proved|proven|discovered|revealed|uncovered)\b[^.\n;]{0,40}\b` + mlFindingObject +
+		`|\b` + mlFindingObject + `s?\b[^.\n;]{0,30}\b(confirmed|detected|identified|proved|proven|discovered)\b` +
+		`|\b(it|this|that)\s+(confirmed|detected|identified|proved|found|discovered|revealed)\b`)
+
+var mlOracleClauseRe = regexp.MustCompile(
+	`(?i)\b(oracle|deterministic|replay|second clean run|manual(ly)? (review|verified)|human review)\b`)
+
+// mlFieldClaimRe catches operator text claiming field /
+// live / production performance or a guarantee, which
+// would contradict the synthetic-evaluation caveat the
+// section prints. A negated mention ("not validated in
+// production; synthetic only") is honest and exempt.
+var mlFieldClaimRe = regexp.MustCompile(
+	`(?i)\b(field|live|production|real[ -]world)[ -]?(proven|validated|tested|ready)\b` +
+		`|\b(validated|proven|tested|accurate|accuracy|performance|results?|detection)\b[^.\n;]{0,30}\b(in|on|against)\s+(the\s+)?(field|live|production|real[ -]world|client targets?)\b` +
+		`|\b\d+(?:\.\d+)?\s*%\s*(accurate|accuracy|detection|recall|precision)\b[^.\n;]{0,30}\b(live|production|field|client)\b` +
+		`|\b100\s*%\s*(accurate|accuracy|detection|recall)\b` +
+		`|\bguarantee[ds]?\b[^.\n;]{0,30}\b(find|detect|catch|identify|confirm)` +
+		`|\bzero false (positives|negatives)\b|\bnever misses\b` +
+		`|\bfinds?\s+(all|every)\b[^.\n;]{0,30}\b` + mlFindingObject)
+
+var mlNegationPrefixRe = regexp.MustCompile(
+	`(?i)\b(not|never|no|without|isn't|isnt|aren't|arent|wasn't|wasnt)\b`)
+
+// normalizeMLText prepares operator text for claim
+// detection exactly as the renderer would surface it:
+// scrubbed (zero-width/bidi/format characters stripped,
+// so "mo<ZWSP>del" is seen as "model"), HTML entities
+// decoded (Markdown renders "&#99;onfirmed" as
+// "confirmed"), fullwidth ASCII folded, and Markdown
+// emphasis punctuation removed.
+func normalizeMLText(s string) string {
+	s = scrub(html.UnescapeString(scrub(s)))
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r == '*' || r == '`' || r == '~' || r == '\\':
+			return -1
+		}
+		return r
+	}, s)
+	return s
+}
+
+// mlClaimInText reports whether ML free text credits the
+// model (or an unnamed actor in the ML section) with
+// confirming a finding.
+func mlClaimInText(text string) bool {
+	norm := normalizeMLText(text)
+	if mlConfirmedClaimRe.MatchString(norm) {
+		return true
+	}
+	for _, clause := range strings.FieldsFunc(norm, func(r rune) bool {
+		return r == '.' || r == ';' || r == '\n'
+	}) {
+		if mlOracleClauseRe.MatchString(clause) {
+			continue
+		}
+		if mlBareClaimRe.MatchString(clause) {
+			return true
+		}
+	}
+	return false
+}
+
+// mlFieldClaimInText reports whether ML free text claims
+// field/live performance or a guarantee, ignoring negated
+// mentions in the same clause.
+func mlFieldClaimInText(text string) bool {
+	norm := normalizeMLText(text)
+	for _, clause := range strings.FieldsFunc(norm, func(r rune) bool {
+		return r == '.' || r == ';' || r == '\n'
+	}) {
+		loc := mlFieldClaimRe.FindStringIndex(clause)
+		if loc == nil {
+			continue
+		}
+		if mlNegationPrefixRe.MatchString(clause[:loc[0]]) {
+			continue
+		}
+		return true
+	}
+	return false
+}
 
 var syntheticLabelRe = regexp.MustCompile(`(?i)(^|[^a-z])synthetic\b`)
-var syntheticNegationRe = regexp.MustCompile(`(?i)\b(not|no|non|never)[ -]?synthetic\b|\bnonsynthetic\b|n't\s+synthetic\b`)
+
+// syntheticNegationRe: wave 10B widened past the original
+// one-separator forms — "not  synthetic" (double space),
+// "not\tsynthetic", anti-/pseudo-/semi-synthetic,
+// synthetic-free/-ish, "synthetic data was not used",
+// "without synthetic", "not at all synthetic" and
+// "isnt synthetic" all slipped through. An honest label
+// like "synthetic holdout, not live data" still passes:
+// the negation must attach to "synthetic" itself.
+var syntheticNegationRe = regexp.MustCompile(
+	`(?i)\b(not|no|non|never|without|isnt|isn't|arent|aren't|wasnt|wasn't)\b[\s\-/—–_]*synthetic\b` +
+		`|\b(non|anti|pseudo|semi|un)-?synthetic\b|\bnonsynthetic\b` +
+		`|\b(not|no|never)\s+(at all|really|actually|truly|entirely|fully|completely|longer|even|remotely)\s+synthetic\b` +
+		`|\bsynthetic\b[\s-]*(free|less|ish|like)\b` +
+		`|\bsynthetic(\s+data)?\s+(was|is|were|are)\s+(not|never|no longer)\b`)
 
 // Validate enforces the summary's honesty invariants:
 // finite, in-range metrics, a mandatory synthetic-data
@@ -144,7 +277,7 @@ func (s MLRankingSummary) Validate() error {
 	if err := s.validateCalibration(); err != nil {
 		return err
 	}
-	label := strings.TrimSpace(s.DataLabel)
+	label := strings.TrimSpace(scrub(s.DataLabel))
 	if label == "" {
 		return fmt.Errorf("ml ranking summary: synthetic-data label is mandatory")
 	}
@@ -164,9 +297,14 @@ func (s MLRankingSummary) Validate() error {
 		if utf8.RuneCountInString(text.value) > text.max {
 			return fmt.Errorf("ml ranking summary: %s exceeds %d characters", name, text.max)
 		}
-		if mlConfirmedClaimRe.MatchString(text.value) {
+		if mlClaimInText(text.value) {
 			return fmt.Errorf("ml ranking summary: %s claims ML confirmed a finding; "+
 				"the model ranks test order only and the deterministic oracle confirms", name)
+		}
+		if mlFieldClaimInText(text.value) {
+			return fmt.Errorf("ml ranking summary: %s claims field/live performance "+
+				"or a guarantee; these metrics are a synthetic evaluation only, "+
+				"not a field result", name)
 		}
 	}
 	return nil
@@ -225,19 +363,58 @@ func formatMetric(v float64) string {
 	for len(s)-strings.Index(s, ".")-1 < 3 {
 		s += "0"
 	}
+	// Rounding must not manufacture a perfect or zero
+	// score (wave 10B): AUC 0.999999 is not 1.000 and
+	// precision 0.000001 is not 0.000.
+	if v > 0 && s == "0.000" {
+		return ">0.000"
+	}
+	if v < 1 && s == "1.000" {
+		return "<1.000"
+	}
 	return s
+}
+
+// formatPercent1 renders a percentage (in percent units)
+// at one decimal, without rounding a non-zero value to
+// 0.0% or a sub-total value to 100.0% (wave 10B).
+func formatPercent1(p float64) string {
+	s := fmt.Sprintf("%.1f%%", p)
+	if p > 0 && s == "0.0%" {
+		return "<0.1%"
+	}
+	if p < 100 && s == "100.0%" {
+		return ">99.9%"
+	}
+	return s
+}
+
+// formatMeanPair renders the ranked/baseline means at
+// two decimals, widening precision when the two values
+// would otherwise print as equal while the section
+// claims ranked order was faster (wave 10B).
+func formatMeanPair(a, b float64) (string, string) {
+	for dp := 2; dp < 6; dp++ {
+		fa := fmt.Sprintf("%.*f", dp, a)
+		fb := fmt.Sprintf("%.*f", dp, b)
+		if a == b || fa != fb {
+			return fa, fb
+		}
+	}
+	return fmt.Sprintf("%.6f", a), fmt.Sprintf("%.6f", b)
 }
 
 // mlMetricRows is the shared metric table (label, value)
 // for the Markdown and HTML sections, so both formats
 // quote identical numbers.
 func (s MLRankingSummary) mlMetricRows() [][2]string {
+	rankedMean, baselineMean := formatMeanPair(s.RankedTestsToFirst, s.UnrankedBaseline)
 	rows := [][2]string{
 		{"Candidates ranked", fmt.Sprintf("%d", s.Candidates)},
 		{"Mean tests to first oracle-confirmed candidate (ranked order)",
-			fmt.Sprintf("%.2f", s.RankedTestsToFirst)},
+			rankedMean},
 		{"Mean tests to first oracle-confirmed candidate (unranked baseline)",
-			fmt.Sprintf("%.2f", s.UnrankedBaseline)},
+			baselineMean},
 		{"AUC (synthetic evaluation)", formatMetric(s.AUC)},
 		{fmt.Sprintf("Precision@%d (synthetic evaluation)", s.PrecisionK),
 			formatMetric(s.PrecisionAtK)},
@@ -258,7 +435,7 @@ func (s MLRankingSummary) mlMetricRows() [][2]string {
 	if s.ConformalAbstainRate != nil {
 		rows = append(rows, [2]string{
 			"Conformal abstention rate at that alpha (synthetic evaluation)",
-			fmt.Sprintf("%.1f%%", *s.ConformalAbstainRate*100),
+			formatPercent1(*s.ConformalAbstainRate * 100),
 		})
 	}
 	return rows
@@ -272,26 +449,33 @@ func (s MLRankingSummary) mlMetricRows() [][2]string {
 func (s MLRankingSummary) mlCalibrationLines() []string {
 	var lines []string
 	if s.CalibrationECE != nil {
-		lines = append(lines, fmt.Sprintf(
+		line := fmt.Sprintf(
 			"Calibration: after %s, expected calibration error (ECE) was %s on the "+
-				"synthetic evaluation — scores there were closely aligned with "+
-				"observed frequencies. That does not make a score a probability on "+
+				"synthetic evaluation (lower ECE means scores there were closer to "+
+				"observed frequencies). That does not make a score a probability on "+
 				"a live target: distribution shift breaks calibration, so re-calibrate "+
 				"on real labelled data before relying on score values. Ordering, not "+
 				"the score value, is what this report uses.",
-			strings.TrimSpace(s.CalibrationMethod), formatMetric(*s.CalibrationECE)))
+			strings.TrimSpace(s.CalibrationMethod), formatMetric(*s.CalibrationECE))
+		if *s.CalibrationECE > 0.1 {
+			// Never describe a large ECE as close alignment
+			// (wave 10B: the old wording did so at any ECE).
+			line += " That is a large calibration error: score values should " +
+				"not be read as probabilities even on the synthetic data."
+		}
+		lines = append(lines, line)
 	}
 	if s.ConformalAlpha != nil {
 		line := fmt.Sprintf(
-			"Conformal abstention: at alpha %s (target coverage %.1f%% on the "+
+			"Conformal abstention: at alpha %s (target coverage %s on the "+
 				"synthetic evaluation), ambiguous candidates are deferred rather "+
 				"than auto-cleared — deferred candidates are still tested. The "+
 				"coverage guarantee assumes exchangeability with the calibration "+
 				"data; drift breaks it.",
-			formatMetric(*s.ConformalAlpha), (1-*s.ConformalAlpha)*100)
+			formatMetric(*s.ConformalAlpha), formatPercent1((1-*s.ConformalAlpha)*100))
 		if s.ConformalAbstainRate != nil {
-			line += fmt.Sprintf(" %.1f%% of synthetic candidates were deferred "+
-				"at that alpha.", *s.ConformalAbstainRate*100)
+			line += fmt.Sprintf(" %s of synthetic candidates were deferred "+
+				"at that alpha.", formatPercent1(*s.ConformalAbstainRate*100))
 		}
 		lines = append(lines, line)
 	}
@@ -336,16 +520,16 @@ func RenderMLRankingSection(s *MLRankingSummary) (string, error) {
 	if s.RankedTestsToFirst < s.UnrankedBaseline {
 		saving := (1 - s.RankedTestsToFirst/s.UnrankedBaseline) * 100
 		fmt.Fprintf(&b, "In this synthetic evaluation, ranked order reached the first "+
-			"oracle-confirmed candidate after %.1f%% fewer tests than the unranked "+
+			"oracle-confirmed candidate after %s fewer tests than the unranked "+
 			"baseline. That is a test-ordering result on synthetic data, not evidence "+
-			"about this target.\n\n", saving)
+			"about this target.\n\n", formatPercent1(saving))
 	} else {
 		b.WriteString("In this synthetic evaluation, ranked order did not beat the " +
 			"unranked baseline; no time saving is claimed.\n\n")
 	}
-	if s.AUC < 0.5 {
-		b.WriteString("Note: AUC below 0.5 is worse than chance on this evaluation; " +
-			"the ranking should not be relied on for ordering.\n\n")
+	if s.AUC <= 0.5 {
+		b.WriteString("Note: AUC at or below 0.5 is no better than chance on this " +
+			"evaluation; the ranking should not be relied on for ordering.\n\n")
 	}
 	for _, line := range s.mlCalibrationLines() {
 		fmt.Fprintf(&b, "%s\n\n", inline(line))

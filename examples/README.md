@@ -16,7 +16,7 @@ bob's thing 43.
 - `collection-leak-sample-export.json` — alice's thing 42 learned
   from its detail endpoint leaks through bob's collection list
   (`GET /api/things`): `b0la-hunt3r analyze examples/collection-leak-sample-export.json`
-  gives 4 as_expected, 1 policy_violation (bob -> object 42 via
+  gives 6 as_expected, 1 policy_violation (bob -> object 42 via
   the list), 0 inconclusive.
 - `identities.example.yaml` — the config shape, with placeholder
   tokens. Never commit a filled copy with real credentials.
@@ -436,7 +436,12 @@ alice's thing 42 content).
   `authz-matrix` (2026-12-15): PUT/PATCH with restore
   plus DELETE against one canary note. Replace the
   object id and plant a canary first
-  (`docs/write-verification.md`).
+  (`docs/write-verification.md`). Note `plan-lint`
+  on this plan exits 3 with one warning by design:
+  the DELETE has no `restore_url`, so a confirmed
+  delete would be candidate only (no second clean
+  run possible) — supply a restore or re-plant to
+  make it reportable.
 - `mutations-sample.json` — output of
   `mutate-plan --owner-id 42 --other-id 43
   examples/sample-export.json` (2026-12-15): one
@@ -464,7 +469,7 @@ alice's thing 42 content).
   `admin`/`as` identities.
   `b0la-hunt3r plan-lint examples/authz-matrix-function-plan.json`
   prints
-  `OK (2 checks, no problems)`; validated live
+  `plan: OK (2 checks, no problems)`; validated live
   against the same throwaway lab (2 CONFIRMED
   `function_level` rows, exit 1).
 - `similarity-bench-sample-cases.json` — sample case
@@ -508,7 +513,29 @@ alice's thing 42 content).
   and `bola_negative_manifest.json` (2 cases, exit 0);
   existing artefacts refuse without `--force` (exit 2).
   Tokens/canary values come from the environment at
-  suite run time, never from this file.
+  suite run time, never from this file. Add
+  `--workflow` to also write `bola-negative.yml`
+  (the GitHub Actions workflow; place it at
+  `.github/workflows/bola-negative.yml` in the target
+  repository). `--json` (still with `--out-dir`; the
+  suite is still written) prints only the case count
+  and file names as JSON (see `docs/tutorial.md` §25).
+- `reportlint-sample.json` — the `report-lint`
+  subcommand (2026-12-22): a minimal one-finding
+  client report that passes the quality gate
+  (CONFIRMED with canary proof, second clean run,
+  unauthenticated control, evidence ref, fix text
+  and `taxonomy_family` carried over from the
+  taxonomy sample).
+  `b0la-hunt3r report-lint examples/reportlint-sample.json`
+  → `Report lint: PASS`,
+  `findings=1 errors=0 warnings=0 total=0`, exit 0.
+  `--sarif` prints a SARIF 2.1.0 log instead
+  (empty rules/results on this passing sample);
+  `--json` and `--sarif` together exit 2. Flipping
+  `canary_proof` to `false` in a copy fails with
+  `missing_canary_proof`, exit 1. Labelled fixture,
+  not a real report.
 - `soft200-responses-sample.json` — the `soft200-judge`
   subcommand (2026-12-22): owner 200 with a private
   body, cross-identity 200 with a JSON error body.
@@ -538,7 +565,18 @@ alice's thing 42 content).
   `request_id`.
   `b0la-hunt3r profile-diff --content-type application/json examples/profile-diff-a.json examples/profile-diff-b.json`
   → `verdict=equal profile=json
-  difference_count=0 triage_only=true`, exit 0.
+  content_type=application/json difference_count=0
+  triage_only=true`, exit 0.
   Triage only: profile equality is never proof the
   two bodies carry identical private data (a real
   difference exits 1, a usage/input error exits 2).
+
+- `round2-plan-sample-export.json` — the `round2-plan`
+  subcommand (CLI 197, 2026-12-23): alice's recorded
+  `PUT` note update (JSON body carrying `note_id`) and
+  bob's `GET`, for the verb-swap + content-type-swap
+  mutation plan.
+  `b0la-hunt3r round2-plan examples/round2-plan-sample-export.json`
+  → `exchanges=2 total_entries=17 safe=7
+  destructive=10`, exit 0. Planning only, output
+  redacted (no URLs, bodies or ID values).

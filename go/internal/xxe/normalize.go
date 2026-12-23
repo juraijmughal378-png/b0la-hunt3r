@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // wsStripReplacer strips ASCII whitespace; hoisted
@@ -18,37 +20,122 @@ import (
 // once, not per call. Replacer is concurrency-safe.
 var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
-// normalizeLabel folds identity padding: controls become
-// field breaks, zero-width characters drop, first field
-// wins.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
+// isFormatRune reports invisible format characters
+// (zero-width, bidi controls/isolates, soft hyphen,
+// variation selectors, tag characters, Hangul fillers,
+// the object-replacement character) that split aggregation
+// or spoof rendered reports inside a label, method or
+// route word (wave 6A, versiondrift/scope precedent).
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		r >= 0xfe00 && r <= 0xfe0f ||
+		r >= 0xe0100 && r <= 0xe01ef ||
+		r == 0x115f || r == 0x1160 || r == 0x3164 ||
+		r == 0xffa0 || r == 0xfffc || r == 0x2065
 }
 
-// normalizeMethod drops whitespace/control/zero-width
-// characters anywhere in the method and upper-cases it, so
-// "P OST" aggregates with "POST" while "GET2" stays itself.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
-			r >= 0x200b && r <= 0x200d || r == 0xfeff {
+// foldFullwidth folds fullwidth ASCII to the ASCII it
+// renders as, so a fullwidth spelling aggregates with
+// the plain form instead of splitting the group.
+func foldFullwidth(r rune) rune {
+	if r >= '！' && r <= '～' {
+		return r - 0xFEE0
+	}
+	if r == '　' {
+		return ' '
+	}
+	return r
+}
+
+// secretPrefixes are credential shapes that must never
+// print, however they were labelled (versiondrift rule).
+var secretPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+}
+
+// containsSecretPrefix reports a credential prefix
+// anywhere in the value; short secret-shaped segments
+// and host labels slip past the token fold otherwise.
+func containsSecretPrefix(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// valueShaped reports whether a label or method carries
+// a credential or identifier value rather than a name:
+// a secret prefix, a token shape, or an email address.
+// Identities and methods are names, never values, so a
+// value-shaped field redacts whole (wave 6A).
+func valueShaped(s string) bool {
+	lowered := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	if i := strings.Index(s, "@"); i > 0 && strings.Contains(s[i:], ".") {
+		return true
+	}
+	return models.IsTokenPathSegment(s) ||
+		len(s) >= 16 && models.FoldPathSegment(s) != s
+}
+
+// normalizeLabel folds identity padding: controls and
+// list separators become field breaks, format characters
+// drop, fullwidth folds, first field wins. A secret-,
+// email- or over-long label is a value, not a name, and
+// redacts (wave 6A).
+func normalizeLabel(label string) string {
+	label = strings.Map(func(r rune) rune {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f ||
+			r == ',' || r == ';' || r == '|' {
+			return ' '
+		}
+		if isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldFullwidth(r)
+	}, label)
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
+	}
+	if len(fields[0]) > 64 || valueShaped(fields[0]) {
+		return "{redacted}"
+	}
+	return fields[0]
+}
+
+// normalizeMethod drops whitespace/control/format
+// characters anywhere in the method and upper-cases it, so
+// "P OST" aggregates with "POST" while "GET2" stays itself.
+// A list separator ends the method ("GET,POST" performed
+// GET; gluing them fabricates a verb), fullwidth folds,
+// and a secret-shaped or over-long method redacts
+// (wave 6A).
+func normalizeMethod(method string) string {
+	if i := strings.IndexAny(method, ",;|"); i >= 0 {
+		method = method[:i]
+	}
+	method = strings.Map(func(r rune) rune {
+		if r <= 0x20 || r >= 0x7f && r <= 0x9f ||
+			unicode.IsSpace(r) || isFormatRune(r) {
+			return -1
+		}
+		return foldFullwidth(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 || valueShaped(method) {
+		return "{redacted}"
+	}
+	return method
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
@@ -177,6 +264,17 @@ func canonicalHostPort(scheme, host string) string {
 		name = host[1 : len(host)-1]
 	}
 	name = strings.TrimSuffix(name, ".")
+	// A credential-prefixed label riding in a subdomain
+	// never prints verbatim (2026-12-23).
+	if !isLoopbackHost(name) && net.ParseIP(name) == nil {
+		labels := strings.Split(name, ".")
+		for i, label := range labels {
+			if containsSecretPrefix(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		name = strings.Join(labels, ".")
+	}
 	switch {
 	case isLoopbackHost(name) && !strings.HasSuffix(name, ".localhost"):
 		name = "localhost"
@@ -206,17 +304,19 @@ func canonicalHostPort(scheme, host string) string {
 	return name + ":" + port
 }
 
-// cleanSegment strips matrix parameters and control
-// characters from one decoded path segment, so a session id
-// or a decoded newline never reaches a template.
+// cleanSegment strips matrix parameters, control and
+// format characters from one decoded path segment and
+// folds fullwidth spelling, so a session id, a decoded
+// newline or an invisible character never reaches a
+// template or splits a group (wave 6A).
 func cleanSegment(seg string) string {
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldFullwidth(r)
 	}, seg)
 }
