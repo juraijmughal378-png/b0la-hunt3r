@@ -48,8 +48,10 @@
 //     (5xx) are neither served nor a validation refusal
 //     and are ignored.
 //
-// Sources are "query", "body" (form-urlencoded request
-// body), "json" (duplicate keys at the top level of a
+// Sources are "query", "body" (form-urlencoded or
+// multipart request body; repeated file parts are
+// ordinary multi-upload and are not counted), "json"
+// (duplicate keys at the top level of a
 // JSON object body — nested objects are not counted, and
 // a top-level array is not scanned) and "query+body".
 // The body kind comes from the recorded content-type
@@ -71,7 +73,12 @@
 // Param is the lexicographically smallest spelling
 // seen, so it does not depend on input order), a
 // trailing "[]" groups with the bare name while an
-// all-bracketed shape stays quiet multi-value inventory,
+// all-bracketed shape is never loud on security grounds
+// alone (three or more different values still count as
+// duplicated-many), nested spellings are judged by
+// their leaf (user[role], account.role, id[0]), entries
+// are origin-scoped so one host's shape never merges
+// with or suppresses another's,
 // and method/identity labels are folded and scrubbed
 // before grouping so they cannot split an entry, leak a
 // credential, or inject lines into Detail. Across query/JSON, a JSON scalar compares
@@ -98,6 +105,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -165,6 +173,27 @@ var securityParams = map[string]bool{
 }
 
 func isSecurityParam(name string) bool {
+	// Nested spellings carry their weight in the leaf:
+	// account.role is the role parameter to every
+	// framework that expands dots, and id[0] is the id
+	// parameter at one index. Judging only the whole
+	// spelling read both as quiet inventory (Lane AA,
+	// 2026-12-23). A bracketed word leaf is narrower:
+	// nested identity (user[id]) is ordinary nested-form
+	// shape and stays quiet (wave 50 pin), but a
+	// privilege/money leaf (user[role], account[balance])
+	// duplicated with different values is the bypass
+	// shape, not a form convention.
+	if i := strings.Index(name, "["); i > 0 && strings.HasSuffix(name, "]") {
+		inner := name[strings.LastIndex(name, "[")+1 : len(name)-1]
+		if inner == "" || numericRe.MatchString(inner) {
+			return isSecurityParam(name[:i])
+		}
+		return privilegeLeaf(inner)
+	}
+	if leaf, ok := nestedLeaf(name); ok {
+		return isSecurityParam(leaf)
+	}
 	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(name))
 	if securityParams[norm] {
 		return true
@@ -177,6 +206,34 @@ func isSecurityParam(name string) bool {
 		if hasBoundarySuffix(name, suffix) {
 			return true
 		}
+	}
+	return false
+}
+
+// nestedLeaf extracts the last dotted component of a
+// nested parameter spelling (account.role -> role).
+// ok is false for a plain name.
+func nestedLeaf(name string) (string, bool) {
+	if i := strings.LastIndex(name, "."); i > 0 && i < len(name)-1 {
+		return name[i+1:], true
+	}
+	return "", false
+}
+
+// privilegeLeaf reports whether a bracketed leaf name
+// carries authorisation or money weight, the leaves
+// where a duplicated nested key is a bypass shape
+// rather than ordinary nested-form data.
+func privilegeLeaf(leaf string) bool {
+	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(leaf))
+	switch norm {
+	case "role", "admin", "isadmin", "superuser", "staff",
+		"permission", "permissions", "privilege",
+		"entitlement", "clearance", "scope", "verified",
+		"isverified", "approved", "active", "plan",
+		"subscription", "balance", "amount", "price",
+		"total", "discount", "credit", "wallet":
+		return true
 	}
 	return false
 }
@@ -276,7 +333,13 @@ func joinStatuses(statuses []int) string {
 // one exchange, before verdict assignment. Values have
 // already been compared and dropped.
 type observation struct {
-	param  string
+	param string
+	// group is the aggregation identity of the
+	// parameter. It differs from param when the name
+	// redacted: distinct secret/long names all display
+	// "{redacted}" but are distinct parameters and must
+	// never group (or duplicate) against each other.
+	group  string
 	source string
 	copies int
 	cross  bool
@@ -307,14 +370,19 @@ func verdictFor(o observation) (string, bool) {
 // Analyze inventories parameter-pollution shapes in
 // exchanges.
 func Analyze(exchanges []models.Exchange) []Entry {
+	// Origin-scoped, like the sibling inventories: the
+	// same path on two hosts is different surface, so
+	// hits/identities must not merge across origins and
+	// one host's served shape must not suppress another
+	// host's refused-only shape (Lane AA, 2026-12-23).
 	type key struct {
-		method, template, verdict, param, source string
+		origin, method, template, verdict, param, source string
 	}
 	// shapeKey identifies a duplicate shape regardless of
 	// verdict, so a served shape suppresses its
 	// refused-only twin.
 	type shapeKey struct {
-		method, template, param, source string
+		origin, method, template, param, source string
 	}
 	served := map[key]*Entry{}
 	refused := map[shapeKey]*Entry{}
@@ -344,12 +412,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(e.URL)
+		origin := canonicalOrigin(e.URL)
 		for _, o := range obs {
 			method := cleanMethod(e.Method)
-			sk := shapeKey{method, template, groupKey(o.param), o.source}
+			group := o.group
+			if group == "" {
+				group = groupKey(o.param)
+			}
+			sk := shapeKey{origin, method, template, group, o.source}
 			if isServed {
 				verdict, loud := verdictFor(o)
-				k := key{method, template, verdict, groupKey(o.param), o.source}
+				k := key{origin, method, template, verdict, group, o.source}
 				en, ok := served[k]
 				if !ok {
 					en = &Entry{Template: template, Method: method,
@@ -374,35 +447,101 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := make([]Entry, 0, len(served)+len(refused))
-	for _, en := range served {
-		out = append(out, finish(en))
+	// Rows carry their origin and parameter group so the
+	// sort is total: entries from different origins (or
+	// distinct redacted parameters) can share every
+	// rendered field, and map iteration order must never
+	// leak into the output.
+	type row struct {
+		entry  Entry
+		origin string
+		group  string
+	}
+	rows := make([]row, 0, len(served)+len(refused))
+	for k, en := range served {
+		rows = append(rows, row{finish(en), k.origin, k.param})
 	}
 	for sk, en := range refused {
 		if servedShapes[sk] {
 			continue // served at least once: not refused-only
 		}
-		out = append(out, finish(en))
+		rows = append(rows, row{finish(en), sk.origin, sk.param})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud // loud first
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud // loud first
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Verdict != out[j].Verdict {
-			return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
 		}
-		if out[i].Param != out[j].Param {
-			return out[i].Param < out[j].Param
+		if a.Param != b.Param {
+			return a.Param < b.Param
 		}
-		return out[i].Source < out[j].Source
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		if rows[i].origin != rows[j].origin {
+			return rows[i].origin < rows[j].origin
+		}
+		return rows[i].group < rows[j].group
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
+}
+
+// canonicalOrigin is the grouping origin of a recorded
+// URL: scheme and host folded, trailing dots trimmed,
+// ports compared numerically with defaults dropped, and
+// loopback spellings unified. It is a grouping key only,
+// never rendered (methodoverride precedent).
+func canonicalOrigin(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		// Malformed recordings group by their raw
+		// authority spelling, hashed so no credential
+		// in it is carried anywhere.
+		if i := strings.Index(rawURL, "://"); i >= 0 {
+			rest := rawURL[i+3:]
+			if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+				rest = rest[:j]
+			}
+			return "raw~" + shortHash(strings.ToLower(rest))
+		}
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(foldLookalikes(parsed.Hostname()))
+	host = strings.TrimRight(host, ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
+	port := parsed.Port()
+	if port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+			if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+				port = ""
+			}
+		}
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
 }
 
 func finish(en *Entry) Entry {
@@ -436,11 +575,20 @@ func newParamValues() *paramValues {
 }
 
 func (p *paramValues) add(name, value string, comparable bool) {
+	raw := strings.TrimSpace(foldLookalikes(name))
 	name = canonicalParam(name)
 	if name == "" {
 		return
 	}
 	group := groupKey(name)
+	if name == "{redacted}" {
+		// Redaction is display-only: group by a hash of
+		// the real (normalised) name so two different
+		// secret/long parameter names are not conflated
+		// into one duplicate shape, while the same name
+		// still groups across query and body (Lane AA).
+		group = "{redacted}~" + shortHash(groupKey(raw))
+	}
 	if _, ok := p.values[group]; !ok {
 		p.order = append(p.order, group)
 		p.display[group] = name
@@ -465,8 +613,9 @@ func (p *paramValues) duplicates(source string) []observation {
 	for _, group := range p.order {
 		vals := p.values[group]
 		if len(vals) >= 2 && !allEqual(vals) {
-			out = append(out, observation{param: p.display[group], source: source,
-				copies: len(vals), bracketOnly: p.bracketOnly[group]})
+			out = append(out, observation{param: p.display[group], group: group,
+				source: source, copies: len(vals),
+				bracketOnly: p.bracketOnly[group]})
 		}
 	}
 	return out
@@ -711,7 +860,7 @@ func observations(e models.Exchange) []observation {
 				param = body.display[group]
 			}
 			out = append(out, observation{
-				param: param, source: SourceQueryBody,
+				param: param, group: group, source: SourceQueryBody,
 				copies: len(all), cross: true,
 				bracketOnly: query.bracketOnly[group] && body.bracketOnly[group],
 			})
@@ -730,6 +879,19 @@ func parseQuery(rawURL string) *paramValues {
 	p := newParamValues()
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
+		// A malformed path escape must not hide a real
+		// duplicated query the framework still reads
+		// (methodoverride precedent, Lane AA). A "?"
+		// inside the fragment is not a query.
+		if i := strings.Index(rawURL, "?"); i >= 0 {
+			if hash := strings.Index(rawURL, "#"); hash < 0 || i < hash {
+				rawQuery := rawURL[i+1:]
+				if j := strings.Index(rawQuery, "#"); j >= 0 {
+					rawQuery = rawQuery[:j]
+				}
+				parsePairs(p, rawQuery)
+			}
+		}
 		return p
 	}
 	parsePairs(p, parsed.RawQuery)
@@ -756,11 +918,12 @@ func parsePairs(p *paramValues, s string) {
 	}
 }
 
-// parseBody parses the request body as form pairs or as
-// a JSON object, per the recorded content-type when one
-// was captured, else by body shape. It returns the
-// parameters and their source label; an unrecognised or
-// malformed body yields no parameters.
+// parseBody parses the request body as form pairs, a
+// JSON object or multipart fields, per the recorded
+// content-type when one was captured, else by body
+// shape. It returns the parameters and their source
+// label; an unrecognised or malformed body yields no
+// parameters.
 func parseBody(e models.Exchange) (*paramValues, string) {
 	empty := newParamValues()
 	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(e.RequestBody), "\ufeff"))
@@ -775,6 +938,8 @@ func parseBody(e models.Exchange) (*paramValues, string) {
 			p := newParamValues()
 			parsePairs(p, body)
 			return p, SourceBody
+		case strings.Contains(ct, "multipart/form-data"):
+			return parseMultipartBody(body), SourceBody
 		case strings.Contains(ct, "json"):
 			return parseJSONBody(body), SourceJSON
 		default:
@@ -785,12 +950,49 @@ func parseBody(e models.Exchange) (*paramValues, string) {
 	if strings.HasPrefix(strings.TrimSpace(body), "{") {
 		return parseJSONBody(body), SourceJSON
 	}
+	if strings.Contains(strings.ToLower(body), "content-disposition:") {
+		return parseMultipartBody(body), SourceBody
+	}
 	if formShaped(body) {
 		p := newParamValues()
 		parsePairs(p, body)
 		return p, SourceBody
 	}
 	return empty, SourceBody
+}
+
+// multipartFieldRe matches one multipart form field:
+// disposition parameters before/after the name, the
+// name (quoted, single-quoted or bare token), then the
+// value up to the next boundary line. A part carrying
+// filename= is a file upload — repeated file parts
+// under one name are ordinary multi-upload, not
+// pollution — and is skipped in code (Lane AA:
+// duplicate multipart fields were invisible, although
+// layers disagree on first-vs-last exactly as with
+// form fields).
+var multipartFieldRe = regexp.MustCompile(
+	"(?is)content-disposition:\\s*form-data;([^\\r\\n]*)\\bname\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s;]+))([^\\r\\n]*)(?:\\r\\n|\\n)(?:[A-Za-z-]+:[^\\r\\n]*(?:\\r\\n|\\n))*(?:\\r\\n|\\n)(.*?)(?:\\r?\\n--|\\z)")
+
+var filenameParamRe = regexp.MustCompile(`(?i)\bfilename\s*=`)
+
+func parseMultipartBody(body string) *paramValues {
+	p := newParamValues()
+	for _, m := range multipartFieldRe.FindAllStringSubmatch(body, -1) {
+		if filenameParamRe.MatchString(m[1]) || filenameParamRe.MatchString(m[5]) {
+			continue
+		}
+		name := m[2]
+		if name == "" {
+			name = m[3]
+		}
+		if name == "" {
+			name = m[4]
+		}
+		value := strings.TrimSuffix(strings.TrimSuffix(m[6], "\r\n"), "\n")
+		p.add(name, value, true)
+	}
+	return p
 }
 
 // formShaped reports whether a body is strictly
@@ -1170,7 +1372,21 @@ func templateOf(rawURL string) string {
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		seg = foldLookalikes(seg)
-		if seg == "" {
+		// Matrix parameters (;jsessionid=...) never
+		// belong in a template, and dot segments are
+		// path dressing normalising layers resolve:
+		// keeping either split one route into two
+		// templates (Lane AA; sibling precedent).
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
 		// Colon custom-method shape (/orders/42:cancel):

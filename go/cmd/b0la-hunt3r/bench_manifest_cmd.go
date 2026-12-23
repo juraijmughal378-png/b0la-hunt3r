@@ -23,7 +23,7 @@ func cmdBenchManifest(argv []string, stdout, stderr io.Writer) int {
 	}
 	raw, err := readFileCapped(argv[0], 8<<20)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: cannot read manifest: %s\n", errNoEcho(err, argv[0]))
 		return 2
 	}
 	m, err := benchmanifest.Parse(raw)
@@ -52,16 +52,16 @@ func cmdBenchManifest(argv []string, stdout, stderr io.Writer) int {
 			}
 			vraw, err := readFileCapped(path, 8<<20)
 			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				fmt.Fprintf(stderr, "ERROR: cannot read verdicts: %s\n", errNoEcho(err, path, name))
 				return 2
 			}
 			verdicts, err := benchmanifest.ParseVerdicts(vraw)
 			if err != nil {
-				fmt.Fprintf(stderr, "ERROR: verdicts %s: %v\n", name, err)
+				fmt.Fprintf(stderr, "ERROR: verdicts: %s\n", errNoEcho(err, path, name))
 				return 2
 			}
 			if _, dup := arms[name]; dup {
-				fmt.Fprintf(stderr, "ERROR: duplicate arm %q\n", name)
+				fmt.Fprintln(stderr, "ERROR: duplicate arm name")
 				return 2
 			}
 			arms[name] = verdicts
@@ -102,7 +102,7 @@ func readFileCapped(path string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("%s exceeds %d byte cap", path, limit)
+		return nil, fmt.Errorf("input exceeds %d byte cap", limit)
 	}
 	return raw, nil
 }

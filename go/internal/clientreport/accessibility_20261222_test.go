@@ -62,9 +62,15 @@ func TestHTMLAccessibilityStructure(t *testing.T) {
 		}
 		seen[m[1]] = true
 	}
-	// Every th carries scope; every table a caption.
-	if n, scoped := strings.Count(out, "<th ")+strings.Count(out, "<th>"), strings.Count(out, `<th scope="col">`); n != scoped {
-		t.Errorf("%d th but %d with scope=col", n, scoped)
+	// Every th carries scope (col headers plus row
+	// headers, wave 1D); every table a caption.
+	n := strings.Count(out, "<th ") + strings.Count(out, "<th>")
+	scoped := strings.Count(out, `<th scope="col">`) + strings.Count(out, `<th scope="row">`)
+	if n != scoped {
+		t.Errorf("%d th but %d with scope=col/row", n, scoped)
+	}
+	if strings.Count(out, `<th scope="row">`) == 0 {
+		t.Error("no row headers rendered")
 	}
 	if n, caps := strings.Count(out, "<table>"), strings.Count(out, "<caption>"); n != caps {
 		t.Errorf("%d tables but %d captions", n, caps)

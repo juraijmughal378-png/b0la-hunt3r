@@ -55,6 +55,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -82,6 +83,14 @@ const (
 	CategoryVersionBanner  = "version_banner"
 )
 
+// octet and validPort keep invalid addresses
+// (10.999.1.1, db.internal:99999) from fabricating an
+// internal-host signal.
+const (
+	octet     = `(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)`
+	validPort = `(?:6553[0-5]|655[0-2]\d|65[0-4]\d\d|6[0-4]\d{3}|[1-5]\d{4}|[1-9]\d{0,3})`
+)
+
 // categoryPatterns match leak shapes in error bodies.
 // Patterns are deliberately specific: a generic word like
 // "error" or "trace" alone never matches.
@@ -96,26 +105,48 @@ var categoryPatterns = []struct {
 		regexp.MustCompile(`(?i)stack trace:`),
 		regexp.MustCompile(`(?i)goroutine \d+ \[`),
 		regexp.MustCompile(`(?i)fatal error:.*on line \d+`),
+		regexp.MustCompile(`(?i)[\w./-]+\.rb:\d+:in `),
+		regexp.MustCompile(`(?i)thread '[^']+' panicked at `),
+		regexp.MustCompile(`(?i)\bat .+ in [a-z]:\\[^\n]+:line \d+`),
+		regexp.MustCompile(`(?i)\bat .+ \([a-z]:\\.+:\d+:\d+\)`),
+		// A lone Python frame line (no traceback header
+		// survived), a Go panic line, and a Java
+		// exception class name each disclose the stack
+		// shape on their own.
+		regexp.MustCompile(`(?i)\bFile "[^"]+", line \d+`),
+		regexp.MustCompile(`(?i)\bpanic: (runtime error|index out of range|nil pointer|assignment to entry|concurrent map|send on closed|interface conversion)`),
+		regexp.MustCompile(`\bjava\.lang\.\w+(Exception|Error)\b`),
 	}},
 	{CategorySQLError, []*regexp.Regexp{
 		regexp.MustCompile(`(?i)you have an error in your sql syntax`),
 		regexp.MustCompile(`(?i)\bORA-\d{5}\b`),
 		regexp.MustCompile(`(?i)\bER_(PARSE_ERROR|NO_SUCH_TABLE|BAD_FIELD_ERROR)\b`),
-		regexp.MustCompile(`(?i)sqlstate\[\w+\]`),
+		regexp.MustCompile(`(?i)sqlstate(\[\w+\]|\s+\w{5}\b)`),
 		regexp.MustCompile(`(?i)relation "[^"]+" does not exist`),
 		regexp.MustCompile(`(?i)column "[^"]+" does not exist`),
 		regexp.MustCompile(`(?i)sqlite3?\.(operational|integrity)error`),
+		regexp.MustCompile(`(?i)unknown column '[^']+' in 'field list'`),
+		regexp.MustCompile(`(?i)table '[^']+' doesn't exist`),
+		regexp.MustCompile(`(?i)(java\.sql|microsoft\.data\.sqlclient|system\.data\.sqlclient|mysql\.data\.mysqlclient)\.sqlexception`),
+		regexp.MustCompile(`(?i)\bE11000 duplicate key\b`),
+		regexp.MustCompile(`(?i)duplicate key value violates unique constraint`),
 	}},
 	{CategoryFilePath, []*regexp.Regexp{
-		regexp.MustCompile(`(?i)/(var/www|opt|home|srv|usr/local)/[\w./-]+:\d+`),
+		regexp.MustCompile(`(?i)/(var/www|opt|home|srv|usr/local|app|root|tmp)/[\w./-]+:\d+`),
 		regexp.MustCompile(`(?i)[a-z]:\\(inetpub|www|users|program files)\\`),
 		regexp.MustCompile(`(?i)in /[\w./-]+\.(php|py|rb|js|java) on line \d+`),
 		regexp.MustCompile(`(?i)\\\\[\w.-]+\\[\w\\.-]+`),
+		regexp.MustCompile(`(?i)\b[a-z]:\\[\w .\\-]+:\d+\b`),
+		// A server path with a code/config extension
+		// discloses layout even with no line number
+		// (Warning: include(/var/www/.../config.php)).
+		regexp.MustCompile(`(?i)/(var/www|srv|home|opt|app|root|usr/local)/[\w./-]+\.(php|py|rb|js|ts|java|json|ya?ml|env|ini|conf)\b`),
 	}},
 	{CategoryInternalHost, []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED)[^\n]{0,60}\b(10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|169\.254\.\d+\.\d+)\b`),
-		regexp.MustCompile(`(?i)\b[\w-]+\.(internal|local|corp|lan|intranet|home\.arpa)\b:\d+`),
-		regexp.MustCompile(`(?i)\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*\]:\d+`),
+		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED|dial tcp|upstream)[^\n]{0,60}\b(10\.` + octet + `\.` + octet + `\.` + octet + `|172\.(1[6-9]|2\d|3[01])\.` + octet + `\.` + octet + `|192\.168\.` + octet + `\.` + octet + `|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.` + octet + `\.` + octet + `|169\.254\.` + octet + `\.` + octet + `|127\.` + octet + `\.` + octet + `\.` + octet + `|localhost(?::` + validPort + `)?)\b`),
+		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED|dial tcp|upstream)[^\n]{0,60}\[::1\](?::` + validPort + `)?\b`),
+		regexp.MustCompile(`(?i)\b[\w-]+\.(internal|local|corp|lan|intranet|home\.arpa)\b:` + validPort + `\b`),
+		regexp.MustCompile(`(?i)\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*\]:` + validPort + `\b`),
 	}},
 	{CategoryFrameworkDebug, []*regexp.Regexp{
 		regexp.MustCompile(`(?i)django.*debug|you're seeing this error because you have debug = true`),
@@ -123,11 +154,16 @@ var categoryPatterns = []struct {
 		regexp.MustCompile(`(?i)whoops, looks like something went wrong|laravel.*exception`),
 		regexp.MustCompile(`(?i)actioncontroller::|rails.*exception caught`),
 		regexp.MustCompile(`(?i)whitelabel error page`),
+		regexp.MustCompile(`(?i)server error in '/' application`),
+		regexp.MustCompile(`(?i)symfony\\component\\`),
 	}},
 	{CategoryVersionBanner, []*regexp.Regexp{
 		regexp.MustCompile(`(?i)\b(apache|nginx|tomcat|jetty|iis|php|python|node(\.js)?|openssl)[/ ]\d+\.\d+`),
 		regexp.MustCompile(`(?i)powered by (php|asp\.net|express)[ /]\d`),
 		regexp.MustCompile(`(?i)server at [\w.-]+ port \d+`),
+		regexp.MustCompile(`(?i)\b(werkzeug|gunicorn|uvicorn|django|flask|express|rails|puma)/\d+\.\d+`),
+		regexp.MustCompile(`(?i)\bnode\.js v\d+\.\d+`),
+		regexp.MustCompile(`(?i)(\.net framework|asp\.net) version:?\s*\d+\.\d+`),
 	}},
 }
 
@@ -137,7 +173,128 @@ func isIDShaped(segment string) bool {
 		objectIDRe.MatchString(segment)
 }
 
+// homoglyphs folds lookalike letters (Cyrillic/Greek
+// letters that render as Latin ones) to the Latin letter
+// they imitate, so a signature or route word cannot hide
+// behind a swapped code point (2026-12-19 hardening; same
+// direction as the exposure/shadow folds).
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+}
+
+func isFormatRune(r rune) bool {
+	return r == 0x00ad || r == 0x061c || r == 0x180e ||
+		(0x200b <= r && r <= 0x200f) || (0x202a <= r && r <= 0x202e) ||
+		(0x2060 <= r && r <= 0x2064) || (0x2066 <= r && r <= 0x206f) ||
+		r == 0xfeff || (0xfe00 <= r && r <= 0xfe0f) ||
+		(0xe0000 <= r && r <= 0xe007f) || (0xe0100 <= r && r <= 0xe01ef)
+}
+
+// foldLookalikes strips format/bidi characters, folds
+// fullwidth ASCII and homoglyph letters. Control
+// characters are dropped except newline/tab when
+// keepWhitespace is set (error-body scanning).
+func foldLookalikes(s string, keepWhitespace bool) string {
+	return strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		if r < 0x20 || r == 0x7f {
+			if keepWhitespace && (r == '\n' || r == '\t') {
+				return r
+			}
+			return -1
+		}
+		if 0xff01 <= r && r <= 0xff5e {
+			r -= 0xfee0
+		} else if r == 0x3000 {
+			r = ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var (
+	// credentialPrefixRe matches provider credential
+	// shapes (not just prefixes) anywhere in a segment:
+	// a generic sk-…, AWS, Google, Stripe-webhook, npm,
+	// HF or Groq shape riding in a path segment must
+	// redact, not print as template structure.
+	credentialPrefixRe = regexp.MustCompile(`(?i)(sk-(?:proj-)?[a-z0-9_-]{20,}|sk_live_|gh[pousr]_[a-z0-9]{36,}|github_pat_|(?:glpat|glrt)-[a-z0-9_-]{20,}|(?:xox[baprs]|xapp|xoxe)-|-----begin|(?:akia|asia)[0-9a-z]{16}|aiza[0-9a-z_-]{35}|(?:[rs]k_live|whsec)_[a-z0-9]{16,}|gocspx-|sg\.[a-z0-9_-]{22}\.[a-z0-9_-]{43}|npm_[a-z0-9]{36}|pypi-[a-z0-9_-]{32,}|dop_v1_[a-f0-9]{64}|shp(?:at|ca|pa|ss)_[a-f0-9]{32}|hf_[a-z0-9]{34,}|gsk_[a-z0-9]{40,})`)
+	credentialKVRe     = regexp.MustCompile(`(?i)^(password|passwd|pwd|passphrase|passcode|token|secret|api[-_]?key|access[-_]?key|auth|session|jsessionid|sid|csrf|otp|totp|credential|private[-_]?key)\s*[=:]\s*\S`)
+)
+
+// displaySegment renders one template segment safe to
+// print and stable to aggregate: lookalikes folded,
+// matrix parameters dropped, credential name=value and
+// credential-prefix segments redacted, ID/token shapes
+// folded by the shared models rule, overlong segments
+// redacted rather than printed whole.
+func displaySegment(seg string) string {
+	seg = foldLookalikes(seg, false)
+	if i := strings.Index(seg, ";"); i >= 0 {
+		seg = seg[:i]
+	}
+	if seg == "" {
+		return ""
+	}
+	if isIDShaped(seg) {
+		return "{id}"
+	}
+	if credentialPrefixRe.MatchString(seg) {
+		return "{redacted}"
+	}
+	if loc := credentialKVRe.FindStringIndex(seg); loc != nil {
+		name := seg[:loc[1]]
+		if i := strings.IndexAny(name, "=:"); i >= 0 {
+			name = name[:i]
+		}
+		return strings.TrimSpace(name) + "={redacted}"
+	}
+	if len([]rune(seg)) > 128 {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// scrubTemplate renders a (possibly hand-built) template
+// safe for Detail: every segment through displaySegment,
+// dot segments resolved.
+func scrubTemplate(template string) string {
+	segments := []string{}
+	for _, seg := range strings.Split(strings.ReplaceAll(template, "\\", "/"), "/") {
+		seg = foldLookalikes(seg, false)
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if shown := displaySegment(seg); shown != "" {
+			segments = append(segments, shown)
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
 func templateOf(rawURL string) string {
+	if strings.Contains(rawURL, "://") {
+		// Browsers treat backslash as a separator in
+		// special-scheme URLs; the recorded spelling
+		// must aggregate with the slash spelling.
+		rawURL = strings.ReplaceAll(rawURL, "\\", "/")
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		// Percent-escaped host: keep the path only, so
@@ -156,24 +313,7 @@ func templateOf(rawURL string) string {
 		}
 		parsed = &url.URL{Path: rest}
 	}
-	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
-		seg = strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, seg)
-		if seg == "" {
-			continue
-		}
-		if isIDShaped(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
-		}
-	}
-	return "/" + strings.Join(segments, "/")
+	return scrubTemplate(parsed.Path)
 }
 
 // maxBodyScan bounds the error body scanned per exchange.
@@ -199,6 +339,30 @@ func categoriesIn(body string) []string {
 		return string(rune(code))
 	})
 	body = html.UnescapeString(body)
+	// JSON string escapes a client decodes: \/ is a
+	// plain slash in the rendered error text.
+	body = strings.ReplaceAll(body, `\/`, "/")
+	// A percent-encoded signature is trivially decodable
+	// by whoever received the error; scan the decoded
+	// form alongside the raw form. A stray invalid %
+	// elsewhere in the body must not poison the decode:
+	// fall back to decoding each valid %XX on its own.
+	if decoded, err := url.PathUnescape(body); err == nil && decoded != body {
+		body = body + "\n" + decoded
+	} else if decoded := percentDecodeLoose(body); decoded != body {
+		body = body + "\n" + decoded
+	}
+	// JSON string escaping doubles backslashes: the
+	// client reading the body sees Symfony\Component
+	// and C:\inetpub, so scan the collapsed form too
+	// (the raw form stays, keeping plain-text UNC
+	// paths matchable).
+	if strings.Contains(body, `\\`) {
+		body = body + "\n" + strings.ReplaceAll(body, `\\`, `\`)
+	}
+	// Format characters and lookalike letters do not
+	// hide a signature from a human reader.
+	body = foldLookalikes(body, true)
 	matched := []string{}
 	for _, cp := range categoryPatterns {
 		for _, pattern := range cp.patterns {
@@ -209,6 +373,30 @@ func categoriesIn(body string) []string {
 		}
 	}
 	return matched
+}
+
+// percentDecodeLoose decodes each valid %XX escape to
+// its printable ASCII character and leaves invalid
+// escapes untouched, unlike url.PathUnescape which
+// fails the whole string on one stray %.
+func percentDecodeLoose(body string) string {
+	if !strings.Contains(body, "%") {
+		return body
+	}
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); i++ {
+		if body[i] == '%' && i+2 < len(body) {
+			if n, err := strconv.ParseUint(body[i+1:i+3], 16, 8); err == nil &&
+				(n == '\t' || n == '\n' || n == '\r' || (n >= 0x20 && n <= 0x7e)) {
+				b.WriteByte(byte(n))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(body[i])
+	}
+	return b.String()
 }
 
 // Entry is one template's error-disclosure record.
@@ -223,15 +411,30 @@ type Entry struct {
 
 // Detail explains the entry in one sentence.
 func (e Entry) Detail() string {
+	// Scrub even hand-built entries: a template or
+	// category name carrying a secret or bidi character
+	// must not ride into a report through Detail.
+	template := scrubTemplate(e.Template)
 	if e.Verdict == VerdictLeak {
+		known := map[string]bool{
+			CategoryStackTrace: true, CategorySQLError: true,
+			CategoryFilePath: true, CategoryInternalHost: true,
+			CategoryFrameworkDebug: true, CategoryVersionBanner: true,
+		}
 		names := []string{}
 		for name := range e.Categories {
-			names = append(names, name)
+			if known[name] {
+				names = append(names, name)
+			}
 		}
 		sort.Strings(names)
-		return fmt.Sprintf("%s error responses matched leak categories %s in %d of %d error(s) — category names only are recorded here; a human reads the original recording before reporting", e.Template, strings.Join(names, ", "), e.LeakHits, e.ErrorHits)
+		shown := strings.Join(names, ", ")
+		if shown == "" {
+			shown = "unrecognised categories"
+		}
+		return fmt.Sprintf("%s error responses matched leak categories %s in %d of %d error(s) — category names only are recorded here; a human reads the original recording before reporting", template, shown, e.LeakHits, e.ErrorHits)
 	}
-	return fmt.Sprintf("%s returned %d error response(s) with no leak category matched — the generic shape", e.Template, e.ErrorHits)
+	return fmt.Sprintf("%s returned %d error response(s) with no leak category matched — the generic shape", template, e.ErrorHits)
 }
 
 // Analyze inventories verbose-error disclosure per template

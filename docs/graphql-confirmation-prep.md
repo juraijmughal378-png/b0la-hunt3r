@@ -212,3 +212,14 @@ Not run yet: no Docker daemon in the build VM, and
 running it from source needs the operator's explicit
 go-ahead. Until then the third-party GraphQL proof
 stays open and unclaimed.
+
+Prep update (2026-12-22): the probe now enforces the
+§3 unauthenticated control itself — every DVGA path is
+judged cross-account AND anonymous, an anonymous
+confirmation is labelled `unauthenticated_disclosure`
+(never cross-account BOLA), a cross-account
+confirmation beside an unjudgeable anonymous leg is
+candidate-only, and a preflight checklist
+(`ValidatePreflight`, CLI `--dvga-operator-ack`) gates
+the run before traffic. Fake-server verified only; the
+real DVGA run still needs the operator's go-ahead.

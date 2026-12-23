@@ -79,6 +79,7 @@ package grants
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -162,7 +163,10 @@ var cancelWords = map[string]bool{
 
 // normalizeWord lowercases a path segment or action value and
 // strips separators, so "saved-search", "saved_search" and
-// "SavedSearch" all land on "savedsearch".
+// "SavedSearch" all land on "savedsearch". Spaces and
+// format characters are NOT stripped: "follow " and a
+// format-spliced spelling are lookalike routes a server
+// would not route to the grant endpoint (wave 56).
 func normalizeWord(s string) string {
 	s = strings.ToLower(s)
 	s = strings.ReplaceAll(s, "-", "")
@@ -175,9 +179,8 @@ func normalizeWord(s string) string {
 // method aggregate (" post\n" is POST).
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
-			(r >= 0x200b && r <= 0x200f) || r == 0xfeff ||
-			(r >= 0x202a && r <= 0x202e) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -197,8 +200,7 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if (r >= 0x200b && r <= 0x200f) || r == 0xfeff ||
-			(r >= 0x202a && r <= 0x202e) {
+		if unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -226,7 +228,13 @@ func displayLabel(key string) string {
 }
 
 // secretPrefixes are credential shapes that must never be
-// printed as an object ID, however they were labelled.
+// printed as an object ID, however they were labelled or
+// glued. A prefix counts at a boundary (start, or after a
+// non-alphanumeric separator), or glued inside a longer
+// string when the suffix is key-shaped (xsk-live-…). The
+// AWS/Google prefixes need their key-shaped suffix even
+// at a boundary, so the route segment "asia" and the
+// label "asian-user" stay printable instead of redacted.
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "akia", "asia", "aiza",
@@ -236,11 +244,47 @@ var secretPrefixes = []string{
 func hasSecretPrefix(s string) bool {
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
-		if strings.HasPrefix(lowered, prefix) {
-			return true
+		for from := 0; ; {
+			i := strings.Index(lowered[from:], prefix)
+			if i < 0 {
+				break
+			}
+			i += from
+			if secretAt(lowered, i, prefix) {
+				return true
+			}
+			from = i + 1
 		}
 	}
 	return false
+}
+
+func secretAt(lowered string, i int, prefix string) bool {
+	boundary := i == 0 || !isAlnumByte(lowered[i-1])
+	after := lowered[i+len(prefix):]
+	run := 0
+	for run < len(after) && isAlnumByte(after[run]) {
+		run++
+	}
+	switch prefix {
+	case "akia", "asia":
+		return run >= 12
+	case "aiza":
+		return run >= 20
+	case "-----begin":
+		return true
+	case "sk-":
+		return boundary && run >= 1 || run >= 16 ||
+			strings.HasPrefix(after, "live-") && len(after) > 9 ||
+			strings.HasPrefix(after, "proj-") && len(after) > 9
+	default:
+		return boundary || run >= 8
+	}
+}
+
+func isAlnumByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
 }
 
 // displayObjectID renders an object ID for output. Ordinary
@@ -312,6 +356,17 @@ func segmentsFromParsed(parsed *url.URL) []string {
 		if seg == "" || seg == "." {
 			continue
 		}
+		// Dot segments resolve as a server routes them:
+		// /api/x/../documents/123/follow is the documents
+		// route, and its family must say so (and match a
+		// plain-spelled revocation) instead of printing
+		// the unresolved path.
+		if seg == ".." {
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
 		out = append(out, seg)
 	}
 	return out
@@ -334,11 +389,29 @@ func pathSegments(rawURL string) []string {
 // hosts are different services whose traffic must not be
 // grouped into one grant lifetime.
 func hostKey(parsed *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
 	if host == "" {
 		return ""
 	}
+	// Loopback spellings are one service, and IP hosts
+	// canonicalise (expanded/compressed IPv6 unify) —
+	// the enumeration origin rule, so a grant created on
+	// localhost is revoked by 127.0.0.1 traffic.
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		host = "localhost"
+	} else if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
 	port := parsed.Port()
+	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
+		port = trimmed
+	} else if port != "" {
+		port = "0"
+	}
 	switch strings.ToLower(parsed.Scheme) {
 	case "http", "ws":
 		if port == "80" {
@@ -610,7 +683,8 @@ type exchangeInfo struct {
 	respLoaded       bool
 	respIDs          map[string]bool // canonical primary ID values in the response
 	respPrincipalIDs map[string]bool // canonical principal-side ID values
-	respTokens       map[string]bool // lower-cased 8+ char tokens in the response
+	respTokens       map[string]bool // exact-case 8+ char tokens in the response
+	respHexTokens    map[string]bool // lower-cased UUID/ObjectId-shaped tokens
 }
 
 func buildInfo(ex models.Exchange) *exchangeInfo {
@@ -710,6 +784,7 @@ func (info *exchangeInfo) loadResponse() {
 	info.respIDs = map[string]bool{}
 	info.respPrincipalIDs = map[string]bool{}
 	info.respTokens = map[string]bool{}
+	info.respHexTokens = map[string]bool{}
 	body := info.ex.ResponseBody
 	if body == "" {
 		return
@@ -732,7 +807,16 @@ func (info *exchangeInfo) loadResponse() {
 	flush := func(end int) {
 		if start >= 0 && end-start >= 8 && end-start <= 128 &&
 			len(info.respTokens) < 50000 {
-			info.respTokens[strings.ToLower(body[start:end])] = true
+			// Exact case: a case-variant token is a
+			// different identifier, and lower-casing
+			// both sides fabricated deliveries. Only
+			// hex IDs (UUID/ObjectId) compare
+			// case-insensitively, via the second set.
+			token := body[start:end]
+			info.respTokens[token] = true
+			if uuidRe.MatchString(token) || objectIDRe.MatchString(token) {
+				info.respHexTokens[strings.ToLower(token)] = true
+			}
 		}
 		start = -1
 	}
@@ -930,11 +1014,18 @@ func responseDeliversInfo(info *exchangeInfo, objectID string) bool {
 			break
 		}
 	}
-	if tokenShaped {
-		return info.respTokens[strings.ToLower(objectID)]
+	if tokenShaped && len(objectID) <= 128 {
+		if info.respTokens[objectID] {
+			return true
+		}
+		// Hex IDs alone compare case-insensitively.
+		return (uuidRe.MatchString(objectID) ||
+			objectIDRe.MatchString(objectID)) &&
+			info.respHexTokens[strings.ToLower(objectID)]
 	}
-	// An ID carrying other characters (a dotted slug, say)
-	// needs a boundary-delimited substring occurrence.
+	// An ID carrying other characters (a dotted slug, say),
+	// or a token longer than the token index holds, needs
+	// a boundary-delimited substring occurrence.
 	body := info.ex.ResponseBody
 	for from := 0; ; {
 		i := strings.Index(body[from:], objectID)
@@ -1156,7 +1247,7 @@ func Analyze(exchanges []models.Exchange) []Grant {
 			g := &grants[gi]
 			if g.CreatedIndex < j && trackable(gi) && claimed[gi] == -1 &&
 				keys[gi].identity == keys[earliest].identity &&
-				keys[gi].host == keys[earliest].host && g.Kind == first.Kind &&
+				hostsMatch(keys[gi].host, keys[earliest].host) && g.Kind == first.Kind &&
 				sameID(g.ObjectID, first.ObjectID) &&
 				belongs(info, gi) && revokesInfo(info, g, keys[gi].family) &&
 				ambiguousRevocation(info, keys[gi].family) {
@@ -1180,7 +1271,7 @@ func Analyze(exchanges []models.Exchange) []Grant {
 			if gj != gi && other.CreatedIndex > revoked &&
 				other.CreatedIndex < j &&
 				keys[gj].identity == keys[gi].identity &&
-				keys[gj].host == keys[gi].host &&
+				hostsMatch(keys[gj].host, keys[gi].host) &&
 				other.Kind == grants[gi].Kind &&
 				sameID(rawIDs[gj], rawIDs[gi]) &&
 				is2xx(exchanges[other.CreatedIndex].Status) {

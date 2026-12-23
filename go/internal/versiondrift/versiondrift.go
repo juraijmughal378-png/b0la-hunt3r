@@ -25,17 +25,23 @@
 // exists somewhere in the family, and one variant shows no
 // evidence of it.
 //
-// A version segment is v<digits> with an optional .<digits>
-// suffix (v2, v2.7, v4.0), or the named legacy/beta. Only
+// A version segment is v<digits> with optional .<digits>
+// suffixes (v2, v2.7, v1.2.3), a glued spelling of one
+// (api-v1, apiv1, version1, ver-1; wave 6A), or the
+// named legacy/beta. Only
 // the first version segment in a path is treated as the
 // variant marker. Families observed under a single variant
 // are not reported — one version is not drift — but the CLI
 // counts them.
 //
 // Verdicts per multi-variant family:
-//   - version_asymmetry: at least one variant refused and
-//     at least one other variant served successes with no
-//     refusal ever — the bypass shape.
+//   - version_asymmetry: for one and the same method,
+//     at least one variant refused and at least one other
+//     variant served successes with no refusal of that
+//     method ever — the bypass shape. A GET success beside
+//     a DELETE refusal is two operations, not drift: the
+//     refusal of the more privileged method is expected
+//     under identical policy (Lane AC, 2026-12-23).
 //   - version_uniform: multiple variants, no such asymmetry
 //     (every variant refused at least once, or none did).
 //
@@ -72,7 +78,7 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
-	versionRe  = regexp.MustCompile(`^v\d+(\.\d+)?$`)
+	versionRe  = regexp.MustCompile(`^(?:api[-_]?v|version[-_]?|ver[-_]?|v)(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -90,21 +96,313 @@ const VariantUnversioned = "unversioned"
 // would print a multi-kilobyte template verbatim.
 const maxPathSegments = 64
 
+// isIDShaped reports whether a path segment is an
+// identifier value rather than route structure, in the
+// spellings recorded IDs arrive in (the shadow module's
+// rule, Lane AC 2026-12-23): numeric/UUID/ObjectId and
+// the shared opaque rule, plus digit groups (SSN, card,
+// date, phone, IPv4, time), colon groups (MAC), 0x-hex,
+// bracket-wrapped, filename-suffixed (123456.json),
+// ~user, short separator IDs (usr_123) and name=value
+// carrying an ID or identity value (id=123,
+// user=alice). This package previously folded only the
+// first group, so its templates printed card numbers,
+// SSNs, MACs and account values verbatim while shadow
+// folded the same segments. Lookalikes stay structure:
+// v2, oauth2, sha256, utf-8, step-1, report.json,
+// 1.2.3, en:us, admin:panel, page=2, sort=asc.
+// Sensitive name=value (token=...) is not claimed here:
+// the sensitive-segment rule renders it name={redacted}.
 func isIDShaped(segment string) bool {
-	return numericRe.MatchString(segment) ||
+	return isIDShapedDepth(segment, 0)
+}
+
+func isIDShapedDepth(segment string, depth int) bool {
+	if segment == "" || depth > 3 || isDottedVersion(segment) {
+		return false
+	}
+	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) ||
+		models.IsOpaqueIDSegment(segment) {
+		return true
+	}
+	// Negative numeric IDs (-101) are ID values too,
+	// however short; printing one would leak it.
+	if len(segment) > 1 && segment[0] == '-' &&
+		numericRe.MatchString(segment[1:]) {
+		return true
+	}
+	// Bracket-wrapped spellings: {uuid}, [123456].
+	if len(segment) >= 3 {
+		pairs := map[byte]byte{'{': '}', '[': ']', '(': ')', '<': '>'}
+		if close, ok := pairs[segment[0]]; ok &&
+			segment[len(segment)-1] == close &&
+			isIDShapedDepth(segment[1:len(segment)-1], depth+1) {
+			return true
+		}
+	}
+	// 0x-hex.
+	if len(segment) >= 6 && segment[0] == '0' &&
+		(segment[1] == 'x' || segment[1] == 'X') && isHexString(segment[2:]) {
+		return true
+	}
+	// ~user account segments.
+	if len(segment) >= 3 && segment[0] == '~' &&
+		strings.IndexFunc(segment[1:], func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_')
+		}) < 0 {
+		return true
+	}
+	// name=value: an ID/token value, or an identity
+	// name (user=alice, email=alice), makes the whole
+	// segment a value. Ordinary pairs (page=2,
+	// sort=asc) stay route structure.
+	if name, value, ok := strings.Cut(segment, "="); ok &&
+		name != "" && value != "" {
+		normalised := strings.NewReplacer("-", "", "_", "").
+			Replace(strings.ToLower(name))
+		if !isSensitiveSegmentName(normalised) &&
+			(isIdentitySegmentName(normalised) ||
+				(isIDShapedDepth(value, depth+1) ||
+					models.IsTokenPathSegment(value)) &&
+					(isIDSegmentName(name) || len(value) >= 4)) {
+			return true
+		}
+	}
+	// Filename-suffixed ID: 123456.json, <uuid>.json.
+	if dot := strings.LastIndex(segment, "."); dot > 0 {
+		ext := segment[dot+1:]
+		if len(ext) >= 1 && len(ext) <= 5 && isAlnumString(ext) &&
+			isIDShapedDepth(segment[:dot], depth+1) {
+			return true
+		}
+	}
+	if isDigitGroupID(segment) || isColonGroupID(segment) {
+		return true
+	}
+	// Short separator ID below the opaque length floor:
+	// usr_123, id-1234. A digit run of 3+ is required,
+	// so utf-8 and step-1 stay route words.
+	if len(segment) >= 6 {
+		hasLetter, hasSep := false, false
+		run, maxRun := 0, 0
+		for i := 0; i < len(segment); i++ {
+			switch c := segment[i]; {
+			case c >= '0' && c <= '9':
+				run++
+				if run > maxRun {
+					maxRun = run
+				}
+			case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+				hasLetter, run = true, 0
+			case c == '-' || c == '_':
+				hasSep, run = true, 0
+			default:
+				return false
+			}
+		}
+		if hasLetter && hasSep && maxRun >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+			c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isIDSegmentName reports whether a name=value name
+// names an ID: id, *_id, *-id, camelCase *Id/*ID.
+func isIDSegmentName(name string) bool {
+	lowered := strings.ToLower(name)
+	return lowered == "id" || strings.HasSuffix(lowered, "_id") ||
+		strings.HasSuffix(lowered, "-id") ||
+		strings.HasSuffix(name, "Id") && len(name) > 2 ||
+		strings.HasSuffix(name, "ID") && len(name) > 2
+}
+
+// isIdentitySegmentName reports whether a normalised
+// name=value name names a person/account, so its value
+// is an identifier however it is spelled.
+func isIdentitySegmentName(normalised string) bool {
+	switch normalised {
+	case "user", "username", "userid", "email", "phone",
+		"customer", "account", "owner", "name":
+		return true
+	}
+	return false
+}
+
+// isDigitGroupID: digit groups joined by separators —
+// 123-45-6789, 4111-1111-1111-1111, 2026-12-17,
+// +1-555-123-4567, 12:30:45, 192.168.1.1. A purely
+// dotted short form is a version (1.2.3), not a value:
+// dotted folds only as an IPv4 shape (4 groups) or
+// with a 4+-digit group.
+func isDigitGroupID(segment string) bool {
+	s := strings.TrimPrefix(segment, "+")
+	digits, seps := 0, 0
+	dottedOnly := true
+	groups := []int{}
+	group := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			digits++
+			group++
+		case c == '-' || c == '_' || c == ',' || c == ':' || c == '.':
+			if group == 0 {
+				return false
+			}
+			groups = append(groups, group)
+			group = 0
+			seps++
+			if c != '.' {
+				dottedOnly = false
+			}
+		default:
+			return false
+		}
+	}
+	if group == 0 || seps == 0 || digits < 4 {
+		return false
+	}
+	groups = append(groups, group)
+	if dottedOnly {
+		if len(groups) >= 4 {
+			return true
+		}
+		for _, g := range groups {
+			if g >= 4 {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// isColonGroupID: colon-joined identifier groups — a
+// MAC (aa:bb:cc:dd:ee:ff). Plain word pairs (en:us,
+// admin:panel) stay structure.
+func isColonGroupID(segment string) bool {
+	if !strings.Contains(segment, ":") {
+		return false
+	}
+	parts := strings.Split(segment, ":")
+	digits := 0
+	allHexPairs := len(parts) >= 3
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if c >= '0' && c <= '9' {
+				digits++
+			} else if !(c >= 'a' && c <= 'z' ||
+				c >= 'A' && c <= 'Z' || c == '-') {
+				return false
+			}
+		}
+		if len(part) > 4 || !isHexString(part) {
+			allHexPairs = false
+		}
+	}
+	return digits >= 4 || allHexPairs
+}
+
+// isDottedVersion reports whether a segment is a
+// version spelling (1.2.3, v1.2) rather than a value.
+func isDottedVersion(segment string) bool {
+	s := strings.TrimPrefix(strings.TrimPrefix(segment, "v"), "V")
+	groups := strings.Split(s, ".")
+	if len(groups) < 2 || len(groups) > 3 {
+		return false
+	}
+	for _, group := range groups {
+		if len(group) == 0 || len(group) > 3 {
+			return false
+		}
+		for i := 0; i < len(group); i++ {
+			if group[i] < '0' || group[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isVersionSegment(segment string) bool {
+	_, _, ok := parseVersionSegment(segment)
+	return ok
+}
+
+// parseVersionSegment reads a version segment in every
+// spelling real APIs ship (wave 6A, zombieapi rule):
+// bare v2 / v2.7 / v1.2.3 and the glued api-v1, apiv1,
+// version1, ver-1 forms. It returns the canonical
+// variant (leading zeros and trailing .0 components are
+// spelling) and the display spelling (a plain v-spelling
+// keeps its dotted form, v4.0; a glued spelling displays
+// as the version it carries). Only the api/version/ver
+// prefixes glue: orders-v1 keeps its resource name.
+func parseVersionSegment(segment string) (canonical, display string, ok bool) {
 	// A real version marker is short; a segment with
 	// thousands of digits is a value, not a variant, and
 	// must not bloat the report as a variant name.
-	if len(segment) > 16 {
-		return false
+	if len(segment) > 32 {
+		return "", "", false
 	}
 	lowered := strings.ToLower(segment)
-	return versionRe.MatchString(lowered) || lowered == "beta" || lowered == "legacy"
+	if lowered == "beta" || lowered == "legacy" {
+		return lowered, lowered, true
+	}
+	m := versionRe.FindStringSubmatch(lowered)
+	if m == nil {
+		return "", "", false
+	}
+	parts := []string{m[1]}
+	if m[2] != "" {
+		parts = append(parts, m[2])
+	}
+	if m[3] != "" {
+		parts = append(parts, m[3])
+	}
+	display = "v" + strings.Join(parts, ".")
+	canon := make([]string, len(parts))
+	for i, part := range parts {
+		trimmed := strings.TrimLeft(part, "0")
+		if trimmed == "" {
+			trimmed = "0"
+		}
+		canon[i] = trimmed
+	}
+	for len(canon) > 1 && canon[len(canon)-1] == "0" {
+		canon = canon[:len(canon)-1]
+	}
+	return "v" + strings.Join(canon, "."), display, true
 }
 
 // isFormatRune reports invisible format characters
@@ -192,6 +490,61 @@ func isSuccess(status int) bool {
 	return status >= 200 && status < 300
 }
 
+// sensitiveSegmentNames are name=value path segment
+// names whose value is a credential by construction,
+// however short (wave 6A, zombieapi rule): the value
+// never reaches a template.
+var sensitiveSegmentNames = map[string]bool{
+	"token": true, "accesstoken": true, "refreshtoken": true,
+	"idtoken": true, "session": true, "sessionid": true,
+	"jsessionid": true, "phpsessid": true, "auth": true,
+	"authorization": true, "password": true, "passwd": true,
+	"pwd": true, "secret": true, "apikey": true,
+	"privatekey": true, "credential": true, "credentials": true,
+	"otp": true, "authcode": true, "verificationcode": true,
+	"jwt": true, "bearer": true, "signature": true,
+	"sig": true, "key": true,
+}
+
+// isSensitiveSegmentName reports whether a normalised
+// name=value name is credential-bearing: an exact known
+// name, or any compound ending in token/secret/password/
+// credential/key.
+func isSensitiveSegmentName(normalised string) bool {
+	if sensitiveSegmentNames[normalised] {
+		return true
+	}
+	for _, suffix := range []string{
+		"token", "secret", "password", "passwd", "credential", "key",
+	} {
+		if strings.HasSuffix(normalised, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldSensitiveSegment renders a sensitive name=value
+// segment as name={redacted}; ok is false for ordinary
+// segments. Compound names ending in token/secret/
+// password/credential/key count too.
+func foldSensitiveSegment(seg string) (string, bool) {
+	i := strings.Index(seg, "=")
+	if i <= 0 {
+		return "", false
+	}
+	name := seg[:i]
+	normalised := strings.NewReplacer("-", "", "_", "").
+		Replace(strings.ToLower(name))
+	if !isSensitiveSegmentName(normalised) {
+		return "", false
+	}
+	if models.FoldPathSegment(name) != name {
+		return "{redacted}", true
+	}
+	return name + "={redacted}", true
+}
+
 // familyOf derives the version-stripped family template and
 // the variant from a URL path: ID-shaped segments collapse
 // to {id}, and the first version segment is removed and
@@ -214,6 +567,8 @@ func familyOf(rawURL string) (template, variant string) {
 		}
 		if isIDShaped(seg) {
 			segments = append(segments, "{id}")
+		} else if folded, ok := foldSensitiveSegment(seg); ok {
+			segments = append(segments, folded)
 		} else if utf8.RuneCountInString(seg) > 128 {
 			// A multi-kilobyte segment is a value, not
 			// route structure; never print it verbatim.
@@ -226,25 +581,19 @@ func familyOf(rawURL string) (template, variant string) {
 }
 
 // canonicalVariant folds version spellings to one name:
-// case, leading zeros and a trailing .0 component are
-// spelling, not a different deployed version.
+// case, leading zeros, a trailing .0 component and the
+// glued prefixes are spelling, not a different deployed
+// version (wave 6A).
 func canonicalVariant(segment string) string {
-	lowered := strings.ToLower(segment)
-	if !strings.HasPrefix(lowered, "v") {
-		return lowered // beta / legacy
-	}
-	parts := strings.Split(lowered[1:], ".")
-	for i, part := range parts {
-		trimmed := strings.TrimLeft(part, "0")
-		if trimmed == "" {
-			trimmed = "0"
-		}
-		parts[i] = trimmed
-	}
-	if len(parts) == 2 && parts[1] == "0" {
-		parts = parts[:1]
-	}
-	return "v" + strings.Join(parts, ".")
+	canonical, _, _ := parseVersionSegment(segment)
+	return canonical
+}
+
+// displayVariant is the reporting spelling of a version
+// segment: v4.0 stays v4.0, api-v2 reports as v2.
+func displayVariant(segment string) string {
+	_, display, _ := parseVersionSegment(segment)
+	return display
 }
 
 // canonicalSegments splits a URL path the way servers
@@ -351,7 +700,7 @@ func exchangeFamily(rawURL string) (origin, template, variant, display string, o
 	display = variant
 	for _, seg := range segments {
 		if isVersionSegment(seg) {
-			display = strings.ToLower(seg)
+			display = displayVariant(seg)
 			break
 		}
 	}
@@ -421,6 +770,12 @@ func (f Family) Detail() string {
 				refusing = append(refusing, v.Name)
 			}
 		}
+		if len(open) == 0 {
+			// Asymmetry held for one method while the
+			// serving variant refused a different one:
+			// name no variant as refusal-free overall.
+			return fmt.Sprintf("%s is served under %s; one variant refuses a method another variant serves with no refusal of that method ever observed — the version-stripping bypass shape: the check exists somewhere in the family and one variant shows no evidence of it for that method", f.Template, strings.Join(names, ", "))
+		}
 		return fmt.Sprintf("%s is served under %s; variant(s) %s refuse while %s serve with no refusal ever observed — the version-stripping bypass shape: the check exists somewhere in the family and one variant shows no evidence of it", f.Template, strings.Join(names, ", "), strings.Join(refusing, ", "), strings.Join(open, ", "))
 	}
 	return fmt.Sprintf("%s is served under %s with no refusal asymmetry between variants", f.Template, strings.Join(names, ", "))
@@ -430,11 +785,13 @@ func (f Family) Detail() string {
 // multi-variant families in verdict-severity order, then
 // template order. Single-variant families are omitted.
 func Analyze(exchanges []models.Exchange) []Family {
+	type methodCounts struct{ successes, refusals int }
 	type variantAgg struct {
 		variant    Variant
 		display    string
 		identities map[string]bool
 		methods    map[string]bool
+		byMethod   map[string]*methodCounts
 	}
 	families := map[string]map[string]*variantAgg{}
 	// Relative recordings carry no origin; when the whole
@@ -484,6 +841,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 				variant:    Variant{Name: variant},
 				identities: map[string]bool{},
 				methods:    map[string]bool{},
+				byMethod:   map[string]*methodCounts{},
 			}
 			byVariant[variant] = agg
 		}
@@ -495,14 +853,22 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if label != "" || ex.IdentityLabel == "" {
 			agg.identities[label] = true
 		}
-		if method := normalizeMethod(ex.Method); method != "" {
+		method := normalizeMethod(ex.Method)
+		if method != "" {
 			agg.methods[method] = true
+		}
+		counts, ok := agg.byMethod[method]
+		if !ok {
+			counts = &methodCounts{}
+			agg.byMethod[method] = counts
 		}
 		if isSuccess(ex.Status) {
 			agg.variant.Successes++
+			counts.successes++
 		}
 		if isRefusal(ex.Status) {
 			agg.variant.Refusals++
+			counts.refusals++
 		}
 	}
 	type familyRow struct {
@@ -515,17 +881,31 @@ func Analyze(exchanges []models.Exchange) []Family {
 			continue
 		}
 		family := Family{Template: templates[key]}
-		anyRefusal, anyOpen := false, false
+		// Asymmetry is per method (Lane AC): a method
+		// refused on one variant and served, never
+		// refused, on another. The two sides cannot be
+		// the same variant: open requires zero refusals
+		// of that method there.
+		refusedMethods := map[string]bool{}
+		openMethods := map[string]bool{}
 		for _, agg := range byVariant {
 			agg.variant.Name = agg.display
 			agg.variant.Identities = sortedKeys(agg.identities)
 			agg.variant.Methods = sortedKeys(agg.methods)
 			family.Variants = append(family.Variants, agg.variant)
-			if agg.variant.Refusals > 0 {
-				anyRefusal = true
+			for method, counts := range agg.byMethod {
+				if counts.refusals > 0 {
+					refusedMethods[method] = true
+				}
+				if counts.successes > 0 && counts.refusals == 0 {
+					openMethods[method] = true
+				}
 			}
-			if agg.variant.Successes > 0 && agg.variant.Refusals == 0 {
-				anyOpen = true
+		}
+		anyRefusal, anyOpen := false, false
+		for method := range refusedMethods {
+			if openMethods[method] {
+				anyRefusal, anyOpen = true, true
 			}
 		}
 		sort.Slice(family.Variants, func(i, j int) bool {
@@ -607,7 +987,8 @@ func sortedKeys(set map[string]bool) []string {
 // redacted whole: identities are names, never credentials.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r >= 0x7f && r <= 0x9f {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f ||
+			r == ',' || r == ';' || r == '|' {
 			return ' '
 		}
 		if isFormatRune(r) {
@@ -618,6 +999,12 @@ func normalizeLabel(label string) string {
 	fields := strings.Fields(label)
 	if len(fields) == 0 {
 		return ""
+	}
+	// An email-shaped label is an identifier, not a
+	// name (wave 6A, zombieapi rule).
+	if i := strings.Index(fields[0], "@"); i > 0 &&
+		strings.Contains(fields[0][i:], ".") {
+		return "{redacted}"
 	}
 	if len(fields[0]) > 64 || containsSecretShape(fields[0]) {
 		// Over-long labels redact like over-long
@@ -636,7 +1023,7 @@ func normalizeLabel(label string) string {
 // over-long method is redacted, never printed.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || r == ',' || r == ';' || r == '|' {
 			return ' '
 		}
 		if r < 0x20 || r >= 0x7f && r <= 0x9f || isFormatRune(r) {

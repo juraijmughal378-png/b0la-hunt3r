@@ -67,6 +67,8 @@
 package loginthrottle
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -109,6 +111,7 @@ var (
 var authSegments = map[string]bool{
 	"login": true, "signin": true, "session": true,
 	"sign-in": true, "log-in": true, "logon": true,
+	"sign_in": true, "log_in": true,
 	"authenticate": true,
 }
 
@@ -130,6 +133,15 @@ var lockoutPhrases = []string{
 	"throttled", "slow down", "try again in",
 	"maximum login attempts", "captcha required",
 	"too-many-attempts", "too many failed",
+	// Common lockout phrasings the narrower list missed,
+	// each specific enough not to fire on incidental
+	// words (2026-12-23).
+	"too many login attempts", "too many sign-in attempts",
+	"account has been locked", "account is locked",
+	"temporarily locked", "has been locked",
+	"login attempts exceeded", "maximum attempts",
+	"please try again later", "try again later",
+	"temporarily blocked", "account blocked",
 }
 
 // Entry is one method+endpoint-template inventory row: who
@@ -161,18 +173,119 @@ func (e Entry) TotalFailures() int {
 }
 
 func (e Entry) subject() string {
-	if e.Method == "" {
-		return e.Endpoint
+	// Scrubbed at render too, so a hand-built entry
+	// cannot print a credential recorded as its method
+	// or riding in its endpoint (2026-12-23, sibling
+	// pattern). Analyze-produced entries render
+	// unchanged.
+	method := displayMethod(e.Method)
+	endpoint := scrubEndpoint(e.Endpoint)
+	if method == "" {
+		return endpoint
 	}
-	return e.Method + " " + e.Endpoint
+	return method + " " + endpoint
+}
+
+// displayMethod folds a recorded method to the letters
+// and dashes a verb carries; a secret-shaped or
+// oversized value renders {redacted}.
+func displayMethod(method string) string {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		return ""
+	}
+	if containsSecretShape(method) || len(method) > 16 {
+		return "{redacted}"
+	}
+	return strings.Map(func(r rune) rune {
+		if (r >= 'A' && r <= 'Z') || r == '-' {
+			return r
+		}
+		return -1
+	}, method)
+}
+
+// scrubEndpoint applies segment hygiene to an endpoint
+// template: a hand-built query/fragment suffix carries
+// values and never prints, credential-pair and
+// oversized segments redact, the rest folds by the
+// shared models rule. Scheme and host pass through.
+func scrubEndpoint(endpoint string) string {
+	if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
+		endpoint = endpoint[:i]
+	}
+	prefix := ""
+	rest := endpoint
+	if i := strings.Index(endpoint, "://"); i >= 0 {
+		if j := strings.Index(endpoint[i+3:], "/"); j >= 0 {
+			prefix, rest = endpoint[:i+3+j], endpoint[i+3+j:]
+		} else {
+			return endpoint
+		}
+	}
+	parts := strings.Split(rest, "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		parts[i] = scrubSegment(part)
+	}
+	return prefix + strings.Join(parts, "/")
+}
+
+// scrubSegment folds one template segment: matrix
+// parameters dropped, credential pairs and oversized
+// segments redacted, token shapes folded centrally.
+func scrubSegment(seg string) string {
+	if j := strings.Index(seg, ";"); j >= 0 {
+		seg = seg[:j]
+	}
+	if seg == "" || seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	if len([]rune(seg)) > 128 {
+		return "{redacted}"
+	}
+	for _, sep := range []string{"=", ":"} {
+		if name, _, ok := strings.Cut(seg, sep); ok && isCredentialName(name) {
+			return strings.ToLower(name) + "={redacted}"
+		}
+	}
+	return models.FoldPathSegment(seg)
+}
+
+// isCredentialName reports whether a pair name carries a
+// credential/session value, separator spellings folded
+// (asp.net_sessionid, connect.sid, auth_token).
+func isCredentialName(name string) bool {
+	norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "").
+		Replace(strings.ToLower(name))
+	switch norm {
+	case "password", "passwd", "pwd", "secret", "token",
+		"apikey", "auth", "session", "sessionid", "sid",
+		"jsessionid", "phpsessid", "aspnetsessionid",
+		"connectsid", "authtoken", "accesstoken",
+		"refreshtoken", "bearer", "jwt", "otp",
+		"passcode", "clientsecret", "cookie",
+		"credential", "credentials", "privatekey",
+		"authorization", "user", "username", "root":
+		return true
+	}
+	return false
 }
 
 // failureBreakdown renders the per-identity failure counts
 // as "alice=5, bob=3", identity-sorted. Labels and counts
 // only — never a credential or body value.
 func (e Entry) failureBreakdown() string {
-	identities := make([]string, 0, len(e.Failures))
-	for identity := range e.Failures {
+	// Keys render through normalizeLabel so a hand-built
+	// entry cannot print a secret-shaped label either.
+	counts := map[string]int{}
+	for identity, count := range e.Failures {
+		counts[normalizeLabel(identity)] += count
+	}
+	identities := make([]string, 0, len(counts))
+	for identity := range counts {
 		identities = append(identities, identity)
 	}
 	sort.Strings(identities)
@@ -182,7 +295,7 @@ func (e Entry) failureBreakdown() string {
 		if name == "" {
 			name = "(unlabelled)"
 		}
-		parts = append(parts, fmt.Sprintf("%s=%d", name, e.Failures[identity]))
+		parts = append(parts, fmt.Sprintf("%s=%d", name, counts[identity]))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -202,8 +315,14 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s: %d throttled response(s) (429 or lockout-shaped body) among %d hit(s) with %d failed attempt(s) (401/403) — throttling/lockout was observed in the recordings",
 			e.subject(), e.Throttled, e.Hits, e.TotalFailures())
 	case VerdictLoginServed:
+		ids := make([]string, 0, len(e.Identities))
+		for _, id := range e.Identities {
+			if label := normalizeLabel(id); label != "" {
+				ids = append(ids, label)
+			}
+		}
 		return fmt.Sprintf("%s: served only 2xx (%s) to %s across %d hit(s) — no failed attempt recorded, so throttling cannot be judged",
-			e.subject(), joinStatuses(e.Statuses), strings.Join(e.Identities, ", "), e.Hits)
+			e.subject(), joinStatuses(e.Statuses), strings.Join(ids, ", "), e.Hits)
 	case VerdictInconclusive:
 		return fmt.Sprintf("%s: no failed attempt (401/403), no throttled response and not only 2xx in the recordings (statuses %s) — cannot be judged from the recording alone",
 			e.subject(), joinStatuses(e.Statuses))
@@ -338,15 +457,73 @@ func boundedBody(body string) string {
 	return body
 }
 
+// normalizeBody folds a response body for phrase
+// matching: fullwidth letters to ASCII, format
+// characters dropped, hyphen/underscore spellings and
+// whitespace runs collapsed, so "account-locked",
+// "too\nmany attempts" and fullwidth/zero-width
+// spellings match the plain phrases (2026-12-23).
+// The body itself is never recorded.
+func normalizeBody(body string) string {
+	body = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0x2066 && r <= 0x2069 ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		case r == '-' || r == '_':
+			return ' '
+		}
+		return r
+	}, boundedBody(body))
+	return strings.Join(strings.Fields(strings.ToLower(body)), " ")
+}
+
 func isFailure(ex models.Exchange) bool {
 	if ex.Status == 401 || ex.Status == 403 {
 		return true
 	}
-	if ex.Status == 400 {
-		body := strings.ToLower(boundedBody(ex.ResponseBody))
-		return strings.Contains(body, "invalid credentials") ||
-			strings.Contains(body, "invalid username") ||
-			strings.Contains(body, "incorrect password")
+	if ex.Status == 400 || ex.Status == 422 {
+		body := normalizeBody(ex.ResponseBody)
+		for _, phrase := range []string{
+			"invalid credentials", "invalid username",
+			"incorrect password", "invalid password",
+			"wrong password", "bad credentials",
+			"authentication failed", "invalid login",
+			"incorrect username",
+		} {
+			if strings.Contains(body, phrase) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasRetryAfter reports a present Retry-After header,
+// underscore and fullwidth spellings included (the
+// ratelimit sibling rule); values are never read.
+func hasRetryAfter(headers []models.HeaderRecord) bool {
+	for _, h := range headers {
+		if !h.Present {
+			continue
+		}
+		name := strings.Map(func(r rune) rune {
+			if r >= 0xff01 && r <= 0xff5e {
+				return r - 0xfee0
+			}
+			return r
+		}, h.Name)
+		name = strings.ReplaceAll(
+			strings.ToLower(strings.TrimSpace(name)), "_", "-")
+		if name == "retry-after" {
+			return true
+		}
 	}
 	return false
 }
@@ -357,10 +534,10 @@ func isThrottled(ex models.Exchange) bool {
 	if ex.Status >= 200 && ex.Status < 300 {
 		return false
 	}
-	if ex.Status == 429 || models.HasHeader(ex.ResponseHeaders, "retry-after") {
+	if ex.Status == 429 || hasRetryAfter(ex.ResponseHeaders) {
 		return true
 	}
-	body := strings.ToLower(boundedBody(ex.ResponseBody))
+	body := normalizeBody(ex.ResponseBody)
 	for _, phrase := range lockoutPhrases {
 		if strings.Contains(body, phrase) {
 			return true
@@ -392,7 +569,10 @@ func parseAuthExchange(ex models.Exchange) (*url.URL, bool) {
 // decodedSegments splits the escaped path into segments,
 // percent-decoding each for comparison so an encoded
 // spelling still matches, while the template keeps the
-// escaped form.
+// escaped form. A decoded separator (%2Flogin, backslash)
+// splits like the route it resolves to, and dot segments
+// resolve lexically, so /x/../login is the login route
+// and /login/../search is not (2026-12-23).
 func decodedSegments(parsed *url.URL) []string {
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
@@ -402,7 +582,20 @@ func decodedSegments(parsed *url.URL) []string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
-		segments = append(segments, seg)
+		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			switch part {
+			case ".":
+				continue
+			case "..":
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+			default:
+				segments = append(segments, part)
+			}
+		}
 	}
 	return segments
 }
@@ -458,7 +651,10 @@ func endpointTemplate(parsed *url.URL) string {
 			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			// scrubSegment, not bare FoldPathSegment: a
+			// credential pair or oversized segment must
+			// not print its value (2026-12-23).
+			segments = append(segments, scrubSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
@@ -476,14 +672,22 @@ func authSegmentName(seg string) string {
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
-	// Strip extension suffixes repeatedly: login..php and
-	// login.php.json route as login on common stacks.
+	// Strip known route-extension suffixes repeatedly:
+	// login..php and login.php.json route as login on
+	// common stacks, but login.backup and session.data
+	// are not login routes (2026-12-23).
 	for {
 		i := strings.LastIndex(seg, ".")
 		if i <= 0 {
 			return seg
 		}
-		seg = seg[:i]
+		switch seg[i+1:] {
+		case "php", "json", "html", "htm", "aspx", "asp",
+			"jsp", "do", "action", "cfm", "py", "rb", "":
+			seg = seg[:i]
+		default:
+			return seg
+		}
 	}
 }
 
@@ -516,21 +720,69 @@ func normaliseHost(scheme, host string) string {
 // normalizeLabel folds identity padding: control and
 // zero-width characters drop, first field wins, so a
 // padded spelling aggregates with the clean one and can
-// never inject a detail line (sibling pattern).
+// never inject a detail line (sibling pattern). A
+// secret/email-shaped or oversized label renders
+// {redacted}~hash so a credential recorded as a label
+// never prints, while distinct labels stay distinct
+// (2026-12-23, sibling rule ratelimit/sessionfix
+// already applied).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0x2066 && r <= 0x2069 ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f {
 			return -1
 		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	if strings.HasPrefix(label, "{redacted}") {
+		return label
+	}
+	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		len([]rune(label)) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+// containsSecretShape reports whether a string carries a
+// credential shape anywhere: a known provider prefix
+// glued into it, or a token-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-live-", "sk_live_", "sk-proj-", "ghp_", "gho_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
+		"xoxr-", "xoxs-", "xoxe-", "dop_v1_", "npm_",
+		"pypi-", "shpat_", "akia", "asia", "aiza",
+		"-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '/' || r == ':' || r == '|' ||
+			r == ',' || r == ';' || r == '{' || r == '}' ||
+			r == '\\' || r == '='
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
 }
 
 // browserURLSpelling rewrites a recorded URL the way a

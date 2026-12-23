@@ -184,8 +184,19 @@ panic-free.
    pin the two judges with named mismatches; calibration
    evidence only, not field precision (see
    `docs/client-deliverables.md`).
-2. **Mutation round 2 (gap 9):** verb and content-type mutation
-   strategies. Untouched here.
+2. ~~**Mutation round 2 (gap 9):** verb and content-type mutation
+   strategies.~~ DONE 2026-12-22/23: exchange-level
+   `VerbSwapPlan`/`ContentTypeSwapPlan`/`Round2Plan`
+   (22 Dec, incl. method-override operators and plan
+   guarding), `QUERY` verb added 2026-12-23 (safe,
+   body-carrying, refused without a usable recorded
+   content type; OWASP WSTG APIT-02), shape-level
+   `PlanShapeMutations` (2026-12-23: three safety tiers,
+   per-entry oracle binding, refusals as data, cap keeps
+   safest), and `round2-plan` (CLI 197) printing the
+   redacted exchange-level plan. Planning only — no
+   round-2 entry has been executed against a live lab
+   yet; that proof is still outstanding.
 3. **Wiring (partly closed 2026-12-22):** `profile-diff`
    (CLI 196) now passes a Content-Type/profile into differ
    via `differ.DiffAs`, but `similarity.Flag` and existoracle
@@ -193,15 +204,19 @@ panic-free.
    recorded exchanges do carry response headers, so the data is
    available when a consumer wants the profile. Deliberate: the
    frozen Autorize-baseline comparison must not change silently.
-4. **Residual HTML noise:** whitespace inside text nodes (only
-   inter-tag whitespace collapses; `<pre>` safety), entity-spelling
-   variants (`&amp;` vs `&`), HTML inside JSON string values,
-   analytics measurement IDs (site identity, left as content),
-   A/B-test variant and feature-flag bucket fields, server/pod
-   hostnames in error pages.
+4. **Residual HTML noise:** ~~whitespace inside text nodes,
+   entity-spelling variants, A/B-test variant and
+   feature-flag bucket fields, server/pod hostnames~~
+   DONE 2026-12-23 (differ profile path only, corpus
+   60→86 pairs, 86/86; structural entities canonicalise
+   to entity spelling, never raw; pre/textarea/script/
+   style protected; whole-token field classification).
+   Still open: HTML inside JSON string values, analytics
+   measurement IDs (site identity, left as content).
 5. **soft200 timing keys:** `duration_ms`-style fields still break
    identical-body equality there (safe direction: inconclusive,
    never a false bypass). Widening a proof normaliser needs its
    own review, not a drive-by.
-6. **Form `;` separator** and multipart bodies are not handled by
-   the form profile (multipart maps to Auto).
+6. ~~**Form `;` separator**~~ DONE 2026-12-23 (splits only
+   before a plain `key=value` segment); multipart bodies
+   still map to Auto.

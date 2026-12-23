@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -94,6 +95,26 @@ func (c Case) key() string {
 // so IDs differing only by those are one ID.
 func foldID(id string) string {
 	return strings.ToLower(strings.Join(strings.Fields(id), " "))
+}
+
+// validCaseID is the case-ID charset shared with
+// autorizeimport's verdict/ground-truth import:
+// 1-128 chars of [A-Za-z0-9._-], starting with a
+// letter or digit. It also makes an ID safe to quote
+// in errors and CSV cells.
+func validCaseID(id string) bool {
+	if id == "" || len(id) > maxCaseIDLen {
+		return false
+	}
+	for i, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case i > 0 && (r == '.' || r == '_' || r == '-'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // hasBadChars reports text that must not appear in a
@@ -227,10 +248,17 @@ func (m Manifest) Validate() []string {
 		if strings.TrimSpace(c.ID) == "" {
 			problems = append(problems, at+" has empty id")
 		} else {
-			if len(c.ID) > maxCaseIDLen || hasBadChars(c.ID) ||
-				strings.ContainsFunc(c.ID, unicode.IsSpace) {
+			// The ID charset is the one verdict imports
+			// and ground-truth derivation accept
+			// ([A-Za-z0-9._-], starting alphanumeric).
+			// A broader ID ("crAPI/read-1", "-leading")
+			// used to validate and seal cleanly, then
+			// fail derivation/import after sealing —
+			// a sealed manifest nobody could score.
+			// Refuse it here, at seal time.
+			if !validCaseID(c.ID) {
 				problems = append(problems, at+
-					" id exceeds length cap or contains whitespace/control characters")
+					" id is not 1-128 chars of [A-Za-z0-9._-] starting with a letter or digit")
 			}
 			if ids[foldID(c.ID)] {
 				problems = append(problems, at+
@@ -388,14 +416,28 @@ func NormaliseLabel(label string) (string, bool) {
 // ground truth. Indeterminate is its own bucket;
 // Flags counts positives + indeterminates (triage
 // cost), matching the protocol's primary analysis.
+// A nil ratio means its denominator was zero: the
+// metric is undefined, serialised as JSON null with
+// the key present (snake_case, matching
+// autorizeimport's metrics) — never omitted and never
+// 0, so absent cannot read as a real value downstream.
 type Score struct {
-	TP, FP, FN, TN, Indeterminate, Missing int
-	Precision, Recall, F1                  *float64
+	TP            int      `json:"tp"`
+	FP            int      `json:"fp"`
+	FN            int      `json:"fn"`
+	TN            int      `json:"tn"`
+	Indeterminate int      `json:"indeterminate"`
+	Missing       int      `json:"missing"`
+	Precision     *float64 `json:"precision"`
+	Recall        *float64 `json:"recall"`
+	F1            *float64 `json:"f1"`
 	// Flags = positives + indeterminates (triage cost);
 	// FlagsPerTP is flags per true positive, the
-	// protocol's operator-cost metric.
-	Flags      int
-	FlagsPerTP *float64
+	// protocol's operator-cost metric. Nil when TP is
+	// 0, whether flags were spent (undefined, not an
+	// infinity JSON cannot carry) or none were (0/0).
+	Flags      int      `json:"flags"`
+	FlagsPerTP *float64 `json:"flags_per_tp"`
 }
 
 // ScoreExternal scores verdicts (case ID -> label)
@@ -499,6 +541,10 @@ func Parse(raw []byte) (Manifest, error) {
 		return Manifest{}, fmt.Errorf(
 			"benchmanifest: input exceeds %d byte cap", maxInputBytes)
 	}
+	// A UTF-8 BOM (Windows editors) is not content,
+	// matching autorizeimport's import path; a second
+	// BOM still refuses below.
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	// Invalid UTF-8 would be rewritten to U+FFFD by
 	// the decoder, collapsing distinct IDs/labels.
 	if !utf8.Valid(raw) {
@@ -521,12 +567,32 @@ func Parse(raw []byte) (Manifest, error) {
 			// pasted as a key must not come back out.
 			return Manifest{}, fmt.Errorf("benchmanifest: unknown field in manifest JSON")
 		}
-		return Manifest{}, fmt.Errorf("benchmanifest: %w", err)
+		return Manifest{}, jsonErr("benchmanifest", err)
 	}
 	if err := requireEOF(dec); err != nil {
 		return Manifest{}, err
 	}
 	return m, nil
+}
+
+// jsonErr sanitises encoding/json errors: syntax
+// errors echo the offending character and type errors
+// echo field names, and a token pasted into the wrong
+// place must not come back out in a log. Only the
+// byte offset survives, matching autorizeimport.
+func jsonErr(prefix string, err error) error {
+	var serr *json.SyntaxError
+	if errors.As(err, &serr) {
+		return fmt.Errorf("%s: JSON syntax error at byte offset %d", prefix, serr.Offset)
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return fmt.Errorf("%s: truncated JSON", prefix)
+	}
+	var terr *json.UnmarshalTypeError
+	if errors.As(err, &terr) {
+		return fmt.Errorf("%s: JSON type mismatch", prefix)
+	}
+	return fmt.Errorf("%s: JSON parse error", prefix)
 }
 
 // requireEOF refuses anything after the first JSON
@@ -561,7 +627,7 @@ func scanValue(dec *json.Decoder, depth int) error {
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return fmt.Errorf("benchmanifest: %w", err)
+		return jsonErr("benchmanifest", err)
 	}
 	delim, isDelim := tok.(json.Delim)
 	if !isDelim {
@@ -573,7 +639,7 @@ func scanValue(dec *json.Decoder, depth int) error {
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
-				return fmt.Errorf("benchmanifest: %w", err)
+				return jsonErr("benchmanifest", err)
 			}
 			key, ok := keyTok.(string)
 			if !ok {
@@ -593,7 +659,7 @@ func scanValue(dec *json.Decoder, depth int) error {
 		}
 		_, err := dec.Token() // closing }
 		if err != nil {
-			return fmt.Errorf("benchmanifest: %w", err)
+			return jsonErr("benchmanifest", err)
 		}
 		return nil
 	case '[':
@@ -604,7 +670,7 @@ func scanValue(dec *json.Decoder, depth int) error {
 		}
 		_, err := dec.Token() // closing ]
 		if err != nil {
-			return fmt.Errorf("benchmanifest: %w", err)
+			return jsonErr("benchmanifest", err)
 		}
 		return nil
 	default:
@@ -697,13 +763,14 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		return nil, fmt.Errorf(
 			"benchmanifest verdicts: input exceeds %d byte cap", maxInputBytes)
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}) // UTF-8 BOM, as in Parse
 	if !utf8.Valid(raw) {
 		return nil, fmt.Errorf("benchmanifest verdicts: invalid UTF-8")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
+		return nil, jsonErr("benchmanifest verdicts", err)
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return nil, fmt.Errorf("benchmanifest verdicts: want a JSON object of case ID to label")
@@ -717,11 +784,14 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		}
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
+			return nil, jsonErr("benchmanifest verdicts", err)
 		}
 		key, ok := keyTok.(string)
-		if !ok || strings.TrimSpace(key) == "" || len(key) > maxCaseIDLen ||
-			hasBadChars(key) || strings.ContainsFunc(key, unicode.IsSpace) {
+		// Same ID charset as the manifest and the
+		// verdict importer: a broader key could never
+		// match a sealed case and would only fail
+		// later as an unknown ID.
+		if !ok || !validCaseID(key) {
 			return nil, fmt.Errorf("benchmanifest verdicts: invalid case ID")
 		}
 		if seen[foldID(key)] {
@@ -730,7 +800,7 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		seen[foldID(key)] = true
 		var label string
 		if err := dec.Decode(&label); err != nil {
-			return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
+			return nil, jsonErr("benchmanifest verdicts", err)
 		}
 		if len(label) > maxLabelLen {
 			return nil, fmt.Errorf("benchmanifest verdicts: label exceeds length cap")
@@ -738,7 +808,7 @@ func ParseVerdicts(raw []byte) (map[string]string, error) {
 		out[key] = label
 	}
 	if _, err := dec.Token(); err != nil {
-		return nil, fmt.Errorf("benchmanifest verdicts: %w", err)
+		return nil, jsonErr("benchmanifest verdicts", err)
 	}
 	// Not dec.More(): it is false before a stray
 	// '}' or ']', which used to be silently accepted.

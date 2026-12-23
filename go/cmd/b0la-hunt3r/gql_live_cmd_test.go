@@ -26,3 +26,20 @@ func TestGQLLiveCommandModes(t *testing.T) {
 		t.Fatalf("bad flag exit=%d, want 2", code)
 	}
 }
+
+// The DVGA probe refuses without the operator ack
+// (preflight attestations) and the ack alone is a
+// usage error — neither sends traffic.
+func TestGQLLiveDVGAOperatorAckGate(t *testing.T) {
+	code, _, errOut := runCLI("gql-live",
+		"--dvga-url", "http://127.0.0.1:5013/graphql",
+		"--identities", "ids.yaml", "--owner", "alice", "--as", "bob",
+		"--allow-writes", "--marker-file", "marker.txt")
+	if code != 2 || !strings.Contains(errOut, "--dvga-operator-ack") {
+		t.Fatalf("missing ack: exit=%d err=%s", code, errOut)
+	}
+	code, _, errOut = runCLI("gql-live", "--dvga-operator-ack")
+	if code != 2 || !strings.Contains(errOut, "needs --dvga-url") {
+		t.Fatalf("ack alone: exit=%d err=%s", code, errOut)
+	}
+}

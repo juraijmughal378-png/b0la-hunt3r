@@ -133,9 +133,14 @@ const (
 const (
 	ReasonInvalidDescriptor = "invalid-descriptor"
 	ReasonSharedByDesign    = "shared-by-design"
-	ReasonActionDerived     = "action-derived-from-method"
-	ReasonMethodActionClash = "method-action-mismatch"
-	ReasonPrecedence        = "precedence"
+	// ReasonSharedNotDowngraded marks a shared-by-design flag
+	// on an invalid descriptor: precedence rule 1 wins, so the
+	// finding is unclassified at unknown severity, explicitly
+	// not info-downgraded on bad data.
+	ReasonSharedNotDowngraded = "shared-by-design-not-downgraded"
+	ReasonActionDerived       = "action-derived-from-method"
+	ReasonMethodActionClash   = "method-action-mismatch"
+	ReasonPrecedence          = "precedence"
 )
 
 // familyOrder is the fixed reporting order for summaries:
@@ -242,9 +247,13 @@ func FixFor(family string) (string, bool) {
 // trimmed, lower-cased, underscores and spaces become hyphens,
 // repeated hyphens collapse. It never invents a value: an
 // unknown word stays unknown and is reported as such.
+// Built once: normalise runs per descriptor field
+// per classification (wave 4C benchmarks).
+var normaliseReplacer = strings.NewReplacer("_", "-", " ", "-", "\t", "-")
+
 func normalise(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
-	s = strings.NewReplacer("_", "-", " ", "-", "\t", "-").Replace(s)
+	s = normaliseReplacer.Replace(s)
 	for strings.Contains(s, "--") {
 		s = strings.ReplaceAll(s, "--", "-")
 	}
@@ -416,6 +425,15 @@ func Classify(d Descriptor) Classification {
 		for _, p := range problems {
 			out.Reasons = append(out.Reasons, "unclassified: "+p)
 		}
+		if d.SharedByDesign {
+			// The flag must not vanish silently, and must not
+			// downgrade either: bad data is never info-graded.
+			out.ReasonCodes = append(out.ReasonCodes, ReasonSharedNotDowngraded)
+			out.Reasons = append(out.Reasons,
+				"unclassified: shared by design flag present but the "+
+					"descriptor is invalid, so not downgraded; fix the "+
+					"descriptor fields above to classify it")
+		}
 		return out
 	}
 
@@ -563,8 +581,22 @@ func Summarize(descriptors []Descriptor) Summary {
 // classifications. A classification whose Family this
 // taxonomy does not know (hand-built, or from a newer version)
 // is counted as unclassified rather than dropped, so the
-// total always accounts for every input. The input slice is
-// not mutated.
+// total always accounts for every input. A Downgraded
+// classification is likewise always counted unclassified,
+// whatever Family it carries: Classify only downgrades into
+// unclassified, so a downgraded row naming a real family is
+// inconsistent input and must not inflate that family's
+// count. The same holds for any other shared-by-design signal
+// paired with a real family — the descriptor's SharedByDesign
+// flag, or a shared/invalid reason code (any spelling
+// variant), without the Downgraded flag
+// (wave 13B): Classify never emits that pairing, so the row
+// is inconsistent and lands in unclassified rather than
+// inflating the family. Summary.SharedByDesign still counts
+// Downgraded rows only: an invalid shared descriptor is
+// unclassified and explicitly not downgraded, and callers
+// report those rows separately from the descriptor flag. The
+// input slice is not mutated.
 func SummarizeClassifications(classifications []Classification) Summary {
 	counts := make(map[string]int, len(familyOrder))
 	shared := 0
@@ -573,10 +605,14 @@ func SummarizeClassifications(classifications []Classification) Summary {
 		if _, ok := fixByFamily[family]; !ok {
 			family = FamilyUnclassified
 		}
-		counts[family]++
 		if c.Downgraded {
+			family = FamilyUnclassified
 			shared++
+		} else if family != FamilyUnclassified &&
+			(c.Descriptor.SharedByDesign || hasSharedReasonCode(c)) {
+			family = FamilyUnclassified
 		}
+		counts[family]++
 	}
 	total := len(classifications)
 	percents := largestRemainderPercents(counts, total)
@@ -596,6 +632,28 @@ func SummarizeClassifications(classifications []Classification) Summary {
 		})
 	}
 	return summary
+}
+
+// hasSharedReasonCode reports whether a classification
+// carries a reason code that only ever belongs on an
+// unclassified row: either shared-by-design code, or the
+// invalid-descriptor code. Classify attaches
+// ReasonSharedByDesign only to a downgraded row and
+// ReasonSharedNotDowngraded / ReasonInvalidDescriptor only
+// to an invalid one, all unclassified, so any of them beside
+// a real family marks inconsistent input (wave 13B; invalid
+// code added review 2026-12-23). Codes are normalised like
+// the family name above them: a case/underscore variant of a
+// code is the same signal, not a way past the guard.
+func hasSharedReasonCode(c Classification) bool {
+	for _, code := range c.ReasonCodes {
+		switch normalise(code) {
+		case ReasonSharedByDesign, ReasonSharedNotDowngraded,
+			ReasonInvalidDescriptor:
+			return true
+		}
+	}
+	return false
 }
 
 // largestRemainderPercents returns one-decimal percentages

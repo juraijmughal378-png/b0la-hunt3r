@@ -19,7 +19,10 @@
 // up to the last ID-shaped segment, e.g. /api/documents/{id}),
 // the module records which state-changing verbs were ever
 // exercised on its objects (PUT/PATCH/DELETE, plus POST
-// sub-actions such as /documents/{id}/share), by which
+// sub-actions such as /documents/{id}/share; a POST to a
+// read-like custom action — /export, /download, /search,
+// /preview, /validate and kin — is a read, not a write,
+// and never raises a cross-identity-write verdict), by which
 // identities, and with what outcomes. A write is
 // cross-identity when another identity also touched the same
 // object in the recordings without being cleanly refused —
@@ -126,6 +129,35 @@ func isWriteVerb(method string) bool {
 
 func isReadVerb(method string) bool {
 	return method == "GET" || method == "HEAD"
+}
+
+// readLikeActions are POST custom actions that read or
+// compute rather than mutate: counting POST
+// /documents/{id}/export as a cross-identity write
+// fabricated the loudest verdict from a download
+// (2026-12-23 review). Exact segment (or :custom-method
+// suffix) match only; share/cancel/approve stay writes,
+// and PUT/PATCH/DELETE are writes whatever the action.
+var readLikeActions = map[string]bool{
+	"export": true, "download": true, "search": true,
+	"preview": true, "validate": true, "check": true,
+	"quote": true, "estimate": true, "render": true,
+	"fetch": true, "query": true, "view": true,
+	"read": true, "get": true, "list": true,
+}
+
+// isIDName reports whether a name=value name declares an
+// object identifier (id, uuid, guid, order_id, userId).
+func isIDName(name string) bool {
+	switch strings.ToLower(name) {
+	case "id", "uuid", "guid":
+		return true
+	}
+	return strings.HasSuffix(name, "_id") ||
+		strings.HasSuffix(name, "-id") ||
+		strings.HasSuffix(name, "Id") ||
+		strings.HasSuffix(name, "_uuid") ||
+		strings.HasSuffix(name, "-uuid")
 }
 
 func isRefusal(status int) bool {
@@ -613,6 +645,16 @@ var (
 // parenthesised spellings name objects too; pagination
 // prefixes do not.
 func canonicalObjectID(segment string) (id, suffix string, ok bool) {
+	// id=1001 / order_id=1001 / userId=1001 names its
+	// object in the value half (sibling workflow rule):
+	// the write was invisible to the inventory before.
+	if name, value, found := strings.Cut(segment, "="); found &&
+		isIDName(name) && !strings.Contains(value, "=") {
+		if vid, _, vok := canonicalObjectID(value); vok {
+			return vid, "", true
+		}
+		return "", "", false
+	}
 	seg := segment
 	for len(seg) >= 2 {
 		if (seg[0] == '(' && seg[len(seg)-1] == ')') ||
@@ -765,22 +807,31 @@ func encodeTemplateSegment(segment string) string {
 // Same path on different origins is a different family —
 // merging would fabricate cross-identity writes between
 // unrelated objects.
-func familyOf(rawURL string) (origin, template, collection, objectID string, ok bool) {
+func familyOf(rawURL string) (origin, template, collection, objectID, subaction string, ok bool) {
 	origin, originOK := canonicalOrigin(rawURL)
 	if !originOK {
-		return "", "", "", "", false
+		return "", "", "", "", "", false
 	}
 	segments := pathSegments(rawURL)
 	last := -1
 	canonical := make([]string, len(segments))
+	lastSuffix := ""
 	for i, seg := range segments {
-		if id, _, isID := canonicalObjectID(seg); isID {
+		if id, suffix, isID := canonicalObjectID(seg); isID {
 			canonical[i] = id
 			last = i
+			lastSuffix = suffix
 		}
 	}
 	if last < 0 {
-		return "", "", "", "", false
+		return "", "", "", "", "", false
+	}
+	// The custom action: the segment after the last ID,
+	// or a :action suffix glued to the ID itself.
+	if last+1 < len(segments) {
+		subaction = strings.ToLower(segments[last+1])
+	} else if strings.HasPrefix(lastSuffix, ":") {
+		subaction = strings.ToLower(lastSuffix[1:])
 	}
 	parts := make([]string, 0, last+1)
 	ids := []string{}
@@ -794,7 +845,40 @@ func familyOf(rawURL string) (origin, template, collection, objectID string, ok 
 	if last > 0 {
 		collection = displaySegment(segments[last-1])
 	}
-	return origin, "/" + strings.Join(parts, "/"), collection, strings.Join(ids, "\x00"), true
+	return origin, "/" + strings.Join(parts, "/"), collection, strings.Join(ids, "\x00"), subaction, true
+}
+
+// displayOrigin redacts token-shaped host labels in a
+// rendered origin (a secret riding in a subdomain); the
+// family key keeps the real origin, so two token
+// subdomains stay two families.
+func displayOrigin(origin string) string {
+	if containsSecretShape(origin) {
+		return "{redacted}"
+	}
+	scheme, rest, found := strings.Cut(origin, "://")
+	if !found {
+		scheme, rest = "", strings.TrimPrefix(origin, "//")
+	}
+	host, port := rest, ""
+	if i := strings.LastIndex(rest, ":"); i >= 0 && !strings.Contains(rest[i:], "]") {
+		host, port = rest[:i], rest[i:]
+	}
+	if strings.HasPrefix(host, "[") {
+		return origin
+	}
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if models.IsTokenPathSegment(label) ||
+			(len(label) >= 16 && models.FoldPathSegment(label) != label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	host = strings.Join(labels, ".")
+	if scheme != "" {
+		return scheme + "://" + host + port
+	}
+	return "//" + host + port
 }
 
 // displayTemplate bounds a rendered template; the
@@ -928,9 +1012,12 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if !isReadVerb(method) && !isWriteVerb(method) {
 			continue
 		}
-		origin, template, collection, objectID, ok := familyOf(ex.URL)
+		origin, template, collection, objectID, subaction, ok := familyOf(ex.URL)
 		if !ok {
 			continue
+		}
+		if method == "POST" && readLikeActions[subaction] {
+			method = "GET" // read-like custom action, not a write
 		}
 		familyKey := origin + "\x00" + template
 		key := familyKey + "\x00" + objectID
@@ -971,9 +1058,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 		fa, ok := families[familyKey]
 		if !ok {
 			origin, template, _ := strings.Cut(familyKey, "\x00")
-			if containsSecretShape(origin) {
-				origin = "{redacted}"
-			}
+			origin = displayOrigin(origin)
 			fa = &familyAgg{
 				family:     Family{Origin: origin, Template: displayTemplate(template), Collection: collections[familyKey]},
 				objects:    map[string]bool{},

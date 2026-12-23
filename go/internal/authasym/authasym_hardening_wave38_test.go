@@ -96,7 +96,7 @@ func TestWave38PercentUTF8Grouping(t *testing.T) {
 		op10("GET", "/users", "secured"),
 		op10("PUT", "/users%E2%80%AE", "public"),
 	})
-	if len(got) != 1 || strings.Contains(got[0].Path, "‮") {
+	if len(got) != 1 || strings.Contains(got[0].Path, "\u202e") {
 		t.Errorf("encoded bidi rode through/missed: %+v", got)
 	}
 	// Overlong UTF-8 stays encoded, never a separator.

@@ -65,12 +65,16 @@ func TestJudgeBatch(t *testing.T) {
 			want: PatternNoEnforcement, wantRule: RuleBatchNoEnforcement, wantLeaked: true,
 		},
 		{
-			name: "no enforcement all-foreign batch plus own baseline",
+			// Adversarial review 2026-12-23: f1 first and
+			// f2 later are different objects; both could
+			// be legitimately shared, so this no longer
+			// proves no-enforcement. The leak still shows.
+			name: "all-foreign batch different ids leaked but pattern unproven",
 			probes: []BatchProbe{
 				probe(200, own("o1", ret)),
 				probe(200, foreign("f1", ret), foreign("f2", ret)),
 			},
-			want: PatternNoEnforcement, wantLeaked: true,
+			want: PatternInconclusive, wantRule: RuleBatchInsufficient, wantLeaked: true,
 		},
 		{
 			name: "insufficient foreign first blocked only",

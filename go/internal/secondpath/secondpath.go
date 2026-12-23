@@ -62,6 +62,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -94,6 +95,7 @@ const (
 	KindSearch  = "search"
 	KindWebhook = "webhook"
 	KindAdmin   = "admin"
+	KindPublic  = "public"
 	KindOther   = "other"
 )
 
@@ -106,13 +108,21 @@ func isIDShaped(segment string) bool {
 		models.IsOpaqueIDSegment(segment)
 }
 
-// stripFormat drops zero-width/format characters, the
-// invisible spellings that split one name or ID in two.
+// stripFormat drops format characters (all of Unicode
+// Cf, variation selectors, combining grapheme joiner),
+// the invisible spellings that split one name or ID in
+// two. The enumerated subset missed tag characters and
+// friends (2026-12-23 review, tenantid wave31 precedent).
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		r == 0x034f || r == 0x17b4 || r == 0x17b5 ||
+		r >= 0xfe00 && r <= 0xfe0f ||
+		r >= 0xe0100 && r <= 0xe01ef
+}
+
 func stripFormat(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
-			r == 0x2060 || r >= 0x2066 && r <= 0x2069 ||
-			r == 0x00ad || r >= 0x202a && r <= 0x202e {
+		if isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -154,23 +164,48 @@ func normID(id string) string {
 }
 
 // normalizeLabel folds padded/control spellings of one
-// identity together (first field wins).
+// identity together (first field wins). A secret-,
+// email- or token-shaped or oversized label never
+// prints: it redacts with a hash suffix so distinct
+// labels stay distinct (2026-12-23 review; Identities
+// printed the raw label, tenantid wave5A precedent).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
-			r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
-			r >= 0x202a && r <= 0x202e {
+		if isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	lower := strings.ToLower(label)
+	secret := strings.Contains(label, "@") ||
+		models.IsTokenPathSegment(label) ||
+		len([]rune(label)) > 64
+	if !secret {
+		for _, prefix := range []string{
+			"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+			"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+			"-----begin",
+		} {
+			if strings.Contains(lower, prefix) {
+				secret = true
+				break
+			}
+		}
+	}
+	if secret {
+		sum := sha256.Sum256([]byte(lower))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops all
@@ -178,9 +213,7 @@ func normalizeLabel(label string) string {
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
-			r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
-			r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
-			r >= 0x202a && r <= 0x202e {
+			isFormatRune(r) {
 			return -1
 		}
 		return r
@@ -257,25 +290,198 @@ func hasInitialismSuffix(key, suffix string) bool {
 	return stem >= 'a' && stem <= 'z' || stem >= '0' && stem <= '9'
 }
 
-// pathSegments returns the URL path segments of an
-// exchange, normalised the way a handler sees them:
-// backslash separators split, ;matrix parameters (whose
-// values are session-id shaped) stripped, dot segments
-// resolved.
-func pathSegments(rawURL string) []string {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
-		if err != nil {
-			return nil
+// isSensitiveName reports whether a field, query key or
+// collection segment names session/auth material. A
+// UUID under session_token, a session_id query value or
+// a /sessions/<uuid> path is a credential, not an
+// object reachable by a second path: collecting it
+// fabricated families and printed the credential as
+// Family.ObjectID (2026-12-23 review, xloc rule).
+// Matching is by name part or glued suffix, so author,
+// tokenizer and secretary stay collectable.
+func isSensitiveName(name string) bool {
+	name = stripFormat(strings.TrimSpace(name))
+	// Bracket/dotted carriers judge by their parts.
+	parts := segmentTokens(name)
+	sensitive := map[string]bool{
+		"token": true, "session": true, "csrf": true,
+		"auth": true, "password": true, "passwd": true,
+		"pwd": true, "secret": true, "credential": true,
+		"credentials": true, "otp": true, "totp": true,
+		"passcode": true, "cookie": true, "nonce": true,
+		"bearer": true, "jwt": true, "sid": true,
+		"apikey": true,
+	}
+	for i, part := range parts {
+		if sensitive[part] || sensitive[singularise(part)] {
+			return true
+		}
+		if part == "key" && i > 0 {
+			switch parts[i-1] {
+			case "api", "access", "private", "secret":
+				return true
+			}
 		}
 	}
+	glued := strings.Join(parts, "")
+	switch glued {
+	case "phpsessid", "sessid", "connectsid", "jsessionid",
+		"sessionid", "authtoken", "csrftoken", "accesstoken",
+		"refreshtoken", "apikey", "accesskey", "privatekey",
+		"secretkey":
+		return true
+	}
+	stem := glued
+	for _, suffix := range []string{"uuid", "ids", "id"} {
+		if strings.HasSuffix(stem, suffix) && len(stem) > len(suffix) {
+			stem = stem[:len(stem)-len(suffix)]
+			break
+		}
+	}
+	for _, word := range []string{
+		"token", "session", "csrf", "password", "passwd",
+		"pwd", "secret", "credential", "credentials",
+		"apikey", "accesskey", "privatekey", "secretkey",
+		"auth", "otp", "totp", "passcode", "cookie",
+		"nonce", "bearer", "jwt",
+	} {
+		if stem == word || strings.HasSuffix(stem, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBareIDKey reports the bare id/ids key spellings.
+func isBareIDKey(key string) bool {
+	lowered := strings.ToLower(keyBase(key))
+	return lowered == "id" || lowered == "ids"
+}
+
+// parseURLLoose parses a URL the way a browser resolves
+// it first: padding trimmed, tab/newline stripped,
+// backslashes are separators in the head of a
+// special-scheme or protocol-relative URL (tenantid
+// wave5A precedent).
+func parseURLLoose(rawURL string) (*url.URL, error) {
+	rawURL = strings.Trim(rawURL, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+	if i := strings.Index(rawURL, ":"); i > 0 && isSchemeSpelling(rawURL[:i]) ||
+		strings.HasPrefix(rawURL, "//") || strings.HasPrefix(rawURL, "\\\\") {
+		head, tail := rawURL, ""
+		if j := strings.IndexAny(rawURL, "?#"); j >= 0 {
+			head, tail = rawURL[:j], rawURL[j:]
+		}
+		rawURL = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return url.Parse(rawURL)
+}
+
+func isSchemeSpelling(s string) bool {
+	for i, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return s != ""
+}
+
+// originOf canonicalises the grouping origin (never
+// rendered): lower-cased host, trailing dot dropped,
+// default port folded, loopback spellings unified.
+// Families are scoped by origin: documents/42 on two
+// applications is two objects, and merging them
+// fabricated a second path (2026-12-23 review;
+// tenantid fixed the same merge in wave5A). An unknown
+// or relative host is "".
+func originOf(rawURL string) string {
+	parsed, err := parseURLLoose(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return ""
+	}
+	host := strings.TrimRight(strings.ToLower(stripFormat(parsed.Hostname())), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	} else if host == "localhost" || isLoopbackAton(host) {
+		host = "localhost"
+	}
+	rawPort := parsed.Port()
+	if rawPort == "" {
+		return host
+	}
+	portNum, err := strconv.Atoi(rawPort)
+	if err != nil || portNum > 65535 {
+		return ""
+	}
+	if strings.EqualFold(parsed.Scheme, "https") && portNum == 443 ||
+		strings.EqualFold(parsed.Scheme, "http") && portNum == 80 {
+		return host
+	}
+	return host + ":" + strconv.Itoa(portNum)
+}
+
+func isLoopbackAton(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return false
+		}
+		values = append(values, v)
+	}
+	if len(values) == 1 {
+		return values[0]>>24 == 127 && values[0] <= 0xffffffff
+	}
+	return values[0] == 127
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	return v, err == nil
+}
+
+// pathSegments returns the URL path segments of an
+// exchange, normalised the way a handler sees them:
+// the escaped path is split first and each segment
+// decoded on its own (an encoded %2F stays data inside
+// one segment instead of forging a nested route,
+// 2026-12-23 review), ;matrix parameters (whose values
+// are session-id shaped) stripped, dot segments
+// resolved.
+func pathSegments(rawURL string) []string {
+	parsed, err := parseURLLoose(rawURL)
+	if err != nil {
+		return nil
+	}
 	out := []string{}
-	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
 		}
 		seg = stripFormat(seg)
 		switch seg {
@@ -299,7 +505,7 @@ func pathTemplate(rawURL string) string {
 	segments := pathSegments(rawURL)
 	for i, seg := range segments {
 		switch {
-		case hasControlOrInvalid(seg):
+		case hasControlOrInvalid(seg) || strings.ContainsAny(seg, `/\`):
 			segments[i] = "{redacted}"
 		case isIDShaped(seg):
 			segments[i] = "{id}"
@@ -408,11 +614,17 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 		}
 		collection := "/"
 		if i > 0 {
+			// An ID under a session/token collection is
+			// credential material, never an object.
+			if isSensitiveName(segments[i-1]) {
+				continue
+			}
 			// A token/control-shaped collection segment
 			// is a value, not route structure: fold it
 			// so it cannot ride into Family.Collection.
 			collection = segments[i-1]
-			if hasControlOrInvalid(collection) {
+			if hasControlOrInvalid(collection) ||
+				strings.ContainsAny(collection, `/\`) {
 				collection = "{redacted}"
 			} else {
 				collection = models.FoldPathSegment(collection)
@@ -474,6 +686,13 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		if id == "" {
 			return
 		}
+		// A bare ID served by a session/token route is
+		// the credential itself, not an object; a named
+		// hint (user_id in a session payload) still
+		// names its object.
+		if hint == "" && isSensitiveName(collection) {
+			return
+		}
 		id = normID(id)
 		key := id + "\x00" + collection
 		if seen[key] {
@@ -482,13 +701,16 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		seen[key] = true
 		out = append(out, objectRef{id: id, collection: collection, hint: hint})
 	}
-	if parsed, err := url.Parse(ex.URL); err == nil {
+	if parsed, err := parseURLLoose(ex.URL); err == nil {
 		// Manual pair parsing: a semicolon separator must
 		// not drop the ID pair beside it (url.Values does),
 		// and ids/*_ids query keys name objects exactly
 		// like their body counterparts, comma lists too.
 		for _, pair := range parsePairs(parsed.RawQuery) {
 			key, value := pair[0], pair[1]
+			if isSensitiveName(key) {
+				continue
+			}
 			switch {
 			case isIDKey(key):
 				// document_id=42,43 is a bulk list in
@@ -516,6 +738,9 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		// Only id-shaped keys count, so prose with an
 		// "=" in it names nothing.
 		for _, pair := range parsePairs(body) {
+			if isSensitiveName(pair[0]) {
+				continue
+			}
 			if isIDKey(pair[0]) || isIDsKey(pair[0]) {
 				for _, v := range strings.Split(pair[1], ",") {
 					add(v, hintOf(pair[0]))
@@ -535,7 +760,7 @@ func floatingRefs(ex models.Exchange) []objectRef {
 // it ("" for a bare "id"), so Analyze can tell a document_id
 // from a user_id.
 func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[string]bool) {
-	collectBodyIDsDepth(value, collection, out, seen, 64, true)
+	collectBodyIDsDepth(value, collection, out, seen, 64, true, false)
 }
 
 // top marks the document root: a bare top-level array is
@@ -543,12 +768,24 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 // unknown key ({"tags":["red"]}, coordinates, scores)
 // are data, not object references — only a bare long ID
 // (UUID/ObjectId) names an object by shape alone there.
-func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen map[string]bool, depth int, top bool) {
+// sensitiveCtx marks a value sitting under a sensitive
+// key or object: a bare long ID there is credential
+// material, and a bare id under a sensitive parent is
+// the credential's own id. A named hint below it
+// ({"auth":{"user_id":42}}) still names its object.
+func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen map[string]bool, depth int, top bool, sensitiveCtx bool) {
 	if depth <= 0 {
 		return
 	}
 	add := func(id, hint string) {
 		if id == "" {
+			return
+		}
+		// A bare ID served by a session/token route is
+		// the credential itself, not an object; a named
+		// hint (user_id in a session payload) still
+		// names its object.
+		if hint == "" && isSensitiveName(collection) {
 			return
 		}
 		id = normID(id)
@@ -563,7 +800,9 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 	case *jsonx.Object:
 		for _, key := range v.Keys {
 			item := v.Values[key]
-			if isIDKey(key) || isIDsKey(key) {
+			keySensitive := isSensitiveName(key)
+			if (isIDKey(key) || isIDsKey(key)) && !keySensitive &&
+				!(sensitiveCtx && isBareIDKey(key)) {
 				// Scalar, comma list, and array spellings
 				// all name objects: {"document_id":42},
 				// {"ids":"42,43"}, {"document_id":[42,43]}.
@@ -582,7 +821,8 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 					}
 				}
 			}
-			collectBodyIDsDepth(item, collection, out, seen, depth-1, false)
+			collectBodyIDsDepth(item, collection, out, seen, depth-1, false,
+				sensitiveCtx || keySensitive)
 		}
 	case []any:
 		for _, item := range v {
@@ -591,10 +831,10 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 					add(s, "")
 				}
 			}
-			collectBodyIDsDepth(item, collection, out, seen, depth-1, false)
+			collectBodyIDsDepth(item, collection, out, seen, depth-1, false, sensitiveCtx)
 		}
 	case string:
-		if isLongID(strings.TrimSpace(v)) {
+		if !sensitiveCtx && isLongID(strings.TrimSpace(v)) {
 			add(v, "")
 		}
 	}
@@ -789,6 +1029,14 @@ func classifyKind(template, method string, bulk bool, searchQuery bool) string {
 				return KindWebhook
 			case "admin", "administrator", "internal", "manage", "management":
 				return KindAdmin
+			case "public", "shared", "share", "sharing", "embed", "embedded":
+				// An explicitly public/shared route is
+				// expected to serve without the primary
+				// route's ownership check; labelling it
+				// keeps the unchecked verdict from
+				// reading as a hidden second path
+				// (2026-12-23 review).
+				return KindPublic
 			}
 		}
 	}
@@ -854,6 +1102,7 @@ type SecondPath struct {
 // Detail explains the second path in one sentence.
 func (p SecondPath) Detail(objectID string) string {
 	objectID = displayObjectID(objectID)
+	p.Template = scrubMethodTemplate(p.Template)
 	switch p.Kind {
 	case KindBulk:
 		detail := fmt.Sprintf("bulk %s reaches object %s with up to %d IDs in one request", p.Template, objectID, p.MaxBatch)
@@ -871,6 +1120,8 @@ func (p SecondPath) Detail(objectID string) string {
 		return fmt.Sprintf("search %s reaches object %s through a search route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
 	case KindWebhook:
 		return fmt.Sprintf("webhook %s reaches object %s through a callback route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+	case KindPublic:
+		return fmt.Sprintf("public/shared %s reaches object %s through an explicitly public or shared route — confirm the sharing is intended and scoped to this object%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
 	case KindAdmin:
 		return fmt.Sprintf("admin %s reaches object %s through an admin/internal route — the panel shape that bypasses the service layer%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
 	default:
@@ -898,6 +1149,7 @@ type Family struct {
 // Detail summarises the family in one sentence.
 func (f Family) Detail() string {
 	f.ObjectID = displayObjectID(f.ObjectID)
+	f.Primary = scrubMethodTemplate(f.Primary)
 	switch f.Verdict {
 	case VerdictChecked:
 		return fmt.Sprintf("object %s is reachable through %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, len(f.Paths)+1, f.Primary)
@@ -936,19 +1188,24 @@ type templateStats struct {
 // exchange that touches one family through several refs (path
 // ID and response ID together) is counted once per family.
 func Analyze(exchanges []models.Exchange) []Family {
-	// Pass 1: anchored collections per object ID.
+	// Pass 1: anchored collections per (origin, object
+	// ID) — the same ID on two applications is two
+	// objects and must not merge into one family.
 	anchored := map[string]map[string]bool{}
+	origins := make([]string, len(exchanges))
 	// anchoredRefs parses the URL and body; cache per
 	// exchange so pass 2 does not redo it (2026-12-21
 	// speed; output identical, refs are pure).
 	anchoredByExchange := make([][]objectRef, len(exchanges))
 	for i, ex := range exchanges {
+		origins[i] = originOf(ex.URL)
 		anchoredByExchange[i] = anchoredRefs(ex)
 		for _, ref := range anchoredByExchange[i] {
-			if anchored[ref.id] == nil {
-				anchored[ref.id] = map[string]bool{}
+			key := origins[i] + "\x00" + ref.id
+			if anchored[key] == nil {
+				anchored[key] = map[string]bool{}
 			}
-			anchored[ref.id][ref.collection] = true
+			anchored[key][ref.collection] = true
 		}
 	}
 
@@ -964,11 +1221,12 @@ func Analyze(exchanges []models.Exchange) []Family {
 	familyOrder := []string{}
 
 	for i, ex := range exchanges {
+		origin := origins[i]
 		method := normalizeMethod(ex.Method)
 		template := method + " " + pathTemplate(ex.URL)
 		batch := batchSize(ex.RequestBody)
 		searchQuery := false
-		if parsed, err := url.Parse(ex.URL); err == nil {
+		if parsed, err := parseURLLoose(ex.URL); err == nil {
 			pairs := parsePairs(parsed.RawQuery)
 			// ?ids=42,43 is a bulk call in the query.
 			if n := pairBatchSize(pairs); n > batch {
@@ -989,7 +1247,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 		keys := []string{}
 		seenKey := map[string]bool{}
 		addKey := func(id, collection string) {
-			key := id + "\x00" + collection
+			key := origin + "\x00" + id + "\x00" + collection
 			if seenKey[key] {
 				return
 			}
@@ -1005,7 +1263,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 		routeSegments := pathSegments(ex.URL)
 		for _, ref := range floatingRefs(ex) {
 			collection := ref.collection
-			if cols := anchored[ref.id]; len(cols) == 1 {
+			if cols := anchored[origin+"\x00"+ref.id]; len(cols) == 1 {
 				var anchoredCollection string
 				for c := range cols {
 					anchoredCollection = c
@@ -1034,8 +1292,8 @@ func Analyze(exchanges []models.Exchange) []Family {
 			addKey(ref.id, collection)
 		}
 		for _, key := range keys {
-			parts := strings.SplitN(key, "\x00", 2)
-			objectID, collection := parts[0], parts[1]
+			parts := strings.SplitN(key, "\x00", 3)
+			objectID, collection := parts[1], parts[2]
 			fb, ok := families[key]
 			if !ok {
 				fb = &familyBuild{
@@ -1166,6 +1424,51 @@ func pathTemplateFromMethodTemplate(tmpl string) string {
 		return tmpl[idx+1:]
 	}
 	return tmpl
+}
+
+// scrubMethodTemplate applies template hygiene to a
+// hand-built "METHOD /path" template before Detail
+// prints it: query/fragment cut, control/format and
+// separator-bearing segments redacted, ID/token shapes
+// folded, method and length bounded (2026-12-23
+// review; tenantid Detail precedent).
+func scrubMethodTemplate(template string) string {
+	method, path := "", template
+	if i := strings.Index(template, " "); i >= 0 {
+		method, path = template[:i], template[i+1:]
+	}
+	method = normalizeMethod(method)
+	if len(method) > 32 {
+		method = method[:32]
+	}
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "" {
+			continue
+		}
+		seg = stripFormat(seg)
+		switch {
+		case seg == "" || hasControlOrInvalid(seg) ||
+			strings.ContainsAny(seg, `\`) ||
+			len([]rune(seg)) > 128:
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
+			segments = append(segments, "{id}")
+		default:
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+		if len(segments) >= 32 {
+			break
+		}
+	}
+	out := "/" + strings.Join(segments, "/")
+	if method != "" {
+		return method + " " + out
+	}
+	return out
 }
 
 // displayObjectID never prints a token-shaped or long

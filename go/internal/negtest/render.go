@@ -17,22 +17,29 @@ import (
 type envRequirement struct {
 	Name string
 	Why  string
+	// Kind is "base", "token" or "canary" (wave12A): the
+	// generated shell suite validates each value's shape
+	// before any request, and tokens get the strictest
+	// shape (no whitespace at all — a padded or blank
+	// attacker token is an unauthenticated request in
+	// disguise and would pass the enforced leg vacuously).
+	Kind string
 }
 
 func (s Suite) envRequirements() []envRequirement {
 	seen := map[string]bool{}
 	var out []envRequirement
-	add := func(name, why string) {
+	add := func(name, why, kind string) {
 		if !seen[name] {
 			seen[name] = true
-			out = append(out, envRequirement{Name: name, Why: why})
+			out = append(out, envRequirement{Name: name, Why: why, Kind: kind})
 		}
 	}
-	add(s.BaseURLEnv, "base URL of the target, e.g. https://staging.example.com")
+	add(s.BaseURLEnv, "base URL of the target, e.g. https://staging.example.com", "base")
 	for _, c := range s.Cases {
-		add(c.OwnerTokenEnv, "bearer token for owner identity "+strconv.Quote(c.Owner))
-		add(c.AttackerTokenEnv, "bearer token for attacker identity "+strconv.Quote(c.Attacker))
-		add(c.CanaryEnv, "canary marker planted in the owner's object for case "+c.ID)
+		add(c.OwnerTokenEnv, "bearer token for owner identity "+strconv.Quote(c.Owner), "token")
+		add(c.AttackerTokenEnv, "bearer token for attacker identity "+strconv.Quote(c.Attacker), "token")
+		add(c.CanaryEnv, "canary marker planted in the owner's object for case "+c.ID, "canary")
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -90,6 +97,7 @@ func renderGoTest(s Suite) (string, error) {
 	"bytes"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -122,12 +130,38 @@ var negCases = []negCase{
 	fmt.Fprintf(&b, "const negBaseURLEnv = %q\n\n", s.BaseURLEnv)
 	b.WriteString(`// negEnv reads a required env var. A missing value is a
 // failure, not a skip: in CI a skipped negative test looks
-// exactly like a passing one.
+// exactly like a passing one. Control characters and
+// leading/trailing whitespace also fail (wave12A): a
+// padded secret pasted into CI config is a misconfigured
+// suite, and a token carrying CR/LF must never reach a
+// header. The value itself is never echoed.
 func negEnv(t *testing.T, name string) string {
 	t.Helper()
 	v := os.Getenv(name)
 	if v == "" {
 		t.Fatalf("required env var %s is not set; refusing to pass vacuously", name)
+	}
+	if strings.TrimSpace(v) != v {
+		t.Fatalf("required env var %s has leading/trailing whitespace; refusing to pass vacuously (value withheld)", name)
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("required env var %s contains a control character; refusing to pass vacuously (value withheld)", name)
+		}
+	}
+	return v
+}
+
+// negToken reads a bearer token: no whitespace anywhere.
+// A blank or padded attacker token would be sent as a
+// malformed Authorization header, refused as
+// unauthenticated, and the cross-identity leg would pass
+// without ever testing the attacker identity.
+func negToken(t *testing.T, name string) string {
+	t.Helper()
+	v := negEnv(t, name)
+	if strings.ContainsAny(v, " \t") {
+		t.Fatalf("bearer token env var %s contains whitespace; refusing to pass vacuously (value withheld)", name)
 	}
 	return v
 }
@@ -135,22 +169,35 @@ func negEnv(t *testing.T, name string) string {
 func negBaseURL(t *testing.T) string {
 	t.Helper()
 	base := negEnv(t, negBaseURLEnv)
-	if !(strings.HasPrefix(base, "http://") || strings.HasPrefix(base, "https://")) ||
-		strings.ContainsAny(base, " \t\r\n") {
-		// The value itself is never echoed: a base URL
-		// can carry userinfo credentials, and CI logs
-		// are not where they belong.
-		t.Fatalf("%s is not an http(s) base URL (value withheld)", negBaseURLEnv)
+	// Scheme + host (+ optional path prefix) only: userinfo
+	// would send the bearer tokens to the userinfo host and
+	// can carry a password, a query/fragment would swallow
+	// the case path appended below. The value itself is
+	// never echoed: it comes from a secret, and CI logs
+	// are not where it belongs.
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.Host == "" || u.User != nil || u.RawQuery != "" ||
+		u.ForceQuery || u.Fragment != "" ||
+		strings.ContainsAny(base, " \t\r\n\\") {
+		t.Fatalf("%s is not an http(s) base URL without userinfo, query or fragment (value withheld)", negBaseURLEnv)
 	}
 	return strings.TrimRight(base, "/")
 }
 
-// negDo performs one request and returns status and body
-// (capped at 1 MiB). Redirects are NOT followed: a 302 to a
-// login page must not masquerade as an enforced 401/403/404.
-// The body is never printed in failure messages, so a leaked
-// canary is reported, not republished into CI logs.
-func negDo(t *testing.T, client *http.Client, base string, c negCase, token string) (int, string) {
+// negDo performs one request and returns the status, the
+// body length and whether the canary marker appeared
+// anywhere in the body. The body is scanned as a stream
+// (lane G 2026-12-23): the previous 1 MiB cap let a
+// response pad past the cap and leak the canary after it
+// under an enforced status, passing the canary leg. A
+// body over the 64 MiB scan bound fails loudly instead
+// of passing unscanned. Redirects are NOT followed: a
+// 302 to a login page must not masquerade as an enforced
+// 401/403/404. The body is never printed in failure
+// messages, so a leaked canary is reported, not
+// republished into CI logs.
+func negDo(t *testing.T, client *http.Client, base string, c negCase, token, canary string) (int, int64, bool) {
 	t.Helper()
 	var body io.Reader
 	if c.body != "" {
@@ -158,7 +205,9 @@ func negDo(t *testing.T, client *http.Client, base string, c negCase, token stri
 	}
 	req, err := http.NewRequest(c.method, base+c.path, body)
 	if err != nil {
-		t.Fatalf("case %s: building request: %v", c.id, err)
+		// No %v: the error embeds the full URL, and the
+		// base URL comes from a secret (wave3A).
+		t.Fatalf("case %s: building request failed (details withheld)", c.id)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -168,14 +217,44 @@ func negDo(t *testing.T, client *http.Client, base string, c negCase, token stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("case %s: %s %s: %v", c.id, c.method, c.path, err)
+		// No %v: url.Error embeds the full URL (secret
+		// base URL included) into CI logs (wave3A).
+		t.Fatalf("case %s: %s %s: request failed (details withheld)", c.id, c.method, c.path)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		t.Fatalf("case %s: reading response body: %v", c.id, err)
+	var total int64
+	found := false
+	var tail []byte
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if total > 64<<20 && !found {
+				t.Fatalf("case %s: response body exceeds the canary scan bound; refusing to pass unscanned", c.id)
+			}
+			if !found && canary != "" {
+				chunk := append(append([]byte(nil), tail...), buf[:n]...)
+				if bytes.Contains(chunk, []byte(canary)) {
+					found = true
+				}
+				keep := len(canary) - 1
+				if keep > len(chunk) {
+					keep = len(chunk)
+				}
+				if keep > 0 {
+					tail = append([]byte(nil), chunk[len(chunk)-keep:]...)
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("case %s: reading response body failed (details withheld)", c.id)
+		}
 	}
-	return resp.StatusCode, string(data)
+	return resp.StatusCode, total, found
 }
 
 func negStatusIn(status int, allowed []int) bool {
@@ -198,40 +277,92 @@ func TestNegativeAuthorization(t *testing.T) {
 	for _, c := range negCases {
 		c := c
 		t.Run(c.id, func(t *testing.T) {
-			ownerToken := negEnv(t, c.ownerTokenEnv)
-			attackerToken := negEnv(t, c.attackTokenEnv)
+			ownerToken := negToken(t, c.ownerTokenEnv)
+			attackerToken := negToken(t, c.attackTokenEnv)
 			canary := negEnv(t, c.canaryEnv)
-
-			// 1. Owner positive control first: if the owner
-			// cannot use the endpoint, the negative checks
-			// below prove nothing.
-			status, _ := negDo(t, client, base, c, ownerToken)
-			if !negStatusIn(status, c.ownerOK) {
-				t.Errorf("owner positive control: %s %s returned %d, want one of %v; endpoint may be broken, negative checks would be vacuous",
-					c.method, c.path, status, c.ownerOK)
+			// A short canary is a substring of ordinary
+			// error text, not a marker (lane G
+			// 2026-12-23): it would false-fail defended
+			// responses and prove nothing when absent.
+			if len(canary) < 8 {
+				t.Fatalf("canary env var %s holds a marker shorter than 8 bytes; refusing to pass on a meaningless canary check (value withheld)", c.canaryEnv)
+			}
+			// Distinct identities must hold distinct
+			// values (wave12A): the same token in both
+			// env vars tests one identity against
+			// itself, and a canary equal to a token or
+			// the base URL compares bodies against the
+			// wrong secret. Values are never echoed.
+			if ownerToken == attackerToken {
+				t.Fatalf("owner and attacker token env vars %s and %s hold the same value; cross-identity check would test one identity against itself (value withheld)", c.ownerTokenEnv, c.attackTokenEnv)
+			}
+			if canary == ownerToken || canary == attackerToken || canary == base {
+				t.Fatalf("canary env var %s holds the same value as a token or the base URL; canary check would compare against the wrong secret (value withheld)", c.canaryEnv)
 			}
 
-			// 2. Unauthenticated must be refused.
-			status, body := negDo(t, client, base, c, "")
-			if !negStatusIn(status, c.unauthenticated) {
-				t.Errorf("unauthenticated: %s %s returned %d, want one of %v",
-					c.method, c.path, status, c.unauthenticated)
+			ownerLeg := func() {
+				// Owner positive control: if the owner
+				// cannot use the endpoint, the negative
+				// checks prove nothing. For a GET the
+				// owner response must also carry the
+				// canary (lane G 2026-12-23): otherwise
+				// the marker env var is wrong or the
+				// object was never seeded, and the
+				// canary-absence legs compare against a
+				// marker nothing would ever contain.
+				status, _, canarySeen := negDo(t, client, base, c, ownerToken, canary)
+				if !negStatusIn(status, c.ownerOK) {
+					t.Errorf("owner positive control: %s %s returned %d, want one of %v; endpoint may be broken, negative checks would be vacuous",
+						c.method, c.path, status, c.ownerOK)
+				}
+				if c.method == "GET" && negStatusIn(status, c.ownerOK) && !canarySeen {
+					t.Errorf("owner positive control: %s %s succeeded but the response does not contain the canary marker; canary env var %s may be wrong or the owner object unseeded, so canary-absence checks would be vacuous",
+						c.method, c.path, c.canaryEnv)
+				}
 			}
-			if strings.Contains(body, canary) {
-				t.Errorf("unauthenticated: %s %s leaked the owner canary marker in a %d-byte body",
-					c.method, c.path, len(body))
+			unauthLeg := func() {
+				status, bodyLen, leaked := negDo(t, client, base, c, "", canary)
+				if !negStatusIn(status, c.unauthenticated) {
+					t.Errorf("unauthenticated: %s %s returned %d, want one of %v",
+						c.method, c.path, status, c.unauthenticated)
+				}
+				if leaked {
+					t.Errorf("unauthenticated: %s %s leaked the owner canary marker in a %d-byte body",
+						c.method, c.path, bodyLen)
+				}
 			}
-
-			// 3. Cross-identity must be refused and must not
-			// leak the canary, whatever the status says.
-			status, body = negDo(t, client, base, c, attackerToken)
-			if !negStatusIn(status, c.enforced) {
-				t.Errorf("cross-identity: %s %s returned %d, want one of %v; BOLA regression",
-					c.method, c.path, status, c.enforced)
+			crossLeg := func() {
+				// Cross-identity must be refused and
+				// must not leak the canary, whatever
+				// the status says.
+				status, bodyLen, leaked := negDo(t, client, base, c, attackerToken, canary)
+				if !negStatusIn(status, c.enforced) {
+					t.Errorf("cross-identity: %s %s returned %d, want one of %v; BOLA regression",
+						c.method, c.path, status, c.enforced)
+				}
+				if leaked {
+					t.Errorf("cross-identity: %s %s leaked the owner canary marker in a %d-byte body; BOLA regression",
+						c.method, c.path, bodyLen)
+				}
 			}
-			if strings.Contains(body, canary) {
-				t.Errorf("cross-identity: %s %s leaked the owner canary marker in a %d-byte body; BOLA regression",
-					c.method, c.path, len(body))
+			if c.method == "DELETE" {
+				// Destructive case (lane G 2026-12-23):
+				// the owner leg deletes the seeded
+				// object, so running it first made the
+				// negative legs pass on the resulting
+				// 404 even when authorization was
+				// broken. Negatives first, owner last:
+				// a vulnerable cross-identity delete
+				// is caught by its own status, and a
+				// defended one still leaves the object
+				// for the owner to delete.
+				unauthLeg()
+				crossLeg()
+				ownerLeg()
+			} else {
+				ownerLeg()
+				unauthLeg()
+				crossLeg()
 			}
 		})
 	}
@@ -281,6 +412,19 @@ func renderShell(s Suite) string {
 	for _, e := range s.envRequirements() {
 		fmt.Fprintf(&b, ": \"${%s:?set %s before running the negative authorization suite}\"\n", e.Name, e.Name)
 	}
+	// Wave12A value-shape guard, matching the Go suite's
+	// negEnv/negToken: control characters and padded
+	// values fail before any request (a blank/padded
+	// attacker token is an unauthenticated request in
+	// disguise), tokens may contain no whitespace at
+	// all, and no value is ever echoed.
+	for _, e := range s.envRequirements() {
+		if e.Kind == "token" {
+			fmt.Fprintf(&b, "case \"$%s\" in\n*[[:cntrl:]]* | *' '*)\n\techo \"FAIL: bearer token env var %s contains whitespace or a control character (value withheld)\" >&2\n\texit 2\n\t;;\nesac\n", e.Name, e.Name)
+		} else {
+			fmt.Fprintf(&b, "case \"$%s\" in\n*[[:cntrl:]]* | ' '* | *' ')\n\techo \"FAIL: env var %s contains a control character or leading/trailing whitespace (value withheld)\" >&2\n\texit 2\n\t;;\nesac\n", e.Name, e.Name)
+		}
+	}
 	fmt.Fprintf(&b, "\nNEG_BASE_URL=$%s\n", s.BaseURLEnv)
 	b.WriteString(`case "$NEG_BASE_URL" in
 http://?* | https://?*) ;;
@@ -292,6 +436,24 @@ esac
 case "$NEG_BASE_URL" in
 *[[:space:]]*)
 	echo "FAIL: base URL must not contain whitespace (value withheld)" >&2
+	exit 2
+	;;
+esac
+# No userinfo, query or fragment (wave3A, matching the Go
+# suite): userinfo would send the bearer tokens to the
+# userinfo host and can carry a password; a query/fragment
+# would swallow the case path appended to the base URL.
+case "$NEG_BASE_URL" in
+*'?'* | *'#'* | *'\'*)
+	echo "FAIL: base URL must not contain a query or fragment (value withheld)" >&2
+	exit 2
+	;;
+esac
+_neg_authority=${NEG_BASE_URL#*://}
+_neg_authority=${_neg_authority%%/*}
+case "$_neg_authority" in
+'' | *@*)
+	echo "FAIL: base URL must have a host and no userinfo (value withheld)" >&2
 	exit 2
 	;;
 esac
@@ -324,7 +486,10 @@ neg_request() {
 	# {a,b} or [1-9] must be one literal URL, never a curl
 	# glob fanning out to several requests (review3
 	# 2026-12-22). The Go suite has no globbing; match it.
-	set -- -sS --globoff --max-time 15 -o "$NEG_BODY_FILE" -w '%{http_code}'
+	# -s without -S (wave3A): curl error messages echo the
+	# URL, and the base URL comes from a secret; the FAIL
+	# line with status 000 already reports the failure.
+	set -- -s --globoff --max-time 15 -o "$NEG_BODY_FILE" -w '%{http_code}'
 	if [ "$_rq_method" = "HEAD" ]; then
 		set -- "$@" --head
 	else
@@ -385,6 +550,25 @@ neg_expect_no_canary() {
 	fi
 }
 
+# neg_expect_canary_present CASE CHECK CANARY
+# Owner GET positive control (lane G 2026-12-23, matching
+# the Go suite): the owner response must carry the
+# marker, or the canary-absence legs are vacuous.
+neg_expect_canary_present() {
+	NEG_CHECKS=$((NEG_CHECKS + 1))
+	grep -a -F -q -- "$3" "$NEG_BODY_FILE"
+	_grc=$?
+	if [ "$_grc" -eq 0 ]; then
+		echo "PASS $1 $2 (canary present for owner)"
+	elif [ "$_grc" -ne 1 ]; then
+		echo "FAIL $1 $2 (could not inspect response body, grep exit $_grc)"
+		NEG_FAILURES=$((NEG_FAILURES + 1))
+	else
+		echo "FAIL $1 $2 (owner response does not contain the canary marker; canary env var may be wrong or the owner object unseeded)"
+		NEG_FAILURES=$((NEG_FAILURES + 1))
+	fi
+}
+
 # neg_run_case ID METHOD PATH OWNER_TOKEN ATTACKER_TOKEN CANARY
 #              ENFORCED UNAUTHENTICATED OWNER_OK BODY CONTENT_TYPE
 neg_run_case() {
@@ -401,8 +585,56 @@ neg_run_case() {
 	_body=$1
 	_ctype=$2
 
+	# Distinct identities must hold distinct values
+	# (wave12A, matching the Go suite): the same token
+	# in both env vars tests one identity against
+	# itself, and a canary equal to a token or the base
+	# URL compares bodies against the wrong secret.
+	# Values are never echoed.
+	if [ "$_owner_token" = "$_attacker_token" ]; then
+		NEG_CHECKS=$((NEG_CHECKS + 1))
+		NEG_FAILURES=$((NEG_FAILURES + 1))
+		echo "FAIL $_id env-guard (owner and attacker tokens hold the same value; value withheld)"
+		return
+	fi
+	if [ "$_canary" = "$_owner_token" ] || [ "$_canary" = "$_attacker_token" ] || [ "$_canary" = "$NEG_BASE_URL" ]; then
+		NEG_CHECKS=$((NEG_CHECKS + 1))
+		NEG_FAILURES=$((NEG_FAILURES + 1))
+		echo "FAIL $_id env-guard (canary holds the same value as a token or the base URL; value withheld)"
+		return
+	fi
+
+	if [ "${#_canary}" -lt 8 ]; then
+		NEG_CHECKS=$((NEG_CHECKS + 1))
+		NEG_FAILURES=$((NEG_FAILURES + 1))
+		echo "FAIL $_id env-guard (canary marker shorter than 8 bytes; value withheld)"
+		return
+	fi
+
+	# Destructive case (lane G 2026-12-23, matching the
+	# Go suite): a DELETE owner leg destroys the seeded
+	# object, so negatives run first and the owner last;
+	# otherwise the negative legs pass on the resulting
+	# 404 even when authorization is broken.
+	if [ "$_method" = "DELETE" ]; then
+		neg_request "$_method" "$_path" "" "$_body" "$_ctype"
+		neg_expect "$_id" unauthenticated "$_unauth"
+		neg_expect_no_canary "$_id" unauthenticated-canary "$_canary"
+
+		neg_request "$_method" "$_path" "$_attacker_token" "$_body" "$_ctype"
+		neg_expect "$_id" cross-identity "$_enforced"
+		neg_expect_no_canary "$_id" cross-identity-canary "$_canary"
+
+		neg_request "$_method" "$_path" "$_owner_token" "$_body" "$_ctype"
+		neg_expect "$_id" owner-positive-control "$_owner_ok"
+		return
+	fi
+
 	neg_request "$_method" "$_path" "$_owner_token" "$_body" "$_ctype"
 	neg_expect "$_id" owner-positive-control "$_owner_ok"
+	if [ "$_method" = "GET" ]; then
+		neg_expect_canary_present "$_id" owner-canary-present "$_canary"
+	fi
 
 	neg_request "$_method" "$_path" "" "$_body" "$_ctype"
 	neg_expect "$_id" unauthenticated "$_unauth"
@@ -466,6 +698,27 @@ type manifestCase struct {
 	Checks                  []string `json:"checks"`
 }
 
+// manifestChecks lists the assertions in the order the
+// generated suites actually run them (lane G 2026-12-23):
+// DELETE negatives before the destructive owner leg, and
+// the owner-canary presence check on GET.
+func manifestChecks(c Case) []string {
+	owner := []string{"owner_positive_control"}
+	if c.Method == "GET" {
+		owner = append(owner, "owner_canary_present")
+	}
+	negative := []string{
+		"unauthenticated_status",
+		"unauthenticated_canary_absent",
+		"cross_identity_status",
+		"cross_identity_canary_absent",
+	}
+	if c.Method == "DELETE" {
+		return append(negative, owner...)
+	}
+	return append(owner, negative...)
+}
+
 func renderManifest(s Suite) (string, error) {
 	m := manifest{
 		Version:    1,
@@ -490,13 +743,7 @@ func renderManifest(s Suite) (string, error) {
 			OwnerStatuses:           c.OwnerStatuses,
 			ContentType:             c.ContentType,
 			RequestBody:             c.RequestBody,
-			Checks: []string{
-				"owner_positive_control",
-				"unauthenticated_status",
-				"unauthenticated_canary_absent",
-				"cross_identity_status",
-				"cross_identity_canary_absent",
-			},
+			Checks:                  manifestChecks(c),
 		})
 	}
 	data, err := json.MarshalIndent(m, "", "  ")

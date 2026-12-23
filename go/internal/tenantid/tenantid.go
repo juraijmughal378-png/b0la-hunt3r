@@ -29,7 +29,10 @@
 // distinct-value counts, so the inventory cannot leak
 // tenant identifiers.
 //
-// Verdicts per (template, field, location):
+// Verdicts per (host, template, field, location) — the
+// host scopes grouping (never rendered) so the same path
+// on two applications cannot fabricate a varies verdict
+// (wave5A):
 //   - tenant_id_varies_per_identity: at least one identity
 //     sent two or more distinct values — client-chosen
 //     tenant context, or a genuinely multi-tenant account.
@@ -45,16 +48,27 @@
 // recordings cannot tell. Confirmation needs a probe that
 // changes only the tenant value and watches the response
 // (Week 3 traffic, stopped by the user) plus the Week 4
-// oracle. Headers are not in the Recorder export, so
-// header-carried tenant IDs are out of scope here.
+// oracle. Header-carried tenant IDs (X-Tenant-Id and
+// friends) are inventoried by presence only: header
+// capture records that the header was sent but never its
+// value, so a header entry carries no distinct-value
+// count and can never reach the varies verdict
+// (2026-12-23 review; the earlier export had no headers
+// at all).
 //
 // Guardrails: pure and offline, recorded exchanges only, no
 // network I/O, inputs never mutated.
 package tenantid
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math/big"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -80,8 +94,9 @@ const (
 
 // Locations a client-supplied tenant identifier was found.
 const (
-	LocationQuery = "query"
-	LocationBody  = "body"
+	LocationQuery  = "query"
+	LocationBody   = "body"
+	LocationHeader = "header"
 )
 
 // tenantFields are the normalised field names that mark a
@@ -95,6 +110,16 @@ var tenantFields = map[string]bool{
 	"workspaceid":    true,
 	"companyid":      true,
 	"customerid":     true,
+	// tenant_uuid and friends name the same selector
+	// with a UUID value (2026-12-23 review).
+	"tenantuuid":       true,
+	"orguuid":          true,
+	"organisationuuid": true,
+	"organizationuuid": true,
+	"accountuuid":      true,
+	"workspaceuuid":    true,
+	"companyuuid":      true,
+	"customeruuid":     true,
 }
 
 // isFormatRune reports Unicode format/bidi/variation
@@ -124,38 +149,42 @@ func foldRune(r rune) rune {
 	if r >= 0xff01 && r <= 0xff5e {
 		return r - 0xfee0
 	}
+	// Uppercase homoglyphs fold too (wave5A): callers
+	// lower-case after folding, so a capital Cyrillic
+	// spelling would otherwise lower to a still-foreign
+	// letter and dodge the comparison.
 	switch r {
-	case 'а', 'α':
+	case 'а', 'α', 'А', 'Α':
 		return 'a'
-	case 'е', 'ε':
+	case 'е', 'ε', 'Е', 'Ε':
 		return 'e'
-	case 'о', 'ο':
+	case 'о', 'ο', 'О', 'Ο':
 		return 'o'
-	case 'р', 'ρ':
+	case 'р', 'ρ', 'Р', 'Ρ':
 		return 'p'
-	case 'с':
+	case 'с', 'С':
 		return 'c'
-	case 'х', 'χ':
+	case 'х', 'χ', 'Х', 'Χ':
 		return 'x'
-	case 'у':
+	case 'у', 'У':
 		return 'y'
-	case 'к', 'κ':
+	case 'к', 'κ', 'К', 'Κ':
 		return 'k'
-	case 'і', 'ι':
+	case 'і', 'ι', 'І', 'Ι':
 		return 'i'
-	case 'ѕ':
+	case 'ѕ', 'Ѕ':
 		return 's'
-	case 'ν':
+	case 'ν', 'Ν':
 		return 'v'
-	case 'ω':
+	case 'ω', 'Ω':
 		return 'w'
-	case 'τ':
+	case 'τ', 'Τ':
 		return 't'
-	case 'η', 'н':
+	case 'η', 'н', 'Η', 'Н':
 		return 'n'
-	case 'м':
+	case 'м', 'М':
 		return 'm'
-	case 'г':
+	case 'г', 'Г':
 		return 'r'
 	case 'ԁ':
 		return 'd'
@@ -163,6 +192,14 @@ func foldRune(r rune) rune {
 		return 'g'
 	case 'ʑ':
 		return 'z'
+	case 'В', 'Β':
+		return 'b'
+	case 'Т':
+		return 't'
+	case 'ј', 'Ј':
+		return 'j'
+	case 'һ', 'Һ':
+		return 'h'
 	}
 	return r
 }
@@ -279,19 +316,28 @@ func isIDShaped(segment string) bool {
 }
 
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := parseURLLoose(rawURL)
 	if err != nil {
-		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
-		if err != nil {
-			return "/"
-		}
+		return "/"
 	}
+	return templateOfParsed(parsed)
+}
+
+func templateOfParsed(parsed *url.URL) string {
 	segments := []string{}
-	for _, seg := range strings.FieldsFunc(parsed.Path, func(r rune) bool {
-		return r == '/' || r == '\\'
-	}) {
+	// Split the escaped path and decode each segment on
+	// its own: parsed.Path is already decoded, so an
+	// encoded %2F inside one segment forged a nested
+	// route (/documents/42%2Fexport templated as
+	// /documents/{id}/export) and merged with the real
+	// export route (2026-12-23 review, xloc precedent).
+	for _, rawSeg := range strings.Split(parsed.EscapedPath(), "/") {
+		seg := rawSeg
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
+		}
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
 		}
 		switch seg {
 		case "", ".":
@@ -312,7 +358,7 @@ func templateOf(rawURL string) string {
 			continue
 		}
 		switch {
-		case hasControlOrInvalid(seg):
+		case hasControlOrInvalid(seg) || strings.ContainsAny(seg, `/\`):
 			segments = append(segments, "{redacted}")
 		case isIDShaped(seg):
 			segments = append(segments, "{id}")
@@ -346,12 +392,39 @@ func normalizeLabel(label string) string {
 		}
 		return foldRune(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		// identities folds label case; a case spelling
-		// must not split one identity in two here either.
-		return strings.ToLower(fields[0])
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	// identities folds label case; a case spelling must
+	// not split one identity in two here either.
+	label = strings.ToLower(fields[0])
+	// A secret/email/token-shaped or oversized label
+	// never prints (wave5A, sibling precedent): it
+	// redacts with a hash suffix so distinct labels
+	// stay distinct in Identities/DistinctByID.
+	if strings.Contains(label, "@") || containsSecretShape(label) ||
+		models.IsTokenPathSegment(label) ||
+		len([]rune(label)) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+		"-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // parsePairs splits a query string or form body on both
@@ -428,10 +501,20 @@ func canonicalNumber(s string) string {
 	} else {
 		s = strings.TrimPrefix(s, "+")
 	}
-	mantissa, exp := s, 0
+	mantissa := s
+	exp := new(big.Int)
 	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		n, err := strconv.Atoi(s[i+1:])
-		if err != nil {
+		// The exponent is a big integer (wave5A): an
+		// int64-edge exponent (1e9223372036854775807)
+		// overflowed the plain-decimal length check
+		// and panicked in strings.Repeat. An exponent
+		// with more digits than the body cap allows
+		// sensibly keeps the raw literal.
+		if len(strings.TrimLeft(s[i+1:], "+-")) > 19 {
+			return raw
+		}
+		n, ok := new(big.Int).SetString(s[i+1:], 10)
+		if !ok {
 			return raw
 		}
 		mantissa, exp = s[:i], n
@@ -447,13 +530,13 @@ func canonicalNumber(s string) string {
 		return raw
 	}
 	// value = digits * 10^k
-	k := exp - len(fracPart)
+	k := new(big.Int).Sub(exp, big.NewInt(int64(len(fracPart))))
 	digits = strings.TrimLeft(digits, "0")
 	if digits == "" {
 		return "0" // every spelling of zero, -0 included
 	}
 	trimmed := strings.TrimRight(digits, "0")
-	k += len(digits) - len(trimmed)
+	k.Add(k, big.NewInt(int64(len(digits)-len(trimmed))))
 	// Plain decimal at ordinary magnitudes, so a JSON
 	// number still merges with its string spelling
 	// (42 == "42", as under big.Rat); scientific form
@@ -461,18 +544,20 @@ func canonicalNumber(s string) string {
 	// the giant keys wave4 guarded against. The choice
 	// is a function of (digits, k) alone and the forms
 	// cannot collide ('e' appears only in scientific).
-	switch {
-	case k >= 0 && len(trimmed)+k <= 128:
-		return sign + trimmed + strings.Repeat("0", k)
-	case k < 0 && -k <= 128:
-		if point := len(trimmed) + k; point > 0 {
-			return sign + trimmed[:point] + "." + trimmed[point:]
-		} else {
-			return sign + "0." + strings.Repeat("0", -point) + trimmed
+	if k.IsInt64() {
+		ki := k.Int64()
+		switch {
+		case ki >= 0 && ki <= 128 && int64(len(trimmed))+ki <= 128:
+			return sign + trimmed + strings.Repeat("0", int(ki))
+		case ki < 0 && ki >= -128:
+			point := int64(len(trimmed)) + ki
+			if point > 0 {
+				return sign + trimmed[:point] + "." + trimmed[point:]
+			}
+			return sign + "0." + strings.Repeat("0", int(-point)) + trimmed
 		}
-	default:
-		return sign + trimmed + "e" + strconv.Itoa(k)
 	}
+	return sign + trimmed + "e" + k.String()
 }
 
 // valueString renders a JSON scalar as a comparable string;
@@ -490,9 +575,90 @@ func valueString(value any) (string, bool) {
 	}
 }
 
+// dupObject is a JSON object preserving duplicate keys:
+// {"tenant_id":1,"tenant_id":2} is the JSON form of
+// parameter pollution — first-wins and last-wins parsers
+// disagree about the tenant — and the map-based jsonx
+// parse silently kept only the last value, so one
+// request carrying two tenants inventoried as one
+// (2026-12-23 review, xloc precedent).
+type dupObject struct {
+	keys   []string
+	values []any
+}
+
+// parseDupJSON decodes an already jsonx-validated body
+// preserving duplicate object keys and number literals.
+func parseDupJSON(body string) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader([]byte(body)))
+	dec.UseNumber()
+	var parse func(depth int) (any, error)
+	parse = func(depth int) (any, error) {
+		if depth > jsonx.MaxDepth {
+			return nil, fmt.Errorf("JSON nesting deeper than %d", jsonx.MaxDepth)
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return tok, nil
+		}
+		switch delim {
+		case '{':
+			obj := &dupObject{}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, _ := keyTok.(string)
+				value, err := parse(depth + 1)
+				if err != nil {
+					return nil, err
+				}
+				obj.keys = append(obj.keys, key)
+				obj.values = append(obj.values, value)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return obj, nil
+		case '[':
+			arr := []any{}
+			for dec.More() {
+				value, err := parse(depth + 1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, value)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("unexpected delimiter %v", delim)
+		}
+	}
+	v, err := parse(0)
+	if err != nil {
+		return nil, err
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("extra data after JSON value: %v", tok)
+		}
+		return nil, err
+	}
+	return v, nil
+}
+
 // bodyTenantFields returns tenant-shaped fields in a JSON
 // request body with their scalar values, by field name as
-// sent. Nested objects are walked; arrays too.
+// sent. Nested objects are walked; arrays too. Duplicate
+// object keys each contribute their value.
 func bodyTenantFields(body string) map[string][]string {
 	out := map[string][]string{}
 	// Same 1MiB cap as form bodies: an unbounded recorded
@@ -500,10 +666,14 @@ func bodyTenantFields(body string) map[string][]string {
 	if body == "" || len(body) > 1<<20 {
 		return out
 	}
-	parsed, err := jsonx.Parse([]byte(strings.TrimPrefix(body, "\ufeff")))
-	if err != nil {
+	trimmed := strings.TrimPrefix(body, "\ufeff")
+	if _, err := jsonx.Parse([]byte(trimmed)); err != nil {
 		// Not JSON: a form-encoded body carries the
 		// tenant from the client exactly the same way.
+		return formTenantFields(body)
+	}
+	parsed, err := parseDupJSON(trimmed)
+	if err != nil {
 		return formTenantFields(body)
 	}
 	var walk func(value any, depth int)
@@ -512,8 +682,8 @@ func bodyTenantFields(body string) map[string][]string {
 			return
 		}
 		switch v := value.(type) {
-		case *jsonx.Object:
-			for _, key := range v.Keys {
+		case *dupObject:
+			for i, key := range v.keys {
 				if field, ok := tenantFieldName(key); ok {
 					// Scalar or array-of-scalars value:
 					// each element is a client-supplied
@@ -533,9 +703,9 @@ func bodyTenantFields(body string) map[string][]string {
 							out[field] = append(out[field], s)
 						}
 					}
-					collect(v.Values[key], depth)
+					collect(v.values[i], depth)
 				}
-				walk(v.Values[key], depth-1)
+				walk(v.values[i], depth-1)
 			}
 		case []any:
 			for _, item := range v {
@@ -564,12 +734,131 @@ type Entry struct {
 	Verdict      string
 }
 
-// Detail explains the entry in one sentence.
+// Detail explains the entry in one sentence. Hand-built
+// fields are scrubbed first (wave5A): a template query,
+// a field carrying a value, or a forged location line
+// never prints.
 func (e Entry) Detail() string {
-	if e.Verdict == VerdictVaries {
-		return fmt.Sprintf("%s takes %s from the client (%s) and one identity sent %d distinct values — either a genuinely multi-tenant account or client-chosen tenant context the server accepts; a probe changing only that value must confirm", e.Template, e.Field, e.Location, e.MaxDistinct)
+	template := scrubTemplate(e.Template)
+	field := "{redacted}"
+	if _, isField := tenantFieldName(e.Field); isField {
+		// fallthrough to the shared checks below
+	} else if _, isHeader := tenantHeaderField(e.Field); !isHeader {
+		e.Field = ""
 	}
-	return fmt.Sprintf("%s takes %s from the client (%s); each identity sent a single value — tenant context should be derived from the session, not the request", e.Template, e.Field, e.Location)
+	if e.Field != "" &&
+		!strings.ContainsAny(e.Field, "=\r\n") &&
+		len([]rune(e.Field)) <= 64 {
+		field = stripFormat(e.Field)
+	}
+	location := e.Location
+	if location != LocationQuery && location != LocationBody && location != LocationHeader {
+		location = "{redacted}"
+	}
+	if e.MaxDistinct < 0 {
+		e.MaxDistinct = 0
+	}
+	if location == LocationHeader && e.MaxDistinct == 0 {
+		return fmt.Sprintf("%s takes %s from the client (%s); the header was present but its value is not recorded, so distinct values cannot be counted — tenant context should be derived from the session, not the request", template, field, location)
+	}
+	if e.Verdict == VerdictVaries {
+		return fmt.Sprintf("%s takes %s from the client (%s) and one identity sent %d distinct values — either a genuinely multi-tenant account or client-chosen tenant context the server accepts; a probe changing only that value must confirm", template, field, location, e.MaxDistinct)
+	}
+	return fmt.Sprintf("%s takes %s from the client (%s); each identity sent a single value — tenant context should be derived from the session, not the request", template, field, location)
+}
+
+// scrubTemplate applies template hygiene to a hand-built
+// template: query/fragment cut, format/control segments
+// redacted, ID/secret shapes folded, length bounded.
+func scrubTemplate(template string) string {
+	if i := strings.IndexAny(template, "?#"); i >= 0 {
+		template = template[:i]
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(template, "/") {
+		if seg == "" {
+			continue
+		}
+		seg = strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return foldRune(r)
+		}, seg)
+		switch {
+		case seg == "" || hasControlOrInvalid(seg) ||
+			len([]rune(seg)) > 128:
+			segments = append(segments, "{redacted}")
+		case isIDShaped(seg):
+			segments = append(segments, "{id}")
+		default:
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+		if len(segments) >= 32 {
+			break
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+// tenantHeaderField resolves a request-header name to
+// the tenant selector it carries: X-Tenant-Id,
+// Tenant-Id, X-Org-Id, X-Tenant and friends. The
+// returned spelling is canonical (lowercase, x- prefix
+// dropped) so spellings aggregate into one entry.
+func tenantHeaderField(name string) (string, bool) {
+	norm := normaliseField(name)
+	norm = strings.TrimPrefix(norm, "x")
+	switch norm {
+	case "tenant", "org", "organisation", "organization",
+		"account", "workspace", "company", "customer":
+		return norm + "-id", true
+	}
+	if tenantFields[norm] {
+		// tenantid -> tenant-id, tenantuuid -> tenant-uuid
+		for _, suffix := range []string{"uuid", "id"} {
+			if strings.HasSuffix(norm, suffix) {
+				return norm[:len(norm)-len(suffix)] + "-" + suffix, true
+			}
+		}
+		return norm, true
+	}
+	return "", false
+}
+
+var (
+	hex32Re   = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+	decimalRe = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
+)
+
+// canonicalTenantValue folds spellings of one tenant
+// value together: numeric spellings (042, +42, 42.0,
+// 4.2e1, fullwidth digits), braced/URN UUIDs and hex
+// case. Without it one identity sending the same tenant
+// in two spellings fabricated the varies verdict
+// (2026-12-23 review; JSON numbers already canonicalised
+// this way, string/query/form values did not). Generic
+// slug values stay byte- and case-sensitive.
+func canonicalTenantValue(value string) string {
+	folded := strings.Map(foldRune, value)
+	v := folded
+	if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") &&
+		uuidRe.MatchString(v[1:len(v)-1]) {
+		v = v[1 : len(v)-1]
+	}
+	if lower := strings.ToLower(v); strings.HasPrefix(lower, "urn:uuid:") {
+		v = v[len("urn:uuid:"):]
+	} else if strings.HasPrefix(lower, "uuid:") {
+		v = v[len("uuid:"):]
+	}
+	switch {
+	case uuidRe.MatchString(v) || objectIDRe.MatchString(v) ||
+		hex32Re.MatchString(v):
+		return strings.ToLower(v)
+	case decimalRe.MatchString(v):
+		return canonicalNumber(v)
+	}
+	return value
 }
 
 // Analyze inventories client-supplied tenant identifiers in
@@ -578,35 +867,32 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type entryAgg struct {
 		entry    Entry
+		origin   string
 		values   map[string]map[string]bool
 		identity map[string]bool
 	}
 	entries := map[string]*entryAgg{}
-	record := func(template, field, location, identity, value string, status int) {
+	record := func(origin, template, field, location, identity, value string, status int, valueKnown bool) {
 		// An empty or whitespace-only value is no tenant
 		// at all, and padding around a value does not
 		// mint a second tenant.
 		value = strings.TrimSpace(stripFormat(value))
-		if value == "" {
+		if valueKnown && value == "" {
 			return
 		}
-		// UUID/ObjectID hex is case-insensitive: an upper
-		// and a lower spelling are one tenant, not two
-		// (generic values stay case-sensitive).
-		if uuidRe.MatchString(value) || objectIDRe.MatchString(value) {
-			value = strings.ToLower(value)
-		}
+		value = canonicalTenantValue(value)
 		identity = normalizeLabel(identity)
 		// Aggregate by normalised field: alternating
 		// tenant_id/tenantId spellings is one field and
 		// must not dodge the varies verdict. The recorded
 		// spelling is the lexicographically smallest seen,
 		// so input order cannot change the entry.
-		key := template + "\x00" + normaliseField(field) + "\x00" + location
+		key := origin + "\x00" + template + "\x00" + normaliseField(field) + "\x00" + location
 		agg, ok := entries[key]
 		if !ok {
 			agg = &entryAgg{
 				entry:    Entry{Template: template, Field: field, Location: location, DistinctByID: map[string]int{}},
+				origin:   origin,
 				values:   map[string]map[string]bool{},
 				identity: map[string]bool{},
 			}
@@ -618,13 +904,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		if identity != "" {
 			agg.identity[identity] = true
-			// Unknown identities never aggregate: two
+			// Header presence only (valueKnown false):
+			// the value was never recorded, so no
+			// distinct count is claimed. Unknown
+			// identities never aggregate either: two
 			// unlabelled exchanges are not one identity
 			// sending two distinct values.
-			if agg.values[identity] == nil {
-				agg.values[identity] = map[string]bool{}
+			if valueKnown {
+				if agg.values[identity] == nil {
+					agg.values[identity] = map[string]bool{}
+				}
+				agg.values[identity][value] = true
 			}
-			agg.values[identity][value] = true
 		}
 		if status >= 200 && status < 300 {
 			agg.entry.Successes++
@@ -634,11 +925,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	for _, ex := range exchanges {
-		template := templateOf(ex.URL)
-		if parsed, err := url.Parse(ex.URL); err == nil {
+		// One loose parse per exchange feeds template,
+		// grouping host and query/matrix extraction.
+		parsed, parseErr := parseURLLoose(ex.URL)
+		template := "/"
+		origin := ""
+		if parseErr == nil {
+			template = templateOfParsed(parsed)
+			origin = hostOfParsed(parsed)
+		}
+		if parseErr == nil {
 			for _, pair := range parsePairs(parsed.RawQuery, true) {
 				if field, ok := tenantFieldName(pair[0]); ok {
-					record(template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
+					record(origin, template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status, true)
 				}
 			}
 			// Matrix parameters (;tenant_id=2 on a path
@@ -648,7 +947,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if i := strings.Index(seg, ";"); i >= 0 {
 					for _, pair := range parsePairs(seg[i+1:], false) {
 						if field, ok := tenantFieldName(pair[0]); ok {
-							record(template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status)
+							record(origin, template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status, true)
 						}
 					}
 				}
@@ -656,11 +955,33 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		for field, values := range bodyTenantFields(ex.RequestBody) {
 			for _, value := range values {
-				record(template, field, LocationBody, ex.IdentityLabel, value, ex.Status)
+				record(origin, template, field, LocationBody, ex.IdentityLabel, value, ex.Status, true)
 			}
 		}
+		// Header-carried tenant selectors, presence
+		// only: header capture never records the value
+		// (allowlist contract), and a foreign recording
+		// that smuggles one in must not mint a distinct
+		// count either. One hit per field per exchange,
+		// however many duplicate records name it.
+		seenHeader := map[string]bool{}
+		for _, h := range ex.RequestHeaders {
+			if !h.Present {
+				continue
+			}
+			field, ok := tenantHeaderField(h.Name)
+			if !ok || seenHeader[field] {
+				continue
+			}
+			seenHeader[field] = true
+			record(origin, template, field, LocationHeader, ex.IdentityLabel, "", ex.Status, false)
+		}
 	}
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, agg := range entries {
 		entry := agg.entry
 		entry.Identities = sortedKeys(agg.identity)
@@ -675,22 +996,137 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		} else {
 			entry.Verdict = VerdictClientSupplied
 		}
-		out = append(out, entry)
+		rows = append(rows, row{entry, agg.origin})
 	}
 	severity := map[string]int{VerdictVaries: 0, VerdictClientSupplied: 1}
-	sort.Slice(out, func(i, j int) bool {
-		if severity[out[i].Verdict] != severity[out[j].Verdict] {
-			return severity[out[i].Verdict] < severity[out[j].Verdict]
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if severity[a.Verdict] != severity[b.Verdict] {
+			return severity[a.Verdict] < severity[b.Verdict]
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		if out[i].Field != out[j].Field {
-			return out[i].Field < out[j].Field
+		if a.Field != b.Field {
+			return a.Field < b.Field
 		}
-		return out[i].Location < out[j].Location
+		if a.Location != b.Location {
+			return a.Location < b.Location
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
+}
+
+// wsStripReplacer strips tab/newline; hoisted so the
+// replacer trie is built once, not per URL.
+var wsStripReplacer = strings.NewReplacer("\t", "", "\r", "", "\n", "")
+
+// parseURLLoose parses a URL the way a browser resolves
+// it first (wave5A, sibling precedent): padding trimmed,
+// tab/newline stripped, backslashes are separators in
+// the head of a special-scheme or protocol-relative URL.
+func parseURLLoose(rawURL string) (*url.URL, error) {
+	rawURL = strings.Trim(rawURL, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	rawURL = wsStripReplacer.Replace(rawURL)
+	if i := strings.Index(rawURL, ":"); i > 0 && isSchemeSpelling(rawURL[:i]) ||
+		strings.HasPrefix(rawURL, "//") || strings.HasPrefix(rawURL, "\\\\") {
+		head, tail := rawURL, ""
+		if j := strings.IndexAny(rawURL, "?#"); j >= 0 {
+			head, tail = rawURL[:j], rawURL[j:]
+		}
+		rawURL = strings.ReplaceAll(head, "\\", "/") + tail
+	}
+	return url.Parse(rawURL)
+}
+
+func isSchemeSpelling(s string) bool {
+	for i, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return s != ""
+}
+
+// hostOf canonicalises the grouping host (never
+// rendered): lower-cased, trailing dot dropped, default
+// port folded, loopback spellings unified. An unknown
+// or relative host is "".
+func hostOfParsed(parsed *url.URL) string {
+	if parsed == nil || parsed.Hostname() == "" {
+		return ""
+	}
+	host := strings.TrimRight(strings.ToLower(strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldRune(r)
+	}, parsed.Hostname())), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	} else if host == "localhost" || isLoopbackAton(host) {
+		host = "localhost"
+	}
+	rawPort := parsed.Port()
+	if rawPort == "" {
+		return host
+	}
+	portNum, err := strconv.Atoi(rawPort)
+	if err != nil || portNum > 65535 {
+		return ""
+	}
+	if strings.EqualFold(parsed.Scheme, "https") && portNum == 443 ||
+		strings.EqualFold(parsed.Scheme, "http") && portNum == 80 {
+		return host
+	}
+	return host + ":" + strconv.Itoa(portNum)
+}
+
+func isLoopbackAton(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	values := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		v, ok := parseAtonPart(part)
+		if !ok {
+			return false
+		}
+		values = append(values, v)
+	}
+	if len(values) == 1 {
+		return values[0]>>24 == 127 && values[0] <= 0xffffffff
+	}
+	return values[0] == 127
+}
+
+func parseAtonPart(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	return v, err == nil
 }
 
 func sortedKeys(set map[string]bool) []string {

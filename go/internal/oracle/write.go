@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"html"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
@@ -229,7 +230,19 @@ func maskCaseVariantMarkers(s string) string {
 	if len(s) > maxDecodeBytes {
 		return s
 	}
-	lower := strings.ToLower(s)
+	// ASCII-only fold: the marker alphabet is ASCII, and
+	// strings.ToLower does not preserve byte length
+	// (U+023A expands 2->3 bytes, U+212A shrinks 3->1),
+	// so offsets found in a Unicode-lowercased copy do
+	// not index s — behind enough such runes they slice
+	// out of range and panic on a hostile body (wave8C).
+	folded := []byte(s)
+	for i, c := range folded {
+		if c >= 'A' && c <= 'Z' {
+			folded[i] = c + ('a' - 'A')
+		}
+	}
+	lower := string(folded)
 	if lower == s || !strings.Contains(lower, canary.MarkerPrefix) {
 		return s
 	}
@@ -340,7 +353,9 @@ func JudgeWrite(in WriteInput) Decision {
 	}
 
 	if !in.Pre.Exists || !in.Pre.MarkerPresent ||
-		in.Pre.Status < 200 || in.Pre.Status >= 300 {
+		in.Pre.Status < 200 || in.Pre.Status >= 300 ||
+		in.Pre.TransportErr != "" || in.Pre.BodyEmpty ||
+		in.Pre.ContentHash == "" {
 		// SnapshotFrom only marks a 2xx read as existing;
 		// a snapshot claiming existence on a non-2xx status
 		// is inconsistent and cannot be a baseline.
@@ -374,13 +389,20 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Reason = "write replay received no response: " + in.Write.TransportErr
 		return d
 	}
+	if presented := strings.TrimSpace(in.Write.AccessedAs); presented != "" &&
+		!strings.EqualFold(presented, accessed) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("write replay was presented as %q, not accessed-as %q; identity binding mismatch, no judgement", presented, accessed)
+		return d
+	}
 	// Owner-session / throttling / redirect post-states
 	// are systematic, not B's doing: an expired owner
 	// token (401), rate limit (408/429) or a bounce to
 	// the login page (3xx) repeats identically on the
 	// second clean run, so ConfirmTwice cannot rescue
 	// it. Never confirm on these.
-	if in.Post.Status == 401 || in.Post.Status == 408 || in.Post.Status == 429 ||
+	if in.Post.Status == 401 || in.Post.Status == 407 || in.Post.Status == 408 ||
+		in.Post.Status == 421 || in.Post.Status == 425 || in.Post.Status == 429 ||
 		(in.Post.Status >= 300 && in.Post.Status < 400) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("owner post-state status %d (session expiry, throttling or login redirect cannot be excluded); re-authenticate the owner and re-run", in.Post.Status)
@@ -417,6 +439,16 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Reason = fmt.Sprintf("owner post-state names object %q, not the canary object %q; wrong-object read cannot prove a change to the canary", in.Post.ObjectID, in.Pre.ObjectID)
 		return d
 	}
+	// Snapshot consistency: SnapshotFrom marks Exists
+	// only for a non-empty 2xx body. A snapshot claiming
+	// existence on a 404, absence on a readable 200, or
+	// existence with no content hash is not state proof.
+	if in.Post.Exists != (in.Post.Status >= 200 && in.Post.Status < 300 && !in.Post.BodyEmpty) ||
+		(in.Post.Exists && in.Post.ContentHash == "") {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("owner post-state snapshot is internally inconsistent (exists=%v status=%d bodyEmpty=%v hashPresent=%v); no judgement", in.Post.Exists, in.Post.Status, in.Post.BodyEmpty, in.Post.ContentHash != "")
+		return d
+	}
 	if in.Post.TransportErr != "" || in.Post.Status >= 500 {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("post-state unreadable (status %d, err %q); eventual consistency or outage cannot be excluded", in.Post.Status, in.Post.TransportErr)
@@ -426,13 +458,16 @@ func JudgeWrite(in WriteInput) Decision {
 	// Status 0 keeps its legacy meaning (Write omitted
 	// by older callers); any other sub-200 status is
 	// not an accepted write.
+	writeRefused := writeRefusalShape(in.Write.Exchange.ResponseBody) ||
+		writeAuthChallenge(in.Write.Exchange.ResponseHeaders)
 	if writeStatusEarly := in.Write.Exchange.Status; (writeStatusEarly >= 300 ||
+		writeStatusEarly == 206 ||
 		(writeStatusEarly != 0 && writeStatusEarly < 200) ||
-		writeRefusedBody(in.Write.Exchange.ResponseBody)) &&
+		writeRefused) &&
 		(in.Post.SoftDeleted || in.Post.ObjectNull || !in.Post.Exists ||
 			!in.Post.MarkerPresent || in.Post.ContentHash != in.Pre.ContentHash) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
-		d.Reason = fmt.Sprintf("canary state changed but %s's %s was not cleanly accepted (status %d, refusal-shaped body=%v); change is unattributed (redirect/auth/soft-error/background cannot be excluded)", accessed, method, writeStatusEarly, writeRefusedBody(in.Write.Exchange.ResponseBody))
+		d.Reason = fmt.Sprintf("canary state changed but %s's %s was not cleanly accepted (status %d, refusal-shaped body=%v); change is unattributed (redirect/auth/soft-error/background cannot be excluded)", accessed, method, writeStatusEarly, writeRefused)
 		return d
 	}
 	if in.Post.SoftDeleted && in.Post.Exists {
@@ -475,21 +510,26 @@ func JudgeWrite(in WriteInput) Decision {
 	// authorization decision (mirrors the stateverify.Run
 	// downgrade, now at the oracle so direct JudgeWrite
 	// callers get it too): an expired attacker session
-	// (401), throttling (408/429), a login redirect (3xx),
-	// a server error (5xx), or a sub-200 non-acceptance
-	// leaves the object unchanged without the endpoint
-	// ever judging B's right to write it, and each repeats
-	// identically on the second clean run — ConfirmTwice
-	// would otherwise upgrade two such runs to "confirmed
-	// enforced". A genuine authz refusal (403/404/409/
-	// 422...) stays NOT_CONFIRMED below: B was
-	// authenticated and refused. Status 0 keeps its legacy
-	// meaning (Write omitted by older callers).
-	if !changed && (writeStatus == 401 || writeStatus == 408 || writeStatus == 429 ||
-		(writeStatus >= 300 && writeStatus < 400) || writeStatus >= 500 ||
-		(writeStatus != 0 && writeStatus < 200)) {
+	// (401, or a soft-200 session/token-expiry body, a
+	// login page/redirect, or a WWW-Authenticate
+	// challenge), proxy auth (407), throttling
+	// (408/425/429), a misdirected request (421), a login
+	// redirect (3xx), a server error (5xx), a partial
+	// 206, or a sub-200 non-acceptance leaves the object
+	// unchanged without the endpoint ever judging B's
+	// right to write it, and each repeats identically on
+	// the second clean run — ConfirmTwice would otherwise
+	// upgrade two such runs to "confirmed enforced". A
+	// genuine authz refusal (403/404/409/422..., or a
+	// soft-200 forbidden/permission-denied body) stays
+	// NOT_CONFIRMED below: B was authenticated and
+	// refused. Status 0 keeps its legacy meaning (Write
+	// omitted by older callers).
+	if !changed && (systematicRefusalStatus(writeStatus) || writeStatus == 206 ||
+		systematicWriteRefusalBody(in.Write.Exchange.ResponseBody) ||
+		writeAuthChallenge(in.Write.Exchange.ResponseHeaders)) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
-		d.Reason = fmt.Sprintf("owner post-state unchanged, but %s's %s was answered %d (session expiry, throttling, login redirect or server error cannot be excluded); the endpoint never judged authorization, so this is not proof of enforcement — re-authenticate/retry and re-run", accessed, method, writeStatus)
+		d.Reason = fmt.Sprintf("owner post-state unchanged, but %s's %s was answered %d with a systematic refusal shape (session expiry, throttling, login redirect/challenge or server error cannot be excluded); the endpoint never judged authorization, so this is not proof of enforcement — re-authenticate/retry and re-run", accessed, method, writeStatus)
 		return d
 	}
 	switch {
@@ -553,7 +593,8 @@ func shortHash(h string) string {
 // WriteFinding projects a reportable write decision into
 // the core Finding model with a class-specific title.
 func (d Decision) WriteFinding(endpoint string) (models.Finding, bool) {
-	if !reportableFinding(d, ClassObjectWrite, ClassObjectDelete, ClassStateTransition) {
+	if strings.TrimSpace(endpoint) == "" ||
+		!reportableFinding(d, ClassObjectWrite, ClassObjectDelete, ClassStateTransition) {
 		return models.Finding{}, false
 	}
 	verb := "modified"
@@ -779,31 +820,58 @@ func ambiguousNull(body string) bool {
 	return false
 }
 
-// softErrorEnvelope detects a 2xx error envelope with
-// no object id: {"error":...}, {"success":false},
-// {"ok":false}. An object representation carrying an
-// id (and e.g. "error":null) is not a soft error.
+// softErrorEnvelope detects a 2xx error envelope:
+// {"error":...}, {"success":false}, {"ok":false}, in
+// string/boolean spellings. An object representation
+// carrying "error":null is not a soft error.
 func softErrorEnvelope(body string) bool {
 	var v map[string]any
 	if err := json.Unmarshal([]byte(body), &v); err != nil {
 		return false
 	}
-	if _, ok := v["id"]; ok {
-		return false
-	}
-	if _, ok := v["_id"]; ok {
-		return false
-	}
+	// An echoed object id does not turn an error envelope
+	// into an object representation: {"id":...,"error":
+	// "session expired"} is a refusal shape, and marker
+	// absence inside it proves no alteration. (A normal
+	// representation carries "error":null or no error.)
 	for _, k := range []string{"success", "ok"} {
-		if b, ok := v[k].(bool); ok && !b {
+		if falseyValue(v[k]) {
 			return true
 		}
 	}
-	switch e := v["error"].(type) {
+	return nonEmptyErrorValue(v["error"])
+}
+
+// falseyValue matches the false spellings APIs emit for
+// success/ok flags: false, 0, "false", "no", "0", and
+// the outcome spellings "error"/"failed"/"failure".
+func falseyValue(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return !t
+	case float64:
+		return t == 0
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "false", "no", "0", "error", "failed", "failure":
+			return true
+		}
+	}
+	return false
+}
+
+// nonEmptyErrorValue matches error/errors payloads in
+// their string, object, array and boolean spellings.
+func nonEmptyErrorValue(v any) bool {
+	switch e := v.(type) {
 	case string:
 		return strings.TrimSpace(e) != ""
 	case map[string]any:
 		return len(e) > 0
+	case []any:
+		return len(e) > 0
+	case bool:
+		return e
 	}
 	return false
 }
@@ -985,29 +1053,72 @@ func writeRefusedBody(body string) bool {
 }
 
 func writeRefusedMap(v map[string]any, depth int) bool {
-	if errs, ok := v["errors"].([]any); ok && len(errs) > 0 {
+	if nonEmptyErrorValue(v["errors"]) || nonEmptyErrorValue(v["error"]) {
 		return true
 	}
 	for _, k := range []string{"success", "ok"} {
-		if b, ok := v[k].(bool); ok && !b {
+		if falseyValue(v[k]) {
 			return true
 		}
 	}
-	switch e := v["error"].(type) {
-	case string:
-		if strings.TrimSpace(e) != "" {
+	// Explicit refusal flags and error-code fields:
+	// {"rejected":true}, {"allowed":false},
+	// {"error_code":"FORBIDDEN"} and kin are refusals
+	// even with no error/message field beside them.
+	// (Downgrading a change beside one to unattributed
+	// is the safe direction; a normal representation
+	// carries none of these, or their success spellings.)
+	if truthyValue(v["rejected"]) {
+		return true
+	}
+	for _, k := range []string{"allowed", "authorized", "permitted"} {
+		if _, present := v[k]; present && falseyValue(v[k]) {
 			return true
 		}
-	case map[string]any:
-		if len(e) > 0 {
+	}
+	for _, k := range []string{"error_code", "errorCode", "error_type", "errorType"} {
+		if nonEmptyErrorCode(v[k]) {
 			return true
+		}
+	}
+	if str, ok := v["code"].(string); ok {
+		switch normalizeCode(str) {
+		case "FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED",
+			"PERMISSION_DENIED", "ACCESS_DENIED", "NOT_FOUND",
+			"VALIDATION_ERROR", "RATE_LIMITED",
+			"TOO_MANY_REQUESTS", "SESSION_EXPIRED", "TOKEN_EXPIRED":
+			return true
+		}
+	}
+	for _, k := range []string{"result", "outcome"} {
+		if str, ok := v[k].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(str)) {
+			case "error", "failed", "failure", "denied",
+				"forbidden", "refused":
+				return true
+			}
+		}
+	}
+	// Numeric status/code at or above 400 inside a 200
+	// envelope is a refusal wearing a success status.
+	for _, k := range []string{"status", "code", "status_code", "statusCode"} {
+		if f, ok := v[k].(float64); ok && f >= 400 && f <= 599 {
+			return true
+		}
+		if str, ok := v[k].(string); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(str)); err == nil &&
+				n >= 400 && n <= 599 {
+				return true
+			}
 		}
 	}
 	for _, k := range []string{"status", "state"} {
 		if str, ok := v[k].(string); ok {
 			switch strings.ToLower(strings.TrimSpace(str)) {
 			case "error", "failed", "failure", "forbidden",
-				"unauthorized", "unauthenticated", "denied":
+				"unauthorized", "unauthenticated", "denied",
+				"refused", "not_allowed", "not allowed",
+				"permission_denied", "access_denied":
 				return true
 			}
 		}
@@ -1021,6 +1132,266 @@ func writeRefusedMap(v map[string]any, depth int) bool {
 		}
 	}
 	return false
+}
+
+// truthyValue matches the true spellings of a refusal
+// flag: true, 1, "true", "yes", "1".
+func truthyValue(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case float64:
+		return t == 1
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "true", "yes", "1":
+			return true
+		}
+	}
+	return false
+}
+
+// nonEmptyErrorCode: an error_code/error_type field
+// carrying anything but its success spellings
+// (null, "", 0, "0", "ok", "success", "none").
+func nonEmptyErrorCode(v any) bool {
+	switch t := v.(type) {
+	case string:
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "", "0", "ok", "success", "none", "null":
+			return false
+		}
+		return true
+	case float64:
+		return t != 0
+	}
+	return nonEmptyErrorValue(v)
+}
+
+func normalizeCode(s string) string {
+	return strings.NewReplacer("-", "_", " ", "_").
+		Replace(strings.ToUpper(strings.TrimSpace(s)))
+}
+
+// systematicRefusalStatus: statuses that by definition
+// never judge authorization — auth/session (401, 407
+// proxy-auth), timing/throttling (408, 425 too-early,
+// 429), misdirected routing (421), login redirect
+// (3xx), server error (5xx+), and sub-200
+// non-acceptance. Status 0 keeps its legacy meaning
+// (Write omitted by older callers) and is excluded.
+func systematicRefusalStatus(status int) bool {
+	switch status {
+	case 401, 407, 408, 421, 425, 429:
+		return true
+	}
+	return (status >= 300 && status < 400) || status >= 500 ||
+		(status != 0 && status < 200)
+}
+
+// writeAuthChallenge: a WWW-Authenticate response
+// header is an authentication challenge whatever the
+// status line claims (a soft-200 challenge repeats
+// identically on the second clean run).
+func writeAuthChallenge(headers []models.HeaderRecord) bool {
+	for _, h := range headers {
+		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), "www-authenticate") &&
+			strings.TrimSpace(h.Value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// loginPageBody: an HTML login form (password field,
+// or a form posting to a login/sign-in path) returned
+// for a write is a session bounce, not an executed
+// write and not an authorization decision.
+func loginPageBody(body string) bool {
+	if len(body) > maxDecodeBytes {
+		return false
+	}
+	low := strings.ToLower(body)
+	if !strings.Contains(low, "<form") {
+		return false
+	}
+	if strings.Contains(low, `type="password"`) ||
+		strings.Contains(low, `type='password'`) ||
+		strings.Contains(low, "type=password") ||
+		strings.Contains(low, `name="password"`) ||
+		strings.Contains(low, `name='password'`) {
+		return true
+	}
+	return strings.Contains(low, `action="/login`) ||
+		strings.Contains(low, `action='/login`) ||
+		strings.Contains(low, `action="/signin`) ||
+		strings.Contains(low, `action="/sign-in`) ||
+		strings.Contains(low, `action="/auth/login`)
+}
+
+// loginRedirectBody: a JSON envelope redirecting the
+// write to a login/sign-in path ({"redirect":"/login"},
+// {"redirect_url":".../signin"}) is the soft-200 form
+// of a login bounce. A redirect to the object itself
+// is a normal write result and does not match.
+func loginRedirectBody(body string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	return loginRedirectMap(v, 0)
+}
+
+func loginRedirectMap(v map[string]any, depth int) bool {
+	for _, k := range []string{"redirect", "redirect_url", "redirectUrl",
+		"redirect_uri", "location", "next"} {
+		str, ok := v[k].(string)
+		if !ok {
+			continue
+		}
+		low := strings.ToLower(strings.TrimSpace(str))
+		// Path only: a ?next=/login query on an object
+		// URL is not itself a login bounce.
+		if i := strings.IndexAny(low, "?#"); i >= 0 {
+			low = low[:i]
+		}
+		for _, p := range []string{"/login", "/signin", "/sign-in", "/auth/login"} {
+			if strings.HasSuffix(low, p) || strings.Contains(low, p+"/") {
+				return true
+			}
+		}
+	}
+	if depth >= 3 {
+		return false
+	}
+	for _, w := range []string{"data", "result", "object", "item", "record"} {
+		if inner, ok := v[w].(map[string]any); ok && loginRedirectMap(inner, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// systematicWriteRefusalBody: a soft-200 refusal body
+// whose cause is systematic — session/token expiry,
+// unauthenticated, throttling, or a server-side
+// failure — rather than a genuine authorization
+// decision (forbidden / permission denied / not
+// found / validation). Only refusal-shaped bodies are
+// scanned, so an object representation merely
+// mentioning these words is never reclassified; a
+// login page / login redirect counts on its own.
+func systematicWriteRefusalBody(body string) bool {
+	if loginPageBody(body) || loginRedirectBody(body) {
+		return true
+	}
+	if !writeRefusedBody(body) || len(body) > maxDecodeBytes {
+		return false
+	}
+	if envelopeSystematicCode(body) {
+		return true
+	}
+	norm := strings.NewReplacer("_", " ", "-", " ").
+		Replace(strings.ToLower(body))
+	for _, phrase := range []string{
+		"unauthenticated", "unauthorized",
+		"authentication required", "auth required",
+		"not authenticated", "login required",
+		"log in required", "sign in required",
+		"please log in", "please login", "please sign in",
+		"session expired", "session expiry",
+		"token expired", "expired token",
+		"invalid token", "token invalid",
+		"proxy authentication",
+		"rate limit", "too many requests", "throttl",
+		"slow down", "too early", "misdirected",
+		"service unavailable", "temporarily unavailable",
+		"bad gateway", "gateway timeout",
+		"internal server error", "server error",
+		"maintenance",
+	} {
+		if strings.Contains(norm, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// envelopeSystematicCode: a status/code/error_code
+// field inside a refusal envelope carrying a
+// systematic status ({"status":401} at HTTP 200) or
+// code (UNAUTHENTICATED, RATE_LIMITED, ...) — the
+// envelope's own status is the refusal's cause, even
+// when its message is terse.
+func envelopeSystematicCode(body string) bool {
+	var v map[string]any
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return false
+	}
+	return envelopeSystematicCodeMap(v, 0)
+}
+
+func envelopeStatusSystematic(n int) bool {
+	return n == 206 || (n >= 300 && systematicRefusalStatus(n))
+}
+
+func envelopeSystematicCodeMap(v map[string]any, depth int) bool {
+	for _, k := range []string{"status", "code", "status_code", "statusCode",
+		"error_code", "errorCode"} {
+		switch t := v[k].(type) {
+		case float64:
+			// Envelope codes below 300 are application
+			// error codes, not HTTP statuses.
+			if float64(int(t)) == t && envelopeStatusSystematic(int(t)) {
+				return true
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+				if envelopeStatusSystematic(n) {
+					return true
+				}
+				continue
+			}
+			switch normalizeCode(t) {
+			case "UNAUTHENTICATED", "UNAUTHORIZED", "RATE_LIMITED",
+				"TOO_MANY_REQUESTS", "SESSION_EXPIRED",
+				"TOKEN_EXPIRED", "SERVICE_UNAVAILABLE":
+				return true
+			}
+		}
+	}
+	if depth >= 5 {
+		return false
+	}
+	for key, val := range v {
+		switch inner := val.(type) {
+		case map[string]any:
+			if envelopeSystematicCodeMap(inner, depth+1) {
+				return true
+			}
+		case []any:
+			// GraphQL errors[]: extensions.code lives
+			// one level down each element.
+			if key == "errors" {
+				for _, e := range inner {
+					if em, ok := e.(map[string]any); ok &&
+						envelopeSystematicCodeMap(em, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// writeRefusalShape: any refusal-shaped write body —
+// a refusal envelope, a login page, or a login
+// redirect. Beside a changed state every one of these
+// leaves the change unattributed.
+func writeRefusalShape(body string) bool {
+	return writeRefusedBody(body) || loginPageBody(body) ||
+		loginRedirectBody(body)
 }
 
 // isVolatileKey matches volatile keys case/underscore-
@@ -1037,7 +1408,15 @@ func isVolatileKey(k string) bool {
 		"generatedat", "expiresat", "servertime", "timestamp",
 		"deletedat", "viewcount", "readcount", "hitcount",
 		"lastaccessedat", "accessedat", "lastseenat",
-		"lastactiveat", "etag", "version", "rev":
+		"lastactiveat", "etag", "version", "rev",
+		// Timing/meta fields that move on every read:
+		// response_time_ms, processing_time, elapsed_ms,
+		// current_time, fetched_at and kin can never prove
+		// B changed the object.
+		"responsetime", "responsetimems", "processingtime",
+		"processingtimems", "elapsed", "elapsedms", "tookms",
+		"requesttime", "currenttime", "fetchedat", "syncedat",
+		"checkedat", "polledat", "heartbeatat", "lastpingat":
 		return true
 	}
 	return false

@@ -3103,7 +3103,9 @@ The verdict-benchmark corpus grew 27 -> 30 cases
 defended own-list): oracle TP8/FP0/FN2/TN10 +
 10 indeterminate, F1 0.889; similarity baseline
 TP6/FP11/FN4/TN9, F1 0.444 (offline corpus, not
-Autorize, not field numbers). The labplan crAPI
+Autorize, not field numbers; oracle row superseded
+2026-12-22 — TP9/FN1, F1 0.947, see the wave 19D
+note at the end of this file). The labplan crAPI
 community recipe now points at the live-verified
 /community/api/v2/community/posts path and carries the
 shared-by-design warning.
@@ -3268,3 +3270,59 @@ carrier and DVGA false-CONFIRMED holes. Gaps:
 third-party GraphQL, real Autorize, first client.
 Local only, 0 contributions, push pending his word
 (merged with 20 Dec evening, 9 pieces).
+
+Evening waves 2026-12-22 (wave 19D, docs only):
+verdict-benchmark scorecard updated to the current
+pinned run. Corpus unchanged (30 cases, 10 vulnerable
+/ 20 not reportable, `internal/verdictbench/corpus.go`)
+and the Autorize-equivalent similarity baseline
+(reimplementation — not Autorize, not Burp) unchanged
+at TP6/FP11/FN4/TN9 + 2 indeterminate, precision
+0.353, recall 0.600, F1 0.444. The deterministic
+oracle moved from TP8/FP0/FN2/TN10 + 10 indeterminate
+(recall 0.800, F1 0.889 — the 2026-12-17 figures
+above) to TP9/FP0/FN1/TN10 + 10 indeterminate,
+precision 1.000, recall 0.900, F1 0.947, flags/TP
+1.000. The cause is one case, `vuln-encoded-marker`:
+since wave 14C the oracle also finds canary markers
+and private values served whole-value/token-encoded —
+base64 (std/url, padded or not) and hex — decoding
+candidate tokens under bounded token-length and
+total-decoded-byte caps (`encodedTokenMarkers` /
+`encodedSpellings` in `internal/oracle`), so a field
+served encoded still counts as served. Reflection,
+public and accessed-as baseline controls match the
+same spellings, so an encoded echo or an encoded
+shared baseline downgrades rather than confirms, and
+confirmation still needs the usual controls and second
+clean run. The remaining FN is the vulnerable case
+with no usable proof token planted/extracted, and 10
+negative shapes (reflected, field-stripped, cache,
+public-access, shared-baseline/feed, empty, redirect,
+500) stay indeterminate instead of findings or clean
+negatives. Pinned by `TestCorpusMetrics`; the same
+numbers stand in `docs/benchmarks.md`,
+`docs/tutorial.md` and README (wave 16D
+re-verification). Offline adversarial corpus only —
+real Autorize still not run (no Burp), not live-lab
+numbers, not field precision. Local only, not pushed.
+
+Evening waves 2026-12-22 (wave 21D, docs only):
+final counts recount snapshot at 17:17 UTC —
+7,985 Go test functions, 184 fuzz targets, 99
+benchmarks, CLI 196 (197 catalogue usage lines
+incl. `<target-url>`), 214 internal packages (215
+with `cmd`), 158 Python test functions, 1,988 Go
+files (1,601 test files), 25 docs pages, 179/179
+example JSON parse, 151 sample-export fixtures,
+153 signals `Analyze` calls. Supersedes the
+wave-13D 16:36 UTC snapshot (7,838 / 183 / 98);
+package, CLI, Python and example counts unchanged
+across the evening. Grep-verifiable commands are
+recorded in the CHANGELOG wave-21D entry; README
+badge/Tests bullet, `docs/benchmarks.md` and
+`docs/architecture.md` brought to these numbers.
+No Go toolchain in the docs lane, so no evening
+suite-passing claim — parent verifies (and
+recounts if a later lane lands) before push.
+Local only, not pushed.

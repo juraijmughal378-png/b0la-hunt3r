@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -104,7 +103,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	}
 	ids, err := identities.LoadIdentities(identitiesPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, identitiesPath))
 		return 2
 	}
 	var as *models.Identity
@@ -114,7 +113,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if as == nil {
-		fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", asLabel, identitiesPath)
+		fmt.Fprintf(stderr, "ERROR: identity %q not in the identities file\n", asLabel)
 		return 2
 	}
 	recorded := loadExports(exports, stderr)
@@ -203,13 +202,14 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 		// (live crAPI fix 2026-12-16): without these only
 		// canary markers could ever confirm.
 		privateValues := oracle.ExtractPrivateValues(ex.ResponseBody, ex.URL, ex.RequestBody)
-		judge := func(res replay.Result, negBody, unauthBody string) oracle.Decision {
+		judge := func(res replay.Result, negBody, unauthBody string, negFailed, unauthFailed bool) oracle.Decision {
 			return oracle.Judge(oracle.Input{
 				OwnerLabel: ownerLabel, AccessedAs: asLabel,
 				Replay: res, Registry: registry,
 				PrivateValues:       privateValues,
 				BaselineBodies:      baselineBodies,
 				NegativeControlBody: negBody, UnauthenticatedBody: unauthBody,
+				NegativeControlFailed: negFailed, UnauthenticatedFailed: unauthFailed,
 				OwnerStatus: ex.Status,
 			})
 		}
@@ -225,19 +225,40 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  SKIP %s %s — %v\n", ex.Method, models.RedactURL(ex.URL), err)
 			continue
 		}
-		decision := oracle.ConfirmTwice(judge(first, "", ""), judge(second, "", ""))
+		decision := confirmTwiceBound(judge(first, "", "", false, false), judge(second, "", "", false, false), first.Exchange.URL, second.Exchange.URL)
 		var negControl, unauth *replay.Result
 		if decision.Reportable {
 			// Gemini review controls: rule out reflected
 			// input and public access before reporting.
-			markers := canary.FindMarkers(first.Exchange.ResponseBody)
-			if len(markers) == 0 && len(privateValues) > 0 {
+			// Wave 14C fail-closed: a control leg that
+			// errors, gets no/5xx response, is refused
+			// before it can echo, or has no probe value
+			// downgrades to INCONCLUSIVE/control_failed —
+			// its empty body is not a clean control.
+			probe := ""
+			if markers := canary.FindMarkers(first.Exchange.ResponseBody); len(markers) > 0 {
+				probe = markers[0]
+			} else if decision.Rule == oracle.RuleCanaryMarker {
+				// Encoded-spelling leak (base64/hex/entity):
+				// FindMarkers sees only the raw spelling, so
+				// find the deciding registered marker by the
+				// oracle's own spelling matching.
+				for _, c := range registry.All() {
+					if strings.EqualFold(c.OwnerLabel, ownerLabel) &&
+						oracle.ContainsValue(first.Exchange.ResponseBody, c.Marker) {
+						probe = c.Marker
+						break
+					}
+				}
+			}
+			if probe == "" && len(privateValues) > 0 {
 				// Same controls for private-value proof:
 				// probe reflection with the deciding value
 				// itself, not an arbitrary extracted one.
-				markers = []string{decidingProbe(decision, first.Exchange.ResponseBody, privateValues)}
+				probe = decidingProbe(decision, first.Exchange.ResponseBody, privateValues)
 			}
-			if len(markers) > 0 {
+			negBody, negFailed := "", true
+			if probe != "" {
 				// Negative control: marker in a junk
 				// parameter to a control path that holds
 				// no object. If it echoes back, the
@@ -245,53 +266,67 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 				// control would false-downgrade: a truly
 				// vulnerable endpoint returns the marker
 				// from the object, not from reflection.)
-				junk := ex
-				if u, err := url.Parse(ex.URL); err == nil {
-					junk.URL = u.Scheme + "://" + u.Host +
-						"/b0la-negative-control?test=" + url.QueryEscape(markers[0])
-				}
-				if res, err := engine.Replay(context.Background(), junk, *as); err == nil {
-					negControl = &res
-				}
-				anon := models.Identity{Label: "unauthenticated"}
-				if res, err := engine.Replay(context.Background(), ex, anon); err == nil {
-					unauth = &res
-				}
-				negBody, unauthBody := "", ""
-				if negControl != nil {
-					negBody = negControl.Exchange.ResponseBody
-				}
-				if unauth != nil {
-					unauthBody = unauth.Exchange.ResponseBody
-				}
-				decision = oracle.ConfirmTwice(
-					judge(first, negBody, unauthBody), judge(second, negBody, unauthBody))
-				if decision.Reportable {
-					// Cache-leak control (Kimi review): a
-					// shared cache serving A's representation
-					// to B is a different bug from a missing
-					// ownership check. Fresh conditions must
-					// still confirm, else downgrade.
-					if fresh, err := engine.ReplayFresh(context.Background(), ex, *as); err == nil {
-						decision = oracle.ClassifyCache(decision, judge(fresh, negBody, unauthBody))
+				if controlURL, err := parseControlURL(ex.URL, probe); err == nil {
+					junk := ex
+					junk.URL = controlURL
+					res, err := engine.Replay(context.Background(), junk, *as)
+					if err == nil {
+						negControl = &res
 					}
+					negBody, negFailed = controlLegOutcome(negControl, err, true)
+				}
+			}
+			anon := models.Identity{Label: "unauthenticated"}
+			unauthRes, unauthErr := engine.Replay(context.Background(), ex, anon)
+			if unauthErr == nil {
+				unauth = &unauthRes
+			}
+			unauthBody, unauthFailed := controlLegOutcome(unauth, unauthErr, false)
+			decision = confirmTwiceBound(
+				judge(first, negBody, unauthBody, negFailed, unauthFailed),
+				judge(second, negBody, unauthBody, negFailed, unauthFailed),
+				first.Exchange.URL, second.Exchange.URL)
+			if decision.Reportable {
+				// Cache-leak control (Kimi review): a
+				// shared cache serving A's representation
+				// to B is a different bug from a missing
+				// ownership check. Fresh conditions must
+				// still confirm, else downgrade — including
+				// when the fresh leg itself cannot run
+				// (wave 14C: unrun is not clean).
+				fresh, err := engine.ReplayFresh(context.Background(), ex, *as)
+				if err != nil {
+					decision = oracle.ClassifyCache(decision, oracle.Decision{
+						Verdict: oracle.Inconclusive, Rule: oracle.RuleTransportError,
+						OwnerLabel: ownerLabel, AccessedAs: asLabel,
+						Reason: "cache-busted fresh leg could not run",
+					})
+				} else {
+					decision = oracle.ClassifyCache(decision,
+						judge(fresh, negBody, unauthBody, negFailed, unauthFailed))
 				}
 			}
 		}
 		fmt.Fprintf(stdout, "  %s %s %s — %s\n", decision.Verdict, ex.Method, models.RedactURL(ex.URL), decision.Reason)
-		class := string(decision.Class)
-		if decision.Verdict == oracle.NotConfirmed {
-			class = "" // no finding class beside NOT_CONFIRMED
-		}
+		// Wave 19A class honesty (the wave8A gap left in
+		// replay): only CONFIRMED earns a finding class in
+		// the exported row. Clearing only beside
+		// NOT_CONFIRMED leaked the oracle's would-be class
+		// (object_read, or cache_leak after the cache
+		// downgrade) beside INCONCLUSIVE. Reportable is
+		// likewise gated on CONFIRMED so the row, the
+		// summary count and the evidence pack can never
+		// claim a finding the verdict did not prove.
+		reportable := decision.Reportable && decision.Verdict == oracle.Confirmed
 		rows = append(rows, matrixRow{
 			Name: ex.Method + " " + models.RedactURL(ex.URL), Method: ex.Method,
-			Verdict: string(decision.Verdict), Class: class,
-			Reportable: decision.Reportable,
-			Candidate:  decision.Verdict == oracle.Confirmed && !decision.Reportable,
+			Verdict: string(decision.Verdict), Class: honestClass(decision.Verdict, decision.Class),
+			Reportable: reportable,
+			Candidate:  decision.Verdict == oracle.Confirmed && !reportable,
 			Detail:     decision.Reason,
 		})
 		switch {
-		case decision.Reportable:
+		case reportable:
 			confirmed++
 			if outDir != "" {
 				baselineCount := len(baselineBodies)
@@ -312,10 +347,10 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 				// pack survived).
 				packDir := filepath.Join(outDir, evidencePackDirName(confirmed, ex))
 				if err := writeEvidencePack(packDir, pack); err != nil {
-					fmt.Fprintf(stderr, "ERROR: %v\n", err)
+					fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, packDir, outDir))
 					return 1
 				}
-				fmt.Fprintf(stdout, "    evidence pack written to %s\n", packDir)
+				fmt.Fprintln(stdout, "    evidence pack written")
 			}
 		case decision.Verdict == oracle.Inconclusive:
 			inconclusive++
@@ -331,11 +366,11 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		if err := os.WriteFile(jsonOut, append(raw, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write json-out: %v\n", err)
+		if err := writeFileAtomicPerm(jsonOut, append(raw, '\n'), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write json-out: %s\n", errNoEcho(err, jsonOut))
 			return 1
 		}
-		fmt.Fprintf(stdout, "  replay JSON written to %s\n", jsonOut)
+		fmt.Fprintln(stdout, "  replay JSON written")
 	}
 	if confirmed > 0 {
 		return 1 // findings present: non-zero for CI gating
@@ -343,53 +378,14 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// writeEvidencePack is the cmd-side name for the one
+// pack writer (replay, write and action commands):
+// evidence.WritePack anchors the pack directory by
+// descriptor so a planted or swapped symlink at the
+// pack path cannot redirect artefacts or the manifest
+// seal outside the chosen tree (wave 20C, 2026-12-22).
 func writeEvidencePack(dir string, pack evidence.Pack) error {
-	// Never silently overwrite an earlier run's pack
-	// (counter resets per run) and never follow a
-	// pre-existing symlink at the pack path.
-	if info, err := os.Lstat(dir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("evidence pack dir %s is a symlink; refusing", dir)
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		if len(entries) > 0 {
-			return fmt.Errorf("evidence pack dir %s already exists and is not empty; refusing to overwrite", dir)
-		}
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	files := map[string][]byte{
-		"evidence-pack.json": pack.ContractJSON,
-		"report.md":          []byte(pack.Markdown),
-		"replay.sh":          []byte(pack.ReplayScript),
-	}
-	if pack.HTML != "" {
-		files["report.html"] = []byte(pack.HTML)
-	}
-	if sarifRaw, err := pack.SARIF(); err == nil {
-		files["report.sarif"] = sarifRaw
-	}
-	for name, data := range files {
-		mode := os.FileMode(0o644)
-		if name == "replay.sh" {
-			mode = 0o755
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, mode); err != nil {
-			return err
-		}
-	}
-	// Integrity manifest last (2026-12-22): binds every
-	// pack file by SHA-256 + chain hash so post-hoc edits
-	// to report/replay artefacts are detectable with
-	// verify-pack. Unsigned: integrity, not authenticity.
-	if _, err := evidence.WriteManifest(dir); err != nil {
-		return err
-	}
-	return nil
+	return evidence.WritePack(dir, pack)
 }
 
 // decidingProbe returns the private value that decided
@@ -401,12 +397,12 @@ func writeEvidencePack(dir string, pack evidence.Pack) error {
 // the proof that actually confirmed.
 func decidingProbe(decision oracle.Decision, body string, values []oracle.PrivateValue) string {
 	for _, pv := range values {
-		if pv.Field == decision.Field && strings.Contains(body, pv.Value) {
+		if pv.Field == decision.Field && oracle.ContainsValue(body, pv.Value) {
 			return pv.Value
 		}
 	}
 	for _, pv := range values {
-		if strings.Contains(body, pv.Value) {
+		if oracle.ContainsValue(body, pv.Value) {
 			return pv.Value
 		}
 	}
@@ -488,4 +484,29 @@ func evidencePackDirName(n int, ex models.Exchange) string {
 		slug = "finding"
 	}
 	return fmt.Sprintf("finding-%d-%s", n, slug)
+}
+
+// controlLegOutcome judges whether a reflection/public
+// control leg actually ran cleanly enough to rule
+// anything out (wave 14C fail-closed controls, parity
+// with internal/bfla): an errored leg, a transport
+// error, no/invalid status or a 5xx is a failed control,
+// and a reflection leg refused with 401/403 never tested
+// echo. A 404/3xx/2xx body without the proof is clean;
+// an unauthenticated 401/403 is clean (not public). The
+// body is returned either way so a proof visible even in
+// a failed leg still downgrades by its specific rule.
+func controlLegOutcome(res *replay.Result, err error, reflection bool) (body string, failed bool) {
+	if err != nil || res == nil {
+		return "", true
+	}
+	body = res.Exchange.ResponseBody
+	status := res.Exchange.Status
+	switch {
+	case res.TransportErr != "", status < 100, status > 599, status >= 500:
+		return body, true
+	case reflection && (status == 401 || status == 403):
+		return body, true
+	}
+	return body, false
 }

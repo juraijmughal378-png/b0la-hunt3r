@@ -549,7 +549,14 @@ func specOperations(itemMap map[string]any) []struct {
 		details map[string]any
 	}
 	for _, key := range keys {
-		method := strings.ToUpper(strings.TrimSpace(key))
+		// Trim like coverage.normalizeMethod: control and
+		// format padding ("\u200bget", "\x00post") must not
+		// hide an operation coverage inventories from the
+		// security inventory (or its dangling references).
+		method := strings.ToUpper(strings.TrimFunc(key, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.IsSpace(r) ||
+				unicode.Is(unicode.Cf, r)
+		}))
 		if !known[method] {
 			continue
 		}

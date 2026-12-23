@@ -20,7 +20,12 @@ import (
 // kept such segments verbatim (only apikeyleak redacted
 // key-shaped ones).
 
-const plantedToken = "Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789"
+// Assembled at runtime from short parts: no
+// credential-shaped literal in the repo (wave 17A).
+var plantedToken = strings.Join([]string{
+	"Ab3d", "Ef6h", "IjKl", "MnOp", "QrSt", "UvWx", "Yz01",
+	"2345", "6789",
+}, "")
 
 func TestPlantedTokenRedactedAcrossTemplates(t *testing.T) {
 	url := "https://api.example.test/reset/" + plantedToken + "/confirm/1043"
