@@ -9,7 +9,76 @@ alice/bob in the gitignored lab identities files. Never
 record against a real target. Expected verdicts below
 are the ones recorded in the live-proof file — if a run
 disagrees, say so on camera; do not re-record until it
-agrees.
+agrees. The core flow (0:00–5:00) is the five minutes;
+every add-on below extends past it unless swapped for a
+core segment — say which you are doing before starting.
+One-page pitch and claim boundary: `docs/pitch.md`.
+
+## Pitch open (30 seconds, before the clock)
+
+Say, in this order — problem, proof standard, honest
+scope. Do not open with feature counts or test totals;
+a client buys a decision they can trust, not a number.
+
+> "Most access-control scanners report signals: a 200
+> here, a similar-looking response there. B0LA-HUNT3R
+> reports only proof. It plants a canary object as one
+> test identity, replays the request as a second
+> identity, and calls it a finding only when the
+> owner's private value or the verified state effect
+> shows up under the wrong identity — twice, with
+> unauthenticated and reflection controls clean.
+> Everything else is labelled candidate or
+> inconclusive, never silently upgraded. In the next
+> five minutes you will see a read, a write and a
+> function-level proof against local labs, the evidence
+> pack a reviewer can re-check, and the client report
+> that says what to fix first and what was not proven."
+
+### Claims at a glance (the only claims this demo makes)
+
+| Status | Claim | Evidence |
+|---|---|---|
+| Proven live, third-party labs | Read BOLA (crAPI vehicle location, 2026-12-16); write BOLA + BFLA (Juice Shop, 2026-12-16/17); delete BOLA on Juice Shop feedback + basket-item (2026-12-21) | `labs/verification/live-proof-2026-12-16.md`, `live-proof-2026-12-17.md`, `live-proof-2026-12-21.md`; defended surfaces (address/card DELETE, crAPI video DELETE) stayed NOT_CONFIRMED and are said out loud |
+| Proven, controlled local lab only | GraphQL read/delete paths (16 judged paths) and 18 DELETE shapes in the self-built lab | `gql-live` / `delete-live`; **not** a third-party product result |
+| Not proven yet — say so | Third-party GraphQL (DVGA run pending operator approval; the preflight attestation / `--dvga-operator-ack` gate is preparation only); head-to-head vs Autorize (Burp unavailable here; similarity baseline and `autorize-import` verdict parsing are not Autorize); any production/client deployment (no client engagement yet); licensing | `docs/release-checklist.md` |
+| Synthetic only | ML ranking numbers (v5 AUC 0.97462, ECE 0.00201) | Test-order only; oracle still confirms; not a field result |
+
+If a viewer asks for a claim not in this table, the
+answer is "not proven yet" plus what would prove it —
+never a roadmap date presented as a result.
+
+### Accessible recording / presenting checklist
+
+- Narrate every verdict and number out loud; never let
+  colour, a highlighted line or "as you can see" carry
+  the meaning. Say "CONFIRMED, exit code 1" — do not
+  just point at green/red terminal text.
+- Terminal/report zoomed so text is legible at 720p
+  (roughly 150–200% / 18pt+), high-contrast theme, and
+  pause ~2 seconds on each verdict line before moving.
+- Captions on the recording and a plain-text transcript
+  with the commands (this file is the transcript
+  source); alt text on any screenshot that shows a
+  verdict, stating the verdict in words.
+- The HTML client report shown at the close is one
+  standalone file: skip link, landmarks, captioned
+  tables with column **and** row headers, AA contrast
+  in light/dark/print, zoom allowed, no JavaScript
+  (audit: `docs/report-accessibility.md`). Demo it with
+  keyboard-only navigation for ten seconds if asked —
+  do not claim a screen-reader test that was not run.
+
+### If a lab is down (fallback, no faking)
+
+Do not re-record, mock output or present old evidence
+as live. Say the lab is down, then run only the offline
+parts against the recorded 2026-12-16 artefacts
+(evidence-pack tour, `client-report`, the 2026-12-22
+add-on CLIs), labelling every screen "recorded
+2026-12-16" / "offline sample". A labelled recording
+keeps trust; a staged "live" run destroys the exact
+thing being sold.
 
 ## Setup (before the clock)
 
@@ -34,6 +103,7 @@ databases, `labs/reprovision.py` recovers).
 b0la plant-canary \
   --identities labs/identities.juice.lab.yaml \
   --owner alice --allow-writes \
+  --create-method POST \
   --create-url http://127.0.0.1:3000/api/Addresss \
   --create-body '{"country":"Labland","fullName":"Alice {{marker}}","mobileNum":3001234567,"zipCode":"12345","streetAddress":"1 {{marker}} Street","city":"Lab City","state":"Lab State"}' \
   --read-url 'http://127.0.0.1:3000/api/Addresss/{{id}}' \
@@ -165,9 +235,9 @@ b0la client-report \
   labs/verification/live-2026-12-16/evidence/evidence-pack.json
 ```
 
-Expected: `client report written to
-/tmp/demo-client-report.md (1 confirmed finding(s), 2
-matrix check(s))`. Walk the executive summary top-down
+Expected: `client report written (1 confirmed
+finding(s), 2 matrix check(s))` (the output path is
+not echoed). Walk the executive summary top-down
 (reading guide: `docs/client-report.md`): only
 CONFIRMED, contract-valid packs count as findings;
 matrix rows are coverage, never added to the count.
@@ -200,7 +270,8 @@ Optional: `gql-live --serve --mode partial` plus
 `authz-matrix` with
 `examples/authz-matrix-graphql-plan.json` shows the
 same partial-fix shape through the matrix (node+alias
-reportable, delete candidate). Close with the
+reportable, delete candidate).
+
 Optional 30-second ML add-on (swap it for the GraphQL
 add-on to stay in five minutes): the ranker orders
 candidates only — every candidate is still tested and
@@ -215,14 +286,14 @@ probability on a live API — drift breaks calibration
 and conformal coverage. `client-report` has no ML flag
 yet (library summary only), so show the section in a
 pre-generated report; do not demo a flag that does not
-exist. Close with the
-honesty line: read BOLA (crAPI), write/delete BOLA
-and BFLA (Juice Shop) are proven live; GraphQL
-read+delete are
-proven in the self-built local lab only (not a
-third-party product), and the real Autorize benchmark
-and licensing decision are still open — see
-`docs/release-checklist.md`.
+exist.
+
+Close with the honesty line: read BOLA (crAPI),
+write/delete BOLA and BFLA (Juice Shop) are proven
+live; GraphQL read+delete are proven in the self-built
+local lab only (not a third-party product), and the
+real Autorize benchmark and licensing decision are
+still open — see `docs/release-checklist.md`.
 
 ## Optional add-on (2026-12-22) — client deliverables, offline
 
@@ -244,7 +315,7 @@ b0la soft200-judge examples/soft200-responses-sample.json
 echo "exit: $?"
 # CLI 192 — negative-authorization CI suite (temp dir)
 rm -rf /tmp/demo-negtest
-b0la negtest --out-dir /tmp/demo-negtest \
+b0la negtest --out-dir /tmp/demo-negtest --workflow \
   examples/negtest-findings-sample.json
 ls /tmp/demo-negtest
 ```
@@ -254,51 +325,40 @@ action-level (DELETE), graphql-global-id and
 vertical-function classified with a fix each, the
 shared-by-design post honestly `unclassified` /
 downgraded; exit 0. `soft200-judge` prints
-`enforced`, `rule=soft200_error_body soft200=true`,
+`Soft-200 enforcement judge: enforced`,
+`rule=soft200_error_body soft200=true`,
 exit 0 (1 = bypassed, 3 = inconclusive) — a 200 with a
 JSON error body is a refusal, never scored as a bypass
-the way status/length comparison does. `negtest` writes
-`bola_negative_test.go`, `bola_negative.sh` and
-`bola_negative_manifest.json` (2 cases; existing files
+the way status/length comparison does. `negtest
+--workflow` writes `bola_negative_test.go`,
+`bola_negative.sh`, `bola_negative_manifest.json` and
+the GitHub Actions workflow `bola-negative.yml`
+(2 cases, all four files mode 0600; existing files
 are refused without `--force`); tokens are read from
 the environment by the generated suite, never embedded.
+The workflow file is placed at
+`.github/workflows/bola-negative.yml` in the client
+repository only after its listed secrets point at a
+staging/lab target with dedicated test accounts.
 Say the limit: generated tests prove the tested paths
 stay enforced, not that untested endpoints are safe.
 
 ```sh
-# CLI 193 — report quality gate (temp dir)
-mkdir -p /tmp/demo-report-lint
-cat > /tmp/demo-report-lint/report.json <<'EOF'
-{
-  "title": "Access control assessment",
-  "client": "Local lab",
-  "executive_summary": "One confirmed object-level authorisation flaw.",
-  "summary": {"total_findings": 1, "confirmed_findings": 1, "by_severity": {"high": 1}},
-  "findings": [{
-    "id": "F-1",
-    "title": "Cross-account order read",
-    "class": "object_read",
-    "verdict": "CONFIRMED",
-    "severity": "high",
-    "endpoint": "/api/orders/{id}",
-    "owner_identity": "alice",
-    "attacker_identity": "bob",
-    "canary_proof": true,
-    "second_clean_run": true,
-    "unauthenticated_control": true,
-    "evidence_refs": ["evidence/f-1.json"],
-    "fix_recommendation": "Check object ownership server-side on every order read.",
-    "taxonomy_family": "direct-object"
-  }]
-}
-EOF
-b0la report-lint /tmp/demo-report-lint/report.json
+# CLI 193 — report quality gate (bundled sample)
+b0la report-lint examples/reportlint-sample.json
+echo "exit: $?"
+b0la report-lint --sarif examples/reportlint-sample.json \
+  > /tmp/demo-report-lint.sarif
 echo "exit: $?"
 ```
 
 Expected: `Report lint: PASS`,
 `findings=1 errors=0 warnings=0 total=0`, exit 0
-(1 = lint errors, 2 = usage/input). Say what it gates:
+(1 = lint errors, 2 = usage/input); the `--sarif`
+run also exits 0 and writes a SARIF 2.1.0 log with
+empty `rules`/`results` for this passing report
+(`--json` and `--sarif` together exit 2). Say what
+it gates:
 a CONFIRMED finding without canary proof, a second
 clean run, an unauthenticated control, evidence refs or
 a fix fails the gate, as do placeholder text and
@@ -325,7 +385,10 @@ echo "exit: $?"
 Expected: seal writes `manifest.json` covering 5 files
 (mode 0600, chain SHA-256 printed), verify passes
 exit 0, and after the one-line tamper verify **fails**
-exit 1 naming `report.md` (hash and size mismatch).
+exit 1 (`FAILED: 2 problem(s)`) naming `report.md`
+(hash and size mismatch). Pack opens refuse
+symlink/FIFO swaps and sealing refuses stray or
+incomplete packs (artefact allowlist).
 Say the honest limit out loud: the manifest is
 unsigned — it proves the pack is byte-identical to
 what was sealed, not authenticity against someone who
@@ -347,3 +410,49 @@ rewrites the whole directory and re-seals it with
 - Taxonomy families and severity hints are triage
   aids, not CVSS scores; classification never creates
   or upgrades a finding.
+- No client engagement or production deployment yet:
+  every live proof above is against local labs
+  (crAPI/Juice Shop) with owned test identities. The
+  honest offer is a scoped pilot — two provisioned
+  test accounts, canary/disposable objects only,
+  explicit write opt-in, evidence pack + client report
+  + retest — not a guarantee of finding every
+  access-control flaw.
+
+## Q&A — honest answers to the predictable questions
+
+- **"Does it find all BOLA?"** No tool can claim that.
+  It confirms what it can prove on the surface it
+  exercised; unexercised endpoints/roles/object types
+  are listed as not tested, and the report says so on
+  its face ("still open" / coverage note in the
+  executive summary).
+- **"Does it replace Burp/Autorize?"** Not claimed.
+  The Autorize head-to-head has not run (no Burp in
+  this environment); the built similarity baseline is
+  a reimplementation for preparation, not Autorize.
+  The differentiator shown here is the proof standard
+  (canary/private-value oracle + controls + second
+  run), not a benchmark win.
+- **"Is it safe against production?"** Only under the
+  guardrails demoed: authorised scope allowlist, owned
+  test identities, canary/disposable objects, writes
+  behind explicit opt-in, credentials via environment
+  placeholder, never embedded by design (packs/reports
+  read before sending — URL/body secrets are not
+  scrubbed for you). It has not run against a client
+  production system yet — that is what a pilot proves.
+- **"How accurate is the ML?"** The quoted numbers are
+  synthetic-evaluation only and order test candidates;
+  every candidate is still tested and only the oracle
+  confirms. A synthetic score is not a probability on
+  a live API.
+- **"What do we get / what does closure mean?"** An
+  evidence pack per confirmed finding (hash-only
+  proof, comparison matrix, replay script with a
+  credential placeholder), a client report whose
+  executive summary states severity, plain-English
+  impact, fix-first order and what is still open, and
+  per-finding retest instructions. A finding closes
+  only after retest passes twice under clean controls
+  — a code change or an ML score never closes it.

@@ -237,11 +237,21 @@ func credentialPairName(seg string) (string, bool) {
 			continue
 		}
 		name := strings.ToLower(seg[:i])
-		switch name {
+		// Separator spellings of one carrier name are the
+		// same name: asp.net_sessionid, connect.sid and
+		// auth_token carry session values exactly like
+		// sessionid does (2026-12-23).
+		norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "").
+			Replace(name)
+		switch norm {
 		case "password", "passwd", "pwd", "secret", "token",
-			"api_key", "apikey", "api-key", "auth", "session",
+			"apikey", "auth", "session", "sessionid", "sid",
+			"jsessionid", "phpsessid", "aspnetsessionid",
+			"connectsid", "authtoken", "accesstoken",
+			"refreshtoken", "bearer", "jwt", "otp",
+			"passcode", "clientsecret",
 			"cookie", "credential", "credentials",
-			"private_key", "access_token", "refresh_token",
+			"privatekey",
 			"user", "username", "root":
 			return name, true
 		}
@@ -344,8 +354,8 @@ func isEmailShaped(s string) bool {
 // bare "sk-" counts only at a field start so ordinary
 // words ("task-force") stay readable.
 var secretPrefixes = []string{
-	"sk-live-", "sk-proj-", "ghp_", "gho_", "github_pat_",
-	"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+	"sk-live-", "sk_live_", "sk-proj-", "ghp_", "gho_", "github_pat_",
+	"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
 	"dop_v1_", "npm_", "pypi-", "shpat_", "-----begin",
 }
 

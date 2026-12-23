@@ -63,6 +63,11 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
+	// versionRe is route structure (v2, v2.0, v10.3.1),
+	// never an object ID: folding it merged distinct
+	// API versions into one template and fabricated
+	// verb asymmetry across them (Lane AA, 2026-12-23).
+	versionRe = regexp.MustCompile(`(?i)^v\d+(?:\.\d+)*$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -164,6 +169,9 @@ func stripControl(s string) string {
 // shortIDSegment: cust_42, abc123, 42.json — short
 // identifier values the central opaque rule (8+) misses.
 func shortIDSegment(seg string) bool {
+	if versionRe.MatchString(seg) {
+		return false
+	}
 	hasLetter, hasDigit := false, false
 	for _, r := range seg {
 		switch {
@@ -199,23 +207,95 @@ type Entry struct {
 	Verdict  string
 }
 
+// secretMethodPrefixes are credential shapes that must
+// never print as a "method", however they were recorded.
+// A token-shaped method is a credential stuffed into the
+// field, not a verb (Lane AA, 2026-12-23: a valid token
+// spelling such as SK-LIVE-… passed validMethodToken and
+// printed verbatim, unlike the sibling inventories).
+var secretMethodPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+	"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+	"bearer",
+}
+
+func secretShapedMethod(method string) bool {
+	lowered := strings.ToLower(method)
+	for _, prefix := range secretMethodPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	// Cloud key IDs are prefix-shaped, but only at
+	// credential length — a short verb merely starting
+	// with the same letters is still a verb.
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		if strings.HasPrefix(lowered, prefix) && len(method) >= 16 {
+			return true
+		}
+	}
+	return models.IsTokenPathSegment(method)
+}
+
+// displayMethod renders a method for Detail: a malformed
+// or secret-shaped value (a hand-built entry can carry
+// anything, including newlines) redacts instead of
+// printing. Real custom verbs (PROPFIND, M-SEARCH) pass.
+func displayMethod(method string) string {
+	if !validMethodToken(method) || secretShapedMethod(method) {
+		return "{redacted}"
+	}
+	return method
+}
+
+// scrubTemplate applies templateOf's segment cleaning to
+// a hand-built template before Detail renders it, so a
+// secret segment or control character cannot ride into
+// a report through a hand-built Entry.
+func scrubTemplate(template string) string {
+	segments := []string{}
+	for _, seg := range strings.Split(template, "/") {
+		if i := strings.Index(seg, ";"); i >= 0 {
+			seg = seg[:i]
+		}
+		seg = stripControl(seg)
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+			continue
+		}
+		if isIDShaped(seg) || shortIDSegment(seg) {
+			segments = append(segments, "{id}")
+		} else {
+			segments = append(segments, models.FoldPathSegment(seg))
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
 // Detail explains the entry in one sentence.
 func (e Entry) Detail() string {
+	template := scrubTemplate(e.Template)
 	unusual := []string{}
 	for _, m := range e.Methods {
 		if m.Unusual && m.Successes > 0 {
-			unusual = append(unusual, m.Method)
+			unusual = append(unusual, displayMethod(m.Method))
 		}
 	}
 	switch e.Verdict {
 	case VerdictAsymmetry:
-		return fmt.Sprintf("%s refused a standard method but served unusual method(s) %s — the verb-scoped authorisation shape; a live verb sweep must confirm both reach the same handler", e.Template, strings.Join(unusual, ", "))
+		return fmt.Sprintf("%s refused a standard method but served unusual method(s) %s — the verb-scoped authorisation shape; a live verb sweep must confirm both reach the same handler", template, strings.Join(unusual, ", "))
 	case VerdictOpen:
-		return fmt.Sprintf("%s served unusual method(s) %s with no standard-method refusal recorded", e.Template, strings.Join(unusual, ", "))
+		return fmt.Sprintf("%s served unusual method(s) %s with no standard-method refusal recorded", template, strings.Join(unusual, ", "))
 	case VerdictRefused:
-		return fmt.Sprintf("%s saw unusual methods but none succeeded — the guarded shape", e.Template)
+		return fmt.Sprintf("%s saw unusual methods but none succeeded — the guarded shape", template)
 	default:
-		return fmt.Sprintf("%s verb mix could not be judged from the recording", e.Template)
+		return fmt.Sprintf("%s verb mix could not be judged from the recording", template)
 	}
 }
 
@@ -234,10 +314,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		method := strings.ToUpper(fields[0])
-		if !validMethodToken(method) {
-			// Not an HTTP method token (or absurdly long):
-			// whatever was stuffed into the field must not
-			// be inventoried or printed as a verb.
+		if !validMethodToken(method) || secretShapedMethod(method) {
+			// Not an HTTP method token (or absurdly long,
+			// or a credential stuffed into the field):
+			// whatever was recorded must not be
+			// inventoried or printed as a verb.
 			continue
 		}
 		// Group per origin: same path on two hosts, schemes

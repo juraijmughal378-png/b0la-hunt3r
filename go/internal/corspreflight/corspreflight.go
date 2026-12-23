@@ -20,7 +20,8 @@
 //   - OPTIONS exchanges (preflight-shaped traffic), grouped
 //     by endpoint template, and
 //   - origin/Origin parameters visible in the query string
-//     or request body (JSON or form-encoded) whose value
+//     or request body (JSON, form-encoded, XML or
+//     multipart) whose value
 //     appears verbatim in the response body.
 //
 // Verdicts, in reporting order:
@@ -117,29 +118,46 @@ func (e Entry) Detail() string {
 	// query/userinfo-carrying endpoint never prints.
 	method := displayMethod(e.Method)
 	endpoint := displayEndpoint(e.Endpoint)
+	// Cap and de-duplicate the lists and clamp the hit
+	// count, so a hand-built entry cannot mint an
+	// unbounded Detail line (2026-12-23 review;
+	// cookieprefix already capped).
 	identities := make([]string, 0, len(e.Identities))
+	seen := map[string]bool{}
 	for _, id := range e.Identities {
-		if label := displayLabel(id); label != "" {
+		if label := displayLabel(id); label != "" && !seen[label] {
+			seen[label] = true
 			identities = append(identities, label)
+			if len(identities) == 64 {
+				break
+			}
 		}
 	}
 	joined := strings.Join(identities, ", ")
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
 	switch e.Verdict {
 	case VerdictPreflightServedMultiIdentity:
 		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to multiple identities (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: headers are not judged by this module, so Access-Control-Allow-Origin/-Credentials are judged by header-policy, not here, and this may be a deliberate public CORS policy; confirm live with an Origin header before calling it exposure",
-			method, endpoint, joined, e.Hits, joinStatuses(e.Statuses))
+			method, endpoint, joined, hits, joinStatuses(statuses))
 	case VerdictPreflightServed:
 		return fmt.Sprintf("%s %s: OPTIONS answered 2xx to a single identity (%s; %d hit(s), statuses %s) — preflight-shaped traffic only: headers are not judged by this module, so which origins are allowed cannot be told from the recording",
-			method, endpoint, joined, e.Hits, joinStatuses(e.Statuses))
+			method, endpoint, joined, hits, joinStatuses(statuses))
 	case VerdictOriginParamReflected:
 		return fmt.Sprintf("%s %s: an origin parameter value from the query/body (value not recorded) appears verbatim in the response body (%d hit(s), identities %s, statuses %s) — body echo only: headers are not judged by this module, so this does not prove reflection in Access-Control-Allow-Origin; check the live response headers",
-			method, endpoint, e.Hits, joined, joinStatuses(e.Statuses))
+			method, endpoint, hits, joined, joinStatuses(statuses))
 	case VerdictPreflightRefused:
 		return fmt.Sprintf("%s %s: every recorded OPTIONS exchange was refused 4xx (%d hit(s), identities %s, statuses %s) — consistent with no CORS preflight handling on this route, though the unrecorded headers are what would prove it",
-			method, endpoint, e.Hits, joined, joinStatuses(e.Statuses))
+			method, endpoint, hits, joined, joinStatuses(statuses))
 	default:
 		return fmt.Sprintf("%s %s: preflight shape (%d hit(s), identities %s, statuses %s) could not be judged from the recording",
-			method, endpoint, e.Hits, joined, joinStatuses(e.Statuses))
+			method, endpoint, hits, joined, joinStatuses(statuses))
 	}
 }
 
@@ -350,11 +368,97 @@ func originValues(parsed *url.URL, requestBody string) []string {
 			return values
 		}
 	}
+	if strings.HasPrefix(trimmed, "<") {
+		// An XML body carries the parameter as an
+		// <origin> element or origin="…" attribute;
+		// form-mining its text would invent pairs.
+		values = append(values, xmlOriginValues(trimmed)...)
+		return values
+	}
+	if strings.Contains(strings.ToLower(trimmed), "content-disposition:") {
+		// A multipart form body: the origin field's
+		// part value, not form pairs mined from the
+		// boundary text.
+		values = append(values, multipartOriginValues(trimmed)...)
+		return values
+	}
 	if form, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); form != nil {
 		for name, vals := range form {
 			if isOriginParam(name) {
 				values = append(values, vals...)
 			}
+		}
+	}
+	return values
+}
+
+var (
+	xmlOriginElementRe = regexp.MustCompile(`(?is)<(?:[a-z_][\w.-]*:)?origin(?:\s[^>]*)?>([^<]+)</(?:[a-z_][\w.-]*:)?origin\s*>`)
+	xmlOriginAttrRe    = regexp.MustCompile(`(?i)\borigin\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	multipartNameRe    = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
+)
+
+// xmlOriginValues extracts origin element text and
+// origin attribute values from an XML request body,
+// entity-decoded (2026-12-23 review: JSON/form were the
+// only body shapes read, so an XML-carried origin
+// parameter reflected in the response was invisible).
+func xmlOriginValues(body string) []string {
+	var values []string
+	unescape := func(s string) string {
+		s = decodeNumericEntities(s)
+		return strings.NewReplacer("&lt;", "<", "&gt;", ">",
+			"&quot;", `"`, "&apos;", "'", "&amp;", "&").Replace(s)
+	}
+	for _, m := range xmlOriginElementRe.FindAllStringSubmatch(body, -1) {
+		values = append(values, unescape(strings.TrimSpace(m[1])))
+	}
+	for _, m := range xmlOriginAttrRe.FindAllStringSubmatch(body, -1) {
+		v := m[1]
+		if v == "" {
+			v = m[2]
+		}
+		values = append(values, unescape(v))
+	}
+	return values
+}
+
+// multipartOriginValues extracts the value of every
+// origin-named part of a multipart/form-data body: the
+// text after the part's blank line, up to the next
+// boundary. File parts (filename=…) are not parameters.
+func multipartOriginValues(body string) []string {
+	var values []string
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		lower := strings.ToLower(line)
+		if !strings.HasPrefix(strings.TrimSpace(lower), "content-disposition:") ||
+			strings.Contains(lower, "filename=") {
+			continue
+		}
+		m := multipartNameRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		name := m[1] + m[2] + m[3]
+		if !isOriginParam(name) {
+			continue
+		}
+		// Skip the part's remaining headers to the
+		// blank line, then take lines to the boundary.
+		j := i + 1
+		for j < len(lines) && strings.TrimSpace(lines[j]) != "" {
+			j++
+		}
+		var part []string
+		for j++; j < len(lines); j++ {
+			if strings.HasPrefix(lines[j], "--") {
+				break
+			}
+			part = append(part, lines[j])
+		}
+		if v := strings.TrimSpace(strings.Join(part, "\n")); v != "" {
+			values = append(values, v)
 		}
 	}
 	return values
@@ -412,6 +516,8 @@ func endpointTemplate(parsed *url.URL) string {
 		seg = strings.ToLower(foldLookalikes(seg))
 		switch {
 		case len([]rune(seg)) > 128:
+			segments = append(segments, "{redacted}")
+		case isEmailShaped(seg):
 			segments = append(segments, "{redacted}")
 		case isCredentialPairSegment(seg):
 			// api_key=huntersecret must not print; the
@@ -549,6 +655,25 @@ func isCredentialPairSegment(seg string) bool {
 		"otp", "pin":
 		return true
 	}
+	for _, suffix := range []string{"token", "secret", "password",
+		"passwd", "credential", "credentials", "apikey",
+		"privatekey", "sessionid"} {
+		if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
+			return true
+		}
+	}
+	// CamelCase *key compounds (sessionKey=…,
+	// encryptionKey=…) printed verbatim before: the
+	// exact-name list never matched them and a
+	// letters-only value was not token-shaped
+	// (2026-12-23 review).
+	if strings.HasSuffix(name, "key") && len(name) > 3 {
+		switch name {
+		case "monkey", "turkey", "hockey", "donkey", "whiskey":
+			return false
+		}
+		return true
+	}
 	return false
 }
 
@@ -678,8 +803,13 @@ func meaningfulOrigin(value string) bool {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		return strings.EqualFold(host, "localhost") ||
-			strings.Contains(host, ".") || strings.HasPrefix(host, "[")
+		// A single-label host is still an origin
+		// (https://intranet, https://api): requiring a
+		// dot hid reflected intranet origins
+		// (2026-12-23 review). The scheme:// shape is
+		// what keeps trivial values out.
+		return host != "" &&
+			!strings.ContainsAny(host, " \t\"'<>")
 	}
 	if strings.EqualFold(value, "localhost") ||
 		strings.HasPrefix(strings.ToLower(value), "localhost:") {
@@ -698,6 +828,15 @@ func reflectedWithBoundary(body, value string) bool {
 		beforeOK := i == 0 || !isHostChar(body[i-1])
 		after := i + len(value)
 		afterOK := after >= len(body) || !isHostChar(body[after])
+		if !afterOK && body[after] == '.' &&
+			(after+1 >= len(body) || !isHostChar(body[after+1])) {
+			// A trailing root dot (or sentence period)
+			// after the reflected host is the same
+			// origin; a dot followed by more host
+			// characters is a different, longer host
+			// and stays excluded (2026-12-23 review).
+			afterOK = true
+		}
 		if beforeOK && afterOK {
 			return true
 		}
@@ -836,8 +975,11 @@ func displayLabel(label string) string {
 }
 
 func isEmailShaped(s string) bool {
+	// No dot required after the @: alice@intranet is
+	// still address-shaped and printed as an identity
+	// and endpoint segment before (2026-12-23 review).
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".")
+	return at > 0 && at < len(s)-1
 }
 
 // parseRecordedURL parses a recorded URL the way a
@@ -848,6 +990,13 @@ func isEmailShaped(s string) bool {
 // percent-encoded plain host characters decode
 // (wave35).
 func parseRecordedURL(raw string) (*url.URL, error) {
+	// WHATWG trims leading/trailing C0-or-space before
+	// parsing; without it a padded recorded URL failed
+	// to parse and the exchange vanished from the
+	// inventory entirely (2026-12-23 review).
+	raw = strings.TrimFunc(raw, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f
+	})
 	raw = strings.Map(func(r rune) rune {
 		if r == '\t' || r == '\r' || r == '\n' {
 			return -1
@@ -977,6 +1126,9 @@ var credentialPrefixes = []string{
 // substrings anywhere; each separator-delimited field
 // is also judged token-shaped.
 func containsSecretShape(s string) bool {
+	if isCredentialPairSegment(s) {
+		return true
+	}
 	lower := strings.ToLower(foldLookalikes(s))
 	for _, prefix := range credentialPrefixes {
 		if strings.Contains(lower, prefix) {
@@ -1160,7 +1312,11 @@ func percentEncodeOrigin(value string, upper bool) string {
 	return b.String()
 }
 
-var numericEntityRe = regexp.MustCompile(`&#([xX][0-9a-fA-F]+|\d+);`)
+// The trailing semicolon is optional: browsers decode
+// &#47&#47 in text as // even though it is a parse
+// error, so that spelling is still a reflection
+// (2026-12-23 review).
+var numericEntityRe = regexp.MustCompile(`&#([xX][0-9a-fA-F]+|\d+);?`)
 
 // decodeNumericEntities decodes &#47; / &#x2f; style
 // entities for ASCII so an entity-escaped reflection
@@ -1170,7 +1326,7 @@ func decodeNumericEntities(body string) string {
 		return body
 	}
 	return numericEntityRe.ReplaceAllStringFunc(body, func(m string) string {
-		inner := m[2 : len(m)-1]
+		inner := strings.TrimSuffix(m[2:], ";")
 		var n uint64
 		var err error
 		if strings.HasPrefix(inner, "x") || strings.HasPrefix(inner, "X") {

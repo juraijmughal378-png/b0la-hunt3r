@@ -46,11 +46,11 @@ func TestCorpusMetrics(t *testing.T) {
 		t.Fatalf("similarity P/R = %v/%v", *sim.Precision, *sim.Recall)
 	}
 	orc := r.Oracle
-	if orc.TruePositives != 8 || orc.FalsePositives != 0 ||
-		orc.FalseNegatives != 2 || orc.TrueNegatives != 10 || orc.Indeterminate != 10 {
-		t.Fatalf("oracle metrics = %+v, want TP8 FP0 FN2 TN10 ind10", orc)
+	if orc.TruePositives != 9 || orc.FalsePositives != 0 ||
+		orc.FalseNegatives != 1 || orc.TrueNegatives != 10 || orc.Indeterminate != 10 {
+		t.Fatalf("oracle metrics = %+v, want TP9 FP0 FN1 TN10 ind10", orc)
 	}
-	if *orc.Precision != 1 || *orc.Recall != 8.0/10.0 {
+	if *orc.Precision != 1 || *orc.Recall != 9.0/10.0 {
 		t.Fatalf("oracle P/R = %v/%v", *orc.Precision, *orc.Recall)
 	}
 	if len(r.Sensitivity) != 4 {
@@ -112,11 +112,12 @@ func TestAdversarialShapes(t *testing.T) {
 		}
 	}
 
-	// Vulnerable cases the oracle honestly misses: no
-	// proof token, encoded marker. The baseline flags
-	// both — similarity is the wider net, proof is the
-	// narrower verdict.
-	for _, id := range []string{"vuln-no-proof-token", "vuln-encoded-marker"} {
+	// Vulnerable case the oracle honestly misses: no
+	// proof token. The baseline flags it — similarity is
+	// the wider net, proof is the narrower verdict. A
+	// base64-encoded marker now confirms (wave 14C
+	// encoded-spelling parity).
+	for _, id := range []string{"vuln-no-proof-token"} {
 		c := caseByID(t, r, id)
 		if c.OracleReportable || c.OracleVerdict != oracle.NotConfirmed {
 			t.Errorf("%s: oracle = %s reportable=%v, want NOT_CONFIRMED (expected FN)",
@@ -125,6 +126,12 @@ func TestAdversarialShapes(t *testing.T) {
 		if !c.Similarity.Flagged() {
 			t.Errorf("%s: similarity = %q, want flagged", id, c.Similarity.Verdict)
 		}
+	}
+
+	if c := caseByID(t, r, "vuln-encoded-marker"); !c.OracleReportable ||
+		c.OracleVerdict != oracle.Confirmed {
+		t.Errorf("vuln-encoded-marker: oracle = %s reportable=%v, want CONFIRMED reportable (wave 14C)",
+			c.OracleVerdict, c.OracleReportable)
 	}
 
 	// Defended shapes neither tool flags as a finding.
@@ -213,7 +220,7 @@ func TestTextLabelsAndNoLeaks(t *testing.T) {
 		"live-lab Autorize itself was NOT run (no Burp)",
 		"corpus precision is not field precision",
 		"similarity baseline: TP 6, FP 11, FN 4, TN 9",
-		"deterministic oracle: TP 8, FP 0, FN 2, TN 10",
+		"deterministic oracle: TP 9, FP 0, FN 1, TN 10",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("report text missing %q", want)

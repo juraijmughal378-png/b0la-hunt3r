@@ -146,12 +146,32 @@ func isIDLike(fieldName string) bool {
 		strings.HasSuffix(normalised, "id") || strings.HasSuffix(normalised, "uuid")
 }
 
-// segmentParams returns the `{param}` names embedded in one path
-// segment (a whole-segment parameter, or {postId}.json / file-{id}).
+// paramSpans returns the [start, end) spans of the `{param}`
+// expressions embedded in one path segment (a whole-segment
+// parameter, or {postId}.json / file-{id}). A doubled brace
+// ({{postId}}, {postId}}) is not a parameter expression —
+// coverage treats it as a literal segment, and the graph must
+// agree or it invents a consumer no recording can ever match.
+func paramSpans(segment string) [][2]int {
+	out := [][2]int{}
+	for _, match := range paramRe.FindAllStringIndex(segment, -1) {
+		if match[0] > 0 && segment[match[0]-1] == '{' {
+			continue
+		}
+		if match[1] < len(segment) && segment[match[1]] == '}' {
+			continue
+		}
+		out = append(out, [2]int{match[0], match[1]})
+	}
+	return out
+}
+
+// segmentParams returns the `{param}` names embedded in one
+// path segment.
 func segmentParams(segment string) []string {
 	out := []string{}
-	for _, match := range paramRe.FindAllStringSubmatch(segment, -1) {
-		out = append(out, match[1])
+	for _, span := range paramSpans(segment) {
+		out = append(out, segment[span[0]+1:span[1]-1])
 	}
 	return out
 }
@@ -542,7 +562,16 @@ func canonicalPrefix(segs []string) string {
 func templateSignature(path string) string {
 	segs := segments(path)
 	for i, segment := range segs {
-		segs[i] = strconv.Quote(paramRe.ReplaceAllString(canonicalSegment(segment), "{}"))
+		segment = canonicalSegment(segment)
+		var erased strings.Builder
+		last := 0
+		for _, span := range paramSpans(segment) {
+			erased.WriteString(segment[last:span[0]])
+			erased.WriteString("{}")
+			last = span[1]
+		}
+		erased.WriteString(segment[last:])
+		segs[i] = strconv.Quote(erased.String())
 	}
 	return strings.Join(segs, "/")
 }
@@ -633,24 +662,53 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 				if p.operation == consumer {
 					continue
 				}
-				edgeField := ""
+				// One producer field feeds at most one
+				// consumer parameter: a bare `id` from
+				// POST /posts is the post's identifier,
+				// not also the comment's, so it must not
+				// resolve /posts/{postId}/comments/
+				// {commentId} on its own. Assignment is
+				// a bipartite matching (not greedy), so
+				// fields {id, postId} still feed params
+				// {postId, commentId} via postId<-postId
+				// and commentId<-id.
+				candidates := make(map[string][]string, len(params))
 				for _, param := range params {
 					if !producerCanFeed(p.operation, consumer, param) {
 						continue
 					}
-					matches := []string{}
 					for field := range p.fields {
 						if paramMatches(param, field) {
-							matches = append(matches, field)
+							candidates[param] = append(candidates[param], field)
 						}
 					}
-					if len(matches) == 0 {
-						continue
+					sort.Strings(candidates[param])
+				}
+				assignedField := map[string]string{} // param -> field
+				assignedParam := map[string]string{} // field -> param
+				var assign func(param string, seen map[string]bool) bool
+				assign = func(param string, seen map[string]bool) bool {
+					for _, field := range candidates[param] {
+						if seen[field] {
+							continue
+						}
+						seen[field] = true
+						if holder, taken := assignedParam[field]; !taken ||
+							assign(holder, seen) {
+							assignedField[param] = field
+							assignedParam[field] = param
+							return true
+						}
 					}
-					sort.Strings(matches)
-					fed[normalise(param)] = true
-					if edgeField == "" {
-						edgeField = matches[0]
+					return false
+				}
+				edgeField := ""
+				for _, param := range params {
+					if assign(param, map[string]bool{}) {
+						fed[normalise(param)] = true
+						if edgeField == "" {
+							edgeField = assignedField[param]
+						}
 					}
 				}
 				if edgeField != "" {

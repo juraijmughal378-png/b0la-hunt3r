@@ -140,6 +140,12 @@ var unkeyedHeaders = []string{
 	"x-forwarded-port",
 	"x-original-host",
 	"x-http-host-override",
+	// URI/path steering spellings (nginx/IIS/proxy
+	// rewrites): the cache keys the visible path while
+	// the origin routes or builds links from these.
+	"x-original-uri",
+	"x-forwarded-uri",
+	"x-forwarded-path",
 }
 
 // privateSegments mark a path as private-looking when a
@@ -440,7 +446,7 @@ func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered
 	}
 	names := map[string]bool{}
 	for _, part := range strings.Split(strings.Join(varyValues, ","), ",") {
-		names[normalizeHeaderName(strings.Trim(strings.TrimSpace(part), `"`))] = true
+		names[normalizeHeaderName(strings.Trim(strings.TrimSpace(part), `"'`))] = true
 	}
 	for _, h := range unkeyed {
 		if names["*"] || names[h] {
@@ -493,8 +499,12 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 	public, privateBare, noCacheBare := false, false, false
 	for _, part := range splitDirectives(strings.Join(ccValues, ",")) {
 		name, value, hasValue := strings.Cut(strings.TrimSpace(part), "=")
-		name = strings.ToLower(strings.TrimSpace(name))
-		value = strings.Trim(strings.TrimSpace(value), `"`)
+		// Fold lookalike/format spellings as header names
+		// fold: "ｐublic", "pub<zwsp>lic" and, critically,
+		// "no-store<zwsp>" / "private<zwsp>" must judge as
+		// the directive they spell, in both directions.
+		name = strings.ToLower(strings.TrimSpace(foldLookalikes(name)))
+		value = strings.Trim(strings.TrimSpace(foldLookalikes(value)), `"`)
 		switch name {
 		case "no-store":
 			return false
@@ -593,7 +603,7 @@ func parseDeltaSeconds(value string) int {
 func pragmaNoCache(headers []models.HeaderRecord) bool {
 	for _, value := range models.HeaderValues(headers, "pragma") {
 		for _, part := range strings.Split(value, ",") {
-			if strings.EqualFold(strings.TrimSpace(part), "no-cache") {
+			if strings.EqualFold(strings.TrimSpace(foldLookalikes(part)), "no-cache") {
 				return true
 			}
 		}
@@ -666,7 +676,7 @@ func splitDirectives(value string) []string {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)(?:https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
+	`(?i)(https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
 
 // entitySlashRe matches HTML-entity spellings of '/'
 // (&#x2f; / &#47;) that an HTML body may carry inside a
@@ -717,8 +727,31 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 		if !strings.Contains(text, "//") {
 			return
 		}
-		for _, m := range absoluteURLRe.FindAllStringSubmatch(text, -1) {
-			host := canonicalHostname(m[1])
+		for _, loc := range absoluteURLRe.FindAllStringSubmatchIndex(text, -1) {
+			// A scheme-less "//word" is a protocol-relative
+			// URL only in URL position: preceded by a word
+			// character it is path/code text ("a//b"), and
+			// a single-label host with no dot is the shape
+			// of a JS comment ("//evilcomment"), not a
+			// reflected host. Dotted, bracketed and
+			// localhost spellings still count.
+			if loc[2] < 0 { // no scheme captured
+				if loc[0] > 0 {
+					prev := text[loc[0]-1]
+					if prev == '.' || prev == '/' ||
+						(prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+						(prev >= '0' && prev <= '9') {
+						continue
+					}
+				}
+				rawHost := text[loc[4]:loc[5]]
+				if !strings.Contains(rawHost, ".") &&
+					!strings.HasPrefix(rawHost, "[") &&
+					canonicalHostname(rawHost) != "localhost" {
+					continue
+				}
+			}
+			host := canonicalHostname(text[loc[4]:loc[5]])
 			if host != "" && host != own {
 				out[host] = true
 			}

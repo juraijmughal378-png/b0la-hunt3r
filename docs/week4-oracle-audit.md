@@ -187,9 +187,23 @@ management.
 1. ~~Wire `packverify` into the pack writer + a `verify-pack`
    CLI (gap 1, finishing the job).~~ DONE 2026-12-22
    (writer emits `manifest.json`; `verify-pack` is CLI 195).
-2. Let private-value proof bind a pack (gap 3) — hash the
-   proof value like BFLA already does.
-3. Add write/cleanup fields to the proof contract (gap 4),
-   schema-versioned.
-4. Record real reproduction count + generated-at (section 2).
-5. Refresh the stale `proofcontract` package comment (gap 6).
+2. ~~Let private-value proof bind a pack (gap 3) — hash the
+   proof value like BFLA already does.~~ DONE 2026-12-23
+   (schema v2 `proof {kind, field, value_sha256}`, hash
+   bound to the legacy canary slot; raw value never in
+   any artefact).
+3. ~~Add write/cleanup fields to the proof contract (gap 4),
+   schema-versioned.~~ DONE 2026-12-23 (schema v2 `write`
+   section; v1 packs still parse/validate, v2 fields
+   under a v1 label rejected).
+4. ~~Record real reproduction count + generated-at (section 2).~~
+   DONE 2026-12-23 (actual count, understating refused;
+   `generated_at` UTC RFC 3339, injectable clock).
+5. ~~Refresh the stale `proofcontract` package comment (gap 6).~~
+   DONE 2026-12-23.
+
+Remaining from this audit: exchange hashes still attest
+rather than prove offline (gap 2), packs are unsigned
+(gap 5 — integrity, not authenticity), and `ConfirmTwice`
+object-URL binding (section 2) is being added additively
+2026-12-23.

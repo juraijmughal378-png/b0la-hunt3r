@@ -399,6 +399,57 @@ func normalizeMethod(method string) string {
 	return strings.ToUpper(b.String())
 }
 
+// effectiveMethod resolves method-override tunnelling
+// (wave 5B): frameworks tunnel PUT/PATCH/DELETE through a
+// POST (or, in workflow's precedent, GET) carrier via
+// _method / method_override parameters or override headers.
+// The recorded carrier verb alone fabricated a shadow route
+// and left the declared operation a zombie. Only a
+// state-changing override counts; a safe or junk value
+// leaves the recorded method alone, and a recorded
+// PUT/PATCH/DELETE is never re-tunnelled.
+func effectiveMethod(ex models.Exchange) string {
+	method := normalizeMethod(ex.Method)
+	if method != "GET" && method != "POST" {
+		return method
+	}
+	stateChanging := map[string]bool{
+		"POST": true, "PUT": true, "PATCH": true, "DELETE": true,
+	}
+	clean := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		Replace(strings.TrimSpace(ex.URL))
+	if parsed, err := url.Parse(clean); err == nil {
+		query := parsed.Query()
+		keys := make([]string, 0, len(query))
+		for key := range query {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, want := range []string{"_method", "method_override"} {
+			for _, key := range keys {
+				if strings.ToLower(key) != want {
+					continue
+				}
+				for _, value := range query[key] {
+					if candidate := normalizeMethod(value); stateChanging[candidate] {
+						return candidate
+					}
+				}
+			}
+		}
+	}
+	for _, name := range []string{
+		"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
+	} {
+		if value, ok := models.HeaderValue(ex.RequestHeaders, name); ok {
+			if candidate := normalizeMethod(value); stateChanging[candidate] {
+				return candidate
+			}
+		}
+	}
+	return method
+}
+
 // normalizeLabel canonicalises an identity label the
 // same way: padding and internal whitespace runs
 // (including line breaks, which would otherwise inject
@@ -894,10 +945,34 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 	distinct := map[string]*normalized{}
 	distinctList := []*normalized{}
 	for i, ex := range exchanges {
-		method, ok := methodCache[ex.Method]
+		// The effective method can depend on the URL query
+		// and override headers, so the cache key carries
+		// them (wave 5B); a plain recording still caches
+		// on its method alone.
+		// Length-prefixed parts: a crafted method or URL
+		// carrying the separator bytes cannot collide
+		// with a different recording's key. Any query
+		// string joins the key, not only one spelling
+		// "method" plainly: a percent-encoded override
+		// key (?_%6dethod=DELETE) is decoded by
+		// effectiveMethod's query parse, so gating on
+		// the plain spelling let the first recording's
+		// effective method leak onto later ones (and
+		// vice versa), order-dependently.
+		methodKey := fmt.Sprintf("%d:%s", len(ex.Method), ex.Method)
+		if strings.Contains(ex.URL, "?") {
+			methodKey += fmt.Sprintf("\x00%d:%s", len(ex.URL), ex.URL)
+		}
+		for _, h := range ex.RequestHeaders {
+			if h.Present && strings.Contains(strings.ToLower(h.Name), "method") {
+				methodKey += fmt.Sprintf("\x00%d:%s\x01%d:%s",
+					len(h.Name), h.Name, len(h.Value), h.Value)
+			}
+		}
+		method, ok := methodCache[methodKey]
 		if !ok {
-			method = normalizeMethod(ex.Method)
-			methodCache[ex.Method] = method
+			method = effectiveMethod(ex)
+			methodCache[methodKey] = method
 		}
 		identity, ok := identityCache[ex.IdentityLabel]
 		if !ok {

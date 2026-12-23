@@ -120,16 +120,19 @@ func TestWave50PaddingAggregatesAndNothingLeaks(t *testing.T) {
 		t.Fatalf("role identities = %v, want %v", role.Identities, want)
 	}
 
-	// A control character inside a JSON key is escaped in
-	// the field path, never a raw line break.
+	// A control character inside a JSON key folds the
+	// field path to {redacted} (models contract,
+	// 2026-12-22): never a raw line break, and the text
+	// after the control character never reaches output.
 	report = ScanExchanges([]models.Exchange{
 		defaultExchange("{\"id\": 1, \"role\\nFAKE\": 1}"),
 	}, spec())
 	if len(report.Findings) != 1 || strings.ContainsAny(report.Findings[0].FieldPath, "\n\r") {
-		t.Fatalf("findings = %+v, want one finding with an escaped field path", report.Findings)
+		t.Fatalf("findings = %+v, want one finding with a folded field path", report.Findings)
 	}
-	if !strings.Contains(report.Findings[0].FieldPath, `\n`) {
-		t.Fatalf("field path = %q, want the newline shown escaped", report.Findings[0].FieldPath)
+	if report.Findings[0].FieldPath != "{redacted}" ||
+		strings.Contains(report.Findings[0].FieldPath, "FAKE") {
+		t.Fatalf("field path = %q, want {redacted} with no attacker text", report.Findings[0].FieldPath)
 	}
 
 	// Occurrences count exchanges, not array elements: one

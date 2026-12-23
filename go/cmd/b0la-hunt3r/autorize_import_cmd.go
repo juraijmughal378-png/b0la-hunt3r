@@ -111,7 +111,7 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 		}
 		truth, seal, err := loadManifestTruth(manifestPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, manifestPath))
 			return 2
 		}
 		raw, err := autorizeimport.MarshalGroundTruth(truth)
@@ -133,7 +133,7 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 	}
 	f, err := os.Open(files[0])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: cannot read verdicts: %s\n", errNoEcho(err, files[0]))
 		return 2
 	}
 	defer f.Close()
@@ -157,7 +157,7 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, truthPath, manifestPath))
 			return 2
 		}
 		score, err := autorizeimport.ScoreVerdicts(res, truth)

@@ -35,7 +35,7 @@ import (
 // and reproduced twice. Loopback
 // only, self-built lab — it proves engine judging of
 // GraphQL shapes, not any third-party product.
-const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --marker-file <path> [--json]"
+const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]"
 
 func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	mode := gqllab.Vulnerable
@@ -45,6 +45,7 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 	markerFile, identitiesOut := "", ""
 	dvgaURL, identitiesFile, ownerLabel, asLabel := "", "", "", ""
 	allowWrites := false
+	dvgaOperatorAck := false
 	seenFlag := map[string]bool{}
 	value := func(i int) (string, bool) {
 		if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
@@ -77,7 +78,7 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 			}
 			n, err := strconv.Atoi(argv[i+1])
 			if err != nil || n < 0 || n > 65535 {
-				fmt.Fprintf(stderr, "ERROR: invalid --port %q\n", argv[i+1])
+				fmt.Fprintln(stderr, "ERROR: invalid --port")
 				return 2
 			}
 			port = n
@@ -107,6 +108,8 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 			i++
 		case "--allow-writes":
 			allowWrites = true
+		case "--dvga-operator-ack":
+			dvgaOperatorAck = true
 		case "--identities-out":
 			if _, ok := value(i); !ok {
 				fmt.Fprintln(stderr, gqlLiveUsage)
@@ -120,13 +123,13 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if !gqllab.ValidMode(mode) {
-		fmt.Fprintf(stderr, "ERROR: unknown mode %q (vulnerable|defended|partial)\n", mode)
+		fmt.Fprintln(stderr, "ERROR: unknown mode (vulnerable|defended|partial)")
 		return 2
 	}
 	if dvgaURL != "" {
-		if serve || !allowWrites || identitiesFile == "" ||
+		if serve || !allowWrites || !dvgaOperatorAck || identitiesFile == "" ||
 			ownerLabel == "" || asLabel == "" || markerFile == "" {
-			fmt.Fprintln(stderr, "ERROR: --dvga-url needs --identities, --owner, --as, --allow-writes and --marker-file (edit/delete legs are writes)")
+			fmt.Fprintln(stderr, "ERROR: --dvga-url needs --identities, --owner, --as, --allow-writes, --dvga-operator-ack and --marker-file (edit/delete legs are writes; the ack attests an authorised, operator-started loopback DVGA with disposable accounts — see docs/graphql-live-lab.md runbook)")
 			return 2
 		}
 		return runDVGAProbe(dvgaURL, identitiesFile, ownerLabel, asLabel, markerFile, asJSON, stdout, stderr)
@@ -137,6 +140,10 @@ func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		return serveGQLLab(mode, port, markerFile, identitiesOut, stdout, stderr)
+	}
+	if dvgaOperatorAck {
+		fmt.Fprintln(stderr, "ERROR: --dvga-operator-ack needs --dvga-url")
+		return 2
 	}
 	if markerFile != "" || identitiesOut != "" {
 		fmt.Fprintln(stderr, "ERROR: --marker-file/--identities-out need --serve")
@@ -269,7 +276,7 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 	}
 	if markerFile != "" {
 		if err := writeLabFile0600(markerFile, srv.AliceMarker+"\n"); err != nil {
-			fmt.Fprintf(stderr, "ERROR: marker file: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: marker file: %s\n", errNoEcho(err, markerFile))
 			return 2
 		}
 		created = append(created, markerFile)
@@ -277,7 +284,7 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 	if identitiesOut != "" {
 		if err := writeLabFile0600(identitiesOut, gqllab.DemoIdentitiesYAML()); err != nil {
 			rollback()
-			fmt.Fprintf(stderr, "ERROR: identities file: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: identities file: %s\n", errNoEcho(err, identitiesOut))
 			return 2
 		}
 		created = append(created, identitiesOut)
@@ -293,10 +300,10 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 	fmt.Fprintf(stdout, "GraphQL controlled lab serving (mode=%s) at %s/graphql — loopback only, self-built demo, not a third-party product\n", mode, base)
 	fmt.Fprintf(stdout, "  alice document global ID: %s (marker sha256 %s)\n", gqllab.GlobalID("1"), hex.EncodeToString(sum[:]))
 	if markerFile != "" {
-		fmt.Fprintf(stdout, "  marker file: %s (mode 0600)\n", markerFile)
+		fmt.Fprintln(stdout, "  marker file written (mode 0600, path withheld)")
 	}
 	if identitiesOut != "" {
-		fmt.Fprintf(stdout, "  identities file: %s (mode 0600, fixture tokens)\n", identitiesOut)
+		fmt.Fprintln(stdout, "  identities file written (mode 0600, fixture tokens, path withheld)")
 	}
 	fmt.Fprintln(stdout, "  Ctrl-C to stop")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -334,8 +341,20 @@ func runDVGAProbe(endpoint, identitiesFile, ownerLabel, asLabel, markerFile stri
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	// --allow-writes + --dvga-operator-ack are the
+	// operator attestations; RequirePreflight makes the
+	// probe refuse before traffic if any checklist item
+	// (scope, distinct identities, marker) fails.
 	results, err := dvgaprobe.Run(ctx, dvgaprobe.Config{
 		Endpoint: endpoint, Owner: owner, As: as, Marker: marker,
+		RequirePreflight: true,
+		Preflight: dvgaprobe.Preflight{
+			AuthorisedLab:           true,
+			OperatorStartedLoopback: true,
+			WritesInScope:           true,
+			DisposableAccounts:      true,
+			CleanupAccepted:         true,
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -361,8 +380,9 @@ func runDVGAProbe(endpoint, identitiesFile, ownerLabel, asLabel, markerFile stri
 			if r.Verdict == oracle.Confirmed && r.Class != "" {
 				class = string(r.Class)
 			}
-			fmt.Fprintf(stdout, "  %-28s %s class=%s reportable=%v — %s\n",
-				r.Path, r.Verdict, class, r.Reportable, r.Reason)
+			fmt.Fprintf(stdout, "  %-28s %s class=%s classification=%s cross=%s anon=%s reportable=%v — %s\n",
+				r.Path, r.Verdict, class, r.Classification,
+				r.CrossAccountVerdict, r.AnonymousVerdict, r.Reportable, r.Reason)
 		}
 	}
 	if reportable {

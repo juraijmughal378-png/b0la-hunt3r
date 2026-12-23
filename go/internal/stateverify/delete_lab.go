@@ -92,18 +92,21 @@ const (
 	// lie; the owner post-state decides.
 	DeleteLabSoft200Error DeleteLabMode = "soft_200_error"
 	// DeleteLabShared: the object is intentionally
-	// shared with the attacker (read + delete allowed).
-	// The baseline control must downgrade to
-	// INCONCLUSIVE and no attacker delete is sent.
+	// shared with the attacker label only (read +
+	// delete allowed for that label; a third identity
+	// gets neither). The baseline control must
+	// downgrade to INCONCLUSIVE and no attacker
+	// delete is sent.
 	DeleteLabShared DeleteLabMode = "shared"
 	// DeleteLabPublic: the object is readable and
 	// deletable by anyone, including unauthenticated.
 	// The unauthenticated control must downgrade.
 	DeleteLabPublic DeleteLabMode = "public"
 	// DeleteLabPartialFlaky: the first cross-account
-	// DELETE removes the object, later ones are
-	// refused. Confirmed once, not reproduced:
-	// INCONCLUSIVE, never reportable.
+	// DELETE attempt removes the object, later ones
+	// are refused (a probe of a missing object is an
+	// attempt and consumes the slot). Confirmed once,
+	// not reproduced: INCONCLUSIVE, never reportable.
 	DeleteLabPartialFlaky DeleteLabMode = "partial_flaky"
 	// DeleteLabPartialAsync: cross-account DELETE is
 	// accepted 202 but the object is still there on
@@ -263,7 +266,9 @@ func (l *DeleteLab) Remaining() int {
 }
 
 // CrossDeleteAttempts reports how many authenticated
-// cross-account DELETEs reached the lab. Shared/public
+// non-owner DELETE attempts reached the lab, including
+// probes of missing objects (owner and unauthenticated
+// deletes never count). Shared/public
 // downgrades must keep this at zero: the control fires
 // before any attacker delete is sent.
 func (l *DeleteLab) CrossDeleteAttempts() int {
@@ -273,8 +278,15 @@ func (l *DeleteLab) CrossDeleteAttempts() int {
 }
 
 func deleteLabUser(r *http.Request) string {
-	// Strict Bearer prefix: a bare label header is not
-	// an identity (second review, 2026-12-20). Lab
+	// Canonical Bearer spelling only: a bare label
+	// header is not an identity (second review,
+	// 2026-12-20), and neither are parser-differential
+	// spellings — extra/padded spaces, a tab, scheme
+	// case variants, trailing words, or control bytes
+	// in the label (wave11B, 2026-12-22). The harness
+	// always presents exactly "Bearer <label>"; any
+	// other spelling is unauthenticated rather than
+	// silently normalised into an identity. Lab
 	// identities are labels by design; if Handler is
 	// ever served beyond the harness this must be
 	// replaced with real authentication.
@@ -282,7 +294,16 @@ func deleteLabUser(r *http.Request) string {
 	if !strings.HasPrefix(auth, "Bearer ") {
 		return ""
 	}
-	return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	label := strings.TrimPrefix(auth, "Bearer ")
+	if label == "" {
+		return ""
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] <= ' ' || label[i] == 0x7f {
+			return ""
+		}
+	}
+	return label
 }
 
 func deleteLabWriteJSON(w http.ResponseWriter, status int, v map[string]any) {
@@ -357,9 +378,14 @@ func (l *DeleteLab) servePlant(w http.ResponseWriter, r *http.Request, user stri
 		body:  in.Body,
 	}
 	l.objects[obj.id] = obj
+	// Capture the response fields under the lock: once
+	// published, a concurrent cross-account delete may
+	// mutate obj (strip mode rewrites body), so reading
+	// obj.* after Unlock would race it (wave 4B).
+	id, owner, body := obj.id, obj.owner, obj.body
 	l.mu.Unlock()
 	deleteLabWriteJSON(w, http.StatusCreated, map[string]any{
-		"id": obj.id, "owner": obj.owner, "body": obj.body,
+		"id": id, "owner": owner, "body": body,
 	})
 }
 
@@ -410,8 +436,22 @@ func (l *DeleteLab) serveRead(w http.ResponseWriter, user, id string) {
 func (l *DeleteLab) serveDelete(w http.ResponseWriter, user, id string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if user == "" && l.mode != DeleteLabPublic {
+		// Auth before lookup: an unauthenticated delete
+		// must not be an existence oracle (401 for
+		// missing and existing alike, wave11B).
+		deleteLabWriteJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
+		return
+	}
 	obj, ok := l.objects[id]
 	if !ok {
+		if user != "" && user != DeleteLabOwnerLabel {
+			// A non-owner probe of a missing object is
+			// still a cross-account delete attempt that
+			// reached the lab (and consumes the flaky
+			// mode's first-attempt slot).
+			l.crossAttempts++
+		}
 		deleteLabWriteJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
 		return
 	}
@@ -424,16 +464,22 @@ func (l *DeleteLab) serveDelete(w http.ResponseWriter, user, id string) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if user == "" && l.mode != DeleteLabPublic {
-		deleteLabWriteJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated"})
-		return
-	}
 	// Authenticated cross-account delete (or public).
 	if user != "" {
 		l.crossAttempts++
 	}
 	switch l.mode {
-	case DeleteLabVulnerable, DeleteLabShared, DeleteLabPublic:
+	case DeleteLabShared:
+		// Shared with the attacker label only, for
+		// delete as for read: any other identity is
+		// refused and the object survives.
+		if user != DeleteLabAttackerLabel {
+			deleteLabWriteJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+			return
+		}
+		delete(l.objects, id)
+		w.WriteHeader(http.StatusNoContent)
+	case DeleteLabVulnerable, DeleteLabPublic:
 		delete(l.objects, id)
 		w.WriteHeader(http.StatusNoContent)
 	case DeleteLabVulnerableSoftDelete:
@@ -595,30 +641,64 @@ func (c deleteLabClient) plant(ctx context.Context, user, body string) (string, 
 }
 
 // cleanup removes id as the owner (if anything remains)
-// and verifies the owner then reads 404.
+// and verifies the owner then reads 404 twice. The
+// double confirmation matters against the mid-settle
+// shapes when no settle reads have run yet (wave11B):
+// a resurrected object's first owner read is a lying
+// 404 over a live object (one read would declare
+// "already gone" and leave it behind), and a
+// delayed-async object's cleanup delete can race the
+// worker landing (a 404 delete over a now-gone object
+// is verified cleanup, not a failure). Bounded: three
+// delete rounds, then a final double read decides.
 func (c deleteLabClient) cleanup(ctx context.Context, id string) (bool, string) {
-	status, _, err := c.do(ctx, http.MethodGet, "/objects/"+id, DeleteLabOwnerLabel, "")
-	if err != nil {
-		return false, "CLEANUP FAILED: owner verification read failed: " + err.Error()
+	ownerRead := func() (int, error) {
+		status, _, err := c.do(ctx, http.MethodGet, "/objects/"+id, DeleteLabOwnerLabel, "")
+		return status, err
 	}
-	if status == http.StatusNotFound {
-		return true, "object already gone; owner read 404"
+	// goneTwice reports two consecutive owner 404s; a
+	// resurrection between them answers the second read
+	// with the live object and reports not-gone.
+	goneTwice := func() (bool, int, error) {
+		status, err := ownerRead()
+		if err != nil || status != http.StatusNotFound {
+			return false, status, err
+		}
+		status, err = ownerRead()
+		if err != nil {
+			return false, status, err
+		}
+		return status == http.StatusNotFound, status, nil
 	}
-	delStatus, _, err := c.do(ctx, http.MethodDelete, "/objects/"+id, DeleteLabOwnerLabel, "")
-	if err != nil {
-		return false, "CLEANUP FAILED: owner cleanup delete failed: " + err.Error()
+	attempted := false
+	lastDelete := 0
+	for round := 0; round < 3; round++ {
+		gone, _, err := goneTwice()
+		if err != nil {
+			return false, "CLEANUP FAILED: owner verification read failed: " + err.Error()
+		}
+		if gone {
+			if attempted {
+				return true, "owner cleanup verified; object gone, owner read 404 (confirmed twice)"
+			}
+			return true, "object already gone; owner read 404 (confirmed twice)"
+		}
+		delStatus, _, err := c.do(ctx, http.MethodDelete, "/objects/"+id, DeleteLabOwnerLabel, "")
+		if err != nil {
+			return false, "CLEANUP FAILED: owner cleanup delete failed: " + err.Error()
+		}
+		attempted, lastDelete = true, delStatus
 	}
-	if delStatus < 200 || delStatus >= 300 {
-		return false, fmt.Sprintf("CLEANUP FAILED: owner cleanup delete status %d", delStatus)
-	}
-	status, _, err = c.do(ctx, http.MethodGet, "/objects/"+id, DeleteLabOwnerLabel, "")
+	gone, status, err := goneTwice()
 	if err != nil {
 		return false, "CLEANUP FAILED: post-cleanup owner read failed: " + err.Error()
 	}
-	if status != http.StatusNotFound {
-		return false, fmt.Sprintf("CLEANUP FAILED: owner read status %d after cleanup delete, want 404", status)
+	if gone {
+		return true, "owner cleanup verified; object gone, owner read 404 (confirmed twice)"
 	}
-	return true, "owner cleanup delete verified; owner read 404"
+	return false, fmt.Sprintf(
+		"CLEANUP FAILED: owner read status %d after cleanup delete (delete status %d), want 404",
+		status, lastDelete)
 }
 
 func deleteLabDecision(verdict oracle.Verdict, rule, reason, markerHash string) oracle.Decision {
@@ -648,11 +728,18 @@ func deleteLabDecision(verdict oracle.Verdict, rule, reason, markerHash string) 
 func RunDeleteLab(ctx context.Context, mode DeleteLabMode) (DeleteLabResult, error) {
 	lab, err := NewDeleteLab(mode)
 	if err != nil {
-		return DeleteLabResult{Mode: mode}, err
+		// Doc contract: even on error the returned
+		// Decision is INCONCLUSIVE, never a blank
+		// verdict a caller could misread (wave11B).
+		return DeleteLabResult{Mode: mode, Decision: deleteLabDecision(
+			oracle.Inconclusive, oracle.RuleStateAmbiguous,
+			"delete lab harness did not run: "+err.Error(), "")}, err
 	}
 	marker, err := canary.Mint()
 	if err != nil {
-		return DeleteLabResult{Mode: mode}, err
+		return DeleteLabResult{Mode: mode, Decision: deleteLabDecision(
+			oracle.Inconclusive, oracle.RuleStateAmbiguous,
+			"delete lab harness did not run: marker mint failed", "")}, err
 	}
 	markerHash := canary.Hash(marker)
 	res := DeleteLabResult{Mode: mode, MarkerHash: markerHash}

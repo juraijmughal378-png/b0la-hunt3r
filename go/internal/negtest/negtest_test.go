@@ -47,8 +47,9 @@ func TestGenerateDefaultsAndSorting(t *testing.T) {
 	if len(s.Cases) != 2 {
 		t.Fatalf("want 2 cases, got %d", len(s.Cases))
 	}
-	// Sorted by method: DELETE before GET, regardless of input order.
-	del, get := s.Cases[0], s.Cases[1]
+	// Sorted by method with destructive DELETE last
+	// (lane G 2026-12-23), regardless of input order.
+	get, del := s.Cases[0], s.Cases[1]
 	if del.Method != "DELETE" || get.Method != "GET" {
 		t.Fatalf("cases not sorted by method: %s, %s", del.Method, get.Method)
 	}
@@ -215,16 +216,17 @@ func TestManifestArtefact(t *testing.T) {
 		m.BaseURLEnv != DefaultBaseURLEnv || m.Package != DefaultPackageName {
 		t.Errorf("manifest header wrong: %+v", m)
 	}
-	if len(m.Cases) != 2 || m.Cases[0].ID != "delete-invoice" || m.Cases[1].ID != "get-api-v1-orders-id" {
+	if len(m.Cases) != 2 || m.Cases[0].ID != "get-api-v1-orders-id" || m.Cases[1].ID != "delete-invoice" {
 		t.Fatalf("manifest cases wrong: %+v", m.Cases)
 	}
-	get := m.Cases[1]
+	get := m.Cases[0]
 	if get.URLTemplate != "/api/v1/orders/{id}" || get.ObjectID != "ord-1001" ||
 		get.Path != "/api/v1/orders/ord-1001" {
 		t.Errorf("manifest get case wrong: %+v", get)
 	}
-	if len(get.Checks) != 5 || get.Checks[0] != "owner_positive_control" ||
-		get.Checks[4] != "cross_identity_canary_absent" {
+	if len(get.Checks) != 6 || get.Checks[0] != "owner_positive_control" ||
+		get.Checks[1] != "owner_canary_present" ||
+		get.Checks[5] != "cross_identity_canary_absent" {
 		t.Errorf("manifest checks wrong: %v", get.Checks)
 	}
 	if !strings.HasSuffix(s.Manifest, "\n") {

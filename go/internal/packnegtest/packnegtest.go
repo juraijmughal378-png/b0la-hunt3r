@@ -28,7 +28,21 @@
 //     path shape, duplicate case, token-env collision) is
 //     skipped with negtest's reason instead of failing the
 //     whole suite, so one malformed pack cannot block the
-//     regression tests for every other finding.
+//     regression tests for every other finding. The same
+//     holds across findings: a canary env squatting on
+//     another finding's token env, and findings beyond
+//     negtest's 500-case suite cap, are per-finding skips.
+//   - A record that contradicts itself never converts: a
+//     CONFIRMED verdict beside a known refusal/downgrade
+//     rule (shared_baseline in any spelling included), an
+//     accessed exchange not made as the attacker, two
+//     different accessed exchanges, or a reproduction of a
+//     different request. Ambiguity is a skip, never
+//     last-wins.
+//   - Skip reasons are safe to log: they never quote the
+//     accessed URL (query, fragment, userinfo and matrix
+//     parameters are where credentials ride), a free-text
+//     rule, or an oversized descriptor value.
 //
 // Mapping from an evidence pack (FromPack / FromContract):
 //
@@ -55,7 +69,10 @@
 //	                                 the reproduction exchange
 //	                                 is never substituted)
 //	owner_baseline exchange       -> OwnerStatus, only when
-//	                                 its method equals the
+//	                                 it is unambiguous, made
+//	                                 as the owner, for the
+//	                                 same path, and its
+//	                                 method equals the
 //	                                 accessed method (a GET
 //	                                 baseline says nothing
 //	                                 about the status a DELETE
@@ -94,12 +111,29 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidence"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/negtest"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
+)
+
+// Bounds mirroring negtest's descriptor limits, checked
+// in the adapter so an oversized value is skipped with a
+// bounded generic reason instead of a trial-validation
+// error quoting the whole value into logs (wave13C).
+const (
+	maxSuiteCases   = 500 // negtest's suite cap
+	maxTemplateLen  = 512
+	maxBodyLen      = 8192
+	maxIdentityLen  = 64
+	maxIDLen        = 64
+	maxObjectIDLen  = 128
+	maxCanaryEnvLen = 128
+	maxContentType  = 255
+	maxMethodLen    = 32
 )
 
 // PackFinding is one evidence-pack finding in adapter form:
@@ -172,6 +206,14 @@ type PackFinding struct {
 	CanaryEnv               string
 	EnforcedStatuses        []int
 	UnauthenticatedStatuses []int
+
+	// invalid is a pack-level inconsistency found by
+	// FromContract (ambiguous or misattributed exchanges).
+	// Convert skips the finding with this reason. It is
+	// unexported: a caller who wants to override a pack's
+	// exchanges builds a PackFinding directly instead of
+	// editing the mapped one back into convertibility.
+	invalid string
 }
 
 // Skipped is one finding that did not convert, with the
@@ -198,7 +240,13 @@ type Result struct {
 // FromContract maps one proofcontract.Pack to adapter form
 // per the package-doc mapping. It never guesses: a pack
 // with no accessed exchange yields empty Method/URL, which
-// Convert then skips with a reason.
+// Convert then skips with a reason, and a pack whose
+// exchanges are ambiguous or misattributed yields a
+// finding Convert skips as inconsistent (wave13C: the
+// exchanges are the provenance of the proof, so two
+// different accessed exchanges must not resolve
+// last-wins, and an accessed exchange not made as the
+// attacker proves no cross-identity hole).
 func FromContract(pack proofcontract.Pack) PackFinding {
 	f := PackFinding{
 		Title:    pack.Finding.Title,
@@ -206,7 +254,11 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 		Owner:    pack.Identities.Owner,
 		Attacker: pack.Identities.AccessedAs,
 	}
-	switch pack.Oracle.Verdict {
+	// Verdict spellings are read as Convert reads them
+	// (case/space-insensitive), so a case-variant
+	// "Confirmed" pack still gets the reproduction gate
+	// instead of a false "not reportable" skip.
+	switch strings.ToLower(strings.TrimSpace(pack.Oracle.Verdict)) {
 	case proofcontract.VerdictConfirmed:
 		f.Verdict = string(oracle.Confirmed)
 		// The pack has no reportable flag; reproduction is
@@ -220,28 +272,94 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 	default:
 		f.Verdict = pack.Oracle.Verdict
 	}
-	if pack.Oracle.Rule == oracle.RuleSharedBaseline {
+	if normalizeRule(pack.Oracle.Rule) == oracle.RuleSharedBaseline {
 		f.SharedDowngraded = true
 	}
-	var baseline *proofcontract.Exchange
-	for i := range pack.Exchanges {
-		ex := &pack.Exchanges[i]
-		switch ex.Role {
+
+	var accessed, baselines, reproductions []proofcontract.Exchange
+	for _, ex := range pack.Exchanges {
+		switch strings.ToLower(strings.TrimSpace(ex.Role)) {
 		case proofcontract.RoleAccessed:
-			f.Method = ex.Method
-			f.URL = ex.URL
+			accessed = append(accessed, ex)
 		case proofcontract.RoleOwnerBaseline:
-			baseline = ex
+			baselines = append(baselines, ex)
+		case proofcontract.RoleReproduction:
+			reproductions = append(reproductions, ex)
 		}
 	}
+
+	// The accessed exchange is the request the suite will
+	// pin. Identical duplicates are one exchange recorded
+	// twice; different ones are ambiguous provenance.
+	distinctAccessed := distinctExchanges(accessed, false)
+	if len(distinctAccessed) > 1 {
+		f.invalid = "ambiguous pack: multiple different accessed exchanges, so which request proved the finding is never guessed"
+		return f
+	}
+	if len(distinctAccessed) == 1 {
+		ex := distinctAccessed[0]
+		f.Method = ex.Method
+		f.URL = ex.URL
+		if strings.TrimSpace(ex.Identity) != strings.TrimSpace(pack.Identities.AccessedAs) {
+			f.invalid = "inconsistent pack: the accessed exchange was not made as the attacker (accessed-as) identity, so it proves no cross-identity hole"
+			return f
+		}
+		// A reproduction of a different request does not
+		// reproduce this finding, whatever the
+		// reproduction counters claim.
+		for _, rep := range reproductions {
+			if strings.TrimSpace(rep.Identity) != strings.TrimSpace(pack.Identities.AccessedAs) ||
+				!strings.EqualFold(strings.TrimSpace(rep.Method), strings.TrimSpace(ex.Method)) ||
+				strings.TrimSpace(rep.URL) != strings.TrimSpace(ex.URL) {
+				f.invalid = "inconsistent pack: the reproduction exchange is a different request from the accessed exchange, so the finding was not reproduced"
+				return f
+			}
+		}
+	}
+
 	// The baseline status only describes the owner positive
-	// control when the baseline used the same method; a GET
-	// fetch baseline must not set the expected DELETE status.
-	if baseline != nil && f.Method != "" &&
-		strings.EqualFold(strings.TrimSpace(baseline.Method), strings.TrimSpace(f.Method)) {
-		f.OwnerStatus = baseline.Status
+	// control when the baseline is unambiguous, was made
+	// as the owner, fetched the same path, and used the
+	// same method; a GET fetch baseline must not set the
+	// expected DELETE status, and another object's status
+	// must not be borrowed either. Baseline ambiguity
+	// drops the status, not the finding.
+	if distinct := distinctExchanges(baselines, true); len(distinct) == 1 && f.Method != "" {
+		baseline := distinct[0]
+		accessedPath, accessedReason := pathFromURL(f.URL)
+		baselinePath, baselineReason := pathFromURL(baseline.URL)
+		if strings.TrimSpace(baseline.Identity) == strings.TrimSpace(pack.Identities.Owner) &&
+			strings.EqualFold(strings.TrimSpace(baseline.Method), strings.TrimSpace(f.Method)) &&
+			accessedReason == "" && baselineReason == "" && accessedPath == baselinePath {
+			f.OwnerStatus = baseline.Status
+		}
 	}
 	return f
+}
+
+// distinctExchanges collapses exchanges that agree on the
+// fields the adapter reads. Status counts only for
+// baselines, whose whole contribution is their status;
+// hashes and redaction flags are provenance the adapter
+// does not read and do not create ambiguity here.
+func distinctExchanges(exchanges []proofcontract.Exchange, statusMatters bool) []proofcontract.Exchange {
+	var out []proofcontract.Exchange
+	seen := map[string]bool{}
+	for _, ex := range exchanges {
+		key := strings.Join([]string{
+			strings.TrimSpace(ex.Identity),
+			strings.ToUpper(strings.TrimSpace(ex.Method)),
+			strings.TrimSpace(ex.URL),
+		}, "\x00")
+		if statusMatters {
+			key += "\x00" + strconv.Itoa(ex.Status)
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, ex)
+		}
+	}
+	return out
 }
 
 // FromPack maps one evidence.Pack (its contract core) to
@@ -279,7 +397,7 @@ func Convert(inputs []PackFinding) Result {
 	var candidates []candidate
 	skip := func(i int, in PackFinding, reason string) {
 		skipped = append(skipped, Skipped{
-			Index: i, ID: in.ID, Title: in.Title,
+			Index: i, ID: strings.TrimSpace(in.ID), Title: in.Title,
 			Verdict: in.Verdict, Reason: reason,
 		})
 	}
@@ -297,6 +415,17 @@ func Convert(inputs []PackFinding) Result {
 	sort.Slice(candidates, func(a, b int) bool {
 		return findingKey(candidates[a].finding) < findingKey(candidates[b].finding)
 	})
+
+	// Every candidate's token envs, so a canary env
+	// squatting on another finding's token env is caught
+	// here as a per-finding skip. Trial-generating one
+	// finding cannot see it, and negtest.Generate would
+	// otherwise reject the whole suite for it (wave13C).
+	tokenEnvs := map[string]bool{}
+	for _, c := range candidates {
+		tokenEnvs["BOLA_NEGTEST_TOKEN_"+envSuffix(c.finding.Owner)] = true
+		tokenEnvs["BOLA_NEGTEST_TOKEN_"+envSuffix(c.finding.Attacker)] = true
+	}
 
 	var findings []negtest.Finding
 	seenCase := map[string]bool{}
@@ -334,6 +463,25 @@ func Convert(inputs []PackFinding) Result {
 		}
 		if collision != "" {
 			skip(c.index, c.input, collision)
+			continue
+		}
+		// A canary env equal to a token env would make
+		// the suite compare bodies against a bearer token
+		// instead of the planted marker. Sharing one
+		// canary env across cases stays allowed.
+		if f.CanaryEnv != "" && tokenEnvs[f.CanaryEnv] {
+			skip(c.index, c.input, fmt.Sprintf(
+				"canary env var %q is also an identity token env var in this batch: the canary check would read a token, not the marker",
+				f.CanaryEnv))
+			continue
+		}
+		// negtest caps a suite at 500 cases; excess
+		// findings (in deterministic order) are skipped
+		// with a reason instead of failing Generate whole.
+		if len(findings) >= maxSuiteCases {
+			skip(c.index, c.input, fmt.Sprintf(
+				"over the %d-case suite limit: split the batch so every converted finding is pinned",
+				maxSuiteCases))
 			continue
 		}
 		seenCase[caseKey] = true
@@ -390,12 +538,29 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 	case verdict == string(oracle.Inconclusive):
 		return negtest.Finding{}, skipReason("verdict INCONCLUSIVE: the finding was not proven, so there is no hole to pin", in.Rule)
 	case verdict != string(oracle.Confirmed):
-		return negtest.Finding{}, fmt.Sprintf(
-			"unknown verdict %q: only CONFIRMED reportable findings convert", in.Verdict)
+		// Quote the verdict only in plain enum shape; a
+		// free-text verdict is withheld, never echoed
+		// into a log-bound reason verbatim (wave13C).
+		if plainEnumShape(strings.TrimSpace(in.Verdict)) {
+			return negtest.Finding{}, fmt.Sprintf(
+				"unknown verdict %q: only CONFIRMED reportable findings convert", strings.TrimSpace(in.Verdict))
+		}
+		return negtest.Finding{},
+			"unknown verdict [withheld: not a plain verdict name]: only CONFIRMED reportable findings convert"
 	}
-	if in.SharedDowngraded || in.Rule == oracle.RuleSharedBaseline {
+	rule := normalizeRule(in.Rule)
+	if in.SharedDowngraded || rule == oracle.RuleSharedBaseline {
 		return negtest.Finding{}, skipReason(
 			"shared-downgraded: the canary also appeared in the accessed-as baseline, so shared-by-design access was not ruled out",
+			in.Rule)
+	}
+	// A known refusal/downgrade rule beside CONFIRMED is
+	// a contradictory record, not a proven hole: the rule
+	// says access was refused, shared, reflected or
+	// otherwise unproven, whatever the verdict claims.
+	if nonConfirmingRules[rule] {
+		return negtest.Finding{}, skipReason(
+			"inconsistent record: verdict CONFIRMED beside a refusal/downgrade rule, so the finding was not proven",
 			in.Rule)
 	}
 	if !in.Reportable {
@@ -403,10 +568,17 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 			"CONFIRMED but not reportable: no second clean reproduction, so the finding is not proven to the pack bar",
 			in.Rule)
 	}
+	if in.invalid != "" {
+		return negtest.Finding{}, in.invalid
+	}
 
 	method := strings.ToUpper(strings.TrimSpace(in.Method))
 	if method == "" {
 		return negtest.Finding{}, "missing method: the accessed exchange method is required and is never guessed"
+	}
+	if len(method) > maxMethodLen {
+		return negtest.Finding{}, fmt.Sprintf(
+			"method is %d bytes, over the %d-byte limit", len(method), maxMethodLen)
 	}
 	owner := strings.TrimSpace(in.Owner)
 	attacker := strings.TrimSpace(in.Attacker)
@@ -417,8 +589,15 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 		return negtest.Finding{}, "missing attacker (accessed-as) identity: identities are never guessed"
 	}
 	if strings.EqualFold(owner, attacker) {
+		// The label is not quoted: at this point it has
+		// not passed any identity-shape check, and a
+		// crafted label must not reach a log-bound reason.
+		return negtest.Finding{},
+			"owner and attacker are the same identity: a cross-identity check needs two distinct identities"
+	}
+	if len(owner) > maxIdentityLen || len(attacker) > maxIdentityLen {
 		return negtest.Finding{}, fmt.Sprintf(
-			"owner and attacker are the same identity %q: a cross-identity check needs two distinct identities", owner)
+			"identity label is over the %d-byte limit", maxIdentityLen)
 	}
 
 	template := strings.TrimSpace(in.URLTemplate)
@@ -435,18 +614,51 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 		}
 	}
 
+	// Oversized fields skip with a bounded generic reason
+	// here, rather than a trial-validation error quoting
+	// the whole value (wave13C).
+	id := strings.TrimSpace(in.ID)
+	canaryEnv := strings.TrimSpace(in.CanaryEnv)
+	contentType := strings.ToLower(strings.TrimSpace(in.ContentType))
+	for _, bound := range []struct {
+		what string
+		n    int
+		max  int
+	}{
+		{"finding id", len(id), maxIDLen},
+		{"url template", len(template), maxTemplateLen},
+		{"object id", len(objectID), maxObjectIDLen},
+		{"canary env var", len(canaryEnv), maxCanaryEnvLen},
+		{"content type", len(contentType), maxContentType},
+		{"request body", len(in.RequestBody), maxBodyLen},
+	} {
+		if bound.n > bound.max {
+			return negtest.Finding{}, fmt.Sprintf(
+				"%s is %d bytes, over the %d-byte limit", bound.what, bound.n, bound.max)
+		}
+	}
+	// A credential matrix parameter (;jsessionid=...) is
+	// a session riding in the path; pinning the concrete
+	// path would embed it in every artefact. The query
+	// string is already refused for the same reason.
+	if name := matrixCredentialParam(template); name != "" {
+		return negtest.Finding{}, fmt.Sprintf(
+			"url template carries credential matrix parameter %q: credentials are never embedded in the generated suite (supply a clean URLTemplate)",
+			name)
+	}
+
 	f := negtest.Finding{
-		ID:                      strings.TrimSpace(in.ID),
+		ID:                      id,
 		Method:                  method,
 		URLTemplate:             template,
 		ObjectID:                objectID,
 		Owner:                   owner,
 		Attacker:                attacker,
-		CanaryEnv:               strings.TrimSpace(in.CanaryEnv),
-		EnforcedStatuses:        append([]int(nil), in.EnforcedStatuses...),
-		UnauthenticatedStatuses: append([]int(nil), in.UnauthenticatedStatuses...),
+		CanaryEnv:               canaryEnv,
+		EnforcedStatuses:        canonicalStatuses(in.EnforcedStatuses),
+		UnauthenticatedStatuses: canonicalStatuses(in.UnauthenticatedStatuses),
 		RequestBody:             in.RequestBody,
-		ContentType:             strings.TrimSpace(in.ContentType),
+		ContentType:             contentType,
 	}
 	if in.OwnerStatus != 0 {
 		if in.OwnerStatus < 200 || in.OwnerStatus > 299 {
@@ -471,6 +683,9 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 // verdict spellings to the oracle form. Unknown spellings
 // pass through upper-cased so the caller can name them.
 func normalizeVerdict(v string) string {
+	if len(strings.TrimSpace(v)) > 32 {
+		return "\x00unknown"
+	}
 	switch strings.ToUpper(strings.TrimSpace(v)) {
 	case "":
 		return ""
@@ -485,53 +700,299 @@ func normalizeVerdict(v string) string {
 	}
 }
 
-func skipReason(reason, rule string) string {
-	if rule = strings.TrimSpace(rule); rule != "" {
-		return reason + " (rule: " + rule + ")"
+// normalizeRule folds rule spellings the way verdict
+// spellings are folded (case, surrounding space, hyphen
+// or space separators), so "Shared-Baseline" cannot slip
+// a shared downgrade past the exact oracle spelling.
+func normalizeRule(rule string) string {
+	if len(strings.TrimSpace(rule)) > 128 {
+		return "\x00too-long"
 	}
-	return reason
+	rule = strings.ToLower(strings.TrimSpace(rule))
+	var b strings.Builder
+	lastUnderscore := true // also trims leading separators
+	for _, r := range rule {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			b.WriteRune(r)
+			lastUnderscore = false
+		case r == '_' || r == '-' || r == '.' || r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			if !lastUnderscore {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		default:
+			// Any other byte stays, so a free-text rule
+			// can never normalise into a known rule name.
+			b.WriteRune(r)
+			lastUnderscore = false
+		}
+	}
+	return strings.TrimRight(b.String(), "_")
+}
+
+// nonConfirmingRules are the known oracle/BFLA rules that
+// decide against a finding. Beside CONFIRMED they mark a
+// contradictory record. Unknown rules are not listed:
+// a future confirming rule must not be blocked by a
+// stale adapter, and an unknown rule beside CONFIRMED
+// is the operator's record to stand behind.
+var nonConfirmingRules = map[string]bool{
+	"access_refused": true, "no_private_data": true,
+	"transport_error": true, "server_error": true,
+	"redirect": true, "reflected_input": true,
+	"public_access": true, "unproven_2xx": true,
+	"empty_response": true, "object_without_marker": true,
+	"cache_leak": true, "same_identity": true,
+	"control_failed":  true,
+	"state_unchanged": true, "state_ambiguous": true,
+	"no_canary_pre_state":             true,
+	"function_refused":                true,
+	"function_public_access":          true,
+	"function_no_privileged_proof":    true,
+	"function_not_reproduced":         true,
+	"function_state_already_effected": true,
+	"function_state_ambiguous":        true,
+	"function_served_unproven":        true,
+	"function_redirect":               true,
+	"function_reflected_input":        true,
+	"function_server_error":           true,
+	"function_transport_error":        true,
+	"admin_baseline_failed":           true,
+	"function_control_failed":         true,
+}
+
+// confirmingRules are the known rules that can decide for
+// a finding. Together with nonConfirmingRules and the
+// shared-baseline rule they are the only rule names a
+// skip reason will print: a rule is free text in a
+// crafted pack, and a reason is log-bound, so an unknown
+// rule (newline injection, a pasted token) is withheld
+// rather than echoed (wave13C).
+var confirmingRules = map[string]bool{
+	"canary_marker_match":            true,
+	"owner_private_value_match":      true,
+	"state_deleted_by_other":         true,
+	"state_altered_by_other":         true,
+	"function_privileged_proof":      true,
+	"function_state_effect_verified": true,
+}
+
+func skipReason(reason, rule string) string {
+	normalized := normalizeRule(rule)
+	switch {
+	case normalized == "":
+		return reason
+	case confirmingRules[normalized] || nonConfirmingRules[normalized] ||
+		normalized == oracle.RuleSharedBaseline:
+		return reason + " (rule: " + normalized + ")"
+	default:
+		return reason + " (rule: [withheld: not a known rule name])"
+	}
+}
+
+// plainEnumShape reports whether v is a short plain enum
+// name safe to quote in a skip reason.
+func plainEnumShape(v string) bool {
+	if v == "" || len(v) > 32 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		switch {
+		case ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z':
+		case i > 0 && (ch >= '0' && ch <= '9' || ch == '_' || ch == '-'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalStatuses copies a status set into sorted,
+// de-duplicated form (nil when empty), so spelling
+// variants of one finding convert identically and the
+// input slice is never mutated or aliased.
+func canonicalStatuses(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := append([]int(nil), in...)
+	sort.Ints(out)
+	kept := out[:1]
+	for _, status := range out[1:] {
+		if status != kept[len(kept)-1] {
+			kept = append(kept, status)
+		}
+	}
+	return kept
+}
+
+// matrixCredentialParam returns the normalised name of
+// the first credential-bearing matrix parameter
+// (;jsessionid=...) in a path template, or "". Names
+// mirror proofcontract's credential query/fragment
+// names; a redacted or empty value is not a leak.
+func matrixCredentialParam(template string) string {
+	for _, seg := range strings.Split(template, "/") {
+		_, params, found := strings.Cut(seg, ";")
+		if !found {
+			continue
+		}
+		for _, pair := range strings.Split(pctDecode(params), ";") {
+			name, value, _ := strings.Cut(pair, "=")
+			name = normalizeParamName(name)
+			if !isCredentialName(name) {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(pctDecode(value))) {
+			case "", "redacted", "<redacted>", "[redacted]", "***":
+				continue
+			}
+			return name
+		}
+	}
+	return ""
+}
+
+func normalizeParamName(name string) string {
+	name = strings.ToLower(pctDecode(strings.ReplaceAll(name, "+", " ")))
+	return strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(name)
+}
+
+func isCredentialName(name string) bool {
+	switch name {
+	case "token", "password", "passwd", "pwd", "secret",
+		"session", "session_id", "sessionid", "sid",
+		"phpsessid", "jsessionid", "auth", "authorization",
+		"cookie", "credential", "credentials", "signature",
+		"apikey", "x_amz_signature", "x_amz_credential":
+		return true
+	}
+	return strings.HasSuffix(name, "_token") ||
+		strings.HasSuffix(name, "_key") ||
+		strings.HasSuffix(name, "_secret") ||
+		strings.HasSuffix(name, "_password")
+}
+
+// pctDecode decodes well-formed %XX escapes and leaves
+// anything else untouched; it exists so an encoded
+// parameter name (%6asessionid) is recognised.
+func pctDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexDigit(s[i+1]); ok1 {
+				if lo, ok2 := hexDigit(s[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexDigit(ch byte) (byte, bool) {
+	switch {
+	case ch >= '0' && ch <= '9':
+		return ch - '0', true
+	case ch >= 'a' && ch <= 'f':
+		return ch - 'a' + 10, true
+	case ch >= 'A' && ch <= 'F':
+		return ch - 'A' + 10, true
+	}
+	return 0, false
 }
 
 // pathFromURL extracts the bare path negtest requires from
 // an accessed-exchange URL. Host is dropped (the generated
 // suite reads its base URL from the environment); a query
-// string or fragment is a skip, never a silent drop.
+// string or fragment is a skip, never a silent drop. Only
+// an http/https URL or a bare absolute path converts: a
+// file/ftp/ws URL, a scheme-relative or opaque form,
+// userinfo, and literal whitespace/backslash are
+// ambiguous records, not HTTP paths (wave13C). Reasons
+// never quote the URL — its query, fragment and userinfo
+// are where credentials ride, and even url.Parse errors
+// embed the raw string.
 func pathFromURL(raw string) (string, string) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", "missing path: the accessed exchange URL is required and is never guessed"
 	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= ' ' || raw[i] == 0x7f || raw[i] == '\\' {
+			return "", "accessed URL contains whitespace, a control character or a backslash: it is not a well-formed HTTP URL and is never reinterpreted"
+		}
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Sprintf("unparseable accessed URL %q: %v", raw, err)
+		return "", "unparseable accessed URL: the path is never guessed"
 	}
 	if u.RawQuery != "" || u.ForceQuery {
-		return "", fmt.Sprintf(
-			"accessed URL %q carries a query string: it is never silently dropped (supply URLTemplate explicitly if the query is not load-bearing)", raw)
+		return "", "accessed URL carries a query string: it is never silently dropped (supply URLTemplate explicitly if the query is not load-bearing)"
 	}
-	if u.Fragment != "" {
-		return "", fmt.Sprintf(
-			"accessed URL %q carries a fragment: it is never silently dropped (supply URLTemplate explicitly)", raw)
+	if u.Fragment != "" || u.RawFragment != "" || strings.Contains(raw, "#") {
+		return "", "accessed URL carries a fragment: it is never silently dropped (supply URLTemplate explicitly)"
+	}
+	if u.User != nil {
+		return "", "accessed URL carries userinfo/credentials: credentials are never silently dropped or embedded"
+	}
+	switch {
+	case u.Scheme != "":
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return "", "accessed URL scheme is not http or https: only an HTTP(S) accessed exchange or a bare absolute path converts"
+		}
+		if u.Opaque != "" {
+			return "", "accessed URL is in opaque form with no host/path structure: the path is never guessed"
+		}
+		if u.Host == "" {
+			return "", "accessed URL has a scheme but no host: the target is ambiguous and is never guessed"
+		}
+	case u.Host != "" || u.Opaque != "":
+		return "", "accessed URL is scheme-relative or opaque: the scheme is never guessed (supply an http/https URL or a bare absolute path)"
 	}
 	path := u.EscapedPath()
 	if path == "" {
-		return "", fmt.Sprintf(
-			"accessed URL %q has no path: the path is never guessed", raw)
+		return "", "accessed URL has no path: the path is never guessed"
 	}
 	if !strings.HasPrefix(path, "/") {
-		return "", fmt.Sprintf(
-			"accessed URL %q is not an absolute path: the path is never guessed", raw)
+		return "", "accessed URL is not an absolute path: the path is never guessed"
 	}
 	return path, ""
 }
 
-// findingKey is the deterministic sort key for converted
-// findings, mirroring negtest's own case ordering.
+// findingKey is the total deterministic sort key for
+// converted findings. It covers every suite-affecting
+// field, so which copy of a duplicate case is kept never
+// depends on input order (wave13C: the old key omitted
+// owner statuses, status sets, canary env and content
+// type, and the unstable sort kept whichever came
+// first). Candidate fields have all passed negtest
+// validation, so none contains the NUL separator.
 func findingKey(f negtest.Finding) string {
 	return strings.Join([]string{
 		strings.ToUpper(f.Method), f.URLTemplate, f.ObjectID,
-		f.Owner, f.Attacker, f.ID, f.RequestBody,
+		f.Owner, f.Attacker, f.ID, f.CanaryEnv, f.ContentType,
+		f.RequestBody,
+		statusKey(f.EnforcedStatuses),
+		statusKey(f.UnauthenticatedStatuses),
+		statusKey(f.OwnerStatuses),
 	}, "\x00")
+}
+
+func statusKey(statuses []int) string {
+	parts := make([]string, len(statuses))
+	for i, status := range statuses {
+		parts[i] = strconv.Itoa(status)
+	}
+	return strings.Join(parts, ",")
 }
 
 // envSuffix mirrors negtest's identity-to-env-var fold

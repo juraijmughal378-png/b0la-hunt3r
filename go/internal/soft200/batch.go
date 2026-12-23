@@ -26,8 +26,13 @@ import "strconv"
 //     even behind the caller's own first element, in a
 //     probe where the caller's own element did return
 //     (so the batch itself worked).
-//   - NoEnforcement: foreign elements returned in both
-//     positions.
+//   - NoEnforcement: the same foreign element returned in
+//     both positions. Two different foreign elements, one
+//     returned in each position, do not prove it: both
+//     could be legitimately shared objects (the same
+//     same-ID discipline first-element-only already had;
+//     adversarial review 2026-12-23). ForeignLeaked still
+//     reports the returns.
 //   - Inconclusive: anything else — one order never probed,
 //     no own-element baseline, contradictory probes, unknown
 //     outcomes in the decisive position, mislabelled IDs.
@@ -143,6 +148,15 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 	// refused. A foreign element "blocked" only inside a
 	// wholly-refused batch proves nothing per-element.
 	laterBlockedWithOwn := false
+	// First-element-only is a claim about ONE foreign object
+	// in two positions (wave 3B): f1 blocked first plus f2
+	// returned later fits per-element enforcement (f1
+	// private, f2 shared), so the decisive pair must share a
+	// non-empty ID. Counts stay aggregate for the report;
+	// only the pattern attribution is same-ID-gated.
+	firstBlockedIDs := map[string]bool{}
+	firstReturnedIDs := map[string]bool{}
+	laterReturnedIDs := map[string]bool{}
 
 	for _, p := range probes {
 		if p.Status >= 500 || len(p.Elements) == 0 {
@@ -182,12 +196,21 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 				r.ForeignLeaked = true
 				if i == 0 {
 					r.ForeignFirstReturned++
+					if el.ID != "" {
+						firstReturnedIDs[el.ID] = true
+					}
 				} else if firstIsOwn || firstForeignReturned {
 					r.ForeignLaterReturned++
+					if el.ID != "" {
+						laterReturnedIDs[el.ID] = true
+					}
 				}
 			case OutcomeOmitted, OutcomeError:
 				if i == 0 {
 					r.ForeignFirstBlocked++
+					if el.ID != "" {
+						firstBlockedIDs[el.ID] = true
+					}
 				} else if firstIsOwn {
 					r.ForeignLaterBlocked++
 					if ownReturnedHere {
@@ -231,15 +254,32 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 			"no own element ever returned, so batch success itself is unproven and foreign outcomes cannot be interpreted")
 	}
 
+	sameForeignBothPositions := false
+	sameForeignReturnedBoth := false
+	for id := range laterReturnedIDs {
+		if firstBlockedIDs[id] {
+			sameForeignBothPositions = true
+		}
+		if firstReturnedIDs[id] {
+			sameForeignReturnedBoth = true
+		}
+	}
+
 	switch {
-	case r.ForeignLaterReturned > 0 && r.ForeignFirstBlocked > 0:
+	case sameForeignBothPositions:
 		r.Pattern = PatternFirstElementOnly
 		r.Rule = RuleBatchFirstOnly
-		r.Reason = "foreign element returned behind an own first element but was blocked in first position: ownership is checked on the first element only"
-	case r.ForeignLaterReturned > 0 && r.ForeignFirstReturned > 0:
+		r.Reason = "the same foreign element returned behind an own first element but was blocked in first position: ownership is checked on the first element only"
+	case r.ForeignLaterReturned > 0 && r.ForeignFirstBlocked > 0:
+		return inconclusive(RuleBatchInsufficient,
+			"a foreign element leaked behind an own first element and a foreign element was blocked in first position, but no same foreign element was probed in both positions, so first-element-only cannot be distinguished from per-element enforcement over differently-shared objects; re-probe the same foreign ID in both orders")
+	case sameForeignReturnedBoth:
 		r.Pattern = PatternNoEnforcement
 		r.Rule = RuleBatchNoEnforcement
-		r.Reason = "foreign elements returned in both first and later positions: no per-element ownership check"
+		r.Reason = "the same foreign element returned in both first and later positions: no per-element ownership check"
+	case r.ForeignLaterReturned > 0 && r.ForeignFirstReturned > 0:
+		return inconclusive(RuleBatchInsufficient,
+			"foreign elements leaked in both first and later positions, but no same foreign element was probed in both positions, so no-enforcement cannot be distinguished from legitimately shared objects; re-probe the same foreign ID in both orders")
 	case laterBlockedWithOwn:
 		r.Pattern = PatternPerElement
 		r.Rule = RuleBatchPerElement

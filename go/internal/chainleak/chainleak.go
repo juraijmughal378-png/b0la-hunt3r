@@ -73,7 +73,7 @@ var (
 	compactUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
 	dateRe        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}([t ].*)?$`)
 	ulidRe        = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$`)
-	gqlArgRe      = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\[[^\]]*\]|"?-?[A-Za-z0-9][A-Za-z0-9_.-]{3,}"?)`)
+	gqlArgRe      = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\[(?:\\.|"(?:\\.|[^"\\])*"|[^\]"])*\]|"(?:\\.|[^"\\])*"|-?[A-Za-z0-9][A-Za-z0-9_.-]{3,})`)
 	xmlTagRe      = regexp.MustCompile(`<([A-Za-z_][\w:.-]*)[^>]*>([^<]+)</[A-Za-z_][\w:.-]*>`)
 	xmlAttrRe     = regexp.MustCompile(`([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 	xmlCdataRe    = regexp.MustCompile(`(?s)<!\[CDATA\[(.*?)\]\]>`)
@@ -235,6 +235,43 @@ func unwrapIDSpelling(v string) string {
 // enough to track: a UUID, a 24-hex ObjectId, a string of at
 // least 8 characters, or a number of at least 4 digits.
 // Placeholder/sentinel shapes never qualify.
+var floatIDRe = regexp.MustCompile(`^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$`)
+
+// integralFloatID canonicalises an integral float spelling
+// of a numeric ID ("123456.0", "1.23456e5") to the integer
+// it names, mirroring scalarString's JSON-number rule for
+// the string spelling. At least four mantissa digits are
+// required, so a short token ("1e5", "42.0") never becomes
+// a tracked identifier through the exponent, and length /
+// exponent are capped like scalarString.
+func integralFloatID(v string) (string, bool) {
+	if !strings.ContainsAny(v, ".eE") || len(v) > 40 ||
+		!floatIDRe.MatchString(v) {
+		return "", false
+	}
+	mantissa := v
+	if i := strings.IndexAny(v, "eE"); i >= 0 {
+		if exp := strings.TrimLeft(v[i+1:], "+-"); len(exp) > 2 {
+			return "", false
+		}
+		mantissa = v[:i]
+	}
+	digits := 0
+	for _, r := range mantissa {
+		if r >= '0' && r <= '9' {
+			digits++
+		}
+	}
+	if digits < 4 {
+		return "", false
+	}
+	rat, ok := new(big.Rat).SetString(v)
+	if !ok || !rat.IsInt() {
+		return "", false
+	}
+	return rat.Num().String(), true
+}
+
 func strongValue(v string) bool {
 	v = unwrapIDSpelling(v)
 	// No identifier is kilobytes long; an over-long value
@@ -251,6 +288,9 @@ func strongValue(v string) bool {
 	}
 	if numericRe.MatchString(v) {
 		return len(strings.TrimLeft(v, "+-")) >= 4
+	}
+	if integer, ok := integralFloatID(v); ok {
+		return len(strings.TrimLeft(integer, "-")) >= 4
 	}
 	// Runes, not bytes: a 4-rune multibyte word is not an
 	// 8-character identifier (wave9).
@@ -274,6 +314,9 @@ func canonicalValue(v string) string {
 	if compactUUIDRe.MatchString(v) {
 		lower := strings.ToLower(v)
 		return lower[:8] + "-" + lower[8:12] + "-" + lower[12:16] + "-" + lower[16:20] + "-" + lower[20:]
+	}
+	if integer, ok := integralFloatID(v); ok {
+		return integer
 	}
 	if numericRe.MatchString(v) {
 		sign := ""
@@ -703,14 +746,7 @@ func idFields(v any, out map[string][]string) {
 						if !isIDLike(m[1]) && !(isList && isPluralIDLike(m[1])) {
 							continue
 						}
-						tokens := []string{raw}
-						if isList {
-							tokens = strings.FieldsFunc(strings.Trim(raw, "[]"), func(r rune) bool {
-								return r == ',' || r == ' ' || r == '\t'
-							})
-						}
-						for _, token := range tokens {
-							token = strings.Trim(token, `"'`)
+						for _, token := range gqlArgTokens(raw) {
 							if strongValue(token) {
 								name := cleanFieldName(m[1])
 								out[name] = append(out[name], canonicalValue(token))
@@ -731,6 +767,80 @@ func idFields(v any, out map[string][]string) {
 			idFields(item, out)
 		}
 	}
+}
+
+// gqlArgTokens splits a GraphQL argument literal into
+// its values: a list's elements or the scalar itself.
+// Quoted strings are unescaped (\uXXXX, \/, \" …) and
+// keep their full charset — an opaque base64-shaped ID
+// ("abc+def/ghi=") is one value, not fragments.
+func gqlArgTokens(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "[") {
+		return []string{gqlUnquote(raw)}
+	}
+	var tokens []string
+	inner := strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
+	for i := 0; i < len(inner); {
+		for i < len(inner) && (inner[i] == ',' || inner[i] == ' ' ||
+			inner[i] == '\t' || inner[i] == '\n' || inner[i] == '\r') {
+			i++
+		}
+		if i >= len(inner) {
+			break
+		}
+		if inner[i] == '"' {
+			j := i + 1
+			for j < len(inner) {
+				if inner[j] == '\\' {
+					j += 2
+					continue
+				}
+				if inner[j] == '"' {
+					j++
+					break
+				}
+				j++
+			}
+			if j > len(inner) {
+				j = len(inner)
+			}
+			tokens = append(tokens, gqlUnquote(inner[i:j]))
+			i = j
+			continue
+		}
+		j := i
+		for j < len(inner) && !strings.ContainsRune(", \t\n\r", rune(inner[j])) {
+			j++
+		}
+		tokens = append(tokens, inner[i:j])
+		i = j
+	}
+	return tokens
+}
+
+func gqlUnquote(token string) string {
+	token = strings.TrimSpace(token)
+	if len(token) < 2 || token[0] != '"' || token[len(token)-1] != '"' {
+		return strings.Trim(token, `"'`)
+	}
+	// GraphQL allows \/ where Go string literals do not.
+	if unquoted, err := strconv.Unquote(
+		strings.ReplaceAll(token, `\/`, "/")); err == nil {
+		return unquoted
+	}
+	return unicodeEscRe.ReplaceAllStringFunc(token[1:len(token)-1],
+		func(m string) string {
+			sub := unicodeEscRe.FindStringSubmatch(m)
+			digits := sub[1]
+			if digits == "" {
+				digits = sub[2]
+			}
+			if n, err := strconv.ParseInt(digits, 16, 32); err == nil {
+				return string(rune(n))
+			}
+			return m
+		})
 }
 
 func scalarString(v any) (string, bool) {
@@ -1152,6 +1262,14 @@ func usedValues(ex models.Exchange) map[string]string {
 			if strongValue(candidate) {
 				used[canonicalValue(candidate)] = field
 			}
+			// An encoded spelling of a disclosed ID is
+			// still a use of it: containsValueVariant
+			// already treats base64/hex layers
+			// as recoverable for redaction, so matching
+			// must recognise them too (2026-12-23).
+			for _, decoded := range decodedUseValues(candidate) {
+				used[canonicalValue(decoded)] = field
+			}
 		}
 	}
 	if parsed, err := url.Parse(ex.URL); err == nil {
@@ -1185,10 +1303,62 @@ func usedValues(ex models.Exchange) map[string]string {
 		for field, vals := range fields {
 			for _, v := range vals {
 				used[v] = field
+				for _, decoded := range decodedUseValues(v) {
+					used[canonicalValue(decoded)] = field
+				}
 			}
 		}
 	}
 	return used
+}
+
+// decodedUseValues returns the identifier values one
+// candidate carries under a recoverable encoding layer:
+// a canonical base64 encoding (either alphabet, padded
+// or raw) or a hex encoding of the value. (Percent
+// layers are not expanded: the server decodes once, and
+// the double-encoded spelling stays quiet by pin.)
+// Only a decoding that re-encodes to the exact
+// candidate and is itself a strong, printable identifier
+// counts, so an ordinary opaque ID gains no phantom twin
+// unless it literally encodes one.
+func decodedUseValues(candidate string) []string {
+	variants := []string{candidate}
+	seen := map[string]bool{candidate: true}
+	var out []string
+	keep := func(v string) {
+		if v == "" || seen[v] || !utf8.ValidString(v) ||
+			!strongValue(v) {
+			return
+		}
+		for _, r := range v {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return
+			}
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, variant := range variants {
+		if len(variant) >= 8 {
+			for _, enc := range []*base64.Encoding{
+				base64.StdEncoding, base64.RawStdEncoding,
+				base64.URLEncoding, base64.RawURLEncoding,
+			} {
+				if raw, err := enc.DecodeString(variant); err == nil &&
+					enc.EncodeToString(raw) == variant {
+					keep(string(raw))
+				}
+			}
+		}
+		if len(variant) >= 8 && len(variant)%2 == 0 {
+			if raw, err := hex.DecodeString(variant); err == nil &&
+				strings.EqualFold(hex.EncodeToString(raw), variant) {
+				keep(string(raw))
+			}
+		}
+	}
+	return out
 }
 
 // Entry is one chained-disclosure record.

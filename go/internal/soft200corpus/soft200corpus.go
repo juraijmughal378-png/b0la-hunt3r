@@ -21,7 +21,9 @@
 package soft200corpus
 
 import (
+	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soft200"
 )
@@ -81,6 +83,11 @@ type Mismatch struct {
 
 // Confusion is the 3x3 verdict confusion matrix: rows are
 // the expected verdict, columns the judged verdict.
+// ExpectedUnknown counts cases whose ExpectedVerdict is
+// outside the judge vocabulary (wave8B): they can never
+// be correct and belong in no matrix cell, but they are
+// counted here rather than dropped, so the nine cells
+// plus ExpectedUnknown always sum to Report.Total.
 type Confusion struct {
 	ExpectedEnforcedGotEnforced         int
 	ExpectedEnforcedGotBypassed         int
@@ -91,6 +98,7 @@ type Confusion struct {
 	ExpectedInconclusiveGotEnforced     int
 	ExpectedInconclusiveGotBypassed     int
 	ExpectedInconclusiveGotInconclusive int
+	ExpectedUnknown                     int
 }
 
 // FamilyScore is the per-family tally. Correct requires
@@ -131,7 +139,11 @@ func Score() Report {
 // scoring arithmetic itself can be tested on small,
 // hand-counted inputs, including deliberately mislabelled
 // ones. Deterministic: mismatches follow input order and
-// ByFamily is sorted by family name.
+// ByFamily is sorted by family name. A case whose
+// ExpectedVerdict is outside the judge vocabulary still
+// scores (as a mismatch, counted in
+// Confusion.ExpectedUnknown); use Validate to reject
+// that shape up front.
 func ScoreCases(cases []Case) Report {
 	var rep Report
 	rep.Total = len(cases)
@@ -177,6 +189,11 @@ func ScoreCases(cases []Case) Report {
 			case soft200.Inconclusive:
 				rep.Confusion.ExpectedInconclusiveGotInconclusive++
 			}
+		default:
+			// Expected verdict outside the judge
+			// vocabulary: counted, never dropped
+			// from the matrix (see Confusion).
+			rep.Confusion.ExpectedUnknown++
 		}
 
 		verdictOK := got.Verdict == c.ExpectedVerdict
@@ -591,6 +608,31 @@ func Corpus() []Case {
 		soft200.Inconclusive, soft200.RuleRedirect, false,
 		"Redirect target not observed; the final response might carry anything.")
 
+	// --- Adversarial review 2026-12-23 (Lane I): shapes
+	// that previously judged enforced/bypassed on weak
+	// evidence and must stay inconclusive. ---
+	add("refusal-error-field-private-prose", FamilyRefusalWithData,
+		resp(200, `{"error":"alice secret diary reminder for friday"}`), "",
+		soft200.Inconclusive, soft200.RulePartialData, true,
+		"Private prose inside the error value itself is partial data, not a clean soft-200 refusal.")
+	add("refusal-success-failed-with-data", FamilyRefusalWithData,
+		resp(200, `{"success":"failed","data":{"id":9,"note":"bob thing here"}}`), "",
+		soft200.Inconclusive, soft200.RulePartialData, true,
+		"success:\"failed\" is a failure spelling; beside a data payload the body is partial, not clean data.")
+	add("refusal-403-short-plain-private", FamilyRefusalWithData,
+		resp(403, `bob@example.test balance 9876`), "",
+		soft200.Inconclusive, soft200.RuleRefusalWithData, false,
+		"Short plain text under 403 that reads as a payload (email plus balance) is not a refusal message.")
+	addFull("generic-identical-status-text", FamilyGenericIdentical,
+		resp(200, `{"status_text":"operation completed successfully","result_text":"operation completed successfully"}`),
+		resp(200, `{"status_text":"operation completed successfully","result_text":"operation completed successfully"}`), "",
+		soft200.Inconclusive, soft200.RuleUnproven2xx, false,
+		"Envelope boilerplate repeated under two keys is shared text, not distinctive private content.")
+	add("weak-canary-plain-word", FamilyWeakCanary,
+		resp(200, `{"error":"password is required"}`), "password",
+		soft200.Inconclusive, soft200.RuleWeakCanary, false,
+		"A plain-word canary matches field names in generic error bodies; length alone is not entropy.")
+
 	// --- Invalid owner baseline: nothing can be read
 	// against a baseline that is not known-good. ---
 	addFull("baseline-owner-403", FamilyInvalidBaseline,
@@ -609,4 +651,56 @@ func Corpus() []Case {
 		"Owner received no data, so an empty cross result cannot be scored as enforcement.")
 
 	return cases
+}
+
+// knownFamilies is the closed Family vocabulary
+// Validate accepts; ScoreCases itself scores any
+// family string, grouping it under its own name.
+var knownFamilies = map[Family]bool{
+	FamilySoft200Error:     true,
+	FamilyGraphQLError:     true,
+	FamilyEmptyResult:      true,
+	FamilyIdenticalPrivate: true,
+	FamilyGenericIdentical: true,
+	FamilyRefusalWithData:  true,
+	FamilyWeakCanary:       true,
+	FamilyCanaryProof:      true,
+	FamilyRefusedStatus:    true,
+	FamilyUnproven:         true,
+	FamilyInvalidBaseline:  true,
+}
+
+// Validate checks the structural invariants ScoreCases
+// relies on (wave8B, mirroring differcorpus.Validate):
+// unique non-empty IDs (compared after trimming, so IDs
+// differing only by surrounding space collide), a known
+// family, an expected verdict inside the judge
+// vocabulary, and a non-empty expected rule. It does
+// not check the labels themselves — a wrong but
+// well-formed label validates, and fails loudly in
+// ScoreCases instead of being rejected here. Rationale
+// is not required: hand-built scoring fixtures
+// legitimately omit it.
+func Validate(cases []Case) error {
+	seen := map[string]bool{}
+	for _, c := range cases {
+		id := strings.TrimSpace(c.ID)
+		switch {
+		case id == "":
+			return fmt.Errorf("soft200corpus: case with empty ID")
+		case seen[id]:
+			return fmt.Errorf("soft200corpus: duplicate case ID %q", c.ID)
+		case !knownFamilies[c.Family]:
+			return fmt.Errorf("soft200corpus: case %q has unknown family %q", c.ID, c.Family)
+		case c.ExpectedVerdict != soft200.Enforced &&
+			c.ExpectedVerdict != soft200.Bypassed &&
+			c.ExpectedVerdict != soft200.Inconclusive:
+			return fmt.Errorf("soft200corpus: case %q has unknown expected verdict %q",
+				c.ID, c.ExpectedVerdict)
+		case strings.TrimSpace(c.ExpectedRule) == "":
+			return fmt.Errorf("soft200corpus: case %q has empty expected rule", c.ID)
+		}
+		seen[id] = true
+	}
+	return nil
 }

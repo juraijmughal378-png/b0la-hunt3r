@@ -30,8 +30,12 @@
 // so no consumer can auto-confirm it by accident.
 //
 // This package only builds request variants; it sends no
-// traffic. Scope, method and rate guardrails stay with
-// the replay engine.
+// traffic. Every variant is gated on a replayable
+// recording shape (operatorBase: canonical
+// non-TRACE/CONNECT verb, absolute http/https URL with
+// no embedded credentials — wave 16C, mirroring round
+// 2); scope and rate guardrails stay with the replay
+// engine.
 package mutation
 
 import (
@@ -126,7 +130,14 @@ var commonIDHeaders = map[string]bool{
 // headers recorded with values. Identical variants are
 // deduplicated and the result is capped at MaxMutations.
 // It returns nil when either ID is empty, the IDs are
-// equal, or the owner ID occurs nowhere it can be swapped.
+// equal, the owner ID occurs nowhere it can be swapped,
+// or the recording is not replayable (operatorBase: a
+// TRACE/CONNECT or non-token method, or a URL that is
+// not absolute http/https with a concrete host and no
+// embedded credentials — wave 16C; before this, a
+// header/body swap happily carried a file:// or
+// credential-bearing URL, or a TRACE method, into the
+// replay plan round 2 would have refused).
 func Mutate(ex models.Exchange, ownerID, otherID string) []Mutation {
 	return MutateWithOptions(ex, ownerID, otherID, Options{})
 }
@@ -134,6 +145,10 @@ func Mutate(ex models.Exchange, ownerID, otherID string) []Mutation {
 // MutateWithOptions is Mutate with explicit Options.
 func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options) []Mutation {
 	if ownerID == "" || otherID == "" || ownerID == otherID {
+		return nil
+	}
+	original, ok := operatorBase(ex)
+	if !ok {
 		return nil
 	}
 	var out []Mutation
@@ -152,7 +167,7 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 		seen[key] = true
 		out = append(out, m)
 	}
-	base := Mutation{Method: ex.Method, URL: ex.URL, Body: ex.RequestBody}
+	base := Mutation{Method: original, URL: ex.URL, Body: ex.RequestBody}
 
 	parts := splitURL(ex.URL)
 	for _, hit := range pathHits(parts.path, ownerID) {
@@ -204,10 +219,19 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 				continue
 			}
 			for _, hit := range findOccurrences(h.Value, []string{ownerID}) {
+				replaced := replaceAt(h.Value, hit.start, hit.end, otherID)
+				if !headerValueSafe(replaced) {
+					// The recorded value itself carries a
+					// control byte (e.g. a leading newline):
+					// checking otherID alone would let it
+					// ride into the override and break
+					// header framing on replay.
+					continue
+				}
 				m := base
 				m.Kind = KindHeader
 				m.Headers = map[string]string{
-					name: replaceAt(h.Value, hit.start, hit.end, otherID),
+					name: replaced,
 				}
 				m.Description = fmt.Sprintf("swap owner ID in header %q", cleanName(name))
 				add(m)
@@ -522,10 +546,6 @@ func boundaryOK(s string, start, end int) bool {
 		}
 	}
 	return true
-}
-
-func isAlnum(c byte) bool {
-	return '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
 // escapedNeedles returns the spellings an ID may take in
