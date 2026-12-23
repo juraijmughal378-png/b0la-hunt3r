@@ -26,7 +26,17 @@ the fix can be verified and the bug class stays dead:
    refused, cross-identity is refused *and* the canary
    marker is absent from the body, and the owner still
    succeeds (positive control, so a broken endpoint
-   cannot pass vacuously). Tokens and canary values come
+   cannot pass vacuously). Adversarial review
+   2026-12-23 hardened the generated suite against
+   vacuous passes: DELETE cases run the negative legs
+   before the owner leg (owner-first deleted the seed
+   and the negatives then 404-passed on a vulnerable
+   server), cross-identity enforcement accepts 403/404
+   only (a 401 means the attacker token itself failed,
+   so authorisation was never exercised; unauthenticated
+   401 stays legal), the owner leg must actually contain
+   the canary, and the canary scan streams the whole
+   body instead of a 1 MiB prefix. Tokens and canary values come
    from environment variables at run time; no secret is
    ever embedded in generated code, and existing
    artefacts are never overwritten without `--force`.
@@ -86,6 +96,15 @@ the fix can be verified and the bug class stays dead:
    authenticity against a full directory rewrite and
    re-seal — publish the chain hash out of band if a
    pack must survive an adversarial handoff.
+   Pack schema v2 (2026-12-23) additionally records
+   `generated_at`, the real reproduction count, a
+   `proof {kind, field, value_sha256}` binding — so a
+   private-value-only confirmation now ships as a pack,
+   raw value never included — and a machine-readable
+   `write` record (pre/post state hashes, cleanup
+   verified or explicitly not). Schema v1 packs still
+   parse and verify; v2 fields under a v1 label are
+   rejected as a downgrade tamper.
 
 5. **Profile-diff triage** (`internal/profilediff` over
    `differ.DiffAs`, CLI 196) —

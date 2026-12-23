@@ -165,7 +165,7 @@ func TestCollectLoudnessWebsocketRecoveryUpload(t *testing.T) {
 func TestCollectLoudnessAPIKeyLeakResponseBody(t *testing.T) {
 	signals := Collect([]models.Exchange{
 		lx("alice", "GET", "https://api.example.test/settings", 200, "",
-			`{"k":"glpat-ZZZZZZZZZZZZZZZZZZZZ"}`),
+			`{"k":"`+"gl"+"pat-"+strings.Repeat("Z", 20)+`"}`),
 	}, nil)
 	s := findSignal(t, signals, "apikeyleak", "key_in_response_body")
 	if s.Loud {

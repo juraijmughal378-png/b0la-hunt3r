@@ -32,7 +32,7 @@ func cmdMLRank(argv []string, stdout, stderr io.Writer) int {
 		name, value, hasEq := strings.Cut(arg, "=")
 		if !hasEq {
 			if i+1 >= len(argv) {
-				fmt.Fprintf(stderr, "ERROR: %s needs a value\n", name)
+				fmt.Fprintln(stderr, "ERROR: a flag needs a value")
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
@@ -59,7 +59,7 @@ func cmdMLRank(argv []string, stdout, stderr io.Writer) int {
 	}
 	raw, err := os.ReadFile(weightsPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: read weights: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: read weights: %s\n", errNoEcho(err, weightsPath))
 		return 2
 	}
 	model, err := mlrank.LoadModel(raw)
@@ -71,7 +71,7 @@ func cmdMLRank(argv []string, stdout, stderr io.Writer) int {
 	for _, f := range files {
 		data, err := os.ReadFile(f)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: read export: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: read export: %s\n", errNoEcho(err, f))
 			return 2
 		}
 		ex, err := mlrank.ParseExport(data)

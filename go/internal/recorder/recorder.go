@@ -26,15 +26,19 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
@@ -102,6 +106,10 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 	if s == nil {
 		s = scope.DefaultScope() // localhost labs only, never unrestricted
 	}
+	// Snapshot the allowlist: mutating the caller's map
+	// after construction must neither widen this recorder
+	// nor race its checks (2026-12-23, crawl precedent).
+	s = s.Clone()
 	if client == nil {
 		client = &http.Client{Transport: &http.Transport{Proxy: nil}}
 	}
@@ -114,6 +122,20 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 	// recorded as-is. (Bug found by crawl hardening
 	// tests 2026-12-15.)
 	clone := *client
+	// A shared cookie jar would carry one identity's
+	// server-set cookies into another identity's requests
+	// through the same client; identity cookies are planted
+	// explicitly per request, so the jar goes (session.Login
+	// precedent). Clone a concrete transport so rewiring
+	// the caller's (proxy/dialer/TLS) cannot reroute a live
+	// recorder, and cap an unbounded timeout.
+	clone.Jar = nil
+	if transport, ok := clone.Transport.(*http.Transport); ok {
+		clone.Transport = transport.Clone()
+	}
+	if clone.Timeout <= 0 || clone.Timeout > 2*time.Minute {
+		clone.Timeout = 30 * time.Second
+	}
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return http.ErrUseLastResponse
@@ -179,11 +201,16 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 	if err != nil {
 		return models.Exchange{}, scrubURLError(err)
 	}
-	for name, value := range r.identity.AuthHeaders {
-		req.Header.Set(name, value)
+	// Sorted application: case-duplicate header names in a
+	// map ("Authorization" + "authorization") must resolve
+	// deterministically, never by map iteration order — the
+	// credential a labelled identity sends must not flip
+	// between runs (2026-12-23).
+	for _, name := range sortedKeys(r.identity.AuthHeaders) {
+		req.Header.Set(name, r.identity.AuthHeaders[name])
 	}
-	for name, value := range headers {
-		req.Header.Set(name, value)
+	for _, name := range sortedKeys(headers) {
+		req.Header.Set(name, headers[name])
 	}
 	for _, name := range sortedKeys(r.identity.Cookies) {
 		req.AddCookie(&http.Cookie{Name: name, Value: r.identity.Cookies[name]})
@@ -368,15 +395,188 @@ func toHeaderRecords(in []models.HeaderRecord) []headerRecord {
 
 func toRecord(e models.Exchange) exchangeRecord {
 	return exchangeRecord{
-		IdentityLabel:   e.IdentityLabel,
-		Method:          e.Method,
-		URL:             scrubRecordedURL(e.URL),
-		Status:          e.Status,
-		RequestBody:     e.RequestBody,
-		ResponseBody:    e.ResponseBody,
+		// Same normalisation as record/load, so a hand-built
+		// exchange cannot smuggle a second label field or a
+		// newline into the export.
+		IdentityLabel: normalizeLabel(e.IdentityLabel),
+		Method:        e.Method,
+		URL:           scrubRecordedURL(e.URL),
+		Status:        e.Status,
+		// Bodies are ownership evidence (canary markers
+		// survive), but credential-shaped fields in them —
+		// a recorded login request/response — must not reach
+		// the export file (2026-12-23).
+		RequestBody:     scrubBodyForExport(e.RequestBody),
+		ResponseBody:    scrubBodyForExport(e.ResponseBody),
 		RequestHeaders:  toHeaderRecords(e.RequestHeaders),
 		ResponseHeaders: toHeaderRecords(e.ResponseHeaders),
 	}
+}
+
+// credentialKey reports whether a body field or URL
+// parameter name is credential-shaped. Matching is by
+// name segment (snake/kebab/camel split), so "accessToken"
+// and "access_token" match but "author" and "footprint"
+// do not; long joined spellings ("accesstoken") match by
+// substring.
+func credentialKey(name string) bool {
+	var segments []string
+	var cur strings.Builder
+	runes := []rune(name)
+	for i, r := range runes {
+		switch {
+		case r == '_' || r == '-' || r == '.' || r == ' ':
+			if cur.Len() > 0 {
+				segments = append(segments, strings.ToLower(cur.String()))
+				cur.Reset()
+			}
+		case r >= 'A' && r <= 'Z' && cur.Len() > 0 &&
+			!(runes[i-1] >= 'A' && runes[i-1] <= 'Z'):
+			segments = append(segments, strings.ToLower(cur.String()))
+			cur.Reset()
+			cur.WriteRune(r)
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		segments = append(segments, strings.ToLower(cur.String()))
+	}
+	for _, seg := range segments {
+		switch seg {
+		case "password", "passwd", "pwd", "passphrase", "passcode",
+			"token", "secret", "authorization", "auth", "cookie",
+			"session", "credential", "credentials", "signature",
+			"authentication", "csrf", "xsrf",
+			"sig", "otp", "jwt", "bearer", "hmac", "sid", "key":
+			// A bare "key" segment counts only beside api/
+			// private/access, handled below; skip it here.
+			if seg != "key" {
+				return true
+			}
+		}
+	}
+	joined := strings.Join(segments, "")
+	for _, marker := range []string{
+		"password", "passphrase", "token", "secret",
+		"apikey", "privatekey", "accesskey", "sessionid",
+	} {
+		if strings.Contains(joined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubBodyForExport redacts credential-shaped fields in a
+// body bound for an export file. A JSON body is walked
+// structurally (escaped/camelCase keys included) and only
+// re-marshalled when something was redacted, so clean
+// bodies stay byte-for-byte; other bodies get textual
+// redaction of credential pairs and Bearer/Basic material.
+// Canary markers and ordinary fields are untouched. A bare
+// unlabelled secret remains indistinguishable from data —
+// stated limit, as with header values.
+func scrubBodyForExport(body string) string {
+	if body == "" {
+		return body
+	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err == nil {
+		if err := dec.Decode(&struct{}{}); err == io.EOF {
+			if scrubJSONCredentials(doc) {
+				var buf bytes.Buffer
+				enc := json.NewEncoder(&buf)
+				enc.SetEscapeHTML(false)
+				if err := enc.Encode(doc); err == nil {
+					return strings.TrimRight(buf.String(), "\n")
+				}
+			}
+			return body
+		}
+	}
+	return scrubTextCredentials(body)
+}
+
+// scrubJSONCredentials redacts credential-keyed values in
+// place, reporting whether anything changed. String values
+// elsewhere still get textual redaction (a nested
+// "Authorization: Bearer …" echo); booleans/null under a
+// credential key carry no secret and keep their shape.
+func scrubJSONCredentials(v any) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		for key, value := range node {
+			if credentialKey(key) {
+				// An "authentication" object is a container
+				// (Juice Shop: {token, umail, bid}); recurse
+				// so its token is redacted but identity
+				// evidence survives. Other credential-keyed
+				// containers are redacted whole: a nested
+				// {"value": …} must not dress past the check.
+				if strings.EqualFold(key, "authentication") {
+					if _, isObj := value.(map[string]any); isObj {
+						if scrubJSONCredentials(value) {
+							changed = true
+						}
+						continue
+					}
+				}
+				switch value.(type) {
+				case bool, nil:
+				default:
+					if value != "REDACTED" {
+						node[key] = "REDACTED"
+						changed = true
+					}
+				}
+				continue
+			}
+			if s, ok := value.(string); ok {
+				if scrubbed := scrubTextCredentials(s); scrubbed != s {
+					node[key] = scrubbed
+					changed = true
+				}
+				continue
+			}
+			if scrubJSONCredentials(value) {
+				changed = true
+			}
+		}
+	case []any:
+		for i, value := range node {
+			if s, ok := value.(string); ok {
+				if scrubbed := scrubTextCredentials(s); scrubbed != s {
+					node[i] = scrubbed
+					changed = true
+				}
+				continue
+			}
+			if scrubJSONCredentials(value) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+var (
+	// "password": "…" / 'token': '…' in non-JSON text.
+	bodyJSONPairRe = regexp.MustCompile(
+		`(?i)(["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp)[a-z0-9_-]*["']\s*:\s*)["'][^"']*["']`)
+	// password: … plain-text form (Bearer handled below).
+	bodyColonPairRe = regexp.MustCompile(
+		`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|api[_-]?key)[a-z0-9_-]*\s*:\s*)[^\s,;]+`)
+)
+
+func scrubTextCredentials(s string) string {
+	s = allowlistedBearerRe.ReplaceAllString(s, "$1 REDACTED")
+	s = bodyJSONPairRe.ReplaceAllString(s, `${1}"REDACTED"`)
+	s = bodyColonPairRe.ReplaceAllString(s, "${1}REDACTED")
+	return allowlistedCredPairRe.ReplaceAllString(s, "$1=REDACTED")
 }
 
 // DumpExchanges writes exchanges in the Recorder.Export format: a
@@ -384,7 +584,28 @@ func toRecord(e models.Exchange) exchangeRecord {
 // are written only when present on the Exchange, re-sanitised so
 // no non-allowlisted value can be exported; cookies and auth
 // material are never written.
+//
+// The write is atomic and never follows a planted link
+// (wave 20B): a destination that already exists as
+// anything but a regular file — symlink (dangling
+// included), directory, FIFO, device — is refused with
+// its target untouched, and a regular file is replaced
+// via a same-directory temp file + fsync + rename at
+// 0600, never truncated in place. Rename replaces the
+// directory entry itself, so even a symlink swapped in
+// after the check (TOCTOU) is replaced rather than
+// followed, a hard-link sibling keeps its content, a
+// crash or write failure leaves the previous recording
+// whole, and concurrent dumps land whole, last one
+// wins. The parent directory is the operator's chosen
+// path and is neither created nor second-guessed; only
+// the final component is guarded. The refusal error
+// deliberately does not echo path, which can itself
+// carry a secret.
 func DumpExchanges(exchanges []models.Exchange, path string) error {
+	if path == "" {
+		return errors.New("recording output path is required")
+	}
 	records := make([]exchangeRecord, 0, len(exchanges))
 	for _, e := range exchanges {
 		records = append(records, toRecord(e))
@@ -396,23 +617,63 @@ func DumpExchanges(exchanges []models.Exchange, path string) error {
 	if err := enc.Encode(records); err != nil {
 		return err
 	}
-	// A recording carries private response bodies and
-	// canary markers: owner-only, like a marker file.
-	// Chmod after open so a pre-existing world-readable
-	// file does not keep its mode through truncation.
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New(
+				"recording output path exists and is not a regular file; refusing to follow it")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".b0la-recording-*")
 	if err != nil {
 		return err
 	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
+	tmpName := tmp.Name()
+	// On any failure below the temp must not linger
+	// holding private bodies; after a successful rename
+	// this remove is a harmless no-op.
+	defer os.Remove(tmpName)
+	// A recording carries private response bodies and
+	// canary markers: owner-only, like a marker file.
+	// CreateTemp already creates 0600; chmod explicitly
+	// so the guarantee does not depend on that detail,
+	// and a pre-existing world-readable file's mode
+	// never carries over (the inode is new).
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
 		return err
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
-		f.Close()
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		tmp.Close()
 		return err
 	}
-	return f.Close()
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	syncRecordingDir(dir)
+	return nil
+}
+
+// syncRecordingDir best-effort fsyncs the destination
+// directory so the rename itself is durable. Failure is
+// not fatal: the recording is already in place, and
+// some filesystems do not support directory sync.
+func syncRecordingDir(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_ = f.Sync()
 }
 
 // LoadExchanges reads a file written by Recorder.Export back into
@@ -436,7 +697,7 @@ func readRecordingFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(raw)) > maxRecordingFileBytes {
-		return nil, fmt.Errorf("%s is larger than %d bytes; refusing to load it.", path, maxRecordingFileBytes)
+		return nil, fmt.Errorf("%s is larger than %d bytes; refusing to load it", path, maxRecordingFileBytes)
 	}
 	return raw, nil
 }
@@ -450,19 +711,19 @@ func LoadExchanges(path string) ([]models.Exchange, error) {
 	dec.UseNumber()
 	var items []map[string]any
 	if err := dec.Decode(&items); err != nil {
-		return nil, fmt.Errorf("%s does not contain an exchange list.", path)
+		return nil, fmt.Errorf("%s does not contain an exchange list", path)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, fmt.Errorf("%s does not contain an exchange list.", path)
+		return nil, fmt.Errorf("%s does not contain an exchange list", path)
 	}
 	if items == nil {
-		return nil, fmt.Errorf("%s does not contain an exchange list.", path)
+		return nil, fmt.Errorf("%s does not contain an exchange list", path)
 	}
 	exchanges := make([]models.Exchange, 0, len(items))
 	for i, item := range items {
 		e, ok := recordToExchange(item)
 		if !ok {
-			return nil, fmt.Errorf("%s[%d] is not an exported exchange.", path, i)
+			return nil, fmt.Errorf("%s[%d] is not an exported exchange", path, i)
 		}
 		exchanges = append(exchanges, e)
 	}
@@ -723,19 +984,19 @@ func LoadHarWithHeaders(path, identityLabel string, captureHeaders bool) ([]mode
 		return nil, err
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, fmt.Errorf("%s is not a HAR file (trailing data).", path)
+		return nil, fmt.Errorf("%s is not a HAR file (trailing data)", path)
 	}
 	doc, ok := data.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list).", path)
+		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list)", path)
 	}
 	log, ok := doc["log"].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list).", path)
+		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list)", path)
 	}
 	entries, ok := log["entries"].([]any)
 	if !ok {
-		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list).", path)
+		return nil, fmt.Errorf("%s is not a HAR file (no log.entries list)", path)
 	}
 	exchanges := make([]models.Exchange, 0, len(entries))
 	for _, entry := range entries {
@@ -811,7 +1072,7 @@ func harEntryToExchange(entry map[string]any, identityLabel, path string, captur
 				decoded, err := decodeHarBase64(text)
 				if err != nil {
 					return models.Exchange{}, false, fmt.Errorf(
-						"%s: undecodable base64 response body for %s %s.", path, method, errorURL(reqURL))
+						"%s: undecodable base64 response body for %s %s", path, method, errorURL(reqURL))
 				}
 				responseBody = string(decoded)
 			} else {
@@ -870,16 +1131,73 @@ func sortedKeys(m map[string]string) []string {
 // inject lines into reports that print the label.
 // scrubRecordedURL removes the parts of a URL that must
 // never reach a recording: the fragment (can carry OAuth
-// tokens, never sent to the server) and any userinfo
-// (embedded credentials). Everything else is preserved
-// byte-for-byte, query included — the query is part of
-// the request evidence. Applied at every boundary:
-// live recording, HAR import, exchange load, dump.
+// tokens, never sent to the server), any userinfo
+// (embedded credentials), and credential-named parameters
+// (query or matrix: access_token=…, ;jsessionid=…) — a
+// reset/presigned token in a recorded URL is a live
+// credential in every export. Everything else is preserved
+// byte-for-byte; ordinary query parameters are request
+// evidence. Applied at every boundary: live recording,
+// HAR import, exchange load, dump.
 func scrubRecordedURL(raw string) string {
 	if i := strings.IndexByte(raw, '#'); i >= 0 {
 		raw = raw[:i]
 	}
-	return scrubUserinfo(raw)
+	return scrubCredentialURLParams(scrubUserinfo(raw))
+}
+
+// scrubCredentialURLParams redacts values of credential-
+// named parameters after '?' (pairs split on '&' or ';')
+// and matrix parameters after ';' in the path. Names are
+// percent-decoded before matching, so access%5Ftoken and
+// %74oken cannot dress past the check; the original
+// spelling and all other bytes are preserved.
+func scrubCredentialURLParams(raw string) string {
+	scrubPair := func(pair string) string {
+		name, _, hasValue := strings.Cut(pair, "=")
+		if !hasValue {
+			return pair
+		}
+		decoded, err := url.QueryUnescape(name)
+		if err != nil {
+			decoded = name
+		}
+		if credentialKey(decoded) {
+			return name + "=REDACTED"
+		}
+		return pair
+	}
+	scrubList := func(list string, seps string) string {
+		var out strings.Builder
+		start := 0
+		for i := 0; i <= len(list); i++ {
+			if i == len(list) || strings.IndexByte(seps, list[i]) >= 0 {
+				out.WriteString(scrubPair(list[start:i]))
+				if i < len(list) {
+					out.WriteByte(list[i])
+				}
+				start = i + 1
+			}
+		}
+		return out.String()
+	}
+	base, query, hasQuery := strings.Cut(raw, "?")
+	// Matrix parameters live in the path, after the
+	// authority; only ';' segments there are pairs.
+	if i := strings.Index(base, "://"); i >= 0 {
+		if j := strings.IndexByte(base[i+3:], '/'); j >= 0 {
+			head, path := base[:i+3+j], base[i+3+j:]
+			if k := strings.IndexByte(path, ';'); k >= 0 {
+				base = head + path[:k+1] + scrubList(path[k+1:], ";/")
+			}
+		}
+	} else if k := strings.IndexByte(base, ';'); k >= 0 {
+		base = base[:k+1] + scrubList(base[k+1:], ";/")
+	}
+	if !hasQuery {
+		return base
+	}
+	return base + "?" + scrubList(query, "&;")
 }
 
 // scrubUserinfo strips "user:pass@" from every authority

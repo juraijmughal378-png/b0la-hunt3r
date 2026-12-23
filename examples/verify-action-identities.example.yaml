@@ -15,11 +15,11 @@ identities:
   - label: admin
     role: admin
     auth_headers:
-      Authorization: "REPLACE_WITH_LOCAL_LAB_AUTH"
+      Authorization: Bearer REDACTED-admin-placeholder
     cookies: {}
 
   - label: bob
     role: user
     auth_headers:
-      Authorization: "REPLACE_WITH_LOCAL_LAB_AUTH"
+      Authorization: Bearer REDACTED-bob-placeholder
     cookies: {}

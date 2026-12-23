@@ -49,10 +49,14 @@
 package workflow
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -92,7 +96,7 @@ var Transitions = map[string]bool{
 	"lock": true, "pay": true, "promote": true,
 	"publish": true, "refund": true, "reject": true,
 	"release": true, "renew": true, "reopen": true,
-	"restore": true, "revoke": true, "ship": true,
+	"restore": true, "revoke": true, "share": true, "ship": true,
 	"submit": true, "suspend": true, "transfer": true,
 	"unarchive": true, "unassign": true, "unban": true,
 	"unlock": true, "unpublish": true, "unsuspend": true,
@@ -107,9 +111,11 @@ func isIDSegment(seg string) bool {
 	if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || numericRe.MatchString(seg) || opaqueIDSegment(seg) {
 		return true
 	}
-	// Negative numeric IDs (-1001) are ID values too;
-	// printing one verbatim would leak it.
-	return len(seg) > 1 && seg[0] == '-' && numericRe.MatchString(seg[1:])
+	// Signed numeric IDs (-1001, +1001) are ID values too;
+	// printing one verbatim would leak it (wave 5B: the
+	// plus spelling also split the route from 1001).
+	return len(seg) > 1 && (seg[0] == '-' || seg[0] == '+') &&
+		numericRe.MatchString(seg[1:])
 }
 
 // canonicalObjectKey lower-cases the hex identifier shapes
@@ -136,6 +142,15 @@ func isIDName(name string) bool {
 }
 
 func canonicalObjectKey(seg string) string {
+	// A leading '+' on a short numeric ID is spelling, not
+	// identity: +1001 is object 1001. An E.164-length
+	// +14155552671 keeps its '+' (the plus is part of the
+	// phone identity, pinned 2026-12-19), and a leading
+	// '-' stays: -1001 is a different object (wave 5B).
+	if len(seg) > 1 && len(seg) <= 11 && seg[0] == '+' &&
+		numericRe.MatchString(seg[1:]) {
+		seg = seg[1:]
+	}
 	if uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 		return strings.ToLower(seg)
 	}
@@ -395,6 +410,22 @@ func normalizeMethod(method string) string {
 // one and fabricating a cross).
 func canonicalHost(parsed *url.URL) (display, key string) {
 	hostname := strings.ToLower(parsed.Hostname())
+	// Legacy IPv4 spellings (127.1, 0x7f000001) and
+	// loopback spellings (localhost, 127.0.0.1, ::1) name
+	// one host/object space; splitting them missed the
+	// cross (sibling actionlevel rule, 2026-12-23 review).
+	if ip := parseInetAton(hostname); ip != nil {
+		hostname = ip.String()
+	}
+	if ip := net.ParseIP(hostname); ip != nil {
+		if ip.IsLoopback() {
+			hostname = "localhost"
+		} else if v4 := ip.To4(); v4 != nil {
+			hostname = v4.String()
+		} else {
+			hostname = ip.String()
+		}
+	}
 	if !strings.Contains(hostname, ":") {
 		// Empty labels (trailing dots, doubled dots) are
 		// spelling, not a second host/object space.
@@ -429,11 +460,129 @@ func canonicalHost(parsed *url.URL) (display, key string) {
 		displayHost = hostname
 	}
 	port := parsed.Port()
-	if port == "" || (strings.EqualFold(parsed.Scheme, "http") && port == "80") ||
-		(strings.EqualFold(parsed.Scheme, "https") && port == "443") {
+	if port != "" {
+		// Leading-zero ports are spelling: :0443 is the
+		// https default, :08080 is :8080.
+		if n, err := strconv.Atoi(port); err == nil {
+			port = strconv.Itoa(n)
+			if (strings.EqualFold(parsed.Scheme, "http") && n == 80) ||
+				(strings.EqualFold(parsed.Scheme, "https") && n == 443) {
+				port = ""
+			}
+		}
+	}
+	if port == "" {
 		return displayHost, hostname
 	}
 	return displayHost + ":" + port, hostname + ":" + port
+}
+
+// parseInetAton parses the legacy IPv4 spellings browsers
+// still resolve (127.1, 2130706433, 0x7f000001,
+// 0177.0.0.1) to the dotted quad they name. nil for
+// anything that is not exactly such a spelling.
+func parseInetAton(host string) net.IP {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil
+	}
+	values := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil
+		}
+		base := 10
+		digits := part
+		switch {
+		case strings.HasPrefix(part, "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base = 8
+		}
+		if digits == "" {
+			return nil
+		}
+		n, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return nil
+		}
+		values[i] = n
+	}
+	if len(parts) == 4 && values[0] <= 255 && values[1] <= 255 && values[2] <= 255 && values[3] <= 255 {
+		plain := true
+		for _, part := range parts {
+			if strings.HasPrefix(part, "0x") || len(part) > 1 && part[0] == '0' {
+				plain = false
+			}
+		}
+		if plain {
+			return nil
+		}
+	}
+	for _, n := range values[:len(values)-1] {
+		if n > 255 {
+			return nil
+		}
+	}
+	last := values[len(values)-1]
+	remaining := 4 - (len(values) - 1)
+	if last >= uint64(1)<<(8*remaining) {
+		return nil
+	}
+	ip := make(net.IP, 4)
+	for i, n := range values[:len(values)-1] {
+		ip[i] = byte(n)
+	}
+	for i := 0; i < remaining; i++ {
+		ip[3-i] = byte(last >> (8 * i))
+	}
+	return ip
+}
+
+// decodePercentHost decodes a percent-encoded host
+// (%6cab is lab to a browser; Go's parser rejects the
+// escape outright, which dropped the whole exchange).
+// Only the host, and only when the result is plain host
+// characters.
+func decodePercentHost(rawURL string) string {
+	prefix := 0
+	if i := strings.Index(rawURL, "://"); i > 0 && !strings.ContainsAny(rawURL[:i], "/?#") {
+		prefix = i + 3
+	} else if strings.HasPrefix(rawURL, "//") {
+		prefix = 2
+	} else {
+		return rawURL
+	}
+	rest := rawURL[prefix:]
+	end := len(rest)
+	for i, r := range rest {
+		if r == '/' || r == '?' || r == '#' {
+			end = i
+			break
+		}
+	}
+	hostport := rest[:end]
+	at := strings.LastIndex(hostport, "@")
+	host := hostport[at+1:]
+	if strings.HasPrefix(host, "[") || !strings.Contains(host, "%") {
+		return rawURL
+	}
+	name, port, hasPort := strings.Cut(host, ":")
+	decoded, err := url.PathUnescape(name)
+	if err != nil || decoded == name {
+		return rawURL
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '.' || r == '_' || r > 127) {
+			return rawURL
+		}
+	}
+	rebuilt := decoded
+	if hasPort {
+		rebuilt += ":" + port
+	}
+	return rawURL[:prefix] + hostport[:at+1] + rebuilt + rest[end:]
 }
 
 // displayIdentity renders an identity label for reports:
@@ -441,15 +590,22 @@ func canonicalHost(parsed *url.URL) (display, key string) {
 // not names, and fold to {redacted}. The internal identity
 // stays distinct, so cross counting is unaffected.
 func displayIdentity(identity string) string {
+	redact := false
 	if i := strings.Index(identity, "@"); i > 0 &&
 		strings.Contains(identity[i:], ".") {
-		return "{redacted}"
+		redact = true
 	}
 	if models.IsTokenPathSegment(identity) ||
 		(len(identity) >= 16 && models.FoldPathSegment(identity) != identity) {
-		return "{redacted}"
+		redact = true
 	}
-	return identity
+	if !redact {
+		return identity
+	}
+	// A short hash keeps distinct redacted identities
+	// distinct in ServedBy instead of collapsing to one.
+	sum := sha256.Sum256([]byte(identity))
+	return "{redacted}~" + hex.EncodeToString(sum[:4])
 }
 
 // effectiveMethod resolves method-override tunnelling: a
@@ -470,7 +626,7 @@ func effectiveMethod(ex models.Exchange) string {
 	// (_method=DELETE&_METHOD=GET) nondeterministic, and
 	// a junk query value must not block a real header
 	// override behind it.
-	raw := wsStripReplacer.Replace(strings.TrimSpace(ex.URL))
+	raw := decodePercentHost(wsStripReplacer.Replace(strings.TrimSpace(ex.URL)))
 	if parsed, err := url.Parse(raw); err == nil {
 		query := parsed.Query()
 		keys := make([]string, 0, len(query))
@@ -494,9 +650,14 @@ func effectiveMethod(ex models.Exchange) string {
 	for _, name := range []string{
 		"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
 	} {
-		if value, ok := models.HeaderValue(ex.RequestHeaders, name); ok {
-			if candidate := normalizeMethod(value); stateChanging[candidate] {
-				return candidate
+		// Every recorded value, comma-split: a first
+		// "GET" (or a combined "GET, DELETE" line) must
+		// not hide the tunnelled verb behind it.
+		for _, value := range models.HeaderValues(ex.RequestHeaders, name) {
+			for _, part := range strings.Split(value, ",") {
+				if candidate := normalizeMethod(part); stateChanging[candidate] {
+					return candidate
+				}
 			}
 		}
 	}
@@ -605,7 +766,7 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 	// Browsers strip tab/CR/LF anywhere in a URL and
 	// recordings carry padding; neither may hide a route
 	// ("can\tcel") or split one.
-	rawURL = wsStripReplacer.Replace(strings.TrimSpace(rawURL))
+	rawURL = decodePercentHost(wsStripReplacer.Replace(strings.TrimSpace(rawURL)))
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "/", "", "", "", ""

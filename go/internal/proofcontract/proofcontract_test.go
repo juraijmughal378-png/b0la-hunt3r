@@ -84,9 +84,20 @@ func TestParseRejectsTrailingData(t *testing.T) {
 }
 
 func TestWrongSchemaVersion(t *testing.T) {
-	pack := validPack()
-	pack.SchemaVersion = 2
-	problemsContain(t, pack, "schema_version must be 1")
+	// v1 (legacy) and v2 (current) are both supported;
+	// anything else is rejected (2026-12-23 schema v2).
+	for _, version := range []int{0, 3, 999, -1} {
+		pack := validPack()
+		pack.SchemaVersion = version
+		problemsContain(t, pack, "schema_version must be 1 or 2")
+	}
+	for _, version := range []int{LegacySchemaVersion, SchemaVersion} {
+		pack := validPack()
+		pack.SchemaVersion = version
+		if result := Validate(pack); !result.Valid {
+			t.Fatalf("schema_version %d should be accepted: %v", version, result.Problems)
+		}
+	}
 }
 
 func TestSameIdentityRejected(t *testing.T) {

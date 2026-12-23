@@ -47,7 +47,6 @@ type flagSet struct {
 	headers []string // repeatable --header values (verify-action)
 	usage   string
 	stderr  io.Writer
-	seenErr bool
 }
 
 // parseFlags parses --name value / --bool flags. Unknown
@@ -109,7 +108,7 @@ func (fs *flagSet) engine(allowWrites bool) *replay.Engine {
 func loadIdentity(path, label string, stderr io.Writer) (*models.Identity, bool) {
 	ids, err := identities.LoadIdentities(path)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, path))
 		return nil, false
 	}
 	for i := range ids {
@@ -117,7 +116,7 @@ func loadIdentity(path, label string, stderr io.Writer) (*models.Identity, bool)
 			return &ids[i], true
 		}
 	}
-	fmt.Fprintf(stderr, "ERROR: identity %q not in %s\n", label, path)
+	fmt.Fprintf(stderr, "ERROR: identity %q not in the identities file\n", label)
 	return nil, false
 }
 
@@ -138,7 +137,7 @@ func jsonExchange(label, method, url, body string) models.Exchange {
 // The marker file is written only after the owner
 // read-back proves the marker is stored.
 func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--force]"
+	const usage = "usage: b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--out-export <export.json>] [--force]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--allow", "--create-method", "--create-url", "--create-body", "--read-url", "--marker-file", "--out-export"},
 		[]string{"--allow-writes", "--force"}, usage, stderr)
@@ -157,7 +156,7 @@ func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
 		method = "POST"
 	}
 	if method != "POST" && method != "PUT" {
-		fmt.Fprintf(stderr, "ERROR: --create-method must be POST or PUT, got %q\n", method)
+		fmt.Fprintln(stderr, "ERROR: --create-method must be POST or PUT")
 		return 2
 	}
 	if !strings.Contains(fs.values["--create-body"], "{{marker}}") &&
@@ -166,7 +165,7 @@ func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if _, err := os.Stat(fs.values["--marker-file"]); err == nil && !fs.bools["--force"] {
-		fmt.Fprintf(stderr, "ERROR: marker file %s exists; refusing to overwrite (use --force)\n", fs.values["--marker-file"])
+		fmt.Fprintln(stderr, "ERROR: marker file exists; refusing to overwrite (use --force)")
 		return 2
 	}
 	owner, ok := loadIdentity(fs.values["--identities"], fs.values["--owner"], stderr)
@@ -216,18 +215,18 @@ func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
 		return 3
 	}
 	if err := canaryfile.Write(fs.values["--marker-file"], marker, fs.bools["--force"]); err != nil {
-		fmt.Fprintf(stderr, "ERROR: write marker file: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: write marker file: %s\n", errNoEcho(err, fs.values["--marker-file"]))
 		return 1
 	}
 	fmt.Fprintln(stdout, "Canary planted and verified by owner read-back")
 	fmt.Fprintf(stdout, "  owner: %s  create: %s %s -> %d  read-back: GET %s -> %d\n",
-		owner.Label, method, replay.MaskCanaries(createURL), created.Exchange.Status,
-		readURL, readBack.Exchange.Status)
+		owner.Label, method, models.RedactURL(replay.MaskCanaries(createURL)), created.Exchange.Status,
+		models.RedactURL(readURL), readBack.Exchange.Status)
 	if objectID != "" {
 		fmt.Fprintf(stdout, "  object id: %s\n", objectID)
 	}
-	fmt.Fprintf(stdout, "  marker sha256: %s (raw marker in %s, mode 0600)\n",
-		canary.Hash(marker), fs.values["--marker-file"])
+	fmt.Fprintf(stdout, "  marker sha256: %s (raw marker in the marker file, mode 0600)\n",
+		canary.Hash(marker))
 	if exportPath := fs.values["--out-export"]; exportPath != "" {
 		// Owner read-back as a recorder export, ready
 		// for the replay command's read-side proof.
@@ -236,12 +235,16 @@ func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
 		ex.Method = "GET"
 		ex.URL = readURL
 		ex.RequestBody = ""
-		if err := recorder.DumpExchanges([]models.Exchange{ex}, exportPath); err != nil {
-			fmt.Fprintf(stderr, "ERROR: write export: %v\n", err)
+		if err := refuseSymlinkTarget(exportPath); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write export: %s\n", errNoEcho(err, exportPath))
 			return 1
 		}
-		fmt.Fprintf(stdout, "  owner export written to %s (feed it to: replay --owner %s --as <label>)\n",
-			exportPath, owner.Label)
+		if err := recorder.DumpExchanges([]models.Exchange{ex}, exportPath); err != nil {
+			fmt.Fprintf(stderr, "ERROR: write export: %s\n", errNoEcho(err, exportPath))
+			return 1
+		}
+		fmt.Fprintf(stdout, "  owner export written (feed it to: replay --owner %s --as <label>)\n",
+			owner.Label)
 	}
 	return 0
 }
@@ -344,7 +347,7 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 	}
 	marker, err := canaryfile.Read(fs.values["--marker-file"])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: read marker file: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: read marker file: %s\n", errNoEcho(err, fs.values["--marker-file"]))
 		return 2
 	}
 	if okPerm, detail := canaryfile.CheckPermissions(fs.values["--marker-file"]); !okPerm {
@@ -421,10 +424,7 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 		if out == "" {
 			return
 		}
-		classStr := string(class)
-		if verdict == oracle.NotConfirmed {
-			classStr = "" // no finding class beside NOT_CONFIRMED, JSON included
-		}
+		classStr := honestClass(verdict, class) // only CONFIRMED earns a class, JSON included
 		row := matrixRow{
 			Name: writeMethod + " " + models.RedactURL(fs.values["--write-url"]), Method: writeMethod,
 			Verdict: string(verdict), Class: classStr, Reportable: reportable,
@@ -433,7 +433,7 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 		}
 		raw, err := json.MarshalIndent(row, "", "  ")
 		if err == nil {
-			_ = os.WriteFile(out, append(raw, '\n'), 0o644)
+			_ = writeFileAtomicPerm(out, append(raw, '\n'), 0o644)
 		}
 	}
 	first, err := run()
@@ -499,10 +499,10 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		if err := writeEvidencePack(outDir, pack); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: %s\n", errNoEcho(err, outDir))
 			return 1
 		}
-		fmt.Fprintf(stdout, "    evidence pack written to %s\n", outDir)
+		fmt.Fprintln(stdout, "    evidence pack written")
 	}
 	if !second.CleanupVerified {
 		fmt.Fprintln(stdout, "  WARNING: cleanup after run 2 was not verified — see run 2 detail above")
@@ -586,7 +586,7 @@ func cmdVerifyWriteMarkerless(fs *flagSet, stdout, stderr io.Writer) int {
 		return 2
 	}
 	fmt.Fprintf(stdout, "  run 1: %s %s cleanup_verified=%v — %s\n",
-		first.Decision.Verdict, first.Decision.Class, first.CleanupVerified, first.Decision.Reason)
+		first.Decision.Verdict, gqlClassOrDash(first.Decision), first.CleanupVerified, first.Decision.Reason)
 	if first.Decision.Verdict != oracle.Confirmed {
 		if first.Decision.Verdict == oracle.Inconclusive {
 			return 3
@@ -603,7 +603,7 @@ func cmdVerifyWriteMarkerless(fs *flagSet, stdout, stderr io.Writer) int {
 		return 3
 	}
 	fmt.Fprintf(stdout, "  run 2: %s %s cleanup_verified=%v — %s\n",
-		second.Decision.Verdict, second.Decision.Class, second.CleanupVerified, second.Decision.Reason)
+		second.Decision.Verdict, gqlClassOrDash(second.Decision), second.CleanupVerified, second.Decision.Reason)
 	combined := oracle.CombineMarkerless(first.Decision, second.Decision)
 	if combined.Reportable && first.CleanupVerified && second.CleanupVerified {
 		fmt.Fprintf(stdout, "  REPORTABLE: %s (%s) confirmed twice, cleanup verified\n", combined.Verdict, combined.Class)

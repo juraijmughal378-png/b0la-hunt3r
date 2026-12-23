@@ -4,9 +4,12 @@ B0LA-HUNT3R handles other people's session material while
 testing whether a target protects data. This note states what
 the tool stores, what it refuses to store, and where the
 remaining risk sits. It describes the current tree
-(2026-12-20), including the proof commands
+(2026-12-22), including the proof commands
 (`plant-canary`, `replay`, `verify-write`, `verify-action`,
-`authz-matrix`, `client-report`, `gql-live`), the cross-identity replay
+`authz-matrix`, `client-report`, `gql-live`, `delete-live`),
+the offline deliverable commands (`verify-pack`,
+`negtest`, `taxonomy`, `report-lint`, `soft200-judge`,
+`profile-diff`), the cross-identity replay
 engine, deterministic oracle, write/delete state
 verification and evidence packs. The short version:
 markers are printed as hashes only and marker files are
@@ -86,9 +89,13 @@ an object's intended audience.
   so a secret in a URL query or JSON body **is** in the
   recording — the `safety-policy` audit flags exactly those
   shapes, and recordings must still be treated as sensitive
-  files. Exports are written `0644`; the identities file
-  (live tokens) is written `0600` and must never be
-  committed.
+  files. Recorder exports are written `0600`
+  (`recorder.DumpExchanges` chmods even a pre-existing
+  file down; the containing directory's mode is still
+  the operator's), as is the identities file
+  (live tokens), which must never be committed.
+  Mode is not redaction: a `0600` export still carries
+  bodies and URLs verbatim.
 - Reports and signals name fields, templates, and verdicts —
   not secret values. Secret comparison (safety-policy
   cross-host check) is by SHA-256 hash; values are never
@@ -110,7 +117,10 @@ an object's intended audience.
   hosts, same-identity replay, and state-changing methods
   without the explicit `--allow-writes` opt-in.
   Write/delete verification additionally refuses unless the
-  owner's pre-state proves the target is a canary object, and
+  owner's pre-state proves the target is a canary object
+  (markerless delete is the one exception: composite
+  object/control tokens instead of a marker, rule 10
+  below), and
   a pre-state stability double-read blocks judging objects
   mutated by background workers. The `safety-policy` audit
   remains the offline pre-flight gate for recordings.
@@ -127,7 +137,8 @@ an object's intended audience.
 
 ## Proof commands — threat model
 
-The six proof commands do not share one safety shape.
+The proof and deliverable commands below do not share
+one safety shape.
 Treating them as interchangeable is the main operator
 error this section exists to prevent:
 
@@ -142,7 +153,20 @@ error this section exists to prevent:
 | `gql-paths` | **None — offline** GraphQL multi-path probe plan from recordings; mutations planned, never rendered into the read query | n/a | n/a | n/a |
 | `bench-manifest` | **None — offline** benchmark manifest seal/score; stores nothing, verdict labels only | n/a | n/a | n/a |
 | `autorize-import` | **None — offline** verdict normalisation and `--truth` scoring vs sealed labels; credential-named columns/keys refuse either file, errors never echo verdict/URL/secret text | n/a | n/a | n/a |
-| `gql-live` | Loopback only, against its own in-process GraphQL lab (vulnerable/defended/partial; 14 read proof paths incl. nodes/alias/batch/directive/search + delete/update mutations, each reproduced twice); canary documents planted and replanted in memory; `--serve` exposes the same lab on `127.0.0.1` for matrix plans | Internal (lab fixture) | Hard-coded loopback scope; refuses non-loopback; alias/directive/batch amplification caps in every mode | In-memory only; cleanup verified per run; `--serve` marker/identities files 0600, refusing to overwrite |
+| `gql-live` | Loopback only, against its own in-process GraphQL lab (vulnerable/defended/partial; 14 read proof paths incl. nodes/alias/batch/directive/search + delete/update mutations, each reproduced twice); canary documents planted and replanted in memory; `--serve` exposes the same lab on `127.0.0.1` for matrix plans | Internal (lab fixture) | Hard-coded loopback scope; refuses non-loopback. `--dvga-url` mode instead probes an operator-started loopback DVGA: still loopback-refused otherwise, but the target is external code, so it additionally requires `--allow-writes`, `--dvga-operator-ack` and a complete preflight attestation before traffic, and plants a verified-private canary paste before judging; alias/directive/batch amplification caps in every lab mode (they bound the in-process lab, not an external DVGA) | In-memory only; cleanup verified per run; `--serve` marker/identities files 0600, refusing to overwrite |
+| `delete-live` | Loopback only, in-process DELETE lab (18 controlled shapes, each reproduced twice); no `--serve` by design (lab identities are plain labels, serving would need real authentication first) | Internal (lab fixture) | Hard-coded loopback scope | In-memory only |
+| `verify-pack` | **None — offline** pack seal/verify; opens pack files via `internal/safefile` (`O_NOFOLLOW\|O_NONBLOCK` on unix: symlink/FIFO swaps refused, never followed or blocked on), artefact allowlist refuses stray/incomplete packs | n/a | n/a | `--write-manifest` writes `manifest.json` at `0600`, refusing overwrite without `--force`; manifest is unsigned — integrity, not authenticity |
+| `negtest` | **None — offline** generated negative-authorization tests (+ optional CI workflow) from findings JSON; tokens/canary values read from environment by the generated suite, never embedded | n/a | n/a | Artefacts written `0600` (out-dir created `0700`), refusing overwrite without `--force`; the workflow file belongs in a client repo only once its secrets point at a staging/lab target with dedicated test accounts |
+
+The remaining 2026-12-22 deliverable commands —
+`taxonomy`, `report-lint`, `soft200-judge`,
+`profile-diff` — are likewise offline: they read a
+findings/report/responses file and judge or label it,
+sending no traffic and confirming nothing. Offline is
+not harmless, though: their inputs are client data,
+their outputs inherit that sensitivity, and
+`report-lint`'s secret-shape check reports redacted
+locations, never the matched text.
 
 ### `gql-live` lab: modelled disclosure, bounded amplification
 
@@ -288,14 +312,24 @@ it listens (loopback only) for matrix traffic:
   with no write sent, so background mutation is not
   attributed to the other identity. Only then does the
   cross-identity write (PUT/PATCH/DELETE/POST) run.
-- Limits of that proof, stated plainly: the code binds
-  the marker to the *read* URL's response, not to the
-  *write* URL. Nothing checks that read, write and
-  restore URLs name the same object — an operator (or a
-  copied plan) pointing the write at a different object
-  than the canary read defeats the property while every
-  check passes. Keep read/write/restore URLs visibly
-  the same object id in the plan.
+- Limits of that proof, stated plainly: binding is
+  checked before any traffic, but it is URL-shape
+  binding, not object identity. Write and restore must
+  address the object the read URL names — same
+  scheme/host, equal path or a child path under an
+  id-like final segment, a nested parent/child swap
+  with the child id held identical, or (GraphQL) the
+  read path's object ID as a delimited token in the
+  write body with no query carrier on either leg;
+  traversal/encoded-separator spellings never bind.
+  What that cannot see: a server that routes the bound
+  URL shape to a different object than the read served
+  (rewrites, query-parameter object selection the
+  binder refused to guess at, a collection read whose
+  marker came from a sibling item). Keep
+  read/write/restore URLs visibly the same object id
+  in the plan, and prefer an item read over a
+  collection read.
 - It does **not** hold for `replay --allow-writes`
   (recorded writes, no marker check), for
   `verify-action` (the privileged target may be a real
@@ -334,7 +368,8 @@ it listens (loopback only) for matrix traffic:
 - Known gaps — do not over-claim "hash-only" to a
   client:
   - `plant-canary --out-export` writes the owner
-    read-back as a recorder export at 0644, raw marker
+    read-back as a recorder export (0600, symlink
+    target refused), raw marker
     and body included. It is a secret file, like any
     recording, despite the hash-only console output.
   - The reflection negative control deliberately sends
@@ -483,14 +518,16 @@ other people's or shared values (a public username, a
 support email, a shared office address in a sensitive-
 named field) into the proof set, and the match is a
 substring anywhere in the replayed body, not the same
-field. In `replay` and matrix read checks the control
-legs are fail-open: if the reflection, unauthenticated
-or fresh leg errors or gets no response, its body is
-empty and the verdict stands — check that controls
-actually ran before reporting (`verify-action` is
-fail-closed here: an unjudgeable unauthenticated leg —
-and, in response-proof mode, reflection leg — downgrades
-to INCONCLUSIVE).
+field. Control legs fail closed (wave 14C): in `replay`
+and matrix read checks, a reflection/unauthenticated leg
+that errors, gets no response or a 5xx, is refused
+before it can echo, or has no probe value downgrades a
+would-be confirmation to INCONCLUSIVE (`control_failed`),
+and an unrun cache-busted fresh leg downgrades likewise;
+`verify-action` has the same posture. Encoded spellings
+(base64/hex/entity/quoted-printable/fullwidth/case-
+normalised) in a control body downgrade a raw-spelling
+leak — downgrade matching is broader than proof matching.
 Private-value CONFIRMED on a value the other identity
 could legitimately know is the shared-content downgrade
 above, wearing a field name.
@@ -502,8 +539,10 @@ above, wearing a field name.
   pinned in `go.mod`/`go.sum`. `go list -m all` additionally
   shows `gopkg.in/check.v1`, yaml.v3's test-only dependency —
   it is not imported by any shipped package.
-- `go mod verify` passes ("all modules verified",
-  2026-12-10). Everything else is the Go standard library.
+- `go mod verify` passed ("all modules verified",
+  2026-12-10; `go.mod` still carries the single
+  `yaml.v3` require as of 2026-12-22). Everything else
+  is the Go standard library.
 - The Python reference implementation remains in-tree; it is
   not part of the Go binary's supply chain.
 - Policy: a new dependency needs a reason the standard
@@ -551,4 +590,15 @@ above, wearing a field name.
     loopback only, stop it when done, and never present
     its controlled-local results — search wildcard,
     suggestions, introspection included — as evidence
-    about a third-party product.
+    about a third-party product. The `--dvga-url` mode
+    is the opposite shape — external code, operator-
+    started and loopback-only, gated by `--allow-writes`,
+    `--dvga-operator-ack` and preflight — and until a
+    DVGA run actually happens under that gate, no
+    third-party GraphQL confirmation exists to cite.
+12. Treat offline deliverables as client data too:
+    packs, client reports, generated tests and lint
+    inputs/outputs carry the sensitivity of what they
+    were built from, whatever their file mode. A sealed
+    pack (`verify-pack`) proves byte-identity with what
+    was sealed, not who sealed it.

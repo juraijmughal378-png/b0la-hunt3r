@@ -254,7 +254,8 @@ func TestWave12AEAggregationDressing(t *testing.T) {
 	})
 	if strings.Contains(entries[0].Detail(), "\u2028") ||
 		strings.Contains(entries[0].Template, "\n") ||
-		entries[0].Template != "/p%0AFAKE/home" {
+		strings.Contains(entries[0].Template, "FAKE") ||
+		entries[0].Template != "/{redacted}/home" {
 		t.Fatalf("entry injects: %+v detail %q", entries[0], entries[0].Detail())
 	}
 }

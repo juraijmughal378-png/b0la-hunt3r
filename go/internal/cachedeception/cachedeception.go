@@ -17,7 +17,7 @@
 // This package inventories recorded exchanges whose URL
 // path carries an authenticated-looking private segment
 // (account, profile, settings, me, dashboard, orders,
-// wallet, billing — exact segment match, never substring,
+// wallet, billing, admin — exact segment match, never substring,
 // so /accounting and /myaccount.css are ordinary traffic)
 // and whose final segment ends in a static-asset suffix
 // (.css, .js, .png, .jpg, .svg, .ico, .woff2) or the
@@ -111,7 +111,7 @@ var (
 var privateSegments = map[string]bool{
 	"account": true, "profile": true, "settings": true,
 	"me": true, "dashboard": true, "orders": true,
-	"wallet": true, "billing": true,
+	"wallet": true, "billing": true, "admin": true,
 }
 
 // staticSuffixes are the static-asset suffixes a cache is
@@ -475,14 +475,20 @@ func normaliseRecordedURL(raw string) string {
 // ".css") and the path-parameter form "account;.css" ->
 // ("account", ";.css"). A ;-parameter that is not exactly
 // a static suffix ("account;foo.css", "account;v=1") is
-// not the deception spelling and does not split.
+// not the deception spelling and does not split. Matrix
+// parameters trailing the suffix do not hide it either:
+// "account.css;jsessionid=…" and "account;.css;v=1" are
+// the same spellings with a matrix parameter appended
+// (the matrix value is dropped, never recorded).
 func splitStaticSuffix(segment string) (stem, suffix string, ok bool) {
 	if semi := strings.Index(segment, ";"); semi >= 0 {
-		param := strings.ToLower(segment[semi+1:])
-		if !staticSuffixes[param] {
-			return "", "", false
+		head := segment[:semi]
+		for _, param := range strings.Split(segment[semi+1:], ";") {
+			if param = strings.ToLower(param); staticSuffixes[param] {
+				return head, ";" + param, true
+			}
 		}
-		return segment[:semi], ";" + param, true
+		segment = head
 	}
 	dot := strings.LastIndex(segment, ".")
 	if dot < 0 {
@@ -653,10 +659,22 @@ func hasPrivateField(value any) bool {
 // and acronym-prefixed IDToken/APIToken all split to a "token"
 // part, while tokenized stays one part and does not match.
 func privateFieldName(name string) bool {
+	// Fold lookalike/fullwidth spellings first, as path
+	// segments fold: a "ｅｍａｉｌ" key is the email field.
+	name = foldLookalikes(name)
 	runes := []rune(name)
 	var part strings.Builder
+	prev := ""
 	flush := func() bool {
-		matched := privateFieldParts[strings.ToLower(part.String())]
+		lowered := strings.ToLower(part.String())
+		// "e-mail" / "eMail" / "user_e_mail" split to an
+		// e part followed by a mail part; that pair is
+		// the email field those APIs emit.
+		matched := privateFieldParts[lowered] ||
+			(prev == "e" && (lowered == "mail" || lowered == "mails"))
+		if lowered != "" {
+			prev = lowered
+		}
 		part.Reset()
 		return matched
 	}

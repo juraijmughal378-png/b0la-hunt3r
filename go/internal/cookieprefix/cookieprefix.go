@@ -336,6 +336,9 @@ func normalizePrefixCategory(prefix string) string {
 	for strings.Contains(prefix, "--") {
 		prefix = strings.ReplaceAll(prefix, "--", "-")
 	}
+	// A trailing separator ("host-", "secure-") stays
+	// unknown: pinned by the hardening tests, it is
+	// not a category the recorder emits.
 	return prefix
 }
 
@@ -654,6 +657,11 @@ func scrubSegment(seg string) string {
 	if utf8.RuneCountInString(seg) > 128 {
 		return "{redacted}"
 	}
+	if at := strings.LastIndex(seg, "@"); at > 0 && at < len(seg)-1 {
+		// An email-shaped segment (alice@intranet)
+		// is an identity, not route structure.
+		return "{redacted}"
+	}
 	if containsSecretShape(strings.Trim(seg, "{}")) {
 		return "{redacted}"
 	}
@@ -722,6 +730,18 @@ func isCredentialName(name string) bool {
 				return true
 			}
 		}
+	}
+	// CamelCase *key compounds (sessionKey=…,
+	// encryptionKey=…) printed verbatim before: no
+	// separator split them into segments and the
+	// suffix list had no bare "key" (2026-12-23
+	// review).
+	if strings.HasSuffix(norm, "key") && len(norm) > 3 {
+		switch norm {
+		case "monkey", "turkey", "hockey", "donkey", "whiskey":
+			return false
+		}
+		return true
 	}
 	return false
 }

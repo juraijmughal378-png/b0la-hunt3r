@@ -12,7 +12,7 @@ import (
 
 func TestWave32ReviewerSecondPass(t *testing.T) {
 	// dot-param token leak
-	tok := "sk_"+"live_51H7exampleTOKENvalue1234567890abcd"
+	tok := "sk_" + "live_51H7exampleTOKENvalue1234567890abcd"
 	out := Analyze([]models.Exchange{ex("alice", "GET", "https://x.test/products?filter."+tok+".b.c=1", 200)})
 	for _, e := range out {
 		if strings.Contains(e.Param+e.Detail()+e.Template, tok) {

@@ -209,7 +209,7 @@ func scrubEndpoint(endpoint string) string {
 			segments[i] = "{redacted}"
 			continue
 		}
-		segments[i] = models.FoldPathSegment(seg)
+		segments[i] = foldSegment(seg)
 	}
 	return scheme + authority + strings.Join(segments, "/")
 }
@@ -269,11 +269,108 @@ var homoglyphs = map[rune]rune{
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 }
 
+// credentialNames are assignment names whose value is a
+// credential whatever its shape (password=…, token:…).
+var credentialNames = []string{
+	"password", "passwd", "pwd", "token", "access_token",
+	"refresh_token", "secret", "api_key", "apikey",
+	"api-key", "auth", "authorization", "session",
+	"session_id", "cookie", "private_key",
+}
+
+// secretSegment reports credential material riding in one
+// path segment: a provider-prefixed key however short
+// (sk-liveSHORT, ghp_SHORT — FoldPathSegment's length/
+// entropy rule lets both print), a credential assignment
+// (password=hunter2, token:short), or a full-length
+// AKIA/ASIA/AIza key id (a renderer may already have
+// lowercased it, so the check is case-folded but
+// length- and boundary-bound: asia-pacific-region and
+// risk-management/task-force, whose "sk-" is mid-word,
+// stay route structure) (lane AE).
+func secretSegment(seg string) bool {
+	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
+	for _, prefix := range []string{
+		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+		for _, sep := range []string{"-", "_", ".", "=", ":", "|", ","} {
+			if strings.Contains(lower, sep+prefix) {
+				return true
+			}
+		}
+	}
+	for _, name := range credentialNames {
+		for _, sep := range []string{"=", ":"} {
+			if rest, ok := strings.CutPrefix(lower, name+sep); ok && rest != "" {
+				return true
+			}
+		}
+	}
+	for _, prefix := range []string{"akia", "asia"} {
+		if strings.HasPrefix(lower, prefix) && len(lower) >= 20 &&
+			isAlnumRun(lower[:20]) &&
+			(len(lower) == 20 || !isAlnumByte(lower[20])) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "aiza") && len(lower) >= 35 &&
+		isAlnumRun(strings.ReplaceAll(strings.ReplaceAll(lower[:35], "-", ""), "_", "")) {
+		return true
+	}
+	// A provider key as an assignment/custom-method value
+	// (foo=AKIA…, user:sk-…) is still the credential.
+	// Bounded: a hostile "a=a=a=…" segment must not
+	// recurse per separator; longer segments are folded
+	// by the token/length rules anyway.
+	if i := strings.IndexAny(lower, "=:"); i > 0 && i < len(lower)-1 && len(lower) <= 512 {
+		return secretSegment(lower[i+1:])
+	}
+	return false
+}
+
+func isAlnumByte(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+func isAlnumRun(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isAlnumByte(s[i]) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// foldSegment is the template rendering of one surviving
+// segment: secret-shaped segments redact, the rest go
+// through the shared token/ID folding.
+func foldSegment(seg string) string {
+	if secretSegment(seg) {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
+}
+
 // containsSecretShape reports credential material glued
 // anywhere in a label/method: known provider prefixes as
 // substrings, or a token/email-shaped field.
 func containsSecretShape(s string) bool {
 	lower := strings.ToLower(s)
+	// A colon credential assignment (password:hunter2)
+	// is secret-shaped like the "=" form; the field split
+	// below would cut it in half and judge neither half
+	// (lane AE).
+	for _, name := range credentialNames {
+		if i := strings.Index(lower, name+":"); i >= 0 &&
+			i+len(name)+1 < len(lower) &&
+			(i == 0 || !isAlnumByte(lower[i-1])) {
+			return true
+		}
+	}
 	for _, prefix := range []string{
 		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
@@ -448,6 +545,18 @@ func parseDebugExchange(ex models.Exchange) (*url.URL, string, bool) {
 // environmental, debugger and .gitignore stay ordinary.
 func segmentKind(segment string) (string, bool) {
 	segment = strings.ToLower(segment)
+	// Shareable .env templates (.env.example, .env.sample,
+	// .env.template, incl. under a backup suffix or colon
+	// tail) are meant to be shared, exactly as
+	// sensitivefile judges them; .env.local and friends
+	// stay debug surface (lane AE).
+	if base, _, _ := strings.Cut(segment, ":"); strings.HasPrefix(base, ".env.") {
+		for _, part := range strings.Split(base[len(".env."):], ".") {
+			if part == "example" || part == "sample" || part == "template" {
+				return "", false
+			}
+		}
+	}
 	// Colon custom-method shape (actuator:env,
 	// debug:trace) still invokes the debug surface,
 	// mirroring adminpath's admin:reset (wave 37).
@@ -487,7 +596,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, foldSegment(seg))
 		}
 	}
 	return strings.ToLower(parsed.Scheme) + "://" +

@@ -33,10 +33,12 @@
 //   - deprecation evidence: a Deprecation or Sunset
 //     response header on the exchange, or a JSON body
 //     carrying "deprecated": true. Presence only —
-//     header values are never read or recorded.
+//     header values are never recorded, and an explicit
+//     Deprecation: false is not evidence.
 //   - old version still served: the family is served
-//     under two or more versioned variants and the
-//     oldest variant still serves successes (2xx).
+//     under two or more versioned variants and an
+//     older-than-newest variant still serves successes
+//     (2xx) — not only the oldest (wave 6A).
 //     Unversioned is not a version and is excluded
 //     from the old/new comparison.
 //   - non-production host: the same family is served
@@ -76,6 +78,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -111,18 +114,267 @@ var nonProdMarkers = map[string]bool{
 	"development": true, "beta": true, "qa": true,
 	"test": true, "sandbox": true, "uat": true,
 	"demo": true, "partner": true, "preview": true,
+	// Wave 6A: the abbreviated and explicit forms real
+	// estates use beside staging/dev.
+	"stg": true, "preprod": true, "nonprod": true,
 }
 
+// isIDShaped reports whether a path segment is an
+// identifier value rather than route structure, in the
+// spellings recorded IDs arrive in (the shadow module's
+// rule, Lane AC 2026-12-23): numeric/UUID/ObjectId and
+// the shared opaque rule, plus digit groups (SSN, card,
+// date, phone, IPv4, time), colon groups (MAC), 0x-hex,
+// bracket-wrapped, filename-suffixed (123456.json),
+// ~user, short separator IDs (usr_123) and name=value
+// carrying an ID or identity value (id=123,
+// user=alice). This package previously folded only the
+// first group, so its templates printed card numbers,
+// SSNs, MACs and account values verbatim while shadow
+// folded the same segments. Lookalikes stay structure:
+// v2, oauth2, sha256, utf-8, step-1, report.json,
+// 1.2.3, en:us, admin:panel, page=2, sort=asc.
+// Sensitive name=value (token=...) is not claimed here:
+// the sensitive-segment rule renders it name={redacted}.
 func isIDShaped(segment string) bool {
+	return isIDShapedDepth(segment, 0)
+}
+
+func isIDShapedDepth(segment string, depth int) bool {
+	if segment == "" || depth > 3 || isDottedVersion(segment) {
+		return false
+	}
 	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment) {
+		objectIDRe.MatchString(segment) ||
+		models.IsOpaqueIDSegment(segment) {
 		return true
 	}
 	// Negative numeric IDs (-101) are ID values too,
 	// however short; printing one would leak it.
-	return len(segment) > 1 && segment[0] == '-' &&
-		numericRe.MatchString(segment[1:])
+	if len(segment) > 1 && segment[0] == '-' &&
+		numericRe.MatchString(segment[1:]) {
+		return true
+	}
+	// Bracket-wrapped spellings: {uuid}, [123456].
+	if len(segment) >= 3 {
+		pairs := map[byte]byte{'{': '}', '[': ']', '(': ')', '<': '>'}
+		if close, ok := pairs[segment[0]]; ok &&
+			segment[len(segment)-1] == close &&
+			isIDShapedDepth(segment[1:len(segment)-1], depth+1) {
+			return true
+		}
+	}
+	// 0x-hex.
+	if len(segment) >= 6 && segment[0] == '0' &&
+		(segment[1] == 'x' || segment[1] == 'X') && isHexString(segment[2:]) {
+		return true
+	}
+	// ~user account segments.
+	if len(segment) >= 3 && segment[0] == '~' &&
+		strings.IndexFunc(segment[1:], func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_')
+		}) < 0 {
+		return true
+	}
+	// name=value: an ID/token value, or an identity
+	// name (user=alice, email=alice), makes the whole
+	// segment a value. Ordinary pairs (page=2,
+	// sort=asc) stay route structure.
+	if name, value, ok := strings.Cut(segment, "="); ok &&
+		name != "" && value != "" {
+		normalised := strings.NewReplacer("-", "", "_", "").
+			Replace(strings.ToLower(name))
+		if !isSensitiveSegmentName(normalised) &&
+			(isIdentitySegmentName(normalised) ||
+				(isIDShapedDepth(value, depth+1) ||
+					models.IsTokenPathSegment(value)) &&
+					(isIDSegmentName(name) || len(value) >= 4)) {
+			return true
+		}
+	}
+	// Filename-suffixed ID: 123456.json, <uuid>.json.
+	if dot := strings.LastIndex(segment, "."); dot > 0 {
+		ext := segment[dot+1:]
+		if len(ext) >= 1 && len(ext) <= 5 && isAlnumString(ext) &&
+			isIDShapedDepth(segment[:dot], depth+1) {
+			return true
+		}
+	}
+	if isDigitGroupID(segment) || isColonGroupID(segment) {
+		return true
+	}
+	// Short separator ID below the opaque length floor:
+	// usr_123, id-1234. A digit run of 3+ is required,
+	// so utf-8 and step-1 stay route words.
+	if len(segment) >= 6 {
+		hasLetter, hasSep := false, false
+		run, maxRun := 0, 0
+		for i := 0; i < len(segment); i++ {
+			switch c := segment[i]; {
+			case c >= '0' && c <= '9':
+				run++
+				if run > maxRun {
+					maxRun = run
+				}
+			case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+				hasLetter, run = true, 0
+			case c == '-' || c == '_':
+				hasSep, run = true, 0
+			default:
+				return false
+			}
+		}
+		if hasLetter && hasSep && maxRun >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlnumString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+			c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isIDSegmentName reports whether a name=value name
+// names an ID: id, *_id, *-id, camelCase *Id/*ID.
+func isIDSegmentName(name string) bool {
+	lowered := strings.ToLower(name)
+	return lowered == "id" || strings.HasSuffix(lowered, "_id") ||
+		strings.HasSuffix(lowered, "-id") ||
+		strings.HasSuffix(name, "Id") && len(name) > 2 ||
+		strings.HasSuffix(name, "ID") && len(name) > 2
+}
+
+// isIdentitySegmentName reports whether a normalised
+// name=value name names a person/account, so its value
+// is an identifier however it is spelled.
+func isIdentitySegmentName(normalised string) bool {
+	switch normalised {
+	case "user", "username", "userid", "email", "phone",
+		"customer", "account", "owner", "name":
+		return true
+	}
+	return false
+}
+
+// isDigitGroupID: digit groups joined by separators —
+// 123-45-6789, 4111-1111-1111-1111, 2026-12-17,
+// +1-555-123-4567, 12:30:45, 192.168.1.1. A purely
+// dotted short form is a version (1.2.3), not a value:
+// dotted folds only as an IPv4 shape (4 groups) or
+// with a 4+-digit group.
+func isDigitGroupID(segment string) bool {
+	s := strings.TrimPrefix(segment, "+")
+	digits, seps := 0, 0
+	dottedOnly := true
+	groups := []int{}
+	group := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			digits++
+			group++
+		case c == '-' || c == '_' || c == ',' || c == ':' || c == '.':
+			if group == 0 {
+				return false
+			}
+			groups = append(groups, group)
+			group = 0
+			seps++
+			if c != '.' {
+				dottedOnly = false
+			}
+		default:
+			return false
+		}
+	}
+	if group == 0 || seps == 0 || digits < 4 {
+		return false
+	}
+	groups = append(groups, group)
+	if dottedOnly {
+		if len(groups) >= 4 {
+			return true
+		}
+		for _, g := range groups {
+			if g >= 4 {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// isColonGroupID: colon-joined identifier groups — a
+// MAC (aa:bb:cc:dd:ee:ff). Plain word pairs (en:us,
+// admin:panel) stay structure.
+func isColonGroupID(segment string) bool {
+	if !strings.Contains(segment, ":") {
+		return false
+	}
+	parts := strings.Split(segment, ":")
+	digits := 0
+	allHexPairs := len(parts) >= 3
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if c >= '0' && c <= '9' {
+				digits++
+			} else if !(c >= 'a' && c <= 'z' ||
+				c >= 'A' && c <= 'Z' || c == '-') {
+				return false
+			}
+		}
+		if len(part) > 4 || !isHexString(part) {
+			allHexPairs = false
+		}
+	}
+	return digits >= 4 || allHexPairs
+}
+
+// isDottedVersion reports whether a segment is a
+// version spelling (1.2.3, v1.2) rather than a value.
+func isDottedVersion(segment string) bool {
+	s := strings.TrimPrefix(strings.TrimPrefix(segment, "v"), "V")
+	groups := strings.Split(s, ".")
+	if len(groups) < 2 || len(groups) > 3 {
+		return false
+	}
+	for _, group := range groups {
+		if len(group) == 0 || len(group) > 3 {
+			return false
+		}
+		for i := 0; i < len(group); i++ {
+			if group[i] < '0' || group[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isSuccess(status int) bool {
@@ -173,11 +425,39 @@ func atoi(s string) int {
 // cannot inject a line into Detail output.
 func stripControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f ||
+			r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
-		return r
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldFullwidth(r)
 	}, s)
+}
+
+// isFormatRune reports invisible format characters
+// (zero-width, bidi controls/isolates, variation
+// selectors, tag characters, Hangul fillers) that split
+// aggregation or spoof reports (wave 6A).
+func isFormatRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		r >= 0xfe00 && r <= 0xfe0f ||
+		r >= 0xe0100 && r <= 0xe01ef ||
+		r == 0x115f || r == 0x1160 || r == 0x3164 ||
+		r == 0xffa0 || r == 0xfffc || r == 0x2065
+}
+
+// foldFullwidth folds fullwidth ASCII to the ASCII it
+// renders as (wave 6A).
+func foldFullwidth(r rune) rune {
+	if r >= '！' && r <= '～' {
+		return r - 0xFEE0
+	}
+	if r == '　' {
+		return ' '
+	}
+	return r
 }
 
 // cleanIdentity normalises an identity label for
@@ -469,23 +749,20 @@ func normalisedSegments(path string) []string {
 	return segments
 }
 
-// familyOf derives the version-stripped family template
-// and the variant from a URL path: ID-shaped segments
-// collapse to {id}, and the first version segment is
-// removed and named (canonically) as the variant
-// (unversioned when there is none).
-func familyOf(rawURL string) (template, variant string) {
-	template, variant, _, _ = parseExchangeURL(rawURL)
-	return template, variant
-}
-
-// parseExchangeURL is familyOf plus the raw host, from
-// one parse of the recorded URL. ok is false for a
+// parseExchangeURL derives the version-stripped family
+// template, the variant and the raw host from one parse
+// of the recorded URL: ID-shaped segments collapse to
+// {id}, and the first version segment is removed and
+// named (canonically) as the variant (unversioned when
+// there is none). ok is false for a
 // malformed URL, or one with neither host nor path:
 // such an exchange names no family, and deprecation
 // evidence on it must not verdict a template "/".
 func parseExchangeURL(rawURL string) (template, variant, host string, ok bool) {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(browserURLSpelling(rawURL))
+	if err != nil {
+		parsed, err = parsePercentHostURL(browserURLSpelling(rawURL))
+	}
 	if err != nil || (parsed.Host == "" && parsed.Path == "") {
 		return "/", VariantUnversioned, "", false
 	}
@@ -511,6 +788,63 @@ func parseExchangeURL(rawURL string) (template, variant, host string, ok bool) {
 	}
 	return "/" + strings.Join(segments, "/"), variant, parsed.Host, true
 }
+
+// browserURLSpelling rewrites a recorded URL the way a
+// browser resolves it (wave 6A, sibling rule): tab and
+// newline bytes strip, backslashes are separators for
+// http(s) and for a leading \\host authority.
+func browserURLSpelling(raw string) string {
+	raw = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:") ||
+		strings.HasPrefix(raw, `\\`) {
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	}
+	return raw
+}
+
+// parsePercentHostURL retries a URL Go rejected for a
+// percent-encoded host by decoding plain host characters
+// in the authority (wave 6A); anything else stays an
+// error, so a malformed recording fabricates no family.
+func parsePercentHostURL(raw string) (*url.URL, error) {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return nil, &url.Error{Op: "parse", URL: raw, Err: errInvalidHost}
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, err := url.PathUnescape(hostport)
+	if err != nil || decoded == hostport {
+		return nil, &url.Error{Op: "parse", URL: raw, Err: errInvalidHost}
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == '_' || r == ':' || r == '[' || r == ']') {
+			return nil, &url.Error{Op: "parse", URL: raw, Err: errInvalidHost}
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+
+var errInvalidHost = errorString("invalid host")
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
 
 // hostVariant names the version carried by a subdomain
 // label above the registrable domain (v1, legacy, beta),
@@ -548,7 +882,7 @@ func splitHost(host string) (hostname, port string) {
 // labels (trailing dots, doubled dots): spelling does
 // not make a new host in the inventory.
 func cleanHostname(hostname string) string {
-	hostname = strings.ToLower(strings.TrimSpace(hostname))
+	hostname = strings.ToLower(strings.TrimSpace(stripControls(hostname)))
 	if strings.Contains(hostname, ":") {
 		return hostname // IP literal: dots are structure
 	}
@@ -671,6 +1005,13 @@ func isNonProdHost(host string) bool {
 		return false
 	}
 	for _, label := range parts[:len(parts)-domainLabels] {
+		// Underscore-affixed labels (staging_eu,
+		// api_staging) carry the marker as one part.
+		for _, part := range strings.Split(label, "_") {
+			if nonProdMarkers[part] {
+				return true
+			}
+		}
 		if nonProdMarkers[label] {
 			return true
 		}
@@ -695,10 +1036,27 @@ func isNonProdHost(host string) bool {
 // carries deprecation evidence: a Deprecation or Sunset
 // response header present, or a JSON response body with
 // a "deprecated": true key. Header values are never
-// read; only presence is evidence.
+// recorded; presence is the evidence, except an
+// explicit Deprecation false, which is evidence of the
+// opposite.
 func deprecatedResponse(ex models.Exchange) bool {
-	if models.HasHeader(ex.ResponseHeaders, "deprecation") ||
-		models.HasHeader(ex.ResponseHeaders, "sunset") {
+	// A Deprecation header carrying an explicit false
+	// (RFC 9745 structured-field boolean: "false" or
+	// "?0") states the resource is NOT deprecated;
+	// presence alone fabricated the verdict (Lane AC,
+	// 2026-12-23). Only that exact value is read, and
+	// never recorded; a redacted/empty value still
+	// counts as presence, as before.
+	for _, h := range ex.ResponseHeaders {
+		if !h.Present ||
+			!strings.EqualFold(strings.TrimSpace(h.Name), "deprecation") {
+			continue
+		}
+		if v := strings.ToLower(strings.TrimSpace(h.Value)); v != "false" && v != "?0" {
+			return true
+		}
+	}
+	if models.HasHeader(ex.ResponseHeaders, "sunset") {
 		return true
 	}
 	if ex.ResponseBody == "" {
@@ -711,7 +1069,10 @@ func deprecatedResponse(ex models.Exchange) bool {
 		!strings.Contains(ex.ResponseBody, `\u`) {
 		return false
 	}
-	parsed, err := jsonx.Parse([]byte(ex.ResponseBody))
+	// A UTF-8 BOM is transport spelling a JSON stack
+	// skips, not a different body (wave 6A).
+	body := strings.TrimPrefix(ex.ResponseBody, "\ufeff")
+	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
 		return false
 	}
@@ -761,7 +1122,8 @@ func hasDeprecatedTrue(value any, depth int) bool {
 						return true
 					}
 				case json.Number:
-					if v.String() == "1" {
+					// 1, 1.0 and 1e0 are one value.
+					if f, err := v.Float64(); err == nil && f == 1 {
 						return true
 					}
 				}
@@ -785,7 +1147,7 @@ type Entry struct {
 	Template    string // version-stripped, ID-collapsed path template
 	Methods     []string
 	Verdict     string
-	Oldest      string // oldest versioned variant, "" when none
+	Oldest      string // oldest versioned variant (the served older one on the old-version verdict), "" when none
 	Newest      string // newest versioned variant, "" when none
 	NonProdHost string // non-production host, "" when none
 	ProdHost    string // production-looking host, "" when none
@@ -873,8 +1235,9 @@ func joinStatuses(statuses []int) string {
 // sprawl, loudest verdict first, then template order.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type versionAgg struct {
-		successes int
-		hits      int
+		successes  int
+		hits       int
+		deprecated bool
 	}
 	type agg struct {
 		template   string
@@ -883,7 +1246,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		statuses   map[int]bool
 		versions   map[string]*versionAgg
 		deprecated bool
-		successes  int
 		nonProd    map[string]bool
 		prod       map[string]bool
 		hits       int
@@ -932,11 +1294,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if isSuccess(ex.Status) {
 			va.successes++
 		}
-		if isSuccess(ex.Status) {
-			a.successes++
-		}
 		if deprecatedResponse(ex) {
 			a.deprecated = true
+			va.deprecated = true
 		}
 		if host != "" && isSuccess(ex.Status) {
 			if isNonProdHost(host) {
@@ -968,9 +1328,39 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		})
 		var oldest, newest string
 		oldServed := false
+		servedOlder := ""
 		if len(versioned) >= 2 {
 			oldest, newest = versioned[0], versioned[len(versioned)-1]
-			oldServed = a.versions[oldest].successes > 0
+			// Wave 6A: any older-than-newest variant
+			// still serving is the zombie shape, not
+			// only the oldest — a retired v1 must not
+			// hide a served v2 beside v3. Lane AC: the
+			// newest variant must itself serve: a v2
+			// seen only refusing (404/403) is a probe or
+			// an undeployed replacement, and "old version
+			// stays live after its replacement shipped"
+			// was fabricated from it.
+			for _, variant := range versioned[:len(versioned)-1] {
+				if a.versions[newest].successes == 0 {
+					break
+				}
+				if a.versions[variant].successes > 0 {
+					oldServed = true
+					servedOlder = variant
+					break
+				}
+			}
+		}
+		// Wave 6A: deprecation evidence and the success
+		// must belong to the same variant. Evidence on a
+		// refused v1 plus a served v2 is a healthy
+		// migration, not a deprecated endpoint serving.
+		deprecatedServed := false
+		for _, va := range a.versions {
+			if va.deprecated && va.successes > 0 {
+				deprecatedServed = true
+				break
+			}
 		}
 		nonProdHost, prodHost := "", ""
 		if len(a.nonProd) > 0 && len(a.prod) > 0 {
@@ -991,10 +1381,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			LowTraffic:  len(exchanges) >= lowTrafficMinExchanges && a.hits == 1,
 		}
 		switch {
-		case a.deprecated && a.successes > 0:
+		case deprecatedServed:
 			e.Verdict = VerdictDeprecatedServed
 		case oldServed:
 			e.Verdict = VerdictOldVersionServed
+			// Oldest names the served older variant
+			// so the Detail's claim stays true when
+			// the true oldest is already retired.
+			e.Oldest = servedOlder
 		case nonProdHost != "":
 			e.Verdict = VerdictNonProdHost
 		default:

@@ -43,6 +43,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -267,12 +268,7 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 	for _, c := range cases {
 		if c.ID == "" || !utf8.ValidString(c.ID) ||
 			strings.TrimSpace(c.ID) != c.ID ||
-			strings.ContainsFunc(c.ID, func(r rune) bool {
-				// Controls plus bidi/zero-width format
-				// characters, which can visually forge
-				// or reorder report text.
-				return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r)
-			}) {
+			strings.ContainsFunc(c.ID, reportUnsafe) {
 			return Report{}, fmt.Errorf("case ID %q is empty, padded, not valid UTF-8 or carries control characters", c.ID)
 		}
 		if seen[c.ID] {
@@ -376,11 +372,23 @@ func clampElapsed(d time.Duration) time.Duration {
 	return d
 }
 
+// reportUnsafe reports whether r can forge or reorder
+// report text: control characters (ASCII and the C1
+// range U+0080–U+009F, which includes NEL and CSI),
+// bidi/zero-width format characters, and the Unicode
+// line/paragraph separators U+2028/U+2029. The earlier
+// r < 0x20 || r == 0x7f check missed the C1 range and
+// the separators entirely.
+func reportUnsafe(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+		r == '\u2028' || r == '\u2029'
+}
+
 // foldControls replaces control characters so a hostile
 // case ID or label cannot forge report lines or escapes.
 func foldControls(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+		if reportUnsafe(r) {
 			return ' '
 		}
 		return r
@@ -390,11 +398,57 @@ func foldControls(s string) string {
 // formatMetric renders a metric clamped to the range Run
 // can produce ([0,1] ratios; flags/TP bounded by int counts),
 // so a hand-built Metrics cannot render impossible figures.
+// Undefined (nil/NaN/Inf) renders "n/a", never 0 or 1.
+// Rounding must not manufacture an endpoint either:
+// precision 2499/2500 = 0.9996 printed as "1.000" beside
+// FP 1, and a defined 0.0004 printed as "0.000" beside
+// TP > 0 — those render "<1.000" and ">0.000". Exact
+// endpoints (and clamped hand-built figures) are unchanged.
 func formatMetric(v *float64, lo, hi float64) string {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return "n/a"
 	}
-	return fmt.Sprintf("%.3f", math.Min(hi, math.Max(lo, *v)))
+	clamped := math.Min(hi, math.Max(lo, *v))
+	text := fmt.Sprintf("%.3f", clamped)
+	if clamped > lo && text == fmt.Sprintf("%.3f", lo) {
+		return ">" + text
+	}
+	if clamped < hi && text == fmt.Sprintf("%.3f", hi) {
+		return "<" + text
+	}
+	return text
+}
+
+// formatSimilarity renders a per-case similarity at three
+// decimals, widening precision when rounding would move
+// the printed value onto a frozen protocol threshold
+// (0.85/0.50) or an endpoint it did not reach: a real
+// 0.8496 beside "Is enforced??" must not print as the
+// 0.850 bypass threshold, and 0.9996 must not print as
+// identical-body 1.000.
+func formatSimilarity(v float64) string {
+	v = clampSimilarity(v)
+	for dp := 3; dp <= 12; dp++ {
+		text := fmt.Sprintf("%.*f", dp, v)
+		printed, err := strconv.ParseFloat(text, 64)
+		if err != nil {
+			break
+		}
+		if v > 0 && printed == 0 || v < 1 && printed == 1 {
+			continue
+		}
+		sameSide := true
+		for _, threshold := range []float64{0.85, 0.50} {
+			if (printed < threshold) != (v < threshold) ||
+				(printed == threshold) != (v == threshold) {
+				sameSide = false
+			}
+		}
+		if sameSide {
+			return text
+		}
+	}
+	return fmt.Sprintf("%.12f", v)
 }
 
 // clampSimilarity keeps a hand-built per-case similarity in
@@ -472,9 +526,9 @@ func (r Report) Text() string {
 		if c.Vulnerable {
 			gt = "yes"
 		}
-		fmt.Fprintf(&b, "    %-28s GT %-3s similarity %-14s (sim %.3f)  oracle %s/%s reportable=%v\n",
+		fmt.Fprintf(&b, "    %-28s GT %-3s similarity %-14s (sim %s)  oracle %s/%s reportable=%v\n",
 			foldControls(c.ID), gt, foldControls(string(c.Similarity.Verdict)),
-			clampSimilarity(c.Similarity.Similarity),
+			formatSimilarity(c.Similarity.Similarity),
 			foldControls(string(c.OracleVerdict)), foldControls(c.OracleRule),
 			c.OracleReportable)
 	}

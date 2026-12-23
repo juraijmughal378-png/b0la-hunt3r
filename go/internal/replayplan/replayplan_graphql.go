@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -37,9 +38,11 @@ import (
 //     drafted as its own read leg, and no restore is
 //     invented (a confirmed GraphQL write is candidate
 //     only until the operator supplies cleanup);
-//   - login/auth root fields, introspection, sensitive
-//     variable names or argument names (password, token,
-//     …), a {{marker}} placeholder anywhere in the
+//   - login/auth root fields (including verb-phrase
+//     spellings), introspection, sensitive variable
+//     names or argument names (password, token, …),
+//     credential/canary values in variables or inline
+//     literals, a {{marker}} placeholder anywhere in the
 //     envelope, duplicate or case-variant envelope keys,
 //     and auth-path endpoints are refused, so a drafted
 //     plan never replays the owner's credentials or
@@ -63,7 +66,8 @@ import (
 // operation, ready to draft.
 type gqlOperation struct {
 	kind          string // "query" or "mutation"
-	endpoint      string // cleaned endpoint URL
+	endpoint      string // cleaned endpoint URL, recorded spelling
+	endpointKey   string // canonical endpoint for dedupe/snapshot pairing
 	envelope      string // rebuilt {query, variables?, operationName?}
 	query         string
 	operationName string
@@ -74,8 +78,36 @@ type gqlOperation struct {
 }
 
 func (op *gqlOperation) dedupeKey() string {
-	return "gql\x00" + op.endpoint + "\x00" + op.kind + "\x00" +
+	return "gql\x00" + op.endpointKey + "\x00" + op.kind + "\x00" +
 		op.operationName + "\x00" + op.query
+}
+
+// canonicalEndpointKey folds endpoint spellings a server
+// treats as one authority — scheme/host case, a trailing
+// host dot, a default port — and ordinary query-parameter
+// order, so deduplication and mutation snapshot pairing
+// do not split on spelling (wave 18B). The drafted URL
+// itself keeps the recorded spelling.
+func canonicalEndpointKey(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	scheme := strings.ToLower(u.Scheme)
+	var b strings.Builder
+	if scheme != "" {
+		b.WriteString(scheme)
+		b.WriteString("://")
+	}
+	b.WriteString(canonicalHost(scheme, u.Host))
+	b.WriteString(u.EscapedPath())
+	if u.RawQuery != "" {
+		pairs := strings.Split(u.RawQuery, "&")
+		sort.Strings(pairs)
+		b.WriteString("?")
+		b.WriteString(strings.Join(pairs, "&"))
+	}
+	return b.String()
 }
 
 func (op *gqlOperation) draftCheck(usedNames map[string]bool, queries []*gqlOperation) DraftCheck {
@@ -118,7 +150,7 @@ func (op *gqlOperation) draftCheck(usedNames map[string]bool, queries []*gqlOper
 func (op *gqlOperation) snapshot(queries []*gqlOperation) *gqlOperation {
 	var first *gqlOperation
 	for _, q := range queries {
-		if q.endpoint != op.endpoint {
+		if q.endpointKey != op.endpointKey {
 			continue
 		}
 		if first == nil {
@@ -183,6 +215,7 @@ func classifyGraphQL(ex models.Exchange) (op *gqlOperation, intent bool) {
 	if op.endpoint == "" {
 		return nil, true
 	}
+	op.endpointKey = canonicalEndpointKey(op.endpoint)
 	return op, true
 }
 
@@ -325,7 +358,11 @@ func finishEnvelope(rawBody string, env map[string]any) *gqlOperation {
 		default:
 			return nil
 		}
-		if sensitiveVariables(variables) {
+		if sensitiveVariables(variables) || !scanSafeValues(variables) {
+			// scanSafeValues: a credential/canary VALUE in
+			// an innocuously named variable would otherwise
+			// be saved verbatim into the draft plan
+			// (wave 18B).
 			return nil
 		}
 		if rawBody != "" {
@@ -344,6 +381,13 @@ func finishEnvelope(rawBody string, env map[string]any) *gqlOperation {
 			}
 			variablesRaw = encoded
 		}
+	}
+	if credentialShaped(query) || markerShaped(query) {
+		// An inline string literal carrying a credential
+		// or the canary rides the rebuilt envelope
+		// verbatim (wave 18B). Inert lookalikes
+		// ("basic-auth", a bare scheme name) pass.
+		return nil
 	}
 	kind, docName, root, ok := classifyDocument(query)
 	if !ok {
@@ -711,7 +755,7 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 		return "", "", "", false
 	}
 	for _, field := range rootFields {
-		if field == "__schema" || field == "__type" || field == "authenticate" {
+		if field == "__schema" || field == "__type" || isAuthRootField(field) {
 			return "", "", "", false
 		}
 		words := segmentWords(field)
@@ -741,6 +785,32 @@ func classifyDocument(query string) (kind, name, root string, ok bool) {
 		}
 	}
 	return kind, name, root, true
+}
+
+// isAuthRootField reports whether a root field names a
+// login/auth operation spelled as a verb phrase —
+// authenticateUser, authentication, logInUser,
+// signInUser, signUpUser, logOutUser (wave 18B) — which
+// the single-word authSegments check cannot see because
+// camel splitting yields log+in / sign+in. Ordinary
+// fields containing the letters (author, signage,
+// logistics) are not auth surface.
+func isAuthRootField(field string) bool {
+	words := segmentWords(field)
+	if len(words) == 0 {
+		return false
+	}
+	switch words[0] {
+	case "authenticate", "authentication":
+		return true
+	}
+	if len(words) >= 2 {
+		switch words[0] + " " + words[1] {
+		case "log in", "sign in", "sign up", "log out":
+			return true
+		}
+	}
+	return false
 }
 
 // scanSelection walks the selection set opening at
