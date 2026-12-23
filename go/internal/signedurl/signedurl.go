@@ -120,6 +120,7 @@ var durationParams = map[string]bool{
 var epochParams = map[string]bool{
 	"expires": true, "exp": true, "expiry": true, "se": true,
 	"expiresat": true, "expiration": true, "validuntil": true,
+	"expire": true, "expireat": true, "validto": true,
 }
 
 var urlRe = regexp.MustCompile(`(?i)https?://[^\s"'<>\\)\]]+`)
@@ -530,7 +531,16 @@ func observe(raw string) (observation, bool) {
 		}
 		return param, best, proven
 	}
-	if param, life, ok := epochWindow(valuesOf("iat"), valuesOf("exp")); ok {
+	// Any issue-instant spelling pairs with any epoch
+	// expiry spelling: iat/issued_at/valid_from/nbf/st
+	// beside exp/Expires/expiry/expires_at/… proves the
+	// same window whichever names the minter chose.
+	epochExpiries := valuesOf("exp", "expires", "expiry", "se",
+		"expiresat", "expiration", "validuntil",
+		"expire", "expireat", "validto")
+	if param, life, ok := epochWindow(
+		valuesOf("iat", "issuedat", "validfrom", "nbf", "st"),
+		epochExpiries); ok {
 		consider(param, life)
 	}
 	// X-Amz-Date / X-Goog-Date issue instants, as epoch
@@ -542,7 +552,7 @@ func observe(raw string) (observation, bool) {
 				strconv.FormatInt(issued.Unix(), 10)})
 		}
 	}
-	if param, life, ok := epochWindow(dateIssues, valuesOf("expires")); ok {
+	if param, life, ok := epochWindow(dateIssues, epochExpiries); ok {
 		consider(param, life)
 	}
 	// Azure SAS st + se (RFC3339; zone-less spellings are
@@ -1176,31 +1186,52 @@ func canonicalParam(norm, name string) string {
 		return "expiration"
 	case "validuntil":
 		return "valid_until"
+	case "expire":
+		return "expire"
+	case "expireat":
+		return "expire_at"
+	case "validto":
+		return "valid_to"
 	}
 	return name
 }
 
 // parseDurationValue reads a duration expiry: plain
 // seconds, float seconds (3600.0) and unit spellings
-// (30d, 24h, 15m, 90s, 2w) some minters emit (wave 32).
-// An all-digits value beyond int64 clamps.
+// (30d, 24h, 15m, 90s, 2w) some minters emit (wave 32),
+// plus millisecond/minute/year units and ISO-8601
+// durations (P30D, PT1H30M). An all-digits value beyond
+// int64 clamps.
 func parseDurationValue(value string) (int64, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0, false
 	}
+	if life, ok := parseISO8601Duration(value); ok {
+		return life, true
+	}
 	multiplier := float64(1)
-	switch value[len(value)-1] {
-	case 's', 'S':
-		value = value[:len(value)-1]
-	case 'm', 'M':
-		multiplier, value = 60, value[:len(value)-1]
-	case 'h', 'H':
-		multiplier, value = 3600, value[:len(value)-1]
-	case 'd', 'D':
-		multiplier, value = 86400, value[:len(value)-1]
-	case 'w', 'W':
-		multiplier, value = 604800, value[:len(value)-1]
+	lower := strings.ToLower(value)
+	switch {
+	case strings.HasSuffix(lower, "ms"):
+		multiplier, value = 0.001, value[:len(value)-2]
+	case strings.HasSuffix(lower, "min"):
+		multiplier, value = 60, value[:len(value)-3]
+	default:
+		switch value[len(value)-1] {
+		case 's', 'S':
+			value = value[:len(value)-1]
+		case 'm', 'M':
+			multiplier, value = 60, value[:len(value)-1]
+		case 'h', 'H':
+			multiplier, value = 3600, value[:len(value)-1]
+		case 'd', 'D':
+			multiplier, value = 86400, value[:len(value)-1]
+		case 'w', 'W':
+			multiplier, value = 604800, value[:len(value)-1]
+		case 'y', 'Y':
+			multiplier, value = 365*86400, value[:len(value)-1]
+		}
 	}
 	value = strings.TrimSpace(value)
 	if isAllDigits(value) && multiplier == 1 {
@@ -1219,6 +1250,68 @@ func parseDurationValue(value string) (int64, bool) {
 		return math.MaxInt64, true
 	}
 	return int64(seconds), true
+}
+
+// parseISO8601Duration reads P[n]W / P[n]DT[n]H[n]M[n]S
+// durations. Calendar months/years are not fixed lengths
+// and stay unjudgeable; weeks and days are.
+func parseISO8601Duration(value string) (int64, bool) {
+	if len(value) < 3 || (value[0] != 'P' && value[0] != 'p') {
+		return 0, false
+	}
+	rest := value[1:]
+	var total float64
+	seen := false
+	inTime := false
+	for len(rest) > 0 {
+		if rest[0] == 'T' || rest[0] == 't' {
+			if inTime {
+				return 0, false
+			}
+			inTime = true
+			rest = rest[1:]
+			if rest == "" {
+				return 0, false
+			}
+			continue
+		}
+		i := 0
+		for i < len(rest) && (isDigitByte(rest[i]) || rest[i] == '.') {
+			i++
+		}
+		if i == 0 || i >= len(rest) {
+			return 0, false
+		}
+		n, err := strconv.ParseFloat(rest[:i], 64)
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		var mult float64
+		switch unit := rest[i]; {
+		case !inTime && (unit == 'W' || unit == 'w'):
+			mult = 604800
+		case !inTime && (unit == 'D' || unit == 'd'):
+			mult = 86400
+		case inTime && (unit == 'H' || unit == 'h'):
+			mult = 3600
+		case inTime && (unit == 'M' || unit == 'm'):
+			mult = 60
+		case inTime && (unit == 'S' || unit == 's'):
+			mult = 1
+		default:
+			return 0, false
+		}
+		total += n * mult
+		seen = true
+		rest = rest[i+1:]
+	}
+	if !seen {
+		return 0, false
+	}
+	if total >= float64(math.MaxInt64) {
+		return math.MaxInt64, true
+	}
+	return int64(total), true
 }
 
 // parseIssueDate reads X-Amz-Date / X-Goog-Date in the
@@ -1254,12 +1347,34 @@ func jwtClaims(value string) (iat, exp int64, hasIat, hasExp bool) {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return 0, 0, false, false
 	}
-	if n, ok := claims["iat"].(float64); ok {
-		iat, hasIat = int64(n), true
+	claim := func(name string) (int64, bool) {
+		var n float64
+		switch v := claims[name].(type) {
+		case float64:
+			n = v
+		case string:
+			// Some minters stringify NumericDate claims.
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil {
+				return 0, false
+			}
+			n = parsed
+		default:
+			return 0, false
+		}
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		// Millisecond-scale claims read as milliseconds,
+		// as epoch parameters already do; reading them as
+		// seconds invents a 1000x lifetime.
+		if n >= 100_000_000_000 && n < 100_000_000_000_000 {
+			n /= 1000
+		}
+		return int64(n), true
 	}
-	if n, ok := claims["exp"].(float64); ok {
-		exp, hasExp = int64(n), true
-	}
+	iat, hasIat = claim("iat")
+	exp, hasExp = claim("exp")
 	return iat, exp, hasIat, hasExp
 }
 

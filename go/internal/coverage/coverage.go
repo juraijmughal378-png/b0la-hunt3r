@@ -26,9 +26,11 @@
 // never fabricates a segment boundary; dot segments, malformed or
 // empty URLs, and empty methods match nothing. When several
 // templates match, the winner is the one with the fewest
-// parameters, then the longest path — literal routes beat
-// parameterised ones — with remaining ties broken lexicographically
-// so input order never changes the verdict.
+// parameters, then the one whose first differing segment is
+// literal rather than a parameter, then the longest path —
+// literal routes beat parameterised ones — with remaining ties
+// broken lexicographically so input order never changes the
+// verdict.
 //
 // Identity labels are aggregated after padding/control-byte
 // normalisation (single-line, length-bounded), and an empty label
@@ -480,11 +482,20 @@ func (c *compiledOperation) matches(concrete []string) bool {
 }
 
 // betterThan ranks two matching templates: fewer parameters
-// first, then longer (more specific) paths, then lexicographic
-// tie-breaks so the winner never depends on input order.
+// first, then a literal segment where the other template has a
+// parameter at the first differing position (so /users/{id}
+// beats /{resource}/me for /users/me however long the parameter
+// name is — path length alone credited the generic template),
+// then longer paths, then lexicographic tie-breaks so the
+// winner never depends on input order.
 func (c *compiledOperation) betterThan(other *compiledOperation) bool {
 	if c.paramCount != other.paramCount {
 		return c.paramCount < other.paramCount
+	}
+	for i := 0; i < len(c.params) && i < len(other.params); i++ {
+		if c.params[i] != other.params[i] {
+			return !c.params[i]
+		}
 	}
 	if len(c.path) != len(other.path) {
 		return len(c.path) > len(other.path)

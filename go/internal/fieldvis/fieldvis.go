@@ -116,7 +116,19 @@ func isIDShaped(segment string) bool {
 func isSensitive(field string) bool {
 	last := field
 	for i := len(field) - 1; i >= 0; i-- {
-		if field[i] == '.' && (i == 0 || field[i-1] != '\\') {
+		if field[i] != '.' {
+			continue
+		}
+		// The dot is a separator unless escaped by an odd
+		// number of backslashes: a parent key ending in a
+		// literal backslash records as "pass\\.word", and
+		// its child "word" is not sensitive just because
+		// the joined tokens spell "password" (2026-12-23).
+		backslashes := 0
+		for j := i - 1; j >= 0 && field[j] == '\\'; j-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
 			last = field[i+1:]
 			break
 		}
@@ -131,11 +143,13 @@ func isSensitive(field string) bool {
 // point. Same table as the exposure module.
 var homoglyphs = map[rune]rune{
 	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
-	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h', 'ԁ': 'd',
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
-	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'Ѕ': 'S', 'І': 'I', 'Ј': 'J',
+	'Һ': 'H',
 	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'χ': 'x',
-	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ε': 'e', 'υ': 'u', 'ϲ': 'c',
+	'ɡ': 'g',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
@@ -196,6 +210,10 @@ func foldLookalikes(s string) string {
 }
 
 func normalizeFieldName(name string) string {
+	return normalizeFieldNameMode(name, true)
+}
+
+func normalizeFieldNameMode(name string, foldLeet bool) string {
 	for pass := 0; pass < 3; pass++ {
 		decoded, changed := percentDecodeOnce(name)
 		name = decoded
@@ -215,8 +233,7 @@ func normalizeFieldName(name string) string {
 		case isFormatRune(r):
 			// Zero-width / format characters join the
 			// surrounding letters instead of splitting.
-		case (r == '@' || r == '$') && i > 0 && i+1 < len(runes) &&
-			isASCIILetter(runes[i-1]) && isASCIILetter(runes[i+1]):
+		case foldLeet && (r == '@' || r == '$') && leetAdjacent(runes, i):
 			if r == '@' {
 				b.WriteRune('a')
 			} else {
@@ -230,6 +247,29 @@ func normalizeFieldName(name string) string {
 		}
 	}
 	return b.String()
+}
+
+// leetAdjacent reports whether the @/$ at runes[i] touches a
+// letter, possibly through a run of @/$ ("pa$$word",
+// "$ecret"): the run imitates letters, a standalone symbol
+// does not.
+func leetAdjacent(runes []rune, i int) bool {
+	for j := i - 1; j >= 0; j-- {
+		if runes[j] == '@' || runes[j] == '$' {
+			continue
+		}
+		if isASCIILetter(runes[j]) {
+			return true
+		}
+		break
+	}
+	for j := i + 1; j < len(runes); j++ {
+		if runes[j] == '@' || runes[j] == '$' {
+			continue
+		}
+		return isASCIILetter(runes[j])
+	}
+	return false
 }
 
 func isASCIILetter(r rune) bool {
@@ -276,6 +316,10 @@ func hexValue(c byte) (byte, bool) {
 // set, "OTPCode" also splits as [otp code]. Both
 // tokenisations are checked, as in exposure.
 func fieldNameTokens(name string, acronym bool) []string {
+	return fieldNameTokensMode(name, acronym, true)
+}
+
+func fieldNameTokensMode(name string, acronym, foldLeet bool) []string {
 	tokens := []string{}
 	var current strings.Builder
 	flush := func() {
@@ -284,7 +328,7 @@ func fieldNameTokens(name string, acronym bool) []string {
 			current.Reset()
 		}
 	}
-	runes := []rune(normalizeFieldName(name))
+	runes := []rune(normalizeFieldNameMode(name, foldLeet))
 	for i, r := range runes {
 		switch {
 		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
@@ -319,7 +363,7 @@ func fieldNameTokens(name string, acronym bool) []string {
 // "key"), and leet-folded ("passw0rd", "t0ken") with and
 // without the plural. No level matches a substring.
 func tokenForms(tokens []string) [][]string {
-	levels := make([][]string, 7)
+	levels := make([][]string, 10)
 	for level := range levels {
 		levels[level] = make([]string, len(tokens))
 		for i, tok := range tokens {
@@ -337,6 +381,15 @@ func tokenForms(tokens []string) [][]string {
 				if level == 5 {
 					form = stripPlural(form, "s")
 				} else if level == 6 {
+					form = stripPlural(form, "es")
+				}
+			case 7, 8, 9:
+				// Digit suffix after a leet spelling
+				// ("passw0rd1", "t0ken2").
+				form = leetFold(strings.TrimRight(form, "0123456789"))
+				if level == 8 {
+					form = stripPlural(form, "s")
+				} else if level == 9 {
 					form = stripPlural(form, "es")
 				}
 			}
@@ -387,19 +440,21 @@ const maxSensitiveTokenLen = 13
 // concatenation.
 func isSensitiveName(name string) bool {
 	for _, acronym := range []bool{false, true} {
-		for _, tokens := range tokenForms(fieldNameTokens(name, acronym)) {
-			for i, tok := range tokens {
-				if sensitiveTokens[tok] {
-					return true
-				}
-				joined := tok
-				for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
-					joined += tokens[j]
-					if len(joined) > maxSensitiveTokenLen {
-						break
-					}
-					if sensitiveTokens[joined] {
+		for _, foldLeet := range []bool{true, false} {
+			for _, tokens := range tokenForms(fieldNameTokensMode(name, acronym, foldLeet)) {
+				for i, tok := range tokens {
+					if sensitiveTokens[tok] {
 						return true
+					}
+					joined := tok
+					for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
+						joined += tokens[j]
+						if len(joined) > maxSensitiveTokenLen {
+							break
+						}
+						if sensitiveTokens[joined] {
+							return true
+						}
 					}
 				}
 			}
@@ -621,19 +676,21 @@ func redactedLabel(s string) string {
 // ("password={redacted}") without keeping the value.
 func sensitiveTokenOf(name string) string {
 	for _, acronym := range []bool{false, true} {
-		for _, tokens := range tokenForms(fieldNameTokens(name, acronym)) {
-			for i, tok := range tokens {
-				if sensitiveTokens[tok] {
-					return tok
-				}
-				joined := tok
-				for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
-					joined += tokens[j]
-					if len(joined) > maxSensitiveTokenLen {
-						break
+		for _, foldLeet := range []bool{true, false} {
+			for _, tokens := range tokenForms(fieldNameTokensMode(name, acronym, foldLeet)) {
+				for i, tok := range tokens {
+					if sensitiveTokens[tok] {
+						return tok
 					}
-					if sensitiveTokens[joined] {
-						return joined
+					joined := tok
+					for j := i + 1; j < len(tokens) && len(joined) < maxSensitiveTokenLen; j++ {
+						joined += tokens[j]
+						if len(joined) > maxSensitiveTokenLen {
+							break
+						}
+						if sensitiveTokens[joined] {
+							return joined
+						}
 					}
 				}
 			}
@@ -689,13 +746,26 @@ const maxFieldNodes = 100000
 // the inventory. An empty key keeps its level: {"":…}
 // records "" and ".child", never a bare "child".
 func fieldPaths(body string) map[string]bool {
+	out, _ := fieldPathsSensitive(body)
+	return out
+}
+
+// fieldPathsSensitive is fieldPaths plus the subset of
+// recorded paths whose own key is sensitive-named, judged
+// on the raw key during the walk: judging the recorded
+// path afterwards misses a sensitive suffix past the
+// display cap (a 300-char key ending "_password" records
+// truncated) and must not let a parent component's tokens
+// colour its children (2026-12-23).
+func fieldPathsSensitive(body string) (map[string]bool, map[string]bool) {
 	out := map[string]bool{}
+	sensitive := map[string]bool{}
 	if body == "" {
-		return out
+		return out, sensitive
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return out
+		return out, sensitive
 	}
 	budget := maxFieldNodes
 	var walk func(value any, prefix string, hasPrefix bool, depth int)
@@ -716,6 +786,9 @@ func fieldPaths(body string) map[string]bool {
 					path = prefix + "." + component
 				}
 				out[path] = true
+				if isSensitiveName(key) || isSensitive(path) {
+					sensitive[path] = true
+				}
 				walk(v.Values[key], path, true, depth-1)
 			}
 		case []any:
@@ -729,7 +802,7 @@ func fieldPaths(body string) map[string]bool {
 		}
 	}
 	walk(parsed, "", false, 6)
-	return out
+	return out, sensitive
 }
 
 // Template is one endpoint template's field-visibility
@@ -840,9 +913,10 @@ func normalizeIdentity(identity string) string {
 // verdict-severity order, then template order.
 func Analyze(exchanges []models.Exchange) []Template {
 	type templateAgg struct {
-		method   string
-		template string
-		byID     map[string]map[string]bool
+		method    string
+		template  string
+		byID      map[string]map[string]bool
+		sensitive map[string]bool
 	}
 	type templateKey struct{ method, template string }
 	templates := map[templateKey]*templateAgg{}
@@ -858,14 +932,14 @@ func Analyze(exchanges []models.Exchange) []Template {
 			// fabricate a record (and a difference).
 			continue
 		}
-		fields := fieldPaths(ex.ResponseBody)
+		fields, sensitive := fieldPathsSensitive(ex.ResponseBody)
 		if len(fields) == 0 {
 			continue
 		}
 		key := templateKey{method, template}
 		agg, ok := templates[key]
 		if !ok {
-			agg = &templateAgg{method: method, template: template, byID: map[string]map[string]bool{}}
+			agg = &templateAgg{method: method, template: template, byID: map[string]map[string]bool{}, sensitive: map[string]bool{}}
 			templates[key] = agg
 		}
 		identity := normalizeIdentity(ex.IdentityLabel)
@@ -877,6 +951,9 @@ func Analyze(exchanges []models.Exchange) []Template {
 		for field := range fields {
 			set[field] = true
 		}
+		for field := range sensitive {
+			agg.sensitive[field] = true
+		}
 	}
 	out := []Template{}
 	for _, agg := range templates {
@@ -885,18 +962,13 @@ func Analyze(exchanges []models.Exchange) []Template {
 			Template:   agg.template,
 			FieldsByID: map[string][]string{},
 		}
-		sensitive := map[string]bool{}
+		sensitive := agg.sensitive
 		var reference []string
 		differs := false
 		for identity, set := range agg.byID {
 			fields := sortedKeys(set)
 			t.FieldsByID[identity] = fields
 			t.Identities = append(t.Identities, identity)
-			for _, field := range fields {
-				if isSensitive(field) {
-					sensitive[field] = true
-				}
-			}
 			// Compare the sorted slices themselves: a
 			// joined-string comparison lets a separator
 			// inside a field name fabricate equality.

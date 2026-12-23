@@ -295,14 +295,18 @@ func TestHardeningBodyShapes(t *testing.T) {
 	if e.Hits != 1 || e.MaxDistinct != 1 {
 		t.Fatalf("entry = %+v, want only the inner scalar", e)
 	}
-	// Duplicate JSON keys: the last value wins (jsonx
-	// ordered-object semantics), so one hit is recorded.
+	// Duplicate JSON keys: both values are recorded
+	// (2026-12-23 review). First-wins and last-wins
+	// parsers disagree about which tenant this request
+	// named, so collapsing to the last value hid a
+	// two-tenant request; xloc treats the same shape
+	// as parameter pollution.
 	e = only(t, Analyze([]models.Exchange{
 		ex("alice", "POST", "http://lab/api/projects", 200,
 			`{"tenant_id": "first", "tenant_id": "second"}`),
 	}))
-	if e.Hits != 1 || e.MaxDistinct != 1 {
-		t.Fatalf("entry = %+v, want one hit for duplicate keys", e)
+	if e.Hits != 2 || e.MaxDistinct != 2 || e.Verdict != VerdictVaries {
+		t.Fatalf("entry = %+v, want both duplicate-key values", e)
 	}
 	// Trailing data after the JSON value invalidates the body.
 	if entries := Analyze([]models.Exchange{

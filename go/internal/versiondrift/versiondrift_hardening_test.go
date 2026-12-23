@@ -96,7 +96,11 @@ func TestHardeningVersionSpellings(t *testing.T) {
 	}
 	// Near-miss segments are route words, not versions:
 	// each stays in the template and no family forms.
-	for _, seg := range []string{"version2", "v2beta", "beta2", "legacy-api", "v", "v2.", "v2.7.1", "alpha", "stable"} {
+	// (Wave 6A superseded two former near-misses:
+	// version2 and v2.7.1 are versions now, matching the
+	// zombieapi glued/semver rule — see
+	// TestWave6AGluedAndSemverVersions.)
+	for _, seg := range []string{"v2beta", "beta2", "legacy-api", "v", "v2.", "alpha", "stable"} {
 		families := Analyze([]models.Exchange{
 			ex("alice", "GET", "http://lab/api/"+seg+"/users/4", 200),
 			ex("alice", "GET", "http://lab/api/users/4", 403),

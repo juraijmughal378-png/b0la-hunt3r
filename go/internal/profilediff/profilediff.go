@@ -149,8 +149,11 @@ func ParseProfile(name string) (differ.Profile, error) {
 	case differ.ProfileText:
 		return differ.ProfileText, nil
 	default:
+		// The supplied name is not quoted back (wave 3B): a
+		// flag value can be a pasted credential, and errors
+		// land in logs.
 		return differ.ProfileAuto, fmt.Errorf(
-			"unknown profile %q (want auto, json, html, xml, form or text)", name)
+			"unknown profile (want auto, json, html, xml, form or text)")
 	}
 }
 
@@ -214,7 +217,7 @@ func CompareResponses(headersA, headersB map[string]string, a, b string) Result 
 		result.Equal = false
 		result.Differences = append([]Difference{{
 			Path: "$content-type", Kind: "changed",
-			A: essence(ctA), B: essence(ctB),
+			A: sanitizeEssence(ctA), B: sanitizeEssence(ctB),
 		}}, result.Differences...)
 		result.DifferenceCount = len(result.Differences)
 		return result
@@ -237,6 +240,114 @@ func essence(contentType string) string {
 	return essence
 }
 
+// sanitizeContentType renders a Content-Type for reporting
+// (wave 3B): the essence plus a charset parameter, nothing
+// else. Other parameters can carry credentials
+// ("application/json; token=…") and a bogus essence can be
+// a credential outright, so neither is republished in a
+// Result or a difference. Wave 13A: the charset value itself
+// must be a known encoding label — a charset-shaped secret
+// ("charset=fixture-secret-value") is dropped, not echoed.
+// Profile selection still uses the raw header value; only
+// reporting is sanitised.
+func sanitizeContentType(contentType string) string {
+	if strings.TrimSpace(contentType) == "" {
+		return ""
+	}
+	e := essence(contentType)
+	if !validEssence(e) {
+		return "<redacted-content-type>"
+	}
+	parts := strings.Split(contentType, ";")
+	for _, param := range parts[1:] {
+		name, value, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+			continue
+		}
+		value = strings.Trim(strings.TrimSpace(value), `"'`)
+		if validCharset(value) {
+			return e + "; charset=" + value
+		}
+	}
+	return e
+}
+
+// sanitizeEssence is sanitizeContentType without parameters,
+// for the essence-change difference.
+func sanitizeEssence(contentType string) string {
+	e := essence(contentType)
+	if !validEssence(e) {
+		return "<redacted-content-type>"
+	}
+	return e
+}
+
+// validCharset reports a known encoding label (wave 13A).
+// The set is the labels real responses carry; anything else
+// is dropped from reporting rather than republished, since
+// a charset parameter can carry a credential.
+func validCharset(value string) bool {
+	lower := strings.ToLower(value)
+	switch lower {
+	case "utf-8", "utf-16", "utf-16le", "utf-16be",
+		"utf-32", "utf-32le", "utf-32be",
+		"us-ascii", "ascii", "shift_jis", "shift-jis", "sjis",
+		"euc-jp", "euc-kr", "gb2312", "gbk", "gb18030",
+		"big5", "big5-hkscs", "koi8-r", "koi8-u",
+		"macintosh", "x-mac-cyrillic",
+		"iso-2022-jp", "iso-2022-kr", "hz-gb-2312":
+		return true
+	}
+	for _, prefix := range []string{"iso-8859-", "windows-", "cp"} {
+		if strings.HasPrefix(lower, prefix) {
+			suffix := lower[len(prefix):]
+			if len(suffix) >= 1 && len(suffix) <= 4 &&
+				strings.IndexFunc(suffix, func(r rune) bool {
+					return r < '0' || r > '9'
+				}) < 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validEssence reports a type/subtype shape with token
+// characters only — the minimum a real Content-Type essence
+// satisfies and a pasted credential usually does not.
+// Wave 13A: the top-level type must be a registered media
+// type and the essence length-bounded (the longest vendor
+// essences in the wild stay well under the bound), so a
+// credential with a slash in it is not republished as a
+// media type.
+func validEssence(e string) bool {
+	if len(e) > 96 {
+		return false
+	}
+	typ, subtype, ok := strings.Cut(e, "/")
+	if !ok || typ == "" || subtype == "" ||
+		strings.Contains(subtype, "/") {
+		return false
+	}
+	switch typ {
+	case "application", "audio", "example", "font",
+		"haptics", "image", "message", "model",
+		"multipart", "text", "video":
+	default:
+		return false
+	}
+	for _, part := range []string{typ, subtype} {
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+				strings.IndexByte("!#$&^_.+-", c) >= 0) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // compare is the single DiffAs call site: verdict, profile
 // used and honesty note are assembled here so no entry point
 // can return a result without them.
@@ -245,7 +356,7 @@ func compare(profile differ.Profile, contentType, a, b string) Result {
 	result := Result{
 		Equal:       diff.Equal,
 		Profile:     profile,
-		ContentType: contentType,
+		ContentType: sanitizeContentType(contentType),
 		Differences: make([]Difference, 0, len(diff.Differences)),
 		TriageOnly:  true,
 		HonestyNote: HonestyNote,

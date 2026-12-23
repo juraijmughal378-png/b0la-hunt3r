@@ -13,8 +13,11 @@
 //
 // Carriers judged here:
 //
-//   - _method parameter (query string, form field, or
-//     JSON field): the target verb is recorded in the
+//   - _method parameter (query string, form field,
+//     JSON field, multipart field or XML element; the
+//     body kind comes from the recorded content-type
+//     when one was captured, else from the body shape):
+//     the target verb is recorded in the
 //     URL/body, so it is judged directly. A mutating
 //     target (PUT/PATCH/DELETE, or POST through a safe
 //     verb) tunnelled through GET or POST and served 2xx
@@ -60,6 +63,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -151,8 +155,13 @@ func (e Entry) Detail() string {
 	case VerdictSafeTunnel:
 		return fmt.Sprintf("%s %s tunnelled a safe verb (%s) through _method and was served (%s) — inventoried quiet",
 			method, template, strings.Join(targets, ", "), seen)
-	default:
+	case VerdictRefused:
 		return fmt.Sprintf("%s %s refused a method-override shape (%s) — tunnel rejected, inventoried quiet",
+			method, template, seen)
+	default:
+		// An unknown verdict is not a refusal; saying so
+		// would invent a guarded shape (Lane AA).
+		return fmt.Sprintf("%s %s method-override shape could not be judged from the recording (%s)",
 			method, template, seen)
 	}
 }
@@ -532,8 +541,16 @@ func overrideHeaderNames(ex models.Exchange) []string {
 }
 
 var (
-	multipartMethodRe = regexp.MustCompile("(?is)content-disposition:\\s*form-data;[^\\r\\n]*\\bname\\s*=\\s*[\"']_method[\"'][^\\r\\n]*(?:\\r\\n|\\n)(?:[A-Za-z-]+:[^\\r\\n]*(?:\\r\\n|\\n))*(?:\\r\\n|\\n)([^\\r\\n]+)")
+	// Groups: disposition parameters before the name,
+	// parameters after it, then the field value. A part
+	// carrying filename= is a file upload, not a form
+	// field: its content is not a _method value any
+	// framework reads as the override verb, so such
+	// matches are rejected in code (Lane AA). The name
+	// may be quoted, single-quoted or a bare token.
+	multipartMethodRe = regexp.MustCompile("(?is)content-disposition:\\s*form-data;([^\\r\\n]*)\\bname\\s*=\\s*(?:[\"']_method[\"']|_method)([;\\s][^\\r\\n]*|)(?:\\r\\n|\\n)(?:[A-Za-z-]+:[^\\r\\n]*(?:\\r\\n|\\n))*(?:\\r\\n|\\n)([^\\r\\n]+)")
 	xmlMethodRe       = regexp.MustCompile(`(?is)<(?:[A-Za-z_][\w.-]*:)?_method(?:\s[^>]*)?>\s*(?:<!\[CDATA\[\s*)?([A-Za-z]+)\s*(?:\]\]>)?\s*</(?:[A-Za-z_][\w.-]*:)?_method>`)
+	filenameParamRe   = regexp.MustCompile(`(?i)\bfilename\s*=`)
 )
 
 // methodParamTargets reads _method target verbs from the
@@ -561,10 +578,13 @@ func methodParamTargets(ex models.Exchange) []string {
 		rawQuery = parsed.RawQuery
 	} else if i := strings.Index(ex.URL, "?"); i >= 0 {
 		// A malformed path escape must not hide a real
-		// _method query the framework still reads.
-		rawQuery = ex.URL[i+1:]
-		if j := strings.Index(rawQuery, "#"); j >= 0 {
-			rawQuery = rawQuery[:j]
+		// _method query the framework still reads. A "?"
+		// inside the fragment is not a query at all.
+		if hash := strings.Index(ex.URL, "#"); hash < 0 || i < hash {
+			rawQuery = ex.URL[i+1:]
+			if j := strings.Index(rawQuery, "#"); j >= 0 {
+				rawQuery = rawQuery[:j]
+			}
 		}
 	}
 	{
@@ -588,20 +608,32 @@ func methodParamTargets(ex models.Exchange) []string {
 	// never matched (wave 29; form case 2026-12-19).
 	body := strings.TrimPrefix(strings.TrimSpace(ex.RequestBody), "\ufeff")
 	trimmed := strings.TrimSpace(body)
-	switch {
-	case strings.HasPrefix(trimmed, "{"):
+	// The recorded content-type decides how the framework
+	// parsed the body, so it decides which carrier is
+	// real: a form-shaped body sent as text/plain (or as
+	// JSON) carries no _method field the framework read,
+	// and a JSON body sent as form-urlencoded is one
+	// opaque field name. Shape inference is only for
+	// recordings with no content-type (Lane AA; the hpp
+	// inventory already routed this way).
+	switch bodyKind(ex, trimmed) {
+	case "json":
 		for _, v := range jsonMethodTargets(trimmed) {
 			add(v)
 		}
-	case strings.Contains(strings.ToLower(body), "content-disposition:"):
+	case "multipart":
 		for _, m := range multipartMethodRe.FindAllStringSubmatch(body, -1) {
-			add(m[1])
+			if filenameParamRe.MatchString(m[1]) ||
+				filenameParamRe.MatchString(m[2]) {
+				continue // file upload, not a form field
+			}
+			add(m[3])
 		}
-	case strings.HasPrefix(trimmed, "<"):
+	case "xml":
 		for _, m := range xmlMethodRe.FindAllStringSubmatch(body, -1) {
 			add(m[1])
 		}
-	default:
+	case "form":
 		for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
 			return r == '&' || r == ';'
 		}) {
@@ -621,8 +653,50 @@ func methodParamTargets(ex models.Exchange) []string {
 	return sortedKeys(found)
 }
 
+// bodyKind names how the request body was parsed:
+// "json", "form", "multipart", "xml", or "" for a body
+// kind that carries no _method field. A recorded
+// content-type wins over body shape; without one the
+// shape is inferred as before.
+func bodyKind(ex models.Exchange, trimmed string) string {
+	if ct, ok := models.HeaderValue(ex.RequestHeaders, "content-type"); ok &&
+		strings.TrimSpace(ct) != "" {
+		mediaType, _, _ := strings.Cut(strings.ToLower(ct), ";")
+		mediaType = strings.TrimSpace(mediaType)
+		switch {
+		case mediaType == "application/x-www-form-urlencoded":
+			return "form"
+		case mediaType == "multipart/form-data":
+			return "multipart"
+		case mediaType == "application/json" || mediaType == "text/json" ||
+			strings.HasSuffix(mediaType, "+json"):
+			return "json"
+		case mediaType == "application/xml" || mediaType == "text/xml" ||
+			strings.HasSuffix(mediaType, "+xml"):
+			return "xml"
+		default:
+			return ""
+		}
+	}
+	switch {
+	case strings.HasPrefix(trimmed, "{"):
+		return "json"
+	case strings.Contains(strings.ToLower(trimmed), "content-disposition:"):
+		return "multipart"
+	case strings.HasPrefix(trimmed, "<"):
+		return "xml"
+	default:
+		return "form"
+	}
+}
+
 // jsonMethodTargets returns every top-level "_method"
-// string value in a JSON object body, duplicates included.
+// string value in a JSON object body, duplicates
+// included. The body must be one whole, well-formed
+// JSON object: a truncated object, a trailing comma or
+// junk after the closing brace is a body the framework's
+// parser rejected, so a partial scan must not invent a
+// carrier from it (Lane AA).
 func jsonMethodTargets(body string) []string {
 	dec := json.NewDecoder(strings.NewReader(body))
 	open, err := dec.Token()
@@ -633,18 +707,25 @@ func jsonMethodTargets(body string) []string {
 	for dec.More() {
 		keyToken, err := dec.Token()
 		if err != nil {
-			return out
+			return nil
 		}
 		key, _ := keyToken.(string)
 		var value any
 		if err := dec.Decode(&value); err != nil {
-			return out
+			return nil
 		}
 		if strings.EqualFold(key, "_method") {
 			if text, ok := value.(string); ok {
 				out = append(out, text)
 			}
 		}
+	}
+	closeToken, err := dec.Token()
+	if err != nil || closeToken != json.Delim('}') {
+		return nil
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil // trailing content after the object
 	}
 	return out
 }
@@ -683,7 +764,17 @@ func templateOf(rawURL string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		if seg == "" {
+		// Dot segments are path dressing every normalising
+		// layer resolves; keeping them split one route
+		// into two templates (Lane AA; methodmix already
+		// normalised them).
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
 		segments = append(segments, cleanSegment(seg))
@@ -696,7 +787,13 @@ func templateOf(rawURL string) string {
 func scrubTemplate(template string) string {
 	segments := []string{}
 	for _, seg := range strings.Split(template, "/") {
-		if seg == "" {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
 			continue
 		}
 		segments = append(segments, cleanSegment(seg))

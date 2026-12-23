@@ -64,7 +64,7 @@ func cmdGQLPaths(argv []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		if len(argv[i]) > 2 && argv[i][:2] == "--" {
-			fmt.Fprintf(stderr, "ERROR: unknown flag %s\n", argv[i])
+			fmt.Fprintln(stderr, "ERROR: unknown flag (name withheld)")
 			return 2
 		}
 		files = append(files, argv[i])

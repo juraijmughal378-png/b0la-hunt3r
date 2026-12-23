@@ -271,11 +271,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 
 		for _, tag := range tags {
+			// A rendered element's style attribute loads its
+			// url() references (wave 5B); inert elements
+			// (template/noscript/script/style/link/meta/base/
+			// title/head) render no box and load nothing.
+			if styleAttr, ok := tag.attrs["style"]; ok {
+				switch tag.name {
+				case "template", "noscript", "script", "style",
+					"link", "meta", "base", "title", "head":
+				default:
+					for _, u := range cssURLs(styleAttr) {
+						judge(u, "passive", false)
+					}
+				}
+			}
 			if tag.foreign {
 				if tag.name == "style" {
 					if styleTypeLoads(tag.attrs["type"]) {
 						for _, imp := range cssImports(tag.content) {
 							judge(imp, "style", false)
+						}
+						for _, u := range cssURLs(tag.content) {
+							judge(u, "passive", false)
 						}
 					}
 					continue
@@ -311,6 +328,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if styleTypeLoads(tag.attrs["type"]) {
 					for _, imp := range cssImports(tag.content) {
 						judge(imp, "style", false)
+					}
+					for _, u := range cssURLs(tag.content) {
+						judge(u, "passive", false)
 					}
 				}
 			case "base":
@@ -694,8 +714,9 @@ func displayIdentities(identities []string) []string {
 // displayTemplate scrubs a template segment by segment
 // for Detail: credential pairs and secret-shaped segments
 // redact, lookalikes fold, oversized segments fold, and
-// control bytes percent-encode. A normal template renders
-// unchanged.
+// control-bearing segments fold to {redacted} via
+// models.FoldPathSegment (wave 7B). A normal template
+// renders unchanged.
 func displayTemplate(template string) string {
 	parts := strings.Split(template, "/")
 	for i, seg := range parts {
@@ -1721,6 +1742,118 @@ func cssImports(content string) []string {
 	return out
 }
 
+// cssURLs extracts the url(...) references a stylesheet or
+// style attribute actually loads — backgrounds, fonts,
+// cursors, masks (wave 5B). @import references are judged
+// separately as styles and skipped here so they are not
+// double-counted; comments, string literals, custom-property
+// values (inert until a var() uses them, and that use site
+// carries no URL) and @supports preludes load nothing.
+func cssURLs(content string) []string {
+	css := stripCSSComments(content)
+	var out []string
+	i := 0
+	for i < len(css) && len(out) < 256 {
+		switch css[i] {
+		case '"', '\'':
+			i = skipCSSString(css, i)
+			continue
+		case '@':
+			if _, ok := matchCSSAtRule(css, i, "import"); ok {
+				end, _ := cssStatementEnd(css, i)
+				i = end
+				continue
+			}
+			if _, ok := matchCSSAtRule(css, i, "supports"); ok {
+				// Skip the condition prelude; rules inside
+				// the block still load.
+				depth := 0
+				for i < len(css) {
+					switch css[i] {
+					case '"', '\'':
+						i = skipCSSString(css, i)
+						continue
+					case '(':
+						depth++
+					case ')':
+						if depth > 0 {
+							depth--
+						}
+					case '{':
+						if depth == 0 {
+							i++
+							goto preludeDone
+						}
+					case ';':
+						if depth == 0 {
+							i++
+							goto preludeDone
+						}
+					}
+					i++
+				}
+			preludeDone:
+				continue
+			}
+			i++
+			continue
+		}
+		end := cssIdentEnd(css, i)
+		if end == i {
+			i++
+			continue
+		}
+		if !strings.EqualFold(cssUnescape(css[i:end]), "url") ||
+			end >= len(css) || css[end] != '(' {
+			i = end
+			continue
+		}
+		// A url() in a custom-property value loads nothing
+		// by itself.
+		declStart := strings.LastIndexAny(css[:i], ";{}") + 1
+		decl := css[declStart:i]
+		customProp := false
+		if colon := strings.Index(decl, ":"); colon >= 0 {
+			customProp = strings.HasPrefix(
+				strings.TrimSpace(decl[:colon]), "--")
+		}
+		inner := end + 1
+		for inner < len(css) && isHTMLSpace(css[inner]) {
+			inner++
+		}
+		var raw string
+		if inner < len(css) && (css[inner] == '"' || css[inner] == '\'') {
+			strEnd := skipCSSString(css, inner)
+			if strEnd >= inner+2 {
+				raw = css[inner+1 : strEnd-1]
+			}
+			i = strEnd
+			if i < len(css) && css[i] == ')' {
+				i++
+			}
+		} else {
+			start := inner
+			for inner < len(css) && css[inner] != ')' {
+				if css[inner] == '\\' && inner+1 < len(css) {
+					inner++
+				}
+				inner++
+			}
+			raw = css[start:inner]
+			i = inner
+			if i < len(css) {
+				i++ // the closing paren
+			}
+		}
+		if !customProp {
+			if u := cssUnescape(strings.Trim(raw, " \t\n\f\r")); u != "" {
+				out = append(out, u)
+			}
+		}
+	}
+	return out
+}
+
 // matchCSSAtRule matches an at-keyword at i, CSS escapes
 // in the keyword included (@\69mport is @import to a
 // browser), returning the index just past the keyword.
@@ -1767,11 +1900,6 @@ func cssIdentEnd(css string, i int) int {
 		}
 	}
 	return i
-}
-
-func cssAtRule(css string, i int, rule string) bool {
-	_, ok := matchCSSAtRule(css, i, strings.TrimPrefix(rule, "@"))
-	return ok
 }
 
 func isCSSIdent(b byte) bool {
@@ -2057,8 +2185,10 @@ func templateOf(raw string) string {
 	return "/" + strings.Join(parts, "/")
 }
 
-// cleanSegment percent-encodes control bytes in a path
-// segment so a decoded %0A cannot inject a Detail line.
+// cleanSegment percent-encodes any control bytes left in
+// a path segment (defence in depth: FoldPathSegment
+// already folds control-bearing segments to {redacted})
+// so a decoded %0A cannot inject a Detail line.
 func cleanSegment(seg string) string {
 	if !strings.ContainsAny(seg, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") {
 		return seg

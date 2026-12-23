@@ -106,6 +106,10 @@ func checkSummary(t *testing.T, s Summary, wantTotal int) {
 	if s.Total != wantTotal {
 		t.Fatalf("summary total %d, want %d", s.Total, wantTotal)
 	}
+	if s.SharedByDesign > s.Unclassified {
+		t.Fatalf("shared-by-design %d exceeds unclassified %d",
+			s.SharedByDesign, s.Unclassified)
+	}
 	if s.Classified+s.Unclassified != s.Total {
 		t.Fatalf("classified %d + unclassified %d != total %d",
 			s.Classified, s.Unclassified, s.Total)

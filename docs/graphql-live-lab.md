@@ -396,7 +396,8 @@ arguments refused.
 
 `gql-live --dvga-url <loopback-url> --identities <f>
 --owner <label> --as <label> --allow-writes
---marker-file <path>` runs the DVGA paste probe
+--dvga-operator-ack --marker-file <path>` runs the
+DVGA paste probe
 (`internal/dvgaprobe`) against an operator-run DVGA
 endpoint. The tool never starts DVGA — it has command
 injection by design and must run loopback-only; the
@@ -409,8 +410,38 @@ listing, `editPaste` write and `deletePaste` delete
 (owner read-back for the destructive legs). CONFIRMED
 requires the canary marker in the attacker's response
 or the owner state change; introspection is recon only.
-Verified against a fake DVGA-shaped server (vulnerable:
-5/5 CONFIRMED reportable; defended: 5/5 NOT_CONFIRMED).
+
+Each path is judged on **two legs** — cross-account
+(accessed-as identity) and anonymous (no auth headers)
+— and the anonymous leg decides the label
+(`classification` in the output, per-leg verdicts kept
+beside it): anonymous CONFIRMED is
+`unauthenticated_disclosure` (classes
+`unauthenticated_read/write/delete`), never
+cross-account BOLA, even when the cross-account leg
+also confirms; cross-account CONFIRMED beside a
+refused anonymous leg is `cross_account_bola`;
+cross-account CONFIRMED beside an unjudgeable
+anonymous leg is a candidate (`candidate_inconclusive`,
+not reportable) because the control separating the two
+labels never ran clean; both refused is `defended`.
+
+Before any traffic the probe validates a preflight
+checklist (`dvgaprobe.ValidatePreflight`): endpoint
+well-formed and loopback (allowlist override flagged),
+marker well-formed, distinct named identities with
+distinct auth, the reserved `anonymous` label unused —
+plus operator attestations carried by
+`--dvga-operator-ack` + `--allow-writes` (authorised
+lab, operator-started loopback DVGA, writes in scope,
+disposable accounts, cleanup accepted). An incomplete
+checklist refuses with the missing item IDs named.
+
+Verified against a fake DVGA-shaped server (vulnerable
+to everyone: 5/5 CONFIRMED `unauthenticated_disclosure`;
+cross-account only: 5/5 `cross_account_bola`;
+anonymous only: 5/5 unauthenticated; anonymous leg
+500s: 5/5 candidate; defended: 5/5 NOT_CONFIRMED).
 A real DVGA run still needs the operator to start DVGA
 loopback and supply two provisioned accounts — no
 third-party GraphQL claim is made until then.
@@ -424,11 +455,19 @@ third-party GraphQL claim is made until then.
    (gitignored `labs/identities*.yaml`, mode 0600).
 3. Run: `gql-live --dvga-url http://127.0.0.1:<port>/graphql
    --identities labs/identities.dvga.yaml --owner alice
-   --as bob --allow-writes --marker-file <path> --json`.
+   --as bob --allow-writes --dvga-operator-ack
+   --marker-file <path> --json`. The ack is the
+   preflight attestation: authorised lab, you started
+   DVGA loopback-only, writes in scope, disposable
+   accounts, cleanup accepted. Without it the probe
+   refuses before traffic.
 4. Expected vulnerable shape: all five paths CONFIRMED
-   reportable, `cleanup_verified=true`. Anything else
-   is reported as observed — defended paths are
-   NOT_CONFIRMED, never rounded up.
+   reportable, `cleanup_verified=true` — classified
+   `unauthenticated_disclosure` if the anonymous leg
+   also reaches the private pastes (the DVGA beginner
+   shape), `cross_account_bola` only if anonymous is
+   refused. Anything else is reported as observed —
+   defended paths are NOT_CONFIRMED, never rounded up.
 5. Record the run in `labs/verification/` with date,
    DVGA version and per-path verdicts before claiming
    third-party GraphQL proof anywhere.

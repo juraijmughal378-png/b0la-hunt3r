@@ -108,8 +108,22 @@ type Server struct {
 	AliceMarker string
 	BobMarker   string
 	// Requests counts GraphQL operations served, per
-	// root field, for audit assertions in tests.
+	// root field, for audit assertions in tests. It is
+	// written under mu while traffic is live, so reading
+	// the map directly is only safe once the lab is
+	// quiescent; poll RequestCount during traffic
+	// (wave 4B race). Mode/AliceMarker/BobMarker are
+	// set by New and must not be mutated afterwards.
 	Requests map[string]int
+}
+
+// RequestCount reports how many times the named root
+// field has executed. Safe to call while traffic is
+// live, unlike reading Requests directly.
+func (s *Server) RequestCount(field string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Requests[field]
 }
 
 // New builds a lab in the given mode with fresh canaries.
@@ -234,7 +248,10 @@ func renderObject(full map[string]any, selection []selField, vars map[string]any
 				continue
 			}
 			if f.Spread != "" {
-				if seen[f.Spread] {
+				if seen[f.Spread] || len(seen) >= MaxDocumentDepth {
+					// Validation refuses chains past
+					// the depth cap; render stays
+					// bounded even if called without it.
 					continue
 				}
 				next := map[string]bool{}
@@ -295,11 +312,19 @@ var typeFields = map[string]map[string]string{
 	"Edge":          {"__typename": "", "cursor": "", "node": "Document"},
 	"PageInfo":      {"__typename": "", "hasNextPage": "", "endCursor": ""},
 	"DeletePayload": {"__typename": "", "id": "", "deleted": ""},
-	"Schema":        {"__typename": "", "queryType": "Type", "mutationType": "Type", "types": "[]Type", "directives": "[]Directive"},
-	"Type":          {"__typename": "", "name": "", "kind": "", "fields": "[]Field"},
-	"Field":         {"__typename": "", "name": "", "type": "Type", "args": "[]InputValue"},
-	"Directive":     {"__typename": "", "name": "", "locations": ""},
-	"InputValue":    {"__typename": "", "name": ""},
+	"Schema": {"__typename": "", "description": "", "queryType": "Type", "mutationType": "Type",
+		"subscriptionType": "Type", "types": "[]Type", "directives": "[]Directive"},
+	"Type": {"__typename": "", "name": "", "kind": "", "description": "", "fields": "[]Field",
+		"inputFields": "[]InputValue", "interfaces": "[]Type", "enumValues": "[]__EnumValue",
+		"possibleTypes": "[]Type", "ofType": "Type", "specifiedByURL": ""},
+	"Field": {"__typename": "", "name": "", "description": "", "type": "Type", "args": "[]InputValue",
+		"isDeprecated": "", "deprecationReason": ""},
+	"Directive": {"__typename": "", "name": "", "description": "", "locations": "",
+		"args": "[]InputValue", "isRepeatable": ""},
+	"InputValue": {"__typename": "", "name": "", "description": "", "type": "Type",
+		"defaultValue": "", "isDeprecated": "", "deprecationReason": ""},
+	"__EnumValue": {"__typename": "", "name": "", "description": "",
+		"isDeprecated": "", "deprecationReason": ""},
 }
 
 var rootReturnType = map[string]string{
@@ -310,22 +335,13 @@ var rootReturnType = map[string]string{
 	"__schema": "Schema", "__type": "Type",
 }
 
-// validateSelection checks one selection set against
-// its type: known fields only, scalars take no
-// subselection, objects require one, fragment types
-// must match (Node interface allowed on Document),
-// spreads must exist and not cycle, directive
-// conditions must be present booleans, duplicate
-// response keys refused. Returns "" or a message.
 // maxSelectionNodes bounds total selection nodes
-// visited per operation: fragment diamonds expand
-// exponentially under a per-path cycle guard, and
-// nested aliases are otherwise uncapped.
+// visited per operation (one budget shared across
+// root fields and fragment definitions): fragment
+// diamonds expand exponentially under a per-path
+// cycle guard, and nested aliases are otherwise
+// uncapped.
 const maxSelectionNodes = 5000
-
-func validateSelection(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool) string {
-	return validateSelectionBudget(selection, typeName, vars, fragments, seen, map[string]bool{}, new(int))
-}
 
 // canonicalTypeName maps real GraphQL introspection
 // type names (__Schema, __Type, ...) to the lab's
@@ -356,6 +372,15 @@ func isDocumentNodePair(a, b string) bool {
 	return (a == "Document" && b == "Node") || (a == "Node" && b == "Document")
 }
 
+// validateSelectionBudget checks one selection set
+// against its type: known fields only, scalars take
+// no subselection, objects require one, fragment
+// types must match (Node interface allowed on
+// Document), spreads must exist, not cycle and stay
+// within the depth cap, directive conditions must
+// be present booleans, duplicate response keys
+// refused. Returns "" or a message. The budget is
+// shared by the caller across the whole operation.
 func validateSelectionBudget(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool, keys map[string]bool, budget *int) string {
 	typeName = canonicalTypeName(typeName)
 	fields, known := typeFields[typeName]
@@ -368,7 +393,25 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 			return "selection too complex"
 		}
 		if len(f.Args) > 0 {
-			return "unknown argument in selection"
+			// The one argument standard introspection
+			// carries in a selection set:
+			// fields/enumValues(includeDeprecated:).
+			// Anything else — or a non-boolean value,
+			// literal, variable or missing — refuses,
+			// like a validating server. Declared-type
+			// mismatches ($d: String) are refused in
+			// parseRootFields, which knows declarations.
+			raw, only := f.Args["includeDeprecated"]
+			if typeName != "Type" || (f.Name != "fields" && f.Name != "enumValues") ||
+				len(f.Args) != 1 || !only {
+				return "unknown argument in selection"
+			}
+			if ref, isRef := raw.(varRef); isRef {
+				raw = vars[ref.name]
+			}
+			if _, isBool := raw.(bool); !isBool {
+				return "includeDeprecated must be a boolean"
+			}
 		}
 		for _, d := range f.Directives {
 			if d.Name != "skip" && d.Name != "include" {
@@ -389,6 +432,12 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 			}
 			if seen[f.Spread] {
 				return "fragment cycle"
+			}
+			if len(seen) >= MaxDocumentDepth {
+				// Spread chains recurse and copy the
+				// seen set per level; cap the chain
+				// like parser nesting.
+				return "selection too complex"
 			}
 			next := map[string]bool{}
 			for k := range seen {
@@ -487,7 +536,7 @@ func usedVariables(fields []rootField, fragments map[string]fragmentDef) map[str
 			for _, d := range f.Directives {
 				walkValue(d.If)
 			}
-			if f.Spread != "" && !seen[f.Spread] {
+			if f.Spread != "" && !seen[f.Spread] && len(seen) < MaxDocumentDepth {
 				next := map[string]bool{}
 				for k := range seen {
 					next[k] = true
@@ -549,7 +598,7 @@ func (s *Server) Handler() http.Handler {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "bad graphql batch"}}})
 				return
 			}
-			if batchRootFieldTotal(batch) > MaxBatchRootFields {
+			if batchAmplificationExceeded(batch) {
 				s.mu.Unlock()
 				writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []any{map[string]any{"message": "batch too complex"}}})
 				return
@@ -584,13 +633,23 @@ func duplicateEnvelopeKeys(body []byte) bool {
 	return dupKeysValue(dec, 0)
 }
 
+// dupKeysValue reports whether the value at the
+// decoder's position contains duplicate object keys.
+// Malformed JSON also reports true (refuse the
+// envelope): returning false on a Token error left the
+// decoder unadvanced, and the array loop below spun
+// forever on a malformed batch element — while the
+// handler held s.mu, wedging the whole lab (wave 11C
+// fuzz corpus 9ad6949d1ba698a3). Valid JSON never
+// errors here, and the caller's Unmarshal would refuse
+// malformed input anyway.
 func dupKeysValue(dec *json.Decoder, depth int) bool {
 	if depth > 64 {
 		return true
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return false
+		return true
 	}
 	delim, isDelim := tok.(json.Delim)
 	if !isDelim {
@@ -602,7 +661,7 @@ func dupKeysValue(dec *json.Decoder, depth int) bool {
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
-				return false
+				return true
 			}
 			key, _ := keyTok.(string)
 			if seen[key] {
@@ -672,6 +731,15 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			// parser now catches it for every
 			// operation, selected or not.
 			msg = "duplicate response key"
+		} else if err != nil && err.Error() == "gqllab: unknown directive" {
+			// Likewise document-wide directive
+			// validation: same fixed message the
+			// executor returns, no parser internals.
+			msg = "unknown directive"
+		} else if err != nil && err.Error() == "gqllab: directive condition must be a boolean" {
+			msg = "directive condition must be a boolean"
+		} else if err != nil && err.Error() == "gqllab: boolean variable type mismatch" {
+			msg = "boolean variable type mismatch"
 		}
 		return map[string]any{"data": nil,
 			"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
@@ -734,6 +802,14 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 		"__type":              {"name": true},
 	}
 	seenKeys := map[string]bool{}
+	// One selection-node budget for the whole
+	// operation — every root field and every fragment
+	// definition validated below. A fresh budget per
+	// field/fragment let many moderate fragment
+	// chains multiply validation work (each fragment
+	// re-walking its chain) far past the cap from a
+	// single document.
+	validationBudget := new(int)
 	for _, f := range fields {
 		bad := func(msg string) map[string]any {
 			return map[string]any{"data": nil,
@@ -779,7 +855,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			if len(f.Selection) == 0 {
 				return bad("object field requires a selection set")
 			}
-			if msg := validateSelection(f.Selection, rootReturnType[f.Name], vars, fragments, map[string]bool{}); msg != "" {
+			if msg := validateSelectionBudget(f.Selection, rootReturnType[f.Name], vars, fragments, map[string]bool{}, map[string]bool{}, validationBudget); msg != "" {
 				return bad(msg)
 			}
 		}
@@ -825,12 +901,23 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 				return bad("name argument required")
 			}
 		}
+		// Introspection expansion budget, judged before
+		// any field executes: types->fields->type
+		// branching must not let a short document expand
+		// unboundedly, and a sibling must not run first
+		// (wave15A). A directive-skipped introspection
+		// field builds nothing and is not judged.
+		if (f.Name == "__schema" || f.Name == "__type") && !f.skipped(vars) {
+			if _, within := introspectionPayload(f, vars, fragments); !within {
+				return bad("selection too complex")
+			}
+		}
 	}
 	// Unused fragments are validated too: a bogus
 	// fragment must not ride along unexamined.
 	for _, def := range fragments {
 		if _, known := typeFields[canonicalTypeName(def.TypeName)]; known {
-			if msg := validateSelection(def.Selection, def.TypeName, vars, fragments, map[string]bool{}); msg != "" {
+			if msg := validateSelectionBudget(def.Selection, def.TypeName, vars, fragments, map[string]bool{}, map[string]bool{}, validationBudget); msg != "" {
 				return map[string]any{"data": nil,
 					"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
 			}
@@ -868,7 +955,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			// it on, so discovery tooling (signals
 			// graphql module) can be exercised end to
 			// end. Schema shape only — no document data.
-			payload := introspectionPayload(f, vars)
+			payload, _ := introspectionPayload(f, vars, fragments)
 			if payload == nil {
 				data[f.Key] = nil
 			} else {

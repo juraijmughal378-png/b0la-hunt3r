@@ -63,6 +63,8 @@
 package xloc
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -121,10 +123,34 @@ type Conflict struct {
 
 // Detail explains the conflict in one sentence.
 func (c Conflict) Detail() string {
+	// Hand-built conflicts are scrubbed first
+	// (2026-12-23 review): a parameter or value carrying
+	// a newline or a secret shape never prints. Real
+	// conflicts already carry a canonical parameter and
+	// collectable values, so they render unchanged.
+	parameter := c.Parameter
+	if parameter == "" || len(parameter) > 64 ||
+		strings.IndexFunc(parameter, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		}) >= 0 {
+		parameter = "{redacted}"
+	}
+	c.Parameter = parameter
 	parts := make([]string, 0, len(locationOrder))
 	for _, loc := range locationOrder {
 		if values, ok := c.Locations[loc]; ok {
-			parts = append(parts, fmt.Sprintf("%s: %s", loc, strings.Join(values, ", ")))
+			shown := make([]string, 0, len(values))
+			for _, v := range values {
+				if isCollectableValue(v) {
+					shown = append(shown, normaliseValue(v))
+				} else {
+					shown = append(shown, "{redacted}")
+				}
+				if len(shown) >= maxDistinctValues {
+					break
+				}
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", loc, strings.Join(shown, ", ")))
 		}
 	}
 	joined := strings.Join(parts, "; ")
@@ -182,6 +208,10 @@ var sensitiveParts = map[string]bool{
 	// value itself may be the code, not a record id.
 	"otp": true, "totp": true, "passcode": true,
 	"cookie": true, "nonce": true, "bearer": true,
+	// sid is the session-id abbreviation (connect.sid,
+	// a bare sid parameter) and jwt names the credential
+	// itself (2026-12-23 review).
+	"sid": true, "jwt": true,
 }
 
 // sensitiveCompounds are glued spellings whose parts do not split.
@@ -189,6 +219,11 @@ var sensitiveCompounds = map[string]bool{
 	"sessionid": true, "authtoken": true, "csrftoken": true,
 	"accesstoken": true, "refreshtoken": true, "apikey": true,
 	"accesskey": true, "privatekey": true, "secretkey": true,
+	// Well-known session cookie names whose glued form
+	// does not end in a sensitive stem: PHPSESSID
+	// strips to "phpsess", not "session".
+	"phpsessid": true, "sessid": true, "connectsid": true,
+	"jsessionid": true,
 }
 
 // isFormatRune reports zero-width/format characters that can be
@@ -357,6 +392,7 @@ func isSensitiveName(name string) bool {
 		"secret", "credential", "credentials", "apikey",
 		"accesskey", "privatekey", "secretkey", "auth",
 		"otp", "totp", "passcode", "cookie", "nonce", "bearer",
+		"jwt",
 	} {
 		if stem == word || strings.HasSuffix(stem, word) {
 			return true
@@ -710,15 +746,22 @@ func safeURL(rawURL string) string {
 		return ""
 	}
 	if parsed.Path != "" {
-		parts := strings.Split(parsed.Path, "/")
+		// Split the escaped path: parsed.Path is decoded,
+		// so a %2F inside one segment printed as a forged
+		// nested route (2026-12-23 review).
+		parts := strings.Split(parsed.EscapedPath(), "/")
 		prev := ""
 		for i, seg := range parts {
 			core := seg
 			if j := strings.Index(core, ";"); j >= 0 {
 				core = core[:j]
 			}
+			if decoded, err := url.PathUnescape(core); err == nil {
+				core = decoded
+			}
 			redact := core != "" && (isSensitiveName(prev) ||
 				len(core) > 64 ||
+				strings.ContainsAny(core, `/\`) ||
 				strings.Count(core, ".") == 2 && len(core) > 40)
 			if j := strings.Index(core, "="); j > 0 && isSensitiveName(core[:j]) {
 				redact = true
@@ -864,7 +907,15 @@ func observePairs(pairs map[string][]string, location string, out *[]observation
 	}
 }
 
-// observeQuery collects ID-shaped query parameters.
+// observeQuery collects ID-shaped query parameters,
+// including matrix parameters (;order_id=1044 on a path
+// segment), which carry an identifier from the client
+// exactly like the query string and were invisible here
+// while tenantid already inventoried them
+// (2026-12-23 review). Matrix pairs are reported under
+// the query location. In a matrix parameter '+' is a
+// literal plus, not a space, so pairs are decoded with
+// PathUnescape rather than ParseQuery.
 func observeQuery(rawURL string, out *[]observation) {
 	if len(rawURL) > maxURLScan {
 		return
@@ -874,6 +925,27 @@ func observeQuery(rawURL string, out *[]observation) {
 		return
 	}
 	observePairs(parsePairs(parsed.RawQuery), "query", out)
+	matrix := map[string][]string{}
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		i := strings.Index(seg, ";")
+		if i < 0 {
+			continue
+		}
+		for _, pair := range strings.FieldsFunc(seg[i+1:], func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, _ := strings.Cut(pair, "=")
+			name, err1 := url.PathUnescape(name)
+			value, err2 := url.PathUnescape(value)
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			matrix[name] = append(matrix[name], value)
+		}
+	}
+	if len(matrix) > 0 {
+		observePairs(matrix, "query", out)
+	}
 }
 
 // observeJSONField records one JSON object field as an
@@ -1216,6 +1288,37 @@ func cleanLabel(label string) string {
 	return joined
 }
 
+// cleanIdentityLabel is cleanLabel plus redaction: an
+// email-, secret- or token-shaped or oversized identity
+// label never prints, redacting with a hash suffix so
+// distinct labels stay distinct (2026-12-23 review;
+// tenantid wave5A precedent).
+func cleanIdentityLabel(label string) string {
+	joined := cleanLabel(label)
+	lower := strings.ToLower(joined)
+	secret := strings.Contains(joined, "@") ||
+		models.IsTokenPathSegment(joined) ||
+		len([]rune(joined)) > 64
+	if !secret {
+		for _, prefix := range []string{
+			"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+			"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+			"-----begin",
+		} {
+			if strings.Contains(lower, prefix) {
+				secret = true
+				break
+			}
+		}
+	}
+	if secret {
+		sum := sha256.Sum256([]byte(lower))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return joined
+}
+
 // cleanMethod normalises an HTTP method for output: the
 // first whitespace-delimited token, token characters
 // only, upper-cased and capped (" get\nFAKE" is GET, a
@@ -1278,7 +1381,7 @@ func FindConflicts(exchanges []models.Exchange) []Conflict {
 		if len(observations) == 0 {
 			continue
 		}
-		identity := cleanLabel(exchange.IdentityLabel)
+		identity := cleanIdentityLabel(exchange.IdentityLabel)
 		method := cleanMethod(exchange.Method)
 		safe := safeURL(exchange.URL)
 		// Resolve bare id sightings to the resource they name:

@@ -2,9 +2,12 @@ package autorizeimport
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
@@ -113,4 +116,147 @@ func SealGroundTruth(truth []GroundTruth) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// Sealed-truth verification (2026-12-22, wave 1B).
+// SealGroundTruth only produced a digest; nothing
+// checked a recorded seal, so the pre-run record was
+// only as good as the operator's eyeball comparison.
+// These helpers make the check one call and refuse
+// loudly: a malformed recorded seal is an operator
+// error (never a silent pass), a mismatch wraps
+// ErrSealMismatch, and a hand-edited truth file is
+// caught against the manifest even if its seal was
+// recomputed after the edit.
+
+// ErrSealMismatch wraps every "truth does not match
+// what was sealed" refusal.
+var ErrSealMismatch = errors.New("autorizeimport: ground truth does not match its seal")
+
+// normaliseSeal validates a recorded seal: surrounding
+// space and letter case are transcription noise, the
+// 64 hex digits are not negotiable.
+func normaliseSeal(expected string) (string, error) {
+	seal := strings.ToLower(strings.TrimSpace(expected))
+	if len(seal) != 64 {
+		return "", fmt.Errorf("autorizeimport: recorded seal is not a sha256 hex digest (64 hex chars)")
+	}
+	for _, r := range seal {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return "", fmt.Errorf("autorizeimport: recorded seal is not a sha256 hex digest (64 hex chars)")
+		}
+	}
+	return seal, nil
+}
+
+// VerifyGroundTruthSeal checks truth against the seal
+// recorded before the run. The computed seal is named
+// in a mismatch (a digest is safe to print, and the
+// operator needs it to tell a stale record from an
+// edited label set); the recorded value is not echoed.
+func VerifyGroundTruthSeal(truth []GroundTruth, expected string) error {
+	want, err := normaliseSeal(expected)
+	if err != nil {
+		return err
+	}
+	got, err := SealGroundTruth(truth)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		return fmt.Errorf("%w: computed seal %s differs from the recorded seal; labels were edited after sealing or the wrong seal was recorded",
+			ErrSealMismatch, got)
+	}
+	return nil
+}
+
+// ParseAndVerifyGroundTruth parses a sealed truth file
+// and verifies it against the recorded seal in one
+// step, returning labels only when both pass — the
+// order a benchmark run should use, so unverified
+// truth never reaches ScoreVerdicts by accident.
+func ParseAndVerifyGroundTruth(r io.Reader, expected string) ([]GroundTruth, error) {
+	truth, err := ParseGroundTruth(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyGroundTruthSeal(truth, expected); err != nil {
+		return nil, err
+	}
+	return truth, nil
+}
+
+// VerifyGroundTruthAgainstManifest checks a label set
+// (typically hand-carried in a truth file) against the
+// labels derived from the sealed manifest itself.
+// This catches the edit a recomputed seal cannot: a
+// flipped label, a reclassed case, an added or dropped
+// case. Class must equal the manifest access type,
+// so a truth file that omits classes reports every
+// case as reclassed rather than passing loosely.
+// Differing case IDs are named (they passed the
+// strict ID charset); label values are not echoed
+// beyond the category counts.
+func VerifyGroundTruthAgainstManifest(truth []GroundTruth, m benchmanifest.Manifest) error {
+	if err := validateGroundTruth(truth); err != nil {
+		return err
+	}
+	sealed, err := GroundTruthFromManifest(m)
+	if err != nil {
+		return err
+	}
+	sealedByID := make(map[string]GroundTruth, len(sealed))
+	for _, g := range sealed {
+		sealedByID[g.CaseID] = g
+	}
+	truthByID := make(map[string]GroundTruth, len(truth))
+	for _, g := range truth {
+		truthByID[g.CaseID] = g
+	}
+	var missing, extra, flipped, reclassed []string
+	for _, g := range sealed {
+		t, ok := truthByID[g.CaseID]
+		if !ok {
+			missing = append(missing, g.CaseID)
+			continue
+		}
+		if t.Vulnerable != g.Vulnerable {
+			flipped = append(flipped, g.CaseID)
+		}
+		if t.Class != g.Class {
+			reclassed = append(reclassed, g.CaseID)
+		}
+	}
+	for _, g := range truth {
+		if _, ok := sealedByID[g.CaseID]; !ok {
+			extra = append(extra, g.CaseID)
+		}
+	}
+	if len(missing)+len(extra)+len(flipped)+len(reclassed) == 0 {
+		return nil
+	}
+	for _, ids := range [][]string{missing, extra, flipped, reclassed} {
+		sort.Strings(ids)
+	}
+	// Cap each ID list: the counts carry the scale, a
+	// sample carries the diagnosis, and a wholesale
+	// wrong file must not flood the log.
+	sample := func(ids []string) string {
+		if len(ids) == 0 {
+			return "-"
+		}
+		shown := ids
+		suffix := ""
+		if len(shown) > 8 {
+			shown = shown[:8]
+			suffix = fmt.Sprintf(", +%d more", len(ids)-8)
+		}
+		return strings.Join(shown, ", ") + suffix
+	}
+	return fmt.Errorf("%w: truth differs from sealed manifest: %d missing (%s), %d extra (%s), %d label-flipped (%s), %d reclassed (%s)",
+		ErrSealMismatch,
+		len(missing), sample(missing),
+		len(extra), sample(extra),
+		len(flipped), sample(flipped),
+		len(reclassed), sample(reclassed))
 }

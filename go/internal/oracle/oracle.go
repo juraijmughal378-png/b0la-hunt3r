@@ -25,6 +25,8 @@
 package oracle
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -89,6 +91,12 @@ const (
 	RuleObjectNoMarker = "object_without_marker"
 	RuleCacheLeak      = "cache_leak"
 	RuleSameIdentity   = "same_identity"
+	// RuleControlFailed: a reflection/public control leg
+	// could not be judged (transport error, 5xx, refused
+	// control, no probe), so a would-be confirmation is
+	// INCONCLUSIVE — an unrun control is not a clean one
+	// (wave 14C; verify-action/bfla already fail closed).
+	RuleControlFailed = "control_failed"
 )
 
 // PrivateValue is one owner-only distinctive value: a
@@ -125,6 +133,15 @@ type Input struct {
 	// request with no credentials. Marker visible there
 	// is public access / broken auth, not BOLA.
 	UnauthenticatedBody string
+	// NegativeControlFailed / UnauthenticatedFailed mark
+	// a control leg that could not be judged: it errored,
+	// got no response or a 5xx, was refused before it
+	// could echo (reflection leg), or no probe value was
+	// available. Either one blocks confirmation: the
+	// empty body of a failed leg is not evidence the
+	// control was clean (wave 14C fail-closed controls).
+	NegativeControlFailed bool
+	UnauthenticatedFailed bool
 	// OwnerStatus is the HTTP status of the owner's own
 	// identical request (0 = unknown). It separates a
 	// refusal from a malformed request: Juice Shop
@@ -190,6 +207,25 @@ func Judge(in Input) Decision {
 		d.Reason = "no response received: " + res.TransportErr
 		return d
 	}
+	// A status outside the HTTP range is not a response
+	// record at all (0 = nothing recorded): a marker in
+	// such a record is fabricated/partial evidence, not a
+	// leak. Real error statuses (403/5xx) still judge.
+	if status < 100 || status > 599 {
+		d.Verdict, d.Rule = Inconclusive, RuleTransportError
+		d.Reason = fmt.Sprintf("no valid HTTP response recorded (status %d); cannot judge", status)
+		return d
+	}
+	// The replay record names who actually presented. If
+	// that is not the accessed-as identity, Input labels
+	// cannot relabel e.g. the owner's own response into a
+	// cross-identity proof.
+	if presented := strings.TrimSpace(res.AccessedAs); presented != "" &&
+		!strings.EqualFold(presented, accessedAs) {
+		d.Verdict, d.Rule = Inconclusive, RuleSameIdentity
+		d.Reason = fmt.Sprintf("replay was presented as %q, not accessed-as %q; identity binding mismatch, no judgement", presented, accessedAs)
+		return d
+	}
 
 	// A downgraded proof (shared/reflected/public) does not
 	// mask a second, clean proof in the same body: record
@@ -214,25 +250,31 @@ func Judge(in Input) Decision {
 				continue
 			}
 			dd := d
+			matcher := newControlMatcher(marker)
 			switch {
-			case containsValue(res.Exchange.URL, marker) ||
-				containsValue(res.Exchange.RequestBody, marker) ||
-				containsValue(in.NegativeControlBody, marker):
+			case reflectedInRequest(res, marker) ||
+				matcher.controlContains(in.NegativeControlBody):
 				dd.Verdict, dd.Rule = Inconclusive, RuleReflectedInput
 				dd.MarkerHash = canary.Hash(marker)
 				dd.Reason = "canary marker is reflected from request input (negative control echoed it); match proves nothing"
 				noteDowngrade(dd)
 				continue
-			case containsValue(in.UnauthenticatedBody, marker):
+			case matcher.controlContains(in.UnauthenticatedBody):
 				dd.Verdict, dd.Rule = Inconclusive, RulePublicAccess
 				dd.MarkerHash = canary.Hash(marker)
 				dd.Reason = "canary marker visible without any credentials: public access / broken auth, not BOLA"
 				noteDowngrade(dd)
 				continue
-			case inBaseline(marker, in.BaselineBodies):
+			case inBaselineMatcher(matcher, in.BaselineBodies):
 				dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
 				dd.MarkerHash = canary.Hash(marker)
 				dd.Reason = fmt.Sprintf("owner canary also appears in %s baseline traffic (shared object?)", accessedAs)
+				noteDowngrade(dd)
+				continue
+			case in.NegativeControlFailed || in.UnauthenticatedFailed:
+				dd.Verdict, dd.Rule = Inconclusive, RuleControlFailed
+				dd.MarkerHash = canary.Hash(marker)
+				dd.Reason = "reflection/public control could not be judged; reflected or public access cannot be ruled out"
 				noteDowngrade(dd)
 				continue
 			}
@@ -250,7 +292,18 @@ func Judge(in Input) Decision {
 
 	// Owner-only private values next.
 	for _, pv := range sortedPrivate(in.PrivateValues) {
-		if len(pv.Value) < MinPrivateValueLen || !containsValue(body, pv.Value) {
+		pv.Field = strings.TrimSpace(pv.Field)
+		pv.Value = strings.TrimSpace(pv.Value)
+		// Same distinctiveness bar as extraction: a
+		// fieldless, placeholder, periodic or low-entropy
+		// value, or one embedding a canary marker (which
+		// would bypass the canary branch's controls), is
+		// not owner-private proof however it was supplied.
+		if pv.Field == "" || len(pv.Value) < MinPrivateValueLen ||
+			weakValueShape(pv.Value) ||
+			len(canary.FindMarkers(pv.Value)) > 0 ||
+			len(canary.FindMarkers(strings.ToLower(pv.Value))) > 0 ||
+			!containsValue(body, pv.Value) {
 			continue
 		}
 		// Same controls as the canary branch: a private
@@ -260,25 +313,31 @@ func Judge(in Input) Decision {
 		// by hardening tests 2026-12-15: this branch
 		// previously checked only the baseline.)
 		dd := d
+		matcher := newControlMatcher(pv.Value)
 		switch {
-		case containsValue(res.Exchange.URL, pv.Value) ||
-			containsValue(res.Exchange.RequestBody, pv.Value) ||
-			containsValue(in.NegativeControlBody, pv.Value):
+		case reflectedInRequest(res, pv.Value) ||
+			matcher.controlContains(in.NegativeControlBody):
 			dd.Verdict, dd.Rule = Inconclusive, RuleReflectedInput
 			dd.Field = pv.Field
 			dd.Reason = fmt.Sprintf("private value of field %q is reflected from request input (negative control echoed it); match proves nothing", pv.Field)
 			noteDowngrade(dd)
 			continue
-		case containsValue(in.UnauthenticatedBody, pv.Value):
+		case matcher.controlContains(in.UnauthenticatedBody):
 			dd.Verdict, dd.Rule = Inconclusive, RulePublicAccess
 			dd.Field = pv.Field
 			dd.Reason = fmt.Sprintf("private value of field %q visible without any credentials: public access / broken auth, not BOLA", pv.Field)
 			noteDowngrade(dd)
 			continue
-		case inBaseline(pv.Value, in.BaselineBodies):
+		case inBaselineMatcher(matcher, in.BaselineBodies):
 			dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
 			dd.Field = pv.Field
 			dd.Reason = fmt.Sprintf("private value of field %q also appears in %s baseline traffic", pv.Field, accessedAs)
+			noteDowngrade(dd)
+			continue
+		case in.NegativeControlFailed || in.UnauthenticatedFailed:
+			dd.Verdict, dd.Rule = Inconclusive, RuleControlFailed
+			dd.Field = pv.Field
+			dd.Reason = fmt.Sprintf("reflection/public control could not be judged; reflected or public access to field %q cannot be ruled out", pv.Field)
 			noteDowngrade(dd)
 			continue
 		}
@@ -364,10 +423,12 @@ func ConfirmTwice(first, second Decision) Decision {
 		out.Reproductions = 0
 		out.Reason = "confirmed run names the same identity as owner and accessed-as; not reportable"
 	case first.Verdict == Confirmed && second.Verdict == Confirmed &&
-		(first.OwnerLabel != second.OwnerLabel ||
-			first.AccessedAs != second.AccessedAs ||
+		(strings.TrimSpace(first.OwnerLabel) != strings.TrimSpace(second.OwnerLabel) ||
+			strings.TrimSpace(first.AccessedAs) != strings.TrimSpace(second.AccessedAs) ||
 			first.Class == "" || second.Class == "" || first.Class != second.Class ||
 			first.Rule == "" || second.Rule == "" || first.Rule != second.Rule ||
+			first.Field != second.Field || first.FieldPath != second.FieldPath ||
+			!validConfirmedRuleClass(first) || !validConfirmedRuleClass(second) ||
 			!markerBound(first, second)):
 		// Two different findings do not reproduce each
 		// other: a delete + an alter, or different
@@ -378,7 +439,7 @@ func ConfirmTwice(first, second Decision) Decision {
 		out.Rule = RuleUnproven2xx
 		out.Reportable = false
 		out.Reproductions = 1
-		out.Reason = "confirmed twice but not the same finding (owner/accessed-as/class/rule/marker differ or unbound); not reportable"
+		out.Reason = "confirmed twice but not the same finding (owner/accessed-as/class/rule/field/field-path/marker differ, unbound, or rule/class cannot confirm); not reportable"
 	case first.Verdict == Confirmed && second.Verdict == Confirmed:
 		out.Reportable = true
 		out.Reproductions = 2
@@ -425,6 +486,28 @@ func markerBound(first, second Decision) bool {
 	return first.Field != "" && first.Field == second.Field
 }
 
+// validConfirmedRuleClass reports whether a decision's
+// rule/class pair is one a confirming judge can actually
+// produce. A refusal/downgrade rule beside CONFIRMED, or
+// a delete rule on a read class, is an inconsistent
+// record, not a finding. The function-level rules are
+// internal/bfla's (duplicated as literals: bfla imports
+// this package).
+func validConfirmedRuleClass(d Decision) bool {
+	switch d.Class {
+	case ClassObjectRead:
+		return d.Rule == RuleCanaryMarker || d.Rule == RulePrivateValue
+	case ClassObjectWrite, ClassStateTransition:
+		return d.Rule == RuleStateAltered
+	case ClassObjectDelete:
+		return d.Rule == RuleStateDeleted || d.Rule == RuleStateAltered
+	case ClassFunctionLevel:
+		return d.Rule == "function_privileged_proof" ||
+			d.Rule == "function_state_effect_verified"
+	}
+	return false
+}
+
 // reportableFinding is the shared Finding gate: the
 // Reportable flag alone never mints a finding. The
 // decision must be CONFIRMED, reproduced at least twice,
@@ -433,7 +516,9 @@ func markerBound(first, second Decision) bool {
 // field-stripped read is never a BOLA finding).
 func reportableFinding(d Decision, classes ...Class) bool {
 	if !d.Reportable || d.Verdict != Confirmed || d.Reproductions < 2 ||
-		!distinctIdentities(d.OwnerLabel, d.AccessedAs) {
+		!distinctIdentities(d.OwnerLabel, d.AccessedAs) ||
+		!validConfirmedRuleClass(d) ||
+		(d.MarkerHash == "" && strings.TrimSpace(d.Field) == "") {
 		return false
 	}
 	for _, c := range classes {
@@ -448,7 +533,8 @@ func reportableFinding(d Decision, classes ...Class) bool {
 // Finding model. It returns ok=false for anything not
 // reportable — nothing becomes a Finding any other way.
 func (d Decision) Finding(endpoint string) (models.Finding, bool) {
-	if !reportableFinding(d, ClassObjectRead, ClassFunctionLevel) {
+	if strings.TrimSpace(endpoint) == "" ||
+		!reportableFinding(d, ClassObjectRead, ClassFunctionLevel) {
 		return models.Finding{}, false
 	}
 	title := fmt.Sprintf("BOLA: %s accessed %s's private object", d.AccessedAs, d.OwnerLabel)
@@ -464,9 +550,35 @@ func (d Decision) Finding(endpoint string) (models.Finding, bool) {
 	}, true
 }
 
+// reflectedInRequest reports whether needle was carried
+// by the request itself — URL, body, or any recorded
+// request header value (Referer and custom echo headers
+// reflect just as query parameters do).
+func reflectedInRequest(res replay.Result, needle string) bool {
+	m := newControlMatcher(needle)
+	if m.controlContains(res.Exchange.URL) ||
+		m.controlContains(res.Exchange.RequestBody) {
+		return true
+	}
+	for _, h := range res.Exchange.RequestHeaders {
+		if h.Present && m.controlContains(h.Value) {
+			return true
+		}
+	}
+	return false
+}
+
 func inBaseline(needle string, bodies []string) bool {
+	return inBaselineMatcher(newControlMatcher(needle), bodies)
+}
+
+// inBaselineMatcher scans baseline bodies with a matcher
+// built once: encoded spellings are needle-derived, so
+// regenerating them per body made a 256-body baseline
+// cost ~70ms per Judge (wave 14C benchmark).
+func inBaselineMatcher(m valueMatcher, bodies []string) bool {
 	for _, b := range bodies {
-		if containsValue(b, needle) {
+		if m.controlContains(b) {
 			return true
 		}
 	}
@@ -474,19 +586,41 @@ func inBaseline(needle string, bodies []string) bool {
 }
 
 // maxDecodeBytes bounds the decoded-variant matching
-// below: a body larger than this is matched raw only, so
-// a hostile or pathological body cannot make the oracle
-// allocate unbounded decoded copies.
+// below: a body larger than this is matched raw and by
+// encoded-needle spellings only (wave 14C), so a hostile
+// or pathological body cannot make the oracle allocate
+// unbounded decoded copies — and padding a control body
+// past the bound cannot evade a downgrade.
 const maxDecodeBytes = 4 << 20
+
+// ContainsValue reports whether needle occurs in
+// haystack in any spelling the oracle judges as the same
+// value (see containsValue). Callers probing reflection
+// or public access with a deciding value use it so the
+// probe selection sees encoded leaks too (wave 14C).
+func ContainsValue(haystack, needle string) bool {
+	return containsValue(haystack, needle)
+}
+
+// ContainsControlValue is the broader downgrade-only
+// matching for reflection/public/baseline controls (see
+// controlContains).
+func ContainsControlValue(haystack, needle string) bool {
+	return controlContains(haystack, needle)
+}
 
 // containsValue reports whether needle occurs in haystack
 // raw or in a decoded spelling of it: percent-encoded
-// (alice%40lab.local), form-encoded (+ for space),
-// JSON-escaped ("alice\u0040lab.local" inside a JSON
-// string), or literal \uXXXX-escaped in plain text.
-// Reflection and baseline controls must see the same
-// spellings the leak check sees, or an encoded echo
-// confirms and an encoded baseline fails to downgrade.
+// (alice%40lab.local, repeatedly), form-encoded (+ for
+// space), JSON-escaped ("alice\u0040lab.local" inside a
+// JSON string), literal escapes in plain text, HTML
+// entities, quoted-printable, fullwidth/zero-width
+// spellings, or a whole-value base64/hex encoding of the
+// needle (wave 14C: an API that serves the field encoded
+// still served the field). Reflection and baseline
+// controls must see the same spellings the leak check
+// sees, or an encoded echo confirms and an encoded
+// baseline fails to downgrade.
 //
 // An email-shaped needle must match as a whole mailbox:
 // alice@lab.local inside malice@lab.local or
@@ -494,27 +628,286 @@ const maxDecodeBytes = 4 << 20
 // the owner's value. Free-text occurrences ("contact
 // alice@lab.local please") still match.
 func containsValue(haystack, needle string) bool {
-	if needle == "" {
+	return newValueMatcher(needle).contains(haystack)
+}
+
+// valueMatcher precomputes a needle's encoded spellings
+// once so scanning many haystacks (baseline bodies,
+// request parts) does not regenerate them per body.
+type valueMatcher struct {
+	needle         string
+	lower          string
+	fold           bool
+	spellings      []string
+	lowerSpellings []string
+	upperSpellings []string
+}
+
+func newValueMatcher(needle string) valueMatcher {
+	m := valueMatcher{needle: needle, lower: strings.ToLower(needle),
+		// A canary marker or an email mailbox spelled in
+		// a different case is the same proof object
+		// (servers normalise case); generic private
+		// values stay case-sensitive as proof.
+		fold: canary.Valid(needle) || emailShape.MatchString(needle)}
+	if len(needle) >= 4 {
+		m.spellings = encodedSpellings(needle)
+	}
+	return m
+}
+
+func newControlMatcher(needle string) valueMatcher {
+	m := newValueMatcher(needle)
+	if len(needle) >= 4 && (m.lower != needle || strings.ToUpper(needle) != needle) {
+		m.lowerSpellings = encodedSpellings(m.lower)
+		m.upperSpellings = encodedSpellings(strings.ToUpper(needle))
+	}
+	return m
+}
+
+func (m valueMatcher) contains(haystack string) bool {
+	if m.needle == "" {
 		return false
 	}
-	// A canary marker or an email mailbox spelled in a
-	// different case is the same proof object (servers
-	// normalise case); generic private values stay
-	// case-sensitive. Controls use this same function, so
-	// a case-variant baseline/reflection downgrades too.
-	fold := canary.Valid(needle) || emailShape.MatchString(needle)
+	if spellingsOccur(haystack, m.needle, m.spellings) {
+		return true
+	}
 	for _, variant := range decodedVariants(haystack) {
-		if fold {
-			if valueOccurs(strings.ToLower(variant), strings.ToLower(needle)) {
+		if m.fold {
+			if valueOccurs(strings.ToLower(variant), m.lower) {
 				return true
 			}
 			continue
 		}
-		if valueOccurs(variant, needle) {
+		if valueOccurs(variant, m.needle) {
 			return true
 		}
 	}
 	return false
+}
+
+func spellingsOccur(haystack, needle string, spellings []string) bool {
+	if len(haystack) < len(needle) {
+		return false
+	}
+	for _, spelling := range spellings {
+		if spelling != needle && strings.Contains(haystack, spelling) {
+			return true
+		}
+	}
+	return false
+}
+
+// controlContains is downgrade-only matching, broader
+// than proof matching (wave 14C): a generic private
+// value a control carries case-normalised (a lower-cased
+// address in bob's baseline, an upper-cased echo in the
+// negative control) is the same data, so it kills the
+// proof — while that case variant alone in the replay
+// body still does not confirm, because generic values
+// stay case-sensitive as proof. Encodings of the
+// case-variants count too.
+func controlContains(haystack, needle string) bool {
+	return newControlMatcher(needle).controlContains(haystack)
+}
+
+func (m valueMatcher) controlContains(haystack string) bool {
+	if m.contains(haystack) {
+		return true
+	}
+	if m.lower == m.needle && strings.ToUpper(m.needle) == m.needle {
+		return false // no case to fold (digits/punctuation)
+	}
+	if spellingsOccur(haystack, m.lower, m.lowerSpellings) ||
+		spellingsOccur(haystack, strings.ToUpper(m.needle), m.upperSpellings) {
+		return true
+	}
+	for _, variant := range decodedVariants(haystack) {
+		if valueOccurs(strings.ToLower(variant), m.lower) {
+			return true
+		}
+	}
+	return false
+}
+
+// encodedSpellings renders needle in the encodings a
+// transforming endpoint plausibly serves or echoes:
+// base64 (std/url, padded or not), hex, percent (once to
+// thrice, for the non-unreserved bytes), HTML entities
+// (decimal/hex/named, non-alphanumerics), literal escapes
+// (\uXXXX, \xXX, octal), quoted-printable and fullwidth.
+// Arbitrary subsets (only the @ percent-encoded, say) are
+// the decoded-variant path's job; these are the uniform
+// spellings that path cannot reach in a large body.
+func encodedSpellings(needle string) []string {
+	raw := []byte(needle)
+	out := []string{
+		base64.StdEncoding.EncodeToString(raw),
+		base64.URLEncoding.EncodeToString(raw),
+		base64.RawStdEncoding.EncodeToString(raw),
+		base64.RawURLEncoding.EncodeToString(raw),
+		hex.EncodeToString(raw),
+		strings.ToUpper(hex.EncodeToString(raw)),
+		fullwidthSpelling(needle),
+	}
+	percent := func(s string, upper bool) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if isAlnumByte(c) || c == '-' || c == '_' || c == '.' || c == '~' {
+				b.WriteByte(c)
+			} else if upper {
+				fmt.Fprintf(&b, "%%%02X", c)
+			} else {
+				fmt.Fprintf(&b, "%%%02x", c)
+			}
+		}
+		return b.String()
+	}
+	p1 := percent(needle, true)
+	out = append(out, p1, percent(needle, false),
+		percent(p1, true), percent(percent(p1, true), true))
+	var entityDec, entityHex, entityNamed, uni, hexEsc, octEsc, qp, qpLower strings.Builder
+	for _, r := range needle {
+		if ('0' <= r && r <= '9') || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') {
+			for _, b := range []*strings.Builder{&entityDec, &entityHex, &entityNamed, &uni, &hexEsc, &octEsc, &qp, &qpLower} {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		fmt.Fprintf(&entityDec, "&#%d;", r)
+		fmt.Fprintf(&entityHex, "&#x%x;", r)
+		if named, ok := namedEntities[r]; ok {
+			entityNamed.WriteString(named)
+		} else {
+			fmt.Fprintf(&entityNamed, "&#%d;", r)
+		}
+		fmt.Fprintf(&uni, `\u%04x`, r)
+		for _, c := range []byte(string(r)) {
+			fmt.Fprintf(&hexEsc, `\x%02x`, c)
+			fmt.Fprintf(&octEsc, `\%03o`, c)
+			fmt.Fprintf(&qp, "=%02X", c)
+			fmt.Fprintf(&qpLower, "=%02x", c)
+		}
+	}
+	out = append(out, entityDec.String(), entityHex.String(),
+		entityNamed.String(), uni.String(), hexEsc.String(),
+		octEsc.String(), qp.String(), qpLower.String())
+	seen := map[string]bool{}
+	deduped := out[:0]
+	for _, spelling := range out {
+		if spelling != "" && !seen[spelling] {
+			seen[spelling] = true
+			deduped = append(deduped, spelling)
+		}
+	}
+	return deduped
+}
+
+var namedEntities = map[rune]string{
+	'@': "&commat;", '-': "&hyphen;", '.': "&period;",
+	'/': "&sol;", '_': "&lowbar;", '+': "&plus;",
+	'=': "&equals;", ':': "&colon;", ';': "&semi;",
+	',': "&comma;", '\'': "&apos;", '"': "&quot;",
+	'<': "&lt;", '>': "&gt;", '&': "&amp;", ' ': "&nbsp;",
+	'#': "&num;", '%': "&percnt;", '?': "&quest;",
+	'(': "&lpar;", ')': "&rpar;",
+}
+
+// fullwidthSpelling renders ASCII needle characters in
+// their fullwidth forms (wave 14C).
+func fullwidthSpelling(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == ' ':
+			b.WriteRune('\u3000')
+		case '!' <= r && r <= '~':
+			b.WriteRune(r - '!' + '\uff01')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// foldSpellingVariant collapses fullwidth ASCII to ASCII
+// and drops zero-width/format characters, so a marker or
+// value split or widened by a transforming endpoint is
+// contiguous again (wave 14C). Returns s unchanged when
+// neither is present.
+func foldSpellingVariant(s string) string {
+	changed := false
+	for _, r := range s {
+		if ('\uff01' <= r && r <= '\uff5e') || r == '\u3000' || isZeroWidthRune(r) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case isZeroWidthRune(r):
+			// dropped
+		case r == '\u3000':
+			b.WriteByte(' ')
+		case '\uff01' <= r && r <= '\uff5e':
+			b.WriteRune(r - '\uff01' + '!')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isZeroWidthRune(r rune) bool {
+	switch r {
+	case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad':
+		return true
+	}
+	return false
+}
+
+// quotedPrintableDecode decodes =XX sequences and soft
+// line breaks, repeatedly (bounded), leaving invalid
+// sequences untouched (wave 14C).
+func quotedPrintableDecode(s string) string {
+	for round := 0; round < 3; round++ {
+		var b strings.Builder
+		b.Grow(len(s))
+		changed := false
+		for i := 0; i < len(s); i++ {
+			if s[i] == '=' && i+2 < len(s) {
+				if n, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+					b.WriteByte(byte(n))
+					i += 2
+					changed = true
+					continue
+				}
+			}
+			if s[i] == '=' && i+1 < len(s) && (s[i+1] == '\n' ||
+				(s[i+1] == '\r' && i+2 < len(s) && s[i+2] == '\n')) {
+				// Soft break: the value continues on the
+				// next line with nothing inserted.
+				if s[i+1] == '\r' {
+					i++
+				}
+				i++
+				changed = true
+				continue
+			}
+			b.WriteByte(s[i])
+		}
+		s = b.String()
+		if !changed {
+			break
+		}
+	}
+	return s
 }
 
 func valueOccurs(haystack, needle string) bool {
@@ -564,10 +957,18 @@ func isAlnumByte(c byte) bool {
 
 // bodyMarkers returns every canary marker in body, raw or
 // in a decoded spelling (see containsValue), sorted and
-// deduplicated.
+// deduplicated. Whole-value base64/hex spellings are
+// found by decoding candidate tokens (wave 14C): a field
+// served encoded still served the marker.
 func bodyMarkers(body string) []string {
 	seen := map[string]bool{}
 	var out []string
+	for _, m := range encodedTokenMarkers(body) {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
 	for _, variant := range decodedVariants(body) {
 		found := canary.FindMarkers(variant)
 		if lower := strings.ToLower(variant); lower != variant {
@@ -582,6 +983,63 @@ func bodyMarkers(body string) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// encodedTokenMarkers decodes base64/hex candidate tokens
+// in body and returns any canary markers inside them.
+// Bounded: token length and total decoded bytes are
+// capped, so a pathological body is a miss, not a stall.
+func encodedTokenMarkers(body string) []string {
+	const maxTokenLen = 8192
+	const maxDecodedBytes = 1 << 20
+	var out []string
+	decoded := 0
+	for i := 0; i < len(body) && decoded <= maxDecodedBytes; {
+		if !isEncodedTokenByte(body[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(body) && isEncodedTokenByte(body[j]) {
+			j++
+		}
+		token := body[i:j]
+		i = j
+		if len(token) < 16 || len(token) > maxTokenLen {
+			continue
+		}
+		decoded += len(token)
+		for _, raw := range decodeEncodedToken(token) {
+			out = append(out, canary.FindMarkers(string(raw))...)
+			if lower := strings.ToLower(string(raw)); lower != string(raw) {
+				out = append(out, canary.FindMarkers(lower)...)
+			}
+		}
+	}
+	return out
+}
+
+func isEncodedTokenByte(c byte) bool {
+	return isAlnumByte(c) || c == '+' || c == '/' || c == '=' ||
+		c == '-' || c == '_'
+}
+
+func decodeEncodedToken(token string) [][]byte {
+	var out [][]byte
+	if len(token)%2 == 0 {
+		if raw, err := hex.DecodeString(token); err == nil {
+			out = append(out, raw)
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.URLEncoding,
+		base64.RawStdEncoding, base64.RawURLEncoding,
+	} {
+		if raw, err := enc.DecodeString(token); err == nil {
+			out = append(out, raw)
+		}
+	}
 	return out
 }
 
@@ -627,21 +1085,49 @@ func spellingTransforms(s string) []string {
 		out = append(out, strings.ReplaceAll(s, "+", " "))
 	}
 	if strings.Contains(s, `\`) {
-		out = append(out, literalUnescape(s))
+		out = append(out, repeatDecode(s, literalUnescape))
 		if joined, ok := jsonStrings(s); ok {
 			out = append(out, joined)
 		}
 	}
 	if strings.Contains(s, "&") && strings.Contains(s, ";") {
-		out = append(out, html.UnescapeString(s))
+		out = append(out, repeatDecode(s, html.UnescapeString))
+	}
+	if strings.Contains(s, "=") {
+		// Quoted-printable error pages / mail-shaped
+		// bodies (wave 14C).
+		out = append(out, quotedPrintableDecode(s))
+	}
+	if folded := foldSpellingVariant(s); folded != s {
+		out = append(out, folded)
 	}
 	return out
 }
 
+// repeatDecode applies a decoding until it stabilises,
+// bounded: double/triple spellings (\\u0040, &amp;#64;,
+// %25252d via percentDecode's own loop) collapse to the
+// value a decoding reader sees (wave 14C).
+func repeatDecode(s string, decode func(string) string) string {
+	for round := 0; round < 4; round++ {
+		dec := decode(s)
+		if dec == s {
+			return s
+		}
+		s = dec
+	}
+	return s
+}
+
 // percentDecode decodes %XX sequences, leaving invalid
 // sequences untouched (a body with a stray % still gets
-// its valid encodings decoded).
+// its valid encodings decoded). Repeatedly-encoded
+// spellings (%25252d) collapse too, bounded (wave 14C).
 func percentDecode(s string) string {
+	return repeatDecode(s, percentDecodeOnce)
+}
+
+func percentDecodeOnce(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
@@ -657,10 +1143,13 @@ func percentDecode(s string) string {
 	return b.String()
 }
 
-// literalUnescape decodes \uXXXX, \UXXXXXXXX and
-// \xXX escape sequences in plain text, including
-// JS-style surrogate pairs and \x byte runs that spell
-// UTF-8 (caf\xc3\xa9 is café).
+// literalUnescape decodes \uXXXX, \UXXXXXXXX, \u{...},
+// \xXX, octal (\055) and simple (\/, \\, \n, ...)
+// escape sequences in plain text, including JS-style
+// surrogate pairs and \x byte runs that spell UTF-8
+// (caf\xc3\xa9 is café). Wave 14C: a JSONP/plain-text
+// body spelling a slash or hyphen this way is the same
+// value in a control as in the replay body.
 func literalUnescape(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -686,6 +1175,35 @@ func literalUnescape(s string) string {
 							b.WriteRune(rune(c))
 						}
 					}
+					i = j
+					continue
+				}
+			}
+			if s[i+1] == 'u' && i+2 < len(s) && s[i+2] == '{' {
+				if close := strings.IndexByte(s[i+3:], '}'); close > 0 && close <= 6 {
+					if n, err := strconv.ParseUint(s[i+3:i+3+close], 16, 32); err == nil &&
+						n <= 0x10FFFF && !(0xD800 <= n && n <= 0xDFFF) {
+						b.WriteRune(rune(n))
+						i += 3 + close + 1
+						continue
+					}
+				}
+			}
+			if simple, ok := simpleEscapes[s[i+1]]; ok {
+				b.WriteByte(simple)
+				i += 2
+				continue
+			}
+			if '0' <= s[i+1] && s[i+1] <= '7' {
+				// Octal escape: up to 3 digits, value
+				// capped at 0o377 like JS string escapes.
+				j, n := i+1, 0
+				for j < len(s) && j < i+4 && '0' <= s[j] && s[j] <= '7' {
+					n = n*8 + int(s[j]-'0')
+					j++
+				}
+				if n <= 0o377 {
+					b.WriteByte(byte(n))
 					i = j
 					continue
 				}
@@ -720,6 +1238,12 @@ func literalUnescape(s string) string {
 		i++
 	}
 	return b.String()
+}
+
+var simpleEscapes = map[byte]byte{
+	'/': '/', '\\': '\\', '"': '"', '\'': '\'',
+	'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r',
+	't': '\t', 'v': '\v',
 }
 
 // jsonStrings returns every JSON string value and object
@@ -892,19 +1416,22 @@ func ClassifyCache(plain, fresh Decision) Decision {
 		return plain
 	}
 	// The fresh run excludes the cache only by confirming
-	// the SAME finding: a fresh confirmation bound to a
-	// different marker, identity, class or rule leaves the
-	// plain marker's cache explanation standing. (Empty
-	// fields bind nothing and do not conflict; ConfirmTwice
-	// is the strict reportability gate.)
-	conflicts := func(a, b string) bool { return a != "" && b != "" && a != b }
+	// the SAME finding, bound the same way ConfirmTwice
+	// binds: distinct identities matching the plain run,
+	// same class/rule/field/field-path, a rule/class pair
+	// that can confirm, and the same non-empty marker hash
+	// (or bound field). An unbound or self-access
+	// "confirmation" excludes nothing.
 	sameFinding := fresh.Verdict == Confirmed &&
-		!conflicts(plain.OwnerLabel, fresh.OwnerLabel) &&
-		!conflicts(plain.AccessedAs, fresh.AccessedAs) &&
-		!conflicts(string(plain.Class), string(fresh.Class)) &&
-		!conflicts(plain.Rule, fresh.Rule) &&
-		!conflicts(plain.MarkerHash, fresh.MarkerHash) &&
-		!conflicts(plain.Field, fresh.Field)
+		distinctIdentities(fresh.OwnerLabel, fresh.AccessedAs) &&
+		strings.TrimSpace(plain.OwnerLabel) == strings.TrimSpace(fresh.OwnerLabel) &&
+		strings.TrimSpace(plain.AccessedAs) == strings.TrimSpace(fresh.AccessedAs) &&
+		plain.Class != "" && plain.Class == fresh.Class &&
+		plain.Rule != "" && plain.Rule == fresh.Rule &&
+		plain.Field == fresh.Field &&
+		plain.FieldPath == fresh.FieldPath &&
+		validConfirmedRuleClass(plain) && validConfirmedRuleClass(fresh) &&
+		markerBound(plain, fresh)
 	if !sameFinding {
 		out := plain
 		out.Verdict, out.Rule, out.Class = Inconclusive, RuleCacheLeak, ClassCacheLeak

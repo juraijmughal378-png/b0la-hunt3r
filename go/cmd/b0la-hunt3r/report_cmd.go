@@ -30,22 +30,22 @@ func cmdPlanLint(argv []string, stdout, stderr io.Writer) int {
 	for _, path := range argv {
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: cannot read plan: %s\n", errNoEcho(err, path))
 			return 2
 		}
 		plan, err := planlint.Parse(raw)
 		if err != nil {
-			fmt.Fprintf(stdout, "%s: INVALID — %v\n", path, err)
+			fmt.Fprintf(stdout, "plan: INVALID — %s\n", errNoEcho(err, path))
 			exit = 2
 			continue
 		}
 		problems := planlint.Lint(plan)
 		if len(problems) == 0 {
-			fmt.Fprintf(stdout, "%s: OK (%d checks, no problems)\n", path, len(plan.Checks))
+			fmt.Fprintf(stdout, "plan: OK (%d checks, no problems)\n", len(plan.Checks))
 			continue
 		}
 		for _, p := range problems {
-			fmt.Fprintf(stdout, "%s: %s [%s] %s\n", path, p.Severity, p.Check, p.Message)
+			fmt.Fprintf(stdout, "plan: %s [%s] %s\n", p.Severity, p.Check, p.Message)
 		}
 		if planlint.HasErrors(problems) {
 			exit = 2
@@ -67,7 +67,7 @@ func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 	}
 	raw, err := os.ReadFile(fs.values["--in"])
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: cannot read matrix input: %s\n", errNoEcho(err, fs.values["--in"]))
 		return 2
 	}
 	rows, err := matrixreport.ParseRows(raw)
@@ -86,11 +86,11 @@ func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if out := fs.values["--out"]; out != "" {
-		if err := os.WriteFile(out, []byte(md), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		if err := writeFileAtomicPerm(out, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write report: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "matrix report written to %s (%d checks)\n", out, len(rows))
+		fmt.Fprintf(stdout, "matrix report written (%d checks)\n", len(rows))
 		return 0
 	}
 	fmt.Fprint(stdout, md)
@@ -148,12 +148,12 @@ func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
 	}
 	raw = append(raw, '\n')
 	if out != "" {
-		if err := os.WriteFile(out, raw, 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		if err := writeFileAtomicPerm(out, raw, 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write draft plan: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "draft plan written to %s (%d checks) — review, plant a canary, then plan-lint it\n",
-			out, len(checks))
+		fmt.Fprintf(stdout, "draft plan written (%d checks) — review, plant a canary, then plan-lint it\n",
+			len(checks))
 		return 0
 	}
 	fmt.Fprint(stdout, string(raw))
@@ -192,7 +192,7 @@ func cmdLabRecipes(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if shown == 0 {
-		fmt.Fprintf(stderr, "ERROR: no recipe for lab %q\n", fs.values["--lab"])
+		fmt.Fprintln(stderr, "ERROR: no recipe for the requested lab")
 		return 2
 	}
 	return 0
@@ -226,7 +226,7 @@ func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 	}
 	entries, err := evidenceindex.Scan(dir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		fmt.Fprintf(stderr, "ERROR: cannot scan packs directory: %s\n", errNoEcho(err, dir))
 		return 2
 	}
 	md := evidenceindex.Markdown(entries)
@@ -237,11 +237,11 @@ func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if out != "" {
-		if err := os.WriteFile(out, []byte(md), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		if err := writeFileAtomicPerm(out, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write evidence index: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "evidence index written to %s (%d packs, %d invalid)\n", out, len(entries), invalid)
+		fmt.Fprintf(stdout, "evidence index written (%d packs, %d invalid)\n", len(entries), invalid)
 	} else {
 		fmt.Fprint(stdout, md)
 	}
@@ -332,12 +332,12 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 	}
 	raw = append(raw, '\n')
 	if out != "" {
-		if err := os.WriteFile(out, raw, 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		if err := writeFileAtomicPerm(out, raw, 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write mutation plan: %s\n", errNoEcho(err, out))
 			return 1
 		}
-		fmt.Fprintf(stdout, "mutation plan written to %s (%d mutations) — replay each as the other identity, oracle decides\n",
-			out, len(mutations))
+		fmt.Fprintf(stdout, "mutation plan written (%d mutations) — replay each as the other identity, oracle decides\n",
+			len(mutations))
 		return 0
 	}
 	fmt.Fprint(stdout, string(raw))
@@ -382,12 +382,12 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 	for _, path := range packPaths {
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: cannot read evidence pack: %s\n", errNoEcho(err, path))
 			return 2
 		}
 		pack, err := proofcontract.Parse(raw)
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %s: %v\n", path, err)
+			fmt.Fprintf(stderr, "ERROR: invalid evidence pack: %s\n", errNoEcho(err, path))
 			return 2
 		}
 		in.Packs = append(in.Packs, pack)
@@ -395,7 +395,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 	if values["--matrix"] != "" {
 		raw, err := os.ReadFile(values["--matrix"])
 		if err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			fmt.Fprintf(stderr, "ERROR: cannot read matrix input: %s\n", errNoEcho(err, values["--matrix"]))
 			return 2
 		}
 		rows, err := matrixreport.ParseRows(raw)
@@ -421,12 +421,12 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if path := values["--out"]; path != "" {
-		if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		if err := writeFileAtomicPerm(path, []byte(out), 0o644); err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot write client report: %s\n", errNoEcho(err, path))
 			return 1
 		}
-		fmt.Fprintf(stdout, "client report written to %s (%d confirmed finding(s), %d matrix check(s))\n",
-			path, len(report.Findings), len(report.Matrix))
+		fmt.Fprintf(stdout, "client report written (%d confirmed finding(s), %d matrix check(s))\n",
+			len(report.Findings), len(report.Matrix))
 		return 0
 	}
 	fmt.Fprint(stdout, out)

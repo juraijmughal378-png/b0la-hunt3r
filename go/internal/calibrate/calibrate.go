@@ -318,11 +318,14 @@ func validNote(s string) bool {
 		// No control characters at all, tab/newline
 		// included: the note is printed raw as one
 		// report line (Entry.Detail), so an embedded
-		// newline forges extra report lines. U+FFFD
-		// is the lone-surrogate collapse, as in
-		// validIdentity.
+		// newline forges extra report lines. The
+		// Unicode line/paragraph separators U+2028/
+		// U+2029 forge lines the same way but are
+		// neither controls nor format characters, so
+		// they are named explicitly. U+FFFD is the
+		// lone-surrogate collapse, as in validIdentity.
 		if r == utf8.RuneError || unicode.Is(unicode.Cf, r) ||
-			unicode.IsControl(r) {
+			unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return false
 		}
 	}
@@ -539,7 +542,17 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 				matched := false
 				verdicts := make([]string, 0, len(observedSet))
 				for _, o := range observedSet {
-					verdicts = append(verdicts, o.Verdict)
+					// The set is deduplicated on
+					// verdict+loudness, so one verdict
+					// can appear twice (loud and quiet);
+					// the mismatch lists verdicts, not
+					// signal variants — "noise,noise"
+					// reads as two different verdicts.
+					// Observed order is verdict-sorted,
+					// so duplicates are adjacent.
+					if len(verdicts) == 0 || verdicts[len(verdicts)-1] != o.Verdict {
+						verdicts = append(verdicts, o.Verdict)
+					}
 					if o.Verdict == c.ExpectedVerdict {
 						matched = true
 					}
@@ -574,9 +587,16 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		if _, labelled := truthByKey[k]; !labelled {
 			for _, s := range set {
 				metricsFor(s.Module)
+				// Loudness is part of signal identity
+				// (the set dedupes on verdict+loudness),
+				// so name it: without it, a loud and a
+				// quiet variant of one verdict produced
+				// two byte-identical entries and the
+				// unlabelled count could not be
+				// reconciled with the lines shown.
 				report.Unlabelled = append(report.Unlabelled, Entry{
 					Module: s.Module, Subject: s.Subject, Verdict: s.Verdict,
-					Detail: "no ground-truth case; excluded from confusion matrix",
+					Detail: fmt.Sprintf("no ground-truth case; excluded from confusion matrix (loud=%v)", *s.Loud),
 				})
 			}
 		}

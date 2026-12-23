@@ -12,12 +12,26 @@ on a write is never proof.
 - Authorised lab/allowlisted targets only (localhost by
   default; `--allow host,host` adds hosts you are
   authorised to test).
-- Every state-changing command needs the explicit
-  `--allow-writes` opt-in. Without it, nothing is sent.
-- Write targets are **canary objects only**: the tool
-  refuses unless the owner's pre-state read actually
-  contains the registered canary marker. Real user data
-  is never a write target.
+- State-changing methods need the explicit
+  `--allow-writes` opt-in: mandatory for `plant-canary`,
+  `verify-write` and `authz-matrix`, and refused by the
+  engine/`verify-action` without it. The gate is the
+  method name (GET/HEAD/OPTIONS pass), so a mutating GET
+  is not made safe by the flag's absence; read legs
+  still send without it.
+- `verify-write` and matrix write targets are **canary
+  objects only**: the tool refuses unless the owner's
+  pre-state read actually contains the registered canary
+  marker (markerless delete instead binds composite
+  object/control tokens on an owned object), and the
+  write/restore URLs must address that same object.
+  That binding does **not** cover `replay
+  --allow-writes` (recorded writes replay against
+  whatever they recorded), `verify-action` (operator-
+  chosen privileged target) or the `plant-canary` create
+  endpoint — treat those as unbound and confirm
+  repetition/side effects are harmless first. Full
+  model: [`security.md`](security.md).
 - A finding is reportable only after a **second clean
   run**. For a delete with no restore, that means
   re-planting a fresh canary and re-running; the first
@@ -43,7 +57,14 @@ b0la-hunt3r plant-canary \
 `{{id}}` in the read URL is filled from the create
 response's JSON `id`. The marker file (mode 0600) is
 written only after the owner read-back proves the
-marker is stored. Only the marker's SHA-256 is printed.
+marker is stored. Only the marker's SHA-256 is printed
+(the marker/export paths are not echoed). Optional
+`--out-export <export.json>` also writes the owner
+read-back as a recorder export for `replay --owner
+<owner> --as <label>`; `--create-method` defaults to
+POST (PUT is the other accepted value), `--allow
+<host,host>` extends scope, and an existing marker
+file refuses unless `--force`.
 
 ## 2. Verify one write/delete
 
@@ -351,6 +372,21 @@ answered 3xx or with GraphQL `errors[]` /
 `{"success":false}` is a refusal shape, so a changed
 state after it is unattributed, never a finding.
 
+Adversarial review 2026-12-23 closed a false-CONFIRMED
+shape: pre-state stability compared only the canonical
+hash (volatile fields stripped), so a background
+soft-delete landing between the two owner reads hashed
+identical and a delete the other identity never made
+confirmed. Stability, settle-flap and cleanup pairs now
+require full-snapshot equality; pre-state echo shapes
+(soft-error/object-null/GraphQL-errors envelopes, 206
+partial reads, marker proving a different object ID)
+refuse before any write is sent; restore and
+markerless cleanup require two agreeing final reads;
+markerless delete binds scheme+host and refuses
+multi-ID tokens. Conservative cost: an API rotating
+etag/version on every read now judges INCONCLUSIVE.
+
 Cleanup note: hash-identical cleanup proves the
 owner-visible content is restored. An ACL-only change
 (sharing list altered, content identical) is not
@@ -376,13 +412,19 @@ own endpoint when the target has one.
   after the last id is classified — read-like
   (export/download/preview/print) drafts a read check
   on the action URL; state-like (share/archive/publish/
-  duplicate/clone/star/pin) drafts a POST write check
-  with read/restore on the object URL; anything else
-  (delete/remove/comments/…) drafts only the object
-  set, never a write against the trailing URL.
-  plan-lint errors on read checks targeting destructive
-  action segments and warns on POST destructive actions
-  without restore.
+  duplicate/clone/star/pin/approve/reject) drafts a POST
+  write check with read/restore on the object URL;
+  anything else (delete/remove/comments/…) drafts only
+  the object set, never a write against the trailing
+  URL. Format extensions and matrix parameters
+  (`export.json`, `export;format=pdf`) classify as the
+  bare action and draft as recorded, sanitised query
+  included. plan-lint errors on any read leg (read
+  check, write snapshot `read_url`, function
+  `verify_url`) targeting a destructive action —
+  however spelled (`delete.json`, `deleteNote`,
+  `?action=delete`, `?_method=DELETE`) — and warns on
+  POST/PUT/PATCH destructive actions without restore.
 - **Nested parent/child swaps**: `draft-plan --peer
   <label>` adds parent-swap and child-swap read checks
   for nested templates seen for both identities.

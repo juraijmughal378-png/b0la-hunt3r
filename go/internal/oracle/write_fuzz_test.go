@@ -16,6 +16,11 @@ func FuzzCanonicalHash(f *testing.F) {
 	f.Add(`{"a":[1,2,{"version":3}],"etag":"x"}`)
 	f.Add(`not json at all`)
 	f.Add(``)
+	// Wave8C: expanding Unicode lowercase (U+023A)
+	// before a bogus marker prefix panicked
+	// maskCaseVariantMarkers via shifted offsets.
+	f.Add("ȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺȺ" +
+		"B0LA-CANARY-GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG")
 	f.Fuzz(func(t *testing.T, body string) {
 		h1 := CanonicalHash(body)
 		h2 := CanonicalHash(body)
