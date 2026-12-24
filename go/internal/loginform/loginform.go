@@ -899,7 +899,7 @@ func scrubSegment(seg string) string {
 }
 
 func isCredentialName(name string) bool {
-	name = strings.NewReplacer("-", "", "_", "").Replace(name)
+	name = perfReplacer1.Replace(name)
 	switch name {
 	case "password", "passwd", "pwd", "passphrase", "passcode",
 		"token", "accesstoken", "refreshtoken", "idtoken",
@@ -1038,3 +1038,9 @@ func parsePageURL(raw string) (*url.URL, error) {
 	}
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "")

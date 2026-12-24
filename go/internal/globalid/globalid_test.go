@@ -34,11 +34,7 @@ func TestDecodeAlphabetsAndPaddingPreserved(t *testing.T) {
 	// Local ID chosen so std and url alphabets differ.
 	plain := "Note:~"
 	std := base64.StdEncoding.EncodeToString([]byte(plain))
-	url := base64.URLEncoding.EncodeToString([]byte(plain))
-	// ~ is valid local; > is not, so use a decodable pair instead.
-	plain = "Note:~"
-	std = base64.StdEncoding.EncodeToString([]byte(plain))
-	url = base64.RawURLEncoding.EncodeToString([]byte(plain))
+	url := base64.RawURLEncoding.EncodeToString([]byte(plain))
 	gs, ok1 := Decode(std)
 	gu, ok2 := Decode(url)
 	if !ok1 || !ok2 || gs.Alphabet != AlphabetStd || gu.Alphabet != AlphabetURL || gu.Padded {

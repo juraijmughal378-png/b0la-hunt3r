@@ -621,17 +621,6 @@ func parseQSL(s string) [][2]string {
 	return pairs
 }
 
-// encodePairs renders pairs the way Python's urlencode does:
-// order preserved, names/values percent-encoded with "+" for
-// spaces.
-func encodePairs(pairs [][2]string) string {
-	parts := make([]string, 0, len(pairs))
-	for _, pair := range pairs {
-		parts = append(parts, url.QueryEscape(pair[0])+"="+url.QueryEscape(pair[1]))
-	}
-	return strings.Join(parts, "&")
-}
-
 func pairsEqual(a, b [][2]string) bool {
 	if len(a) != len(b) {
 		return false

@@ -383,7 +383,7 @@ func insecureTransport(raw string) bool {
 	// fold here — a Cyrillic lookalike of localhost is an
 	// external host, not loopback (2026-12-19).
 	host = foldFullwidthFormat(host)
-	host = strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(host)
+	host = perfReplacer1.Replace(host)
 	host = strings.TrimRight(strings.ToLower(host), ".")
 	if host == "" {
 		return false
@@ -430,7 +430,7 @@ func unparseableHTTPInsecure(raw string) bool {
 		host = decoded
 	}
 	host = foldFullwidthFormat(host)
-	host = strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(host)
+	host = perfReplacer1.Replace(host)
 	host = strings.TrimRight(strings.ToLower(host), ".")
 	if host == "" || host == "localhost" ||
 		strings.HasSuffix(host, ".localhost") {
@@ -565,7 +565,7 @@ func templateOf(raw string) string {
 			if redact {
 				parts = append(parts, "{redacted}")
 			} else {
-				seg = strings.NewReplacer("%2f", "%2F", "%5c", "%5C").Replace(seg)
+				seg = perfReplacer2.Replace(seg)
 				parts = append(parts, scrubSegment(seg))
 			}
 			continue
@@ -689,7 +689,7 @@ func scrubTemplate(template string) string {
 }
 
 func isCredentialName(name string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", ".", "").
+	norm := perfReplacer3.
 		Replace(strings.ToLower(foldLookalikes(name)))
 	switch norm {
 	case "password", "passwd", "pwd", "token", "secret",
@@ -991,3 +991,11 @@ func containsSecretShape(s string) bool {
 	}
 	return false
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("。", ".", "．", ".", "｡", ".")
+var perfReplacer2 = strings.NewReplacer("%2f", "%2F", "%5c", "%5C")
+var perfReplacer3 = strings.NewReplacer("_", "", "-", "", ".", "")

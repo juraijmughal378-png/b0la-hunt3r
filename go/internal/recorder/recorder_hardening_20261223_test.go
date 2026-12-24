@@ -263,3 +263,48 @@ func TestHardening20261223RedirectDefaultPortAndDotStripAuth(t *testing.T) {
 		}
 	}
 }
+
+// Review-wave regression (2026-12-23): credential-param
+// redaction belongs at recording/export, not at exchange
+// load. Load is the analysis input — redacting there made
+// apikeyleak's key_in_url_served verdict unreachable via
+// the CLI (TestAPIKeyLeakCommand). Fragment/userinfo stay
+// scrubbed on load, and a re-export redacts the value, so
+// it never reaches a new file. Fake value built at runtime.
+func TestHardening20261223LoadPreservesCredentialParamForAnalysis(t *testing.T) {
+	value := strings.Repeat("Q7", 18)
+	dir := t.TempDir()
+	foreign := filepath.Join(dir, "foreign.json")
+	raw := `[{"identity_label":"alice","method":"GET",` +
+		`"url":"https://user:PASSSECRET@127.0.0.1/data?api_key=` + value +
+		`&view=full#FRAGSECRET","status":200,` +
+		`"request_body":"","response_body":""}]`
+	if err := os.WriteFile(foreign, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadExchanges(foreign)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadExchanges = %v, %v", loaded, err)
+	}
+	if !strings.Contains(loaded[0].URL, "api_key="+value) {
+		t.Errorf("loaded URL lost credential-param evidence: %q", loaded[0].URL)
+	}
+	if strings.Contains(loaded[0].URL, "PASSSECRET") ||
+		strings.Contains(loaded[0].URL, "FRAGSECRET") {
+		t.Errorf("loaded URL kept userinfo/fragment: %q", loaded[0].URL)
+	}
+	out := filepath.Join(dir, "re-export.json")
+	if err := DumpExchanges(loaded, out); err != nil {
+		t.Fatal(err)
+	}
+	dumped, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(dumped), value) {
+		t.Errorf("re-export leaked credential-param value:\n%s", dumped)
+	}
+	if !strings.Contains(string(dumped), "view=full") {
+		t.Errorf("re-export lost ordinary parameter evidence:\n%s", dumped)
+	}
+}

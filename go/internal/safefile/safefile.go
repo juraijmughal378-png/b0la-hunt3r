@@ -25,30 +25,63 @@ import (
 )
 
 // OpenRead opens path read-only, refusing to follow a
-// final-component symlink and never blocking on a FIFO
-// or device. The caller must still Stat the result and
-// refuse non-regular files: OpenRead only guarantees
-// the open itself neither follows nor hangs.
+// final-component symlink, refusing a hardlinked
+// regular file (the alias O_NOFOLLOW cannot see: its
+// bytes belong to an inode another directory names),
+// and never blocking on a FIFO or device. The caller
+// must still Stat the result and refuse non-regular
+// files: OpenRead only guarantees the open itself
+// neither follows nor hangs.
 func OpenRead(path string) (*os.File, error) {
-	return openRead(path)
+	f, err := openRead(path)
+	if err != nil {
+		return nil, err
+	}
+	if info, serr := f.Stat(); serr == nil &&
+		info.Mode().IsRegular() {
+		if nlink, known := hardlinkCount(info); known && nlink > 1 {
+			f.Close()
+			return nil, ErrHardlinked
+		}
+	}
+	return f, nil
 }
 
 // OpenWrite opens path for writing, creating or
 // truncating it, refusing to follow a final-component
-// symlink. Used for manifest.json so a link planted (or
-// swapped in) at the manifest path cannot redirect the
-// seal outside the pack directory. A FIFO or device at
-// path is refused after the non-blocking open (lane H
-// 2026-12-23), so the seal cannot be written into a
-// pipe whose reader is waiting.
+// symlink, so a link planted (or swapped in) at the
+// path cannot redirect the write outside the chosen
+// directory. A FIFO or device at path is refused after
+// the non-blocking open (lane H 2026-12-23), so the
+// write cannot land in a pipe whose reader is waiting.
+// Truncation waits for the regular-file and hardlink
+// checks (lane D 2026-12-23): O_TRUNC at open destroyed
+// a hardlinked outside file before any check could
+// refuse the shared inode.
 func OpenWrite(path string, perm os.FileMode) (*os.File, error) {
-	f, err := openWrite(path, perm)
+	f, err := openWrite(path, perm.Perm())
 	if err != nil {
 		return nil, err
 	}
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	if err := prepareTruncate(f); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("safefile: entry is not a regular file")
+		return nil, err
 	}
 	return f, nil
+}
+
+// prepareTruncate refuses a non-regular or hardlinked
+// open file, then truncates it to empty. The file must
+// have been opened without O_TRUNC so a refusal leaves
+// the existing bytes — possibly another directory's
+// file, via a planted hardlink — untouched.
+func prepareTruncate(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("safefile: entry is not a regular file")
+	}
+	if nlink, known := hardlinkCount(info); known && nlink > 1 {
+		return ErrHardlinked
+	}
+	return f.Truncate(0)
 }

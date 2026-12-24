@@ -315,7 +315,7 @@ func normalizeCodeName(name string) (string, bool) {
 	if i := strings.Index(name, "["); i >= 0 {
 		name = name[:i] // otp[] / otp[code] bracket spellings
 	}
-	compact := strings.NewReplacer("-", "", "_", "", " ", "").
+	compact := perfReplacer1.
 		Replace(strings.ToLower(strings.TrimSpace(name)))
 	switch compact {
 	case "otp", "code", "totp", "pin":
@@ -759,3 +759,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "", " ", "")

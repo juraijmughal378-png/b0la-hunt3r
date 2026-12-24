@@ -363,11 +363,11 @@ func formKind(pagePath, action, innerHTML string) string {
 	text := tagRe.ReplaceAllString(innerHTML, " ")
 	text = strings.ReplaceAll(html.UnescapeString(text), "\u00a0", " ")
 	haystack := strings.ToLower(pagePath + " " + actionPath + " " + text)
-	normalized := strings.NewReplacer("-", " ", "_", " ", "/", " ").Replace(haystack)
+	normalized := perfReplacer1.Replace(haystack)
 	// Bare "reset" counts only in the path/action — a
 	// "Reset" link inside a login form must not turn it
 	// into a reset form.
-	pathOnly := strings.NewReplacer("-", " ", "_", " ", "/", " ").
+	pathOnly := perfReplacer1.
 		Replace(strings.ToLower(pagePath + " " + actionPath))
 	if strings.Contains(" "+pathOnly+" ", " reset ") {
 		return "reset-password"
@@ -574,3 +574,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", " ", "_", " ", "/", " ")

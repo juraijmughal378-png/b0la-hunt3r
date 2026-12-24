@@ -18,7 +18,7 @@ func openRead(path string) (*os.File, error) {
 
 func openWrite(path string, perm os.FileMode) (*os.File, error) {
 	fd, err := syscall.Open(path,
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC|
+		os.O_WRONLY|os.O_CREATE|
 			syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC,
 		uint32(perm.Perm()))
 	if err != nil {

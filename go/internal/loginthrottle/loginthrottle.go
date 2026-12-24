@@ -258,7 +258,7 @@ func scrubSegment(seg string) string {
 // credential/session value, separator spellings folded
 // (asp.net_sessionid, connect.sid, auth_token).
 func isCredentialName(name string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "").
+	norm := perfReplacer1.
 		Replace(strings.ToLower(name))
 	switch norm {
 	case "password", "passwd", "pwd", "secret", "token",
@@ -871,3 +871,9 @@ func sortedStatuses(set map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "")

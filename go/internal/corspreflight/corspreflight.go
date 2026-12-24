@@ -310,8 +310,7 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 	if ex.ResponseBody == "" {
 		return false
 	}
-	body := strings.NewReplacer(`\/`, "/", "&amp;", "&",
-		"&colon;", ":", "&sol;", "/", "&period;", ".").Replace(ex.ResponseBody)
+	body := perfReplacer1.Replace(ex.ResponseBody)
 	body = decodeUnicodeEscapes(body)
 	body = decodeHexEscapes(body)
 	body = decodeNumericEntities(body)
@@ -407,8 +406,7 @@ func xmlOriginValues(body string) []string {
 	var values []string
 	unescape := func(s string) string {
 		s = decodeNumericEntities(s)
-		return strings.NewReplacer("&lt;", "<", "&gt;", ">",
-			"&quot;", `"`, "&apos;", "'", "&amp;", "&").Replace(s)
+		return perfReplacer2.Replace(s)
 	}
 	for _, m := range xmlOriginElementRe.FindAllStringSubmatch(body, -1) {
 		values = append(values, unescape(strings.TrimSpace(m[1])))
@@ -950,7 +948,7 @@ func displayLabel(label string) string {
 	}
 	// Commas/semicolons would let one label forge a
 	// multi-identity list in Detail (wave35).
-	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
+	label = perfReplacer3.Replace(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
@@ -1448,3 +1446,13 @@ func skipJSONValue(dec *json.Decoder) bool {
 	}
 	return true
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer(`\/`, "/", "&amp;", "&",
+	"&colon;", ":", "&sol;", "/", "&period;", ".")
+var perfReplacer2 = strings.NewReplacer("&lt;", "<", "&gt;", ">",
+	"&quot;", `"`, "&apos;", "'", "&amp;", "&")
+var perfReplacer3 = strings.NewReplacer(",", " ", ";", " ")

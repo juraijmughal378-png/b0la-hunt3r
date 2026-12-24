@@ -756,7 +756,7 @@ func recordToExchange(item map[string]any) (models.Exchange, bool) {
 	if !ok || url == "" || hasURLControl(url) {
 		return models.Exchange{}, false
 	}
-	url = scrubRecordedURL(url)
+	url = scrubLoadedURL(url)
 	status, ok := numberToInt(item["status"])
 	if !ok || status < 100 || status > 599 {
 		return models.Exchange{}, false
@@ -1137,13 +1137,34 @@ func sortedKeys(m map[string]string) []string {
 // reset/presigned token in a recorded URL is a live
 // credential in every export. Everything else is preserved
 // byte-for-byte; ordinary query parameters are request
-// evidence. Applied at every boundary: live recording,
-// HAR import, exchange load, dump.
+// evidence. Applied where a recording is created: live
+// recording, HAR import and dump/export.
 func scrubRecordedURL(raw string) string {
 	if i := strings.IndexByte(raw, '#'); i >= 0 {
 		raw = raw[:i]
 	}
 	return scrubCredentialURLParams(scrubUserinfo(raw))
+}
+
+// scrubLoadedURL is the exchange-load boundary. Fragment
+// and userinfo are still scrubbed (2026-12-19), but
+// credential-named parameter values are preserved: the
+// export file already holds them, load is the analysis
+// input (apikeyleak's key_in_url_served verdict and
+// ownership-by-hash are unreachable if the loader redacts
+// the value first — the 2026-12-23 lane-L extension of
+// scrubRecordedURL to credential params blinded exactly
+// that inventory), and bodies are likewise preserved on
+// load for the same reason. Nothing new is persisted by
+// loading; a re-export passes through toRecord and
+// scrubRecordedURL, so the value never reaches a new file,
+// and analysis output renders endpoint templates with the
+// query stripped.
+func scrubLoadedURL(raw string) string {
+	if i := strings.IndexByte(raw, '#'); i >= 0 {
+		raw = raw[:i]
+	}
+	return scrubUserinfo(raw)
 }
 
 // scrubCredentialURLParams redacts values of credential-

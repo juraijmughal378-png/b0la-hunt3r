@@ -9,6 +9,18 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
+)
+
+// Sentinel refusals callers may classify with errors.Is
+// without echoing the supplied path (lane D 2026-12-23):
+// the raw OS errors carry the operator-supplied pack
+// path verbatim, which must not ride into CLI output.
+var (
+	ErrSymlinkDir     = errors.New("safefile: directory is a symlink; refusing to follow it")
+	ErrNotDirectory   = errors.New("safefile: path exists and is not a directory; refusing")
+	ErrTooManyEntries = errors.New("safefile: directory holds too many entries")
+	ErrHardlinked     = errors.New("safefile: entry is hardlinked; refusing to use a shared inode")
 )
 
 // Dir is a directory anchored by an open file
@@ -30,26 +42,51 @@ import (
 // time.
 //
 // Dir closes that by resolving the directory exactly
-// once: the final component is opened O_NOFOLLOW
-// relative to its parent (created with mkdirat first
-// when asked), and every artefact is then created,
-// renamed, read and sealed relative to that descriptor
-// (openat/renameat). Renaming or replacing the path
-// afterwards cannot redirect a write: the descriptor
-// names the inode, not the path. Ancestor components
-// above the final one are still resolved by path —
-// they are the operator's chosen location (a symlinked
-// ~/out or /tmp is theirs to point at), and anchoring
-// starts at the pack directory itself, the component a
-// planted link can occupy in a shared output tree.
+// once: the path is walked component by component
+// relative to anchored descriptors (never lexically
+// Cleaned — Clean collapses "link/.." to the working
+// directory or a lexical sibling, a different tree from
+// the one the kernel path names), the final effective
+// component is opened O_NOFOLLOW (created with mkdirat
+// first when asked; a trailing "/." does not launder a
+// final symlink into an ancestor), and every artefact
+// is then created, renamed, read and sealed relative to
+// that descriptor (openat/renameat). Renaming or
+// replacing the path afterwards cannot redirect a
+// write: the descriptor names the inode, not the path.
+// Ancestor components above the final one may still be
+// symlinks — they are the operator's chosen location
+// (a symlinked ~/out or /tmp is theirs to point at),
+// resolved once during the walk — and anchoring starts
+// at the pack directory itself, the component a planted
+// link can occupy in a shared output tree.
 //
 // On platforms without openat the helpers fall back to
 // path-based operations with the same symlink refusals
 // checked before each write; the swap race is then
 // narrowed, not closed, as with OpenRead/OpenWrite.
 type Dir struct {
-	f    *os.File
-	path string // fallback + diagnostics only; never re-resolved on unix
+	// mu serialises every operation against Close
+	// (lane D 2026-12-23): openEntry/renameEntry use
+	// the raw descriptor number, so an operation racing
+	// or following Close could act on an unrelated file
+	// that reused the freed descriptor. closed makes
+	// use-after-Close a plain error instead.
+	mu     sync.Mutex
+	closed bool
+	f      *os.File
+	path   string // fallback + diagnostics only; never re-resolved on unix
+}
+
+// lockOpen locks d and refuses a closed Dir. The caller
+// must hold the lock for the whole operation and unlock.
+func (d *Dir) lockOpen() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return fmt.Errorf("safefile: directory is closed: %w", os.ErrClosed)
+	}
+	return nil
 }
 
 // OpenDir opens an existing directory, refusing a
@@ -85,18 +122,77 @@ func CreateDir(path string, perm os.FileMode) (*Dir, error) {
 	return &Dir{f: f, path: path}, nil
 }
 
-// Close releases the anchored descriptor.
-func (d *Dir) Close() error { return d.f.Close() }
+// Close releases the anchored descriptor. A second
+// Close, and any operation after Close, is an error
+// rather than an action on a reused descriptor number.
+func (d *Dir) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return os.ErrClosed
+	}
+	d.closed = true
+	return d.f.Close()
+}
 
 // Names lists the directory's entries through the
 // anchored descriptor, so the listing is of the inode
 // that will receive the writes, not of whatever the
-// path resolves to later.
+// path resolves to later. Prefer NamesLimit on any
+// directory an attacker can populate: Names reads the
+// whole listing into memory however large it is.
 func (d *Dir) Names() ([]string, error) {
+	if err := d.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer d.mu.Unlock()
 	if _, err := d.f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
 	return d.f.Readdirnames(-1)
+}
+
+// NamesLimit is Names bounded at limit entries (lane D
+// 2026-12-23): a hostile pack directory holding
+// millions of entries was listed in full before any
+// caller's file-count cap ran, so the cap bounded the
+// reads but not the listing that preceded them. It
+// reads in batches and stops as soon as the limit is
+// exceeded, returning the first limit names and an
+// error matching ErrTooManyEntries.
+func (d *Dir) NamesLimit(limit int) ([]string, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("safefile: negative entry limit")
+	}
+	if err := d.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer d.mu.Unlock()
+	if _, err := d.f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for len(names) <= limit {
+		want := limit + 1 - len(names)
+		if want > 128 {
+			want = 128
+		}
+		batch, err := d.f.Readdirnames(want)
+		names = append(names, batch...)
+		if len(names) > limit {
+			return names[:limit], ErrTooManyEntries
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return names, nil
+			}
+			return nil, err
+		}
+		if len(batch) == 0 {
+			return names, nil
+		}
+	}
+	return names, nil
 }
 
 // validEntryName accepts only a single plain component:
@@ -126,6 +222,10 @@ func (d *Dir) StatEntry(name string) (os.FileInfo, error) {
 	if err := validEntryName(name); err != nil {
 		return nil, err
 	}
+	if err := d.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer d.mu.Unlock()
 	f, err := d.openEntry(name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
@@ -135,10 +235,18 @@ func (d *Dir) StatEntry(name string) (os.FileInfo, error) {
 }
 
 // ReadRegular reads one entry capped at capBytes,
-// refusing symlinks and non-regular files. The open is
-// relative to the anchored directory and O_NOFOLLOW,
-// so an entry swapped for a link between a Names
-// listing and this read is refused, not followed.
+// refusing symlinks, hardlinks and non-regular files.
+// The open is relative to the anchored directory and
+// O_NOFOLLOW, so an entry swapped for a link between a
+// Names listing and this read is refused, not followed.
+// A hardlinked entry is the alias O_NOFOLLOW cannot
+// see (2026-12-23): its bytes belong to an inode some
+// other directory also names, so sealing or verifying
+// them would bind the pack to a file outside it that
+// can change — or be changed through the pack — without
+// either side naming the other. Pack files must be
+// single-link; a hardlink copy of a pack (cp -al) must
+// be re-copied, not verified as an independent pack.
 func (d *Dir) ReadRegular(name string, capBytes int64) ([]byte, error) {
 	if capBytes < 0 {
 		return nil, fmt.Errorf("safefile: negative read cap")
@@ -146,6 +254,10 @@ func (d *Dir) ReadRegular(name string, capBytes int64) ([]byte, error) {
 	if err := validEntryName(name); err != nil {
 		return nil, err
 	}
+	if err := d.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer d.mu.Unlock()
 	f, err := d.openEntry(name, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
@@ -157,6 +269,9 @@ func (d *Dir) ReadRegular(name string, capBytes int64) ([]byte, error) {
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("safefile: entry is not a regular file")
+	}
+	if nlink, known := hardlinkCount(info); known && nlink > 1 {
+		return nil, ErrHardlinked
 	}
 	// capBytes+1 overflows at MaxInt64, which made
 	// LimitReader yield nothing and ReadRegular return
@@ -174,13 +289,18 @@ func (d *Dir) ReadRegular(name string, capBytes int64) ([]byte, error) {
 	}
 	// A file mutated during the read must not be sealed
 	// or verified as the torn bytes that happened to be
-	// read: size or mtime movement refuses the read.
+	// read: size, mtime or ctime movement refuses the
+	// read (ctime cannot be restored by utimens, so a
+	// same-size edit with its mtime put back, or a
+	// hardlink created mid-read, is still caught).
 	after, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) ||
-		int64(len(data)) != after.Size() {
+	if nlink, known := hardlinkCount(after); known && nlink > 1 {
+		return nil, ErrHardlinked
+	}
+	if !sameEntryState(info, after) || int64(len(data)) != after.Size() {
 		return nil, fmt.Errorf("safefile: entry changed while being read")
 	}
 	return data, nil
@@ -188,25 +308,94 @@ func (d *Dir) ReadRegular(name string, capBytes int64) ([]byte, error) {
 
 // OpenWrite opens one entry for writing, creating or
 // truncating it, refusing to follow a symlink entry.
-// Used for manifest.json inside an anchored pack dir.
 // A FIFO or device entry is refused after the
 // non-blocking open (lane H 2026-12-23): O_NONBLOCK
 // alone let a planted FIFO with a reader accept the
 // manifest seal into the pipe, leaving no manifest file
-// while the writer reported success.
+// while the writer reported success. Truncation happens
+// only after the regular-file and hardlink checks
+// (lane D 2026-12-23): O_TRUNC at open destroyed a
+// hardlinked outside file's contents before any check
+// could refuse the shared inode. Prefer
+// WriteFileAtomic/WriteFileExclusive for pack artefacts:
+// rename/exclusive-create never share an inode at all.
 func (d *Dir) OpenWrite(name string, perm os.FileMode) (*os.File, error) {
 	if err := validEntryName(name); err != nil {
 		return nil, err
 	}
-	f, err := d.openEntry(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err := d.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer d.mu.Unlock()
+	f, err := d.openEntry(name, os.O_WRONLY|os.O_CREATE, perm.Perm())
 	if err != nil {
 		return nil, err
 	}
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	if err := prepareTruncate(f); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("safefile: entry is not a regular file")
+		return nil, err
 	}
 	return f, nil
+}
+
+// WriteFileExclusive creates name with data at perm,
+// refusing if any entry already stands there — regular,
+// symlink, FIFO or directory (lane D 2026-12-23). It is
+// the anchored form of O_CREATE|O_EXCL for sealing a
+// manifest that must not overwrite an existing one: the
+// check and the creation are one openat, so a manifest
+// planted between a caller's existence check and the
+// write is refused, never clobbered or followed. A
+// failed write removes the entry it created (verified
+// by identity first), so no torn manifest is left for a
+// later run to trip over.
+func (d *Dir) WriteFileExclusive(name string, data []byte, perm os.FileMode) error {
+	if err := validEntryName(name); err != nil {
+		return err
+	}
+	if err := d.lockOpen(); err != nil {
+		return err
+	}
+	defer d.mu.Unlock()
+	f, err := d.openEntry(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm.Perm())
+	if err != nil {
+		return err
+	}
+	created, serr := f.Stat()
+	fail := func(err error) error {
+		f.Close()
+		// Remove only the entry this call created: if
+		// the name now stands for a different inode,
+		// another writer replaced it and it is theirs.
+		if serr == nil {
+			if cur, oerr := d.openEntry(name, os.O_RDONLY, 0); oerr == nil {
+				if info, ierr := cur.Stat(); ierr == nil && os.SameFile(created, info) {
+					d.unlinkEntry(name)
+				}
+				cur.Close()
+			}
+		}
+		return err
+	}
+	if serr != nil {
+		return fail(serr)
+	}
+	if err := f.Chmod(perm.Perm()); err != nil {
+		return fail(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		// The bytes may be whole; leaving the entry is
+		// fail-closed at verify time, deleting a
+		// possibly-complete seal is not obviously safer.
+		return err
+	}
+	return d.f.Sync()
 }
 
 // WriteFileAtomic writes data to name via an
@@ -222,6 +411,10 @@ func (d *Dir) WriteFileAtomic(name string, data []byte, perm os.FileMode) error 
 	if err := validEntryName(name); err != nil {
 		return err
 	}
+	if err := d.lockOpen(); err != nil {
+		return err
+	}
+	defer d.mu.Unlock()
 	var tmp *os.File
 	var tmpName string
 	for attempt := 0; attempt < 100; attempt++ {
@@ -253,7 +446,10 @@ func (d *Dir) WriteFileAtomic(name string, data []byte, perm os.FileMode) error 
 			d.unlinkEntry(tmpName)
 		}
 	}()
-	if err := tmp.Chmod(perm); err != nil {
+	// Perm bits only (lane D): a caller passing
+	// setuid/sticky mode bits must not mint a
+	// setuid pack artefact.
+	if err := tmp.Chmod(perm.Perm()); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -272,5 +468,9 @@ func (d *Dir) WriteFileAtomic(name string, data []byte, perm os.FileMode) error 
 		return err
 	}
 	renamed = true
-	return nil
+	// Sync the directory itself (lane D): syncing the
+	// temp file alone does not make the rename durable,
+	// so a crash could resurrect the previous entry
+	// beside a manifest sealed over the new bytes.
+	return d.f.Sync()
 }

@@ -895,7 +895,7 @@ func normaliseHost(scheme, host string) string {
 // full stops a browser treats as host label separators
 // to the ASCII dot.
 func foldUnicodeDots(s string) string {
-	return strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(s)
+	return perfReplacer1.Replace(s)
 }
 
 func stripControl(s string) string {
@@ -1299,3 +1299,9 @@ func parseAtonPart(part string) (uint64, bool) {
 	}
 	return value, true
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("。", ".", "．", ".", "｡", ".")

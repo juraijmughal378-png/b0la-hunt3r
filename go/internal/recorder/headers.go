@@ -150,6 +150,13 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 		if name == "" || len(name) > maxHeaderNameBytes || !validHeaderName(name) {
 			continue
 		}
+		if canary.MaskMarkers(name) != name {
+			// A header *name* can itself be the canary
+			// marker (it is a valid token): storing the
+			// name would put the raw marker in every
+			// export (lane B).
+			continue
+		}
 		rec, ok := merged[name]
 		if !ok {
 			rec = &models.HeaderRecord{Name: name}
@@ -243,14 +250,18 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 // unlabelled secret in a policy value remains
 // indistinguishable from a directive — stated limit.
 var (
-	allowlistedCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential)[a-z0-9_-]*)=[^&\s;,>"']+`)
+	allowlistedCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|refresh|access)[a-z0-9_-]*)=[^&\s;,>"']+`)
 	allowlistedBearerRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	// Colon-shaped credential text ("password: …") in a
+	// policy value, with no '=' pair to key on (lane B).
+	allowlistedCredColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[_-]?key|authorization|auth|oauth|session|cookie|signature|hmac|jwt|otp|credential|refresh|access)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s;,>"']+)`)
 )
 
 func scrubAllowlistedValue(v string) string {
 	v = canary.MaskMarkers(scrubUserinfo(v))
 	v = allowlistedBearerRe.ReplaceAllString(v, "$1 REDACTED")
-	return allowlistedCredPairRe.ReplaceAllString(v, "$1=REDACTED")
+	v = allowlistedCredPairRe.ReplaceAllString(v, "$1=REDACTED")
+	return allowlistedCredColonRe.ReplaceAllString(v, "$1: REDACTED")
 }
 
 // headerPriority ranks records for the count cap:

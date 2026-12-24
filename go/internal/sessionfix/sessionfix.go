@@ -558,8 +558,7 @@ func sessionIDParams(rawURL string) []string {
 func isSessionIDName(name string) bool {
 	// PHP folds dots/spaces in parameter names to
 	// underscores, so "session id" is session_id there.
-	norm := strings.NewReplacer("_", "", "-", "", ".", "",
-		" ", "", "\t", "", ":", "").
+	norm := perfReplacer1.
 		Replace(strings.ToLower(foldLookalikes(name)))
 	switch norm {
 	case "jsessionid", "phpsessid", "sessionid", "sid",
@@ -995,7 +994,7 @@ func isCredentialName(name string) bool {
 	if isSessionIDName(name) {
 		return true
 	}
-	norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "").
+	norm := perfReplacer2.
 		Replace(strings.ToLower(foldLookalikes(name)))
 	switch norm {
 	case "password", "passwd", "pwd", "token", "secret",
@@ -1114,3 +1113,11 @@ func decodePunycodeLabel(input string) (string, bool) {
 	}
 	return strings.ToLower(string(output)), true
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "", ".", "",
+	" ", "", "\t", "", ":", "")
+var perfReplacer2 = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "")

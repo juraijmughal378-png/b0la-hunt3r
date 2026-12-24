@@ -584,15 +584,6 @@ func sortedKeys(set map[string]bool) []string {
 	return out
 }
 
-// normaliseHost folds host spellings for grouping:
-// case, trailing dot, the scheme's own default port
-// only, WHATWG IPv4 spellings, and loopback names and
-// addresses to "localhost" (one lab origin, many
-// spellings). A non-default port stays distinct.
-func normaliseHost(host string) string {
-	return normaliseHostScheme(host, "")
-}
-
 func normaliseHostScheme(host, scheme string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	port := ""

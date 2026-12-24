@@ -96,7 +96,20 @@ func (s *Scope) Clone() *Scope {
 	}
 	hosts := make(map[string]bool, len(s.AllowedHosts))
 	for host, allowed := range s.AllowedHosts {
-		hosts[host] = allowed
+		// Normalise hand-built entries exactly as the
+		// constructors do, and drop entries that can
+		// never name a concrete host (empty, wildcard,
+		// percent/zone spellings): a snapshot must not
+		// carry a spelling Check would refuse as a
+		// target but a later reader might honour as a
+		// pattern (lane B).
+		if !allowed {
+			continue
+		}
+		if host = normalizeEntry(host); host != "" &&
+			!strings.ContainsAny(host, "*%") {
+			hosts[host] = true
+		}
 	}
 	return &Scope{AllowedHosts: hosts}
 }

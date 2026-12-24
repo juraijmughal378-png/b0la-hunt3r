@@ -733,7 +733,7 @@ func isLowRiskPath(template, rawURL string) bool {
 	if i := strings.Index(base, "."); i >= 0 {
 		base = base[:i]
 	}
-	normalised := strings.NewReplacer("-", "", "_", "").Replace(base)
+	normalised := perfReplacer1.Replace(base)
 	switch normalised {
 	case "logout", "signout", "userlogout", "usersignout":
 		return true
@@ -1024,7 +1024,7 @@ func validHeaderName(name string) bool {
 func cleanIdentity(label string) string {
 	// Commas/semicolons would let one label forge a
 	// multi-identity list in Detail (wave35).
-	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
+	label = perfReplacer2.Replace(label)
 	cleaned := strings.Join(strings.Fields(foldLookalikes(label)), " ")
 	if cleaned == "" {
 		return ""
@@ -1167,3 +1167,10 @@ func cleanSegment(seg string) string {
 	}
 	return b.String()
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "")
+var perfReplacer2 = strings.NewReplacer(",", " ", ";", " ")

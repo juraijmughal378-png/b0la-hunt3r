@@ -765,8 +765,6 @@ func idShapedClaimName(name string) bool {
 	return true
 }
 
-var algRe = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,32}$`)
-
 func normaliseAlg(value any) string {
 	alg, ok := value.(string)
 	if !ok {
