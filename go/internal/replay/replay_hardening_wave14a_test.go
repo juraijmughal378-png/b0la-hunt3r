@@ -281,6 +281,7 @@ func TestWave14ADotAndTenancyAssertionHeadersNotCarried(t *testing.T) {
 			{Name: "X-Actor-Id", Present: true, Value: "alice"},
 			{Name: "X-Username", Present: true, Value: "alice"},
 			{Name: "X-Custom", Present: true, Value: "keepme"},
+			{Name: "Accept-Language", Present: true, Value: "en"},
 		}}
 	if _, err := e.Replay(context.Background(), rec, models.Identity{Label: "bob"}); err != nil {
 		t.Fatal(err)
@@ -297,8 +298,15 @@ func TestWave14ADotAndTenancyAssertionHeadersNotCarried(t *testing.T) {
 			t.Errorf("recorded %s=%q carried into B's replay", name, v)
 		}
 	}
-	if got.Get("X-Custom") != "keepme" {
-		t.Errorf("benign recorded header dropped: %q", got.Get("X-Custom"))
+	// Lane B: recorded values ride only on the carry
+	// allowlist, so an unclassified custom header (whose
+	// value the recorder never exports) stays behind,
+	// while an allowlisted negotiation header carries.
+	if got.Get("X-Custom") != "" {
+		t.Errorf("unclassified recorded header carried: %q", got.Get("X-Custom"))
+	}
+	if got.Get("Accept-Language") != "en" {
+		t.Errorf("allowlisted recorded header dropped: %q", got.Get("Accept-Language"))
 	}
 
 	// The same dot/hyphen collision in B's own material:

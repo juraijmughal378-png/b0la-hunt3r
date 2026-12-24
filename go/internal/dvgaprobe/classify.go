@@ -3,6 +3,7 @@ package dvgaprobe
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 )
@@ -123,9 +124,22 @@ func classifyLegs(cross, anon oracle.Verdict, base oracle.Class) (oracle.Verdict
 // forge extra report lines, and an empty reason is
 // named explicitly instead of leaving a blank a
 // skimmed report could misread as a clean leg.
+// Unicode line/paragraph separators and format
+// characters (bidi overrides/isolates/marks,
+// zero-width space, BOM, annotation anchors —
+// unicode.Cf) forge or reorder report lines exactly
+// like \n does in renderers that honour them, so
+// they flatten too (lane C: U+2028 in an operator
+// label passed validIdentityLabel and this cleaner
+// untouched; review 2026-12-23: the cleaner named
+// only some Cf ranges, so U+061C/U+206A/U+FFF9 rode
+// through).
 func cleanLegReason(reason string) string {
 	cleaned := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		switch {
+		case unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			return ' '
+		case r == '\u2028' || r == '\u2029':
 			return ' '
 		}
 		return r
@@ -182,9 +196,14 @@ func combineLegs(path string, base oracle.Class,
 // actorName renders an identity for reason strings;
 // the anonymous leg is named as unauthenticated so a
 // skimmed report cannot read it as a third account.
+// The reserved-label comparison goes through
+// labelKey, like every other label judgement: a
+// format-character spelling ("anonymous\u200c")
+// with no headers is the anonymous leg, not a named
+// account that happens to render as one.
 func actorName(id Identity) string {
 	label := strings.TrimSpace(id.Label)
-	if strings.EqualFold(label, AnonymousLabel) &&
+	if strings.EqualFold(labelKey(label), AnonymousLabel) &&
 		len(id.Headers) == 0 {
 		return "anonymous (unauthenticated)"
 	}

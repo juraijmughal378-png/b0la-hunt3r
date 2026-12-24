@@ -1,0 +1,6 @@
+go test fuzz v1
+string("0")
+string("Accept.Language")
+string("YB-0S00,,Y=0!0")
+string("://000 00000#000000000")
+string("0\"pAssword\":\"")

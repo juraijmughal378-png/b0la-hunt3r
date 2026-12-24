@@ -2047,7 +2047,7 @@ var sensitiveNames = map[string]bool{
 func sensitiveSelected(selected []string) []string {
 	out := []string{}
 	for _, field := range selected {
-		normalised := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(field))
+		normalised := perfReplacer1.Replace(strings.ToLower(field))
 		if sensitiveNames[normalised] {
 			out = append(out, field)
 		}
@@ -2133,3 +2133,9 @@ func canonicalNumericID(value string) (string, bool) {
 	}
 	return rat.Num().String(), true
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "")

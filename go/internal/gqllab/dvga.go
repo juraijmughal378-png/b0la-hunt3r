@@ -63,12 +63,32 @@ import (
 // batch: per-element caps alone let ten elements
 // carry ten times the alias/directive work while
 // the root-field total stayed tiny (nested aliases).
+// The same reset-per-unit flaw applied to bulk ids
+// and introspection expansion (lane C, 2026-12-23):
+// nodes(ids:) was capped per call only, so a batch
+// of aliased nodes roots returned 5,000 documents,
+// and the introspection payload budget reset per
+// field and per batch element, so aliased/batched
+// __schema walks each expanded to the full budget.
+// Bulk ids and introspection nodes are therefore
+// capped per operation AND across the batch. The
+// selection-node validation budget was the same flaw
+// one level down (review 2026-12-23): it reset per
+// batch element, so ten elements each expanding
+// ~4,894 fragment-diamond nodes executed ~48,940
+// validation nodes under tiny root/alias/directive
+// totals. Selection nodes are capped across the
+// batch at the per-operation budget, like bulk ids
+// and introspection nodes.
 const (
 	MaxAliasesPerOperation    = 20
 	MaxDirectivesPerOperation = 50
 	MaxBatchRootFields        = 100
 	MaxBatchAliases           = 100
 	MaxBatchDirectives        = 100
+	MaxNodesIDsPerOperation   = 100
+	MaxBatchNodesIDs          = 100
+	MaxBatchSelectionNodes    = maxSelectionNodes
 	MaxSearchQueryLen         = 128
 )
 
@@ -190,26 +210,117 @@ func countAmplification(fields []rootField, fragments map[string]fragmentDef, al
 	return n
 }
 
+// expandedSelectionNodes adds one element's expanded
+// selection-node count to the shared batch budget,
+// mirroring what executeLocked validation walks: root
+// selections with spreads expanded at every site, plus
+// every known-type fragment definition expanded again
+// (unused definitions are validated too). Reports
+// whether the batch budget is exceeded, stopping the
+// walk at the cap so the check itself stays bounded.
+func expandedSelectionNodes(fields []rootField, fragments map[string]fragmentDef, budget *int) bool {
+	var walk func(sel []selField, seen map[string]bool) bool
+	walk = func(sel []selField, seen map[string]bool) bool {
+		for _, f := range sel {
+			*budget++
+			if *budget > MaxBatchSelectionNodes {
+				return true
+			}
+			if f.Spread != "" {
+				def, ok := fragments[f.Spread]
+				if !ok || seen[f.Spread] || len(seen) >= MaxDocumentDepth {
+					continue
+				}
+				next := map[string]bool{}
+				for k := range seen {
+					next[k] = true
+				}
+				next[f.Spread] = true
+				if walk(def.Selection, next) {
+					return true
+				}
+				continue
+			}
+			if walk(f.Children, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, f := range fields {
+		if walk(f.Selection, map[string]bool{}) {
+			return true
+		}
+	}
+	for _, def := range fragments {
+		if _, known := typeFields[canonicalTypeName(def.TypeName)]; !known {
+			continue
+		}
+		if walk(def.Selection, map[string]bool{}) {
+			return true
+		}
+	}
+	return false
+}
+
 // batchAmplificationExceeded sums root fields,
-// aliases and directives across batch elements for
-// the amplification caps. An element that does not
+// aliases, directives, selection nodes, bulk ids and
+// introspection payload nodes across batch elements
+// for the amplification caps. An element that does not
 // parse contributes zero: it will answer its own
 // validation error and execute nothing, so it cannot
-// amplify. The caps are checked before ANY element
-// executes, so a mutation in element one cannot
-// land before an over-cap element is seen.
+// amplify. Directive-skipped nodes/introspection
+// fields build and fetch nothing, so they contribute
+// zero, matching the per-operation judgement; a
+// nodes field whose ids do not validate likewise
+// executes nothing. The caps are checked before ANY
+// element executes, so a mutation in element one
+// cannot land before an over-cap element is seen.
 func batchAmplificationExceeded(batch []gqlRequest) bool {
-	roots, aliases, directives := 0, 0, 0
+	roots, aliases, directives, nodesIDs := 0, 0, 0, 0
+	introBudget := 0
+	selectionBudget := 0
 	for _, req := range batch {
-		_, fields, _, _, _, fragments, err := parseRootFields(req.Query, req.OperationName)
+		_, fields, defaults, _, _, fragments, err := parseRootFields(req.Query, req.OperationName)
 		if err != nil {
 			continue
+		}
+		vars := req.Variables
+		if len(defaults) > 0 {
+			vars = map[string]any{}
+			for k, v := range defaults {
+				vars[k] = v
+			}
+			for k, v := range req.Variables {
+				vars[k] = v
+			}
+		}
+		// Selection budget first: an element past the
+		// shared cap refuses the batch before the
+		// alias/directive walks re-expand its tree.
+		if expandedSelectionNodes(fields, fragments, &selectionBudget) {
+			return true
 		}
 		roots += len(fields)
 		aliases += countAliases(fields, fragments)
 		directives += countDirectives(fields, fragments)
+		for _, f := range fields {
+			if f.skipped(vars) {
+				continue
+			}
+			switch f.Name {
+			case "nodes":
+				if ids, idsErr := f.argStringsStrict("ids", vars); idsErr == "" {
+					nodesIDs += len(ids)
+				}
+			case "__schema", "__type":
+				if _, within := introspectionPayload(f, vars, fragments, &introBudget); !within {
+					return true
+				}
+			}
+		}
 		if roots > MaxBatchRootFields || aliases > MaxBatchAliases ||
-			directives > MaxBatchDirectives {
+			directives > MaxBatchDirectives || nodesIDs > MaxBatchNodesIDs {
 			return true
 		}
 	}
@@ -602,6 +713,14 @@ func (b *introBuilder) introFieldPayload(f introField, selection []selField) map
 // requested branches, so fields { type { fields } }
 // walks like a real server.
 func (b *introBuilder) introTypeRefPayload(spec string, selection []selField) map[string]any {
+	if strings.HasSuffix(spec, "!") || (strings.HasPrefix(spec, "[") && strings.HasSuffix(spec, "]")) {
+		// Wrapper maps are payload nodes too: leaving
+		// them uncounted multiplied the budget by the
+		// wrapper depth of every arg/field type.
+		if !b.node() {
+			return map[string]any{}
+		}
+	}
 	if strings.HasSuffix(spec, "!") {
 		payload := map[string]any{"__typename": "__Type", "kind": "NON_NULL",
 			"name": nil, "description": nil, "fields": nil, "inputFields": nil,
@@ -697,6 +816,11 @@ func (b *introBuilder) introTypePayload(name string, selection []selField) map[s
 		if values, isEnum := introEnumValues[name]; isEnum {
 			out := make([]any, 0, len(values))
 			for _, v := range values {
+				// Enum value maps are payload nodes
+				// too (up to 19 per enum type node).
+				if !b.node() {
+					break
+				}
 				out = append(out, map[string]any{
 					"__typename": "__EnumValue", "name": v, "description": nil,
 					"isDeprecated": false, "deprecationReason": nil})
@@ -748,8 +872,14 @@ func (b *introBuilder) introDirectivePayload(name string, locations []string, ar
 // updateDocument and their arguments, nothing about
 // stored documents or their owners. Construction is
 // selection-guided, so its cost follows the request.
-func introspectionPayload(f rootField, vars map[string]any, fragments map[string]fragmentDef) (map[string]any, bool) {
-	b := &introBuilder{fragments: fragments}
+// The node budget is the caller's, shared across
+// every introspection field in the operation (and,
+// in batchAmplificationExceeded, across the batch):
+// a fresh budget per field let 21 aliased __schema
+// walks each expand to the full cap (lane C).
+func introspectionPayload(f rootField, vars map[string]any, fragments map[string]fragmentDef, budget *int) (map[string]any, bool) {
+	b := &introBuilder{fragments: fragments, nodes: *budget}
+	defer func() { *budget = b.nodes }()
 	if f.Name == "__type" {
 		payload := b.introTypePayload(f.argString("name", vars), f.Selection)
 		return payload, !b.exceeded

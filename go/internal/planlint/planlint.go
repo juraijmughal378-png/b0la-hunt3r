@@ -101,6 +101,15 @@ type Check struct {
 	PostReads int `json:"post_reads,omitempty"`
 	SettleMS  int `json:"settle_ms,omitempty"`
 
+	// SharedWith declares identities the object/function
+	// is legitimately shared with (2026-12-24). When it
+	// names the accessed-as identity, the runner
+	// downgrades the row to INCONCLUSIVE/shared_baseline
+	// without traffic: a sharee's legitimate access is
+	// indistinguishable from BOLA/BFLA by response alone.
+	// Naming other identities changes nothing.
+	SharedWith []string `json:"shared_with,omitempty"`
+
 	// Function-kind fields (2026-12-16): one privileged
 	// request replayed as the low-privilege identity
 	// against the admin baseline via internal/bfla.
@@ -382,6 +391,29 @@ func Lint(plan Plan) []Problem {
 		}
 		if check.SettleMS < 0 || check.SettleMS > 10000 {
 			add(label, SeverityError, "settle_ms %d out of range 0-10000", check.SettleMS)
+		}
+		if len(check.SharedWith) > 16 {
+			add(label, SeverityError, "shared_with lists %d identities, cap 16", len(check.SharedWith))
+		}
+		sharedSeen := make(map[string]bool, len(check.SharedWith))
+		for _, who := range check.SharedWith {
+			trimmed := strings.TrimSpace(who)
+			if trimmed == "" || trimmed != who || len(who) > 128 ||
+				strings.ContainsFunc(who, func(r rune) bool {
+					return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+				}) {
+				add(label, SeverityError, "shared_with entries must be non-empty identity labels without padding or control characters")
+				break
+			}
+			if sharedSeen[strings.ToLower(who)] {
+				add(label, SeverityError, "shared_with lists an identity twice")
+				break
+			}
+			sharedSeen[strings.ToLower(who)] = true
+		}
+		if len(check.SharedWith) > 0 {
+			add(label, SeverityWarning,
+				"shared_with declared: if it names the accessed-as identity the row downgrades to INCONCLUSIVE/shared_baseline with no traffic sent")
 		}
 		if !strings.EqualFold(strings.TrimSpace(check.Kind), "markerless-delete") &&
 			strings.EqualFold(strings.TrimSpace(check.WriteMethod), "DELETE") &&

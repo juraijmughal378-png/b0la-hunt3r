@@ -1130,9 +1130,16 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 	}
 	// Expand root fragment spreads now that every
 	// definition is parsed. Fragment type must match
-	// the operation root; cycles refused.
+	// the operation root; cycles refused. The
+	// expansion budget is shared across every
+	// operation in the document: resetting it per
+	// operation let thousands of unselected
+	// operations each re-expand the same root
+	// fragment, multiplying parser work far past
+	// the cap from one 64 KiB document (lane C).
+	expansionBudget := new(int)
 	for i := range ops {
-		expanded, err := expandRootSpreadsBudget(ops[i].fields, ops[i].opType, p.fragments, map[string]bool{}, new(int))
+		expanded, err := expandRootSpreadsBudget(ops[i].fields, ops[i].opType, p.fragments, map[string]bool{}, expansionBudget)
 		if err != nil {
 			return "", nil, nil, nil, nil, nil, err
 		}
@@ -1307,6 +1314,15 @@ func validateDocumentDirectives(ops []gqlOperation, fragments map[string]fragmen
 // operation; only fragments an operation actually
 // spreads are judged against its declarations.
 func validateBooleanVariableTypes(ops []gqlOperation, fragments map[string]fragmentDef) error {
+	// One walk budget for the whole document, like
+	// root-spread expansion: per-operation budgets
+	// let many unselected operations each re-walk a
+	// fragment diamond to the cap (lane C). Past the
+	// budget the document is refused, never waved
+	// through — an exhausted budget must not let a
+	// later operation's ill-typed condition ride
+	// along unexamined.
+	budget := 0
 	for _, op := range ops {
 		check := func(v any) error {
 			ref, isRef := v.(varRef)
@@ -1326,13 +1342,12 @@ func validateBooleanVariableTypes(ops []gqlOperation, fragments map[string]fragm
 			}
 			return nil
 		}
-		budget := 0
 		var walkSel func(sel []selField, seen map[string]bool) error
 		walkSel = func(sel []selField, seen map[string]bool) error {
 			for _, f := range sel {
 				budget++
 				if budget > maxSelectionNodes {
-					return nil // complexity cap refuses it later
+					return fmt.Errorf("gqllab: selection too complex")
 				}
 				if err := checkDirs(f.Directives); err != nil {
 					return err
@@ -1407,22 +1422,9 @@ func expandRootSpreadsBudget(fields []rootField, opType string, fragments map[st
 		def.expandedRoot = true
 		fragments[f.SpreadName] = def
 		seen[f.SpreadName] = true
-		var inner []rootField
-		for _, sf := range def.Selection {
-			if sf.Spread != "" {
-				inner = append(inner, rootField{SpreadName: sf.Spread, Directives: append(append([]gqlDirective(nil), f.Directives...), sf.Directives...)})
-				continue
-			}
-			if sf.TypeCond != "" || sf.Name == "" {
-				if sf.TypeCond != "" && sf.TypeCond != want {
-					return nil, fmt.Errorf("gqllab: root inline fragment type does not match operation root")
-				}
-				for _, child := range sf.Children {
-					inner = append(inner, selToRoot(child, append(append([]gqlDirective(nil), f.Directives...), sf.Directives...)))
-				}
-				continue
-			}
-			inner = append(inner, selToRoot(sf, f.Directives))
+		inner, err := rootFragmentInner(def.Selection, want, f.Directives)
+		if err != nil {
+			return nil, err
 		}
 		expanded, err := expandRootSpreadsBudget(inner, opType, fragments, seen, budget)
 		if err != nil {
@@ -1430,6 +1432,42 @@ func expandRootSpreadsBudget(fields []rootField, opType string, fragments map[st
 		}
 		delete(seen, f.SpreadName)
 		out = append(out, expanded...)
+	}
+	return out, nil
+}
+
+// rootFragmentInner flattens one root fragment's
+// selection into root fields, recursing through
+// inline fragments at any depth: ... { ... { node } }
+// inside a root fragment is ordinary GraphQL, and
+// flattening only one inline level refused it (or,
+// worse, could have dropped the inner field and
+// judged the read defended). Directives from every
+// enclosing spread/inline level propagate, and an
+// inline type condition must match the root at
+// every level. Recursion depth is bounded by the
+// parser's document-depth cap.
+func rootFragmentInner(sel []selField, want string, parentDirs []gqlDirective) ([]rootField, error) {
+	var out []rootField
+	for _, sf := range sel {
+		if sf.Spread != "" {
+			out = append(out, rootField{SpreadName: sf.Spread,
+				Directives: append(append([]gqlDirective(nil), parentDirs...), sf.Directives...)})
+			continue
+		}
+		if sf.TypeCond != "" || sf.Name == "" {
+			if sf.TypeCond != "" && sf.TypeCond != want {
+				return nil, fmt.Errorf("gqllab: root inline fragment type does not match operation root")
+			}
+			inner, err := rootFragmentInner(sf.Children, want,
+				append(append([]gqlDirective(nil), parentDirs...), sf.Directives...))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, inner...)
+			continue
+		}
+		out = append(out, selToRoot(sf, parentDirs))
 	}
 	return out, nil
 }

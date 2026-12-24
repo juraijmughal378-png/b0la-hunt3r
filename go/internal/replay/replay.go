@@ -24,6 +24,8 @@ package replay
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +37,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -199,6 +202,12 @@ func (g *scopeGuardTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	switch strings.ToLower(req.URL.Scheme) {
 	case "http", "https":
 	default:
+		return nil, &scope.OutOfScopeError{Host: strings.ToLower(req.URL.Hostname())}
+	}
+	if req.URL.User != nil {
+		// Embedded credentials must never go on the
+		// wire, whatever path built the request (a
+		// redirect hop carrying userinfo included).
 		return nil, &scope.OutOfScopeError{Host: strings.ToLower(req.URL.Hostname())}
 	}
 	if _, err := g.scope.Check(req.URL.String()); err != nil {
@@ -548,15 +557,44 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	if err != nil {
 		return Result{}, err
 	}
-	// Auth swap: only B's material goes on the wire. Any
-	// recorded header records are presence-only (values
-	// were never exported), so nothing of A's can leak
-	// into the replay; allowlisted non-auth values such
-	// as Content-Type are carried over.
+	// Auth swap: only B's material goes on the wire.
+	// Recorded header values are carried only for an
+	// allowlist of negotiation/policy names (lane B):
+	// the recorder never exports other values, so a
+	// hand-built or foreign recording carrying e.g.
+	// X-Note: <A's credential> must not ride into B's
+	// replay under a name no denylist thought of. The
+	// name allowlist alone is not enough (echo review
+	// 2026-12-23): Accept: <A's bare credential> is an
+	// allowlisted name carrying an opaque value, so the
+	// value must also fit that header's own grammar
+	// (CarryableHeaderValue). The auth/unsafe denylists
+	// still apply on top, a value carrying a canary
+	// marker or credential-shaped text is dropped
+	// (echoing it back would fake a proof), and a name
+	// recorded twice with values is ambiguous, so both
+	// spellings are dropped.
+	carry := map[string]string{}
+	duplicated := map[string]bool{}
 	for _, h := range recorded.RequestHeaders {
-		if h.Present && h.Value != "" && !authShaped(h.Name) && !replayUnsafeHeader(h.Name) &&
-			validHeaderName(h.Name) && validHeaderValue(h.Value) {
-			req.Header.Set(h.Name, h.Value)
+		name := normalizedHeaderName(strings.TrimSpace(h.Name))
+		value := strings.TrimSpace(h.Value)
+		if !h.Present || value == "" || !CarryableHeaderValue(h.Name, value) ||
+			!boundaryInBody(name, value, recorded.RequestBody) ||
+			authShaped(h.Name) || replayUnsafeHeader(h.Name) ||
+			!validHeaderName(h.Name) || !validHeaderValue(value) ||
+			len(value) > 1024 || MaskCanaries(value) != value ||
+			scrubHeaderValueSecrets(value) != value {
+			continue
+		}
+		if _, seen := carry[name]; seen {
+			duplicated[name] = true
+		}
+		carry[name] = value
+	}
+	for _, name := range sortedKeys(carry) {
+		if !duplicated[name] {
+			req.Header.Set(name, carry[name])
 		}
 	}
 	for name, value := range as.AuthHeaders {
@@ -569,6 +607,7 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		req.AddCookie(&http.Cookie{Name: name, Value: as.Cookies[name]})
 	}
 
+	scrubber := identityScrubber(as)
 	if err := e.throttle(ctx); err != nil {
 		return Result{}, err
 	}
@@ -578,20 +617,24 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 	if dur < 0 {
 		dur = 0 // clock stepped backwards mid-replay
 	}
-	res := Result{OwnerLabel: recorded.IdentityLabel, AccessedAs: as.Label, DurationNanos: dur}
+	res := Result{
+		OwnerLabel:    MaskCanaries(recorded.IdentityLabel),
+		AccessedAs:    MaskCanaries(as.Label),
+		DurationNanos: dur,
+	}
 	if err != nil {
-		res.TransportErr = scrubErr(err, recorded.URL)
+		res.TransportErr = scrubErrAs(err, recorded.URL, scrubber)
 		res.Exchange = models.Exchange{
 			IdentityLabel: as.Label, Method: method, URL: recorded.URL,
 			RequestBody: recorded.RequestBody,
 		}
-		res.Trace = traceOf(req, 0, nil, recorded.RequestBody, "", as)
+		res.Trace = traceOf(req, 0, nil, recorded.RequestBody, "", as, scrubber)
 		return res, nil
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
-		res.TransportErr = scrubErr(err, recorded.URL)
+		res.TransportErr = scrubErrAs(err, recorded.URL, scrubber)
 	} else if len(respBody) > MaxResponseBytes {
 		// A silently truncated body could be judged as
 		// a complete representation. Report it as a
@@ -607,9 +650,9 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		Status:          resp.StatusCode,
 		RequestBody:     recorded.RequestBody,
 		ResponseBody:    string(respBody),
-		ResponseHeaders: allowlistedResponseHeaders(resp.Header),
+		ResponseHeaders: allowlistedResponseHeaders(resp.Header, scrubber),
 	}
-	res.Trace = traceOf(req, resp.StatusCode, resp.Header, recorded.RequestBody, string(respBody), as)
+	res.Trace = traceOf(req, resp.StatusCode, resp.Header, recorded.RequestBody, string(respBody), as, scrubber)
 	return res, nil
 }
 
@@ -978,9 +1021,408 @@ func scrubURLPathPairs(path string) string {
 
 var errURLRe = regexp.MustCompile(`(?i)https?://[^\s"']+`)
 
+// identitySecrets collects the literal credential
+// values B sent, so an echo of one — bare, under a
+// benign name, in a redirect target, an ETag or a body
+// field — can be scrubbed from the trace by value, not
+// only by name/shape (lane B). Derived forms count: the
+// token after a scheme word, each cookie-pair value in
+// a Cookie header, and the password half of a Basic
+// credential. Echo review 2026-12-23 widened the
+// derivation to the parts an app actually echoes bare:
+// a short (4-5 char) Bearer token the old field minimum
+// skipped, a Basic password under any scheme spelling
+// (lowercase, tab-separated, or the bare blob), a quoted
+// cookie value, a JWT segment, a Digest response/nonce
+// parameter, and the secret half of a colon- or
+// equals-joined API key. Short values are skipped:
+// redacting a 3-letter word everywhere would mangle the
+// trace for no secrecy gain, and bare scheme words
+// (Bearer, Basic, ...) are never secrets on their own.
+func identitySecrets(as models.Identity) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string, min int) {
+		if len(v) < min || seen[v] {
+			return
+		}
+		switch strings.ToLower(v) {
+		case "bearer", "basic", "digest", "negotiate", "ntlm":
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	// addDerived extracts the echoable parts of one
+	// credential value: scheme-stripped fields, joined
+	// halves, dotted (JWT) segments, name=value
+	// parameter values, and a base64 blob's plaintext.
+	addDerived := func(value string) {
+		for _, field := range strings.Fields(value) {
+			field = strings.Trim(field, `",;`)
+			// A joined field (id:secret, name=value,
+			// a dotted JWT) is covered by its parts
+			// below: an echo of the whole contains
+			// the part, so only the part is kept.
+			joined := strings.ContainsAny(field, "=:") &&
+				!strings.Contains(field, "://")
+			if !joined {
+				for _, seg := range strings.Split(field, ".") {
+					if len(strings.Trim(seg, `"' ,;`)) >= 8 &&
+						strings.Contains(field, ".") {
+						joined = true
+					}
+				}
+			}
+			if !joined {
+				add(field, 4)
+			}
+			if !strings.Contains(field, "://") {
+				if _, half, ok := strings.Cut(field, ":"); ok {
+					add(strings.Trim(half, `",;`), 4)
+				}
+			}
+			// Dotted segments of one field (a JWT's
+			// header/payload/signature), never of a
+			// whole multi-field value.
+			for _, seg := range strings.Split(field, ".") {
+				add(strings.Trim(seg, `"' ,;`), 8)
+			}
+			if decoded, ok := decodeBase64Blob(field); ok {
+				if _, pass, ok := strings.Cut(decoded, ":"); ok {
+					add(pass, 4)
+				} else {
+					add(decoded, 8)
+				}
+			}
+		}
+		for _, pair := range strings.FieldsFunc(value, func(r rune) bool {
+			return r == ',' || r == ';'
+		}) {
+			if _, v, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
+				add(strings.Trim(strings.TrimSpace(v), `"'`), 4)
+			}
+		}
+	}
+	for name, value := range as.AuthHeaders {
+		if len(strings.Fields(value)) == 1 {
+			add(value, 4)
+		}
+		addDerived(value)
+		if n := normalizedHeaderName(name); n == "cookie" || n == "cookie2" {
+			for _, pair := range strings.Split(value, ";") {
+				if _, v, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
+					add(strings.Trim(strings.TrimSpace(v), `"'`), 4)
+				}
+			}
+		}
+	}
+	for _, value := range as.Cookies {
+		add(value, 4)
+		add(strings.Trim(value, `"'`), 4)
+		addDerived(value)
+	}
+	// Longest first, so a full "Bearer …" value is
+	// replaced before its token part.
+	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	return out
+}
+
+// decodeBase64Blob decodes a field that is a base64 or
+// base64url blob (padded or not) to printable text, so
+// the plaintext half of a Basic credential — or any
+// encoded credential an app decodes and echoes — is a
+// known secret. Non-printable decodings are rejected:
+// a random identifier that happens to decode is not a
+// credential spelling.
+func decodeBase64Blob(field string) (string, bool) {
+	if len(field) < 8 {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.URLEncoding,
+		base64.RawStdEncoding, base64.RawURLEncoding,
+	} {
+		raw, err := enc.DecodeString(field)
+		if err != nil || !utf8.Valid(raw) {
+			continue
+		}
+		printable := true
+		for _, r := range string(raw) {
+			if r < 0x20 || r == 0x7f {
+				printable = false
+				break
+			}
+		}
+		if printable {
+			return string(raw), true
+		}
+	}
+	return "", false
+}
+
+// secretScrubber is the compiled form of one identity's
+// secrets: patterns are built once per replay, not once
+// per header/body scrubbed.
+type secretScrubber struct {
+	entries []secretEntry
+}
+
+type secretEntry struct {
+	secret   string
+	lower    string
+	echo     *regexp.Regexp // nil: literal replace only
+	hexLower string
+	hexUpper string
+	b64      []string
+	b64Space []*regexp.Regexp
+}
+
+func newSecretScrubber(secrets []string) *secretScrubber {
+	sc := &secretScrubber{}
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		entry := secretEntry{secret: secret, lower: strings.ToLower(secret)}
+		if len(secret) >= 8 {
+			entry.hexLower = hex.EncodeToString([]byte(secret))
+			entry.hexUpper = strings.ToUpper(entry.hexLower)
+			seen := map[string]bool{}
+			for _, enc := range []*base64.Encoding{
+				base64.StdEncoding, base64.URLEncoding,
+				base64.RawStdEncoding, base64.RawURLEncoding,
+			} {
+				spelling := enc.EncodeToString([]byte(secret))
+				if seen[spelling] {
+					continue
+				}
+				seen[spelling] = true
+				entry.b64 = append(entry.b64, spelling)
+				// MIME/PEM wrapping (and spaced
+				// copies) break the spelling with
+				// whitespace a plain replace cannot
+				// see.
+				if re, err := regexp.Compile(
+					whitespaceTolerantPattern(spelling)); err == nil {
+					entry.b64Space = append(entry.b64Space, re)
+				}
+			}
+		}
+		if len(secret) <= 512 && utf8.ValidString(secret) {
+			entry.echo, _ = secretEchoPattern(secret)
+		}
+		sc.entries = append(sc.entries, entry)
+	}
+	return sc
+}
+
+func identityScrubber(as models.Identity) *secretScrubber {
+	return newSecretScrubber(identitySecrets(as))
+}
+
+func (sc *secretScrubber) scrub(s string) string {
+	for _, entry := range sc.entries {
+		s = entry.scrub(s)
+	}
+	return s
+}
+
+func (entry secretEntry) scrub(s string) string {
+	if len(entry.secret) >= 8 {
+		// An encoded spelling is never shorter than
+		// the secret, so a shorter string (a header
+		// name, a short value) cannot carry one.
+		if len(s) >= len(entry.hexLower) {
+			s = scrubEncodedContainers(s, entry.secret)
+			s = strings.ReplaceAll(s, entry.hexLower, "REDACTED")
+			s = strings.ReplaceAll(s, entry.hexUpper, "REDACTED")
+		}
+		for _, spelling := range entry.b64 {
+			if len(s) >= len(spelling) {
+				s = strings.ReplaceAll(s, spelling, "REDACTED")
+			}
+		}
+		if strings.ContainsAny(s, " \t\r\n") {
+			for _, re := range entry.b64Space {
+				s = re.ReplaceAllString(s, "REDACTED")
+			}
+		}
+	}
+	if entry.echo == nil {
+		return strings.ReplaceAll(s, entry.secret, "REDACTED")
+	}
+	// Fast path: with no encoding markers and no
+	// non-ASCII (fullwidth/homoglyph/zero-width
+	// spellings), only a literal or case-folded echo
+	// could hide.
+	if !strings.ContainsAny(s, "%&\\=+") && isASCII(s) &&
+		!strings.Contains(strings.ToLower(s), entry.lower) {
+		return s
+	}
+	return entry.echo.ReplaceAllString(s, "REDACTED")
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// whitespaceTolerantPattern matches spelling with
+// optional whitespace between every character.
+func whitespaceTolerantPattern(spelling string) string {
+	parts := make([]string, 0, len(spelling))
+	for i := 0; i < len(spelling); i++ {
+		parts = append(parts, regexp.QuoteMeta(spelling[i:i+1]))
+	}
+	return strings.Join(parts, `\s*`)
+}
+
+var (
+	base64CandidateRe = regexp.MustCompile(`[A-Za-z0-9+/_-]{16,}={0,2}`)
+	hexCandidateRe    = regexp.MustCompile(`[0-9a-fA-F]{16,}`)
+)
+
+// scrubEncodedContainers replaces a base64 or hex blob
+// whose decoding carries the secret — an app encoding a
+// whole JSON payload, not the credential alone. Only a
+// blob that actually decodes to the secret is touched;
+// unrelated encoded data stays readable.
+func scrubEncodedContainers(s, secret string) string {
+	s = base64CandidateRe.ReplaceAllStringFunc(s, func(tok string) string {
+		trimmed := strings.TrimRight(tok, "=")
+		normalised := strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
+		if pad := len(normalised) % 4; pad != 0 {
+			normalised += strings.Repeat("=", 4-pad)
+		}
+		raw, err := base64.StdEncoding.DecodeString(normalised)
+		if err == nil && strings.Contains(string(raw), secret) {
+			return "REDACTED"
+		}
+		return tok
+	})
+	return hexCandidateRe.ReplaceAllStringFunc(s, func(tok string) string {
+		for _, cand := range []string{tok, tok[:len(tok)-1]} {
+			if len(cand)%2 != 0 {
+				continue
+			}
+			if raw, err := hex.DecodeString(cand); err == nil &&
+				strings.Contains(string(raw), secret) {
+				return "REDACTED"
+			}
+		}
+		return tok
+	})
+}
+
+// secretEchoPattern builds a pattern matching the secret
+// with each rune spelled literally (any case, fullwidth
+// or homoglyph twin, optional zero-width joiners between
+// runes) or encoded: percent (single or double),
+// quoted-printable, \x or \u escape, JSON simple escape,
+// or HTML named/numeric entity. Encoded alternatives
+// come first so "&amp;" is consumed whole rather than
+// as a literal '&' plus prose.
+func secretEchoPattern(secret string) (*regexp.Regexp, error) {
+	var b strings.Builder
+	b.WriteString("(?i)")
+	first := true
+	for _, r := range secret {
+		if !first {
+			b.WriteString(`(?:\x{200b}|\x{200c}|\x{200d}|\x{feff})?`)
+		}
+		first = false
+		var alts []string
+		switch r {
+		case '&':
+			alts = append(alts, `&amp;`)
+		case '<':
+			alts = append(alts, `&lt;`)
+		case '>':
+			alts = append(alts, `&gt;`)
+		case '"':
+			alts = append(alts, `&quot;`, `\"`)
+		case '\'':
+			alts = append(alts, `&apos;`)
+		case '\\':
+			alts = append(alts, `\\`)
+		case '/':
+			alts = append(alts, `\/`)
+		case '\b':
+			alts = append(alts, `\b`)
+		case '\f':
+			alts = append(alts, `\f`)
+		case '\n':
+			alts = append(alts, `\n`)
+		case '\r':
+			alts = append(alts, `\r`)
+		case '\t':
+			alts = append(alts, `\t`)
+		case ' ':
+			alts = append(alts, `\+`)
+		}
+		alts = append(alts,
+			fmt.Sprintf(`&#0*%d;`, r),
+			fmt.Sprintf(`&#x0*%x;`, r))
+		if r <= 0xffff {
+			alts = append(alts, fmt.Sprintf(`\\u%04x`, r))
+		} else {
+			hi, lo := 0xd800+(r-0x10000)>>10, 0xdc00+(r-0x10000)&0x3ff
+			alts = append(alts,
+				fmt.Sprintf(`\\u%04x\\u%04x`, hi, lo),
+				fmt.Sprintf(`\\U%08x`, r))
+		}
+		var pct, dbl, qp, hexEsc strings.Builder
+		for _, by := range []byte(string(r)) {
+			fmt.Fprintf(&pct, "%%%02x", by)
+			fmt.Fprintf(&dbl, "%%25%02x", by)
+			fmt.Fprintf(&qp, "=%02x", by)
+			fmt.Fprintf(&hexEsc, `\\x%02x`, by)
+		}
+		alts = append(alts, pct.String(), dbl.String(),
+			qp.String(), hexEsc.String())
+		if r >= 0x21 && r <= 0x7e {
+			alts = append(alts, regexp.QuoteMeta(string(r+0xfee0)))
+		}
+		for glyph, folded := range confusableFold {
+			if folded == r || (r >= 'a' && r <= 'z' && folded == r-'a'+'A') ||
+				(r >= 'A' && r <= 'Z' && folded == r-'A'+'a') {
+				alts = append(alts, regexp.QuoteMeta(string(glyph)))
+			}
+		}
+		alts = append(alts, regexp.QuoteMeta(string(r)))
+		b.WriteString("(?:")
+		b.WriteString(strings.Join(alts, "|"))
+		b.WriteString(")")
+	}
+	return regexp.Compile(b.String())
+}
+
+// sanitizeTraceHeaderText makes a header name/value
+// safe to print in a log line: control bytes (CRLF
+// above all, from a hostile or custom transport) and
+// invalid UTF-8 cannot inject fake log/header lines.
+func sanitizeTraceHeaderText(s string) string {
+	s = strings.ToValidUTF8(s, "�")
+	return strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\t') || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 // scrubErr renders a transport error without the raw
 // recorded URL (which may carry credential query values).
 func scrubErr(err error, recordedURL string) string {
+	return scrubErrAs(err, recordedURL, &secretScrubber{})
+}
+
+func scrubErrAs(err error, recordedURL string, scrubber *secretScrubber) string {
 	msg := strings.ReplaceAll(err.Error(), recordedURL, scrubTraceURL(recordedURL))
 	if i := strings.IndexByte(recordedURL, '#'); i >= 0 {
 		// The transport error carries the URL without
@@ -993,7 +1435,8 @@ func scrubErr(err error, recordedURL string) string {
 	// URL-shaped substring on its own terms, then any
 	// credential pair left standing (wave 2B).
 	msg = errURLRe.ReplaceAllStringFunc(msg, scrubTraceURL)
-	return maskBodySecrets(scrubHeaderValueSecrets(MaskCanaries(msg)))
+	return scrubber.scrub(
+		maskBodySecrets(scrubHeaderValueSecrets(MaskCanaries(msg))))
 }
 
 // allowlistedResponseHeaders captures only the response
@@ -1001,12 +1444,24 @@ func scrubErr(err error, recordedURL string) string {
 // content type / last-modified for context). Everything
 // else — above all Set-Cookie — stays presence-only in
 // the trace and never enters the exchange.
-func allowlistedResponseHeaders(h http.Header) []models.HeaderRecord {
+func allowlistedResponseHeaders(h http.Header, scrubber *secretScrubber) []models.HeaderRecord {
 	var out []models.HeaderRecord
 	for _, name := range []string{"ETag", "Last-Modified", "Content-Type"} {
-		if v := h.Get(name); v != "" {
-			out = append(out, models.HeaderRecord{Name: name, Present: true, Value: v})
+		v := h.Get(name)
+		if v == "" || len(v) > 1024 || !validHeaderValue(v) {
+			// An over-long or control-carrying value is
+			// not a policy/version string; presence in
+			// the trace is enough (lane B).
+			continue
 		}
+		// An allowlisted name does not make its value
+		// safe: an ETag/Content-Type echoing B's
+		// credential or the canary marker is scrubbed
+		// before it enters the exchange. Equality
+		// comparisons (ETag snapshots) still hold,
+		// as the same echo scrubs identically.
+		v = scrubber.scrub(scrubHeaderValueSecrets(MaskCanaries(v)))
+		out = append(out, models.HeaderRecord{Name: name, Present: true, Value: v})
 	}
 	return out
 }
@@ -1088,6 +1543,388 @@ func methodOverrideHeader(name string) bool {
 	return false
 }
 
+// carryableHeader is the allowlist of recorded request
+// headers whose values may ride into another identity's
+// replay: content negotiation, content description and
+// API-version selection. Everything else recorded —
+// custom headers included — stays behind, because a
+// value under an unclassified name may be the owner's
+// credential (lane B). Origin/Referer are deliberately
+// absent: they attribute the replay to A's browsing
+// context. Operator headers that must be sent belong in
+// the replaying identity's material, where they are
+// validated as such.
+func carryableHeader(normalizedName string) bool {
+	switch normalizedName {
+	case "accept", "accept-language", "accept-charset",
+		"content-type", "content-language",
+		"access-control-request-headers",
+		"access-control-request-method",
+		"api-version", "accept-version",
+		"x-api-version", "x-version", "x-client-version":
+		return true
+	}
+	return false
+}
+
+// CarryableHeader reports whether a recorded/operator
+// request header value will be carried into a replay,
+// so callers offering a --header flag can refuse a name
+// loudly instead of silently dropping it.
+func CarryableHeader(name string) bool {
+	return carryableHeader(normalizedHeaderName(strings.TrimSpace(name))) &&
+		!authShaped(name) && !replayUnsafeHeader(name)
+}
+
+// CarryableHeaderValue reports whether a recorded or
+// operator-supplied value may ride into a replay under
+// name: the name must be on the carry allowlist and the
+// value must fit that header's own grammar (echo review
+// 2026-12-23). The name allowlist alone let a bare
+// credential ride as e.g. Accept: <A's token> or
+// X-Api-Version: <A's token>, and a parameter
+// (Content-Type: application/json; profile="<token>")
+// smuggled one under a well-formed media type; an echo
+// of either would fake a proof. A value outside the
+// grammar is dropped (recorded) or refused loudly
+// (operator --header), never carried. Residual: a
+// credential disguised as a grammatically valid vendor
+// media subtype or language tag is indistinguishable
+// from the real thing and still carries — the canary
+// and credential-shape checks still apply on top.
+func CarryableHeaderValue(name, value string) bool {
+	if !CarryableHeader(name) {
+		return false
+	}
+	v := strings.TrimSpace(value)
+	if v == "" || len(v) > 1024 || !validHeaderValue(v) {
+		return false
+	}
+	switch normalizedHeaderName(strings.TrimSpace(name)) {
+	case "accept":
+		return validMediaList(v, true)
+	case "content-type":
+		return validMediaList(v, false)
+	case "accept-language":
+		return validLanguageList(v, true)
+	case "content-language":
+		return validLanguageList(v, false)
+	case "accept-charset":
+		return validCharsetList(v)
+	case "access-control-request-method":
+		return validMethodToken(v)
+	case "access-control-request-headers":
+		return validHeaderNameList(v)
+	default: // api-version / accept-version / x-*-version
+		return validVersionValue(v)
+	}
+}
+
+// validMediaList validates an Accept (comma list, q
+// weights allowed) or Content-Type (single media type)
+// value: type/subtype plus allowlisted parameters only.
+func validMediaList(v string, list bool) bool {
+	items := strings.Split(v, ",")
+	if !list && len(items) != 1 {
+		return false
+	}
+	if len(items) > 32 {
+		return false
+	}
+	for _, item := range items {
+		if !validMediaType(strings.TrimSpace(item), list) {
+			return false
+		}
+	}
+	return true
+}
+
+func validMediaType(item string, accept bool) bool {
+	parts := strings.Split(item, ";")
+	media := strings.TrimSpace(parts[0])
+	typ, subtype, ok := strings.Cut(media, "/")
+	if !ok || strings.Contains(subtype, "/") ||
+		!validMediaToken(subtype, 64) ||
+		(typ == "*" && subtype != "*") {
+		return false
+	}
+	// Registered top-level types only: a credential
+	// spelled as the type (alice-credential/json) is
+	// not a media type.
+	switch strings.ToLower(typ) {
+	case "*", "application", "audio", "example", "font",
+		"image", "message", "model", "multipart", "text",
+		"video":
+	default:
+		return false
+	}
+	seen := map[string]bool{}
+	for _, param := range parts[1:] {
+		name, value, ok := strings.Cut(strings.TrimSpace(param), "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		value = strings.TrimSpace(value)
+		if !ok || seen[name] {
+			return false
+		}
+		seen[name] = true
+		if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+			value = value[1 : len(value)-1]
+		}
+		switch name {
+		case "q":
+			if !accept || !validQValue(value) {
+				return false
+			}
+		case "charset":
+			if !validCharsetName(value) {
+				return false
+			}
+		case "boundary":
+			// The boundary is part of the recorded
+			// body being replayed anyway; it must
+			// still be a boundary, not prose.
+			if accept || !validBoundary(value) {
+				return false
+			}
+		case "level", "format":
+			if !validMediaToken(value, 16) {
+				return false
+			}
+		case "version":
+			if !validVersionValue(value) && !validMediaToken(value, 16) {
+				return false
+			}
+		case "type":
+			if accept || !validMediaType(value, false) ||
+				strings.Contains(value, ";") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validMediaToken reports whether s is an RFC 9110 token
+// (or the "*" wildcard) within the length cap.
+func validMediaToken(s string, max int) bool {
+	return s != "" && len(s) <= max && validHeaderName(s)
+}
+
+// boundaryInBody reports whether a Content-Type
+// boundary parameter actually delimits the recorded
+// body. A boundary that appears nowhere in the body is
+// an arbitrary string riding an allowlisted name — the
+// smuggle channel the value grammar cannot close on
+// shape alone (echo review 2026-12-23).
+func boundaryInBody(normalizedName, value, body string) bool {
+	if normalizedName != "content-type" {
+		return true
+	}
+	for _, param := range strings.Split(value, ";")[1:] {
+		name, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(name), "boundary") {
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			return v != "" && strings.Contains(body, v)
+		}
+	}
+	return true
+}
+
+func validBoundary(v string) bool {
+	if v == "" || len(v) > 70 || strings.HasSuffix(v, " ") {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		ok := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9') ||
+			strings.IndexByte("'()+_,-./:=? ", c) >= 0
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// validQValue reports whether v is an RFC 9110 qvalue.
+func validQValue(v string) bool {
+	if v == "0" || v == "1" {
+		return true
+	}
+	if len(v) < 3 || len(v) > 5 || v[1] != '.' ||
+		(v[0] != '0' && v[0] != '1') {
+		return false
+	}
+	for i := 2; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' || (v[0] == '1' && v[i] != '0') {
+			return false
+		}
+	}
+	return true
+}
+
+// validLanguageList validates language ranges
+// (en, en-US, zh-Hant-TW, *) with optional q weights.
+// A bare credential's subtags are too long or too many
+// to pass as a tag.
+func validLanguageList(v string, weights bool) bool {
+	items := strings.Split(v, ",")
+	if len(items) > 32 {
+		return false
+	}
+	for _, item := range items {
+		parts := strings.Split(strings.TrimSpace(item), ";")
+		if len(parts) > 2 || !validLanguageTag(strings.TrimSpace(parts[0])) {
+			return false
+		}
+		if len(parts) == 2 {
+			name, value, ok := strings.Cut(strings.TrimSpace(parts[1]), "=")
+			if !weights || !ok ||
+				!strings.EqualFold(strings.TrimSpace(name), "q") ||
+				!validQValue(strings.TrimSpace(value)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validLanguageTag(tag string) bool {
+	if tag == "*" {
+		return true
+	}
+	if tag == "" || len(tag) > 35 {
+		return false
+	}
+	subtags := strings.Split(tag, "-")
+	if len(subtags) > 8 {
+		return false
+	}
+	// A primary language subtag is 2-3 letters (i/x
+	// for grandfathered/private use); a longer first
+	// segment is a word, not a language.
+	if first := subtags[0]; len(first) > 3 ||
+		(len(first) == 1 && !strings.EqualFold(first, "i") &&
+			!strings.EqualFold(first, "x")) {
+		return false
+	}
+	for i, sub := range subtags {
+		if sub == "" || len(sub) > 8 {
+			return false
+		}
+		for j := 0; j < len(sub); j++ {
+			c := sub[j]
+			alpha := ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+			digit := '0' <= c && c <= '9'
+			if !alpha && (i == 0 || !digit) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validCharsetList(v string) bool {
+	items := strings.Split(v, ",")
+	if len(items) > 32 {
+		return false
+	}
+	for _, item := range items {
+		parts := strings.Split(strings.TrimSpace(item), ";")
+		if len(parts) > 2 || !validCharsetName(strings.TrimSpace(parts[0])) {
+			return false
+		}
+		if len(parts) == 2 {
+			name, value, ok := strings.Cut(strings.TrimSpace(parts[1]), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") ||
+				!validQValue(strings.TrimSpace(value)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validCharsetName accepts registered charset names
+// only: a bare credential is a valid token, so token
+// shape alone cannot keep it out of Accept-Charset.
+func validCharsetName(v string) bool {
+	if v == "*" {
+		return true
+	}
+	lower := strings.ToLower(v)
+	switch lower {
+	case "utf-8", "utf8", "us-ascii", "ascii", "shift_jis",
+		"shift-jis", "sjis", "euc-jp", "euc-kr", "gb2312",
+		"gbk", "gb18030", "big5", "big5-hkscs", "koi8-r",
+		"koi8-u", "macintosh", "ibm866", "tis-620",
+		"iso-2022-jp", "iso-2022-kr", "hz-gb-2312":
+		return true
+	}
+	for _, prefix := range []string{"iso-8859-", "windows-", "utf-"} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok {
+			rest = strings.TrimSuffix(strings.TrimSuffix(rest, "le"), "be")
+			if rest == "" || len(rest) > 4 {
+				return false
+			}
+			for i := 0; i < len(rest); i++ {
+				if rest[i] < '0' || rest[i] > '9' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// validMethodToken accepts known HTTP methods only: a
+// hyphenated credential is a valid token, so token
+// shape alone cannot keep it out of
+// Access-Control-Request-Method.
+func validMethodToken(v string) bool {
+	switch strings.ToUpper(v) {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE",
+		"OPTIONS", "TRACE", "CONNECT", "QUERY",
+		"PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE",
+		"LOCK", "UNLOCK", "PURGE":
+		return true
+	}
+	return false
+}
+
+func validHeaderNameList(v string) bool {
+	items := strings.Split(v, ",")
+	if len(items) > 32 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, item := range items {
+		name := strings.TrimSpace(item)
+		if !validMediaToken(name, 64) || seen[strings.ToLower(name)] {
+			return false
+		}
+		seen[strings.ToLower(name)] = true
+	}
+	return true
+}
+
+var versionValueRe = regexp.MustCompile(
+	`(?i)^v?\d{1,4}([._-]\d{1,4}){0,3}([._-]?(alpha|beta|rc|preview|stable|dev|snapshot)([._-]?\d{1,3})?)?$`)
+
+// validVersionValue accepts version spellings only:
+// 2, v2, 1.2.3, 1.2.3-beta.1, 2024-06-01, latest. An
+// opaque credential is none of those.
+func validVersionValue(v string) bool {
+	switch strings.ToLower(v) {
+	case "latest", "stable", "current":
+		return true
+	}
+	return versionValueRe.MatchString(v)
+}
+
 func replayUnsafeHeader(name string) bool {
 	if identityAssertionHeader(name) {
 		return true
@@ -1143,7 +1980,7 @@ func replayUnsafeHeader(name string) bool {
 	return false
 }
 
-func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string, as models.Identity) Trace {
+func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, respBody string, as models.Identity, scrubber *secretScrubber) Trace {
 	// B's auth headers are redacted by name as supplied,
 	// whatever shape the name has: a custom X-Access
 	// credential is still a credential in a log.
@@ -1151,27 +1988,35 @@ func traceOf(req *http.Request, status int, respHeader http.Header, reqBody, res
 	for name := range as.AuthHeaders {
 		authNames[strings.ToLower(name)] = true
 	}
+	scrub := scrubber.scrub
 	return Trace{
 		Method:          req.Method,
-		URL:             scrubTraceURL(req.URL.String()),
+		URL:             scrub(scrubTraceURL(req.URL.String())),
 		Status:          status,
-		RequestHeaders:  maskedHeaders(req.Header, authNames),
-		ResponseHeaders: maskedHeaders(respHeader, nil),
-		RequestBody:     maskBodySecrets(MaskCanaries(reqBody)),
-		ResponseBody:    maskBodySecrets(MaskCanaries(respBody)),
+		RequestHeaders:  maskedHeaders(req.Header, authNames, scrubber),
+		ResponseHeaders: maskedHeaders(respHeader, nil, scrubber),
+		RequestBody:     scrub(maskBodySecrets(MaskCanaries(reqBody))),
+		ResponseBody:    scrub(maskBodySecrets(MaskCanaries(respBody))),
 	}
 }
 
-func maskedHeaders(h http.Header, authNames map[string]bool) map[string]string {
+func maskedHeaders(h http.Header, authNames map[string]bool, scrubber *secretScrubber) map[string]string {
 	if len(h) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(h))
 	for name, values := range h {
+		// The name itself can carry the marker or an
+		// echoed credential (both are valid header
+		// tokens), and control bytes in either half
+		// would inject log lines (lane B).
+		safeName := sanitizeTraceHeaderText(
+			scrubber.scrub(MaskCanaries(name)))
+		var value string
 		switch {
 		case authNames[strings.ToLower(name)] || authShaped(name) ||
 			identityAssertionHeader(name) || replayUnsafeHeader(name):
-			out[name] = "<redacted>"
+			value = "<redacted>"
 		case urlBearingHeader(name):
 			// Location/Refresh values are URLs and can
 			// carry userinfo or credential query values;
@@ -1180,10 +2025,12 @@ func maskedHeaders(h http.Header, authNames map[string]bool) map[string]string {
 			for i, v := range values {
 				scrubbed[i] = scrubHeaderURL(v)
 			}
-			out[name] = strings.Join(scrubbed, ", ")
+			value = strings.Join(scrubbed, ", ")
 		default:
-			out[name] = scrubHeaderValueSecrets(MaskCanaries(strings.Join(values, ", ")))
+			value = scrubHeaderValueSecrets(MaskCanaries(strings.Join(values, ", ")))
 		}
+		out[safeName] = sanitizeTraceHeaderText(
+			scrubber.scrub(value))
 	}
 	return out
 }
@@ -1196,25 +2043,64 @@ var (
 	headerUserinfoRe = regexp.MustCompile(`(://)[^/@\s"'<>]+@`)
 	// Compound names count: refresh_token/csrf_token carry
 	// the credential word after a separator, where a \b
-	// anchor missed it (wave 2B).
-	headerCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)=(?:"[^"]*"|'[^']*'|[^&\s;,>"']+)`)
+	// anchor missed it (wave 2B). Dotted names
+	// (session.id, token.value), spaces around '=' and
+	// comma/semicolon inside the value are the same pair
+	// in another spelling (echo review 2026-12-23): a
+	// value class stopping at ',' or ';' left the tail
+	// of a secret containing one standing in the trace.
+	headerCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^&\s>"']+)`)
 	// Colon-shaped credential text ("password: …",
 	// "token: …") in an ordinary header value or body,
 	// with no '=' pair to key on (wave 9A). The
 	// credential word must be a whole name segment, so
 	// prose like "author: …" or "tokenize: …" stays
 	// readable.
-	credColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[_-]?key|authorization|authentication|auth|oauth|session|cookie|signature|hmac|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s;,>"']+)`)
+	credColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[ _-]?key|authorization|authentication|auth|oauth|session|cookie|signature|hmac|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)`)
 	// Bearer/Basic material standing in an ordinary header
 	// value or body, with no credential name to key on.
-	bearerMaterialRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	// The token charset is not alphanumerics only: a
+	// token containing '!' or ':' was left standing (or
+	// truncated) by the old class (echo review).
+	bearerMaterialRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;<>]{8,}`)
+	// Candidate name=value pairs for scrubCredPairs,
+	// including percent-encoded names and separators
+	// (tok%65n=…, token%3D…, token%3a…) no name pattern
+	// can judge without decoding (echo review).
+	credPairCandidateRe = regexp.MustCompile(`(?i)\b([a-z0-9_%.-]{1,128})(\s*(?:=|%3d|%253d|%3a)\s*)("[^"]*"|'[^']*'|[^\s&<>"']+)`)
 )
+
+// scrubCredPairs redacts candidate pairs whose name,
+// after peeling bounded percent-encoding, names
+// credential material. Benign pairs keep their spelling.
+func scrubCredPairs(s string) string {
+	return credPairCandidateRe.ReplaceAllStringFunc(s, func(match string) string {
+		parts := credPairCandidateRe.FindStringSubmatch(match)
+		name := parts[1]
+		for i := 0; i < 3; i++ {
+			if sensitiveParam(name) || authShaped(name) {
+				return parts[1] + parts[2] + "REDACTED"
+			}
+			un, err := url.QueryUnescape(name)
+			if err != nil || un == name {
+				break
+			}
+			name = un
+		}
+		if sensitiveParam(name) || authShaped(name) {
+			return parts[1] + parts[2] + "REDACTED"
+		}
+		return match
+	})
+}
 
 func scrubHeaderValueSecrets(v string) string {
 	v = headerUserinfoRe.ReplaceAllString(v, "${1}REDACTED@")
 	v = bearerMaterialRe.ReplaceAllString(v, "$1 REDACTED")
+	v = scrubCredPairs(v)
 	v = headerCredPairRe.ReplaceAllString(v, "$1=REDACTED")
-	return credColonRe.ReplaceAllString(v, "$1: REDACTED")
+	v = credColonRe.ReplaceAllString(v, "$1: REDACTED")
+	return credBareKeyRe.ReplaceAllString(v, "${1}${2}${3}${4}REDACTED${5}")
 }
 
 // Credential fields inside trace bodies (JSON, XML or
@@ -1222,12 +2108,78 @@ func scrubHeaderValueSecrets(v string) string {
 // trace copy must not carry passwords or tokens into logs.
 // Dotted keys, numeric/array/object values and XML
 // elements are the same field in another shape (wave 2B).
+// A key with a space ("api key") is the same field again
+// (echo review 2026-12-23).
 var (
-	bodyJSONSecretRe    = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_.-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)["']\s*:\s*")(?:\\.|[^"\\])*(")`)
-	bodyJSONNonStringRe = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_.-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)["']\s*:\s*)(?:-?\d[\d.eE+-]*|true|false|\[[^\]]*\]|\{[^}]*\})`)
+	bodyJSONSecretRe    = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']\s*:\s*")(?:\\.|[^"\\])*(")`)
+	bodyJSONNonStringRe = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']\s*:\s*)(?:-?\d[\d.eE+-]*|true|false|\[[^\]]*\]|\{[^}]*\})`)
 	bodyXMLSecretRe     = regexp.MustCompile(`(?i)<((?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)(\s[^>]*)?>[^<]*</[a-z0-9_:-]+>`)
-	bodyFormSecretRe    = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)=(?:"[^"]*"|'[^']*'|[^&\s;>"']+)`)
+	// <token value="…"/> carries the credential in an
+	// attribute under a benign name (echo review).
+	bodyXMLValueAttrRe = regexp.MustCompile(`(?i)<((?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)\b[^>]*?\bvalue\s*=\s*(?:"[^"]*"|'[^']*')`)
+	bodyFormSecretRe   = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^&\s>"']+)`)
+	// A credential key whose value is a container
+	// ({"token": {"nested": "…"}}) needs bracket
+	// matching, not a [^}]* pattern that stops at the
+	// first inner close and leaves the secret standing
+	// (echo review).
+	bodyJSONContainerKeyRe = regexp.MustCompile(`(?i)((?:["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']|[a-z0-9_.-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*:\s*)([\[{])`)
 )
+
+// maskJSONCredentialContainers replaces the whole
+// object/array value of a credential key with
+// "REDACTED", matching brackets outside strings. A
+// truncated container is redacted to the end of the
+// body: the trace must not keep its tail.
+func maskJSONCredentialContainers(s string) string {
+	var out strings.Builder
+	for {
+		loc := bodyJSONContainerKeyRe.FindStringSubmatchIndex(s)
+		if loc == nil {
+			out.WriteString(s)
+			return out.String()
+		}
+		open := loc[4] // start of the opening bracket group
+		end := matchingBracket(s, open)
+		out.WriteString(s[:loc[2]])
+		out.WriteString(s[loc[2]:loc[3]])
+		out.WriteString(`"REDACTED"`)
+		if end < 0 {
+			return out.String()
+		}
+		s = s[end:]
+	}
+}
+
+// matchingBracket returns the index just past the
+// bracket matching s[open], or -1 if there is none.
+func matchingBracket(s string, open int) int {
+	depth := 0
+	var quote byte
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
 
 // A JSON key spelled with a unicode escape
 // ("pass\u0077ord") decodes to a credential field no
@@ -1236,14 +2188,30 @@ var (
 // the exchange body stays raw for the oracle) (lane V).
 var bodyJSONEscapedKeyRe = regexp.MustCompile(`(?i)(["'][^"']*\\u[0-9a-f]{4}[^"']*["']\s*:\s*")(?:\\.|[^"\\])*(")`)
 
+// A credential key whose opening quote is missing —
+// password":"…" — is the same field again (fuzz wave
+// 2026-12-23): an earlier truncated value
+// (0"pAssword":"…) made the JSON pass consume the real
+// key's opening quote as its closing quote, leaving a
+// bare key no quoted-key or colon pattern could see, and
+// the secret stood in the trace. The value may also be
+// truncated at end of body with no closing quote. This
+// catch-all runs last in both scrubbers; over-redaction
+// is trace-only.
+var credBareKeyRe = regexp.MustCompile(`(?i)\b([a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)(["'])(\s*:\s*)(["'])(?:\\.|[^"\\])*(["']|$)`)
+
 func maskBodySecrets(s string) string {
 	s = bearerMaterialRe.ReplaceAllString(s, "$1 REDACTED")
+	s = maskJSONCredentialContainers(s)
 	s = bodyJSONEscapedKeyRe.ReplaceAllString(s, "${1}REDACTED${2}")
 	s = bodyJSONSecretRe.ReplaceAllString(s, "${1}REDACTED${2}")
 	s = bodyJSONNonStringRe.ReplaceAllString(s, `${1}"REDACTED"`)
+	s = bodyXMLValueAttrRe.ReplaceAllString(s, `<$1 value="REDACTED"`)
 	s = bodyXMLSecretRe.ReplaceAllString(s, "<$1$2>REDACTED</$1>")
 	s = credColonRe.ReplaceAllString(s, "$1: REDACTED")
-	return bodyFormSecretRe.ReplaceAllString(s, "$1=REDACTED")
+	s = scrubCredPairs(s)
+	s = bodyFormSecretRe.ReplaceAllString(s, "$1=REDACTED")
+	return credBareKeyRe.ReplaceAllString(s, "${1}${2}${3}${4}REDACTED${5}")
 }
 
 func urlBearingHeader(name string) bool {
@@ -1388,11 +2356,42 @@ func validateIdentityMaterial(as models.Identity) error {
 			"upgrade", "proxy-connection", "expect":
 			return fmt.Errorf("identity auth header %q cannot be sent as configured", name)
 		}
+		// Routing/conditional headers are not auth
+		// material (lane B): X-Original-URL/X-Rewrite-URL
+		// and forwarded-host assertions steer the replay
+		// to a different resource than the allowlist
+		// checked, Range/conditionals fetch a partial or
+		// cached representation the oracle misreads, and
+		// an idempotency key makes the server treat the
+		// replay as a duplicate. Refuse loudly rather
+		// than send a different request than planned.
+		// (Method-override headers are gated separately
+		// against the write opt-in.)
+		switch key {
+		case "x-original-url", "x-rewrite-url",
+			"x-forwarded-host", "x-forwarded-proto",
+			"x-forwarded-for", "forwarded", "destination",
+			"range", "if-range", "if", "if-match",
+			"if-none-match", "if-modified-since",
+			"if-unmodified-since", "idempotency-key",
+			"x-idempotency-key", "location", "set-cookie",
+			"www-authenticate", "refresh":
+			return fmt.Errorf("identity auth header %q is not auth material and cannot be sent", name)
+		}
+		if MaskCanaries(value) != value {
+			// B's credential carrying the canary marker
+			// would plant the proof in every request;
+			// an echo of it proves nothing.
+			return fmt.Errorf("identity auth header %q must not contain a canary marker", name)
+		}
 	}
 	seenCookies := map[string]bool{}
 	for name, value := range as.Cookies {
 		if !validHeaderName(name) || !validCookieValue(value) {
 			return fmt.Errorf("identity cookie %q is not safe to send", name)
+		}
+		if MaskCanaries(value) != value {
+			return fmt.Errorf("identity cookie %q must not contain a canary marker", name)
 		}
 		if seenCookies[strings.ToLower(name)] {
 			return fmt.Errorf("identity cookie %q is duplicated in another case", name)

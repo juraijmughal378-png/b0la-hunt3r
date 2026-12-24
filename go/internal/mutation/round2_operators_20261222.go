@@ -237,7 +237,86 @@ func embeddedOverrideVerbs(e PlanEntry) []string {
 // Keys are percent-decoded and case-folded, and ';' is a
 // separator alongside '&': stacks that split on either
 // must not hide a tunnel from the guard.
+// containsFoldASCII reports whether s contains needle
+// under ASCII case folding. needle must be lower-case.
+// Candidate starts are found with IndexAny on the first
+// letter, so scanning a large body is a bytealg search,
+// not a per-byte compare loop.
+func containsFoldASCII(s, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	if len(needle) > len(s) {
+		return false
+	}
+	first := needle[0]
+	candidates := string([]byte{first})
+	if 'a' <= first && first <= 'z' {
+		candidates += string([]byte{first - 'a' + 'A'})
+	}
+	for from := 0; from+len(needle) <= len(s); {
+		i := strings.IndexAny(s[from:], candidates)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		if start+len(needle) > len(s) {
+			return false
+		}
+		j := 1
+		for j < len(needle) {
+			c := s[start+j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				break
+			}
+			j++
+		}
+		if j == len(needle) {
+			return true
+		}
+		from = start + 1
+	}
+	return false
+}
+
+// mayContainOverrideCarrier is a necessary-condition gate
+// for the override scans (Lane F perf): every carrier
+// spelling — _method / method_override as a query/form
+// key (percent-encoded letters included), a JSON member
+// (\u-escaped letters included), an XML element or a
+// multipart part name — contains "_method" or
+// "method_override" under ASCII folding, a '%' or a
+// \u escape. Without one of those there is no carrier
+// to find, so a large body is not JSON-decoded once per
+// plan entry merely to confirm that. The gate can only
+// skip scans that would have found nothing; it never
+// skips a real carrier.
+//
+// The method_override arm searches "_override" instead
+// (perf sweep 2026-12-23): every "method_override"
+// contains it, so the gate stays necessary-condition,
+// and containsFoldASCII anchors on the needle's first
+// byte — '_' is rare in a JSON body, so the scan is one
+// bytealg pass, where anchoring on 'm' restarted the
+// search at every "items"/"number" in the body and was
+// the top CPU cost on the large-body operator bench.
+// A body with "_override" but no carrier merely pays
+// the scan the gate exists to skip; results are the
+// same either way.
+func mayContainOverrideCarrier(s string) bool {
+	return containsFoldASCII(s, "_method") ||
+		containsFoldASCII(s, "_override") ||
+		strings.Contains(s, "%") ||
+		strings.Contains(s, `\u`)
+}
+
 func pairOverrideValues(pairs string) []string {
+	if !mayContainOverrideCarrier(pairs) {
+		return nil
+	}
 	var values []string
 	for _, pair := range strings.FieldsFunc(pairs, func(r rune) bool {
 		return r == '&' || r == ';'
@@ -296,6 +375,9 @@ func bodyHasOverrideShape(body string) bool {
 // carries under its content type (see
 // embeddedOverrideVerbs).
 func bodyOverrideValues(body, contentType string) []string {
+	if !mayContainOverrideCarrier(body) {
+		return nil
+	}
 	essence, _, _ := strings.Cut(contentType, ";")
 	essence = strings.ToLower(strings.TrimSpace(essence))
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
@@ -329,37 +411,166 @@ func bodyOverrideValues(body, contentType string) []string {
 // only the last and hide a disagreeing carrier). A
 // non-string member is unknown, never ignored.
 func jsonOverrideValues(body string) []string {
-	dec := json.NewDecoder(strings.NewReader(body))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil
-	}
+	// Textual top-level scan (Lane F perf): only top-level
+	// member names matter, so nested values are skipped by
+	// balanced scanning instead of token-decoding every
+	// scalar in a large body on every plan entry that
+	// re-checks it. On a malformed body this may report a
+	// carrier a strict decoder would have stopped before
+	// reaching — over-classing destructive / refusing on
+	// disagreement, the fail-closed direction.
 	var values []string
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return values
+	scanTopLevelJSONMembers(body, func(key, rawValue string) bool {
+		if !isOverrideKey(key) {
+			return true
 		}
-		key, _ := keyTok.(string)
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return values
-		}
-		if !strings.EqualFold(key, "_method") &&
-			!strings.EqualFold(key, "method_override") {
-			continue
-		}
-		var value string
-		if err := json.Unmarshal(raw, &value); err == nil {
-			values = append(values, value)
-		} else {
+		switch {
+		case rawValue == "null":
+			values = append(values, "") // JSON null names no verb
+		case len(rawValue) > 0 && rawValue[0] == '"':
+			var value string
+			if err := json.Unmarshal([]byte(rawValue), &value); err == nil {
+				values = append(values, value)
+			} else {
+				values = append(values, unknownOverrideVerb)
+			}
+		default:
 			values = append(values, unknownOverrideVerb)
 		}
-	}
+		return true
+	})
 	return values
+}
+
+// scanTopLevelJSONMembers visits each top-level member of
+// a JSON object body with its decoded key and raw value
+// text, in document order (duplicates included), until
+// visit returns false. It is a scanner, not a validator:
+// callers that need validity check json.Valid first
+// (addBodyOverride does), and the safety caller treats
+// any carrier it finds as real (see jsonOverrideValues).
+func scanTopLevelJSONMembers(body string, visit func(key, rawValue string) bool) {
+	i := strings.IndexByte(body, '{')
+	if i < 0 {
+		return
+	}
+	i++
+	for i < len(body) {
+		switch body[i] {
+		case ' ', '\t', '\n', '\r', ',':
+			i++
+		case '}':
+			return
+		case '"':
+			end := scanJSONString(body, i)
+			if end < 0 {
+				return
+			}
+			if !isJSONKey(body, end) {
+				i = end
+				continue
+			}
+			var key string
+			if err := json.Unmarshal([]byte(body[i:end]), &key); err != nil {
+				return
+			}
+			colon := strings.IndexByte(body[end:], ':')
+			if colon < 0 {
+				return
+			}
+			valueStart := end + colon + 1
+			for valueStart < len(body) &&
+				(body[valueStart] == ' ' || body[valueStart] == '\t' ||
+					body[valueStart] == '\n' || body[valueStart] == '\r') {
+				valueStart++
+			}
+			valueEnd := scanJSONValueEnd(body, valueStart)
+			if valueEnd < 0 {
+				return
+			}
+			if !visit(key, body[valueStart:valueEnd]) {
+				return
+			}
+			i = valueEnd
+		default:
+			i++
+		}
+	}
+}
+
+// scanJSONValueEnd returns the index just past the JSON
+// value starting at start, or -1 if it is unterminated.
+// Containers are skipped balanced and string-aware.
+func scanJSONValueEnd(body string, start int) int {
+	if start >= len(body) {
+		return -1
+	}
+	switch body[start] {
+	case '"':
+		return scanJSONString(body, start)
+	case '{', '[':
+		depth := 0
+		for i := start; i < len(body); i++ {
+			switch body[i] {
+			case '"':
+				end := scanJSONString(body, i)
+				if end < 0 {
+					return -1
+				}
+				i = end - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return -1
+	default:
+		i := start
+		for i < len(body) {
+			switch body[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i
+			}
+			i++
+		}
+		return i
+	}
+}
+
+// isOverrideKey reports whether a JSON member name is a
+// method-override carrier spelling.
+func isOverrideKey(key string) bool {
+	return strings.EqualFold(key, "_method") ||
+		strings.EqualFold(key, "method_override")
+}
+
+// skipJSONRest consumes the remainder of a JSON container
+// whose opening delimiter was just read from dec,
+// validating as it goes without materialising the value.
+func skipJSONRest(dec *json.Decoder, opening json.Delim) error {
+	if opening != '{' && opening != '[' {
+		return nil // a closing delimiter: nothing to skip
+	}
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
 }
 
 // safetyForEntry classifies an entry by every verb that
@@ -370,11 +581,18 @@ func jsonOverrideValues(body string) []string {
 // safe carrier carrying _method=DELETE, is destructive,
 // gated and write-judged (wave 9C).
 func safetyForEntry(e PlanEntry) (class string, requiresAllowWrites bool, judge string) {
+	return safetyForEmbedded(e, embeddedOverrideVerbs(e))
+}
+
+// safetyForEmbedded is safetyForEntry with the embedded
+// verbs already computed, so ValidatePlanEntry does not
+// scan the body twice (Lane F perf).
+func safetyForEmbedded(e PlanEntry, embedded []string) (class string, requiresAllowWrites bool, judge string) {
 	if !isSafeVerb(e.Method) ||
 		(e.TargetMethod != "" && !isSafeVerb(e.TargetMethod)) {
 		return SafetyDestructive, true, JudgeWrite
 	}
-	for _, verb := range embeddedOverrideVerbs(e) {
+	for _, verb := range embedded {
 		if !isSafeVerb(verb) {
 			return SafetyDestructive, true, JudgeWrite
 		}
@@ -478,11 +696,15 @@ func ValidatePlanEntry(e PlanEntry) error {
 			"plan entry override carrier tunnels a verb other than its target %s",
 			e.TargetMethod)
 	}
-	class, requires, judge := safetyForEntry(e)
+	class, requires, judge := safetyForEmbedded(e, embedded)
 	if e.SafetyClass != class || e.RequiresAllowWrites != requires ||
 		e.OracleJudge != judge {
+		// %q on the caller-supplied class/judge (Lane F):
+		// unquoted, a newline in either would forge log
+		// lines through this error, the exact hole
+		// metadataSafe closes for the other fields.
 		return fmt.Errorf(
-			"plan entry safety %s/%t/%s understates or misjudges an effective verb of %s (want %s/%t/%s)",
+			"plan entry safety %q/%t/%q understates or misjudges an effective verb of %s (want %s/%t/%s)",
 			e.SafetyClass, e.RequiresAllowWrites, e.OracleJudge,
 			e.Method, class, requires, judge)
 	}
@@ -556,6 +778,14 @@ func newPlanCollector(cap int) *planCollector {
 	return &planCollector{seen: map[string]bool{}, cap: cap}
 }
 
+// full reports whether the collector is at its cap, so
+// operator loops can stop building (and validating)
+// entries that add would only drop (Lane F perf: a body
+// with thousands of ID occurrences otherwise built a
+// full entry — body copy, safety scan, validation —
+// per occurrence past the cap).
+func (c *planCollector) full() bool { return len(c.out) >= c.cap }
+
 func (c *planCollector) add(e PlanEntry) {
 	if len(c.out) >= c.cap || ValidatePlanEntry(e) != nil {
 		return
@@ -613,15 +843,40 @@ func recordedHeaderPresent(ex models.Exchange, header string) bool {
 // carrier, effective (the tunnel target, or the carrier
 // itself), and any method-override payload embedded in
 // the recorded URL or body (safetyForEntry, wave 9C).
+// operatorBaselineOK reports whether the recorded
+// Content-Type baseline is readable enough for an
+// operator plan that carries (and interprets) the
+// recorded body (Lane F): a present-but-duplicated,
+// empty or unreadable type — under any spelling
+// recordedContentType recognises — fails closed, as it
+// already did for verb/content-type swaps (wave 15B),
+// instead of the operators silently planning over the
+// first spelling HeaderValue happened to return. With
+// no recorded body the type is irrelevant and the plan
+// proceeds, mirroring VerbSwapPlan.
+func operatorBaselineOK(ex models.Exchange) bool {
+	if ex.RequestBody == "" {
+		return true
+	}
+	_, present, ok := recordedContentType(ex)
+	return !present || ok
+}
+
 func operatorEntry(ex models.Exchange, original, kind, effective string) PlanEntry {
-	ct, _ := models.HeaderValue(ex.RequestHeaders, "content-type")
+	// recordedContentType, not HeaderValue (Lane F): an
+	// underscore-spelled Content_Type is the recorded
+	// type and must be carried, not dropped to "".
+	ct, present, ok := recordedContentType(ex)
+	if !present || !ok {
+		ct = ""
+	}
 	e := PlanEntry{
 		Kind:           kind,
 		OriginalMethod: original,
 		Method:         original,
 		URL:            ex.URL,
 		Body:           ex.RequestBody,
-		ContentType:    strings.TrimSpace(ct),
+		ContentType:    ct,
 	}
 	if effective != original {
 		e.TargetMethod = effective
@@ -671,7 +926,8 @@ func replaceHits(s string, hits []hit) string {
 // or the exchange is not plannable.
 func IDSwapVariantPlan(ex models.Exchange, ownerID, otherID string) []PlanEntry {
 	original, ok := operatorBase(ex)
-	if !ok || ownerID == "" || otherID == "" || ownerID == otherID {
+	if !ok || ownerID == "" || otherID == "" || ownerID == otherID ||
+		!operatorBaselineOK(ex) {
 		return nil
 	}
 	c := newPlanCollector(MaxMutations)
@@ -683,13 +939,31 @@ func IDSwapVariantPlan(ex models.Exchange, ownerID, otherID string) []PlanEntry 
 	return c.out
 }
 
+// changedHits counts hits whose replacement differs
+// byte-wise from the matched spelling. A hit is not
+// automatically a change: an encoded spelling of the
+// owner ID can already equal the escaped spelling of
+// the other ID (the SwapIDs changed-flag case), and
+// counting it would emit a variant identical to the
+// recorded request, or claim locations it never moved.
+func changedHits(s string, hits []hit) int {
+	n := 0
+	for _, h := range hits {
+		if h.replacement != s[h.start:h.end] {
+			n++
+		}
+	}
+	return n
+}
+
 // addAllLocations swaps the owner ID at every location at
 // once (path, query, JSON/form body, common ID headers).
-// Emitted only when at least two locations carry the ID:
-// with one, it would duplicate Mutate. It catches stacks
-// that authorise one reference and bind another, where
-// every single-location swap is rejected for the reference
-// left behind.
+// Emitted only when at least two locations actually
+// change: with one, it would duplicate Mutate, and with
+// none it would replay the recorded request unchanged.
+// It catches stacks that authorise one reference and
+// bind another, where every single-location swap is
+// rejected for the reference left behind.
 func (c *planCollector) addAllLocations(ex models.Exchange, original, ownerID, otherID string) {
 	parts := splitURL(ex.URL)
 	locations := 0
@@ -699,21 +973,21 @@ func (c *planCollector) addAllLocations(ex models.Exchange, original, ownerID, o
 		for i := range hits {
 			hits[i].replacement = url.PathEscape(otherID)
 		}
+		locations += changedHits(path, hits)
 		path = replaceHits(path, hits)
-		locations += len(hits)
 	}
 	query := parts.query
 	if hits := pairHits(query, ownerID, false); len(hits) > 0 {
 		for i := range hits {
 			hits[i].replacement = url.QueryEscape(otherID)
 		}
+		locations += changedHits(query, hits)
 		query = replaceHits(query, hits)
-		locations += len(hits)
 	}
 	body := ex.RequestBody
 	if hits := bodySwapHits(ex, ownerID, otherID); len(hits) > 0 {
+		locations += changedHits(body, hits)
 		body = replaceHits(body, hits)
-		locations += len(hits)
 	}
 	var headers map[string]string
 	if validHeaderValue(otherID) {
@@ -738,11 +1012,13 @@ func (c *planCollector) addAllLocations(ex models.Exchange, original, ownerID, o
 			for i := range hits {
 				hits[i].replacement = otherID
 			}
-			if headers == nil {
-				headers = map[string]string{}
+			if changed := changedHits(h.Value, hits); changed > 0 {
+				if headers == nil {
+					headers = map[string]string{}
+				}
+				headers[name] = replaceHits(h.Value, hits)
+				locations += changed
 			}
-			headers[name] = replaceHits(h.Value, hits)
-			locations += len(hits)
 		}
 	}
 	if locations < 2 {
@@ -765,18 +1041,16 @@ func (c *planCollector) addAllLocations(ex models.Exchange, original, ownerID, o
 // values), replacements filled in, in document order.
 // Type-confusion global IDs are never included.
 func bodySwapHits(ex models.Exchange, ownerID, otherID string) []hit {
-	hits := globalIDHits(ex.RequestBody, ownerID, otherID, false)
-	for _, h := range jsonHits(ex.RequestBody, ownerID, otherID) {
-		if !overlapsAny(h, hits) {
-			hits = append(hits, h)
-		}
-	}
+	// Linear merge + sort.Slice (Lane F): the old
+	// overlapsAny-per-hit scan and insertion sort were
+	// both quadratic in hit count.
+	hits := appendNonOverlapping(
+		globalIDHits(ex.RequestBody, ownerID, otherID, false),
+		jsonHits(ex.RequestBody, ownerID, otherID))
 	if len(hits) > 0 {
-		for i := 1; i < len(hits); i++ { // insertion sort: hits are few
-			for j := i; j > 0 && hits[j].start < hits[j-1].start; j-- {
-				hits[j], hits[j-1] = hits[j-1], hits[j]
-			}
-		}
+		sort.Slice(hits, func(i, j int) bool {
+			return hits[i].start < hits[j].start
+		})
 		return hits
 	}
 	if formAllowed(ex) {
@@ -799,6 +1073,9 @@ func bodySwapHits(ex models.Exchange, ownerID, otherID string) []hit {
 func (c *planCollector) addDuplicates(ex models.Exchange, original, ownerID, otherID string) {
 	parts := splitURL(ex.URL)
 	for _, name := range distinctHitNames(pairHits(parts.query, ownerID, false)) {
+		if c.full() {
+			return
+		}
 		if paramCarriesValue(parts.query, name, otherID) {
 			continue
 		}
@@ -816,6 +1093,9 @@ func (c *planCollector) addDuplicates(ex models.Exchange, original, ownerID, oth
 		return
 	}
 	for _, name := range distinctHitNames(pairHits(ex.RequestBody, ownerID, true)) {
+		if c.full() {
+			return
+		}
 		if paramCarriesValue(ex.RequestBody, name, otherID) {
 			continue
 		}
@@ -887,6 +1167,9 @@ func (c *planCollector) addTypeFlips(ex models.Exchange, original, ownerID, othe
 		return
 	}
 	for i := 0; i < len(body); {
+		if c.full() {
+			return
+		}
 		switch ch := body[i]; {
 		case ch == '"':
 			end := scanJSONString(body, i)
@@ -951,14 +1234,23 @@ func (c *planCollector) addEncoded(ex models.Exchange, original, ownerID, otherI
 		return
 	}
 	single := fullPercentEncode(otherID)
-	if single == url.PathEscape(otherID) {
-		return // encoding would not change the request
-	}
-	for _, variant := range []struct{ name, replacement string }{
+	variants := []struct{ name, replacement string }{
 		{"percent-encoded", single},
 		{"double percent-encoded", strings.ReplaceAll(single, "%", "%25")},
-	} {
+	}
+	if single == url.PathEscape(otherID) {
+		// Single encoding would not change the request
+		// (every byte of otherID is one PathEscape
+		// escapes, e.g. otherID "/"), but the double
+		// encoding still would — Lane F: the old early
+		// return dropped both variants.
+		variants = variants[1:]
+	}
+	for _, variant := range variants {
 		for _, h := range hits {
+			if c.full() {
+				return
+			}
 			e := operatorEntry(ex, original, KindIDSwapEncoded, original)
 			e.URL = parts.withPath(replaceAt(parts.path, h.start, h.end, variant.replacement))
 			e.Carrier = "path"
@@ -1052,7 +1344,7 @@ var overrideTargets = []string{"PUT", "PATCH", "DELETE"}
 // carrier verb looks like.
 func MethodOverridePlan(ex models.Exchange) []PlanEntry {
 	original, ok := operatorBase(ex)
-	if !ok {
+	if !ok || !operatorBaselineOK(ex) {
 		return nil
 	}
 	switch original {
@@ -1132,12 +1424,9 @@ func (c *planCollector) addBodyOverride(ex models.Exchange, original string) {
 	body := ex.RequestBody
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-		if ct, present := models.HeaderValue(ex.RequestHeaders, "content-type"); present {
-			essence, _, _ := strings.Cut(ct, ";")
-			essence = strings.ToLower(strings.TrimSpace(essence))
-			if essence != "application/json" && !strings.HasSuffix(essence, "+json") {
-				return // recorded as non-JSON: do not invent the baseline
-			}
+		if ct, present, ctOK := recordedContentType(ex); present &&
+			(!ctOK || !isJSONMediaType(ct)) {
+			return // recorded as non-JSON (or unreadable): do not invent the baseline
 		}
 		if jsonObjectHasKey(trimmed, overrideParamCarriers...) {
 			return
@@ -1181,18 +1470,17 @@ func (c *planCollector) addBodyOverride(ex models.Exchange, original string) {
 // jsonObjectHasKey reports whether the JSON object body
 // has any of keys as a top-level member (case-insensitive).
 func jsonObjectHasKey(body string, keys ...string) bool {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(body), &obj); err != nil {
-		return false
-	}
-	for name := range obj {
+	found := false
+	scanTopLevelJSONMembers(body, func(name, _ string) bool {
 		for _, key := range keys {
 			if strings.EqualFold(name, key) {
-				return true
+				found = true
+				return false
 			}
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 // --- header probes -------------------------------------------------
@@ -1223,7 +1511,7 @@ var rewriteProbeHeaders = []string{"X-Original-URL", "X-Rewrite-URL"}
 func HeaderProbePlan(ex models.Exchange, ownerID, otherID string) []PlanEntry {
 	original, ok := operatorBase(ex)
 	if !ok || ownerID == "" || otherID == "" || ownerID == otherID ||
-		!validHeaderValue(otherID) {
+		!validHeaderValue(otherID) || !operatorBaselineOK(ex) {
 		return nil
 	}
 	c := newPlanCollector(MaxMutations)

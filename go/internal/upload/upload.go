@@ -761,10 +761,7 @@ func isTraversalFilename(name string) bool {
 	decoded = strings.ReplaceAll(decoded, "\xc0\xae", ".")
 	// Fullwidth and unicode slash spellings some servers
 	// normalise to separators (wave 6).
-	decoded = strings.NewReplacer(
-		"\uff0f", "/", "\u2215", "/", "\u29f8", "/",
-		"\uff3c", `\`, "\u29f5", `\`,
-	).Replace(decoded)
+	decoded = perfReplacer1.Replace(decoded)
 	if strings.Contains(decoded, "../") || strings.Contains(decoded, `..\`) ||
 		strings.Contains(decoded, "..;/") || strings.Contains(decoded, `..;\`) ||
 		strings.HasSuffix(decoded, "/..") || strings.HasSuffix(decoded, `\..`) ||
@@ -1301,3 +1298,10 @@ func sortedStatuses(set map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\uff0f", "/", "\u2215", "/", "\u29f8", "/",
+	"\uff3c", `\`, "\u29f5", `\`)

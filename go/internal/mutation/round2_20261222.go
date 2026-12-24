@@ -42,7 +42,8 @@ package mutation
 // and TRACE/CONNECT are never proposed as swap targets.
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -387,27 +388,42 @@ func jsonIDFields(body string) []idField {
 			return nil
 		}
 		seen[name] = true
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
+		// Token-stream the value (Lane F perf): the old
+		// RawMessage decode copied every top-level value,
+		// including large nested non-ID containers, just
+		// to discard most of them.
+		valTok, err := dec.Token()
+		if err != nil {
 			return nil
 		}
-		if !isIDFieldName(name) {
-			continue
-		}
-		if len(raw) > 0 && raw[0] == '"' {
-			var s string
-			if err := json.Unmarshal(raw, &s); err != nil {
+		switch v := valTok.(type) {
+		case string:
+			if isIDFieldName(name) {
+				fields = append(fields, idField{name, v})
+			}
+		case json.Number:
+			// Numbers keep their JSON literal.
+			if isIDFieldName(name) {
+				fields = append(fields, idField{name, v.String()})
+			}
+		case json.Delim:
+			if err := skipJSONRest(dec, v); err != nil {
 				return nil
 			}
-			fields = append(fields, idField{name, s})
-			continue
+		default:
+			// bool/null are not carried.
 		}
-		// Numbers keep their JSON literal; anything else
-		// (bool/null/object/array) is not carried. The
-		// raw value came from a validating decoder, so a
-		// leading digit or '-' is a well-formed number.
-		if len(raw) > 0 && (raw[0] == '-' || '0' <= raw[0] && raw[0] <= '9') {
-			fields = append(fields, idField{name, string(raw)})
+		if len(fields) > 4*MaxRound2IDFields {
+			// Keep only the smallest MaxRound2IDFields so
+			// far: the final capped set is a subset of
+			// those plus later fields, so a body with
+			// thousands of ID fields does not retain them
+			// all (Lane F perf). The cap outcome is
+			// unchanged.
+			sort.Slice(fields, func(a, b int) bool {
+				return fields[a].name < fields[b].name
+			})
+			fields = fields[:MaxRound2IDFields]
 		}
 	}
 	if tok, err := dec.Token(); err != nil {
@@ -418,7 +434,7 @@ func jsonIDFields(body string) []idField {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil // trailing data after the object
 	}
-	sort.Slice(fields, func(i, j int) bool { return fields[i].name < fields[j].name })
+	sort.Slice(fields, func(a, b int) bool { return fields[a].name < fields[b].name })
 	if len(fields) > MaxRound2IDFields {
 		fields = fields[:MaxRound2IDFields]
 	}
@@ -677,24 +693,36 @@ func Round2Plan(ex models.Exchange) []PlanEntry {
 	return out
 }
 
-// planKey is a stable serialisation of an entry for
+// planKey is a stable hash of an entry for
 // determinism checks and deduplication: every field that
 // changes what would be sent or how it is gated/judged,
 // headers and fields included (headers sorted by name).
 func planKey(e PlanEntry) string {
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%s",
+	// Length-prefixed fields (Lane F, see writeKeyField):
+	// the old \x00-joined form let a body containing \x00
+	// shift a field boundary and collide with a distinct
+	// entry, which deduplication then dropped.
+	h := sha256.New()
+	for _, field := range []string{
 		e.Kind, e.OriginalMethod, e.Method, e.TargetMethod,
 		e.Carrier, e.URL, e.Body, e.ContentType,
-		e.RequiresAllowWrites, e.SafetyClass, e.OracleJudge,
-		strings.Join(e.Fields, "\x01"))
+		e.SafetyClass, e.OracleJudge,
+	} {
+		writeKeyField(h, field)
+	}
+	fmt.Fprintf(h, "%t;%d;", e.RequiresAllowWrites, len(e.Fields))
+	for _, field := range e.Fields {
+		writeKeyField(h, field)
+	}
 	names := make([]string, 0, len(e.Headers))
 	for name := range e.Headers {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	fmt.Fprintf(h, "%d;", len(names))
 	for _, name := range names {
-		fmt.Fprintf(&b, "\x00%s=%s", name, e.Headers[name])
+		writeKeyField(h, name)
+		writeKeyField(h, e.Headers[name])
 	}
-	return b.String()
+	return hex.EncodeToString(h.Sum(nil))
 }

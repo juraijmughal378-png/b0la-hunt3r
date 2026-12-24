@@ -40,8 +40,11 @@ package mutation
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net/url"
 	"sort"
@@ -171,6 +174,9 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 
 	parts := splitURL(ex.URL)
 	for _, hit := range pathHits(parts.path, ownerID) {
+		if len(out) >= MaxMutations {
+			return out
+		}
 		m := base
 		m.Kind = KindPath
 		m.URL = parts.withPath(replaceAt(parts.path, hit.start, hit.end, url.PathEscape(otherID)))
@@ -178,21 +184,23 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 		add(m)
 	}
 	for _, hit := range pairHits(parts.query, ownerID, false) {
+		if len(out) >= MaxMutations {
+			return out
+		}
 		m := base
 		m.Kind = KindQuery
 		m.URL = parts.withQuery(replaceAt(parts.query, hit.start, hit.end, url.QueryEscape(otherID)))
 		m.Description = fmt.Sprintf("swap owner ID in query parameter %q", cleanName(hit.name))
 		add(m)
 	}
-	bodyHits := globalIDHits(ex.RequestBody, ownerID, otherID, opts.IncludeTypeConfusion)
-	for _, hit := range jsonHits(ex.RequestBody, ownerID, otherID) {
-		if overlapsAny(hit, bodyHits) {
-			continue // global-ID hit owns this span
-		}
-		bodyHits = append(bodyHits, hit)
-	}
+	bodyHits := appendNonOverlapping(
+		globalIDHits(ex.RequestBody, ownerID, otherID, opts.IncludeTypeConfusion),
+		jsonHits(ex.RequestBody, ownerID, otherID))
 	sort.Slice(bodyHits, func(i, j int) bool { return bodyHits[i].start < bodyHits[j].start })
 	for _, hit := range bodyHits {
+		if len(out) >= MaxMutations {
+			return out
+		}
 		m := base
 		m.Kind = KindJSONBody
 		m.Description = "swap owner ID in JSON " + hit.what + " field"
@@ -205,6 +213,9 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 	}
 	if formAllowed(ex) {
 		for _, hit := range pairHits(ex.RequestBody, ownerID, true) {
+			if len(out) >= MaxMutations {
+				return out
+			}
 			m := base
 			m.Kind = KindFormBody
 			m.Body = replaceAt(ex.RequestBody, hit.start, hit.end, url.QueryEscape(otherID))
@@ -219,6 +230,9 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 				continue
 			}
 			for _, hit := range findOccurrences(h.Value, []string{ownerID}) {
+				if len(out) >= MaxMutations {
+					return out
+				}
 				replaced := replaceAt(h.Value, hit.start, hit.end, otherID)
 				if !headerValueSafe(replaced) {
 					// The recorded value itself carries a
@@ -254,13 +268,26 @@ func SwapIDs(rawURL, from, to string) (string, bool) {
 	}
 	parts := splitURL(rawURL)
 	changed := false
+	// A hit is not automatically a change: an encoded
+	// spelling of from can already be byte-identical to
+	// the escaped spelling of to (space's query spelling
+	// "+" in a path, replaced by a literal "+" ID, is
+	// the fuzz-found case). Compare each component so
+	// the flag reports an actual ID change, and return
+	// the raw URL untouched when there is none (which
+	// also keeps splitURL's backslash canonicalisation
+	// from masquerading as a swap).
 	if hits := pathHits(parts.path, from); len(hits) > 0 {
-		parts.path = replaceAll(parts.path, hits, url.PathEscape(to))
-		changed = true
+		if replaced := replaceAll(parts.path, hits, url.PathEscape(to)); replaced != parts.path {
+			parts.path = replaced
+			changed = true
+		}
 	}
 	if hits := pairHits(parts.query, from, false); len(hits) > 0 {
-		parts.query = replaceAll(parts.query, hits, url.QueryEscape(to))
-		changed = true
+		if replaced := replaceAll(parts.query, hits, url.QueryEscape(to)); replaced != parts.query {
+			parts.query = replaced
+			changed = true
+		}
 	}
 	if !changed {
 		return rawURL, false
@@ -391,6 +418,27 @@ func overlapsAny(h hit, others []hit) bool {
 	return false
 }
 
+// appendNonOverlapping appends the extra hits that do
+// not overlap a base hit. Both lists are in document
+// order and internally non-overlapping (globalIDHits /
+// jsonHits), so one advancing pointer replaces the old
+// overlapsAny-per-hit scan, which was quadratic in hit
+// count on a body carrying many ID occurrences (Lane F).
+func appendNonOverlapping(base, extra []hit) []hit {
+	i := 0
+	for _, h := range extra {
+		for i < len(base) && base[i].end <= h.start {
+			i++
+		}
+		if i < len(base) && h.start < base[i].end &&
+			base[i].start < h.end {
+			continue // base hit owns this span
+		}
+		base = append(base, h)
+	}
+	return base
+}
+
 // globalIDHits finds whole-string Relay global IDs in
 // JSON string values naming the owner object and builds
 // the re-encoded replacement. The owner may be given as
@@ -419,8 +467,24 @@ func globalIDHits(body, ownerID, otherID string, includeConfusion bool) []hit {
 			return hits
 		}
 		if !isJSONKey(body, end) {
-			var value string
-			if err := json.Unmarshal([]byte(body[i:end]), &value); err == nil {
+			// Gate before decoding (Lane F perf): a
+			// global ID is a base64-alphabet token, so a
+			// plain (unescaped) string value carrying any
+			// other byte — prose, most titles — cannot be
+			// one and is not JSON-unmarshalled just to
+			// find out. An unescaped value is its own
+			// decoding; only an escaped spelling needs
+			// Unmarshal.
+			inner := body[i+1 : end-1]
+			value, plausible := inner, true
+			if strings.Contains(inner, `\`) {
+				if err := json.Unmarshal([]byte(body[i:end]), &value); err != nil {
+					plausible = false
+				}
+			} else if len(inner) < 4 || !base64Alphabet(inner) {
+				plausible = false
+			}
+			if plausible {
 				if h, ok := globalIDHit(value, ownerID, otherID,
 					ownerGlobal, ownerIsGlobal, otherGlobal, otherIsGlobal,
 					includeConfusion); ok {
@@ -432,6 +496,21 @@ func globalIDHits(body, ownerID, otherID string, includeConfusion bool) []hit {
 		i = end
 	}
 	return hits
+}
+
+// base64Alphabet reports whether every byte of s is in
+// either base64 alphabet (standard or URL-safe, padding
+// included) — a necessary condition for a global ID.
+func base64Alphabet(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' ||
+			'0' <= c && c <= '9' || c == '+' || c == '/' ||
+			c == '-' || c == '_' || c == '=') {
+			return false
+		}
+	}
+	return true
 }
 
 func globalIDHit(value, ownerID, otherID string,
@@ -496,7 +575,10 @@ func globalIDHit(value, ownerID, otherID string,
 // letter or digit is part of a larger token and skipped.
 func findOccurrences(s string, needles []string) []hit {
 	var hits []hit
-	seen := map[[2]int]bool{}
+	// Lazy seen map (Lane F perf): most strings searched
+	// contain no occurrence, and this runs per string
+	// value in a large body.
+	var seen map[[2]int]bool
 	for _, needle := range needles {
 		if needle == "" {
 			continue
@@ -509,6 +591,9 @@ func findOccurrences(s string, needles []string) []hit {
 			start := from + i
 			end := start + len(needle)
 			if boundaryOK(s, start, end) && !seen[[2]int{start, end}] {
+				if seen == nil {
+					seen = map[[2]int]bool{}
+				}
 				seen[[2]int{start, end}] = true
 				hits = append(hits, hit{start: start, end: end})
 			}
@@ -694,6 +779,27 @@ func jsonHits(body, ownerID, otherID string) []hit {
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') || !json.Valid([]byte(trimmed)) {
 		return nil
 	}
+	// Needles/replacement hoisted out of the per-string
+	// loop (Lane F perf): they depend only on the IDs,
+	// and rebuilding them (two JSON marshals, a unicode
+	// escape pass, a ReplaceAll) for every string value
+	// in a large body dominated this scan's allocations.
+	needles := []string{ownerID}
+	for _, needle := range []string{
+		jsonStringInner(ownerID, false), jsonStringInner(ownerID, true),
+		jsonUnicodeEscaped(ownerID), strings.ReplaceAll(ownerID, "/", `\/`)} {
+		dup := false
+		for _, have := range needles {
+			if have == needle {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			needles = append(needles, needle)
+		}
+	}
+	replacement := jsonStringInner(otherID, false)
 	var hits []hit
 	for i := 0; i < len(body); {
 		switch c := body[i]; {
@@ -704,13 +810,11 @@ func jsonHits(body, ownerID, otherID string) []hit {
 			}
 			if !isJSONKey(body, end) {
 				inner := body[i+1 : end-1]
-				needles := []string{ownerID, jsonStringInner(ownerID, false), jsonStringInner(ownerID, true),
-					jsonUnicodeEscaped(ownerID), strings.ReplaceAll(ownerID, "/", `\/`)}
 				for _, h := range findOccurrences(inner, needles) {
 					h.start += i + 1
 					h.end += i + 1
 					h.what = "string"
-					h.replacement = jsonStringInner(otherID, false)
+					h.replacement = replacement
 					hits = append(hits, h)
 				}
 			}
@@ -818,6 +922,22 @@ func numericEqual(a, b string) bool {
 	if !looseNumeric(b) {
 		return false
 	}
+	// Fast paths (perf sweep 2026-12-23): this runs for
+	// every number token in a recorded body, and the
+	// big.Rat parse below allocated two Rats per token
+	// even when both spellings were plain integers — the
+	// overwhelmingly common case, and one whose equality
+	// is exact integer equality. Identical spellings of a
+	// loose-numeric b are equal by the same argument the
+	// hostile-exponent bound below already relies on.
+	if a == b {
+		return true
+	}
+	if na, okA := plainIntSpelling(a); okA {
+		if nb, okB := plainIntSpelling(b); okB {
+			return na == nb
+		}
+	}
 	// A hostile exponent (1e1000000) must not turn the
 	// comparison into a big-number blow-up; beyond a
 	// generous bound only identical spellings are equal.
@@ -827,6 +947,34 @@ func numericEqual(a, b string) bool {
 	ra, okA := new(big.Rat).SetString(a)
 	rb, okB := new(big.Rat).SetString(b)
 	return okA && okB && ra.Cmp(rb) == 0
+}
+
+// plainIntSpelling returns the canonical spelling of a
+// plain integer (optional '-', digits only): leading
+// zeros dropped, "-0" folded to "0". ok is false for any
+// other shape, which numericEqual leaves to big.Rat.
+func plainIntSpelling(s string) (string, bool) {
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	}
+	if s == "" {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", false
+		}
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return "0", true
+	}
+	if neg {
+		return "-" + s, true
+	}
+	return s, true
 }
 
 // exponentMagnitude returns |exponent| of a numeric
@@ -934,13 +1082,23 @@ func jsonUnicodeEscaped(id string) string {
 // formAllowed reports whether the request body may be
 // read as form data: an explicit form content type, or
 // no recorded content type and a body that is not JSON.
-// A recorded non-form content type is respected.
+// A recorded non-form content type is respected, under
+// every spelling recordedContentType recognises (Lane F:
+// an underscore-spelled Content_Type: text/plain was
+// previously read as "missing" here, so a plain-text
+// body was form-swapped over a baseline that was never
+// form data — the wave 15B hole, in round 1). A
+// present-but-ambiguous/unreadable recorded type fails
+// closed for the same reason.
 func formAllowed(ex models.Exchange) bool {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
 	if trimmed == "" || trimmed[0] == '{' || trimmed[0] == '[' {
 		return false
 	}
-	if ct, ok := models.HeaderValue(ex.RequestHeaders, "content-type"); ok {
+	if ct, present, ok := recordedContentType(ex); present {
+		if !ok {
+			return false
+		}
 		essence, _, _ := strings.Cut(ct, ";")
 		return strings.EqualFold(strings.TrimSpace(essence), "application/x-www-form-urlencoded")
 	}
@@ -978,25 +1136,43 @@ func replaceAll(s string, hits []hit, replacement string) string {
 	return b.String()
 }
 
+// writeKeyField appends one length-prefixed field to a
+// deduplication key hash. Length prefixes, not separator
+// bytes (Lane F): a body can itself contain the old
+// \x00 separator, so two distinct entries whose fields
+// merely shifted a boundary across it collided and the
+// second was silently deduplicated away. The key is a
+// SHA-256 of the length-prefixed fields rather than the
+// serialisation itself, so deduplicating entries that
+// carry a large recorded body does not copy (and retain
+// in the seen map) the whole body per entry.
+func writeKeyField(w io.Writer, s string) {
+	fmt.Fprintf(w, "%d:", len(s))
+	// Chunked copy through a stack buffer: w.Write([]byte(s))
+	// would allocate a full copy of a large body per key.
+	var buf [4096]byte
+	for len(s) > 0 {
+		n := copy(buf[:], s)
+		_, _ = w.Write(buf[:n])
+		s = s[n:]
+	}
+}
+
 func mutationKey(m Mutation) string {
 	keys := make([]string, 0, len(m.Headers))
 	for k := range m.Headers {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	var b strings.Builder
-	b.WriteString(m.Kind)
-	b.WriteByte(0)
-	b.WriteString(m.Method)
-	b.WriteByte(0)
-	b.WriteString(m.URL)
-	b.WriteByte(0)
-	b.WriteString(m.Body)
+	h := sha256.New()
+	writeKeyField(h, m.Kind)
+	writeKeyField(h, m.Method)
+	writeKeyField(h, m.URL)
+	writeKeyField(h, m.Body)
+	fmt.Fprintf(h, "%d;", len(keys))
 	for _, k := range keys {
-		b.WriteByte(0)
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(m.Headers[k])
+		writeKeyField(h, k)
+		writeKeyField(h, m.Headers[k])
 	}
-	return b.String()
+	return hex.EncodeToString(h.Sum(nil))
 }

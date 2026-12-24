@@ -266,27 +266,124 @@ func validHeaderName(name string) bool {
 const maxIdentityLabelRunes = 128
 
 // labelKey is a label as it renders for comparison:
-// trimmed, with invisible format characters (joiners,
-// BOM, bidi controls — unicode.Cf) stripped, so
-// "anonymous\u200c" is the reserved label and
-// "alice\u200c" is not a second account beside "alice".
+// trimmed, invisible format characters (joiners, BOM,
+// bidi controls — unicode.Cf) and combining marks
+// stripped, Unicode spaces folded to one space, and
+// confusable spellings folded to the Latin letter
+// they render as. "anonymous\u200c", a combining-accent,
+// fullwidth, Cyrillic-homoglyph or mathematical-bold
+// spelling are all the reserved label, and none of
+// them is a second account beside the plain spelling
+// (review 2026-12-23: only the format-character
+// spelling was folded, so the others passed the
+// reserved-label gate and rendered as the anonymous
+// leg in reason strings).
 func labelKey(label string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
+		switch {
+		case unicode.Is(unicode.Cf, r),
+			unicode.Is(unicode.Mn, r),
+			unicode.Is(unicode.Me, r):
 			return -1
+		case unicode.Is(unicode.Zs, r):
+			return ' '
 		}
-		return r
+		return foldConfusable(r)
 	}, strings.TrimSpace(label))
+}
+
+// confusableFold maps homoglyph and accented
+// spellings to the plain Latin letter they render
+// as, keyed by lowercase rune (foldConfusable
+// lowercases before lookup, so capital spellings
+// fold too; comparisons are case-insensitive).
+var confusableFold = buildConfusableFold()
+
+func buildConfusableFold() map[rune]rune {
+	groups := map[rune]string{
+		'a': "аαɑàáâãäåāăąǎạả",
+		'c': "сϲçćĉċč",
+		'e': "еεèéêëēĕėęěẹẻẽ",
+		'h': "һ",
+		'i': "іιìíîïĩīĭįıịỉİ",
+		'j': "ј",
+		'k': "κ",
+		'l': "ĺļľŀłℓ",
+		'n': "ñńņň",
+		'o': "оοòóôõöøōŏőǒọỏơ",
+		'p': "рρ",
+		's': "ѕśŝşšșſ",
+		't': "τ",
+		'u': "υùúûüũūŭůűųǔụủ",
+		'v': "ν",
+		'x': "хχ",
+		'y': "уýÿŷ",
+	}
+	out := map[rune]rune{}
+	for plain, spellings := range groups {
+		for _, r := range spellings {
+			out[r] = plain
+		}
+	}
+	return out
+}
+
+// foldConfusable folds fullwidth, enclosed and
+// mathematical-alphanumeric spellings, plus the
+// homoglyph table above, to plain ASCII.
+func foldConfusable(r rune) rune {
+	switch {
+	case 'Ａ' <= r && r <= 'Ｚ':
+		return 'A' + (r - 'Ａ')
+	case 'ａ' <= r && r <= 'ｚ':
+		return 'a' + (r - 'ａ')
+	case '０' <= r && r <= '９':
+		return '0' + (r - '０')
+	case 'Ⓐ' <= r && r <= 'Ⓩ':
+		return 'A' + (r - 'Ⓐ')
+	case 'ⓐ' <= r && r <= 'ⓩ':
+		return 'a' + (r - 'ⓐ')
+	}
+	// Mathematical alphanumeric blocks are laid out
+	// A-Z then a-z (with a few reserved holes, whose
+	// folding is harmless for comparison).
+	for _, start := range []rune{
+		0x1D400, 0x1D434, 0x1D468, 0x1D49C, 0x1D4D0,
+		0x1D504, 0x1D538, 0x1D56C, 0x1D5A0, 0x1D5D4,
+		0x1D608, 0x1D63C, 0x1D670,
+	} {
+		if start <= r && r < start+52 {
+			if offset := r - start; offset < 26 {
+				return 'A' + offset
+			} else {
+				return 'a' + offset - 26
+			}
+		}
+	}
+	for _, start := range []rune{0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6} {
+		if start <= r && r < start+10 {
+			return '0' + (r - start)
+		}
+	}
+	if plain, ok := confusableFold[unicode.ToLower(r)]; ok {
+		return plain
+	}
+	return r
 }
 
 // validIdentityLabel reports whether a label is safe
 // report surface: valid UTF-8, non-empty once trimmed
 // and stripped of format characters, bounded length,
-// and free of control, bidi-override, zero-width-space
-// and BOM characters that could forge or reorder
-// report lines. Joiners (ZWNJ/ZWJ) stay allowed for
-// names that need them; labelKey strips them for
-// comparison so they cannot manufacture distinction.
+// and free of control and format characters (bidi
+// overrides/marks, zero-width space, BOM, annotation
+// anchors) that could forge or reorder report lines,
+// and free of the leg-reason format's own delimiters
+// (";", ":", em/en dash): a label carrying them
+// interpolates into a leg reason as a forged
+// "anonymous leg: ..." segment (review 2026-12-23).
+// Joiners (ZWNJ/ZWJ) stay allowed for names that need
+// them; labelKey strips them for comparison so they
+// cannot manufacture distinction.
 func validIdentityLabel(label string) bool {
 	if !utf8.ValidString(label) ||
 		utf8.RuneCountInString(label) > maxIdentityLabelRunes ||
@@ -297,10 +394,14 @@ func validIdentityLabel(label string) bool {
 		switch {
 		case unicode.IsControl(r):
 			return false
-		case r == '\u200b' || r == '\ufeff' || r == '\u2060':
+		case r == '\u2028' || r == '\u2029':
+			// Line/paragraph separators forge extra
+			// report lines like \n in renderers that
+			// honour them (lane C).
 			return false
-		case '\u202a' <= r && r <= '\u202e',
-			'\u2066' <= r && r <= '\u2069':
+		case unicode.Is(unicode.Cf, r) && r != '\u200c' && r != '\u200d':
+			return false
+		case r == ';' || r == ':' || r == '—' || r == '–':
 			return false
 		}
 	}

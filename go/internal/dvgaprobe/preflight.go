@@ -161,7 +161,7 @@ func ValidatePreflight(cfg Config) PreflightReport {
 
 	add("identities_distinct_named",
 		distinctNamedIdentities(cfg.Owner.Label, cfg.As.Label),
-		"owner and accessed-as are distinct named identities (printable labels, distinct as rendered — invisible format characters do not manufacture distinction)")
+		"owner and accessed-as are distinct named identities (printable labels, distinct as rendered — invisible format characters and confusable spellings do not manufacture distinction, and labels carry no leg-reason delimiters)")
 	add("identities_distinct_auth",
 		validAuthHeaders(cfg.Owner.Headers) &&
 			validAuthHeaders(cfg.As.Headers) &&
@@ -169,7 +169,7 @@ func ValidatePreflight(cfg Config) PreflightReport {
 		"identities carry distinct non-empty auth material as it reaches the wire (canonical names, scheme/whitespace-folded values, wire-ineffective headers like Host/Content-Type not counted; two labels for one account prove nothing)")
 	add("anonymous_label_reserved",
 		!reservedAnonymousLabel(cfg.Owner.Label, cfg.As.Label),
-		"neither identity uses the reserved \"anonymous\" label of the unauthenticated leg (format-character spellings included)")
+		"neither identity uses the reserved \"anonymous\" label of the unauthenticated leg (format-character and confusable spellings included)")
 	add("anonymous_leg_planned", true,
 		"every path is also judged unauthenticated (no auth headers) so disclosure is not mislabelled cross-account BOLA")
 

@@ -740,6 +740,12 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			msg = "directive condition must be a boolean"
 		} else if err != nil && err.Error() == "gqllab: boolean variable type mismatch" {
 			msg = "boolean variable type mismatch"
+		} else if err != nil && err.Error() == "gqllab: selection too complex" {
+			// Document-wide complexity budgets
+			// (root-spread expansion, Boolean-variable
+			// walk) refuse at parse time with the same
+			// fixed message selection validation uses.
+			msg = "selection too complex"
 		}
 		return map[string]any{"data": nil,
 			"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
@@ -810,6 +816,13 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 	// re-walking its chain) far past the cap from a
 	// single document.
 	validationBudget := new(int)
+	// Likewise one introspection-payload budget and
+	// one bulk-ids total for the whole operation:
+	// resetting either per field let aliased
+	// __schema walks / nodes roots each expand to
+	// their per-field cap (lane C).
+	introBudget := 0
+	nodesIDsTotal := 0
 	for _, f := range fields {
 		bad := func(msg string) map[string]any {
 			return map[string]any{"data": nil,
@@ -874,8 +887,15 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 				return bad("id argument required")
 			}
 		case "nodes":
-			if _, idsErr := f.argStringsStrict("ids", vars); idsErr != "" {
+			ids, idsErr := f.argStringsStrict("ids", vars)
+			if idsErr != "" {
 				return bad(idsErr)
+			}
+			if !f.skipped(vars) {
+				nodesIDsTotal += len(ids)
+				if nodesIDsTotal > MaxNodesIDsPerOperation {
+					return bad("too many ids")
+				}
 			}
 		case "updateDocument":
 			if msg := validateUpdateInput(f, vars); msg != "" {
@@ -905,10 +925,13 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 		// any field executes: types->fields->type
 		// branching must not let a short document expand
 		// unboundedly, and a sibling must not run first
-		// (wave15A). A directive-skipped introspection
-		// field builds nothing and is not judged.
+		// (wave15A). The budget is shared across every
+		// introspection field in the operation, so
+		// aliases cannot each spend it again (lane C).
+		// A directive-skipped introspection field
+		// builds nothing and is not judged.
 		if (f.Name == "__schema" || f.Name == "__type") && !f.skipped(vars) {
-			if _, within := introspectionPayload(f, vars, fragments); !within {
+			if _, within := introspectionPayload(f, vars, fragments, &introBudget); !within {
 				return bad("selection too complex")
 			}
 		}
@@ -934,6 +957,10 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 	}
 	data := map[string]any{}
 	var errs []any
+	// Execution rebuilds introspection payloads under
+	// the same shared per-operation budget validation
+	// judged, never a fresh one per field.
+	execIntroBudget := 0
 	for _, f := range fields {
 		if f.skipped(vars) {
 			// @skip/@include suppressed this field: it
@@ -955,7 +982,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			// it on, so discovery tooling (signals
 			// graphql module) can be exercised end to
 			// end. Schema shape only — no document data.
-			payload, _ := introspectionPayload(f, vars, fragments)
+			payload, _ := introspectionPayload(f, vars, fragments, &execIntroBudget)
 			if payload == nil {
 				data[f.Key] = nil
 			} else {
@@ -1495,8 +1522,19 @@ func RunProofs(ctx context.Context, base string, srv *Server) (Report, error) {
 				OwnerStatus:         200, ObjectID: GlobalID("1"),
 			}))
 		}
+		// Bound second run (2026-12-24): both runs must
+		// bind the same GraphQL operation + object IDs in
+		// the request body, not just the same endpoint —
+		// the object ID rides in variables/literals/batch,
+		// where URL binding cannot see it.
+		outcome := oracle.ConfirmTwiceGraphQL(
+			oracle.GraphQLBoundRun{Decision: decisions[0],
+				EndpointURL: url, RequestBody: rd.ex.RequestBody},
+			oracle.GraphQLBoundRun{Decision: decisions[1],
+				EndpointURL: url, RequestBody: rd.ex.RequestBody},
+		)
 		rep.Paths = append(rep.Paths, PathResult{
-			Path: rd.name, Decision: oracle.ConfirmTwice(decisions[0], decisions[1]),
+			Path: rd.name, Decision: outcome.Decision,
 			DurationMS: time.Since(t0).Milliseconds(),
 		})
 	}
@@ -1520,8 +1558,12 @@ func RunProofs(ctx context.Context, base string, srv *Server) (Report, error) {
 		delDecisions = append(delDecisions, res.Decision)
 		cleanup = cleanup && res.CleanupVerified
 	}
+	delBody := exchange(url, mDelete, map[string]any{"id": GlobalID("1")}).RequestBody
 	rep.Delete = PathResult{Path: "deleteDocument",
-		Decision:   oracle.ConfirmTwice(delDecisions[0], delDecisions[1]),
+		Decision: oracle.ConfirmTwiceGraphQL(
+			oracle.GraphQLBoundRun{Decision: delDecisions[0], EndpointURL: url, RequestBody: delBody},
+			oracle.GraphQLBoundRun{Decision: delDecisions[1], EndpointURL: url, RequestBody: delBody},
+		).Decision,
 		DurationMS: time.Since(t0).Milliseconds()}
 	rep.DeleteRuns = 2
 
@@ -1549,8 +1591,13 @@ func RunProofs(ctx context.Context, base string, srv *Server) (Report, error) {
 		updDecisions = append(updDecisions, res.Decision)
 		cleanup = cleanup && res.CleanupVerified
 	}
+	updBody := exchange(url, mUpdate, map[string]any{"input": map[string]any{
+		"id": GlobalID("1"), "ownerId": "bob", "body": "overwritten by bob"}}).RequestBody
 	rep.Update = PathResult{Path: "updateDocument",
-		Decision:   oracle.ConfirmTwice(updDecisions[0], updDecisions[1]),
+		Decision: oracle.ConfirmTwiceGraphQL(
+			oracle.GraphQLBoundRun{Decision: updDecisions[0], EndpointURL: url, RequestBody: updBody},
+			oracle.GraphQLBoundRun{Decision: updDecisions[1], EndpointURL: url, RequestBody: updBody},
+		).Decision,
 		DurationMS: time.Since(t0).Milliseconds()}
 	rep.UpdateRuns = 2
 	rep.CleanupOK = cleanup
