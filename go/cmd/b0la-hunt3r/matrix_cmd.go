@@ -42,20 +42,21 @@ import (
 // proof rules as verify-action.
 
 type matrixCheck struct {
-	Name          string `json:"name"`
-	Kind          string `json:"kind,omitempty"` // "write" (default), "read" or "function"
-	ReadURL       string `json:"read_url"`
-	ReadMethod    string `json:"read_method,omitempty"` // GET (default) or POST for a GraphQL query snapshot
-	ReadBody      string `json:"read_body,omitempty"`   // GraphQL query envelope when read_method=POST
-	WriteMethod   string `json:"write_method"`
-	WriteURL      string `json:"write_url"`
-	WriteBody     string `json:"write_body,omitempty"`
-	RestoreMethod string `json:"restore_method,omitempty"`
-	RestoreURL    string `json:"restore_url,omitempty"`
-	RestoreBody   string `json:"restore_body,omitempty"`
-	MarkerFile    string `json:"marker_file,omitempty"` // overrides --marker-file
-	PostReads     int    `json:"post_reads,omitempty"`  // settle polling, cap 5
-	SettleMS      int    `json:"settle_ms,omitempty"`   // settle delay, cap 10000
+	Name          string   `json:"name"`
+	Kind          string   `json:"kind,omitempty"` // "write" (default), "read" or "function"
+	ReadURL       string   `json:"read_url"`
+	ReadMethod    string   `json:"read_method,omitempty"` // GET (default) or POST for a GraphQL query snapshot
+	ReadBody      string   `json:"read_body,omitempty"`   // GraphQL query envelope when read_method=POST
+	WriteMethod   string   `json:"write_method"`
+	WriteURL      string   `json:"write_url"`
+	WriteBody     string   `json:"write_body,omitempty"`
+	RestoreMethod string   `json:"restore_method,omitempty"`
+	RestoreURL    string   `json:"restore_url,omitempty"`
+	RestoreBody   string   `json:"restore_body,omitempty"`
+	MarkerFile    string   `json:"marker_file,omitempty"` // overrides --marker-file
+	PostReads     int      `json:"post_reads,omitempty"`  // settle polling, cap 5
+	SettleMS      int      `json:"settle_ms,omitempty"`   // settle delay, cap 10000
+	SharedWith    []string `json:"shared_with,omitempty"` // identities legitimately sharing this object/function
 
 	// Function-kind fields: the recorded privileged
 	// request plus its proof expectation. Admin/As name
@@ -144,7 +145,22 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 	// markerless-delete (composite-token proof).
 	if fs.values["--marker-file"] == "" {
 		for _, check := range plan.Checks {
-			if !strings.EqualFold(strings.TrimSpace(check.Kind), "markerless-delete") &&
+			// A check declared shared with the
+			// accessed-as identity sends no traffic
+			// and needs no marker.
+			sharedAs := asLabel
+			if strings.EqualFold(strings.TrimSpace(check.Kind), "function") &&
+				strings.TrimSpace(check.As) != "" {
+				sharedAs = strings.TrimSpace(check.As)
+			}
+			declaredShared := false
+			for _, who := range check.SharedWith {
+				if strings.EqualFold(strings.TrimSpace(who), sharedAs) {
+					declaredShared = true
+				}
+			}
+			if !declaredShared &&
+				!strings.EqualFold(strings.TrimSpace(check.Kind), "markerless-delete") &&
 				strings.TrimSpace(check.MarkerFile) == "" {
 				fmt.Fprintln(stderr, "ERROR: --marker-file is required unless every check is markerless-delete")
 				return 2
@@ -173,6 +189,31 @@ func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	engine := fs.engine(true)
+
+	// Shared declarations are validated as a batch
+	// before any traffic: a shared_with label that is
+	// not in the identities file is almost certainly a
+	// typo, and silently not matching it would leave
+	// the shared-object false positive in place.
+	for _, check := range plan.Checks {
+		for _, who := range check.SharedWith {
+			if _, ok := byLabel[who]; !ok {
+				// Identity labels may differ in case in
+				// the file; accept a case-insensitive hit.
+				found := false
+				for label := range byLabel {
+					if strings.EqualFold(label, who) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					fmt.Fprintf(stderr, "ERROR: check %q: shared_with identity %q not in the identities file (no traffic sent)\n", check.Name, who)
+					return 2
+				}
+			}
+		}
+	}
 
 	// Function checks are validated as a batch before
 	// any traffic: unknown admin/as labels, admin == as,
@@ -401,6 +442,9 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		kind = "write"
 	}
 	row := matrixRow{Name: check.Name, Kind: kind, Method: strings.ToUpper(check.WriteMethod)}
+	if sharedRow, shared := matrixSharedRow(check, kind, as, row, start); shared {
+		return sharedRow
+	}
 	if kind == "function" {
 		return runMatrixFunctionCheck(engine, owner, as, check, defaultMarkerFile, byLabel, row, start)
 	}
@@ -470,7 +514,7 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 		row.Detail += " | second clean run refused: " + err.Error()
 		return row
 	}
-	decision := oracle.ConfirmTwice(res.Decision, second.Decision)
+	decision := confirmTwiceBound(res.Decision, second.Decision, res.Write.Exchange, second.Write.Exchange)
 	// The combined verdict replaces run 1's: a write not
 	// reproduced on the second clean run is INCONCLUSIVE,
 	// and must not keep run 1's CONFIRMED verdict, class,
@@ -483,6 +527,52 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	row.CleanupVerified = second.CleanupVerified
 	row.Detail = decision.Reason + " | cleanup: " + second.CleanupDetail
 	return row
+}
+
+// matrixSharedRow downgrades a check whose plan
+// declares the object/function legitimately shared
+// with the accessed-as identity (function checks: the
+// low-privilege identity, per-check as or matrix --as).
+// No traffic is sent: a sharee's legitimate access is
+// indistinguishable from BOLA/BFLA by response alone,
+// and sending a write/delete against a shared object
+// to "prove" it would mutate shared state for an
+// inconclusive verdict. A declaration naming only
+// other identities changes nothing.
+func matrixSharedRow(check matrixCheck, kind string, as models.Identity, row matrixRow, start time.Time) (matrixRow, bool) {
+	accessedAs := as.Label
+	if kind == "function" && strings.TrimSpace(check.As) != "" {
+		accessedAs = strings.TrimSpace(check.As)
+	}
+	for _, who := range check.SharedWith {
+		if !strings.EqualFold(strings.TrimSpace(who), accessedAs) {
+			continue
+		}
+		switch kind {
+		case "function":
+			row.Method = strings.ToUpper(strings.TrimSpace(check.Method))
+			if row.Method == "" {
+				row.Method = "GET"
+			}
+		case "markerless-delete":
+			row.Method = "DELETE"
+		case "read":
+			row.Method = matrixReadMethod(check)
+		}
+		if row.Name == "" {
+			row.Name = row.Method + " shared check"
+		}
+		row.Verdict = string(oracle.Inconclusive)
+		row.Class = ""
+		row.Rule = oracle.RuleSharedBaseline
+		row.Reportable = false
+		row.Candidate = false
+		row.CleanupVerified = true
+		row.Detail = fmt.Sprintf("declared shared with %s in the plan (shared_with); legitimate sharee access is indistinguishable from unauthorized access by response alone, so no traffic was sent and nothing needs cleanup", accessedAs)
+		row.DurationMillis = time.Since(start).Milliseconds()
+		return row, true
+	}
+	return row, false
 }
 
 // runMatrixReadCheck is the read half of the matrix:
@@ -598,7 +688,7 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 		row.DurationMillis = time.Since(start).Milliseconds()
 		return row
 	}
-	decision := confirmTwiceBound(judge(first, "", "", false, false), judge(second, "", "", false, false), first.Exchange.URL, second.Exchange.URL)
+	decision := confirmTwiceBound(judge(first, "", "", false, false), judge(second, "", "", false, false), first.Exchange, second.Exchange)
 	if decision.Reportable {
 		// Wave 14C fail-closed controls (see replay):
 		// an errored/refused/5xx control leg or a missing
@@ -633,7 +723,7 @@ func runMatrixReadCheck(engine *replay.Engine, owner, as models.Identity, ownerL
 		decision = confirmTwiceBound(
 			judge(first, negBody, unauthBody, negFailed, unauthFailed),
 			judge(second, negBody, unauthBody, negFailed, unauthFailed),
-			first.Exchange.URL, second.Exchange.URL)
+			first.Exchange, second.Exchange)
 		if decision.Reportable {
 			fresh, err := engine.ReplayFresh(context.Background(), read, as)
 			if err != nil {

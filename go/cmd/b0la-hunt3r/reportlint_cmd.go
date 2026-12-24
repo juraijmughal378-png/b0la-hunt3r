@@ -56,6 +56,7 @@ type reportLintFindingJSON struct {
 	Class                string   `json:"class"`
 	Action               string   `json:"action"`
 	Verdict              string   `json:"verdict"`
+	Rule                 string   `json:"rule"`
 	Severity             string   `json:"severity"`
 	Endpoint             string   `json:"endpoint"`
 	OwnerIdentity        string   `json:"owner_identity"`
@@ -90,6 +91,7 @@ func (d reportLintDocumentJSON) toDocument() reportlint.Document {
 			Class:                f.Class,
 			Action:               f.Action,
 			Verdict:              f.Verdict,
+			Rule:                 f.Rule,
 			Severity:             f.Severity,
 			Endpoint:             f.Endpoint,
 			OwnerIdentity:        f.OwnerIdentity,
@@ -112,10 +114,25 @@ func (d reportLintDocumentJSON) toDocument() reportlint.Document {
 // in the package's sorted order (errors first, then
 // code, finding id, message).
 type reportLintView struct {
-	Pass    bool                  `json:"pass"`
-	Summary reportLintSummaryView `json:"summary"`
-	Issues  []reportLintIssueView `json:"issues"`
+	Pass bool `json:"pass"`
+	// Lane BD 2026-12-24: lint is a shape gate over the
+	// supplied JSON; a pass does not verify authenticity
+	// or oracle confirmation (proof fields are claims in
+	// the document, not checked evidence).
+	AuthenticityVerified bool                  `json:"authenticity_verified"`
+	Note                 string                `json:"note"`
+	Summary              reportLintSummaryView `json:"summary"`
+	Issues               []reportLintIssueView `json:"issues"`
 }
+
+// reportLintHonestyNote is stated on the face of both
+// formats (lane BD 2026-12-24).
+const reportLintHonestyNote = "shape gate over the supplied report JSON only: " +
+	"a pass does not verify authenticity (no pack manifest or signature " +
+	"was checked) and does not confirm findings; proof fields are claims " +
+	"in the document. Authenticated findings travel as evidence packs " +
+	"verified with verify-pack (and --signature with an out-of-band " +
+	"public key)."
 
 type reportLintSummaryView struct {
 	Findings int `json:"findings"`
@@ -200,7 +217,9 @@ func cmdReportLint(argv []string, stdout, stderr io.Writer) int {
 		}
 	} else if asJSON {
 		view := reportLintView{
-			Pass: res.Pass(),
+			Pass:                 res.Pass(),
+			AuthenticityVerified: false,
+			Note:                 reportLintHonestyNote,
 			Summary: reportLintSummaryView{
 				Findings: res.Summary.Findings,
 				Errors:   res.Summary.Errors,
@@ -229,6 +248,7 @@ func cmdReportLint(argv []string, stdout, stderr io.Writer) int {
 			verdict = "FAIL"
 		}
 		fmt.Fprintf(stdout, "Report lint: %s\n", verdict)
+		fmt.Fprintf(stdout, "  note: %s\n", reportLintHonestyNote)
 		fmt.Fprintf(stdout, "  findings=%d errors=%d warnings=%d total=%d\n",
 			res.Summary.Findings, res.Summary.Errors,
 			res.Summary.Warnings, res.Summary.Total)

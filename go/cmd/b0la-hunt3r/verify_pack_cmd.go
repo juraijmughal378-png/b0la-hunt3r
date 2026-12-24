@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidence"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 )
 
@@ -35,7 +37,7 @@ import (
 // flags and supplied values are never echoed to
 // stderr/logs; problems come from packverify, which
 // never includes file contents.
-const verifyPackUsage = "usage: b0la-hunt3r verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>"
+const verifyPackUsage = "usage: b0la-hunt3r verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]"
 
 // verifyPackView is the verify-mode --json shape:
 // snake_case, counts and hashes only, problems always a
@@ -45,6 +47,12 @@ type verifyPackView struct {
 	Files       int      `json:"files"`
 	ChainSHA256 string   `json:"chain_sha256,omitempty"`
 	Problems    []string `json:"problems"`
+	// Signed is present only when --signature/--pubkey
+	// were supplied: true means the detached Ed25519
+	// signature verified against the recomputed chain
+	// and the operator-supplied key.
+	Signed      *bool  `json:"signed,omitempty"`
+	Fingerprint string `json:"public_key_fingerprint,omitempty"`
 }
 
 // verifyPackWriteView is the --write-manifest --json
@@ -59,12 +67,15 @@ type verifyPackWriteView struct {
 }
 
 func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
-	writeManifest, force, asJSON := false, false, false
+	writeManifest, force, asJSON, sign, keygen := false, false, false, false, false
+	signaturePath, signatureOut, pubkeyHex, keyOut := "", "", "", ""
 	seenFlag := map[string]bool{}
 	dir := ""
-	for _, arg := range argv {
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
 		switch arg {
-		case "--write-manifest", "--force", "--json":
+		case "--write-manifest", "--force", "--json", "--sign", "--keygen",
+			"--signature", "--signature-out", "--pubkey", "--key-out":
 			if seenFlag[arg] {
 				fmt.Fprintln(stderr, verifyPackUsage)
 				return 2
@@ -77,6 +88,28 @@ func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
 				force = true
 			case "--json":
 				asJSON = true
+			case "--sign":
+				sign = true
+			case "--keygen":
+				keygen = true
+			case "--signature", "--signature-out", "--pubkey", "--key-out":
+				// Value flags: the value is never echoed,
+				// including on a usage error.
+				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, verifyPackUsage)
+					return 2
+				}
+				i++
+				switch arg {
+				case "--signature":
+					signaturePath = argv[i]
+				case "--signature-out":
+					signatureOut = argv[i]
+				case "--pubkey":
+					pubkeyHex = argv[i]
+				case "--key-out":
+					keyOut = argv[i]
+				}
 			}
 		default:
 			// Anything else starting with "-" is an
@@ -94,7 +127,27 @@ func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
 	// --force only means something when writing; in
 	// verify mode it is a usage error, not a no-op, so a
 	// mistyped command cannot look like it re-sealed.
-	if dir == "" || (force && !writeManifest) {
+	// Signing and sealing are separate steps (seal,
+	// verify, then sign the verified chain), and a
+	// signature check needs both the detached file and
+	// the out-of-band public key.
+	if keygen {
+		// Key generation needs no pack directory; any
+		// other mode flag beside it is a usage error.
+		if dir != "" || writeManifest || sign || signaturePath != "" ||
+			signatureOut != "" || pubkeyHex != "" || keyOut == "" {
+			fmt.Fprintln(stderr, verifyPackUsage)
+			return 2
+		}
+		return verifyPackKeygen(keyOut, force, asJSON, stdout, stderr)
+	}
+	if dir == "" || keyOut != "" || (force && !writeManifest && !sign) ||
+		(sign && writeManifest) ||
+		(sign && signatureOut == "") ||
+		(!sign && signatureOut != "") ||
+		((signaturePath == "") != (pubkeyHex == "")) ||
+		(sign && signaturePath != "") ||
+		(writeManifest && signaturePath != "") {
 		fmt.Fprintln(stderr, verifyPackUsage)
 		return 2
 	}
@@ -105,11 +158,34 @@ func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
 	if writeManifest {
 		return verifyPackWriteManifest(dir, force, asJSON, stdout, stderr)
 	}
-	return verifyPackVerify(dir, asJSON, stdout, stderr)
+	if sign {
+		return verifyPackSign(dir, signatureOut, force, asJSON, stdout, stderr)
+	}
+	return verifyPackVerify(dir, asJSON, signaturePath, pubkeyHex, stdout, stderr)
 }
 
-func verifyPackVerify(dir string, asJSON bool, stdout, stderr io.Writer) int {
+func verifyPackVerify(dir string, asJSON bool, signaturePath, pubkeyHex string, stdout, stderr io.Writer) int {
 	res := packverify.VerifyDir(dir)
+	var signed *bool
+	fingerprint, signedAt := "", ""
+	if signaturePath != "" {
+		ok := false
+		signed = &ok
+		if res.Valid {
+			fp, at, err := checkPackSignature(signaturePath, pubkeyHex, res.ChainSHA256)
+			if err != nil {
+				res.Valid = false
+				res.Problems = append(res.Problems,
+					"detached signature does not verify: "+err.Error())
+			} else {
+				ok = true
+				fingerprint, signedAt = fp, at
+			}
+		} else {
+			res.Problems = append(res.Problems,
+				"detached signature not checked: pack itself does not verify")
+		}
+	}
 	if asJSON {
 		problems := res.Problems
 		if problems == nil {
@@ -122,6 +198,8 @@ func verifyPackVerify(dir string, asJSON bool, stdout, stderr io.Writer) int {
 			Files:       res.Files,
 			ChainSHA256: res.ChainSHA256,
 			Problems:    problems,
+			Signed:      signed,
+			Fingerprint: fingerprint,
 		}); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 2
@@ -130,7 +208,16 @@ func verifyPackVerify(dir string, asJSON bool, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Evidence pack verification (offline, hash-chain manifest)")
 		fmt.Fprintf(stdout, "  verified: %d file(s) match %s (chain sha256 %s)\n",
 			res.Files, packverify.ManifestFile, res.ChainSHA256)
-		fmt.Fprintln(stdout, "  note: the manifest is unsigned; this proves integrity against the sealed bytes, not authenticity against a full directory rewrite")
+		if signed != nil && *signed {
+			fmt.Fprintf(stdout, "  signed: detached Ed25519 signature verified (signer fingerprint %s, signed_at %s)\n", fingerprint, signedAt)
+			fmt.Fprintln(stdout, "  note: authenticity holds only if that key reached you out of band; signed_at is the signer's clock claim, not a timestamp authority")
+			if at, err := time.Parse(time.RFC3339, signedAt); err == nil &&
+				at.After(time.Now().Add(5*time.Minute)) {
+				fmt.Fprintln(stdout, "  WARNING: signed_at is in the future; the signer's clock or the signature date cannot be trusted as-is")
+			}
+		} else {
+			fmt.Fprintln(stdout, "  note: the manifest is unsigned; this proves integrity against the sealed bytes, not authenticity against a full directory rewrite")
+		}
 	} else {
 		fmt.Fprintln(stdout, "Evidence pack verification (offline, hash-chain manifest)")
 		fmt.Fprintf(stdout, "  FAILED: %d problem(s)\n", len(res.Problems))
@@ -145,46 +232,27 @@ func verifyPackVerify(dir string, asJSON bool, stdout, stderr io.Writer) int {
 }
 
 func verifyPackWriteManifest(dir string, force, asJSON bool, stdout, stderr io.Writer) int {
-	manifest, err := packverify.BuildFromDir(dir)
+	// Seal through evidence.SealManifest (lane D
+	// 2026-12-23): anchored descriptor, artefact
+	// allowlist, 0600, exclusive create without --force.
+	// The previous shape hashed via BuildFromDir and
+	// then wrote by path, so stray files were sealed
+	// into the pack (and verified afterwards), a
+	// symlinked pack directory was sealed through into
+	// its target, and swapping the directory between
+	// hashing and writing landed the manifest in a
+	// directory whose bytes were never hashed.
+	manifest, err := evidence.SealManifest(dir, force)
 	if err != nil {
-		// packverify errors name pack files, never
-		// contents or the supplied directory path.
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 2
-	}
-	// Refuse to seal an incomplete pack: a manifest over
-	// a directory missing a required artefact would
-	// only ever fail verification, and sealing it first
-	// would hide that until handoff.
-	covered := make(map[string]bool, len(manifest.Files))
-	for _, e := range manifest.Files {
-		covered[e.Name] = true
-	}
-	for _, req := range []string{packverify.PackFile, packverify.ReplayFile, packverify.ReportFile} {
-		if !covered[req] {
-			fmt.Fprintf(stderr, "ERROR: pack is missing required file %s; refusing to write %s\n",
-				req, packverify.ManifestFile)
-			return 2
-		}
-	}
-	raw, err := manifest.Marshal()
-	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 2
-	}
-	target := filepath.Join(dir, packverify.ManifestFile)
-	if _, err := os.Lstat(target); err == nil && !force {
-		fmt.Fprintf(stderr, "ERROR: %s already exists (use --force to overwrite)\n",
-			packverify.ManifestFile)
-		return 2
-	}
-	if err := writeManifest0600(dir, target, raw, force); err != nil {
-		if os.IsExist(err) {
+		if errors.Is(err, evidence.ErrManifestExists) {
 			fmt.Fprintf(stderr, "ERROR: %s already exists (use --force to overwrite)\n",
 				packverify.ManifestFile)
 			return 2
 		}
-		fmt.Fprintf(stderr, "ERROR: writing %s: %v\n", packverify.ManifestFile, err)
+		// SealManifest errors name only fixed pack
+		// artefacts, never contents, stray names or the
+		// supplied directory path.
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
 	if asJSON {
@@ -203,53 +271,6 @@ func verifyPackWriteManifest(dir string, force, asJSON bool, stdout, stderr io.W
 	}
 	fmt.Fprintf(stdout, "wrote %s covering %d file(s) (mode 0600, chain sha256 %s)\n",
 		packverify.ManifestFile, len(manifest.Files), manifest.ChainSHA256)
-	fmt.Fprintln(stdout, "  note: the manifest is unsigned; run verify-pack on the pack before handoff")
+	fmt.Fprintln(stdout, "  note: the manifest is unsigned; run verify-pack on the pack before handoff, or sign it with verify-pack --sign")
 	return 0
-}
-
-// writeManifest0600 writes the manifest at 0600,
-// mirroring negtest's artefact discipline: without force
-// it creates the file exclusively, so a manifest
-// appearing after the existence check is still never
-// clobbered; with force it writes a 0600 temp file in
-// the same directory and renames it over the target, so
-// the target is never a truncated half-write, never
-// keeps wider pre-existing permissions, and a symlinked
-// manifest is replaced itself rather than followed.
-func writeManifest0600(dir, target string, raw []byte, force bool) error {
-	if !force {
-		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Write(raw); err != nil {
-			_ = f.Close()
-			_ = os.Remove(target)
-			return err
-		}
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			_ = os.Remove(target)
-			return err
-		}
-		return f.Close()
-	}
-	tmp, err := os.CreateTemp(dir, ".manifest-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, target)
 }

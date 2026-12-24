@@ -76,6 +76,23 @@ func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "ERROR: --header must be 'Name: value' (value withheld)")
 			return 2
 		}
+		if !replay.CarryableHeader(name) {
+			// Replay carries only allowlisted recorded
+			// header values (lane B); refuse loudly
+			// instead of silently sending a different
+			// request than the operator wrote. Per-
+			// identity headers belong in the identities
+			// file.
+			fmt.Fprintln(stderr, "ERROR: --header name is not on the replay carry allowlist (negotiation/content/version headers only; put per-identity headers in the identities file)")
+			return 2
+		}
+		if !replay.CarryableHeaderValue(name, value) {
+			// The value must fit the header's own
+			// grammar or replay would drop it
+			// silently (echo review 2026-12-23).
+			fmt.Fprintln(stderr, "ERROR: --header value does not fit that header's grammar and would not be carried (value withheld)")
+			return 2
+		}
 		if strings.EqualFold(name, "Content-Type") {
 			hasContentType = true
 		}

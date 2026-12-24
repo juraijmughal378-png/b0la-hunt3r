@@ -56,6 +56,8 @@ type negtestFinding struct {
 	OwnerStatuses           []int  `json:"owner_statuses"`
 	RequestBody             string `json:"request_body"`
 	ContentType             string `json:"content_type"`
+	Verdict                 string `json:"verdict"`
+	Rule                    string `json:"rule"`
 }
 
 func (f negtestFinding) finding() negtest.Finding {
@@ -72,6 +74,8 @@ func (f negtestFinding) finding() negtest.Finding {
 		OwnerStatuses:           f.OwnerStatuses,
 		RequestBody:             f.RequestBody,
 		ContentType:             f.ContentType,
+		Verdict:                 f.Verdict,
+		Rule:                    f.Rule,
 	}
 }
 

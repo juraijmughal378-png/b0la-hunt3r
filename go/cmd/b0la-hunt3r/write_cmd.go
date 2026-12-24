@@ -472,7 +472,7 @@ func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
 		return 3
 	}
 	printWriteResult(stdout, "run 2", second)
-	decision := oracle.ConfirmTwice(first.Decision, second.Decision)
+	decision := confirmTwiceBound(first.Decision, second.Decision, first.Write.Exchange, second.Write.Exchange)
 	if !decision.Reportable {
 		fmt.Fprintf(stdout, "  NOT REPORTABLE: %s — %s\n", decision.Verdict, decision.Reason)
 		// Write JSON here too: a stale --json-out from

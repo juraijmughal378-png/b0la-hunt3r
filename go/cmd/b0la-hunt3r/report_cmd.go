@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/clientreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidenceindex"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/labplan"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packsign"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/planlint"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replayplan"
@@ -348,13 +351,33 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // optionally an authz-matrix JSON) into one client-grade
 // report: executive summary (confirmed only), per-finding
 // proof/remediation/retest, methodology, scope and honest
-// limitations. Offline; sends no traffic.
+// limitations. --taxonomy opts in to the finding-taxonomy
+// section (both formats): descriptors are completed only
+// from what each pack proves, so a horizontal finding
+// whose pack records no identifier location renders
+// unclassified with the reason shown — use the taxonomy
+// command with full descriptors for family labelling.
+// Each pack's integrity labelling is established here
+// (2026-12-24): a sibling manifest.json is verified with
+// packverify.VerifyDir on the pack's directory, and a
+// manifest.sig.json beside/inside that directory is
+// recorded as present-but-not-verified — no key reaches
+// this command, so signature verification (and any
+// authenticity claim) stays with verify-pack --signature.
+// Offline; sends no traffic.
 func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]"
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
 	values := map[string]string{}
+	includeTaxonomy := false
 	var packPaths []string
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
+		case "--taxonomy":
+			if includeTaxonomy {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			includeTaxonomy = true
 		case "--title", "--client", "--date", "--matrix", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
@@ -378,6 +401,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 	in := clientreport.Input{
 		Title: values["--title"], Client: values["--client"], Date: values["--date"],
 		Owner: values["--owner"], AccessedAs: values["--as"],
+		IncludeTaxonomy: includeTaxonomy,
 	}
 	for _, path := range packPaths {
 		raw, err := os.ReadFile(path)
@@ -391,6 +415,8 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		in.Packs = append(in.Packs, pack)
+		in.PackIntegrity = append(in.PackIntegrity,
+			packIntegrityFor(path))
 	}
 	if values["--matrix"] != "" {
 		raw, err := os.ReadFile(values["--matrix"])
@@ -431,4 +457,53 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprint(stdout, out)
 	return 0
+}
+
+// packIntegrityFor establishes the integrity labelling
+// for one pack file supplied to client-report. The pack
+// directory is the directory holding the pack file: a
+// sibling manifest.json there is verified end to end
+// with packverify.VerifyDir (hash-chain integrity of the
+// pack files only — the manifest is unsigned, so this
+// never establishes who produced the pack), and no
+// manifest is reported absent rather than assumed. A
+// regular manifest.sig.json beside the pack directory
+// (its parent) or inside it is recorded as present but
+// NOT verified: this command holds no key, the file is
+// never opened or read, and a directory, symlink or
+// FIFO wearing the name does not count. A signature
+// inside a sealed pack directory also makes VerifyDir
+// fail (uncovered file); both facts are reported, as in
+// evidence-index. Presence in a shared parent directory
+// is attributed to every pack under it — it says a
+// signature document is there, never that it covers
+// this pack.
+func packIntegrityFor(packPath string) clientreport.PackIntegrity {
+	dir := filepath.Dir(packPath)
+	pi := clientreport.PackIntegrity{
+		Manifest:  clientreport.ManifestAbsent,
+		Signature: clientreport.SignatureAbsent,
+	}
+	if _, err := os.Lstat(filepath.Join(dir, packverify.ManifestFile)); err == nil {
+		if packverify.VerifyDir(dir).Valid {
+			pi.Manifest = clientreport.ManifestVerified
+		} else {
+			pi.Manifest = clientreport.ManifestInvalid
+		}
+	} else if !os.IsNotExist(err) {
+		// Present but uninspectable: fail closed, never
+		// report it as absent or verified.
+		pi.Manifest = clientreport.ManifestInvalid
+	}
+	for _, candidate := range []string{
+		filepath.Join(filepath.Dir(dir), packsign.SignatureFile),
+		filepath.Join(dir, packsign.SignatureFile),
+	} {
+		if info, err := os.Lstat(candidate); err == nil &&
+			info.Mode().IsRegular() {
+			pi.Signature = clientreport.SignaturePresentUnverified
+			break
+		}
+	}
+	return pi
 }

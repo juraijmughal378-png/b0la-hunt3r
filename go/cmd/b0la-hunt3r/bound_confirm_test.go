@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 )
 
@@ -20,14 +21,14 @@ func boundDecision() oracle.Decision {
 func TestConfirmTwiceBoundReadPath(t *testing.T) {
 	d := boundDecision()
 	same := confirmTwiceBound(d, d,
-		"https://api.example.test/items/42?utm_source=x",
-		"https://API.example.test:443/items/42")
+		models.Exchange{Method: "GET", URL: "https://api.example.test/items/42?utm_source=x"},
+		models.Exchange{Method: "GET", URL: "https://API.example.test:443/items/42"})
 	if !same.Reportable || same.Verdict != oracle.Confirmed {
 		t.Fatalf("same object must reproduce: %+v", same)
 	}
 	other := confirmTwiceBound(d, d,
-		"https://api.example.test/items/42",
-		"https://api.example.test/items/43")
+		models.Exchange{Method: "GET", URL: "https://api.example.test/items/42"},
+		models.Exchange{Method: "GET", URL: "https://api.example.test/items/43"})
 	if other.Reportable || other.Verdict != oracle.Inconclusive {
 		t.Fatalf("different object must not reproduce: %+v", other)
 	}

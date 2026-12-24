@@ -16,7 +16,7 @@
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
-      "subject": "POST registration /api/admin/invites",
+      "subject": "POST registration /api/admin/invites @127.0.0.1:3000",
       "loud": false
     },
     {

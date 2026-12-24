@@ -1,0 +1,237 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Tests for the menu command (CLI 198, menu_cmd.go), which had no
+// coverage. All routing exercised here is offline: [1]/[2] read
+// local temp files, [3]-[7] print the target subcommand's usage,
+// [8] is About, [0] exits.
+
+func runMenu(input string) (int, string, string) {
+	var out, errBuf bytes.Buffer
+	code := cmdMenuIO(strings.NewReader(input), &out, &errBuf)
+	return code, out.String(), errBuf.String()
+}
+
+// runMenuTimeout fails the test instead of hanging the suite if
+// the menu ever loops or blocks on exhausted stdin.
+func runMenuTimeout(t *testing.T, input string) (int, string, string) {
+	t.Helper()
+	type result struct {
+		code     int
+		out, err string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, out, errOut := runMenu(input)
+		done <- result{code, out, errOut}
+	}()
+	select {
+	case r := <-done:
+		return r.code, r.out, r.err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("menu hung on input %q", input)
+		return 0, "", ""
+	}
+}
+
+func TestMenuBannerAndOptions(t *testing.T) {
+	code, out, errOut := runMenu("0\n")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	for _, want := range []string{
+		"B0LA-HUNT3R — verification-first BOLA agent",
+		"Coded by Juraij Sadaqat (Dr4g0n J)",
+		"Select an option:",
+		"[1] Analyze recordings",
+		"[2] Validate config",
+		"[3] Replay cross-identity",
+		"[4] Report",
+		"[5] Coverage",
+		"[6] Exposure",
+		"[7] Signals",
+		"[8] About",
+		"[0] Exit",
+		"Enter your choice: ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("menu output missing %q:\n%s", want, out)
+		}
+	}
+	if errOut != "" {
+		t.Errorf("stderr = %q, want empty", errOut)
+	}
+}
+
+func TestMenuExitChoice(t *testing.T) {
+	// Includes surrounding whitespace and a final choice with no
+	// trailing newline (EOF right after the digit).
+	for _, input := range []string{"0\n", "  0  \n", "0"} {
+		code, out, errOut := runMenuTimeout(t, input)
+		if code != 0 {
+			t.Errorf("input %q: exit = %d, want 0 (stderr: %s)", input, code, errOut)
+		}
+		if strings.Contains(out, "Invalid choice") {
+			t.Errorf("input %q: unexpected invalid-choice message:\n%s", input, out)
+		}
+	}
+}
+
+func TestMenuInvalidChoice(t *testing.T) {
+	for _, input := range []string{"9\n", "10\n", "-1\n", "x\n", "\n", "  \n"} {
+		code, out, _ := runMenu(input)
+		if code != 1 {
+			t.Errorf("input %q: exit = %d, want 1", input, code)
+		}
+		if !strings.Contains(out, "Invalid choice. Please enter between 1 to 8 (0 to exit).") {
+			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
+		}
+	}
+}
+
+func TestMenuEOFDoesNotHang(t *testing.T) {
+	// Immediate EOF: empty choice, single-shot menu reports it as
+	// invalid and exits 1 — no re-prompt loop, no panic.
+	code, out, _ := runMenuTimeout(t, "")
+	if code != 1 {
+		t.Fatalf("EOF exit = %d, want 1", code)
+	}
+	if !strings.Contains(out, "Invalid choice") {
+		t.Fatalf("EOF output missing invalid-choice message:\n%s", out)
+	}
+
+	// EOF at the follow-up prompt: the empty path is handed to the
+	// routed command, which fails cleanly with exit 2.
+	code, out, errOut := runMenuTimeout(t, "1\n")
+	if code != 2 {
+		t.Fatalf("[1] then EOF exit = %d, want 2 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Export file: ") {
+		t.Fatalf("[1] output missing export prompt:\n%s", out)
+	}
+	if !strings.Contains(errOut, "ERROR: cannot read export") {
+		t.Fatalf("[1] then EOF stderr = %q, want cannot-read-export error", errOut)
+	}
+
+	code, out, errOut = runMenuTimeout(t, "2\n")
+	if code != 2 {
+		t.Fatalf("[2] then EOF exit = %d, want 2 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Config file: ") {
+		t.Fatalf("[2] output missing config prompt:\n%s", out)
+	}
+	if !strings.Contains(errOut, "INVALID CONFIG") {
+		t.Fatalf("[2] then EOF stderr = %q, want INVALID CONFIG", errOut)
+	}
+}
+
+func TestMenuAbout(t *testing.T) {
+	code, out, errOut := runMenu("8\n")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "hunt the monsters, become the dragon") {
+		t.Fatalf("About output missing motto:\n%s", out)
+	}
+}
+
+// [3]-[7] route to "<subcommand> --help"; no subcommand implements
+// --help, so each prints its usage line to stderr and exits 2.
+// Pin that contract — in particular [4] must reach client-report
+// (there is no bare "report" subcommand, which used to fall
+// through to "unrecognised argument: --help").
+func TestMenuHelpPaths(t *testing.T) {
+	cases := []struct{ choice, usage string }{
+		{"3", "usage: b0la-hunt3r replay "},
+		{"4", "usage: b0la-hunt3r client-report "},
+		{"5", "usage: b0la-hunt3r coverage "},
+		{"6", "usage: b0la-hunt3r exposure "},
+		{"7", "usage: b0la-hunt3r signals "},
+	}
+	for _, tc := range cases {
+		code, _, errOut := runMenu(tc.choice + "\n")
+		if code != 2 {
+			t.Errorf("[%s] exit = %d, want 2 (stderr: %s)", tc.choice, code, errOut)
+		}
+		if !strings.Contains(errOut, tc.usage) {
+			t.Errorf("[%s] stderr = %q, want it to contain %q", tc.choice, errOut, tc.usage)
+		}
+		if strings.Contains(errOut, "unrecognised argument") {
+			t.Errorf("[%s] stderr = %q, must not be an unrecognised-argument error", tc.choice, errOut)
+		}
+	}
+}
+
+func TestMenuValidateConfig(t *testing.T) {
+	path := writeTemp(t, goodConfig)
+	code, out, errOut := runMenu("2\n" + path + "\n")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Config file: ") {
+		t.Fatalf("output missing config prompt:\n%s", out)
+	}
+	if !strings.Contains(out, "Config OK") || !strings.Contains(out, "identities: 2") {
+		t.Fatalf("output missing Config OK / identities: 2:\n%s", out)
+	}
+	if strings.Contains(out, "test-token-alice") || strings.Contains(out, "test-session-bob") {
+		t.Fatal("auth value leaked into menu validate-config output")
+	}
+}
+
+func TestMenuValidateConfigMissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "no-such-identities.yaml")
+	code, _, errOut := runMenu("2\n" + missing + "\n")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(errOut, "INVALID CONFIG") {
+		t.Fatalf("stderr = %q, want INVALID CONFIG", errOut)
+	}
+}
+
+func TestMenuAnalyze(t *testing.T) {
+	export := `[{"identity_label": "alice", "method": "GET", ` +
+		`"url": "http://127.0.0.1:3000/api/orders/1043?order_id=1044", ` +
+		`"status": 200, "request_body": "", "response_body": "{}"}]`
+	path := filepath.Join(t.TempDir(), "export.json")
+	if err := os.WriteFile(path, []byte(export), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runMenu("1\n" + path + "\n")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Export file: ") {
+		t.Fatalf("output missing export prompt:\n%s", out)
+	}
+	if !strings.Contains(out, "B0LA-HUNT3R analysis") {
+		t.Fatalf("output missing analysis header:\n%s", out)
+	}
+}
+
+// Extra arguments used to be silently ignored by the dispatch;
+// they are now a usage error (exit 2), like every other
+// subcommand, and the menu must not start.
+func TestMenuExtraArgsUsageError(t *testing.T) {
+	for _, args := range [][]string{{"menu", "extra"}, {"menu", "--help"}, {"menu", "1", "2"}} {
+		code, out, errOut := runCLI(args...)
+		if code != 2 {
+			t.Errorf("%v: exit = %d, want 2", args, code)
+		}
+		if !strings.Contains(errOut, "usage: b0la-hunt3r menu") {
+			t.Errorf("%v: stderr = %q, want menu usage line", args, errOut)
+		}
+		if strings.Contains(out, "Select an option:") {
+			t.Errorf("%v: menu started despite extra args:\n%s", args, out)
+		}
+	}
+}

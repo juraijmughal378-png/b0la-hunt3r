@@ -225,7 +225,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "  SKIP %s %s — %v\n", ex.Method, models.RedactURL(ex.URL), err)
 			continue
 		}
-		decision := confirmTwiceBound(judge(first, "", "", false, false), judge(second, "", "", false, false), first.Exchange.URL, second.Exchange.URL)
+		decision := confirmTwiceBound(judge(first, "", "", false, false), judge(second, "", "", false, false), first.Exchange, second.Exchange)
 		var negControl, unauth *replay.Result
 		if decision.Reportable {
 			// Gemini review controls: rule out reflected
@@ -285,7 +285,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			decision = confirmTwiceBound(
 				judge(first, negBody, unauthBody, negFailed, unauthFailed),
 				judge(second, negBody, unauthBody, negFailed, unauthFailed),
-				first.Exchange.URL, second.Exchange.URL)
+				first.Exchange, second.Exchange)
 			if decision.Reportable {
 				// Cache-leak control (Kimi review): a
 				// shared cache serving A's representation

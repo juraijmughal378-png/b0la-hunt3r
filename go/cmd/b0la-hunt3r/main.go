@@ -156,7 +156,7 @@
 //	plan-lint <plan.json> [...]   offline authz-matrix plan lint
 //	matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
 //	                           matrix JSON to client Markdown report
-//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]
+//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
 //	                           evidence packs + matrix JSON to one client report (confirmed only)
 //	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
 //	                           batch write/delete authorization matrix
@@ -460,14 +460,15 @@
 //	bench-manifest <manifest.json> [arm=verdicts.json ...]  benchmark manifest seal/score
 //	gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]  controlled local GraphQL lab proof/demo (loopback); DVGA mode is operator-gated prep, real DVGA not yet run
 //	delete-live [--mode M|--all] [--json] | --list-modes  controlled local DELETE lab proof (loopback)
-//	autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> --emit-truth  normalise/score Autorize verdicts (--emit-truth writes sealed ground truth)
+//	autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] [--truth-seal <sha256>] [--manifest-seal <sha256>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> [--manifest-seal <sha256>] --emit-truth  normalise/score Autorize verdicts (--emit-truth writes sealed ground truth)
 //	taxonomy [--json] <findings.json>  operational BOLA family classification + summary (CLI 191, 2026-12-22)
 //	negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>  generate negative-authorization CI tests (CLI 192)
 //	report-lint [--json|--sarif] <report.json>  client report quality gate (CLI 193)
 //	soft200-judge [--json] <responses.json>  soft-200 enforcement judge (CLI 194)
-//	verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>  evidence pack integrity verify/seal (CLI 195)
+//	verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]  evidence pack integrity verify/seal (CLI 195)
 //	profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
 //	round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]  verb/content-type mutation plan, planning only, redacted (CLI 197)
+//	menu  interactive launcher [1]-[8] (CLI 198, 2026-12-23)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -674,7 +675,11 @@ import (
 )
 
 // version mirrors b0la_hunt3r/__init__.py __version__.
-const version = "0.1.0"
+// A var since 2026-12-24 so release builds stamp the
+// real version: go build -ldflags "-X main.version=1.0.0"
+// (stamp evidence.ToolVersion the same way so packs and
+// --version agree). Default is the pre-release 0.1.0.
+var version = "0.1.0"
 
 // banner is the Kali-style banner, preserved from the Python CLI.
 const banner = `
@@ -693,6 +698,8 @@ func main() {
 func run(argv []string, stdout, stderr io.Writer) int {
 	if len(argv) > 0 {
 		switch argv[0] {
+		case "menu":
+			return cmdMenuArgs(argv[1:], stdout, stderr)
 		case "validate-config":
 			return cmdValidateConfig(argv[1:], stdout, stderr)
 		case "login":
@@ -1174,7 +1181,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--format md|html] [--out <report>] <pack.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]")
@@ -1308,14 +1315,15 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r delete-live [--mode <mode>|--all] [--json] | --list-modes [--json]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> --emit-truth")
+		fmt.Fprintln(stdout, "  b0la-hunt3r autorize-import [--json|--csv] [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>] [--truth-seal <sha256>] [--manifest-seal <sha256>] <verdicts.csv|verdicts.json> | --truth-from-manifest <manifest.json> [--manifest-seal <sha256>] --emit-truth")
 		fmt.Fprintln(stdout, "  b0la-hunt3r taxonomy [--json] <findings.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r negtest --out-dir <dir> [--workflow] [--force] [--json] <findings.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r report-lint [--json|--sarif] <report.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r soft200-judge [--json] <responses.json>")
-		fmt.Fprintln(stdout, "  b0la-hunt3r verify-pack [--json] <pack-dir> | --write-manifest [--force] [--json] <pack-dir>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r menu")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0

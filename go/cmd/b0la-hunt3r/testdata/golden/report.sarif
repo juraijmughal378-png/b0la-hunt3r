@@ -57,6 +57,8 @@
       "results": [
         {
           "ruleId": "BOLA_SIGNAL_ADMINPATH_PRIVILEGED_ROUTE_OPEN",
+          "ruleIndex": 0,
+          "kind": "fail",
           "level": "warning",
           "message": {
             "text": "/api/admin/invites carries a privileged segment (admin) and served 1 success(es) to bob with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm Fix if confirmed: deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
@@ -66,6 +68,9 @@
               "physicalLocation": {
                 "artifactLocation": {
                   "uri": "/api/admin/invites"
+                },
+                "region": {
+                  "startLine": 1
                 }
               },
               "logicalLocations": [
@@ -80,6 +85,8 @@
             "b0la/v1": "0d746178854d3a2bb67c958136afb1b56d43f892fc0d6b641cedf9ca53a80a23"
           },
           "properties": {
+            "authenticatedFinding": false,
+            "isFinding": false,
             "loud": true,
             "module": "adminpath",
             "subject": "/api/admin/invites",
@@ -88,6 +95,8 @@
         },
         {
           "ruleId": "BOLA_SIGNAL_ADMINPATH_PRIVILEGED_ROUTE_OPEN",
+          "ruleIndex": 0,
+          "kind": "fail",
           "level": "warning",
           "message": {
             "text": "/api/admin/users carries a privileged segment (admin) and served 1 success(es) to alice with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm Fix if confirmed: deny by default at the router: privileged routes require an explicit role check in middleware before the handler, and a route with no policy fails CI"
@@ -97,6 +106,9 @@
               "physicalLocation": {
                 "artifactLocation": {
                   "uri": "/api/admin/users"
+                },
+                "region": {
+                  "startLine": 1
                 }
               },
               "logicalLocations": [
@@ -111,6 +123,8 @@
             "b0la/v1": "c1f14868bac50efa5655f9372f59473eba56eadbe8332930c8c13ea4b214e6f7"
           },
           "properties": {
+            "authenticatedFinding": false,
+            "isFinding": false,
             "loud": true,
             "module": "adminpath",
             "subject": "/api/admin/users",
@@ -119,37 +133,46 @@
         },
         {
           "ruleId": "BOLA_SIGNAL_BIZFLOW_BIZFLOW_SENSITIVE_FLOW",
+          "ruleIndex": 1,
+          "kind": "fail",
           "level": "note",
           "message": {
-            "text": "POST /api/admin/invites is a registration flow (1 hit(s), identities bob, statuses 201) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls) Fix if confirmed: cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits"
+            "text": "POST 127.0.0.1:3000/api/admin/invites is a registration flow (1 hit(s), identities bob, statuses 201) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls) Fix if confirmed: cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits"
           },
           "locations": [
             {
               "physicalLocation": {
                 "artifactLocation": {
                   "uri": "/"
+                },
+                "region": {
+                  "startLine": 1
                 }
               },
               "logicalLocations": [
                 {
-                  "name": "POST registration /api/admin/invites",
+                  "name": "POST registration /api/admin/invites @127.0.0.1:3000",
                   "kind": "function"
                 }
               ]
             }
           ],
           "partialFingerprints": {
-            "b0la/v1": "7bdb8ca03063d66f8cea186c1a3dba32497037824f7c29355df197e3b29f5c10"
+            "b0la/v1": "70b2df83cc6b1c22b56eb28968688fc54757e2fcc8027189b04c11d1102ec9c5"
           },
           "properties": {
+            "authenticatedFinding": false,
+            "isFinding": false,
             "loud": false,
             "module": "bizflow",
-            "subject": "POST registration /api/admin/invites",
+            "subject": "POST registration /api/admin/invites @127.0.0.1:3000",
             "verdict": "bizflow_sensitive_flow"
           }
         },
         {
           "ruleId": "BOLA_SIGNAL_SAFETYPOLICY_UNSAFE_WRITE_NO_IDEMPOTENCY",
+          "ruleIndex": 2,
+          "kind": "fail",
           "level": "note",
           "message": {
             "text": "POST /api/admin/invites succeeded with no idempotency key observed — a replay would look like a second real operation; require idempotency keys or exclude writes from replay Fix if confirmed: bind credentials to one origin (never forward Authorization/Cookie headers to a second host) and keep secrets out of URLs; exclude destructive and non-idempotent writes from replay and prove access control with canary objects instead"
@@ -159,6 +182,9 @@
               "physicalLocation": {
                 "artifactLocation": {
                   "uri": "/api/admin/invites"
+                },
+                "region": {
+                  "startLine": 1
                 }
               },
               "logicalLocations": [
@@ -173,6 +199,8 @@
             "b0la/v1": "8824461d39cce0d0489f362a32179849ea6134b2bc952172664ee3627cea4b97"
           },
           "properties": {
+            "authenticatedFinding": false,
+            "isFinding": false,
             "loud": false,
             "module": "safetypolicy",
             "subject": "POST /api/admin/invites",

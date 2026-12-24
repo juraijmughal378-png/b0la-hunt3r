@@ -39,9 +39,25 @@ const taxonomyMaxInputBytes = 8 << 20
 // percentages cover all families (zero counts included)
 // so two runs diff cleanly.
 type taxonomyView struct {
-	Classifications []bolataxonomy.Classification `json:"classifications"`
-	Summary         bolataxonomy.Summary          `json:"summary"`
+	// Lane BD 2026-12-24: classification is a labelling
+	// step over descriptors assumed already confirmed;
+	// it does not confirm findings and checks no pack
+	// manifest/signature, so authenticity is never
+	// verified by this output.
+	ClassificationOnly   bool                          `json:"classification_only"`
+	AuthenticityVerified bool                          `json:"authenticity_verified"`
+	Note                 string                        `json:"note"`
+	Classifications      []bolataxonomy.Classification `json:"classifications"`
+	Summary              bolataxonomy.Summary          `json:"summary"`
 }
+
+// taxonomyHonestyNote is stated on the face of both
+// formats (lane BD 2026-12-24).
+const taxonomyHonestyNote = "classification only: descriptors are assumed " +
+	"already confirmed by the deterministic oracle; this output does not " +
+	"confirm findings, and authenticity is not verified (no pack manifest " +
+	"or signature was checked; verify packs with verify-pack and " +
+	"--signature with an out-of-band public key)."
 
 func cmdTaxonomy(argv []string, stdout, stderr io.Writer) int {
 	path := ""
@@ -97,6 +113,7 @@ func cmdTaxonomy(argv []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	fmt.Fprintf(stdout, "BOLA taxonomy (%d findings)\n", summary.Total)
+	fmt.Fprintf(stdout, "  note: %s\n", taxonomyHonestyNote)
 	if summary.Total == 0 {
 		fmt.Fprintln(stdout, "  no findings")
 	} else {
@@ -140,7 +157,13 @@ func taxonomyJSONView(classifications []bolataxonomy.Classification, summary bol
 	for i := range out {
 		out[i].Descriptor.Path = boundTaxonomyPathEcho(out[i].Descriptor.Path)
 	}
-	return taxonomyView{Classifications: out, Summary: summary}
+	return taxonomyView{
+		ClassificationOnly:   true,
+		AuthenticityVerified: false,
+		Note:                 taxonomyHonestyNote,
+		Classifications:      out,
+		Summary:              summary,
+	}
 }
 
 func boundTaxonomyPathEcho(p string) string {

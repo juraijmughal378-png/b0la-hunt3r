@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/benchmanifest"
 )
@@ -34,6 +35,12 @@ func cmdBenchManifest(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "Benchmark manifest (preparation only — no tool run, no result claimed)")
 	fmt.Fprintf(stdout, "  %s\n", m.Coverage())
 	fmt.Fprintf(stdout, "  seal hash: %s\n", m.SealHash())
+	fmt.Fprintln(stdout, "  seal meaning: sha256 hash of the manifest content — not a signature, not authenticity; anyone can recompute it. It only proves the manifest is unchanged versus a seal recorded out-of-band before either tool runs")
+	sealedAtClaim := "absent/unparseable"
+	if t, err := time.Parse(time.RFC3339, m.SealedAt); err == nil {
+		sealedAtClaim = t.UTC().Format(time.RFC3339)
+	}
+	fmt.Fprintf(stdout, "  ground truth: operator-authored labels in this manifest (sealed_at claimed in manifest: %s; not independently verified here)\n", sealedAtClaim)
 	problems := m.Validate()
 	if len(problems) > 0 {
 		fmt.Fprintln(stdout, "  NOT READY to seal:")
@@ -71,6 +78,7 @@ func cmdBenchManifest(argv []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 2
 		}
+		fmt.Fprintln(stdout, "  arm scores below compare operator-supplied verdict labels with the manifest ground truth; arm names are operator-chosen and scoring labels does not prove the named tool ran — sample/hand labels prove nothing about any tool")
 		for _, name := range order {
 			sc := scores[name]
 			fmt.Fprintf(stdout, "  [%s] TP=%d FP=%d FN=%d TN=%d indeterminate=%d missing=%d precision=%s recall=%s f1=%s flags=%d flags/tp=%s\n",
