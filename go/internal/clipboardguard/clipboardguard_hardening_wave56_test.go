@@ -229,7 +229,7 @@ func TestWave56HugeMalformedBounded(t *testing.T) {
 	if entries := w56Analyze(benign); len(entries) != 0 {
 		t.Fatalf("benign entries = %+v", entries)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("bounded scan took %v", elapsed)
 	}
 	if entries := Analyze(nil); len(entries) != 0 {

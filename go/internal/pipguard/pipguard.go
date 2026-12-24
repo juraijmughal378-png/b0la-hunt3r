@@ -229,16 +229,6 @@ func assignmentOnly(code string, i int) bool {
 	return i >= len(code) || (code[i] != '=' && code[i] != '>')
 }
 
-// navigatorQualifier is navigator, optionally qualified
-// by the global object (window., globalThis. or self.);
-// bracket access is normalised to dot form by lexJS.
-const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
-
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
-
 // shadowedGlobal reports whether the snippet declares a
 // local binding with the global's name (class/function/
 // var/parameter/import/destructure from a non-global), so
@@ -287,18 +277,6 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-// boundaryAfter reports whether a match ending at i is not
-// glued to a following identifier character or dot, so
-// Name2 and Name.member stay inert while a bare
-// construction without parentheses still counts.
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 

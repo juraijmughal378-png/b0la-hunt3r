@@ -484,7 +484,7 @@ func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
 // segment (the client script under the mount) does not
 // count.
 func pathSuggestsSocket(path string) bool {
-	path = strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(path)
+	path = perfReplacer1.Replace(path)
 	segments := strings.Split(path, "/")
 	last := ""
 	for _, seg := range segments {
@@ -527,7 +527,7 @@ func pathSuggestsSocket(path string) bool {
 func endpointTemplate(parsed *url.URL) string {
 	segments := []string{}
 	prev := ""
-	flatPath := strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(parsed.Path)
+	flatPath := perfReplacer1.Replace(parsed.Path)
 	for _, seg := range strings.Split(flatPath, "/") {
 		if seg == "" || seg == "." {
 			continue
@@ -646,7 +646,7 @@ func topicObjectSegment(prev, seg string) bool {
 // bracketed IPv6 spellings.
 func normaliseHost(scheme, host string) string {
 	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	host = strings.NewReplacer("\u3002", ".", "\uFF61", ".").Replace(host)
+	host = perfReplacer2.Replace(host)
 	host = strings.TrimRight(host, ".")
 	defaultPort := ""
 	switch scheme {
@@ -735,7 +735,7 @@ func shortIDSegment(seg string) bool {
 // to loopback is not loopback here — offline, the name is
 // all the recording proves.
 func isLoopbackHost(host string) bool {
-	host = strings.NewReplacer("\u3002", ".", "\uFF61", ".").Replace(host)
+	host = perfReplacer2.Replace(host)
 	host = strings.TrimRight(strings.ToLower(host), ".")
 	if i := strings.Index(host, "%"); i >= 0 {
 		host = host[:i] // IPv6 zone names the interface, not the host
@@ -1018,3 +1018,10 @@ func decodePercentHost(raw string) string {
 	}
 	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\uFF0F", "/", "\\", "/")
+var perfReplacer2 = strings.NewReplacer("\u3002", ".", "\uFF61", ".")

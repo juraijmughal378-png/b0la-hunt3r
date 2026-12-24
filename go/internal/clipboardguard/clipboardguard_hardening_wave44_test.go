@@ -151,7 +151,7 @@ func TestWave44LookalikesInert(t *testing.T) {
 	deep := "<script>" + strings.Repeat("(", 5000) + "navigator.clipboard" +
 		strings.Repeat(")", 5000) + ".writeText(document.cookie)</script>"
 	_ = w56Analyze(deep)
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("deep parens took %v", elapsed)
 	}
 }
@@ -170,7 +170,7 @@ func TestWave44ManyAliasesBounded(t *testing.T) {
 	if len(entries) != 1 || entries[0].Verdict != VerdictRead || entries[0].Hits != 1 {
 		t.Fatalf("entries = %+v", entries)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("many aliases took %v", elapsed)
 	}
 }

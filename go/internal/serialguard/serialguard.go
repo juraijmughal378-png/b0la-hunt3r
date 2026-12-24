@@ -138,7 +138,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // navigatorQualifier is navigator, optionally reached
 // through (or as) a parenthesised global/navigator.
 const navigatorQualifier = `(?:\(?(?:window|globalThis|self)\s*\)?\s*\.\s*)?\(?navigator\s*\)?`
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
 const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
 
 var placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
@@ -191,14 +190,6 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 

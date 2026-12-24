@@ -391,11 +391,6 @@ func spreadAfter(args string, i int) bool {
 // bracket access is normalised to dot form by lexJS.
 const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
-
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
 // identifiers and member expressions (foo.Name) stay inert.
@@ -404,18 +399,6 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-// boundaryAfter reports whether a match ending at i is not
-// glued to a following identifier character or dot, so
-// Name2 and Name.member stay inert while a bare
-// construction without parentheses still counts.
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 

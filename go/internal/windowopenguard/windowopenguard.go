@@ -1075,7 +1075,7 @@ func canonicalIPv4(host string) (string, bool) {
 // space stripped (NBSP stays), and backslash authorities
 // read as slashes for special schemes.
 func cleanURLLiteral(raw string) string {
-	cleaned := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+	cleaned := perfReplacer1.
 		Replace(strings.TrimFunc(raw, func(r rune) bool { return r <= ' ' }))
 	lower := strings.ToLower(cleaned)
 	if strings.HasPrefix(lower, "https:") || strings.HasPrefix(lower, "http:") {
@@ -1192,3 +1192,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

@@ -340,7 +340,6 @@ func scanTags(body string) []htmlTag {
 		if wasHTML && tag.name == "plaintext" {
 			// Plaintext inside template contents swallows
 			// the rest of the document as text.
-			i = len(body)
 			break
 		}
 		rawSkip := !foreignSelfClosing &&

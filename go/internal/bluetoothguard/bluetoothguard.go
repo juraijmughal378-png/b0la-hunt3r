@@ -213,18 +213,6 @@ func boundaryBefore(code string, i int) bool {
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
-// boundaryAfter reports whether a match ending at i is not
-// glued to a following identifier character or dot, so
-// Name2 and Name.member stay inert while a bare
-// construction without parentheses still counts.
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
 func isIdentByte(c byte) bool {
 	return c == '_' || c == '$' ||
 		c >= '0' && c <= '9' ||

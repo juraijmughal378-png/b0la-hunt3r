@@ -59,6 +59,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -209,10 +211,6 @@ func foldLookalikes(s string) string {
 	}, s)
 }
 
-func normalizeFieldName(name string) string {
-	return normalizeFieldNameMode(name, true)
-}
-
 func normalizeFieldNameMode(name string, foldLeet bool) string {
 	for pass := 0; pass < 3; pass++ {
 		decoded, changed := percentDecodeOnce(name)
@@ -309,14 +307,6 @@ func hexValue(c byte) (byte, bool) {
 		return c - 'A' + 10, true
 	}
 	return 0, false
-}
-
-// fieldNameTokens splits a field name into lowercase
-// tokens on separators and camelCase humps; with acronym
-// set, "OTPCode" also splits as [otp code]. Both
-// tokenisations are checked, as in exposure.
-func fieldNameTokens(name string, acronym bool) []string {
-	return fieldNameTokensMode(name, acronym, true)
 }
 
 func fieldNameTokensMode(name string, acronym, foldLeet bool) []string {
@@ -438,7 +428,47 @@ const maxSensitiveTokenLen = 13
 // mark it sensitive. A sensitive word split into pieces
 // ("pass_wo_rd", "api key") counts via contiguous-token
 // concatenation.
+// sensitiveNameCache memoises the pure isSensitiveName:
+// field names repeat across every exchange of a recording
+// (id, owner_id, title, ...), and the uncached judgement
+// tokenises four ways x ten forms per call (2026-12-23
+// stress profile: 350MB / 25% of alloc objects per 10k
+// Collect). Bounded like models' foldCache: beyond the
+// cap results are computed but not stored. Only safe
+// keys are stored verbatim (2026-12-23 adversarial
+// review): a dynamic JSON key can itself be a
+// token/email/ID value, and retaining it verbatim as a
+// process-lifetime map key would keep the secret
+// foldFieldKey is about to redact, while distinct values
+// filled the cap ahead of the repeatable field-name
+// vocabulary. Unsafe keys memoise under a hash key
+// instead (models.MemoHashStore).
+var sensitiveNameCache sync.Map // string -> bool
+var sensitiveNameCacheSize atomic.Int64
+var sensitiveNameHashCache sync.Map // [16]byte -> bool
+var sensitiveNameHashCacheSize atomic.Int64
+
+const sensitiveNameCacheCap = 50000
+
 func isSensitiveName(name string) bool {
+	if v, ok := sensitiveNameCache.Load(name); ok {
+		return v.(bool)
+	}
+	if v, ok := models.MemoHashLoad(&sensitiveNameHashCache, name); ok {
+		return v.(bool)
+	}
+	out := isSensitiveNameUncached(name)
+	if models.MemoKeySafe(name) {
+		models.MemoStore(&sensitiveNameCache, &sensitiveNameCacheSize,
+			sensitiveNameCacheCap, name, out)
+	} else {
+		models.MemoHashStore(&sensitiveNameHashCache, &sensitiveNameHashCacheSize,
+			sensitiveNameCacheCap, name, out)
+	}
+	return out
+}
+
+func isSensitiveNameUncached(name string) bool {
 	for _, acronym := range []bool{false, true} {
 		for _, foldLeet := range []bool{true, false} {
 			for _, tokens := range tokenForms(fieldNameTokensMode(name, acronym, foldLeet)) {

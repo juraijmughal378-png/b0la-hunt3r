@@ -264,8 +264,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					continue
 				}
 				ref := cssRef(literals, groupAt(css, loc, 1), groupAt(css, loc, 2))
-				ref = trimC0Space(strings.NewReplacer(
-					"\t", "", "\r", "", "\n", "").Replace(ref))
+				ref = trimC0Space(perfReplacer1.Replace(ref))
 				if strings.HasPrefix(asciiLower(ref), "javascript:") {
 					add(ex, template, VerdictDangerousCSS, true,
 						c.context+":javascript-url")
@@ -524,3 +523,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

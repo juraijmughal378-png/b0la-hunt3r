@@ -1469,7 +1469,7 @@ func hasControlOrInvalid(seg string) bool {
 }
 
 func replaceUnicodeSlashes(s string) string {
-	return strings.NewReplacer("／", "/", "∕", "/", "＼", "/").Replace(s)
+	return perfReplacer1.Replace(s)
 }
 
 // isIDShaped reports whether a segment looks like an
@@ -1484,3 +1484,9 @@ var (
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
 )
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("／", "/", "∕", "/", "＼", "/")

@@ -270,10 +270,6 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 }
 
-func scanCode(code string, literals []string, add func(verdict string, loud bool, shape string)) {
-	newScanner(add, false).scanCode(code, literals)
-}
-
 type methodRef struct {
 	store  string
 	method string
@@ -1936,7 +1932,7 @@ func isLoopbackHost(host string) bool {
 	// host in a browser; homoglyphs deliberately do not
 	// fold — a Cyrillic lookalike is external (wave 11).
 	host = foldFullwidthFormat(host)
-	host = strings.NewReplacer("。", ".", "．", ".", "｡", ".").Replace(host)
+	host = perfReplacer1.Replace(host)
 	host = strings.TrimRight(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
@@ -2042,7 +2038,7 @@ func templateOf(raw string) string {
 			if redact {
 				parts = append(parts, "{redacted}")
 			} else {
-				seg = strings.NewReplacer("%2f", "%2F", "%5c", "%5C").Replace(seg)
+				seg = perfReplacer2.Replace(seg)
 				parts = append(parts, scrubSegment(seg))
 			}
 			continue
@@ -2185,3 +2181,10 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("。", ".", "．", ".", "｡", ".")
+var perfReplacer2 = strings.NewReplacer("%2f", "%2F", "%5c", "%5C")

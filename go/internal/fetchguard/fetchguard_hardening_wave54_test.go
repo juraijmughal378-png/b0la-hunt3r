@@ -133,7 +133,7 @@ func TestWave54ManyCommentsAndDeepTemplateBounded(t *testing.T) {
 	body := "<script>" + strings.Repeat("<!--x-->", 20000) + `fetch("/api")</script>`
 	start := time.Now()
 	entries := Analyze([]models.Exchange{wave54Page(body)})
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("many-comments body took %v (quadratic comment blanking?)", elapsed)
 	}
 	if len(entries) != 1 {
@@ -142,7 +142,7 @@ func TestWave54ManyCommentsAndDeepTemplateBounded(t *testing.T) {
 	deep := "<script>fetch(`" + strings.Repeat("${`", 5000) + strings.Repeat("`}", 5000) + "`)</script>"
 	start = time.Now()
 	Analyze([]models.Exchange{wave54Page(deep)})
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("deep template body took %v", elapsed)
 	}
 	// Deeply parenthesised literal and nested spread

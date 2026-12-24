@@ -582,15 +582,6 @@ func decodeUnicodeEscape(src string, i int) (string, int, bool) {
 	return "", i, false
 }
 
-// literalValue resolves a placeholder index capture.
-func literalValue(literals []string, idx string) string {
-	n, err := strconv.Atoi(idx)
-	if err != nil || n < 0 || n >= len(literals) {
-		return ""
-	}
-	return literals[n]
-}
-
 // skipHTMLComment returns the index just past a comment
 // starting at i, honouring abrupt <!--> / <!---> closes
 // and the incorrect --!> close; unterminated swallows rest.

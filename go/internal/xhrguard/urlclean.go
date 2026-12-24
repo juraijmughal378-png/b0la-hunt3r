@@ -121,8 +121,7 @@ func canonicalHostname(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
-	host = strings.NewReplacer(
-		"\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(host)
+	host = perfReplacer1.Replace(host)
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if strings.Contains(host, ":") {
 		if ip, ok := canonicalIPv6(host); ok {
@@ -269,3 +268,9 @@ func parseIPv4Part(part string) (uint64, bool) {
 	}
 	return n, true
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".")

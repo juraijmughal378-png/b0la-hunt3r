@@ -306,7 +306,7 @@ func scan(rawBody string, page *url.URL,
 		script = strings.Trim(script, " \x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 			"\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19"+
 			"\x1a\x1b\x1c\x1d\x1e\x1f")
-		script = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		script = perfReplacer1.
 			Replace(script)
 		if script == "" {
 			continue
@@ -972,3 +972,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

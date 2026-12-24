@@ -48,18 +48,32 @@ func snippetsFor(ex models.Exchange, body string) []string {
 	return []string{body}
 }
 
-var markupTags = []string{
-	"<script", "<template", "<textarea", "<title", "<style",
-	"<noscript", "<iframe", "<html", "<head", "<body", "<div",
-	"<span", "<p>", "<p ", "<a ", "<button", "<form", "<input",
-	"<svg", "<math", "<xmp", "<plaintext", "<!--", "<!doctype",
+// markupTagNames are the tag spellings (after '<') that
+// mark a body as HTML when no Content-Type decides.
+var markupTagNames = []string{
+	"script", "template", "textarea", "title", "style",
+	"noscript", "iframe", "html", "head", "body", "div",
+	"span", "p>", "p ", "a ", "button", "form", "input",
+	"svg", "math", "xmp", "plaintext", "!--", "!doctype",
 }
 
+// hasMarkup reports whether the body contains any
+// markup tag spelling, case-insensitively, in one pass
+// over the '<' positions — the previous version
+// lower-cased the whole body and ran a Contains scan
+// per tag (25 full scans of a 256KiB body).
 func hasMarkup(body string) bool {
-	lower := strings.ToLower(body)
-	for _, tag := range markupTags {
-		if strings.Contains(lower, tag) {
-			return true
+	for i := 0; i < len(body); {
+		j := strings.IndexByte(body[i:], '<')
+		if j < 0 {
+			break
+		}
+		i += j + 1
+		rest := body[i:]
+		for _, tag := range markupTagNames {
+			if hasPrefixFoldASCII(rest, tag) {
+				return true
+			}
 		}
 	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
@@ -169,13 +183,17 @@ func extractJSAt(body string, depth int) []string {
 		// opening tags are executable; lookalikes (once=,
 		// onbanana=) and attributes on close tags are
 		// inert. Sorted for determinism.
-		names := make([]string, 0, len(attrs))
-		for attr := range attrs {
-			names = append(names, attr)
-		}
-		sort.Strings(names)
-		for _, attr := range names {
-			if !isClose && eventHandlerAttrs[attr] {
+		if !isClose {
+			var names []string
+			for attr := range attrs {
+				if eventHandlerAttrs[attr] {
+					names = append(names, attr)
+				}
+			}
+			if len(names) > 1 {
+				sort.Strings(names)
+			}
+			for _, attr := range names {
 				out = append(out, attrs[attr])
 			}
 		}

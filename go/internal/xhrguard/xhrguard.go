@@ -430,8 +430,7 @@ func resolveReceiver(chain string, aliases map[string]string) string {
 }
 
 func normalizeChain(chain string) string {
-	return strings.NewReplacer(" ", "", "\t", "", "\n", "",
-		"\r", "", "\f", "", "\v", "").Replace(chain)
+	return perfReplacerMain1.Replace(chain)
 }
 
 // credentialedReceivers judges withCredentials by its
@@ -955,3 +954,10 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacerMain1 = strings.NewReplacer(" ", "", "\t", "", "\n", "",
+	"\r", "", "\f", "", "\v", "")

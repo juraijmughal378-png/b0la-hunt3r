@@ -41,7 +41,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -118,15 +117,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(decodeAuthorityHost(ex.URL))
+		decoded := decodeAuthorityHost(ex.URL)
+		page, err := url.Parse(decoded)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
+		if decoded == ex.URL {
+			template = templateOfURL(page)
+		}
+		// Hoisted out of add: a body with thousands of
+		// hits must not re-normalise the method/label or
+		// rebuild the group key per hit.
+		method := normalizeMethod(ex.Method)
+		label := normalizeLabel(ex.IdentityLabel)
+		keyPrefix := method + "\x00" + template + "\x00"
+		byVerdict := map[string]*agg{}
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
-			g, ok := groups[key]
+			g, ok := byVerdict[verdict]
+			if !ok {
+				g, ok = groups[keyPrefix+verdict]
+				if ok {
+					byVerdict[verdict] = g
+				}
+			}
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
@@ -134,10 +148,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
 				}
-				groups[key] = g
+				groups[keyPrefix+verdict] = g
+				byVerdict[verdict] = g
 			}
 			g.entry.Hits++
-			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			if label != "" {
 				g.identities[label] = true
 			}
 			g.statuses[ex.Status] = true
@@ -172,7 +187,186 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-var fetchRe = regexp.MustCompile(`(?:(window|globalThis|self)\s*(?:(?:\?\.\s*|\.\s*)fetch|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])|fetch)\s*(?:\?\.)?\s*\(`)
+// fetchMatch is one fetch call shape: a bare fetch, a
+// qualified window/globalThis/self fetch, or the
+// bracketed window['fetch'] spelling (placeholderStart
+// >= 0, spanning the placeholder index digits).
+type fetchMatch struct {
+	start, end                       int
+	qualifier                        string
+	placeholderStart, placeholderEnd int
+}
+
+// The fetch patterns are parsed manually at candidate
+// starts (occurrences of fetch/window/globalThis/self)
+// instead of running a regexp NFA over every byte of a
+// 256KiB body. The parsers accept exactly the shapes
+// the original patterns did:
+//
+//	(?:(window|globalThis|self)\s*(?:(?:\?\.\s*|\.\s*)fetch|
+//	  (?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])|fetch)\s*(?:\?\.)?\s*\(
+//	fetch\s*(?:\?\.)?\s*\.\s*call\s*\(
+//
+// Candidate iteration replicates FindAll's leftmost,
+// non-overlapping consumption. Differential tests pin
+// the parsers against the original regexps.
+func keywordStarts(code string, words ...string) []int {
+	var starts []int
+	for _, word := range words {
+		for i := 0; ; {
+			j := strings.Index(code[i:], word)
+			if j < 0 {
+				break
+			}
+			starts = append(starts, i+j)
+			i += j + 1
+		}
+	}
+	sort.Ints(starts)
+	return starts
+}
+
+// isRegexSpace reports whether c is in the regexp \s
+// class [\t\n\f\r ].
+func isRegexSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+func skipRegexSpace(code string, i int) int {
+	for i < len(code) && isRegexSpace(code[i]) {
+		i++
+	}
+	return i
+}
+
+func forEachFetchMatch(code string, fn func(m fetchMatch)) {
+	next := 0
+	for _, start := range keywordStarts(code, "fetch", "window", "globalThis", "self") {
+		if start < next {
+			continue
+		}
+		m, ok := matchFetch(code, start)
+		if !ok {
+			continue
+		}
+		next = m.end
+		fn(m)
+	}
+}
+
+func matchFetch(code string, start int) (fetchMatch, bool) {
+	m := fetchMatch{start: start, placeholderStart: -1, placeholderEnd: -1}
+	i := start
+	for _, qualifier := range []string{"window", "globalThis", "self"} {
+		if strings.HasPrefix(code[start:], qualifier) {
+			m.qualifier = qualifier
+			i = skipRegexSpace(code, start+len(qualifier))
+			break
+		}
+	}
+	if m.qualifier == "" {
+		if !strings.HasPrefix(code[start:], "fetch") {
+			return m, false
+		}
+		i = start + len("fetch")
+	} else {
+		switch {
+		case strings.HasPrefix(code[i:], "?."):
+			j := skipRegexSpace(code, i+2)
+			if j < len(code) && code[j] == '[' {
+				end, ps, pe, ok := matchBracketPlaceholder(code, j)
+				if !ok {
+					return m, false
+				}
+				m.placeholderStart, m.placeholderEnd, i = ps, pe, end
+			} else if strings.HasPrefix(code[j:], "fetch") {
+				i = j + len("fetch")
+			} else {
+				return m, false
+			}
+		case i < len(code) && code[i] == '.':
+			j := skipRegexSpace(code, i+1)
+			if !strings.HasPrefix(code[j:], "fetch") {
+				return m, false
+			}
+			i = j + len("fetch")
+		case i < len(code) && code[i] == '[':
+			end, ps, pe, ok := matchBracketPlaceholder(code, i)
+			if !ok {
+				return m, false
+			}
+			m.placeholderStart, m.placeholderEnd, i = ps, pe, end
+		default:
+			return m, false
+		}
+	}
+	i = skipRegexSpace(code, i)
+	if strings.HasPrefix(code[i:], "?.") {
+		i = skipRegexSpace(code, i+2)
+	}
+	if i >= len(code) || code[i] != '(' {
+		return m, false
+	}
+	m.end = i + 1
+	return m, true
+}
+
+// matchBracketPlaceholder parses
+// \[\s*\x01([0-9]+)\x02\s*\] at i.
+func matchBracketPlaceholder(code string, i int) (end, digitsStart, digitsEnd int, ok bool) {
+	j := skipRegexSpace(code, i+1)
+	if j >= len(code) || code[j] != '\x01' {
+		return 0, 0, 0, false
+	}
+	digitsStart = j + 1
+	j = digitsStart
+	for j < len(code) && code[j] >= '0' && code[j] <= '9' {
+		j++
+	}
+	if j == digitsStart || j >= len(code) || code[j] != '\x02' {
+		return 0, 0, 0, false
+	}
+	digitsEnd = j
+	j = skipRegexSpace(code, j+1)
+	if j >= len(code) || code[j] != ']' {
+		return 0, 0, 0, false
+	}
+	return j + 1, digitsStart, digitsEnd, true
+}
+
+func forEachFetchCallMatch(code string, fn func(start, end int)) {
+	next := 0
+	for _, start := range keywordStarts(code, "fetch") {
+		if start < next {
+			continue
+		}
+		end, ok := matchFetchCall(code, start)
+		if !ok {
+			continue
+		}
+		next = end
+		fn(start, end)
+	}
+}
+
+func matchFetchCall(code string, start int) (int, bool) {
+	i := skipRegexSpace(code, start+len("fetch"))
+	if strings.HasPrefix(code[i:], "?.") {
+		i = skipRegexSpace(code, i+2)
+	}
+	if i >= len(code) || code[i] != '.' {
+		return 0, false
+	}
+	i = skipRegexSpace(code, i+1)
+	if !strings.HasPrefix(code[i:], "call") {
+		return 0, false
+	}
+	i = skipRegexSpace(code, i+len("call"))
+	if i >= len(code) || code[i] != '(' {
+		return 0, false
+	}
+	return i + 1, true
+}
 
 // scan inventories one body over lexed code. add records
 // one hit.
@@ -182,8 +376,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	code, literals := lexJS(body)
 	shadowed := shadowedNames(code)
+	pageOrigin := originHost(page)
 	record := func(literal string, options map[string]optValue) {
-		target := targetKind(page, literal)
+		target := targetKindWithOrigin(page, pageOrigin, literal)
 		if target == "script-scheme" || target == "data-scheme" ||
 			target == "other-scheme" || target == "unparseable" {
 			return
@@ -230,89 +425,142 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			add(VerdictSameOrigin, false, shape)
 		}
 	}
-	for _, m := range fetchRe.FindAllStringSubmatchIndex(code, -1) {
-		if identBefore(code, m[0]) {
-			continue
+	forEachFetchMatch(code, func(m fetchMatch) {
+		if identBefore(code, m.start) {
+			return
 		}
-		if m[2] < 0 {
-			// A member call like api.fetch(...) is not
-			// the global fetch.
-			if prev := prevNonSpace(code, m[0]); prev == '.' {
-				continue
-			}
-		} else if prev := prevNonSpace(code, m[0]); prev == '.' {
-			continue // x.window.fetch is a shadow
+		// A member call like api.fetch(...) is not the
+		// global fetch; x.window.fetch is a shadow.
+		if prev := prevNonSpace(code, m.start); prev == '.' {
+			return
 		}
-		if m[4] >= 0 {
-			if name, ok := placeholderValue(code, m[4], m[5], literals); !ok || name != "fetch" {
-				continue
+		if m.placeholderStart >= 0 {
+			if name, ok := placeholderValue(code, m.placeholderStart, m.placeholderEnd, literals); !ok || name != "fetch" {
+				return
 			}
 		}
-		if m[2] < 0 && shadowed["fetch"] {
-			continue // locally declared fetch is not the global
+		if m.qualifier == "" && shadowed["fetch"] {
+			return // locally declared fetch is not the global
 		}
-		if m[2] >= 0 {
-			qualifier := code[m[2]:m[3]]
-			if shadowed[qualifier] {
-				continue
-			}
+		if m.qualifier != "" && shadowed[m.qualifier] {
+			return
 		}
-		literal, ok := literalArg(code, m[1], literals)
+		literal, ok := literalArg(code, m.end, literals)
 		if !ok {
-			continue
+			return
 		}
-		record(literal, parseOptions(callWindow(code, m[1]-1), literals))
-	}
+		record(literal, parseOptions(callWindow(code, m.end-1), literals))
+	})
 	// fetch.call(window, "url", {...}) spelling.
-	if !shadowed["fetch"] {
-		for _, m := range fetchCallRe.FindAllStringIndex(code, -1) {
-			if identBefore(code, m[0]) {
-				continue
+	if !shadowed["fetch"] && strings.Contains(code, "call") {
+		forEachFetchCallMatch(code, func(start, end int) {
+			if identBefore(code, start) {
+				return
 			}
-			if prev := prevNonSpace(code, m[0]); prev == '.' {
-				continue
+			if prev := prevNonSpace(code, start); prev == '.' {
+				return
 			}
-			args := splitTopLevel(callWindow(code, m[1]-1), ',')
-			if len(args) < 2 {
-				continue
+			window := callWindow(code, end-1)
+			second, ok := argAt(window, 1)
+			if !ok {
+				return
 			}
-			literal, next, ok := literalExpr(args[1], 0, literals)
-			if !ok || skipSpace(args[1], next) != len(args[1]) {
-				continue
+			literal, next, ok := literalExpr(second, 0, literals)
+			if !ok || skipSpace(second, next) != len(second) {
+				return
 			}
 			var options map[string]optValue
-			if len(args) >= 3 {
-				options = parseObjectLiteral(strings.TrimSpace(args[2]), literals)
+			if third, ok := argAt(window, 2); ok {
+				options = parseObjectLiteral(strings.TrimSpace(third), literals)
 			}
 			record(literal, options)
-		}
+		})
 	}
-}
 
-var fetchCallRe = regexp.MustCompile(`fetch\s*(?:\?\.)?\s*\.\s*call\s*\(`)
+}
 
 // shadowedNames reports which of fetch/window/globalThis/
 // self the snippet declares locally (function/class/
 // const/let/var, parameter, catch binding, destructured
 // import shape). Snippet-level and scope-blind by design:
 // a shadowed bare name is quiet, qualified spellings of
-// an unshadowed global still count.
-var shadowDeclRes = map[string]*regexp.Regexp{}
-
-func init() {
-	for _, name := range []string{"fetch", "window", "globalThis", "self"} {
-		shadowDeclRes[name] = regexp.MustCompile(`(?:function|class|const|let|var)\s+` + name + `\b|\(\s*` + name + `\s*[,)]|` + name + `\s*=>|catch\s*\(\s*` + name + `\b|\{\s*` + name + `\s*[,}=:]`)
-	}
-}
-
+// an unshadowed global still count. Each name occurrence
+// is checked against the declaration contexts directly;
+// the previous version ran four regexp scans over the
+// whole snippet.
 func shadowedNames(code string) map[string]bool {
 	out := map[string]bool{}
-	for name, decl := range shadowDeclRes {
-		if strings.Contains(code, name) && decl.MatchString(code) {
+	for _, name := range []string{"fetch", "window", "globalThis", "self"} {
+		if shadowedName(code, name) {
 			out[name] = true
 		}
 	}
 	return out
+}
+
+func shadowedName(code, name string) bool {
+	for next := 0; next < len(code); {
+		j := strings.Index(code[next:], name)
+		if j < 0 {
+			return false
+		}
+		start := next + j
+		end := start + len(name)
+		next = start + 1
+		boundaryAfter := end >= len(code) || !isIdentByte(code[end])
+		// (function|class|const|let|var)\s+name\b — the
+		// keyword needs no boundary of its own, exactly
+		// as the pattern had it.
+		if boundaryAfter {
+			i := start
+			for i > 0 && isRegexSpace(code[i-1]) {
+				i--
+			}
+			if i < start {
+				for _, keyword := range []string{"function", "class", "const", "let", "var"} {
+					if strings.HasSuffix(code[:i], keyword) {
+						return true
+					}
+				}
+			}
+			// catch\s*\(\s*name\b
+			i = start
+			for i > 0 && isRegexSpace(code[i-1]) {
+				i--
+			}
+			if i > 0 && code[i-1] == '(' {
+				k := i - 1
+				for k > 0 && isRegexSpace(code[k-1]) {
+					k--
+				}
+				if strings.HasSuffix(code[:k], "catch") {
+					return true
+				}
+			}
+		}
+		// \(\s*name\s*[,)] and \{\s*name\s*[,}=:]
+		i := start
+		for i > 0 && isRegexSpace(code[i-1]) {
+			i--
+		}
+		if i > 0 && (code[i-1] == '(' || code[i-1] == '{') {
+			k := skipRegexSpace(code, end)
+			if k < len(code) {
+				if code[i-1] == '(' && (code[k] == ',' || code[k] == ')') {
+					return true
+				}
+				if code[i-1] == '{' && (code[k] == ',' || code[k] == '}' ||
+					code[k] == '=' || code[k] == ':') {
+					return true
+				}
+			}
+		}
+		// name\s*=>
+		if k := skipRegexSpace(code, end); strings.HasPrefix(code[k:], "=>") {
+			return true
+		}
+	}
+	return false
 }
 
 // targetKind classifies a literal target against the
@@ -323,17 +571,21 @@ func shadowedNames(code string) map[string]bool {
 // applies: leading C0/space trimmed, tab/LF/CR removed,
 // backslashes read as slashes for special schemes.
 func targetKind(page *url.URL, literal string) string {
+	return targetKindWithOrigin(page, originHost(page), literal)
+}
+
+func targetKindWithOrigin(page *url.URL, pageOrigin, literal string) string {
 	cleaned := strings.TrimFunc(literal, func(r rune) bool { return r <= ' ' })
-	cleaned = strings.NewReplacer("\t", "", "\r", "", "\n", "").
-		Replace(cleaned)
-	cleaned = strings.ReplaceAll(cleaned, "\\", "/")
-	lower := strings.ToLower(cleaned)
+	if strings.ContainsAny(cleaned, "\t\r\n\\") {
+		cleaned = perfReplacer1.Replace(cleaned)
+		cleaned = strings.ReplaceAll(cleaned, "\\", "/")
+	}
 	for _, scheme := range []string{"javascript:", "vbscript:"} {
-		if strings.HasPrefix(lower, scheme) {
+		if hasPrefixFoldASCII(cleaned, scheme) {
 			return "script-scheme"
 		}
 	}
-	if strings.HasPrefix(lower, "data:") {
+	if hasPrefixFoldASCII(cleaned, "data:") {
 		return "data-scheme"
 	}
 	ref, err := url.Parse(decodeAuthorityHost(cleaned))
@@ -352,13 +604,32 @@ func targetKind(page *url.URL, literal string) string {
 		// http://127.0.0.1 is not a cleartext downgrade.
 		return "http-downgrade"
 	}
-	if originHost(page) != originHost(resolved) {
+	if pageOrigin != originHost(resolved) {
 		return "cross-origin"
 	}
 	if !strings.EqualFold(page.Scheme, resolved.Scheme) {
 		return "cross-origin"
 	}
 	return "same-origin"
+}
+
+// hasPrefixFoldASCII reports whether s starts with the
+// lower-case ASCII prefix, folding ASCII case only —
+// without lower-casing a possibly huge literal.
+func hasPrefixFoldASCII(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != prefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // originHost is the canonical host: lower-cased, IP
@@ -370,10 +641,16 @@ func originHost(u *url.URL) string {
 	if i := strings.Index(host, "%"); i >= 0 {
 		host = host[:i] // IPv6 zone is not part of the origin
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		host = ip.String()
-	} else if canonical, ok := canonicalIPv4(host); ok {
-		host = canonical
+	// Only a digit-led host can be an IPv4 spelling and
+	// only a colon-bearing host an IPv6 literal; skip
+	// both parses (and canonicalIPv4's split) for the
+	// ordinary DNS name.
+	if host != "" && (host[0] >= '0' && host[0] <= '9' || strings.Contains(host, ":")) {
+		if ip := net.ParseIP(host); ip != nil {
+			host = ip.String()
+		} else if canonical, ok := canonicalIPv4(host); ok {
+			host = canonical
+		}
 	}
 	port := u.Port()
 	if port == "" {
@@ -421,10 +698,11 @@ func decodeAuthorityHost(raw string) string {
 	} else if i := strings.LastIndex(authority, ":"); i >= 0 {
 		host, port = authority[:i], authority[i:]
 	}
-	if strings.Contains(host, "%") {
-		if decoded, err := url.PathUnescape(host); err == nil {
-			host = decoded
-		}
+	if !strings.Contains(host, "%") {
+		return raw
+	}
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = decoded
 	}
 	return prefix + userinfo + host + port + tail
 }
@@ -560,15 +838,21 @@ type jsLiteral struct {
 // comment, string or regex is therefore inert.
 func lexJS(src string) (string, []jsLiteral) {
 	var out strings.Builder
+	out.Grow(len(src))
 	var literals []jsLiteral
 	lexJSInto(blankHTMLComments(src), &out, &literals, 0)
 	return out.String(), literals
 }
 
 func blankHTMLComments(src string) string {
-	// Single pass over one byte copy: searching a fresh
-	// string(b) conversion per comment made a body of
-	// many comments quadratic (20k comments, ~5s).
+	if !strings.Contains(src, "<!--") {
+		return src
+	}
+	// Single pass over one byte copy. The --!> search
+	// must be bounded by the --> position: searching
+	// the whole remainder for a terminator that is not
+	// there made a body of many comments quadratic
+	// (20k comments, ~400ms measured).
 	b := []byte(src)
 	for i := 0; i < len(b); {
 		start := bytes.Index(b[i:], []byte("<!--"))
@@ -585,7 +869,11 @@ func blankHTMLComments(src string) string {
 			stop = start + 6
 		default:
 			end := bytes.Index(rest, []byte("-->"))
-			if alt := bytes.Index(rest, []byte("--!>")); alt >= 0 && (end < 0 || alt < end) {
+			limit := len(rest)
+			if end >= 0 && end+3 < limit {
+				limit = end + 3
+			}
+			if alt := bytes.Index(rest[:limit], []byte("--!>")); alt >= 0 && (end < 0 || alt < end) {
 				end = alt
 			}
 			if end >= 0 {
@@ -608,7 +896,18 @@ func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral, depth in
 		return
 	}
 	prevSignificant := byte(0)
-	lastWord := ""
+	// The tracked word is capped (only keyword
+	// comparison reads it, and an uncapped append makes
+	// a huge identifier quadratic); a fixed buffer
+	// avoids an allocation per character.
+	var lastWordBuf [24]byte
+	lastWordLen := 0
+	appendWord := func(add string) {
+		if lastWordLen > 16 {
+			return
+		}
+		lastWordLen += copy(lastWordBuf[lastWordLen:], add)
+	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
@@ -627,31 +926,34 @@ func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral, depth in
 			out.WriteByte(' ')
 		case c == '\'' || c == '"' || c == '`':
 			value, dynamic, interpolations, next := scanLiteralDepth(src, i, depth)
-			out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
+			var num [20]byte
+			out.WriteByte('\x01')
+			out.Write(strconv.AppendInt(num[:0], int64(len(*literals)), 10))
+			out.WriteByte('\x02')
 			*literals = append(*literals, jsLiteral{value, dynamic})
 			i = next
 			prevSignificant = '"'
-			lastWord = ""
+			lastWordLen = 0
 			for _, inner := range interpolations {
 				out.WriteByte(';')
 				lexJSInto(inner, out, literals, depth+1)
 				out.WriteByte(';')
 			}
-		case c == '/' && regexAllowed(prevSignificant, lastWord):
+		case c == '/' && regexAllowed(prevSignificant, string(lastWordBuf[:lastWordLen])):
 			i = scanRegex(src, i)
 			out.WriteByte('0')
 			prevSignificant = '0'
-			lastWord = ""
+			lastWordLen = 0
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
 				out.WriteString(decoded)
 				if r, _ := utf8.DecodeRuneInString(decoded); unicode.IsLetter(r) || r == '$' || r == '_' {
 					prevSignificant = 'a'
-					lastWord = appendWord(lastWord, decoded)
+					appendWord(decoded)
 				} else {
 					prevSignificant = ' '
-					lastWord = ""
+					lastWordLen = 0
 				}
 				i = next
 			} else {
@@ -666,37 +968,48 @@ func lexJSInto(src string, out *strings.Builder, literals *[]jsLiteral, depth in
 				out.WriteString(src[i : i+size])
 				if unicode.IsLetter(r) || unicode.IsDigit(r) {
 					prevSignificant = 'a'
-					lastWord = appendWord(lastWord, string(r))
+					appendWord(src[i : i+size])
 				} else {
 					prevSignificant = ' '
-					lastWord = ""
+					lastWordLen = 0
 				}
 			}
 			i += size
+		case isIdentByte(c):
+			// Identifier run as one chunk: the per-byte
+			// loop allocated a string per character for
+			// the tracked word.
+			j := i + 1
+			for j < len(src) && isIdentByte(src[j]) {
+				j++
+			}
+			out.WriteString(src[i:j])
+			if lastWordLen <= 16 {
+				keep := 17 - lastWordLen
+				if keep > j-i {
+					keep = j - i
+				}
+				lastWordLen += copy(lastWordBuf[lastWordLen:], src[i:i+keep])
+			}
+			prevSignificant = 'a'
+			i = j
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
+			// Blank run: no lexer state changes.
+			j := i + 1
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t' ||
+				src[j] == '\n' || src[j] == '\r' || src[j] == '\f' ||
+				src[j] == '\v') {
+				j++
+			}
+			out.WriteString(src[i:j])
+			i = j
 		default:
 			out.WriteByte(c)
-			switch {
-			case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v':
-			case isIdentByte(c):
-				prevSignificant = 'a'
-				lastWord = appendWord(lastWord, string(c))
-			default:
-				prevSignificant = c
-				lastWord = ""
-			}
+			prevSignificant = c
+			lastWordLen = 0
 			i++
 		}
 	}
-}
-
-// appendWord tracks the current identifier for regex
-// disambiguation, capped so a huge identifier run in a
-// recorded body cannot make lexing quadratic.
-func appendWord(word, add string) string {
-	if len(word) > 16 {
-		return word
-	}
-	return word + add
 }
 
 func isIdentByte(c byte) bool {
@@ -762,6 +1075,19 @@ func scanLiteralDepth(src string, i int, depth int) (string, bool, []string, int
 		return "", true, nil, i + 1
 	}
 	quote := src[i]
+	specials := "`\\$"
+	if quote == '\'' {
+		specials = "'\\\n"
+	} else if quote == '"' {
+		specials = "\"\\\n"
+	}
+	// Fast path: no escape, newline or interpolation
+	// before the close quote — the value is the raw
+	// substring.
+	rest := src[i+1:]
+	if k := strings.IndexAny(rest, specials); k >= 0 && rest[k] == quote {
+		return rest[:k], false, nil, i + 1 + k + 1
+	}
 	var value strings.Builder
 	var interpolations []string
 	dynamic := false
@@ -787,8 +1113,18 @@ func scanLiteralDepth(src string, i int, depth int) (string, bool, []string, int
 			j = next
 			continue
 		}
-		value.WriteByte(c)
-		j++
+		// Plain chunk up to the next special byte.
+		k := strings.IndexAny(src[j:], specials)
+		if k < 0 {
+			value.WriteString(src[j:])
+			j = len(src)
+		} else if k == 0 {
+			value.WriteByte(c) // lone '$' or trailing backslash
+			j++
+		} else {
+			value.WriteString(src[j : j+k])
+			j += k
+		}
 	}
 	return value.String(), true, interpolations, j
 }
@@ -1031,11 +1367,72 @@ type optValue struct {
 // object merges in order, and an unknown spread or
 // computed key clears what came before it.
 func parseOptions(window string, literals []jsLiteral) map[string]optValue {
-	args := splitTopLevel(window, ',')
-	if len(args) < 2 {
+	second, ok := argAt(window, 1)
+	if !ok {
 		return nil
 	}
-	return parseObjectLiteral(strings.TrimSpace(args[1]), literals)
+	return parseObjectLiteral(strings.TrimSpace(second), literals)
+}
+
+// argAt returns the n-th top-level comma-separated
+// argument in window, respecting (), {} and []
+// (strings are placeholders), without allocating a
+// slice of every argument.
+func argAt(window string, n int) (string, bool) {
+	depth, arg, start := 0, 0, 0
+	for i := 0; i < len(window); {
+		j := strings.IndexAny(window[i:], "(){}[],")
+		if j < 0 {
+			break
+		}
+		i += j
+		switch window[i] {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				if arg == n {
+					return window[start:i], true
+				}
+				arg++
+				start = i + 1
+			}
+		}
+		i++
+	}
+	if arg == n {
+		return window[start:], true
+	}
+	return "", false
+}
+
+// forEachTopLevelEntry calls fn for each top-level
+// comma-separated entry in s, without allocating a
+// slice of entries.
+func forEachTopLevelEntry(s string, fn func(entry string)) {
+	depth, start := 0, 0
+	for i := 0; i < len(s); {
+		j := strings.IndexAny(s[i:], "(){}[],")
+		if j < 0 {
+			break
+		}
+		i += j
+		switch s[i] {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				fn(s[start:i])
+				start = i + 1
+			}
+		}
+		i++
+	}
+	fn(s[start:])
 }
 
 func parseObjectLiteral(s string, literals []jsLiteral) map[string]optValue {
@@ -1046,7 +1443,7 @@ func parseObjectLiteralDepth(s string, literals []jsLiteral, depth int) map[stri
 	if depth > 100 {
 		return map[string]optValue{}
 	}
-	out := map[string]optValue{}
+	out := make(map[string]optValue, 4)
 	if !strings.HasPrefix(s, "{") {
 		return out
 	}
@@ -1054,10 +1451,10 @@ func parseObjectLiteralDepth(s string, literals []jsLiteral, depth int) map[stri
 	if end < 0 || strings.TrimSpace(s[end+1:]) != "" {
 		return out
 	}
-	for _, entry := range splitTopLevel(s[1:end], ',') {
+	forEachTopLevelEntry(s[1:end], func(entry string) {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
-			continue
+			return
 		}
 		if strings.HasPrefix(entry, "...") {
 			rest := strings.TrimSpace(entry[3:])
@@ -1066,9 +1463,9 @@ func parseObjectLiteralDepth(s string, literals []jsLiteral, depth int) map[stri
 					out[k] = v
 				}
 			} else {
-				out = map[string]optValue{}
+				clear(out)
 			}
-			continue
+			return
 		}
 		colon := topLevelIndex(entry, ':')
 		if colon < 0 {
@@ -1076,19 +1473,19 @@ func parseObjectLiteralDepth(s string, literals []jsLiteral, depth int) map[stri
 			if isIdent(entry) {
 				out[entry] = optValue{raw: "\x00unknown"}
 			} else {
-				out = map[string]optValue{}
+				clear(out)
 			}
-			continue
+			return
 		}
 		key := strings.TrimSpace(entry[:colon])
 		value := strings.TrimSpace(entry[colon+1:])
 		name, ok := optionKey(key, literals)
 		if !ok {
-			out = map[string]optValue{}
-			continue
+			clear(out)
+			return
 		}
 		out[name] = optionValue(value, literals)
-	}
+	})
 	return out
 }
 
@@ -1118,7 +1515,12 @@ func optionValue(value string, literals []jsLiteral) optValue {
 		skipSpace(value, next) == len(value) {
 		return optValue{str: v, isStr: true}
 	}
-	return optValue{raw: strings.Join(strings.Fields(value), "")}
+	for i := 0; i < len(value); i++ {
+		if value[i] <= ' ' || value[i] >= 0x80 {
+			return optValue{raw: strings.Join(strings.Fields(value), "")}
+		}
+	}
+	return optValue{raw: value}
 }
 
 func isIdent(s string) bool {
@@ -1133,31 +1535,14 @@ func isIdent(s string) bool {
 	return true
 }
 
-// splitTopLevel splits on sep at nesting depth zero,
-// respecting (), {} and [] (strings are placeholders).
-func splitTopLevel(s string, sep byte) []string {
-	var parts []string
-	depth := 0
-	start := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '(', '{', '[':
-			depth++
-		case ')', '}', ']':
-			depth--
-		default:
-			if s[i] == sep && depth == 0 {
-				parts = append(parts, s[start:i])
-				start = i + 1
-			}
-		}
-	}
-	return append(parts, s[start:])
-}
-
 func topLevelIndex(s string, target byte) int {
 	depth := 0
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
+		j := strings.IndexAny(s[i:], "(){}[]:")
+		if j < 0 {
+			return -1
+		}
+		i += j
 		switch s[i] {
 		case '(', '{', '[':
 			depth++
@@ -1168,22 +1553,28 @@ func topLevelIndex(s string, target byte) int {
 				return i
 			}
 		}
+		i++
 	}
 	return -1
 }
 
 func matchingBrace(s string, open int) int {
 	depth := 0
-	for i := open; i < len(s); i++ {
-		switch s[i] {
-		case '{':
+	for i := open; i < len(s); {
+		j := strings.IndexAny(s[i:], "{}")
+		if j < 0 {
+			return -1
+		}
+		i += j
+		if s[i] == '{' {
 			depth++
-		case '}':
+		} else {
 			depth--
 			if depth == 0 {
 				return i
 			}
 		}
+		i++
 	}
 	return -1
 }
@@ -1198,8 +1589,16 @@ func callWindow(s string, openIdx int) string {
 	depth := 0
 	i := openIdx
 	for i < len(s) && i-openIdx <= maxCallScan {
-		c := s[i]
-		switch c {
+		limit := openIdx + maxCallScan + 1
+		if limit > len(s) {
+			limit = len(s)
+		}
+		j := strings.IndexAny(s[i:limit], "()'\"`")
+		if j < 0 {
+			break
+		}
+		i += j
+		switch s[i] {
 		case '\'', '"', '`':
 			_, end, ok := parseLiteral(s, i)
 			if !ok {
@@ -1234,7 +1633,14 @@ func callWindow(s string, openIdx int) string {
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Path == "" {
+	if err != nil {
+		return "/"
+	}
+	return templateOfURL(u)
+}
+
+func templateOfURL(u *url.URL) string {
+	if u.Path == "" {
 		return "/"
 	}
 	parts := []string{}
@@ -1314,3 +1720,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

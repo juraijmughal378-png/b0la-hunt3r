@@ -3,7 +3,6 @@ package clipboardguard
 import (
 	"html"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,18 +26,6 @@ var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 // are normalised to dot form. Code quoted in comments,
 // strings or prose therefore neither flags nor hides a
 // real call, and escape-spelled identifiers still match.
-
-var (
-	// Adjacent placeholders (no '+') are a template
-	// literal with literal interpolations:
-	// [`clip${'board'}`] lexes to three placeholders.
-	bracketMemberRe  = regexp.MustCompile("\\[\\s*(\\x01[0-9]+\\x02(?:\\s*\\+?\\s*\\x01[0-9]+\\x02)*)\\s*\\]")
-	parenChainRe     = regexp.MustCompile(`\(\s*([A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*)\s*\)`)
-	placeholderIdxRe = regexp.MustCompile("\x01([0-9]+)\x02")
-	optionalChainRe  = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
-	optionalCallRe   = regexp.MustCompile(`\?\.\(`)
-	identRe          = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
-)
 
 // extractJS returns the executable JS snippets in a body.
 func extractJS(body string) []string {
@@ -186,15 +173,17 @@ func extractJSAt(body string, depth int) []string {
 // content attributes count; lookalikes (once=, onbanana=)
 // are inert data attributes. Sorted for determinism.
 func appendHandlers(out []string, attrs map[string]string) []string {
-	names := make([]string, 0, len(attrs))
+	var names []string
 	for attr := range attrs {
-		names = append(names, attr)
-	}
-	sort.Strings(names)
-	for _, attr := range names {
 		if eventHandlerAttrs[attr] {
-			out = append(out, attrs[attr])
+			names = append(names, attr)
 		}
+	}
+	if len(names) > 1 {
+		sort.Strings(names)
+	}
+	for _, attr := range names {
+		out = append(out, attrs[attr])
 	}
 	return out
 }
@@ -486,28 +475,169 @@ func isASCIIAlnum(c byte) bool {
 // bracket member access and optional chaining to dot form.
 func lexJS(src string) (string, []string) {
 	var out strings.Builder
+	out.Grow(len(src))
 	var literals []string
 	lexInto(src, 0, &out, &literals, 0, false)
 	code := out.String()
-	code = strings.ReplaceAll(code, "?.[", "[")
-	code = optionalCallRe.ReplaceAllString(code, "(")
-	code = optionalChainRe.ReplaceAllString(code, ".$1")
-	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
-		sub := bracketMemberRe.FindStringSubmatch(m)
-		name := ""
-		for _, idx := range placeholderIdxRe.FindAllStringSubmatch(sub[1], -1) {
-			n, err := strconv.Atoi(idx[1])
-			if err != nil || n < 0 || n >= len(literals) {
-				return m
-			}
-			name += literals[n]
-		}
-		if !identRe.MatchString(name) {
-			return m
-		}
-		return "." + name
-	})
+	// Each normalisation pass is gated on its marker:
+	// running three regexp ReplaceAll scans over every
+	// body, marker or not, dominated lexing on large
+	// benign snippets.
+	if strings.Contains(code, "?.") {
+		code = normalizeOptionalChain(code)
+	}
+	if strings.Contains(code, "[") && strings.Contains(code, "\x01") {
+		code = normalizeBracketMembers(code, literals)
+	}
 	return stripRedundantParens(code), literals
+}
+
+// normalizeBracketMembers folds bracket member access
+// with a literal name (['copy'], ['clip' + 'board']) to
+// dot form in one pass. A bracketed literal that is not
+// a plain identifier is left exactly as written, and
+// consumes to its closing bracket, as the regexp
+// ReplaceAllFunc this replaces did.
+func normalizeBracketMembers(code string, literals []string) string {
+	var out strings.Builder
+	out.Grow(len(code))
+	for i := 0; i < len(code); {
+		j := strings.IndexByte(code[i:], '[')
+		if j < 0 {
+			out.WriteString(code[i:])
+			break
+		}
+		j += i
+		out.WriteString(code[i:j])
+		end, name, ok := matchBracketMember(code, j, literals)
+		if !ok {
+			out.WriteByte('[')
+			i = j + 1
+			continue
+		}
+		if isIdentName(name) {
+			out.WriteByte('.')
+			out.WriteString(name)
+		} else {
+			out.WriteString(code[j:end])
+		}
+		i = end
+	}
+	return out.String()
+}
+
+// matchBracketMember parses
+// \[\s*placeholder(\s*\+?\s*placeholder)*\s*\] at i,
+// returning the match end and the concatenated literal.
+func matchBracketMember(code string, i int, literals []string) (int, string, bool) {
+	j := skipRegexSpace(code, i+1)
+	end, ok := matchPlaceholder(code, j)
+	if !ok {
+		return 0, "", false
+	}
+	name, valid := placeholderLiteral(literals, code[j+1:end-1])
+	for {
+		k := skipRegexSpace(code, end)
+		if k < len(code) && code[k] == '+' {
+			k = skipRegexSpace(code, k+1)
+		}
+		next, ok := matchPlaceholder(code, k)
+		if !ok {
+			break
+		}
+		part, partValid := placeholderLiteral(literals, code[k+1:next-1])
+		name += part
+		valid = valid && partValid
+		end = next
+	}
+	k := skipRegexSpace(code, end)
+	if k >= len(code) || code[k] != ']' {
+		return 0, "", false
+	}
+	if !valid {
+		name = "\x00" // not an identifier: left as written
+	}
+	return k + 1, name, true
+}
+
+// placeholderLiteral resolves a placeholder index,
+// reporting whether it is in range.
+func placeholderLiteral(literals []string, idx string) (string, bool) {
+	n, err := strconv.Atoi(idx)
+	if err != nil || n < 0 || n >= len(literals) {
+		return "", false
+	}
+	return literals[n], true
+}
+
+// isIdentName reports whether name is a plain ASCII
+// identifier.
+func isIdentName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' ||
+			i > 0 && c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeOptionalChain folds optional chaining to dot
+// form in one pass, exactly as the previous three
+// replacements did in sequence: "?.[" becomes "[",
+// "?." + "(" becomes "(", and "?." + optional space +
+// identifier-start/'[' becomes "." + that character.
+// Any other "?." is left alone — except that a "["
+// produced by the first replacement can complete a
+// preceding "?." for the third ("?. ?.[" folds to
+// ".["), which the suffix check below reproduces.
+func normalizeOptionalChain(code string) string {
+	out := make([]byte, 0, len(code))
+	for i := 0; i < len(code); {
+		j := strings.Index(code[i:], "?.")
+		if j < 0 {
+			out = append(out, code[i:]...)
+			break
+		}
+		j += i
+		out = append(out, code[i:j]...)
+		rest := j + 2
+		switch {
+		case rest < len(code) && code[rest] == '[':
+			// A preceding "?." plus spaces folds with
+			// this bracket, as the sequential passes did.
+			k := len(out)
+			for k > 0 && isRegexSpace(out[k-1]) {
+				k--
+			}
+			if k >= 2 && out[k-2] == '?' && out[k-1] == '.' {
+				out = append(out[:k-2], '.') // keep the dot, drop '?' and spaces
+			}
+			out = append(out, '[')
+			i = rest + 1
+		case rest < len(code) && code[rest] == '(':
+			out = append(out, '(')
+			i = rest + 1
+		default:
+			k := rest
+			for k < len(code) && isRegexSpace(code[k]) {
+				k++
+			}
+			if k < len(code) && (code[k] == '[' || code[k] == '_' || code[k] == '$' ||
+				code[k] >= 'a' && code[k] <= 'z' || code[k] >= 'A' && code[k] <= 'Z') {
+				out = append(out, '.', code[k])
+				i = k + 1
+			} else {
+				out = append(out, '?', '.')
+				i = rest
+			}
+		}
+	}
+	return string(out)
 }
 
 // stripRedundantParens removes parentheses around a pure
@@ -519,25 +649,40 @@ func lexJS(src string) (string, []string) {
 // not grouping, and is kept: foo(navigator).clipboard
 // reads a property of foo's result. Passes are capped
 // so pathological nesting stays linear-ish; each pass
-// unwraps one layer.
+// unwraps one layer. The chain match is parsed manually
+// (the regexp version allocated a submatch slice per
+// parenthesised chain per pass).
 func stripRedundantParens(code string) string {
+	if !strings.Contains(code, "(") {
+		return code
+	}
 	for pass := 0; pass < 16; pass++ {
-		locs := parenChainRe.FindAllStringSubmatchIndex(code, -1)
-		if locs == nil {
-			return code
-		}
 		var out strings.Builder
 		last, changed := 0, false
-		for _, m := range locs {
-			if m[0] > 0 {
-				if c := code[m[0]-1]; isIdentByte(c) || c == ')' || c == ']' || c == 0x02 {
-					continue
-				}
+		for i := 0; i < len(code); {
+			if code[i] != '(' {
+				i++
+				continue
 			}
-			out.WriteString(code[last:m[0]])
-			out.WriteString(code[m[2]:m[3]])
-			last = m[1]
-			changed = true
+			end, innerStart, innerEnd, ok := matchParenChain(code, i)
+			if !ok {
+				i++
+				continue
+			}
+			// A matched chain consumes to its end for
+			// this pass whether or not it unwraps,
+			// exactly as the regexp FindAll did.
+			if i == 0 || !(isIdentByte(code[i-1]) || code[i-1] == ')' ||
+				code[i-1] == ']' || code[i-1] == 0x02) {
+				if !changed {
+					out.Grow(len(code))
+					changed = true
+				}
+				out.WriteString(code[last:i])
+				out.WriteString(code[innerStart:innerEnd])
+				last = end
+			}
+			i = end
 		}
 		if !changed {
 			return code
@@ -546,6 +691,45 @@ func stripRedundantParens(code string) string {
 		code = out.String()
 	}
 	return code
+}
+
+// matchParenChain parses `\(\s*chain\s*\)` at i, where
+// chain is ident(\s*\.\s*ident)*. It returns the match
+// end and the chain's span.
+func matchParenChain(code string, i int) (end, innerStart, innerEnd int, ok bool) {
+	j := skipRegexSpace(code, i+1)
+	innerStart = j
+	j, ok = scanIdent(code, j)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	innerEnd = j
+	for {
+		k := skipRegexSpace(code, j)
+		if k < len(code) && code[k] == '.' {
+			m := skipRegexSpace(code, k+1)
+			if m, ok = scanIdent(code, m); ok {
+				j, innerEnd = m, m
+				continue
+			}
+			return 0, 0, 0, false
+		}
+		if k < len(code) && code[k] == ')' {
+			return k + 1, innerStart, innerEnd, true
+		}
+		return 0, 0, 0, false
+	}
+}
+
+// scanIdent scans [A-Za-z_$][A-Za-z0-9_$]* at i.
+func scanIdent(code string, i int) (int, bool) {
+	if i >= len(code) || !(code[i] >= 'a' && code[i] <= 'z' ||
+		code[i] >= 'A' && code[i] <= 'Z' || code[i] == '_' || code[i] == '$') {
+		return i, false
+	}
+	for i++; i < len(code) && isIdentByte(code[i]); i++ {
+	}
+	return i, true
 }
 
 // maxTemplateDepth bounds template-literal nesting the
@@ -563,15 +747,23 @@ const maxTemplateDepth = 64
 // linear instead of rescanning per level.
 func lexInto(src string, start int, out *strings.Builder, literals *[]string, depth int, stopAtBrace bool) int {
 	prevSignificant := byte(0)
-	prevWord := ""
+	// The tracked word is capped at 16 bytes: only
+	// keyword comparison reads it, and an uncapped
+	// append makes a huge identifier quadratic. A
+	// fixed buffer avoids an allocation per character.
+	var prevWordBuf [16]byte
+	prevWordLen := 0
 	afterDot := false
 	lineStart := true
 	braceDepth := 0
 	emitLiteral := func(value string) {
-		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
+		var num [20]byte
+		out.WriteByte('\x01')
+		out.Write(strconv.AppendInt(num[:0], int64(len(*literals)), 10))
+		out.WriteByte('\x02')
 		*literals = append(*literals, value)
 		prevSignificant = '"'
-		prevWord = ""
+		prevWordLen = 0
 		afterDot = false
 		lineStart = false
 	}
@@ -593,7 +785,7 @@ func lexInto(src string, start int, out *strings.Builder, literals *[]string, de
 				i++
 			}
 			out.WriteByte(' ')
-			prevWord = ""
+			prevWordLen = 0
 		case lineStart && strings.HasPrefix(src[i:], "-->"):
 			// Annex B HTML-like close comment, only at
 			// the start of a line (else it is -- >).
@@ -601,7 +793,7 @@ func lexInto(src string, start int, out *strings.Builder, literals *[]string, de
 				i++
 			}
 			out.WriteByte(' ')
-			prevWord = ""
+			prevWordLen = 0
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -622,7 +814,7 @@ func lexInto(src string, start int, out *strings.Builder, literals *[]string, de
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral, depth)
 			prevSignificant = '"'
-		case c == '/' && (regexAllowed(prevSignificant) || regexAfterKeyword(prevWord)):
+		case c == '/' && (regexAllowed(prevSignificant) || regexAfterKeyword(string(prevWordBuf[:prevWordLen]))):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
@@ -647,15 +839,39 @@ func lexInto(src string, start int, out *strings.Builder, literals *[]string, de
 				out.WriteByte(' ')
 				if r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029' {
 					lineStart = true
-					prevWord = ""
+					prevWordLen = 0
 				}
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
-				prevWord = ""
+				prevWordLen = 0
 				lineStart = false
 			}
 			i += size
+		case isIdentByte(c):
+			// Identifier run as one chunk: the per-byte
+			// loop allocated a string per character for
+			// the tracked word.
+			j := i + 1
+			for j < len(src) && isIdentByte(src[j]) {
+				j++
+			}
+			out.WriteString(src[i:j])
+			if !afterDot && prevWordLen < len(prevWordBuf) {
+				prevWordLen += copy(prevWordBuf[prevWordLen:], src[i:j])
+			}
+			prevSignificant = src[j-1]
+			lineStart = false
+			i = j
+		case c == ' ' || c == '\t' || c == '\f' || c == '\v':
+			// Blank run: no lexer state changes.
+			j := i + 1
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t' ||
+				src[j] == '\f' || src[j] == '\v') {
+				j++
+			}
+			out.WriteString(src[i:j])
+			i = j
 		default:
 			out.WriteByte(c)
 			if c == '{' {
@@ -665,20 +881,10 @@ func lexInto(src string, start int, out *strings.Builder, literals *[]string, de
 			}
 			if c == '\n' || c == '\r' {
 				lineStart = true
-				prevWord = ""
-			} else if isIdentByte(c) {
-				// Cap the tracked word: only keyword
-				// comparison reads it, and an uncapped
-				// append makes a huge identifier
-				// quadratic.
-				if !afterDot && len(prevWord) < 16 {
-					prevWord += string(c)
-				}
-				prevSignificant = c
-				lineStart = false
+				prevWordLen = 0
 			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
-				prevWord = ""
+				prevWordLen = 0
 				afterDot = c == '.'
 				lineStart = false
 			}
@@ -734,6 +940,16 @@ func scanRegex(src string, i int) int {
 // scanQuoted decodes a single/double-quoted literal.
 func scanQuoted(src string, i int) (string, int) {
 	quote := src[i]
+	specials := "'\\\n"
+	if quote == '"' {
+		specials = "\"\\\n"
+	}
+	// Fast path: no escape or newline before the close
+	// quote — the value is the raw substring.
+	rest := src[i+1:]
+	if k := strings.IndexAny(rest, specials); k >= 0 && rest[k] == quote {
+		return rest[:k], i + 1 + k + 1
+	}
 	var value strings.Builder
 	j := i + 1
 	for j < len(src) {
@@ -752,8 +968,18 @@ func scanQuoted(src string, i int) (string, int) {
 			j = next
 			continue
 		}
-		value.WriteByte(c)
-		j++
+		// Plain chunk up to the next special byte.
+		k := strings.IndexAny(src[j:], specials)
+		if k < 0 {
+			value.WriteString(src[j:])
+			j = len(src)
+		} else if k == 0 {
+			value.WriteByte(c) // trailing backslash at end
+			j++
+		} else {
+			value.WriteString(src[j : j+k])
+			j += k
+		}
 	}
 	return value.String() + "\x00", j
 }
@@ -766,6 +992,13 @@ func scanTemplate(src string, i int, out *strings.Builder,
 	if depth > maxTemplateDepth {
 		emitLiteral("\x00")
 		return len(src)
+	}
+	// Fast path: plain template with no escape or
+	// interpolation — the value is the raw substring.
+	rest := src[i+1:]
+	if k := strings.IndexAny(rest, "`\\$"); k >= 0 && rest[k] == '`' {
+		emitLiteral(rest[:k])
+		return i + 1 + k + 1
 	}
 	var value strings.Builder
 	j := i + 1
@@ -793,8 +1026,18 @@ func scanTemplate(src string, i int, out *strings.Builder,
 			j = next
 			continue
 		}
-		value.WriteByte(c)
-		j++
+		// Plain chunk up to the next special byte.
+		k := strings.IndexAny(src[j:], "`\\$")
+		if k < 0 {
+			value.WriteString(src[j:])
+			j = len(src)
+		} else if k == 0 {
+			value.WriteByte(c) // lone '$' or trailing backslash
+			j++
+		} else {
+			value.WriteString(src[j : j+k])
+			j += k
+		}
 	}
 	emitLiteral(value.String() + "\x00")
 	return j

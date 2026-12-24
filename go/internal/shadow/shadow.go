@@ -416,7 +416,7 @@ func effectiveMethod(ex models.Exchange) string {
 	stateChanging := map[string]bool{
 		"POST": true, "PUT": true, "PATCH": true, "DELETE": true,
 	}
-	clean := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+	clean := perfReplacer1.
 		Replace(strings.TrimSpace(ex.URL))
 	if parsed, err := url.Parse(clean); err == nil {
 		query := parsed.Query()
@@ -598,7 +598,7 @@ func displayLabel(key string) string {
 // segments resolve. ok is false for an unparseable URL,
 // whose value is never carried anywhere.
 func canonicalSegments(rawURL string) (segments []string, ok bool) {
-	clean := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+	clean := perfReplacer1.
 		Replace(rawURL)
 	clean = strings.ReplaceAll(strings.TrimSpace(clean), `\`, "/")
 	parsed, err := url.Parse(clean)
@@ -1148,3 +1148,9 @@ func sortedKeys(set map[string]bool) []string {
 	sort.Strings(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

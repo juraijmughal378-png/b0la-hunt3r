@@ -134,7 +134,6 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
 const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
 const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
 

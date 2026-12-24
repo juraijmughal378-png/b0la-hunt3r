@@ -702,14 +702,6 @@ func scanQuoted(src string, i int) (string, int) {
 // literal is skipped whole and marked non-literal.
 const maxTemplateDepth = 32
 
-// scanTemplate handles a template literal: a plain one
-// becomes one placeholder; interpolated expressions are
-// real code and are lexed in place between placeholders.
-func scanTemplate(src string, i int, out *strings.Builder,
-	literals *[]string, emitLiteral func(string)) int {
-	return scanTemplateDepth(src, i, out, literals, emitLiteral, 0)
-}
-
 func scanTemplateDepth(src string, i int, out *strings.Builder,
 	literals *[]string, emitLiteral func(string), depth int) int {
 	if depth >= maxTemplateDepth {

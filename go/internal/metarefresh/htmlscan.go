@@ -211,44 +211,6 @@ func isASCIIAlnum(c byte) bool {
 		c >= '0' && c <= '9'
 }
 
-// cleanURLRef applies WHATWG URL cleanup to a reference
-// against an http(s) base: leading/trailing C0 controls
-// and spaces strip, tab/LF/CR vanish anywhere, and
-// backslashes in the scheme/authority/path part (before
-// any ? or #) read as slashes for special schemes. NBSP
-// is not stripped.
-func cleanURLRef(raw string) string {
-	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
-		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
-		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	raw = wsStripReplacer.Replace(raw)
-	if scheme := urlSchemeOf(raw); scheme != "" &&
-		scheme != "http" && scheme != "https" {
-		return raw // opaque scheme: backslashes are data
-	}
-	cut := len(raw)
-	if i := strings.IndexAny(raw, "?#"); i >= 0 {
-		cut = i
-	}
-	return strings.ReplaceAll(raw[:cut], `\`, "/") + raw[cut:]
-}
-
-// urlSchemeOf returns the lower-cased scheme of raw, or
-// "" for a relative reference.
-func urlSchemeOf(raw string) string {
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if c == ':' && i > 0 {
-			return strings.ToLower(raw[:i])
-		}
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
-			i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) {
-			return ""
-		}
-	}
-	return ""
-}
-
 // canonicalHostname folds a hostname the way WHATWG URL
 // parsing does for origin comparison: lower case, one
 // trailing dot dropped, and IPv4 spellings (127.1,

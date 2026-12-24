@@ -369,22 +369,3 @@ func atonIPv4(host string) (net.IP, bool) {
 	}
 	return net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)), true
 }
-
-// isLoopbackHost reports whether the host is one browsers
-// treat as a secure context even over http: localhost and
-// *.localhost (trailing dot included), any loopback IP,
-// and inet_aton spellings of 127/8.
-func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
-	if decoded, err := url.PathUnescape(host); err == nil {
-		host = decoded
-	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	ip, ok := atonIPv4(host)
-	return ok && ip.IsLoopback()
-}

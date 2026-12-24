@@ -266,11 +266,6 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 }
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
-
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
 // identifiers and member expressions (foo.Name) stay inert.
@@ -279,18 +274,6 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-// boundaryAfter reports whether a match ending at i is not
-// glued to a following identifier character or dot, so
-// Name2 and Name.member stay inert while a bare
-// construction without parentheses still counts.
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
@@ -527,10 +510,24 @@ var (
 // once: picker names are a fixed small set, and
 // recompiling seven regexps per snippet per name was
 // the Collect hotspot at 10k-exchange scale
-// (2026-12-18 profile).
+// (2026-12-18 profile). Only the fixed picker names are
+// stored (2026-12-23 adversarial review): the cache was
+// unbounded and its bound rested on every caller passing
+// a constant, so a future caller feeding recorded names
+// would grow it without limit, seven compiled regexps
+// per distinct name. Any other name compiles uncached.
 func shadowResFor(name string) *shadowRes {
-	if v, ok := shadowCache.Load(name); ok {
-		return v.(*shadowRes)
+	cacheable := false
+	for _, picker := range pickerNames {
+		if name == picker {
+			cacheable = true
+			break
+		}
+	}
+	if cacheable {
+		if v, ok := shadowCache.Load(name); ok {
+			return v.(*shadowRes)
+		}
 	}
 	q := regexp.QuoteMeta(name)
 	res := &shadowRes{
@@ -546,6 +543,9 @@ func shadowResFor(name string) *shadowRes {
 		declRe: regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`),
 		destRe: regexp.MustCompile(
 			`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`),
+	}
+	if !cacheable {
+		return res
 	}
 	actual, _ := shadowCache.LoadOrStore(name, res)
 	return actual.(*shadowRes)

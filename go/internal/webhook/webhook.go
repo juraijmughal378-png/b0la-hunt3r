@@ -1379,7 +1379,7 @@ func endpointTemplate(rawURL string) string {
 		return "/"
 	}
 	segments := []string{}
-	flatPath := strings.NewReplacer("\uFF0F", "/", "\\", "/").Replace(parsed.EscapedPath())
+	flatPath := perfReplacer1.Replace(parsed.EscapedPath())
 	for _, seg := range strings.Split(flatPath, "/") {
 		if seg == "" {
 			continue
@@ -1426,7 +1426,7 @@ func endpointTemplate(rawURL string) string {
 			scheme = "{scheme}"
 		}
 		host := strings.TrimRight(foldLookalikes(strings.ToLower(parsed.Hostname())), ".")
-		host = strings.NewReplacer("\u3002", ".", "\uFF61", ".").Replace(host)
+		host = perfReplacer2.Replace(host)
 		host = strings.TrimRight(host, ".")
 		if strings.Contains(host, ":") {
 			// Canonical compressed IPv6, zone dropped:
@@ -1492,15 +1492,6 @@ func colonIDSegment(seg string) string {
 	return ""
 }
 
-func sortedKeys(set map[string]bool) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func sortedStatuses(set map[int]bool) []int {
 	out := make([]int, 0, len(set))
 	for s := range set {
@@ -1509,3 +1500,10 @@ func sortedStatuses(set map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\uFF0F", "/", "\\", "/")
+var perfReplacer2 = strings.NewReplacer("\u3002", ".", "\uFF61", ".")

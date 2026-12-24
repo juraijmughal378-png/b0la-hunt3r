@@ -539,15 +539,6 @@ func decodeUnicodeEscape(src string, i int) (string, int, bool) {
 	return "", i, false
 }
 
-// literalValue resolves a placeholder index capture.
-func literalValue(literals []string, idx string) string {
-	n, err := strconv.Atoi(idx)
-	if err != nil || n < 0 || n >= len(literals) {
-		return ""
-	}
-	return literals[n]
-}
-
 // rawTextElements carry text, not markup: a script
 // quoted inside one never runs. Template content is
 // inert until cloned; noscript content is text when

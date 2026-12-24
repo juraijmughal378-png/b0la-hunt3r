@@ -452,7 +452,7 @@ func literalAfterFirstArg(code string, pos int, apply bool, literals []jsLiteral
 // backslashes read as slashes for special schemes.
 func targetKind(page *url.URL, literal string) string {
 	cleaned := strings.TrimFunc(literal, func(r rune) bool { return r <= ' ' })
-	cleaned = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+	cleaned = perfReplacer1.
 		Replace(cleaned)
 	cleaned = strings.ReplaceAll(cleaned, "\\", "/")
 	lower := strings.ToLower(cleaned)
@@ -1259,3 +1259,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

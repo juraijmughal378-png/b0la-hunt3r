@@ -309,11 +309,6 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // bracket access is normalised to dot form by lexJS.
 const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
-
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
 // identifiers and member expressions (foo.Name) stay inert.
@@ -322,18 +317,6 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-// boundaryAfter reports whether a match ending at i is not
-// glued to a following identifier character or dot, so
-// Name2 and Name.member stay inert while a bare
-// construction without parentheses still counts.
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
@@ -437,28 +420,6 @@ func receiverEndsHere(code string, i int) bool {
 	rest := strings.TrimSpace(code[i:])
 	return !strings.HasPrefix(rest, ".") &&
 		!strings.HasPrefix(rest, "[")
-}
-
-// memberAfterCall reports whether the call whose
-// opening paren is at open is followed by a member
-// access or index, so the assigned value is a member
-// of the result, not the result itself.
-func memberAfterCall(code string, open int) bool {
-	depth := 0
-	for i := open; i < len(code); i++ {
-		switch code[i] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				rest := strings.TrimSpace(code[i+1:])
-				return strings.HasPrefix(rest, ".") ||
-					strings.HasPrefix(rest, "[")
-			}
-		}
-	}
-	return false
 }
 
 // snippetMayMatch is the keyword prefilter: a snippet

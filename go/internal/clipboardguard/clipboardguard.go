@@ -44,6 +44,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -114,11 +115,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if err != nil || page.Host == "" {
 			continue
 		}
-		template := templateOf(ex.URL)
+		template := templateOfURL(page)
+		// Hoisted out of add: a body with thousands of
+		// hits must not re-normalise the method/label or
+		// rebuild the group key per hit.
+		method := normalizeMethod(ex.Method)
+		label := normalizeLabel(ex.IdentityLabel)
+		keyPrefix := method + "\x00" + template + "\x00"
+		byVerdict := map[string]*agg{}
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
-			g, ok := groups[key]
+			g, ok := byVerdict[verdict]
+			if !ok {
+				key := keyPrefix + verdict
+				g, ok = groups[key]
+				if ok {
+					byVerdict[verdict] = g
+				}
+			}
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
@@ -126,10 +139,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
 				}
-				groups[key] = g
+				groups[keyPrefix+verdict] = g
+				byVerdict[verdict] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			g.identities[label] = true
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -185,33 +199,325 @@ const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+?\\s*\x01[0-9]+\x02)*)"
 
 const identPat = `[A-Za-z_$][A-Za-z0-9_$]*`
 
+// Member-pattern matches can only start at a
+// global-qualifier word or at the
+// navigator/document/location keyword itself, so
+// scanCode tries a manual parse only at those candidate
+// starts (found with strings.Index) instead of running
+// a regexp NFA over every byte of a 256KiB body — or
+// paying a regexp call per candidate. The parsers below
+// accept exactly the shapes the original patterns did:
+//
+//	qual navigator.clipboard.(readText|read|write|writeText)callSuffix
+//	qual document.execCommand(bind(...))?(literal)
+//	qual document.execCommand.(call|apply)(this, literal)
+//	qual document.cookie / location sources with a
+//	non-identifier trailing character
+//
+// where qual is (window|globalThis|self)\s*\.\s*
+// repeated. Candidate iteration replicates FindAll's
+// leftmost, non-overlapping consumption exactly (see
+// forEachCandidateMatch). Differential tests pin the
+// parsers against the original regexps.
 var (
-	clipboardReadRe  = regexp.MustCompile(globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*(readText|read)` + callSuffix)
-	clipboardWriteRe = regexp.MustCompile(globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*write` + callSuffix)
-	writeTextRe      = regexp.MustCompile(globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*writeText` + callSuffix)
-	// The .ident alternative is a bracketed literal
-	// after lexing: ['copy'] normalises to .copy, so
-	// the spread/apply array forms arrive that way.
-	execCopyRe       = regexp.MustCompile(globalQualifier + `document\s*\.\s*execCommand(?:\s*\.\s*bind\s*\([^()]*\))?\s*\(\s*(?:\.\.\.\s*\[?\s*)?\(?\s*(?:` + literalExpr + `|\.([A-Za-z]+))\s*\)?`)
-	execCallRe       = regexp.MustCompile(globalQualifier + `document\s*\.\s*execCommand\s*\.\s*(?:call|apply)\s*\(\s*[^,()]*,\s*\[?\s*\(?\s*(?:` + literalExpr + `|\.([A-Za-z]+))\s*\)?`)
-	cookieSourceRe   = regexp.MustCompile(globalQualifier + `document\s*\.\s*cookie(?:[^\w$]|$)`)
-	locationSourceRe = regexp.MustCompile(globalQualifier + `(?:document\s*\.\s*(?:location|URL|documentURI)(?:[^\w$]|$)|location\s*\.\s*(?:href|origin|search|hash|pathname)(?:[^\w$]|$)|location(?:[^\w$]|$))`)
-
-	// Alias bindings (wave 44): a variable bound to
-	// navigator, to navigator.clipboard, to a bound
-	// clipboard method, or to a cookie/location value
-	// is the same shape at its use sites. Like the
-	// sibling guards this is snippet-local and does
-	// not model reassignment or scope.
-	navAliasRe          = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\b`)
-	clipAliasRe         = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\s*\.\s*clipboard\b`)
+	// Destructured alias bindings (wave 44): a variable
+	// bound to navigator.clipboard or document.cookie
+	// by destructuring is the same shape at its use
+	// sites. Simple `name = ...` bindings are parsed
+	// manually in collectAliases (the leading-ident
+	// regexes were quadratic on huge identifiers).
 	clipDestructureRe   = regexp.MustCompile(`\{[^{}]*\bclipboard\s*(?::\s*(` + identPat + `))?[^{}]*\}\s*=\s*` + globalQualifier + `navigator\b`)
-	boundMethodRe       = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*(readText|read|writeText|write)\s*\.\s*bind\s*\(`)
-	methodAliasRe       = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `navigator\s*\.\s*clipboard\s*\.\s*(readText|read|writeText|write)\b`)
-	cookieAliasRe       = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `document\s*\.\s*cookie\b`)
 	cookieDestructureRe = regexp.MustCompile(`\{[^{}]*\bcookie\s*(?::\s*(` + identPat + `))?[^{}]*\}\s*=\s*` + globalQualifier + `document\b`)
-	locationAliasRe     = regexp.MustCompile(`(` + identPat + `)\s*=\s*` + globalQualifier + `(?:document\s*\.\s*(?:location|URL|documentURI)|location(?:\s*\.\s*(?:href|origin|search|hash|pathname))?)\b`)
 )
+
+// keywordStarts returns the sorted offsets of every
+// occurrence of any of words in code.
+func keywordStarts(code string, words ...string) []int {
+	var starts []int
+	for _, word := range words {
+		for i := 0; ; {
+			j := strings.Index(code[i:], word)
+			if j < 0 {
+				break
+			}
+			starts = append(starts, i+j)
+			i += j + 1
+		}
+	}
+	sort.Ints(starts)
+	return starts
+}
+
+// forEachCandidateMatch calls fn for every match parse
+// finds at a candidate start, replicating a FindAll
+// scan: a failed candidate advances to the next
+// candidate (a match cannot start anywhere else), a
+// successful match — counted or not by fn — consumes
+// up to its end.
+func forEachCandidateMatch(code string, starts []int,
+	parse func(start int) (end int, ok bool), fn func(start, end int)) {
+	next := 0
+	for _, start := range starts {
+		if start < next {
+			continue
+		}
+		end, ok := parse(start)
+		if !ok {
+			continue
+		}
+		next = end
+		fn(start, end)
+	}
+}
+
+// matchMemberPrefix parses qual + keyword + '.' at
+// start, returning the index just past the dot.
+func matchMemberPrefix(code string, start int, keyword string) (int, bool) {
+	i := parseGlobalQualifier(code, start)
+	if !strings.HasPrefix(code[i:], keyword) {
+		return 0, false
+	}
+	i = skipRegexSpace(code, i+len(keyword))
+	if i >= len(code) || code[i] != '.' {
+		return 0, false
+	}
+	return skipRegexSpace(code, i+1), true
+}
+
+// matchClipboardCall parses a direct
+// navigator.clipboard method call at start, restricted
+// to the given methods (each pattern the scan replaces
+// had its own method set and its own consumption).
+func matchClipboardCall(code string, start int, methods []string) (string, int, bool) {
+	i, ok := matchMemberPrefix(code, start, "navigator")
+	if !ok || !strings.HasPrefix(code[i:], "clipboard") {
+		return "", 0, false
+	}
+	i = skipRegexSpace(code, i+len("clipboard"))
+	if i >= len(code) || code[i] != '.' {
+		return "", 0, false
+	}
+	i = skipRegexSpace(code, i+1)
+	for _, method := range methods {
+		if strings.HasPrefix(code[i:], method) {
+			if end, ok := parseCallSuffix(code, i+len(method)); ok {
+				return method, end, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// matchExecCommand parses a document.execCommand copy
+// shape at start: the direct/bind form (call=false) or
+// the .call/.apply form (call=true). It returns the
+// command capture — a literal placeholder expression
+// (isLiteral) or a bracketed-literal identifier.
+func matchExecCommand(code string, start int, call bool) (string, bool, int, bool) {
+	i, ok := matchMemberPrefix(code, start, "document")
+	if !ok || !strings.HasPrefix(code[i:], "execCommand") {
+		return "", false, 0, false
+	}
+	i += len("execCommand")
+	if call {
+		j := skipRegexSpace(code, i)
+		if j >= len(code) || code[j] != '.' {
+			return "", false, 0, false
+		}
+		j = skipRegexSpace(code, j+1)
+		verb := ""
+		for _, candidate := range []string{"call", "apply"} {
+			if strings.HasPrefix(code[j:], candidate) {
+				verb = candidate
+				break
+			}
+		}
+		if verb == "" {
+			return "", false, 0, false
+		}
+		j = skipRegexSpace(code, j+len(verb))
+		if j >= len(code) || code[j] != '(' {
+			return "", false, 0, false
+		}
+		// [^,()]* then ',': the first of ,() must be
+		// the comma.
+		j++
+		for j < len(code) && code[j] != ',' && code[j] != '(' && code[j] != ')' {
+			j++
+		}
+		if j >= len(code) || code[j] != ',' {
+			return "", false, 0, false
+		}
+		j = skipRegexSpace(code, j+1)
+		if j < len(code) && code[j] == '[' {
+			j = skipRegexSpace(code, j+1)
+		}
+		if j < len(code) && code[j] == '(' {
+			j++
+		}
+		return matchExecArg(code, skipRegexSpace(code, j))
+	}
+	j := skipRegexSpace(code, i)
+	if j < len(code) && code[j] == '.' {
+		// Optional .bind(...) group: present only if
+		// the whole group parses, and then a call
+		// must follow.
+		k := skipRegexSpace(code, j+1)
+		if !strings.HasPrefix(code[k:], "bind") {
+			return "", false, 0, false
+		}
+		k = skipRegexSpace(code, k+len("bind"))
+		if k >= len(code) || code[k] != '(' {
+			return "", false, 0, false
+		}
+		k++
+		for k < len(code) && code[k] != '(' && code[k] != ')' {
+			k++
+		}
+		if k >= len(code) || code[k] != ')' {
+			return "", false, 0, false
+		}
+		j = skipRegexSpace(code, k+1)
+	}
+	if j >= len(code) || code[j] != '(' {
+		return "", false, 0, false
+	}
+	j = skipRegexSpace(code, j+1)
+	if strings.HasPrefix(code[j:], "...") {
+		j = skipRegexSpace(code, j+3)
+		if j < len(code) && code[j] == '[' {
+			j = skipRegexSpace(code, j+1)
+		}
+	}
+	if j < len(code) && code[j] == '(' {
+		j++
+	}
+	return matchExecArg(code, skipRegexSpace(code, j))
+}
+
+// matchExecArg parses the command argument at i: a
+// literal placeholder expression or a .ident bracketed
+// literal, then optional space and an optional ')'.
+func matchExecArg(code string, i int) (string, bool, int, bool) {
+	var capture string
+	isLiteral := false
+	if end, ok := matchLiteralExpr(code, i); ok {
+		capture, isLiteral, i = code[i:end], true, end
+	} else if i < len(code) && code[i] == '.' {
+		j := i + 1
+		for j < len(code) && (code[j] >= 'a' && code[j] <= 'z' ||
+			code[j] >= 'A' && code[j] <= 'Z') {
+			j++
+		}
+		if j == i+1 {
+			return "", false, 0, false
+		}
+		capture, i = code[i+1:j], j
+	} else {
+		return "", false, 0, false
+	}
+	i = skipRegexSpace(code, i)
+	if i < len(code) && code[i] == ')' {
+		i++
+	}
+	return capture, isLiteral, i, true
+}
+
+// matchLiteralExpr parses the literalExpr pattern at i:
+// a placeholder, then any number of optional-space /
+// optional-'+' / placeholder repetitions.
+func matchLiteralExpr(code string, i int) (int, bool) {
+	end, ok := matchPlaceholder(code, i)
+	if !ok {
+		return 0, false
+	}
+	for {
+		j := skipRegexSpace(code, end)
+		if j < len(code) && code[j] == '+' {
+			j = skipRegexSpace(code, j+1)
+		}
+		next, ok := matchPlaceholder(code, j)
+		if !ok {
+			return end, true
+		}
+		end = next
+	}
+}
+
+// matchPlaceholder parses \x01[0-9]+\x02 at i.
+func matchPlaceholder(code string, i int) (int, bool) {
+	if i >= len(code) || code[i] != '\x01' {
+		return 0, false
+	}
+	j := i + 1
+	for j < len(code) && code[j] >= '0' && code[j] <= '9' {
+		j++
+	}
+	if j == i+1 || j >= len(code) || code[j] != '\x02' {
+		return 0, false
+	}
+	return j + 1, true
+}
+
+// matchTrailingSource applies the (?:[^\w$]|$) tail at
+// i: end of code, or one non-identifier rune consumed.
+func matchTrailingSource(code string, i int) (int, bool) {
+	if i >= len(code) {
+		return i, true
+	}
+	if isIdentByte(code[i]) {
+		return 0, false
+	}
+	_, size := utf8.DecodeRuneInString(code[i:])
+	return i + size, true
+}
+
+// matchCookieSource parses qual document.cookie with
+// its trailing-character rule at start.
+func matchCookieSource(code string, start int) (int, bool) {
+	i, ok := matchMemberPrefix(code, start, "document")
+	if !ok || !strings.HasPrefix(code[i:], "cookie") {
+		return 0, false
+	}
+	return matchTrailingSource(code, i+len("cookie"))
+}
+
+// matchLocationSource parses the location-source
+// alternatives at start, in pattern order, including
+// the bare-location fallback when a property spelling
+// fails its trailing-character rule
+// (location.hrefx matches as bare location + '.').
+func matchLocationSource(code string, start int) (int, bool) {
+	i := parseGlobalQualifier(code, start)
+	if strings.HasPrefix(code[i:], "document") {
+		j := skipRegexSpace(code, i+len("document"))
+		if j < len(code) && code[j] == '.' {
+			j = skipRegexSpace(code, j+1)
+			for _, word := range []string{"location", "URL", "documentURI"} {
+				if strings.HasPrefix(code[j:], word) {
+					return matchTrailingSource(code, j+len(word))
+				}
+			}
+		}
+		return 0, false
+	}
+	if !strings.HasPrefix(code[i:], "location") {
+		return 0, false
+	}
+	locEnd := i + len("location")
+	if j := skipRegexSpace(code, locEnd); j < len(code) && code[j] == '.' {
+		prop := skipRegexSpace(code, j+1)
+		for _, word := range []string{"href", "origin", "search", "hash", "pathname"} {
+			if strings.HasPrefix(code[prop:], word) {
+				if end, ok := matchTrailingSource(code, prop+len(word)); ok {
+					return end, true
+				}
+				break // fall through to the bare alternative
+			}
+		}
+	}
+	return matchTrailingSource(code, locEnd)
+}
 
 // boundaryBefore reports whether a match at i is not
 // glued to a preceding identifier character or dot, so
@@ -245,42 +551,208 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // skip the lexer entirely.
 func snippetMayMatch(snippet string) bool {
 	if strings.Contains(snippet, "lipboard") ||
-		strings.Contains(snippet, "xecCommand") ||
-		strings.Contains(snippet, `\u`) ||
-		strings.Contains(snippet, `\x`) ||
-		strings.Contains(snippet, "${") {
+		strings.Contains(snippet, "xecCommand") {
 		return true
 	}
-	return strings.Contains(snippet, "+") &&
-		strings.ContainsAny(snippet, "'\"`")
+	// One pass over the remaining marker bytes instead
+	// of a full Contains scan per marker.
+	plus := false
+	for i := 0; i < len(snippet); {
+		j := strings.IndexAny(snippet[i:], "\\$+")
+		if j < 0 {
+			break
+		}
+		i += j
+		switch snippet[i] {
+		case '\\':
+			if i+1 < len(snippet) && (snippet[i+1] == 'u' || snippet[i+1] == 'x') {
+				return true
+			}
+		case '$':
+			if i+1 < len(snippet) && snippet[i+1] == '{' {
+				return true
+			}
+		case '+':
+			plus = true
+		}
+		i++
+	}
+	return plus && strings.ContainsAny(snippet, "'\"`")
 }
 
 func scanCode(code string, literals []string, add func(verdict string, loud bool, shape string)) {
 	aliases := collectAliases(code)
-	for _, m := range clipboardReadRe.FindAllStringSubmatchIndex(code, -1) {
-		if boundaryBefore(code, m[0]) {
-			add(VerdictRead, false, "clipboard:"+code[m[2]:m[3]])
-		}
-	}
-	// Sensitive-source positions and bracket matching are
-	// computed once over the whole snippet, so checking
+	// Write calls are collected first and classified
+	// after: the sensitive-source positions and bracket
+	// matching are only computed when a write exists,
+	// and then once over the whole snippet, so checking
 	// each write call's argument list stays linear even
 	// for thousands of nested/unterminated calls (a
 	// per-call rescan of its argument text is quadratic).
+	type writeCall struct {
+		open  int
+		shape string
+	}
+	var writes []writeCall
+	emitMethod := func(method string, open int) {
+		switch method {
+		case "read":
+			add(VerdictRead, false, "clipboard:read")
+		case "readText":
+			add(VerdictRead, false, "clipboard:readText")
+		case "write":
+			writes = append(writes, writeCall{open, "clipboard:write"})
+		case "writeText":
+			writes = append(writes, writeCall{open, "clipboard:writeText"})
+		}
+	}
+	if strings.Contains(code, "clipboard") {
+		starts := keywordStarts(code, "window", "globalThis", "self", "navigator")
+		// Each method set is its own pass with its own
+		// consumption, as the separate patterns were.
+		for _, methods := range [][]string{
+			{"readText", "read"}, {"write"}, {"writeText"},
+		} {
+			method := ""
+			forEachCandidateMatch(code, starts, func(start int) (int, bool) {
+				var end int
+				var ok bool
+				method, end, ok = matchClipboardCall(code, start, methods)
+				return end, ok
+			}, func(start, end int) {
+				if boundaryBefore(code, start) {
+					emitMethod(method, end-1)
+				}
+			})
+		}
+	}
+	// Alias use sites: nav.clipboard.method(, cb.method(,
+	// a bound method called directly, and an unbound
+	// method alias invoked via .call/.apply (a bare
+	// unbound call throws in browsers, so it is not
+	// counted). Parsed manually per name occurrence:
+	// compiling a regexp per alias and rescanning the
+	// snippet for each was the dominant cost on
+	// alias-heavy bodies.
+	for _, name := range aliases.nav {
+		forEachNameUse(code, name, func(end int) (int, string, bool) {
+			i := skipRegexSpace(code, end)
+			if i >= len(code) || code[i] != '.' {
+				return 0, "", false
+			}
+			i = skipRegexSpace(code, i+1)
+			if !strings.HasPrefix(code[i:], "clipboard") {
+				return 0, "", false
+			}
+			i = skipRegexSpace(code, i+len("clipboard"))
+			if i >= len(code) || code[i] != '.' {
+				return 0, "", false
+			}
+			method, matchEnd, ok := parseMethodCall(code, skipRegexSpace(code, i+1))
+			return matchEnd, method, ok
+		}, func(matchEnd int, method string) {
+			emitMethod(method, matchEnd-1)
+		})
+	}
+	for _, name := range aliases.clip {
+		forEachNameUse(code, name, func(end int) (int, string, bool) {
+			i := skipRegexSpace(code, end)
+			if i >= len(code) || code[i] != '.' {
+				return 0, "", false
+			}
+			method, matchEnd, ok := parseMethodCall(code, skipRegexSpace(code, i+1))
+			return matchEnd, method, ok
+		}, func(matchEnd int, method string) {
+			emitMethod(method, matchEnd-1)
+		})
+	}
+	for name, method := range aliases.bound {
+		forEachNameUse(code, name, func(end int) (int, string, bool) {
+			i := skipRegexSpace(code, end)
+			if i < len(code) && code[i] == '(' {
+				return i + 1, method, true
+			}
+			return 0, "", false
+		}, func(matchEnd int, method string) {
+			emitMethod(method, matchEnd-1)
+		})
+	}
+	for name, method := range aliases.method {
+		forEachNameUse(code, name, func(end int) (int, string, bool) {
+			i := skipRegexSpace(code, end)
+			if i >= len(code) || code[i] != '.' {
+				return 0, "", false
+			}
+			i = skipRegexSpace(code, i+1)
+			for _, verb := range []string{"call", "apply"} {
+				if strings.HasPrefix(code[i:], verb) {
+					j := skipRegexSpace(code, i+len(verb))
+					if j < len(code) && code[j] == '(' {
+						return j + 1, method, true
+					}
+					return 0, "", false
+				}
+			}
+			return 0, "", false
+		}, func(matchEnd int, method string) {
+			emitMethod(method, matchEnd-1)
+		})
+	}
+	if strings.Contains(code, "execCommand") {
+		starts := keywordStarts(code, "window", "globalThis", "self", "document")
+		for _, call := range []bool{false, true} {
+			capture, isLiteral := "", false
+			forEachCandidateMatch(code, starts, func(start int) (int, bool) {
+				var end int
+				var ok bool
+				capture, isLiteral, end, ok = matchExecCommand(code, start, call)
+				return end, ok
+			}, func(start, end int) {
+				// execCommand command names are ASCII
+				// case-insensitive; the argument must be the
+				// literal itself (or a literal concatenation),
+				// in any quote form.
+				command := capture
+				if isLiteral {
+					command = literalConcat(literals, capture)
+				}
+				if boundaryBefore(code, start) && strings.EqualFold(command, "copy") {
+					add(VerdictExecCommandCopy, false, "execCommand:copy")
+				}
+			})
+		}
+	}
+	if len(writes) == 0 {
+		return
+	}
 	// A variable bound to document.cookie / a location
 	// value counts as that source at its use sites.
-	cookieAt := sourceStarts(cookieSourceRe, code)
+	var cookieAt []int
+	if strings.Contains(code, "cookie") {
+		cookieAt = sourceStarts(code,
+			keywordStarts(code, "window", "globalThis", "self", "document"),
+			func(start int) (int, bool) { return matchCookieSource(code, start) })
+	}
 	for _, name := range aliases.cookie {
 		cookieAt = append(cookieAt, identStarts(code, name)...)
 	}
 	sort.Ints(cookieAt)
-	locationAt := locationStarts(code)
+	var locationAt []int
+	if strings.Contains(code, "location") || strings.Contains(code, "URL") ||
+		strings.Contains(code, "documentURI") {
+		locationAt = locationStarts(code,
+			keywordStarts(code, "window", "globalThis", "self", "document", "location"))
+	}
 	for _, name := range aliases.location {
 		locationAt = append(locationAt, identStarts(code, name)...)
 	}
 	sort.Ints(locationAt)
-	closes := matchingCloses(code)
-	classify := func(open int, writeShape string) {
+	opens := make([]int, len(writes))
+	for i, w := range writes {
+		opens[i] = w.open
+	}
+	closes := matchingCloses(code, opens)
+	for _, w := range writes {
 		// Inspect exactly this call's argument list,
 		// balanced over nesting (literals are
 		// placeholders, so a semicolon or paren inside
@@ -292,97 +764,119 @@ func scanCode(code string, literals []string, add func(verdict string, loud bool
 		// call; one at or after the close belongs to
 		// the next statement.
 		close := len(code)
-		if c, ok := closes[open]; ok {
+		if c, ok := closes[w.open]; ok {
 			close = c
 		}
 		switch {
-		case sourceWithin(cookieAt, open, close):
+		case sourceWithin(cookieAt, w.open, close):
 			add(VerdictWriteSensitiveSource, true,
-				writeShape+":cookie-source")
-		case sourceWithin(locationAt, open, close):
+				w.shape+":cookie-source")
+		case sourceWithin(locationAt, w.open, close):
 			// Copy-link buttons write location.href by
 			// design (audit 2026-12-14): quiet inventory,
 			// cookie source stays loud.
-			add(VerdictWrite, false, writeShape+":location-source")
+			add(VerdictWrite, false, w.shape+":location-source")
 		default:
-			add(VerdictWrite, false, writeShape)
+			add(VerdictWrite, false, w.shape)
 		}
 	}
-	emitMethod := func(method string, open int) {
-		switch method {
-		case "read", "readText":
-			add(VerdictRead, false, "clipboard:"+method)
-		case "write", "writeText":
-			classify(open, "clipboard:"+method)
+}
+
+// forEachNameUse calls fn for every boundary-clean use
+// of name whose suffix parses, replicating a FindAll
+// scan of `name + suffix`: a successful parse consumes
+// to its end whether or not the boundary check passes,
+// a failed parse advances one byte so overlapping
+// occurrences are still tried.
+func forEachNameUse(code, name string,
+	parse func(end int) (matchEnd int, method string, ok bool),
+	fn func(matchEnd int, method string)) {
+	for next := 0; next < len(code); {
+		j := strings.Index(code[next:], name)
+		if j < 0 {
+			return
+		}
+		start := next + j
+		matchEnd, method, ok := parse(start + len(name))
+		if !ok {
+			next = start + 1
+			continue
+		}
+		next = matchEnd
+		if boundaryBefore(code, start) {
+			fn(matchEnd, method)
 		}
 	}
-	for _, m := range clipboardWriteRe.FindAllStringIndex(code, -1) {
-		if boundaryBefore(code, m[0]) {
-			classify(m[1]-1, "clipboard:write")
+}
+
+// skipRegexSpace skips the regexp \s class [\t\n\f\r ].
+func skipRegexSpace(code string, i int) int {
+	for i < len(code) {
+		switch code[i] {
+		case ' ', '\t', '\n', '\f', '\r':
+			i++
+		default:
+			return i
 		}
 	}
-	for _, m := range writeTextRe.FindAllStringIndex(code, -1) {
-		if boundaryBefore(code, m[0]) {
-			classify(m[1]-1, "clipboard:writeText")
-		}
-	}
-	// Alias use sites: nav.clipboard.method(, cb.method(,
-	// a bound method called directly, and an unbound
-	// method alias invoked via .call/.apply (a bare
-	// unbound call throws in browsers, so it is not
-	// counted).
-	for _, name := range aliases.nav {
-		re := regexp.MustCompile(regexp.QuoteMeta(name) +
-			`\s*\.\s*clipboard\s*\.\s*(readText|read|writeText|write)` + callSuffix)
-		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
-				emitMethod(code[m[2]:m[3]], m[1]-1)
+	return i
+}
+
+// parseMethodCall parses `(readText|read|writeText|write)`
+// followed by a call suffix at i, in the pattern's
+// alternation order.
+func parseMethodCall(code string, i int) (string, int, bool) {
+	for _, method := range []string{"readText", "read", "writeText", "write"} {
+		if strings.HasPrefix(code[i:], method) {
+			if end, ok := parseCallSuffix(code, i+len(method)); ok {
+				return method, end, true
 			}
 		}
 	}
-	for _, name := range aliases.clip {
-		re := regexp.MustCompile(regexp.QuoteMeta(name) +
-			`\s*\.\s*(readText|read|writeText|write)` + callSuffix)
-		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
-				emitMethod(code[m[2]:m[3]], m[1]-1)
+	return "", 0, false
+}
+
+// parseCallSuffix parses the callSuffix pattern at i: a
+// direct call, a .call/.apply indirection, or an
+// immediately-invoked .bind. The returned end is just
+// past the final '('.
+func parseCallSuffix(code string, i int) (int, bool) {
+	i = skipRegexSpace(code, i)
+	if i < len(code) && code[i] == '(' {
+		return i + 1, true
+	}
+	if i >= len(code) || code[i] != '.' {
+		return 0, false
+	}
+	i = skipRegexSpace(code, i+1)
+	for _, verb := range []string{"call", "apply"} {
+		if strings.HasPrefix(code[i:], verb) {
+			j := skipRegexSpace(code, i+len(verb))
+			if j < len(code) && code[j] == '(' {
+				return j + 1, true
 			}
+			return 0, false
 		}
 	}
-	for name, method := range aliases.bound {
-		re := regexp.MustCompile(regexp.QuoteMeta(name) + `\s*\(`)
-		for _, m := range re.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
-				emitMethod(method, m[1]-1)
-			}
+	if strings.HasPrefix(code[i:], "bind") {
+		j := skipRegexSpace(code, i+len("bind"))
+		if j >= len(code) || code[j] != '(' {
+			return 0, false
+		}
+		// [^()]* then ')': the first bracket must close.
+		k := j + 1
+		for k < len(code) && code[k] != '(' && code[k] != ')' {
+			k++
+		}
+		if k >= len(code) || code[k] != ')' {
+			return 0, false
+		}
+		k = skipRegexSpace(code, k+1)
+		if k < len(code) && code[k] == '(' {
+			return k + 1, true
 		}
 	}
-	for name, method := range aliases.method {
-		re := regexp.MustCompile(regexp.QuoteMeta(name) +
-			`\s*\.\s*(?:call|apply)\s*\(`)
-		for _, m := range re.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
-				emitMethod(method, m[1]-1)
-			}
-		}
-	}
-	for _, re := range []*regexp.Regexp{execCopyRe, execCallRe} {
-		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
-			// execCommand command names are ASCII
-			// case-insensitive; the argument must be the
-			// literal itself (or a literal concatenation),
-			// in any quote form.
-			command := ""
-			if m[2] >= 0 {
-				command = literalConcat(literals, code[m[2]:m[3]])
-			} else if m[4] >= 0 {
-				command = code[m[4]:m[5]]
-			}
-			if boundaryBefore(code, m[0]) && strings.EqualFold(command, "copy") {
-				add(VerdictExecCommandCopy, false, "execCommand:copy")
-			}
-		}
-	}
+	return 0, false
 }
 
 type aliasSets struct {
@@ -390,127 +884,326 @@ type aliasSets struct {
 	bound, method               map[string]string
 }
 
-// collectAliases finds snippet-local bindings of the
-// shapes above. A binding whose right-hand side
-// continues into a member/call (cb = navigator.clipboard
-// .writeText, c = document.cookie.length) binds that
-// member, not the object/value, and is rejected here
-// (method bindings are collected separately).
+// collectAliases finds snippet-local bindings: a
+// variable bound to navigator, to navigator.clipboard,
+// to a bound clipboard method, or to a cookie/location
+// value is the same shape at its use sites. Like the
+// sibling guards this is snippet-local and does not
+// model reassignment or scope. A binding whose
+// right-hand side continues into a member/call
+// (cb = navigator.clipboard.writeText,
+// c = document.cookie.length) binds that member, not
+// the object/value, and is rejected here (method
+// bindings are collected separately).
+//
+// Simple `name = ...` bindings are parsed by scanning
+// '=' signs and reading the name backwards and the
+// right-hand side forwards. The previous regexes led
+// with an identifier pattern, which made the NFA try
+// every position of a huge identifier — quadratic in
+// practice on a 200KiB ident (measured ~340ms for one
+// body). The parse below accepts exactly the bindings
+// those patterns did, including their rejection checks.
 func collectAliases(code string) aliasSets {
 	out := aliasSets{bound: map[string]string{}, method: map[string]string{}}
-	seen := map[string]bool{}
+	seen := map[[2]string]bool{}
 	addName := func(dst *[]string, kind, name string) {
 		// Cap tracked aliases per kind so a body with
 		// thousands of bindings cannot force a
 		// per-alias rescan of the whole snippet.
-		if name == "" || len(*dst) >= 64 || seen[kind+"\x00"+name] {
+		if name == "" || len(*dst) >= 64 || seen[[2]string{kind, name}] {
 			return
 		}
 		switch name {
 		case "navigator", "window", "globalThis", "self", "document", "location":
 			return
 		}
-		seen[kind+"\x00"+name] = true
+		seen[[2]string{kind, name}] = true
 		*dst = append(*dst, name)
 	}
-	collect := func(re *regexp.Regexp, dst *[]string, kind string) {
-		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
-			if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
+	boundaryAfter := func(pos int) bool {
+		return pos >= len(code) || !isIdentByte(code[pos])
+	}
+	wordAt := func(i int, word string) bool {
+		return strings.HasPrefix(code[i:], word) && boundaryAfter(i+len(word))
+	}
+	for next := 0; next < len(code); {
+		if len(out.nav) >= 64 && len(out.clip) >= 64 &&
+			len(out.cookie) >= 64 && len(out.location) >= 64 &&
+			len(out.bound) >= 64 && len(out.method) >= 64 {
+			break // every kind capped: nothing can change
+		}
+		j := strings.IndexByte(code[next:], '=')
+		if j < 0 {
+			break
+		}
+		eq := next + j
+		next = eq + 1
+		// Name: identifier run ending before the '='
+		// (only \s may intervene). The captured name
+		// starts at the run's first letter/_/$, so
+		// `1cb = navigator` captures cb, as the
+		// pattern did, and the boundary check then
+		// rejects it.
+		i := eq
+		for i > 0 && isRegexSpace(code[i-1]) {
+			i--
+		}
+		runEnd := i
+		for i > 0 && isIdentByte(code[i-1]) {
+			i--
+		}
+		nameStart := i
+		for nameStart < runEnd && code[nameStart] >= '0' && code[nameStart] <= '9' {
+			nameStart++
+		}
+		if nameStart >= runEnd {
+			continue
+		}
+		name := code[nameStart:runEnd]
+		// Right-hand side: optional global qualifier,
+		// then the keyword that decides the kind.
+		rhs := parseGlobalQualifier(code, skipRegexSpace(code, eq+1))
+		switch {
+		case wordAt(rhs, "navigator"):
+			navEnd := rhs + len("navigator")
+			next = navEnd
+			dot := skipRegexSpace(code, navEnd)
+			if dot >= len(code) || code[dot] != '.' {
+				if boundaryBefore(code, nameStart) &&
+					!memberOrCallAfter(code, navEnd) {
+					addName(&out.nav, "nav", name)
+				}
 				continue
 			}
-			addName(dst, kind, code[m[2]:m[3]])
-		}
-	}
-	collect(navAliasRe, &out.nav, "nav")
-	collect(clipAliasRe, &out.clip, "clip")
-	collect(cookieAliasRe, &out.cookie, "cookie")
-	collect(locationAliasRe, &out.location, "location")
-	// Destructured bindings: {clipboard} / {clipboard: cb}
-	// from navigator, {cookie} / {cookie: c} from document.
-	for _, m := range clipDestructureRe.FindAllStringSubmatchIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
-			continue
-		}
-		name := "clipboard"
-		if m[2] >= 0 {
-			name = code[m[2]:m[3]]
-		}
-		addName(&out.clip, "clip", name)
-	}
-	for _, m := range cookieDestructureRe.FindAllStringSubmatchIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
-			continue
-		}
-		name := "cookie"
-		if m[2] >= 0 {
-			name = code[m[2]:m[3]]
-		}
-		addName(&out.cookie, "cookie", name)
-	}
-	for _, m := range boundMethodRe.FindAllStringSubmatchIndex(code, -1) {
-		if boundaryBefore(code, m[0]) {
-			if len(out.bound) < 64 {
-				out.bound[code[m[2]:m[3]]] = code[m[4]:m[5]]
+			clipAt := skipRegexSpace(code, dot+1)
+			if !wordAt(clipAt, "clipboard") {
+				continue // nav binding continues into a member
+			}
+			clipEnd := clipAt + len("clipboard")
+			next = clipEnd
+			dot = skipRegexSpace(code, clipEnd)
+			if dot >= len(code) || code[dot] != '.' {
+				if boundaryBefore(code, nameStart) &&
+					!memberOrCallAfter(code, clipEnd) {
+					addName(&out.clip, "clip", name)
+				}
+				continue
+			}
+			methodAt := skipRegexSpace(code, dot+1)
+			method := ""
+			for _, candidate := range []string{"readText", "read", "writeText", "write"} {
+				if wordAt(methodAt, candidate) {
+					method = candidate
+					break
+				}
+			}
+			if method == "" {
+				continue // clip binding continues into a member
+			}
+			methodEnd := methodAt + len(method)
+			next = methodEnd
+			// Bound-method binding:
+			// name = navigator.clipboard.method.bind(
+			boundEnd := 0
+			if dot = skipRegexSpace(code, methodEnd); dot < len(code) && code[dot] == '.' {
+				bindAt := skipRegexSpace(code, dot+1)
+				if strings.HasPrefix(code[bindAt:], "bind") {
+					if open := skipRegexSpace(code, bindAt+len("bind")); open < len(code) && code[open] == '(' {
+						boundEnd = open + 1
+					}
+				}
+			}
+			if boundEnd > 0 {
+				next = boundEnd
+				if boundaryBefore(code, nameStart) && len(out.bound) < 64 {
+					out.bound[name] = method
+				}
+			}
+			// Method binding: a following '(' binds the
+			// call result; a following member other than
+			// .bind binds that member (e.g. .length).
+			if boundaryBefore(code, nameStart) {
+				rest := code[firstNonSpace(code, methodEnd):]
+				if !strings.HasPrefix(rest, "(") && !strings.HasPrefix(rest, "[") &&
+					!(strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, ".bind")) &&
+					len(out.method) < 64 {
+					out.method[name] = method
+				}
+			}
+		case wordAt(rhs, "document"):
+			dot := skipRegexSpace(code, rhs+len("document"))
+			if dot >= len(code) || code[dot] != '.' {
+				continue
+			}
+			word := skipRegexSpace(code, dot+1)
+			switch {
+			case wordAt(word, "cookie"):
+				end := word + len("cookie")
+				next = end
+				if boundaryBefore(code, nameStart) &&
+					!memberOrCallAfter(code, end) {
+					addName(&out.cookie, "cookie", name)
+				}
+			default:
+				for _, candidate := range []string{"location", "URL", "documentURI"} {
+					if wordAt(word, candidate) {
+						end := word + len(candidate)
+						next = end
+						if boundaryBefore(code, nameStart) &&
+							!memberOrCallAfter(code, end) {
+							addName(&out.location, "location", name)
+						}
+						break
+					}
+				}
+			}
+		case wordAt(rhs, "location"):
+			end := rhs + len("location")
+			if dot := skipRegexSpace(code, end); dot < len(code) && code[dot] == '.' {
+				prop := skipRegexSpace(code, dot+1)
+				for _, candidate := range []string{"href", "origin", "search", "hash", "pathname"} {
+					if wordAt(prop, candidate) {
+						end = prop + len(candidate)
+						break
+					}
+				}
+			}
+			next = end
+			if boundaryBefore(code, nameStart) &&
+				!memberOrCallAfter(code, end) {
+				addName(&out.location, "location", name)
 			}
 		}
 	}
-	for _, m := range methodAliasRe.FindAllStringSubmatchIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) {
-			continue
+	// Destructured bindings: {clipboard} / {clipboard: cb}
+	// from navigator, {cookie} / {cookie: c} from document.
+	if strings.Contains(code, "{") {
+		if strings.Contains(code, "clipboard") {
+			for _, m := range clipDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
+					continue
+				}
+				name := "clipboard"
+				if m[2] >= 0 {
+					name = code[m[2]:m[3]]
+				}
+				addName(&out.clip, "clip", name)
+			}
 		}
-		// A following '(' binds the call result; a
-		// following member other than .bind binds
-		// that member (e.g. .length).
-		rest := strings.TrimSpace(code[m[1]:])
-		if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") ||
-			(strings.HasPrefix(rest, ".") && !strings.HasPrefix(rest, ".bind")) {
-			continue
-		}
-		if len(out.method) < 64 {
-			out.method[code[m[2]:m[3]]] = code[m[4]:m[5]]
+		if strings.Contains(code, "cookie") {
+			for _, m := range cookieDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) || memberOrCallAfter(code, m[1]) {
+					continue
+				}
+				name := "cookie"
+				if m[2] >= 0 {
+					name = code[m[2]:m[3]]
+				}
+				addName(&out.cookie, "cookie", name)
+			}
 		}
 	}
 	return out
 }
 
+// isRegexSpace reports whether c is in the regexp \s
+// class [\t\n\f\r ].
+func isRegexSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// parseGlobalQualifier consumes the globalQualifier
+// pattern at i: repetitions of
+// (window|globalThis|self) \s* '.' \s*.
+func parseGlobalQualifier(code string, i int) int {
+	for {
+		advanced := false
+		for _, word := range []string{"window", "globalThis", "self"} {
+			if strings.HasPrefix(code[i:], word) {
+				j := skipRegexSpace(code, i+len(word))
+				if j < len(code) && code[j] == '.' {
+					i = skipRegexSpace(code, j+1)
+					advanced = true
+				}
+				break
+			}
+		}
+		if !advanced {
+			return i
+		}
+	}
+}
+
+// firstNonSpace returns the first index at or after end
+// that is not unicode whitespace — the leading half of
+// strings.TrimSpace, without scanning the whole tail.
+func firstNonSpace(code string, end int) int {
+	for end < len(code) {
+		if code[end] < 0x80 {
+			if !isRegexSpace(code[end]) && code[end] != '\v' {
+				return end
+			}
+			end++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(code[end:])
+		if !unicode.IsSpace(r) {
+			return end
+		}
+		end += size
+	}
+	return end
+}
+
 // memberOrCallAfter reports whether the expression at
 // end continues into a member access or call.
 func memberOrCallAfter(code string, end int) bool {
-	rest := strings.TrimSpace(code[end:])
-	return strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") ||
-		strings.HasPrefix(rest, "(")
+	i := firstNonSpace(code, end)
+	return i < len(code) && (code[i] == '.' || code[i] == '[' || code[i] == '(')
 }
 
 // identStarts returns the offsets of bare uses of name:
 // not glued to a preceding identifier/dot, not an
 // object-literal key, and not an assignment target.
 func identStarts(code, name string) []int {
-	re := regexp.MustCompile(regexp.QuoteMeta(name) + `\b`)
 	var starts []int
-	for _, m := range re.FindAllStringIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) || isObjectKey(code, m[0], m[1]) {
+	for next := 0; next < len(code); {
+		j := strings.Index(code[next:], name)
+		if j < 0 {
+			break
+		}
+		start := next + j
+		end := start + len(name)
+		if end < len(code) && isIdentByte(code[end]) {
+			next = start + 1 // \b fails; overlapping uses still count
 			continue
 		}
-		rest := strings.TrimSpace(code[m[1]:])
+		next = end
+		if !boundaryBefore(code, start) || isObjectKey(code, start, end) {
+			continue
+		}
+		rest := code[firstNonSpace(code, end):]
 		if strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "==") &&
 			!strings.HasPrefix(rest, "=>") {
 			continue
 		}
-		starts = append(starts, m[0])
+		starts = append(starts, start)
 	}
 	return starts
 }
 
 // sourceStarts returns the sorted start offsets of every
-// boundary-clean match of re in code.
-func sourceStarts(re *regexp.Regexp, code string) []int {
-	var starts []int
-	for _, m := range re.FindAllStringIndex(code, -1) {
-		if boundaryBefore(code, m[0]) {
-			starts = append(starts, m[0])
+// boundary-clean match parse finds at a candidate start.
+func sourceStarts(code string, starts []int,
+	parse func(start int) (int, bool)) []int {
+	var out []int
+	forEachCandidateMatch(code, starts, parse, func(start, end int) {
+		if boundaryBefore(code, start) {
+			out = append(out, start)
 		}
-	}
-	return starts
+	})
+	return out
 }
 
 // locationStarts is sourceStarts for the location
@@ -518,22 +1211,24 @@ func sourceStarts(re *regexp.Regexp, code string) []int {
 // writeText({location: 1}) the bare word is a key, not
 // the page location, while {location} shorthand and a
 // ternary a ? location : b are real location values.
-func locationStarts(code string) []int {
-	var starts []int
-	for _, m := range locationSourceRe.FindAllStringIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) {
-			continue
-		}
-		// The bare-location alternative consumes one
-		// trailing non-identifier byte (often the ':'
-		// itself), so trim it before comparing.
-		word := strings.TrimRight(code[m[0]:m[1]], " \t\n\r:;,)}]")
-		if word == "location" && isObjectKey(code, m[0], m[1]) {
-			continue
-		}
-		starts = append(starts, m[0])
-	}
-	return starts
+func locationStarts(code string, starts []int) []int {
+	var out []int
+	forEachCandidateMatch(code, starts,
+		func(start int) (int, bool) { return matchLocationSource(code, start) },
+		func(start, end int) {
+			if !boundaryBefore(code, start) {
+				return
+			}
+			// The bare-location alternative consumes one
+			// trailing non-identifier byte (often the ':'
+			// itself), so trim it before comparing.
+			word := strings.TrimRight(code[start:end], " \t\n\r:;,)}]")
+			if word == "location" && isObjectKey(code, start, end) {
+				return
+			}
+			out = append(out, start)
+		})
+	return out
 }
 
 // isObjectKey reports whether the word at [start,end)
@@ -563,13 +1258,20 @@ func sourceWithin(starts []int, open, close int) bool {
 	return i < len(starts) && starts[i] < close
 }
 
-// matchingCloses maps each opening bracket offset to its
-// matching closing bracket offset in one stack pass;
-// unterminated openers are absent (their argument list
-// runs to the end). Bracket types are not distinguished,
-// matching the previous depth-counting semantics.
-func matchingCloses(code string) map[int]int {
-	closes := map[int]int{}
+// matchingCloses maps each wanted opening bracket
+// offset to its matching closing bracket offset in one
+// stack pass; unterminated openers are absent (their
+// argument list runs to the end). Bracket types are not
+// distinguished, matching the previous depth-counting
+// semantics. Only wanted opens are recorded, so a body
+// full of brackets does not build a map entry per pair.
+func matchingCloses(code string, opens []int) map[int]int {
+	closes := make(map[int]int, len(opens))
+	if len(opens) == 0 {
+		return closes
+	}
+	want := append([]int(nil), opens...)
+	sort.Ints(want)
 	var stack []int
 	for i := 0; i < len(code); i++ {
 		switch code[i] {
@@ -577,8 +1279,11 @@ func matchingCloses(code string) map[int]int {
 			stack = append(stack, i)
 		case ')', ']', '}':
 			if len(stack) > 0 {
-				closes[stack[len(stack)-1]] = i
+				open := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
+				if j := sort.SearchInts(want, open); j < len(want) && want[j] == open {
+					closes[open] = i
+				}
 			}
 		}
 	}
@@ -589,8 +1294,18 @@ func matchingCloses(code string) map[int]int {
 // concatenation capture to its literal value.
 func literalConcat(literals []string, capture string) string {
 	var value strings.Builder
-	for _, idx := range placeholderIdxRe.FindAllStringSubmatch(capture, -1) {
-		value.WriteString(literalValue(literals, idx[1]))
+	for i := 0; i < len(capture); i++ {
+		if capture[i] != '\x01' {
+			continue
+		}
+		j := i + 1
+		for j < len(capture) && capture[j] >= '0' && capture[j] <= '9' {
+			j++
+		}
+		if j > i+1 && j < len(capture) && capture[j] == '\x02' {
+			value.WriteString(literalValue(literals, capture[i+1:j]))
+			i = j
+		}
 	}
 	return value.String()
 }
@@ -668,7 +1383,14 @@ func parsePage(raw string) (*url.URL, error) {
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
 	u, err := parsePage(raw)
-	if err != nil || u.Path == "" {
+	if err != nil {
+		return "/"
+	}
+	return templateOfURL(u)
+}
+
+func templateOfURL(u *url.URL) string {
+	if u.Path == "" {
 		return "/"
 	}
 	parts := []string{}

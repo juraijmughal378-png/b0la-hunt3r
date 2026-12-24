@@ -82,14 +82,6 @@ const maxBodyScan = 256 * 1024
 // when judging replay; real captcha tokens are long.
 const minTokenLen = 8
 
-var sensitiveSegments = map[string]bool{
-	"login": true, "signin": true, "signup": true,
-	"register": true, "recovery": true,
-	"reset-password": true, "forgot": true,
-	"checkout": true, "payment": true, "otp": true,
-	"verify": true,
-}
-
 // widgetClasses are class/id tokens that mount a captcha
 // widget.
 var widgetClasses = map[string]bool{
@@ -828,7 +820,7 @@ func hasRequestCaptchaMarker(body, rawURL string) bool {
 // or a non-loading scheme (data:, javascript:, about:),
 // loads no provider code and is not a marker (wave15).
 func providerSrc(src string) bool {
-	src = strings.NewReplacer("\t", "", "\r", "", "\n", "").
+	src = perfReplacer1.
 		Replace(strings.TrimSpace(src))
 	if i := strings.Index(src, ":"); i > 0 &&
 		!strings.ContainsAny(src[:i], "/?#") {
@@ -1319,3 +1311,9 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

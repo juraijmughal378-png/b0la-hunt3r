@@ -52,9 +52,7 @@ package downloadguard
 
 import (
 	"fmt"
-	"html"
 	"net/url"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -288,36 +286,6 @@ func classifyLink(page *url.URL, href string) (verdict string, loud bool, shape 
 func mediaTypeOf(contentType string) string {
 	mt, _, _ := strings.Cut(contentType, ";")
 	return strings.ToLower(strings.TrimSpace(mt))
-}
-
-// attrRe matches one attribute: exact name, then a
-// double-quoted, single-quoted or unquoted value, or no
-// value at all. Anchoring to start/whitespace/solidus and
-// consuming quoted values whole keeps attribute lookalikes
-// inside a quoted title inert (hardening 2026-12-16).
-var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
-
-// parseAttrs returns a tag's attributes, first occurrence
-// winning as in HTML parsing, values entity-decoded as
-// browsers decode them before use. Presence of a bare
-// attribute is recorded with an empty value.
-func parseAttrs(tag string) map[string]string {
-	attrs := map[string]string{}
-	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
-		name := strings.ToLower(m[1])
-		if _, dup := attrs[name]; dup {
-			continue
-		}
-		value := m[2]
-		if value == "" {
-			value = m[3]
-		}
-		if value == "" {
-			value = m[4]
-		}
-		attrs[name] = html.UnescapeString(value)
-	}
-	return attrs
 }
 
 // normalizeRef applies the URL cleanups browsers perform

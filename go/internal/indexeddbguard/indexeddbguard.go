@@ -142,34 +142,167 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // boundary check, and a bare reference without a call
 // is not a use.
 var idbMethodRe = regexp.MustCompile(globalQualifier +
-	`(?:indexedDB|webkitIndexedDB|mozIndexedDB)\s*\.\s*(open|deleteDatabase|databases)\s*\(`)
+	`(?:indexedDB|webkitIndexedDB|mozIndexedDB)\s*\.\s*(open|deleteDatabase|databases)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+
+// Alias shapes: const idb = indexedDB; idb.open(...).
+// Assignments and uses are processed in source order, so
+// a use before the assignment, or after the alias is
+// reassigned to something else, does not count. A
+// destructured method (const {open} = indexedDB) is
+// deliberately not tracked: calling it unbound throws
+// in browsers, so it is not a working use.
+var (
+	idbPath          = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*`
+	idbAssignRe      = regexp.MustCompile(`(` + idbPath + `)\s*(\?\?|\|\||&&)?=`)
+	idbAliasMethodRe = regexp.MustCompile(`(` + idbPath + `)\s*\.\s*(open|deleteDatabase|databases)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	idbRHSRe         = regexp.MustCompile(`^\s*(?:\(\s*)*` + globalQualifier +
+		`(?:indexedDB|webkitIndexedDB|mozIndexedDB)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	idbCopyRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*(` + idbPath + `)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+)
+
+// scanNeedles is the cheap prefilter: every matchable
+// shape carries a needle (or a \u escape / HTML entity
+// spelling one, or a global qualifier for a bracket-
+// concatenated name); bodies without any cannot match,
+// so skip the lex entirely.
+var scanNeedles = []string{
+	"indexeddb", "indexed", "window", "globalthis",
+	"self", `\u`, "&#",
+}
+
+func mayContain(body string) bool {
+	lower := strings.ToLower(body)
+	for _, needle := range scanNeedles {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	if !mayContain(body) {
+		return
+	}
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
+	emit := func(method string) {
+		verdict := VerdictOpen
+		switch method {
+		case "deleteDatabase":
+			verdict = VerdictDelete
+		case "databases":
+			verdict = VerdictDatabases
+		}
+		if insecure {
+			add(VerdictInsecureContext, true, "indexedDB."+method)
+		} else {
+			add(verdict, false, "indexedDB."+method)
+		}
+	}
 	for _, snippet := range extractJS(body) {
 		code, _ := lexJS(snippet)
 		for _, m := range idbMethodRe.FindAllStringSubmatchIndex(code, -1) {
-			if !boundaryBefore(code, m[0]) {
-				continue
-			}
-			method := code[m[2]:m[3]]
-			verdict := VerdictOpen
-			switch method {
-			case "deleteDatabase":
-				verdict = VerdictDelete
-			case "databases":
-				verdict = VerdictDatabases
-			}
-			if insecure {
-				add(VerdictInsecureContext, true, "indexedDB."+method)
-			} else {
-				add(verdict, false, "indexedDB."+method)
+			if boundaryBefore(code, m[0]) {
+				emit(code[m[2]:m[3]])
 			}
 		}
+		scanAliases(code, emit)
 	}
+}
+
+// scanAliases tracks variables assigned the indexedDB
+// object itself and counts method calls on them, in
+// source order.
+func scanAliases(code string, emit func(method string)) {
+	type event struct {
+		at     int
+		assign bool
+		path   string
+		rhs    string
+		logic  bool
+		method string
+	}
+	var events []event
+	for _, m := range idbAssignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || isCompareOrArrow(code, m[1]) {
+			continue
+		}
+		events = append(events, event{
+			at: m[0], assign: true,
+			path:  normalizePath(code[m[2]:m[3]]),
+			rhs:   code[m[1]:],
+			logic: m[4] >= 0,
+		})
+	}
+	for _, m := range idbAliasMethodRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		path := normalizePath(code[m[2]:m[3]])
+		if isDirectIDBReceiver(path) {
+			continue // already counted by idbMethodRe
+		}
+		events = append(events, event{
+			at: m[0], path: path, method: code[m[4]:m[5]],
+		})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].at != events[j].at {
+			return events[i].at < events[j].at
+		}
+		return events[i].assign && !events[j].assign
+	})
+	tracked := map[string]bool{}
+	for _, e := range events {
+		if !e.assign {
+			if tracked[e.path] {
+				emit(e.method)
+			}
+			continue
+		}
+		switch {
+		case idbRHSRe.MatchString(e.rhs):
+			tracked[e.path] = true
+		case isCopyOfTracked(e.rhs, tracked):
+			tracked[e.path] = true
+		case !e.logic:
+			delete(tracked, e.path)
+		}
+	}
+}
+
+func isCopyOfTracked(rhs string, tracked map[string]bool) bool {
+	m := idbCopyRHSRe.FindStringSubmatch(rhs)
+	return m != nil && tracked[normalizePath(m[1])]
+}
+
+func isDirectIDBReceiver(path string) bool {
+	switch path {
+	case "indexedDB", "webkitIndexedDB", "mozIndexedDB",
+		"window.indexedDB", "globalThis.indexedDB",
+		"self.indexedDB", "window.webkitIndexedDB",
+		"window.mozIndexedDB":
+		return true
+	}
+	return false
+}
+
+func normalizePath(path string) string {
+	return strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, path)
+}
+
+// isCompareOrArrow reports whether the = ending at i
+// is really ==, === or =>, not an assignment.
+func isCompareOrArrow(code string, i int) bool {
+	return i < len(code) && (code[i] == '=' || code[i] == '>')
 }
 
 // globalQualifier is an optional global-object qualifier
@@ -185,18 +318,6 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
-}
-
-// boundaryAfter reports whether a match ending at i is not
-// glued to a following identifier character or dot, so
-// Name2 and Name.member stay inert while a bare
-// construction without parentheses still counts.
-func boundaryAfter(code string, i int) bool {
-	if i >= len(code) {
-		return true
-	}
-	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
 }
 
