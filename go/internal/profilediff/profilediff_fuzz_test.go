@@ -67,8 +67,18 @@ func FuzzCompare(f *testing.F) {
 		default:
 			t.Fatalf("unknown profile reported: %q", got.Profile)
 		}
-		if want := strings.TrimSpace(contentType); got.ContentType != want && !(want == "" && got.ContentType == "") {
-			t.Fatalf("ContentType=%q, want trimmed %q", got.ContentType, want)
+		// Reporting is sanitised (waves 3B/13A): a bogus
+		// essence or a credential-bearing parameter is
+		// never republished, so the reported type is the
+		// sanitised form, not the trimmed raw header.
+		// (Lane F: this oracle still expected the raw
+		// value and failed on contentType "0".)
+		if want := sanitizeContentType(contentType); got.ContentType != want {
+			t.Fatalf("ContentType=%q, want sanitised %q", got.ContentType, want)
+		}
+		if strings.Contains(contentType, "token=") &&
+			strings.Contains(got.ContentType, "token=") {
+			t.Fatalf("credential parameter republished: %q", got.ContentType)
 		}
 		if headers["Content-Type"] != contentType || len(headers) != 1 {
 			t.Fatalf("headers mutated: %v", headers)

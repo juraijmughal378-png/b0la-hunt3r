@@ -194,7 +194,7 @@ func isSecurityParam(name string) bool {
 	if leaf, ok := nestedLeaf(name); ok {
 		return isSecurityParam(leaf)
 	}
-	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(name))
+	norm := perfReplacer1.Replace(strings.ToLower(name))
 	if securityParams[norm] {
 		return true
 	}
@@ -225,7 +225,7 @@ func nestedLeaf(name string) (string, bool) {
 // where a duplicated nested key is a bypass shape
 // rather than ordinary nested-form data.
 func privilegeLeaf(leaf string) bool {
-	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(leaf))
+	norm := perfReplacer1.Replace(strings.ToLower(leaf))
 	switch norm {
 	case "role", "admin", "isadmin", "superuser", "staff",
 		"permission", "permissions", "privilege",
@@ -628,7 +628,7 @@ func (p *paramValues) duplicates(source string) []observation {
 // the pollution shape.
 func groupKey(name string) string {
 	name = strings.TrimSuffix(name, "[]")
-	return strings.NewReplacer("_", "", "-", "", ".", "").
+	return perfReplacer2.
 		Replace(strings.ToLower(name))
 }
 
@@ -1442,3 +1442,10 @@ func containsInt(list []int, want int) bool {
 	}
 	return false
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "")
+var perfReplacer2 = strings.NewReplacer("_", "", "-", "", ".", "")

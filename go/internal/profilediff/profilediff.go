@@ -37,7 +37,6 @@ package profilediff
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
@@ -102,17 +101,20 @@ func ContentType(headers map[string]string) (string, bool) {
 		}
 		return "", false
 	}
-	var spellings []string
+	// Lexicographically first spelling, found by scan
+	// rather than collect-and-sort (Lane F perf; the
+	// deterministic pick is unchanged).
+	first := ""
 	for name := range headers {
-		if strings.EqualFold(name, "Content-Type") {
-			spellings = append(spellings, name)
+		if strings.EqualFold(name, "Content-Type") &&
+			(first == "" || name < first) {
+			first = name
 		}
 	}
-	if len(spellings) == 0 {
+	if first == "" {
 		return "", false
 	}
-	sort.Strings(spellings)
-	trimmed := strings.TrimSpace(headers[spellings[0]])
+	trimmed := strings.TrimSpace(headers[first])
 	if trimmed == "" {
 		return "", false
 	}

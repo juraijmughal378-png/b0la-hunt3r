@@ -62,6 +62,8 @@ package soft200
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"regexp"
@@ -2463,16 +2465,15 @@ func ownerDataInBody(ownerBody, crossBody string) bool {
 	if len(vals) > limit {
 		vals = vals[:limit]
 	}
-	unescaped := ""
+	// Lane E 2026-12-23: scan every decoded variant
+	// (JSON escapes, percent-encoding, HTML entities),
+	// matching the canary scan — a percent/entity-encoded
+	// owner value in a refusal body is the same partial
+	// leak as the raw spelling.
+	variants := canaryVariants(crossBody)
 	for _, v := range vals {
-		if strings.Contains(crossBody, v) {
-			return true
-		}
-		if strings.Contains(crossBody, `\`) {
-			if unescaped == "" {
-				unescaped = unescapeJSONEscapes(crossBody)
-			}
-			if strings.Contains(unescaped, v) {
+		for _, variant := range variants {
+			if strings.Contains(variant, v) {
 				return true
 			}
 		}
@@ -2700,6 +2701,26 @@ func canaryVariants(body string) []string {
 // not the planted marker, and must not manufacture a bypass.
 // A marker carrying separators ("canary-abc-123") is
 // distinctive as a substring wherever it lands.
+// encodedCanaryForms is the canary under the encoders a
+// response pipeline commonly applies to a field value:
+// base64 (standard/url, padded/raw) and hex (either
+// case). Lane E 2026-12-23: an encoded marker is the
+// same leaked private data as the raw marker; the
+// length/entropy proof gate in JudgeEnforcement still
+// applies to the marker itself.
+func encodedCanaryForms(canary string) []string {
+	raw := []byte(canary)
+	hexForm := hex.EncodeToString(raw)
+	return []string{
+		base64.StdEncoding.EncodeToString(raw),
+		base64.RawStdEncoding.EncodeToString(raw),
+		base64.URLEncoding.EncodeToString(raw),
+		base64.RawURLEncoding.EncodeToString(raw),
+		hexForm,
+		strings.ToUpper(hexForm),
+	}
+}
+
 func containsCanary(body, canary string) bool {
 	pureWord := true
 	for i := 0; i < len(canary); i++ {
@@ -2714,6 +2735,11 @@ func containsCanary(body, canary string) bool {
 				return true
 			}
 		} else if strings.Contains(variant, canary) {
+			return true
+		}
+	}
+	for _, form := range encodedCanaryForms(canary) {
+		if strings.Contains(body, form) {
 			return true
 		}
 	}
@@ -2757,6 +2783,11 @@ func weakCanaryEntropy(canary string) bool {
 func containsCanarySubstring(body, canary string) bool {
 	for _, variant := range canaryVariants(body) {
 		if strings.Contains(variant, canary) {
+			return true
+		}
+	}
+	for _, form := range encodedCanaryForms(canary) {
+		if strings.Contains(body, form) {
 			return true
 		}
 	}

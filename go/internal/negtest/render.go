@@ -84,6 +84,7 @@ func renderGoTest(s Suite) (string, error) {
 	b.WriteString("// and a cross-identity request is refused without leaking\n")
 	b.WriteString("// the owner's canary marker in the response body.\n")
 	b.WriteString("//\n")
+	writeHonestyComment(&b, "// ")
 	b.WriteString("// Required environment (missing values FAIL, never skip):\n")
 	b.WriteString("//\n")
 	for _, e := range s.envRequirements() {
@@ -385,10 +386,11 @@ func shellQuote(s string) string {
 
 // renderShell emits the POSIX sh / curl equivalent of the Go
 // suite: same cases, same order, same assertions, same env
-// contract. Tokens reach curl as a header argument, so they
-// are visible in the local process list while a request runs —
-// acceptable for CI test accounts, and stated in the header so
-// nobody points it at production credentials.
+// contract. Lane E 2026-12-23: bearer tokens reach curl
+// through a stdin config file (-K -) and the canary reaches
+// grep as a stdin pattern file (-f -), so neither secret
+// rides in a child process argv, where ps would show it to
+// every local user while the request runs.
 func renderShell(s Suite) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
@@ -400,10 +402,11 @@ func renderShell(s Suite) string {
 	b.WriteString("# be refused, and a cross-identity request must be refused\n")
 	b.WriteString("# without leaking the owner's canary marker in the body.\n")
 	b.WriteString("# Redirects are not followed. Missing env vars fail the run.\n")
-	b.WriteString("# Note: bearer tokens are passed as curl header arguments and\n")
-	b.WriteString("# are briefly visible in the local process list; use CI test\n")
+	b.WriteString("# Note: bearer tokens and canary markers reach curl/grep\n")
+	b.WriteString("# via stdin, never argv (ps); use CI test\n")
 	b.WriteString("# accounts only, against a staging/lab target.\n")
 	b.WriteString("#\n")
+	writeHonestyComment(&b, "# ")
 	b.WriteString("# Required environment:\n")
 	for _, e := range s.envRequirements() {
 		fmt.Fprintf(&b, "#   %s — %s\n", e.Name, e.Why)
@@ -495,9 +498,6 @@ neg_request() {
 	else
 		set -- "$@" -X "$_rq_method"
 	fi
-	if [ -n "$_rq_token" ]; then
-		set -- "$@" -H "Authorization: Bearer $_rq_token"
-	fi
 	if [ -n "$_rq_ctype" ]; then
 		set -- "$@" -H "Content-Type: $_rq_ctype"
 	fi
@@ -512,7 +512,17 @@ neg_request() {
 		set -- "$@" --data-raw "$_rq_body"
 	fi
 	set -- "$@" "$NEG_BASE_URL$_rq_path"
-	if ! NEG_STATUS=$(curl "$@"); then
+	# Lane E 2026-12-23: the bearer token goes to curl in
+	# a stdin config file, never as a -H argv value that
+	# ps would show. Backslash and quote are escaped for
+	# the config file's quoted string; the env guard has
+	# already refused whitespace/control characters.
+	if [ -n "$_rq_token" ]; then
+		_rq_esc=$(printf '%s' "$_rq_token" | sed 's/\\/\\\\/g; s/"/\\"/g')
+		if ! NEG_STATUS=$(printf 'header = "Authorization: Bearer %s"\n' "$_rq_esc" | curl -K - "$@"); then
+			NEG_STATUS=000
+		fi
+	elif ! NEG_STATUS=$(curl "$@"); then
 		NEG_STATUS=000
 	fi
 	case "$NEG_STATUS" in
@@ -537,7 +547,8 @@ neg_expect() {
 # neg_expect_no_canary CASE CHECK CANARY
 neg_expect_no_canary() {
 	NEG_CHECKS=$((NEG_CHECKS + 1))
-	grep -a -F -q -- "$3" "$NEG_BODY_FILE"
+	# Lane E: canary as a stdin pattern file, never argv (ps).
+	printf '%s' "$3" | grep -a -F -q -f - -- "$NEG_BODY_FILE"
 	_grc=$?
 	if [ "$_grc" -eq 0 ]; then
 		echo "FAIL $1 $2 (owner canary marker leaked in response body; BOLA regression)"
@@ -556,7 +567,8 @@ neg_expect_no_canary() {
 # marker, or the canary-absence legs are vacuous.
 neg_expect_canary_present() {
 	NEG_CHECKS=$((NEG_CHECKS + 1))
-	grep -a -F -q -- "$3" "$NEG_BODY_FILE"
+	# Lane E: canary as a stdin pattern file, never argv (ps).
+	printf '%s' "$3" | grep -a -F -q -f - -- "$NEG_BODY_FILE"
 	_grc=$?
 	if [ "$_grc" -eq 0 ]; then
 		echo "PASS $1 $2 (canary present for owner)"
@@ -672,11 +684,15 @@ exit 0
 // assert without reading generated code. It contains no token
 // and no canary value.
 type manifest struct {
-	Version    int            `json:"version"`
-	Generator  string         `json:"generator"`
-	BaseURLEnv string         `json:"base_url_env"`
-	Package    string         `json:"go_package"`
-	Cases      []manifestCase `json:"cases"`
+	Version    int    `json:"version"`
+	Generator  string `json:"generator"`
+	BaseURLEnv string `json:"base_url_env"`
+	Package    string `json:"go_package"`
+	// Notes carries the same honesty labels as the
+	// generated Go/shell headers (2026-12-24), so a
+	// manifest-only reviewer sees them too.
+	Notes []string       `json:"notes"`
+	Cases []manifestCase `json:"cases"`
 }
 
 type manifestCase struct {
@@ -725,6 +741,7 @@ func renderManifest(s Suite) (string, error) {
 		Generator:  "b0la-hunt3r negtest",
 		BaseURLEnv: s.BaseURLEnv,
 		Package:    s.PackageName,
+		Notes:      append([]string(nil), honestyNotes...),
 	}
 	for _, c := range s.Cases {
 		m.Cases = append(m.Cases, manifestCase{

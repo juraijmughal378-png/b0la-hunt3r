@@ -171,7 +171,7 @@ func TestShellArtefact(t *testing.T) {
 		`: "${BOLA_NEGTEST_CANARY_GET_API_V1_ORDERS_ID:?`,
 		"curl",
 		"--max-time 15",
-		`grep -a -F -q -- "$3" "$NEG_BODY_FILE"`,
+		`grep -a -F -q -f - -- "$NEG_BODY_FILE"`,
 		"owner-positive-control",
 		"cross-identity-canary",
 		`neg_run_case 'delete-invoice' 'DELETE' '/api/v1/invoices/inv_42' "$BOLA_NEGTEST_TOKEN_ALICE" "$BOLA_NEGTEST_TOKEN_BOB" "$BOLA_NEGTEST_CANARY_DELETE_INVOICE" '404' '401 403 404' '204' '' ''`,

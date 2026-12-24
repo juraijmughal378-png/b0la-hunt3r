@@ -16,7 +16,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Object is a JSON object that remembers its keys in document
@@ -129,17 +131,164 @@ func parseValue(dec *json.Decoder, depth int) (any, error) {
 const maxRenderDepth = 2000
 
 func Canonical(value any) ([]byte, error) {
-	plain, err := toPlain(value, 0)
-	if err != nil {
-		return nil, err
-	}
+	// Direct renderer (2026-12-24 speed lane): the old
+	// toPlain tree + reflect Encoder path was ~12% of
+	// differ NormalizeBody alloc objects. Output is
+	// byte-identical for Parse-shaped values (sorted keys,
+	// compact, HTML escaping off); exotic hand-built types
+	// fall back to the Encoder per subtree.
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(plain); err != nil {
+	if err := writeCanonical(&buf, value, 0); err != nil {
 		return nil, err
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return buf.Bytes(), nil
+}
+
+func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
+	if depth > maxRenderDepth {
+		return fmt.Errorf("JSON value nested deeper than %d (cyclic?)", maxRenderDepth)
+	}
+	switch v := value.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if v {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case string:
+		writeJSONString(buf, v)
+	case json.Number:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.Write(raw)
+	case *Object:
+		if v == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		keys := make([]string, 0, len(v.Keys))
+		seen := make(map[string]bool, len(v.Keys))
+		for _, k := range v.Keys {
+			if !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeJSONString(buf, k)
+			buf.WriteByte(':')
+			if err := writeCanonical(buf, v.Values[k], depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	case map[string]any:
+		if v == nil {
+			buf.WriteString("null")
+			return nil
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeJSONString(buf, k)
+			buf.WriteByte(':')
+			if err := writeCanonical(buf, v[k], depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonical(buf, item, depth+1); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	default:
+		var tmp bytes.Buffer
+		enc := json.NewEncoder(&tmp)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(v); err != nil {
+			return err
+		}
+		buf.Write(bytes.TrimRight(tmp.Bytes(), "\n"))
+	}
+	return nil
+}
+
+// writeJSONString renders s exactly as encoding/json with
+// HTML escaping off: quote/backslash/control escapes,
+// invalid UTF-8 as \ufffd, U+2028/U+2029 escaped.
+func writeJSONString(buf *bytes.Buffer, s string) {
+	const hex = "0123456789abcdef"
+	buf.WriteByte('"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			buf.WriteString(s[start:i])
+			switch b {
+			case '\\', '"':
+				buf.WriteByte('\\')
+				buf.WriteByte(b)
+			case '\n':
+				buf.WriteString(`\n`)
+			case '\r':
+				buf.WriteString(`\r`)
+			case '\t':
+				buf.WriteString(`\t`)
+			default:
+				buf.WriteString(`\u00`)
+				buf.WriteByte(hex[b>>4])
+				buf.WriteByte(hex[b&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			buf.WriteString(s[start:i])
+			buf.WriteString(`\ufffd`)
+			i++
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			buf.WriteString(s[start:i])
+			buf.WriteString(`\u202`)
+			buf.WriteByte(hex[c&0xf])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	buf.WriteString(s[start:])
+	buf.WriteByte('"')
 }
 
 // Dumps renders a parsed JSON value the way Python's json.dumps

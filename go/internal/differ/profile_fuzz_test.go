@@ -134,20 +134,42 @@ func FuzzProfileForContentType(f *testing.F) {
 		if i := strings.IndexByte(essence, ';'); i >= 0 {
 			essence = strings.TrimSpace(essence[:i])
 		}
+		// Lane F: the essence must be a restricted-name
+		// token/token pair before any suffix/prefix rule
+		// applies; a bogus essence ("+xml", "text/+json",
+		// "text/*") is auto, never a masking profile.
+		typ, subtype, found := strings.Cut(essence, "/")
+		restricted := func(s string) bool {
+			if s == "" || len(s) > 127 {
+				return false
+			}
+			for i := 0; i < len(s); i++ {
+				c := s[i]
+				alnum := 'a' <= c && c <= 'z' || '0' <= c && c <= '9'
+				if i == 0 && !alnum {
+					return false
+				}
+				if !alnum && !strings.ContainsRune("!#$&^_.+-", rune(c)) {
+					return false
+				}
+			}
+			return true
+		}
 		var want Profile
 		switch {
-		case essence == "":
+		case !found || !restricted(typ) || !restricted(subtype):
 			want = ProfileAuto
-		case essence == "application/json" || strings.HasSuffix(essence, "+json"):
+		case essence == "application/json" ||
+			strings.HasSuffix(subtype, "+json") && len(subtype) > len("+json"):
 			want = ProfileJSON
 		case essence == "text/html" || essence == "application/xhtml+xml":
 			want = ProfileHTML
 		case essence == "application/xml" || essence == "text/xml" ||
-			strings.HasSuffix(essence, "+xml"):
+			strings.HasSuffix(subtype, "+xml") && len(subtype) > len("+xml"):
 			want = ProfileXML
 		case essence == "application/x-www-form-urlencoded":
 			want = ProfileForm
-		case strings.HasPrefix(essence, "text/"):
+		case typ == "text":
 			want = ProfileText
 		default:
 			want = ProfileAuto

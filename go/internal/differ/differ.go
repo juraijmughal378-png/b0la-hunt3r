@@ -457,6 +457,56 @@ func compactKey(snake string) string {
 	return strings.ReplaceAll(snake, "_", "")
 }
 
+// compactHasSuffix reports whether compactKey(snake) ends
+// with suffix, without allocating the compacted string
+// (Lane AI perf: the key classifiers run per object field
+// and ReplaceAll allocated for every underscored key).
+// suffix must contain no underscore.
+func compactHasSuffix(snake, suffix string) bool {
+	i, j := len(snake)-1, len(suffix)-1
+	for j >= 0 {
+		for i >= 0 && snake[i] == '_' {
+			i--
+		}
+		if i < 0 || snake[i] != suffix[j] {
+			return false
+		}
+		i--
+		j--
+	}
+	return true
+}
+
+// compactEquals reports whether compactKey(snake) == want,
+// without allocating. want must contain no underscore.
+func compactEquals(snake, want string) bool {
+	i, j := 0, 0
+	for i < len(snake) && j < len(want) {
+		if snake[i] == '_' {
+			i++
+			continue
+		}
+		if snake[i] != want[j] {
+			return false
+		}
+		i++
+		j++
+	}
+	for i < len(snake) && snake[i] == '_' {
+		i++
+	}
+	return i == len(snake) && j == len(want)
+}
+
+func compactEqualsAny(snake string, wants ...string) bool {
+	for _, want := range wants {
+		if compactEquals(snake, want) {
+			return true
+		}
+	}
+	return false
+}
+
 // isVolatileSnake mirrors ownership's rule: timestamps and
 // counters whose values legitimately change between fetches of
 // one object. Segment boundaries are required — "account",
@@ -496,9 +546,8 @@ func isIDSnake(snake string) bool {
 		snake == "uuid" || strings.HasSuffix(snake, "_uuid") {
 		return true
 	}
-	compact := compactKey(snake)
-	return strings.HasSuffix(compact, "id") ||
-		strings.HasSuffix(compact, "uuid")
+	return compactHasSuffix(snake, "id") ||
+		compactHasSuffix(snake, "uuid")
 }
 
 func isIDKey(key string) bool { return isIDSnake(snakeKey(key)) }
@@ -509,9 +558,9 @@ func isIDKey(key string) bool { return isIDSnake(snakeKey(key)) }
 // mere identifier, so they are masked as a secret despite any
 // _id suffix. token_id / api_key_id stay identifiers.
 func isSessionCredentialSnake(snake string) bool {
-	compact := compactKey(snake)
-	if strings.HasSuffix(compact, "sessionid") ||
-		compact == "phpsessid" || compact == "connectsid" {
+	if compactHasSuffix(snake, "sessionid") ||
+		compactEquals(snake, "phpsessid") ||
+		compactEquals(snake, "connectsid") {
 		return true
 	}
 	switch snake {
@@ -529,8 +578,13 @@ func isSessionCredentialSnake(snake string) bool {
 // token_type, csrf_mode, nonce_length, cookie_domain and
 // friends are content.
 func isMetadataSnake(snake string) bool {
-	segments := strings.Split(snake, "_")
-	switch segments[len(segments)-1] {
+	// Last segment without Split's slice allocation
+	// (Lane F perf; runs per object field).
+	last := snake
+	if i := strings.LastIndexByte(snake, '_'); i >= 0 {
+		last = snake[i+1:]
+	}
+	switch last {
 	case "type", "count", "hint", "policy", "length", "required",
 		"question", "enabled", "format", "pattern", "expires",
 		"expiry", "id", "uuid", "status", "state", "owner",
@@ -614,11 +668,12 @@ func isSecretSnake(snake string) bool {
 			return true
 		}
 	}
-	if strings.HasSuffix(compactKey(snake), "onetimecode") {
+	if compactHasSuffix(snake, "onetimecode") {
 		return true
 	}
-	switch compactKey(snake) {
-	case "apikey", "apikeys", "accesstoken", "refreshtoken", "authtoken",
+	switch {
+	case compactEqualsAny(snake,
+		"apikey", "apikeys", "accesstoken", "refreshtoken", "authtoken",
 		"idtoken", "privatekey", "secretkey", "clientsecret",
 		"sessiontoken", "password", "passphrase", "onetimecode",
 		"authcode", "securitycode", "cardnumber",
@@ -641,7 +696,7 @@ func isSecretSnake(snake string) bool {
 		"cfclearance", "awssecretaccesskey",
 		"secretaccesskey", "onetimepassword",
 		"dbpass", "userpass", "loginpass", "ftppass",
-		"smtppass", "adminpass", "rootpass", "mailpass":
+		"smtppass", "adminpass", "rootpass", "mailpass"):
 		return true
 	}
 	// Wave 13A: "pass" is a password abbreviation bare and
@@ -671,7 +726,7 @@ func isSecretSnake(snake string) bool {
 	}
 	if snake == "remember_me" ||
 		strings.HasSuffix(snake, "_remember_me") ||
-		compactKey(snake) == "rememberme" {
+		compactEquals(snake, "rememberme") {
 		return true
 	}
 	return snake == "auth"
@@ -713,6 +768,12 @@ func isLongCodeValue(snake string, child any) bool {
 // non-tokens ("archive.tar.gz") out of the mask. Padded and
 // standard-alphabet spellings are accepted (wave 63).
 func looksLikeJWT(s string) bool {
+	// Gate before Split (Lane F perf): this runs on every
+	// string scalar, and Split allocates a slice even for
+	// the overwhelmingly common no-dot value.
+	if strings.Count(s, ".") < 2 {
+		return false
+	}
 	parts := strings.Split(s, ".")
 	if len(parts) < 3 {
 		return false
@@ -1117,13 +1178,25 @@ func mayContainSecretMarkup(s string) bool {
 	return false
 }
 
+// mayContainBearer gates bearerRe on a necessary
+// substring (Lane F perf): the regex is case-insensitive
+// over Bearer|Basic, so without either word under ASCII
+// folding (containsFold's specials cover the fold
+// variants RE2 (?i) admits, e.g. ſ for s) it cannot
+// match, and the scan of every plain string scalar is
+// skipped.
+func mayContainBearer(s string) bool {
+	return (containsFold(s, "bearer", true) ||
+		containsFold(s, "basic", true)) && bearerRe.MatchString(s)
+}
+
 func maskEmbeddedSecrets(s string) string {
 	// Cheap trigger check: embedded secrets need a JWT, an
 	// assignment separator, userinfo, a scheme word, or
 	// secret markup (wave 3B).
 	if !strings.ContainsAny(s, "=:") && !strings.Contains(s, "eyJ") &&
 		!mayContainProviderToken(s) && !mayContainSecretMarkup(s) &&
-		!bearerRe.MatchString(s) {
+		!mayContainBearer(s) {
 		return s
 	}
 	return mapCanarySegments(s, maskEmbeddedSegment)
@@ -1134,7 +1207,7 @@ func maskEmbeddedSecrets(s string) string {
 // not (it is the identifier).
 func maskEmbeddedSecretsKeepJWT(s string) string {
 	if !strings.ContainsAny(s, "=:") && !mayContainProviderToken(s) &&
-		!mayContainSecretMarkup(s) && !bearerRe.MatchString(s) {
+		!mayContainSecretMarkup(s) && !mayContainBearer(s) {
 		return s
 	}
 	return mapCanarySegments(s, func(segment string) string {
@@ -1255,6 +1328,12 @@ type normCtx struct {
 	id      bool
 	noShape bool
 	mask    string
+	// arrayItemsMask: the array sits directly under a plural
+	// credential-collection field (tokens, api_keys, …), so
+	// its scalar elements are credentials by position and
+	// mask whole (wave 63), unlike an unlabelled element of
+	// a singular session/secret container (Lane Q guard).
+	arrayItemsMask bool
 }
 
 // maxNormalizeDepth aligns with jsonx's parse cap, so a
@@ -1278,15 +1357,27 @@ func normalize(value any, ctx normCtx, depth int) any {
 			return nil
 		}
 		out := &jsonx.Object{Values: make(map[string]any, len(v.Keys))}
-		seen := make(map[string]bool, len(v.Keys))
+		// Duplicate tracking without a map allocation for
+		// the common small object (Lane F perf: this ran
+		// per object in a large body); a linear scan of
+		// the keys emitted so far is cheaper below the
+		// threshold and identical in outcome.
+		var seen map[string]bool
+		if len(v.Keys) > 8 {
+			seen = make(map[string]bool, len(v.Keys))
+		}
 		for _, key := range v.Keys {
 			outKey := maskedKeyNameCtx(key, ctx)
-			if seen[outKey] {
-				continue // duplicate Keys: last value wins, once
+			if seen != nil {
+				if seen[outKey] {
+					continue // duplicate Keys: emitted once
+				}
+				seen[outKey] = true
+			} else if containsString(out.Keys, outKey) {
+				continue
 			}
-			seen[outKey] = true
 			out.Keys = append(out.Keys, outKey)
-			out.Values[outKey] = normalizeField(key, v.Values[key], ctx, depth)
+			out.Values[outKey] = normalizeContainerField(key, v.Values[key], ctx, depth)
 		}
 		return out
 	case map[string]any:
@@ -1301,13 +1392,35 @@ func normalize(value any, ctx normCtx, depth int) any {
 		out := &jsonx.Object{Values: make(map[string]any, len(v))}
 		for _, key := range keys {
 			outKey := maskedKeyNameCtx(key, ctx)
+			if _, dup := out.Values[outKey]; dup {
+				// Two distinct keys masked to one name
+				// (Lane F): emit it once, as the
+				// *jsonx.Object branch does, instead of
+				// a Keys slice naming it twice over one
+				// Values entry. Sorted order makes the
+				// survivor deterministic.
+				continue
+			}
 			out.Keys = append(out.Keys, outKey)
-			out.Values[outKey] = normalizeField(key, v[key], ctx, depth)
+			out.Values[outKey] = normalizeContainerField(key, v[key], ctx, depth)
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
+			if ctx.mask != "" && ctx.arrayItemsMask {
+				out[i] = normalize(item, ctx, depth+1)
+				continue
+			}
+			if ctx.mask != "" {
+				// An unlabelled element of a session/secret
+				// array is not trusted as a credential by
+				// position alone (Lane Q): containers
+				// recurse under the guard, scalars render
+				// hashed-distinct (canary excepted).
+				out[i] = normalizeGuardedValue(item, ctx, depth+1)
+				continue
+			}
 			out[i] = normalize(item, ctx, depth+1)
 		}
 		return out
@@ -1339,10 +1452,132 @@ func normalize(value any, ctx normCtx, depth int) any {
 // maskedScalar replaces a string under a session/secret key,
 // preserving any canary markers it carries (and nothing else).
 func maskedScalar(s, placeholder string) string {
-	if markers := canaryRe.FindAllString(s, -1); len(markers) > 0 {
-		return strings.Join(markers, " ")
+	// Substring gate before the regex (Lane F perf):
+	// every canary marker carries the literal prefix.
+	if strings.Contains(s, "b0la-canary-") {
+		if markers := canaryRe.FindAllString(s, -1); len(markers) > 0 {
+			return strings.Join(markers, " ")
+		}
 	}
 	return placeholder
+}
+
+// normalizeContainerField is normalizeField plus the
+// session/secret container guard (2026-12-24, Lane Q): a
+// container under a session/secret label used to mask every
+// scalar leaf inside it, so {"session":{"user":"alice"}}
+// compared equal to the bob body and a private note
+// smuggled inside credentials vanished. Inside such a
+// container only known credential fields (value, id, nonce,
+// expiry, …) and fields that classify as session/secret/
+// volatile on their own name mask to the placeholder. Any
+// other scalar — identity, scope, note, balance, anything
+// unrecognised — renders hashed-distinct: distinct values
+// stay different, but the value itself never echoes, since
+// an unrecognised field inside credentials may itself be
+// secret material. Containers recurse under the same guard,
+// canary markers stay verbatim as proof material, and
+// null/bool/empty states are preserved. This only ever
+// turns equalities into differences; a scalar directly
+// under a session/secret key still masks whole, as before.
+func normalizeContainerField(key string, child any, ctx normCtx, depth int) any {
+	if ctx.mask == "" {
+		return normalizeField(key, child, ctx, depth)
+	}
+	switch child.(type) {
+	case *jsonx.Object, map[string]any, []any:
+		return normalizeField(key, child, ctx, depth)
+	}
+	if isKnownCredentialField(key) || fieldClassMasks(key, child) ||
+		strings.Contains(key, "@") || tokenShapedKey(key) ||
+		secretShapedKey(key) {
+		// A value keyed by an identity/secret-shaped key
+		// (a credentials map keyed by email, wave 44) is
+		// the credential for that key and masks whole;
+		// the key itself is already hash-rendered, so a
+		// different account still differs.
+		return normalizeField(key, child, ctx, depth)
+	}
+	return normalizeGuardedValue(child, ctx, depth+1)
+}
+
+// normalizeGuardedValue renders one untrusted scalar inside
+// a session/secret container: state preserved, canary
+// verbatim, anything else hashed-distinct.
+func normalizeGuardedValue(value any, ctx normCtx, depth int) any {
+	switch v := value.(type) {
+	case *jsonx.Object, map[string]any, []any:
+		return normalize(value, ctx, depth)
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return v
+		}
+		if strings.Contains(v, "b0la-canary-") &&
+			canaryRe.MatchString(v) {
+			return maskedScalar(v, ctx.mask)
+		}
+		if shaped := maskStringCtx(v, normCtx{}); shaped != v &&
+			strings.HasPrefix(shaped, "<") &&
+			strings.HasSuffix(shaped, ">") &&
+			!strings.Contains(shaped, " ") {
+			// A whole-value shape mask (JWT, long hex,
+			// timestamp, epoch) is a rotating credential/
+			// bookkeeping value wherever it sits, even
+			// under an unrecognised field inside auth
+			// ({"auth":{"hint":<jwt>}} rotation, wave 44
+			// hardening). Prose with an embedded secret
+			// does not take this branch and hash-renders.
+			return shaped
+		}
+		return hashMaskedValue("s:" + v)
+	case json.Number:
+		return hashMaskedValue("n:" + normalizeNumber(v).String())
+	case nil, bool:
+		return value
+	default:
+		raw, err := json.Marshal(value)
+		if err != nil {
+			return ctx.mask
+		}
+		return hashMaskedValue("n:" + string(raw))
+	}
+}
+
+// hashMaskedValue renders a distinct-per-value placeholder
+// that echoes nothing, mirroring hashKeyName.
+func hashMaskedValue(canonical string) string {
+	sum := sha256.Sum256([]byte(canonical))
+	return "<masked-value:" + hex.EncodeToString(sum[:8]) + ">"
+}
+
+// isKnownCredentialField reports whether a field name inside
+// a session/secret container names the credential value or
+// its rotation bookkeeping. Identity/entitlement fields
+// (user, username, email, owner, role, scope, …) and
+// metadata (token_type, issuer, …) are deliberately absent:
+// they hash-distinct under the guard, so the same value
+// still compares equal and a different one differs.
+func isKnownCredentialField(key string) bool {
+	switch snakeKey(key) {
+	case "value", "val", "id", "uuid", "guid", "sid",
+		"nonce", "jti", "exp", "iat", "nbf",
+		"expires_in", "ttl":
+		return true
+	}
+	return false
+}
+
+// fieldClassMasks reports whether a field masks on its own
+// name under normalizeField's precedence, whatever container
+// it sits in. ID-shaped and content-shape names do not:
+// inside credentials they are identity/integrity signal.
+func fieldClassMasks(key string, child any) bool {
+	snake := snakeKey(key)
+	return isSessionCredentialSnake(snake) ||
+		isVolatileSnake(snake) ||
+		sessionvalues.IsSessionField(key) && !isMetadataSnake(snake) ||
+		isSecretSnake(snake) ||
+		isLongCodeValue(snake, child)
 }
 
 // normalizeField classifies one object field and normalises its
@@ -1357,9 +1592,12 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
 	case isIDSnake(snake):
 		if ctx.mask != "" {
-			// An inherited session/secret mask wins: an
-			// id-shaped field inside credentials is part
-			// of the secret, not signal to preserve.
+			// A container under an id-shaped field inside
+			// credentials recurses under the session/secret
+			// guard; a scalar id there never reaches this
+			// branch — normalizeContainerField hash-renders
+			// it as identity signal (Lane Q), except the
+			// bare id/uuid/guid credential fields.
 			return normalize(child, ctx, depth+1)
 		}
 		return normalize(child, normCtx{id: true}, depth+1)
@@ -1378,9 +1616,15 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 		// content; recurse with the inherited context.
 		return normalize(child, ctx, depth+1)
 	case sessionvalues.IsSessionField(key) && !isMetadataSnake(snake):
-		return normalize(child, normCtx{mask: MaskSession}, depth+1)
+		return normalize(child, normCtx{
+			mask:           MaskSession,
+			arrayItemsMask: pluralCredentialArray(snake, child),
+		}, depth+1)
 	case isSecretSnake(snake), isLongCodeValue(snake, child):
-		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
+		return normalize(child, normCtx{
+			mask:           MaskSecret,
+			arrayItemsMask: pluralCredentialArray(snake, child),
+		}, depth+1)
 	case isContentShapeSnake(snake):
 		if ctx.mask != "" {
 			return normalize(child, ctx, depth+1)
@@ -1389,6 +1633,19 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 	default:
 		return normalize(child, ctx, depth+1)
 	}
+}
+
+// pluralCredentialArray reports whether child is an array
+// directly under a plural credential-collection field
+// (tokens, api_keys, credentials, cookies, …): its scalar
+// elements are credentials by position. A singular label
+// (session, auth, csrf_token) gives its array elements no
+// such trust under the Lane Q guard.
+func pluralCredentialArray(snake string, child any) bool {
+	if _, ok := child.([]any); !ok {
+		return false
+	}
+	return strings.HasSuffix(snake, "s")
 }
 
 // isMaskableScalar reports whether a value is a rotating scalar
@@ -1555,6 +1812,15 @@ func Diff(a, b string) Result {
 	return Result{Differences: diffs}
 }
 
+func containsString(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
 func sortedObjectKeys(obj *jsonx.Object) []string {
 	keys := make([]string, 0, len(obj.Keys))
 	seen := make(map[string]bool, len(obj.Keys))
@@ -1581,16 +1847,33 @@ func diffValue(path string, a, b any, out *[]Difference) {
 		}
 		// Union of keys in sorted order: the report order is
 		// the same for Diff(a, b) and Diff(b, a).
-		union := make(map[string]bool, len(av.Keys)+len(bv.Keys))
-		for _, key := range av.Keys {
-			union[key] = true
-		}
-		for _, key := range bv.Keys {
-			union[key] = true
-		}
-		keys := make([]string, 0, len(union))
-		for key := range union {
-			keys = append(keys, key)
+		// Sorted key union; small objects (the common
+		// case in a large body) dedupe linearly instead
+		// of allocating a map per object (Lane F perf).
+		var keys []string
+		if len(av.Keys)+len(bv.Keys) <= 16 {
+			for _, key := range av.Keys {
+				if !containsString(keys, key) {
+					keys = append(keys, key)
+				}
+			}
+			for _, key := range bv.Keys {
+				if !containsString(keys, key) {
+					keys = append(keys, key)
+				}
+			}
+		} else {
+			union := make(map[string]bool, len(av.Keys)+len(bv.Keys))
+			for _, key := range av.Keys {
+				union[key] = true
+			}
+			for _, key := range bv.Keys {
+				union[key] = true
+			}
+			keys = make([]string, 0, len(union))
+			for key := range union {
+				keys = append(keys, key)
+			}
 		}
 		sort.Strings(keys)
 		for _, key := range keys {

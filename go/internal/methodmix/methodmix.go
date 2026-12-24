@@ -55,6 +55,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -112,13 +113,30 @@ func templateOf(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) || shortIDSegment(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
-		}
+		segments = append(segments, renderSegment(seg))
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+// renderSegment renders one template segment: ID-shaped
+// segments fold to {id}, secret-shaped segments (a
+// credential stuffed into the path, e.g. sk-live-…)
+// redact — FoldPathSegment alone let the sk-live shape
+// through verbatim (Lane AA hand-built Detail leak) —
+// and the rest go through the central fold.
+func renderSegment(seg string) string {
+	if versionRe.MatchString(seg) {
+		// Route structure, case-folded: /V2.0/ and
+		// /v2.0/ are one surface (review 2026-12-23).
+		return strings.ToLower(seg)
+	}
+	if isIDShaped(seg) || shortIDSegment(seg) {
+		return "{id}"
+	}
+	if secretShapedMethod(seg) {
+		return "{redacted}"
+	}
+	return models.FoldPathSegment(seg)
 }
 
 // validMethodToken reports whether method is a plausible
@@ -158,8 +176,13 @@ func effectivePort(u *url.URL) string {
 }
 
 func stripControl(s string) string {
+	// Unicode line/paragraph separators and format
+	// characters (bidi overrides, zero-width) forge
+	// report lines and spoof reading order exactly
+	// like C0 controls (review 2026-12-23).
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return -1
 		}
 		return r
@@ -167,27 +190,35 @@ func stripControl(s string) string {
 }
 
 // shortIDSegment: cust_42, abc123, 42.json — short
-// identifier values the central opaque rule (8+) misses.
+// identifier values the central opaque rule (8+)
+// misses. A single trailing digit is route structure,
+// not an ID (review 2026-12-23, same shape as the
+// version fix): oauth2, phase1 and v2beta folded to
+// {id} merged distinct routes into one template and
+// fabricated verb asymmetry across them. Two or more
+// digits, or a separator-bearing single digit
+// (cust_1), still fold.
 func shortIDSegment(seg string) bool {
 	if versionRe.MatchString(seg) {
 		return false
 	}
-	hasLetter, hasDigit := false, false
+	hasLetter := false
+	digits := 0
 	for _, r := range seg {
 		switch {
 		case r >= '0' && r <= '9':
-			hasDigit = true
+			digits++
 		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
 			hasLetter = true
 		}
 	}
-	if !hasDigit {
+	if digits == 0 || !hasLetter {
 		return false
 	}
-	if strings.ContainsAny(seg, "_.") && hasLetter {
+	if strings.ContainsAny(seg, "_.") {
 		return true
 	}
-	return hasLetter && len(seg) >= 5
+	return digits >= 2 && len(seg) >= 5
 }
 
 // MethodStat is one method's outcome record on a template.
@@ -214,14 +245,43 @@ type Entry struct {
 // spelling such as SK-LIVE-… passed validMethodToken and
 // printed verbatim, unlike the sibling inventories).
 var secretMethodPrefixes = []string{
-	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
-	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
-	"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
-	"bearer",
+	"sk-", "sk_live", "sk_test", "rk_live", "rk_test",
+	"pk_live", "pk_test", "whsec_", "ghp_", "gho_",
+	"ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
+	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+	"xapp-", "npm_", "pypi-", "shpat_", "hf_",
+	"dckr_pat_", "hvs.", "ya29.", "bearer",
+}
+
+// normaliseSecretCandidate folds spellings that render
+// or decode as the plain credential before the prefix
+// check (review 2026-12-23): percent-encoding (bounded
+// passes), fullwidth letters, and zero-width/format
+// splices. A double-encoded or fullwidth secret
+// segment printed verbatim before, because neither
+// the prefix list nor the token-shape rule saw it.
+func normaliseSecretCandidate(s string) string {
+	for pass := 0; pass < 3; pass++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff01' && r <= '\uff5e':
+			return r - 0xfee0
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			return -1
+		}
+		return r
+	}, s)
+	return strings.ToLower(s)
 }
 
 func secretShapedMethod(method string) bool {
-	lowered := strings.ToLower(method)
+	lowered := normaliseSecretCandidate(method)
 	for _, prefix := range secretMethodPrefixes {
 		if strings.Contains(lowered, prefix) {
 			return true
@@ -230,12 +290,36 @@ func secretShapedMethod(method string) bool {
 	// Cloud key IDs are prefix-shaped, but only at
 	// credential length — a short verb merely starting
 	// with the same letters is still a verb.
-	for _, prefix := range []string{"akia", "asia", "aiza"} {
+	for _, prefix := range []string{"akia", "asia", "aiza", "abia", "acca"} {
 		if strings.HasPrefix(lowered, prefix) && len(method) >= 16 {
 			return true
 		}
 	}
-	return models.IsTokenPathSegment(method)
+	return models.IsTokenPathSegment(method) ||
+		models.IsTokenPathSegment(lowered)
+}
+
+// secretShapedVerb is secretShapedMethod plus verb
+// shape: no real HTTP verb carries a digit or an
+// underscore at credential length, so a long
+// digit/underscore-bearing "method" is a stuffed
+// credential, not a verb (review 2026-12-23). Path
+// segments keep the narrower rule — oauth2_authorize
+// is route structure. A bare auth word is likewise
+// not a verb: "TOKEN <secret>" recorded with a space
+// inventoried TOKEN as an unusual method.
+func secretShapedVerb(method string) bool {
+	if secretShapedMethod(method) {
+		return true
+	}
+	switch strings.ToUpper(method) {
+	case "TOKEN", "AUTH", "SESSION", "COOKIE", "JWT", "BASIC":
+		return true
+	}
+	if len(method) >= 12 && strings.ContainsAny(method, "0123456789_") {
+		return true
+	}
+	return false
 }
 
 // displayMethod renders a method for Detail: a malformed
@@ -243,7 +327,7 @@ func secretShapedMethod(method string) bool {
 // anything, including newlines) redacts instead of
 // printing. Real custom verbs (PROPFIND, M-SEARCH) pass.
 func displayMethod(method string) string {
-	if !validMethodToken(method) || secretShapedMethod(method) {
+	if !validMethodToken(method) || secretShapedVerb(method) {
 		return "{redacted}"
 	}
 	return method
@@ -269,11 +353,7 @@ func scrubTemplate(template string) string {
 			}
 			continue
 		}
-		if isIDShaped(seg) || shortIDSegment(seg) {
-			segments = append(segments, "{id}")
-		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
-		}
+		segments = append(segments, renderSegment(seg))
 	}
 	return "/" + strings.Join(segments, "/")
 }
@@ -282,15 +362,30 @@ func scrubTemplate(template string) string {
 func (e Entry) Detail() string {
 	template := scrubTemplate(e.Template)
 	unusual := []string{}
+	seen := make(map[string]bool)
 	for _, m := range e.Methods {
 		if m.Unusual && m.Successes > 0 {
-			unusual = append(unusual, displayMethod(m.Method))
+			shown := displayMethod(m.Method)
+			if !seen[shown] {
+				seen[shown] = true
+				unusual = append(unusual, shown)
+			}
 		}
 	}
 	switch e.Verdict {
 	case VerdictAsymmetry:
+		if len(unusual) == 0 {
+			// A hand-built entry claiming asymmetry
+			// with no unusual success recorded must
+			// not print the served-method sentence
+			// with an empty list (review 2026-12-23).
+			return fmt.Sprintf("%s verb mix could not be judged from the recording", template)
+		}
 		return fmt.Sprintf("%s refused a standard method but served unusual method(s) %s — the verb-scoped authorisation shape; a live verb sweep must confirm both reach the same handler", template, strings.Join(unusual, ", "))
 	case VerdictOpen:
+		if len(unusual) == 0 {
+			return fmt.Sprintf("%s verb mix could not be judged from the recording", template)
+		}
 		return fmt.Sprintf("%s served unusual method(s) %s with no standard-method refusal recorded", template, strings.Join(unusual, ", "))
 	case VerdictRefused:
 		return fmt.Sprintf("%s saw unusual methods but none succeeded — the guarded shape", template)
@@ -314,7 +409,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		method := strings.ToUpper(fields[0])
-		if !validMethodToken(method) || secretShapedMethod(method) {
+		if !validMethodToken(method) || secretShapedVerb(method) {
 			// Not an HTTP method token (or absurdly long,
 			// or a credential stuffed into the field):
 			// whatever was recorded must not be

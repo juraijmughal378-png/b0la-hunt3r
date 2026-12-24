@@ -63,6 +63,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // Artefact file names Generate's output is meant to be written
@@ -154,6 +156,18 @@ type Finding struct {
 	// ContentType defaults to application/json when a body
 	// is present; it must be a bare type/subtype.
 	ContentType string
+	// Verdict and Rule are the oracle verdict/rule that
+	// confirmed the finding, when the caller records
+	// them (optional; absent keeps the historical
+	// descriptor-only behaviour, and packnegtest remains
+	// the gate for pack-derived cases). When supplied, a
+	// non-confirmed verdict or a known non-confirming
+	// rule (binding downgrade, shared baseline, ...)
+	// refuses generation: a negative test pinning an
+	// unproven hole would fail by design (lane AY
+	// 2026-12-24). Unknown free-text rules bind nothing.
+	Verdict string
+	Rule    string
 }
 
 // Options tunes the generated suite as a whole.
@@ -349,6 +363,14 @@ func normalize(f Finding, unauthDefault []int) (Case, error) {
 		CanaryEnv:   strings.TrimSpace(f.CanaryEnv),
 		RequestBody: f.RequestBody,
 		ContentType: strings.TrimSpace(f.ContentType),
+	}
+	if verdict := strings.ToLower(strings.TrimSpace(f.Verdict)); verdict != "" &&
+		verdict != proofcontract.VerdictConfirmed {
+		return Case{}, fmt.Errorf("verdict is not confirmed: only confirmed findings belong in a negative authorization suite")
+	}
+	if rule := proofcontract.NormalizeRuleName(f.Rule); rule != "" &&
+		proofcontract.IsNonConfirmingRule(rule) {
+		return Case{}, fmt.Errorf("oracle rule %s does not confirm a finding: only confirmed findings belong in a negative authorization suite", rule)
 	}
 	if c.ID != "" && !idRE.MatchString(c.ID) {
 		return Case{}, fmt.Errorf("id %q must match [a-z0-9][a-z0-9-]*", f.ID)

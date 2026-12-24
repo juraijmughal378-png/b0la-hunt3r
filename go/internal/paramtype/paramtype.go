@@ -576,15 +576,6 @@ func normalizeMethod(method string) string {
 	return method
 }
 
-func stripControls(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || isFormatRune(r) {
-			return -1
-		}
-		return r
-	}, s)
-}
-
 // isFormatRune reports whether r is a format/bidi/
 // variation character that must not ride into output or
 // split an aggregation key.

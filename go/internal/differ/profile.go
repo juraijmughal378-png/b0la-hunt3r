@@ -16,13 +16,21 @@ package differ
 // the classes that legitimately rotate between two fetches of
 // the same object in that format —
 //
-//   - JSON: request/trace/correlation IDs, server timing
+//   - JSON: request/trace/correlation IDs, ETag validators
+//     (exact etag/*_etag name, validator-shaped value, weak
+//     vs strong preserved — ProfileAuto/base Diff keep the
+//     ETag as integrity signal), server timing
 //     fields (server_time, duration_ms, …), ad-slot containers
-//     (ad, advertisement, sponsored_content, …), tracking
+//     (ad, advertisement, sponsored_content, banner_ad, and a
+//     sponsored object container — never a sponsored bool or
+//     string, which are state/identity), tracking
 //     parameters (utm_*, gclid, fbclid, …), A/B-test variant /
 //     feature-flag bucket assignments and server/pod hostname
 //     fields, on top of every mask NormalizeBody already
-//     applies;
+//     applies; a string value that is demonstrably HTML
+//     (body_html) additionally gets the HTML markup masks,
+//     without UUID/ISO/long-hex shape masking
+//     (profile_htmljson_20261224.go);
 //   - HTML: ad-slot elements and ad-network URLs, data-ad-*
 //     attributes, request-ID assignments, asset cache-busters,
 //     relative times ("2 minutes ago") and keyword-bound
@@ -38,14 +46,31 @@ package differ
 //     fields, and the legacy ';' separator before a key=value
 //     field, with every other value preserved exactly;
 //   - text: NormalizeBody's text masks plus relative times,
-//     keyword-bound durations, request-ID assignments and
-//     cache-buster parameters.
+//     keyword-bound durations, keyword-bound display
+//     timestamps (generated/rendered/server time/current
+//     time only — an unkeyed "24 Dec 2026, 10:15 PKT" or
+//     "10:15:22" is appointment/schedule content and stays),
+//     request-ID assignments and cache-buster parameters.
+//     Feature-flag bools likewise stay in every profile: a
+//     flag true for one identity and false for another is
+//     entitlement/BFLA-shaped signal, not rotation.
 //
 // Discipline, same as the rest of this package: masking erases
 // a rotating value, never a state — an absent ad/request-id
 // field never equals a present one, and null/bool/empty values
 // are preserved. A canary marker is never masked away, even
-// inside an ad container. Object identifiers, private fields
+// inside an ad container. Since 2026-12-24 an ad label alone
+// no longer collapses a container: only ad-shaped fields and
+// creative copy without private-shaped content (canary, email,
+// private/account vocabulary, a bare non-ad number) mask, so
+// private data mislabelled as sponsored content stays a
+// difference; pagination cursors mask only under a
+// cursor-named key with a cursor-shaped value. See
+// profile_ad_cursor_20261224.go for the rules and trade-offs.
+// The same guard covers request-ID/tracking/timing
+// containers (profile_containers_20261224.go): only known
+// rotation fields collapse, unrecognised fields inside such
+// a container stay visible. Object identifiers, private fields
 // and recommendation/personalisation content are never masked
 // by a profile: recommendations can themselves be the private
 // data, so their rotation stays a reported difference.
@@ -60,6 +85,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -87,6 +113,7 @@ const (
 	MaskAd        = "<ad>"
 	MaskTracking  = "<tracking>"
 	MaskElapsed   = "<elapsed>"
+	MaskETag      = "<etag>"
 )
 
 // ProfileForContentType maps a Content-Type header value to a
@@ -99,23 +126,62 @@ func ProfileForContentType(contentType string) Profile {
 	if i := strings.IndexByte(essence, ';'); i >= 0 {
 		essence = strings.TrimSpace(essence[:i])
 	}
-	switch {
-	case essence == "":
+	// The essence must be a token/token media type before
+	// any suffix rule applies (Lane F): "application/+json",
+	// "/+json", "+json" and "text/" previously selected a
+	// masking profile on the suffix/prefix alone. A bogus
+	// Content-Type must fall back to ProfileAuto — the
+	// stricter, less-masking profile — never guess its way
+	// into masking request IDs and ad slots away. (The
+	// mutation package's isJSONMediaType fixed the same
+	// hole in wave 15B.)
+	typ, subtype, found := strings.Cut(essence, "/")
+	if !found || !validMediaToken(typ) || !validMediaToken(subtype) {
 		return ProfileAuto
-	case essence == "application/json" || strings.HasSuffix(essence, "+json"):
+	}
+	switch {
+	case essence == "application/json" ||
+		strings.HasSuffix(subtype, "+json") && len(subtype) > len("+json"):
 		return ProfileJSON
 	case essence == "text/html" || essence == "application/xhtml+xml":
 		return ProfileHTML
 	case essence == "application/xml" || essence == "text/xml" ||
-		strings.HasSuffix(essence, "+xml"):
+		strings.HasSuffix(subtype, "+xml") && len(subtype) > len("+xml"):
 		return ProfileXML
 	case essence == "application/x-www-form-urlencoded":
 		return ProfileForm
-	case strings.HasPrefix(essence, "text/"):
+	case typ == "text":
 		return ProfileText
 	default:
 		return ProfileAuto
 	}
+}
+
+// validMediaToken reports whether s is a restricted name
+// (RFC 6838): the shape both halves of a media type
+// essence must have. The first character must be
+// alphanumeric, so "+json" is not a subtype and "text/*"
+// is not a Content-Type — both fall back to auto rather
+// than selecting a masking profile (Lane F).
+func validMediaToken(s string) bool {
+	if s == "" || len(s) > 127 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		alnum := 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' ||
+			'0' <= c && c <= '9'
+		if i == 0 {
+			if !alnum {
+				return false
+			}
+			continue
+		}
+		if !alnum && strings.IndexByte("!#$&^_.+-", c) < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // NormalizeBodyAs normalises one body under a profile and
@@ -163,9 +229,18 @@ func DiffAs(profile Profile, a, b string) Result {
 	default: // ProfileAuto and anything unrecognised
 		return Diff(a, b)
 	}
+	// The JSON sides are normalised once and their
+	// renderings reused in the fallthrough (Lane F perf):
+	// when exactly one side parsed, the old code
+	// re-parsed and re-normalised that side through
+	// NormalizeBodyAs, which renders exactly renderedA /
+	// renderedB for a parsed side.
+	var renderedA, renderedB string
+	var okA, okB bool
 	if profile == ProfileJSON {
-		treeA, renderedA, okA := normalizeJSONProfile(strings.TrimPrefix(a, "\ufeff"))
-		treeB, renderedB, okB := normalizeJSONProfile(strings.TrimPrefix(b, "\ufeff"))
+		var treeA, treeB any
+		treeA, renderedA, okA = normalizeJSONProfile(strings.TrimPrefix(a, "\ufeff"))
+		treeB, renderedB, okB = normalizeJSONProfile(strings.TrimPrefix(b, "\ufeff"))
 		if okA && okB {
 			if renderedA == renderedB {
 				return Result{Equal: true}
@@ -181,8 +256,13 @@ func DiffAs(profile Profile, a, b string) Result {
 			return Result{Differences: diffs}
 		}
 	}
-	na := NormalizeBodyAs(profile, a)
-	nb := NormalizeBodyAs(profile, b)
+	na, nb := renderedA, renderedB
+	if !okA {
+		na = NormalizeBodyAs(profile, a)
+	}
+	if !okB {
+		nb = NormalizeBodyAs(profile, b)
+	}
 	if na == nb {
 		return Result{Equal: true}
 	}
@@ -217,10 +297,14 @@ func profileMaskForKey(key string) string {
 		return MaskRequestID
 	case isAdKey(compact):
 		return MaskAd
+	case isCursorKey(snake):
+		return MaskCursor
 	case isTrackingKey(snake, compact):
 		return MaskTracking
 	case isTimingKey(snake, compact):
 		return MaskElapsed
+	case isETagKey(snake, compact):
+		return MaskETag
 	}
 	return ""
 }
@@ -232,7 +316,15 @@ func isRequestIDKey(snake, compact string) bool {
 	switch compact {
 	case "requestid", "xrequestid", "traceid", "spanid",
 		"correlationid", "requestguid", "traceparent",
-		"tracestate", "b3", "xb3traceid", "xb3spanid":
+		"tracestate", "b3", "xb3traceid", "xb3spanid",
+		// Cloud/CDN per-request IDs echoed in JSON bodies
+		// (held-out probing 2026-12-24): AWS x-amzn-requestid
+		// and Cloudflare cf-ray. Exact names only — a bare
+		// *_id (visitor_id) stays object-identifier signal,
+		// and a cf-ray-shaped value under any other key
+		// (owner) is content: classification is by field
+		// name, never by value shape.
+		"xamznrequestid", "cfray":
 		return true
 	}
 	for _, suffix := range []string{
@@ -248,11 +340,19 @@ func isRequestIDKey(snake, compact string) bool {
 // isAdKey: ad-slot containers/fields. "sponsored" or "promoted"
 // alone are not masked (they are usually boolean flags — state,
 // not a rotating creative); the *_content forms carry the slot.
+// banner_ad/banner_ads are exact compound ad labels (held-out
+// probing 2026-12-24) and join on the same terms: the value
+// still goes through maskAdValue, so private-shaped copy,
+// unrecognised fields and bool/null/empty/number states stay
+// visible. Bare "banner" (a profile/announcement banner) and
+// prefixed/suffixed forms (my_banner_ad, banner_ad_owner,
+// banner_ad_notes) are content — exact names only.
 func isAdKey(compact string) bool {
 	switch compact {
 	case "ad", "ads", "advert", "adverts", "advertisement",
 		"advertisements", "adslot", "adunit", "adcreative",
-		"sponsoredcontent", "promotedcontent", "adcontent":
+		"sponsoredcontent", "promotedcontent", "adcontent",
+		"bannerad", "bannerads":
 		return true
 	}
 	return false
@@ -292,6 +392,99 @@ func isTimingKey(snake, compact string) bool {
 	return false
 }
 
+// isETagKey: exact validator names only — etag (any spelling:
+// ETag, e_tag, e-tag) or a *_etag suffix (resource_etag).
+// Look-alikes (myetag, etag_value) are content, and checksum/
+// hash/digest neighbours do not join: only the field that
+// names itself a representation validator masks, and only in
+// the profiles. ProfileAuto/base Diff keep etag as
+// identifier/integrity signal (isContentShapeSnake).
+func isETagKey(snake, compact string) bool {
+	return compact == "etag" || strings.HasSuffix(snake, "_etag")
+}
+
+// etagMaskFor returns the placeholder for a validator-shaped
+// ETag value, preserving weakness (W/<etag> vs <etag>: a
+// validator-type change is state, not rotation), or ok=false
+// when the value is not validator-shaped and stays content.
+//
+// An ETag is a content validator, not a per-request ID: a
+// differing ETag can be the only signal a representation
+// changed. The profile mask is justified because soft200's
+// proof-grade identicalPrivateBody already masks etag — an
+// identical private body with a rotating ETag is the same
+// body — and beside an identical body ETag rotation is
+// routine noise (weak mtime/size validators, random
+// validators, CDN tags). The shape guard keeps the dangerous
+// values visible: plain words ("alice", even quoted), emails,
+// canaries, pure numbers (a numeric ETag is a version
+// counter) and short versions ("v3") never mask. Residual
+// false-equal: a summary item whose only change is its ETag
+// version compares equal under a profile; ProfileAuto keeps
+// that signal. Profile equality is triage only, never proof.
+func etagMaskFor(value string) (string, bool) {
+	s := strings.TrimSpace(value)
+	if s == "" || strings.Contains(s, "b0la-canary-") {
+		return "", false
+	}
+	weak := false
+	if strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/") {
+		weak = true
+		s = s[2:]
+	}
+	quoted := len(s) >= 2 &&
+		(s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0]
+	inner := s
+	if quoted {
+		inner = s[1 : len(s)-1]
+	} else if len(s) < 8 {
+		// An unquoted short token is a version or a word,
+		// not an opaque validator.
+		return "", false
+	}
+	if inner == "" {
+		return "", false
+	}
+	digits, letters, hexLetters := 0, 0, 0
+	plusSlashEq, symbol := false, false
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F':
+			letters++
+			hexLetters++
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+			letters++
+		case c == '+' || c == '/' || c == '=':
+			plusSlashEq = true
+			symbol = true
+		case strings.IndexByte("-_.:~", c) >= 0:
+			symbol = true
+		default:
+			return "", false // '@', space, quotes, markup, …
+		}
+	}
+	opaque := digits > 0 && (letters > 0 || symbol) ||
+		plusSlashEq ||
+		hexLetters == len(inner) && len(inner) >= 16
+	if !opaque {
+		return "", false
+	}
+	if weak {
+		return "W/" + MaskETag, true
+	}
+	return MaskETag, true
+}
+
+// etagShaped reports whether a value is validator-shaped
+// (see etagMaskFor), for guards that only need the verdict.
+func etagShaped(value string) bool {
+	_, ok := etagMaskFor(value)
+	return ok
+}
+
 // containsCanaryValue reports whether any string in a parsed
 // subtree carries a canary marker. An ad/tracking container
 // carrying one is proof material and is recursed into, never
@@ -302,20 +495,23 @@ func containsCanaryValue(value any, depth int) bool {
 	}
 	switch v := value.(type) {
 	case string:
-		return canaryRe.MatchString(v)
+		return strings.Contains(v, "b0la-canary-") &&
+			canaryRe.MatchString(v)
 	case *jsonx.Object:
 		if v == nil {
 			return false
 		}
 		for _, key := range v.Keys {
-			if canaryRe.MatchString(key) ||
+			if strings.Contains(key, "b0la-canary-") &&
+				canaryRe.MatchString(key) ||
 				containsCanaryValue(v.Values[key], depth+1) {
 				return true
 			}
 		}
 	case map[string]any:
 		for key, child := range v {
-			if canaryRe.MatchString(key) ||
+			if strings.Contains(key, "b0la-canary-") &&
+				canaryRe.MatchString(key) ||
 				containsCanaryValue(child, depth+1) {
 				return true
 			}
@@ -384,6 +580,12 @@ func profileMaskValue(value any, depth int, parentKey string) any {
 			out[i] = profileMaskValue(item, depth+1, parentKey)
 		}
 		return out
+	case string:
+		// HTML embedded in a JSON string (body_html)
+		// masks its markup rotation under the narrow
+		// gate in profile_htmljson_20261224.go; every
+		// other string is content, unchanged.
+		return maskHTMLInJSONString(parentKey, v)
 	default:
 		return value
 	}
@@ -392,7 +594,79 @@ func profileMaskValue(value any, depth int, parentKey string) any {
 func profileMaskField(key string, child any, depth int, parentKey string) any {
 	placeholder := jsonProfileMaskForKey(key, parentKey)
 	if placeholder == "" {
+		// Bare sponsored as a JSON object container
+		// ({"sponsored":{"headline":…}}, held-out probing
+		// 2026-12-24): the object shape resolves the
+		// ambiguity that keeps sponsored out of isAdKey —
+		// a bool is a flag (state) and a string is a
+		// sponsor identity, both signal, while an object
+		// carrying headline/creative fields is the same
+		// slot sponsored_content already names. It goes
+		// through maskAdValue unchanged, so only ad-shaped
+		// fields collapse and private-shaped copy or
+		// unrecognised fields stay visible. Object only:
+		// a sponsored array, and promoted objects, are not
+		// generalised from this shape.
+		if compactKey(snakeKey(key)) == "sponsored" {
+			switch child.(type) {
+			case *jsonx.Object, map[string]any:
+				masked, _ := maskAdValue(child, depth+1)
+				return masked
+			}
+		}
 		return profileMaskValue(child, depth+1, key)
+	}
+	if placeholder == MaskAd {
+		// Ad containers collapse only where ad-shaped
+		// (2026-12-24 false-equal fix): private-shaped
+		// copy and unrecognised fields stay visible.
+		masked, _ := maskAdValue(child, depth+1)
+		return masked
+	}
+	if placeholder == MaskCursor {
+		// A cursor masks only with a cursor-shaped value;
+		// an email, canary, plain word or private container
+		// under a cursor name stays signal.
+		switch c := child.(type) {
+		case string:
+			if isCursorShapedValue(c) {
+				return MaskCursor
+			}
+			return child
+		case nil, bool:
+			return child
+		case *jsonx.Object, map[string]any, []any:
+			return profileMaskValue(child, depth+1, key)
+		default: // numeric offset cursor
+			return MaskCursor
+		}
+	}
+	if placeholder == MaskETag {
+		// An ETag masks only with a validator-shaped
+		// string value (etagMaskFor); null/bool state, a
+		// numeric version counter and containers are
+		// kept/recursed, never collapsed.
+		if c, ok := child.(string); ok {
+			if mask, shaped := etagMaskFor(c); shaped {
+				return mask
+			}
+			return child
+		}
+		return profileMaskValue(child, depth+1, key)
+	}
+	if placeholder == MaskRequestID || placeholder == MaskTracking ||
+		placeholder == MaskElapsed {
+		switch child.(type) {
+		case *jsonx.Object, map[string]any, []any:
+			// Rotation containers collapse only where
+			// rotation-shaped (2026-12-24 false-equal fix,
+			// Lane Q): private-shaped values and
+			// unrecognised fields stay visible, mirroring
+			// the ad guard. Scalars under these labels
+			// keep the label-trust masking below.
+			masked, _ := maskRotationValue(placeholder, child, depth+1)
+			return masked
+		}
 	}
 	switch c := child.(type) {
 	case nil, bool:
@@ -441,20 +715,182 @@ var (
 		`(?i)(["']?(?:x-)?(?:request|trace|span|correlation)[_-]?id["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+)`)
 	traceparentRe = regexp.MustCompile(
 		`(?i)(["']?traceparent["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+)`)
+	// etag: W/"…", "etag"="…", resource_etag: … in prose and
+	// headers-as-text. The value is shape-checked in
+	// maskDynamicText (etagMaskFor), so a plain word, email
+	// or canary after an etag label stays content.
+	etagAssignRe = regexp.MustCompile(
+		`(?i)(\b["']?(?:[a-z]+[_-])?e[_-]?tag["']?\s*[:=]\s*)((?:W/)?(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+))`)
 	// Cache-buster query parameters anywhere in a URL-ish run.
 	cacheBustRe = regexp.MustCompile(
 		`(?i)([?&](?:cb|cachebuster|cache_buster|cache-buster|rnd|random|timestamp|ts|_)=)[^&\s"'<>#]*`)
+	// utm_* tracking parameters in a URL query (HTML hrefs
+	// and text URLs; held-out probing 2026-12-24). The
+	// query-position anchor (? or &, including the &amp; /
+	// &#38; spellings HTML hrefs use) is the safety
+	// property: a utm_* assignment in prose, or a value that
+	// merely contains "utm_source=", is content. The value
+	// must be non-empty, so utm_source= stays distinct from
+	// a present value, as with the JSON profile.
+	utmParamRe = regexp.MustCompile(
+		`(?i)((?:[?&]|&amp;|&#0*38;|&#[xX]0*26;)utm_[a-z0-9_]+=)[^&\s"'<>#]+`)
+	// Keyword-bound display timestamps (held-out probing
+	// 2026-12-24): "Generated at 24 Dec 2026, 10:15 PKT",
+	// "Server time: 10:15:22", "Current time: 12/24/2026
+	// 10:15 AM". The keyword is the safety property, as
+	// with durationRe: generated/rendered/server time/
+	// current time name the rendering clock, while the
+	// same spellings unkeyed — or under appointment,
+	// meeting, expires, updated or posted labels — are
+	// schedule/record content and stay. Three value shapes
+	// only (day month-name year, slash date, bare clock),
+	// each with a clock time; a date alone does not mask.
+	// The timezone is a fixed uppercase abbreviation list,
+	// never any following word, so a name after the clock
+	// ("…10:15:22 PKT Alice") is not swallowed. The final
+	// group is the boundary character (re-emitted): a
+	// value glued to a letter, digit or further colon
+	// segment ("10:15:22:33") is a look-alike and stays.
+	// Calendar/clock ranges are validated in
+	// validDisplayTime, so "32 Dec" and "25:15" stay.
+	displayTimeRe = regexp.MustCompile(
+		`(?i)\b(generated|rendered|server[ _]time|current[ _]time)` +
+			`(\s+(?:at|on|is)\s+|\s*[:=]\s*|\s+)` +
+			`(\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{4},?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?(?:\s+(?-i:PKT|UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HST|AST|ADT|BST|IST|CET|CEST|EET|EEST|MSK|JST|KST|AEST|AEDT|ACST|AWST|NZST|NZDT))?` +
+			`|\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?(?:\s+(?-i:PKT|UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HST|AST|ADT|BST|IST|CET|CEST|EET|EEST|MSK|JST|KST|AEST|AEDT|ACST|AWST|NZST|NZDT))?` +
+			`|\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?(?:\s+(?-i:PKT|UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HST|AST|ADT|BST|IST|CET|CEST|EET|EEST|MSK|JST|KST|AEST|AEDT|ACST|AWST|NZST|NZDT))?)` +
+			`([^0-9A-Za-z:]|$)`)
 )
+
+// maskDisplayTimes masks keyword-bound display timestamps
+// in one canary-free segment. The keyword and separator
+// spelling are kept; only the value becomes MaskTime.
+func maskDisplayTimes(s string) string {
+	if !containsFold(s, "generated", true) &&
+		!containsFold(s, "rendered", true) &&
+		!containsFold(s, "server", true) &&
+		!containsFold(s, "current", true) {
+		return s
+	}
+	return displayTimeRe.ReplaceAllStringFunc(s, func(match string) string {
+		groups := displayTimeRe.FindStringSubmatch(match)
+		if groups == nil || !validDisplayTime(groups[3]) {
+			return match
+		}
+		return groups[1] + groups[2] + MaskTime + groups[4]
+	})
+}
+
+// validDisplayTime range-checks one displayTimeRe value so
+// a look-alike ("32 Dec 2026, 10:15", "30 Feb …", "25:15",
+// "13/40/2026 …") stays content, mirroring validISOTime.
+// A slash date is accepted under either field order
+// (12/24 and 24/12 are both real display spellings); the
+// mask does not need to know which. With am/pm the hour
+// must be 1–12, without it 0–23.
+func validDisplayTime(value string) bool {
+	var nums []int
+	for i := 0; i < len(value); {
+		if value[i] < '0' || value[i] > '9' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(value) && value[j] >= '0' && value[j] <= '9' {
+			j++
+		}
+		n, err := strconv.Atoi(value[i:j])
+		if err != nil {
+			return false
+		}
+		nums = append(nums, n)
+		i = j
+	}
+	lower := strings.ToLower(value)
+	ampm := strings.Contains(lower, "am") || strings.Contains(lower, "pm")
+	validClock := func(hour, minute int, rest []int) bool {
+		if ampm {
+			if hour < 1 || hour > 12 {
+				return false
+			}
+		} else if hour > 23 {
+			return false
+		}
+		if minute > 59 {
+			return false
+		}
+		return len(rest) == 0 || len(rest) == 1 && rest[0] <= 59
+	}
+	validDate := func(year, month, day int) bool {
+		if month < 1 || month > 12 || day < 1 {
+			return false
+		}
+		daysInMonth := [...]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+		maxDay := daysInMonth[month-1]
+		if month == 2 && year%4 == 0 && (year%100 != 0 || year%400 == 0) {
+			maxDay = 29
+		}
+		return day <= maxDay
+	}
+	if month := displayMonth(lower); month > 0 {
+		// day, year, hour, minute[, second]
+		return len(nums) >= 4 && validDate(nums[1], month, nums[0]) &&
+			validClock(nums[2], nums[3], nums[4:])
+	}
+	if strings.Contains(value, "/") {
+		// a/b/year, hour, minute[, second]
+		return len(nums) >= 5 &&
+			(validDate(nums[2], nums[0], nums[1]) ||
+				validDate(nums[2], nums[1], nums[0])) &&
+			validClock(nums[3], nums[4], nums[5:])
+	}
+	// hour, minute[, second]
+	return len(nums) >= 2 && validClock(nums[0], nums[1], nums[2:])
+}
+
+// displayMonth returns the month number named in a display
+// date value, or 0 when it names none.
+func displayMonth(lower string) int {
+	for i, name := range []string{
+		"jan", "feb", "mar", "apr", "may", "jun",
+		"jul", "aug", "sep", "oct", "nov", "dec",
+	} {
+		if strings.Contains(lower, name) {
+			return i + 1
+		}
+	}
+	return 0
+}
 
 // maskDynamicText applies the profile text masks shared by the
 // text and HTML profiles. Canary markers are preserved.
 func maskDynamicText(s string) string {
 	return mapCanarySegments(s, func(segment string) string {
-		out := requestIDAssignRe.ReplaceAllString(segment, "${1}"+MaskRequestID)
+		out := maskDisplayTimes(segment)
+		out = maskCursorAssignments(out)
+		out = requestIDAssignRe.ReplaceAllString(out, "${1}"+MaskRequestID)
 		out = traceparentRe.ReplaceAllString(out, "${1}"+MaskRequestID)
+		out = etagAssignRe.ReplaceAllStringFunc(out, func(match string) string {
+			groups := etagAssignRe.FindStringSubmatch(match)
+			if groups == nil {
+				return match
+			}
+			mask, ok := etagMaskFor(groups[2])
+			if !ok {
+				return match
+			}
+			return groups[1] + mask
+		})
 		out = relativeTimeRe.ReplaceAllString(out, MaskElapsed)
 		out = durationRe.ReplaceAllString(out, "${1}${2}"+MaskElapsed)
 		out = cacheBustRe.ReplaceAllString(out, "${1}"+MaskVolatile)
+		out = utmParamRe.ReplaceAllStringFunc(out, func(match string) string {
+			// Keep the separator spelling, lowercase the
+			// parameter name (UTM_SOURCE vs utm_source is
+			// the same rotating parameter), mask the value.
+			eq := strings.IndexByte(match, '=')
+			return strings.ToLower(match[:eq+1]) + MaskTracking
+		})
 		return out
 	})
 }
@@ -480,6 +916,22 @@ var (
 	// data-ad-* attribute values (client/slot/format ids).
 	dataAdAttrRe = regexp.MustCompile(
 		`(?i)(\bdata-ad-[a-z0-9-]+\s*=\s*["'])[^"']*(["'])`)
+	// A/B-test / feature-flag assignment attributes
+	// (held-out probing 2026-12-24). Exact names only:
+	// data-ab-test-owner, data-feature-flag-owner and any
+	// other data-* attribute are content. The value must
+	// be non-empty, so an empty assignment stays distinct
+	// from a present one.
+	abAttrRe = regexp.MustCompile(
+		`(?i)(\bdata-(?:ab-test-variant|feature-flag-bucket)\s*=\s*)(?:"[^"]+"|'[^']+'|[^\s>"']+)`)
+	// <meta name="etag" content="W/&quot;…&quot;">, either
+	// attribute order. The content value is entity-unescaped
+	// and shape-checked (etagMaskFor) before masking; a meta
+	// description or any other name is content.
+	metaETagNameFirstRe = regexp.MustCompile(
+		`(?i)(<meta\b[^>]*?\bname\s*=\s*["']etag["'][^>]*?\bcontent\s*=\s*["'])([^"']*)(["'])`)
+	metaETagContentFirstRe = regexp.MustCompile(
+		`(?i)(<meta\b[^>]*?\bcontent\s*=\s*["'])([^"']*)(["'][^>]*?\bname\s*=\s*["']etag["'])`)
 	// Asset URL with a version query: /app.js?v=123. The version
 	// parameter is masked only on asset paths; ?v= on a page or
 	// API URL can name content and stays.
@@ -496,20 +948,82 @@ func replaceAdElements(s string) string {
 		if groups == nil || !strings.EqualFold(groups[1], groups[3]) {
 			return match
 		}
+		// An ad-slot label does not collapse private-shaped
+		// content (2026-12-24 false-equal fix): a balance,
+		// email or canary inside the slot stays visible.
+		openEnd := strings.Index(match, ">") + 1
+		closeStart := strings.LastIndex(match, "</")
+		if openEnd <= 0 || closeStart < openEnd ||
+			adElementPrivate(match[openEnd:closeStart]) {
+			return match
+		}
 		return "<" + groups[1] + groups[2] + ">" + MaskAd +
 			"</" + groups[1] + ">"
 	})
 }
 
 func normalizeHTMLProfile(body string) string {
+	return normalizeHTMLProfileMode(body, true)
+}
+
+// normalizeHTMLFragmentProfile is the HTML profile for a
+// fragment embedded in a JSON string (Lane T): the same
+// markup masks, but without normalizeText's UUID/ISO/
+// long-hex shape masking — an object ID or timestamp inside
+// body_html is signal in a JSON body, as in the XML profile.
+// Embedded secrets still mask, here and again in the base
+// JSON pass that follows.
+func normalizeHTMLFragmentProfile(body string) string {
+	return normalizeHTMLProfileMode(body, false)
+}
+
+func normalizeHTMLProfileMode(body string, shapeMasks bool) string {
 	out := mapCanarySegments(body, func(segment string) string {
 		s := replaceAdElements(segment)
-		s = adURLRe.ReplaceAllString(s, "${1}"+MaskAd+"${2}")
-		s = dataAdAttrRe.ReplaceAllString(s, "${1}"+MaskAd+"${2}")
+		s = adURLRe.ReplaceAllStringFunc(s, func(match string) string {
+			if adMetaPrivate(match) {
+				return match
+			}
+			return adURLRe.ReplaceAllString(match, "${1}"+MaskAd+"${2}")
+		})
+		s = dataAdAttrRe.ReplaceAllStringFunc(s, func(match string) string {
+			groups := dataAdAttrRe.FindStringSubmatch(match)
+			if groups == nil || adMetaPrivate(match) {
+				return match
+			}
+			return groups[1] + MaskAd + groups[2]
+		})
+		s = abAttrRe.ReplaceAllString(s, "${1}\""+MaskExperiment+"\"")
+		s = metaETagNameFirstRe.ReplaceAllStringFunc(s, func(match string) string {
+			groups := metaETagNameFirstRe.FindStringSubmatch(match)
+			if groups == nil {
+				return match
+			}
+			mask, ok := etagMaskFor(htmlUnescape(groups[2]))
+			if !ok {
+				return match
+			}
+			return groups[1] + mask + groups[3]
+		})
+		s = metaETagContentFirstRe.ReplaceAllStringFunc(s, func(match string) string {
+			groups := metaETagContentFirstRe.FindStringSubmatch(match)
+			if groups == nil {
+				return match
+			}
+			mask, ok := etagMaskFor(htmlUnescape(groups[2]))
+			if !ok {
+				return match
+			}
+			return groups[1] + mask + groups[3]
+		})
 		s = assetVersionRe.ReplaceAllString(s, "${1}"+MaskVolatile)
 		return s
 	})
-	out = maskDynamicText(normalizeText(out))
+	if shapeMasks {
+		out = maskDynamicText(normalizeText(out))
+	} else {
+		out = maskDynamicText(maskEmbeddedSecrets(out))
+	}
 	out = sortHTMLAttrs(out)
 	// Entity spellings and text-node whitespace (residual
 	// 2026-12-23); this also drops whitespace-only nodes
@@ -710,10 +1224,10 @@ var (
 	// Closing name captured and checked in code (no RE2
 	// backreferences), as with adElementRe.
 	xmlLeafRe = regexp.MustCompile(
-		`(?is)<((?:[a-z0-9_.-]+:)?(?:request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|response[_-]?time|duration[_-]?ms|elapsed[_-]?ms|ad|advertisement|sponsored[_-]?content|utm_[a-z]+|gclid|fbclid))(\s[^>]*)?>[^<]*</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
+		`(?is)<((?:[a-z0-9_.-]+:)?(?:request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|response[_-]?time|duration[_-]?ms|elapsed[_-]?ms|ad|advertisement|sponsored[_-]?content|utm_[a-z]+|gclid|fbclid|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?))(\s[^>]*)?>([^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
 	// Attributes named for a rotating class.
 	xmlAttrRe = regexp.MustCompile(
-		`(?i)(\b(?:request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|data-ad-[a-z0-9-]+)\s*=\s*["'])[^"']*(["'])`)
+		`(?i)(\b(request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|data-ad-[a-z0-9-]+|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?)\s*=\s*["'])([^"']*)(["'])`)
 )
 
 func normalizeXMLProfile(body string) string {
@@ -721,14 +1235,66 @@ func normalizeXMLProfile(body string) string {
 	out = mapCanarySegments(out, func(segment string) string {
 		s := xmlLeafRe.ReplaceAllStringFunc(segment, func(match string) string {
 			groups := xmlLeafRe.FindStringSubmatch(match)
-			if groups == nil || !strings.EqualFold(groups[1], groups[3]) {
+			if groups == nil || !strings.EqualFold(groups[1], groups[4]) {
 				return match
 			}
 			placeholder := xmlLeafPlaceholder(groups[1])
+			if containsFold(groups[1], "cursor", true) &&
+				placeholder != MaskCursor {
+				// Cursor-ish name the classifier refused
+				// (cursor_notes, private_cursor): content,
+				// never volatile-masked by fallthrough.
+				return match
+			}
+			// Ad leaves and cursor leaves carry the same
+			// content guards as every other format: private
+			// text in an <ad> leaf and a non-cursor value in
+			// a <next_cursor> leaf stay visible.
+			if placeholder == MaskAd && adTextPrivate(htmlUnescape(groups[3])) {
+				return match
+			}
+			if placeholder == MaskCursor &&
+				!isCursorShapedValue(htmlUnescape(groups[3])) {
+				return match
+			}
+			if placeholder == MaskETag {
+				mask, ok := etagMaskFor(htmlUnescape(groups[3]))
+				if !ok {
+					return match
+				}
+				placeholder = mask
+			}
 			return "<" + groups[1] + groups[2] + ">" + placeholder +
 				"</" + groups[1] + ">"
 		})
-		s = xmlAttrRe.ReplaceAllString(s, "${1}"+MaskVolatile+"${2}")
+		s = xmlAttrRe.ReplaceAllStringFunc(s, func(match string) string {
+			groups := xmlAttrRe.FindStringSubmatch(match)
+			if groups == nil {
+				return match
+			}
+			if containsFold(groups[2], "cursor", true) &&
+				!isCursorKey(snakeKey(groups[2])) {
+				return match
+			}
+			if isCursorKey(snakeKey(groups[2])) {
+				if !isCursorShapedValue(groups[3]) {
+					return match
+				}
+				return groups[1] + MaskCursor + groups[4]
+			}
+			if snake := snakeKey(groups[2]); isETagKey(snake, compactKey(snake)) {
+				mask, ok := etagMaskFor(htmlUnescape(groups[3]))
+				if !ok {
+					return match
+				}
+				return groups[1] + mask + groups[4]
+			}
+			if strings.HasPrefix(strings.ToLower(groups[2]), "data-ad-") &&
+				adMetaPrivate(groups[3]) {
+				return match
+			}
+			return groups[1] + MaskVolatile + groups[4]
+		})
 		// Embedded secrets and ISO timestamps in element text;
 		// UUID/hex shapes are object-ID signal in XML and stay.
 		s = maskEmbeddedSegment(s)
@@ -792,8 +1358,22 @@ func normalizeFormProfile(body string) string {
 		key := formUnescape(rawKey)
 		value := formUnescape(rawValue)
 		if hasEq && strings.TrimSpace(value) != "" {
-			if placeholder := formMaskForKey(key, value); placeholder != "" {
-				value = maskedScalar(value, placeholder)
+			if placeholder := formMaskForKey(key, value); placeholder != "" &&
+				!(placeholder == MaskAd && adTextPrivate(value)) &&
+				!(placeholder == MaskCursor && !isCursorShapedValue(value)) &&
+				!(placeholder == MaskETag && !etagShaped(value)) {
+				// Ad, cursor and etag fields carry their
+				// content guards here too: private text
+				// under an ad field, an email under a
+				// cursor field and a non-validator value
+				// under an etag field stay visible
+				// (embedded-secret masking below still
+				// applies to them).
+				if placeholder == MaskETag {
+					value, _ = etagMaskFor(value)
+				} else {
+					value = maskedScalar(value, placeholder)
+				}
 			} else if isIDSnake(snakeKey(key)) {
 				// Wave 13A: embedded credentials mask
 				// as in a JSON string leaf; a bare JWT

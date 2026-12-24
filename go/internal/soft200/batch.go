@@ -1,6 +1,9 @@
 package soft200
 
-import "strconv"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+)
 
 // Batch first-element judge (2026-12-22 research): some
 // batch endpoints authorise only the first ID in the array
@@ -134,7 +137,15 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 			if prev, seen := foreignByID[el.ID]; seen && prev != el.Foreign {
 				r.Pattern = PatternInconclusive
 				r.Rule = RuleBatchMislabelled
-				r.Reason = "element ID " + strconv.Quote(el.ID) + " is labelled both own and foreign across probes"
+				// Lane E 2026-12-23: never quote the ID — an
+				// element ID can be a signed token, and the
+				// reason lands in reports/logs. A short
+				// deterministic hash label identifies it
+				// across runs without publishing it.
+				sum := sha256.Sum256([]byte(el.ID))
+				r.Reason = "an element ID (label element-" +
+					hex.EncodeToString(sum[:6]) +
+					", value withheld) is labelled both own and foreign across probes"
 				r.ForeignLeaked = anyForeignReturned(probes)
 				return r
 			}
