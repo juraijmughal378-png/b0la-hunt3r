@@ -1469,11 +1469,11 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintln(stdout, "B0LA-HUNT3R analysis")
+	fmt.Fprintln(stdout, "\033[36m\033[1mB0LA-HUNT3R analysis\033[0m")
 	fmt.Fprintf(stdout, "  exports: %d file(s), %d exchanges\n", len(argv), len(exchanges))
 	fmt.Fprintf(stdout, "  identities seen: %s\n", strings.Join(labels, ", "))
 	fmt.Fprintln(stdout)
-	fmt.Fprintln(stdout, "Ownership map")
+	fmt.Fprintln(stdout, "\033[36m\033[1mOwnership map\033[0m")
 	objects := own.AllObjects()
 	fmt.Fprintf(stdout, "  objects: %d\n", len(objects))
 	for _, label := range labels {
@@ -1497,7 +1497,7 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  shared objects: %d\n", len(own.SharedObjects()))
 	fmt.Fprintf(stdout, "  ambiguous bare IDs: %d\n", len(own.AmbiguousIDs()))
 	fmt.Fprintln(stdout)
-	fmt.Fprintln(stdout, "Access matrix")
+	fmt.Fprintln(stdout, "\033[36m\033[1mAccess matrix\033[0m")
 	expectations := matrix.Expectations()
 	allowed := 0
 	for _, exp := range expectations {
@@ -1507,16 +1507,21 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "  expectations: %d (allowed %d, denied %d)\n", len(expectations), allowed, len(expectations)-allowed)
 	fmt.Fprintln(stdout)
-	fmt.Fprintln(stdout, "Verdicts")
+	fmt.Fprintln(stdout, "\033[36m\033[1mVerdicts\033[0m")
 	for _, name := range []string{"as_expected", "inconclusive", "policy_violation"} {
-		fmt.Fprintf(stdout, "  %s: %d\n", name, counts[name])
+		col := "\033[32m\033[1m"
+		if name == "policy_violation" { col = "\033[31m\033[1m" }
+		if name == "inconclusive" { col = "\033[33m\033[1m" }
+		fmt.Fprintf(stdout, "  %s%s: %d\033[0m\n", col, name, counts[name])
 	}
 	if len(flagged) > 0 {
 		fmt.Fprintln(stdout)
-		fmt.Fprintln(stdout, "Flagged verdicts (policy_violation and inconclusive, in full)")
+		fmt.Fprintln(stdout, "\033[36m\033[1mFlagged verdicts (policy_violation and inconclusive, in full)\033[0m")
 		for _, item := range flagged {
 			verdict := item.verdict
-			fmt.Fprintf(stdout, "  [%s] %s -> object %s (expected %s)\n", verdict.Verdict, verdict.IdentityLabel, verdict.ObjectID, verdict.Expected)
+			col := "\033[33m\033[1m"
+			if verdict.Verdict == "policy_violation" { col = "\033[31m\033[1m" }
+			fmt.Fprintf(stdout, "  %s[%s]\033[0m \033[1m%s -> object %s (expected %s)\033[0m\n", col, verdict.Verdict, verdict.IdentityLabel, verdict.ObjectID, verdict.Expected)
 			fmt.Fprintf(stdout, "      %s %s -> HTTP %d\n", item.exchange.Method, models.RedactURL(item.exchange.URL), item.exchange.Status)
 			fmt.Fprintf(stdout, "      %s\n", verdict.Detail)
 		}
