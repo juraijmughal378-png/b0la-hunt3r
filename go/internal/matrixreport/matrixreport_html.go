@@ -45,6 +45,7 @@ func HTML(rows []Row, owner, accessedAs string) string {
 		"when it is reportable — confirmed under the second-run reproduction " +
 		"rule. Candidates and inconclusive checks are listed for triage and " +
 		"are not confirmed issues.</p>\n")
+	fmt.Fprintf(&b, "<p>%s</p>\n", html.EscapeString(authenticityNote))
 	b.WriteString("</header>\n")
 
 	b.WriteString("<main id=\"main\">\n")
@@ -65,6 +66,7 @@ func HTML(rows []Row, owner, accessedAs string) string {
 	fmt.Fprintf(&b, "<li>Candidates (not reportable): %d</li>\n", c.candidates)
 	fmt.Fprintf(&b, "<li>Inconclusive: %d</li>\n", c.inconclusive)
 	fmt.Fprintf(&b, "<li>Not confirmed: %d</li>\n", c.notConfirmed)
+	fmt.Fprintf(&b, "<li>Other (indeterminate/unclassified): %d</li>\n", c.other)
 	fmt.Fprintf(&b, "<li>Total checks: %d</li>\n", len(rows))
 	b.WriteString("</ul>\n")
 	b.WriteString("</section>\n")
@@ -83,6 +85,7 @@ func HTML(rows []Row, owner, accessedAs string) string {
 			"<th scope=\"col\">Method</th>" +
 			"<th scope=\"col\">Verdict</th>" +
 			"<th scope=\"col\">Class</th>" +
+			"<th scope=\"col\">Rule</th>" +
 			"<th scope=\"col\">Reportable</th>" +
 			"<th scope=\"col\">Candidate</th>" +
 			"<th scope=\"col\">Cleanup verified</th>" +
@@ -91,15 +94,17 @@ func HTML(rows []Row, owner, accessedAs string) string {
 			"</tr>\n</thead>\n")
 		b.WriteString("<tbody>\n")
 		for _, row := range rows {
-			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
+			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
 				"<td>%t</td><td>%t</td><td>%t</td><td class=\"num\">%d</td><td>%s</td></tr>\n",
-				html.EscapeString(row.Name),
-				html.EscapeString(row.Method),
-				html.EscapeString(row.Verdict),
-				html.EscapeString(classOrDash(row.Class)),
-				row.Reportable, row.Candidate, row.CleanupVerified,
+				html.EscapeString(scrubText(row.Name)),
+				html.EscapeString(scrubText(row.Method)),
+				html.EscapeString(scrubText(row.Verdict)),
+				html.EscapeString(scrubText(classLabel(row))),
+				html.EscapeString(scrubText(ruleOrDash(row.Rule))),
+				effectiveReportable(row), effectiveCandidate(row),
+				row.CleanupVerified,
 				row.DurationMillis,
-				html.EscapeString(row.Detail))
+				html.EscapeString(scrubText(row.Detail)))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n")
 	}
@@ -109,20 +114,29 @@ func HTML(rows []Row, owner, accessedAs string) string {
 	b.WriteString("<h2 id=\"findings-heading\">Findings</h2>\n")
 	findings := 0
 	for _, row := range rows {
-		if !row.Reportable {
+		if !effectiveReportable(row) {
 			continue
 		}
 		findings++
 		b.WriteString("<article>\n")
 		fmt.Fprintf(&b, "<h3>%s — %s</h3>\n",
-			html.EscapeString(row.Name), html.EscapeString(row.Method))
+			html.EscapeString(scrubText(row.Name)), html.EscapeString(scrubText(row.Method)))
 		b.WriteString("<ul>\n")
-		fmt.Fprintf(&b, "<li>Verdict: %s</li>\n", html.EscapeString(row.Verdict))
+		fmt.Fprintf(&b, "<li>Verdict: %s</li>\n", html.EscapeString(scrubText(row.Verdict)))
 		fmt.Fprintf(&b, "<li>Class: %s</li>\n",
-			html.EscapeString(classOrDash(row.Class)))
+			html.EscapeString(scrubText(classLabel(row))))
+		if strings.TrimSpace(row.Rule) != "" {
+			fmt.Fprintf(&b, "<li>Rule: %s</li>\n",
+				html.EscapeString(scrubText(row.Rule)))
+		}
 		if strings.TrimSpace(row.Detail) != "" {
 			fmt.Fprintf(&b, "<li>Evidence: %s</li>\n",
-				html.EscapeString(row.Detail))
+				html.EscapeString(scrubText(row.Detail)))
+		}
+		if !row.CleanupVerified {
+			b.WriteString("<li>⚠ Cleanup unverified for this finding: the " +
+				"test object may not have been restored to its original " +
+				"state (see Cleanup below).</li>\n")
 		}
 		b.WriteString("</ul>\n")
 		b.WriteString("<h4>Fix</h4>\n")
@@ -165,9 +179,9 @@ func HTML(rows []Row, owner, accessedAs string) string {
 			"the test object may not have been restored to its original state. "+
 			"Verify or restore it manually before retesting or handing the "+
 			"target back.",
-			html.EscapeString(row.Name), html.EscapeString(row.Method))
+			html.EscapeString(scrubText(row.Name)), html.EscapeString(scrubText(row.Method)))
 		if strings.TrimSpace(row.Detail) != "" {
-			fmt.Fprintf(&b, " Detail: %s", html.EscapeString(row.Detail))
+			fmt.Fprintf(&b, " Detail: %s", html.EscapeString(scrubText(row.Detail)))
 		}
 		b.WriteString("</li>\n")
 	}
@@ -201,7 +215,7 @@ func escIdentity(identity string) string {
 	if strings.TrimSpace(identity) == "" {
 		return "(not specified)"
 	}
-	return html.EscapeString(identity)
+	return html.EscapeString(scrubText(identity))
 }
 
 // htmlCSS is the report's only styling: inline, with a

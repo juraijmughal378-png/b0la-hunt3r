@@ -170,17 +170,113 @@ type ClassScore struct {
 	Metrics
 }
 
+// UncertainSensitivity is one protocol-§4 treatment
+// of the uncertain bucket, reported beside — never
+// instead of — the primary score, so the headline
+// treatment cannot be chosen after seeing numbers:
+//
+//   - "triage_flag" (primary): uncertain is a flag
+//     requiring human triage. TP/FP/TN/FN are the
+//     primary counts; TriageFlags = TP+FP+Uncertain
+//     is the operator's review queue.
+//   - "excluded": uncertain cases leave every
+//     denominator (Recall is then over decided
+//     vulnerable cases only, i.e. DecidedRecall).
+//   - "as_negative": UncertainVulnerable folds to
+//     FN and UncertainSafe to TN.
+//
+// Missing cases stay missing in all three rows:
+// sensitivity varies the uncertain treatment only.
+type UncertainSensitivity struct {
+	Treatment   string   `json:"treatment"`
+	TP          int      `json:"tp"`
+	FP          int      `json:"fp"`
+	TN          int      `json:"tn"`
+	FN          int      `json:"fn"`
+	Uncertain   int      `json:"uncertain"`
+	TriageFlags int      `json:"triage_flags"`
+	Precision   *float64 `json:"precision"`
+	Recall      *float64 `json:"recall"`
+	F1          *float64 `json:"f1"`
+	// FlagsPerTP = TriageFlags/TP; nil when TP=0
+	// (undefined, not infinite triage burden).
+	FlagsPerTP *float64 `json:"flags_per_tp"`
+}
+
+// uncertainSensitivity derives the three §4 rows
+// from one confusion. Precision is identical in all
+// rows by construction (uncertain is never a
+// positive claim); what moves is recall's
+// denominator, TN/FN, and the triage queue.
+func uncertainSensitivity(c Confusion) []UncertainSensitivity {
+	row := func(name string, tp, fp, tn, fn, uncertain, recallDen int) UncertainSensitivity {
+		precision := scoreRatio(tp, tp+fp)
+		recall := scoreRatio(tp, recallDen)
+		r := UncertainSensitivity{
+			Treatment: name, TP: tp, FP: fp, TN: tn, FN: fn,
+			Uncertain: uncertain, TriageFlags: tp + fp + uncertain,
+			Precision: precision, Recall: recall,
+		}
+		// Same F1 rule as metricsFor: undefined with
+		// no positive claims, exactly 0 when every
+		// claim is wrong.
+		if precision != nil && (recall != nil || *precision == 0) {
+			f1 := 0.0
+			if recall != nil && *precision+*recall > 0 {
+				f1 = 2 * *precision * *recall / (*precision + *recall)
+			}
+			r.F1 = &f1
+		}
+		if tp > 0 {
+			v := float64(r.TriageFlags) / float64(tp)
+			r.FlagsPerTP = &v
+		}
+		return r
+	}
+	return []UncertainSensitivity{
+		row("triage_flag", c.TP, c.FP, c.TN, c.FN, c.Uncertain, c.Vulnerable),
+		row("excluded", c.TP, c.FP, c.TN, c.FN, 0, c.TP+c.FN),
+		row("as_negative", c.TP, c.FP, c.TN+c.UncertainSafe,
+			c.FN+c.UncertainVulnerable, 0, c.Vulnerable),
+	}
+}
+
 // BenchmarkScore is the full comparison. MissingIDs
 // and ExtraIDs are sorted; Extra verdicts are
 // excluded from Confusion. ByClass is sorted by
 // class and is empty when no label carries a class.
+// UncertainSensitivity always carries the three
+// protocol-§4 rows (overall only, not per class).
 type BenchmarkScore struct {
 	Confusion
 	Metrics
-	Extra      int          `json:"extra"`
-	MissingIDs []string     `json:"missing_ids,omitempty"`
-	ExtraIDs   []string     `json:"extra_ids,omitempty"`
-	ByClass    []ClassScore `json:"by_class,omitempty"`
+	Extra                int                    `json:"extra"`
+	MissingIDs           []string               `json:"missing_ids,omitempty"`
+	ExtraIDs             []string               `json:"extra_ids,omitempty"`
+	ByClass              []ClassScore           `json:"by_class,omitempty"`
+	UncertainSensitivity []UncertainSensitivity `json:"uncertain_sensitivity,omitempty"`
+}
+
+// MarshalJSON forces the honesty labels on every
+// serialised score, hand-built ones included: this
+// package scores operator-supplied verdict labels
+// against operator-authored ground truth and never
+// runs Autorize, so no JSON consumer can read a
+// score as a real Autorize result or as authenticated.
+func (s BenchmarkScore) MarshalJSON() ([]byte, error) {
+	type Alias BenchmarkScore
+	return json.Marshal(struct {
+		Alias
+		LabelsOnly            bool   `json:"labels_only"`
+		AutorizeRunByThisTool bool   `json:"autorize_run_by_this_tool"`
+		GroundTruthProvenance string `json:"ground_truth_provenance"`
+	}{
+		Alias:                 Alias(s),
+		LabelsOnly:            true,
+		AutorizeRunByThisTool: false,
+		GroundTruthProvenance: "operator-authored labels supplied to the scorer; " +
+			"a seal is a sha256 hash of the label set, not a signature or authenticity",
+	})
 }
 
 func scoreRatio(num, den int) *float64 {
@@ -433,6 +529,7 @@ func ScoreVerdicts(res Result, truth []GroundTruth) (BenchmarkScore, error) {
 	sort.Strings(out.ExtraIDs)
 	out.Extra = len(out.ExtraIDs)
 	out.Metrics = metricsFor(out.Confusion)
+	out.UncertainSensitivity = uncertainSensitivity(out.Confusion)
 
 	if anyClass {
 		names := make([]string, 0, len(byClass))
@@ -624,6 +721,11 @@ func (s BenchmarkScore) Markdown() string {
 	c := s.Confusion
 	var b strings.Builder
 	b.WriteString("## Autorize verdicts vs ground truth\n\n")
+	b.WriteString("Labels only: verdict labels supplied by the operator, scored against " +
+		"operator-authored ground-truth labels. Autorize was not run by this tool; " +
+		"sample or hand-authored labels prove nothing about any tool. A seal, where " +
+		"reported, is a sha256 hash of the label set — not a signature and not " +
+		"authenticity; it only shows the labels match a seal recorded before the run.\n\n")
 	fmt.Fprintf(&b, "Ground truth: %d case(s) (%d vulnerable, %d safe). "+
 		"Matched verdicts: %d. Missing: %d. Extra (no ground truth, excluded): %d.\n\n",
 		c.Total, c.Vulnerable, c.Safe, c.Matched, c.Missing, s.Extra)
@@ -657,6 +759,25 @@ func (s BenchmarkScore) Markdown() string {
 		fmtRate(s.UncertainRate), c.Uncertain, c.Matched)
 	fmt.Fprintf(&b, "| Coverage | %s | matched/ground truth = %d/%d |\n\n",
 		fmtRate(s.Coverage), c.Matched, c.Total)
+
+	// Protocol §4 sensitivity rows, recomputed from
+	// the confusion so even a hand-built score renders
+	// rows consistent with its own counts. The primary
+	// treatment is triage_flag; the other two are
+	// sensitivity analyses, not alternative headlines.
+	b.WriteString("### Uncertain sensitivity (protocol §4)\n\n")
+	b.WriteString("| Treatment | TP | FP | TN | FN | Uncertain | Triage flags | Precision | Recall | F1 | Flags per TP |\n")
+	b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	for _, r := range uncertainSensitivity(c) {
+		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %s | %s | %s | %s |\n",
+			r.Treatment, r.TP, r.FP, r.TN, r.FN, r.Uncertain, r.TriageFlags,
+			fmtMetric(r.Precision), fmtMetric(r.Recall), fmtMetric(r.F1),
+			fmtMetric(r.FlagsPerTP))
+	}
+	b.WriteString("\nPrimary treatment is `triage_flag` (uncertain = flag requiring human triage); " +
+		"`excluded` drops uncertain from every denominator and `as_negative` folds it to TN/FN. " +
+		"Report all three; do not pick the headline treatment after seeing the numbers. " +
+		"Missing cases stay missing in every row.\n\n")
 
 	if len(s.ByClass) > 0 {
 		b.WriteString("### Per class\n\n")

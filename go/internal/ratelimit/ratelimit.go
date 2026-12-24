@@ -241,7 +241,7 @@ func credentialPairName(seg string) (string, bool) {
 		// same name: asp.net_sessionid, connect.sid and
 		// auth_token carry session values exactly like
 		// sessionid does (2026-12-23).
-		norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "").
+		norm := perfReplacer1.
 			Replace(name)
 		switch norm {
 		case "password", "passwd", "pwd", "secret", "token",
@@ -869,3 +869,9 @@ func sensitiveTemplateSegment(seg string) string {
 	}
 	return models.FoldPathSegment(seg)
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "\t", "")

@@ -260,6 +260,13 @@ func HasHeader(headers []HeaderRecord, name string) bool {
 // redacted (non-allowlisted) header returns ("", false):
 // presence is known, the value is not, by design.
 func HeaderValue(headers []HeaderRecord, name string) (string, bool) {
+	if len(headers) == 0 {
+		// No records: nothing can match, so skip the
+		// sensitive-name normalisation every guard module
+		// would otherwise pay per exchange (2026-12-23
+		// stress profile: ~62MB per 10k Collect).
+		return "", false
+	}
 	name = trimSpace(name)
 	if name == "" || sensitiveHeaderName(name) {
 		return "", false
@@ -538,8 +545,11 @@ type OperationSecurity struct {
 // repeated list headers (Cache-Control, Vary) are legal
 // and each record carries part of the list.
 func HeaderValues(headers []HeaderRecord, name string) []string {
-	name = trimSpace(name)
 	out := []string{}
+	if len(headers) == 0 {
+		return out
+	}
+	name = trimSpace(name)
 	if name == "" || sensitiveHeaderName(name) {
 		return out
 	}

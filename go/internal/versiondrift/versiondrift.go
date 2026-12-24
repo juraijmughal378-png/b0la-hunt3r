@@ -161,7 +161,7 @@ func isIDShapedDepth(segment string, depth int) bool {
 	// sort=asc) stay route structure.
 	if name, value, ok := strings.Cut(segment, "="); ok &&
 		name != "" && value != "" {
-		normalised := strings.NewReplacer("-", "", "_", "").
+		normalised := perfReplacer1.
 			Replace(strings.ToLower(name))
 		if !isSensitiveSegmentName(normalised) &&
 			(isIdentitySegmentName(normalised) ||
@@ -534,7 +534,7 @@ func foldSensitiveSegment(seg string) (string, bool) {
 		return "", false
 	}
 	name := seg[:i]
-	normalised := strings.NewReplacer("-", "", "_", "").
+	normalised := perfReplacer1.
 		Replace(strings.ToLower(name))
 	if !isSensitiveSegmentName(normalised) {
 		return "", false
@@ -1306,3 +1306,9 @@ func decodePunycodeLabel(input string) (string, bool) {
 	}
 	return strings.ToLower(string(output)), true
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "")

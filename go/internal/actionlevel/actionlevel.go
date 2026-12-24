@@ -737,11 +737,6 @@ func canonicalObjectID(segment string) (id, suffix string, ok bool) {
 	return "", "", false
 }
 
-func isIDShaped(segment string) bool {
-	_, _, ok := canonicalObjectID(segment)
-	return ok
-}
-
 // displaySegment renders one template segment: secret
 // shapes and credential pairs redact, IDs fold to {id}
 // keeping a structural suffix, oversized segments fold.
@@ -786,11 +781,7 @@ func displaySegment(segment string) string {
 // that carry template structure, so one recorded segment
 // always renders as one template segment.
 func encodeTemplateSegment(segment string) string {
-	return strings.NewReplacer(
-		"%", "%25", "/", "%2F", "\\", "%5C",
-		"{", "%7B", "}", "%7D", "?", "%3F", "#", "%23",
-		" ", "%20",
-	).Replace(segment)
+	return perfReplacer1.Replace(segment)
 }
 
 // familyOf derives the object family from a URL: the
@@ -1197,11 +1188,10 @@ func displayKeys(set map[string]bool) []string {
 	return out
 }
 
-func sortedKeys(set map[string]bool) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C",
+	"{", "%7B", "}", "%7D", "?", "%3F", "#", "%23",
+	" ", "%20")

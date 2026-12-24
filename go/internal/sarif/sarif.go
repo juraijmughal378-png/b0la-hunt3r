@@ -24,6 +24,14 @@
 //   - Exposure findings map to "warning": they name field paths
 //     only, never values, exactly as the exposure scan reports
 //     them.
+//   - Every result carries machine-readable honesty properties
+//     (lane AJ 2026-12-24, matching signals SARIF):
+//     isFinding=false and authenticatedFinding=false. Analyze
+//     verdicts and exposure observations come from recorded
+//     traffic; nothing here has passed the oracle's second-run
+//     reproduction rule, and no pack manifest/signature is
+//     checked, so no result may be read as an authenticated
+//     finding however loud its level.
 //
 // Locations point at the request that produced the result: the
 // URL as the artifact, "METHOD path" as a logical location.
@@ -111,9 +119,16 @@ type Text struct {
 	Text string `json:"text"`
 }
 
-// Result is one SARIF result.
+// Result is one SARIF result. RuleIndex, when set, is
+// the index of RuleID in the run's rules array (lane E
+// 2026-12-23: code-scanning consumers resolve the rule
+// through it, and marshal-time normalisation recomputes
+// it after sorting rules, so a stale index cannot ship).
+// Kind is "fail" for every result this package emits.
 type Result struct {
 	RuleID       string            `json:"ruleId"`
+	RuleIndex    *int              `json:"ruleIndex,omitempty"`
+	Kind         string            `json:"kind,omitempty"`
 	Level        string            `json:"level"`
 	Message      Text              `json:"message"`
 	Locations    []Location        `json:"locations"`
@@ -128,8 +143,18 @@ type Location struct {
 }
 
 // PhysicalLocation names the request URL as the artifact.
+// Region carries startLine >= 1 (lane E 2026-12-23):
+// code-scanning ingestion drops or rejects a physical
+// location with no region, even when the artifact is a
+// request URL rather than a source file.
 type PhysicalLocation struct {
 	ArtifactLocation ArtifactLocation `json:"artifactLocation"`
+	Region           *Region          `json:"region,omitempty"`
+}
+
+// Region is the SARIF region subset this package emits.
+type Region struct {
+	StartLine int `json:"startLine"`
 }
 
 // ArtifactLocation is a URI reference.
@@ -281,6 +306,19 @@ func WriteLog(path string, flagged []FlaggedVerdict, findings []models.ExposureF
 	return writeLogFile(path, append(data, '\n'))
 }
 
+// ruleIndexPtr is the index of id in rules(), for the
+// struct form BuildLog returns; Marshal recomputes it
+// after normalisation sorts the rules.
+func ruleIndexPtr(id string) *int {
+	for i, rule := range rules() {
+		if rule.ID == id {
+			idx := i
+			return &idx
+		}
+	}
+	return nil
+}
+
 func verdictResult(item FlaggedVerdict) Result {
 	verdict := item.Verdict
 	verdictName := cleanEnum(verdict.Verdict, map[string]bool{
@@ -304,12 +342,15 @@ func verdictResult(item FlaggedVerdict) Result {
 	message := fmt.Sprintf("%s -> object %s (expected %s): %s",
 		identity, objectID, expected, detail)
 	return Result{
-		RuleID:  rule,
-		Level:   level,
-		Message: Text{message},
+		RuleID:    rule,
+		RuleIndex: ruleIndexPtr(rule),
+		Kind:      "fail",
+		Level:     level,
+		Message:   Text{message},
 		Locations: []Location{{
 			PhysicalLocation: PhysicalLocation{
-				ArtifactLocation: ArtifactLocation{URI: uri}},
+				ArtifactLocation: ArtifactLocation{URI: uri},
+				Region:           &Region{StartLine: 1}},
 			LogicalLocations: []LogicalLocation{{
 				Name: endpointName(method, item.URL), Kind: "function"}},
 		}},
@@ -322,6 +363,12 @@ func verdictResult(item FlaggedVerdict) Result {
 			"expected": expected,
 			"verdict":  verdictName,
 			"status":   clampStatus(item.Status),
+			// Lane AJ 2026-12-24: an analysis verdict,
+			// even policy_violation at error level, is
+			// not an oracle-confirmed or authenticated
+			// finding.
+			"isFinding":            false,
+			"authenticatedFinding": false,
 		},
 	}
 }
@@ -352,12 +399,15 @@ func exposureResult(finding models.ExposureFinding) Result {
 		method, operation, fieldPath, declared,
 		strings.Join(identities, ", "), occurrences)
 	return Result{
-		RuleID:  rule,
-		Level:   "warning",
-		Message: Text{message},
+		RuleID:    rule,
+		RuleIndex: ruleIndexPtr(rule),
+		Kind:      "fail",
+		Level:     "warning",
+		Message:   Text{message},
 		Locations: []Location{{
 			PhysicalLocation: PhysicalLocation{
-				ArtifactLocation: ArtifactLocation{URI: uri}},
+				ArtifactLocation: ArtifactLocation{URI: uri},
+				Region:           &Region{StartLine: 1}},
 			LogicalLocations: []LogicalLocation{{
 				Name: endpointName(method, finding.URL), Kind: "function"}},
 		}},
@@ -370,6 +420,11 @@ func exposureResult(finding models.ExposureFinding) Result {
 			"kind":        kind,
 			"identities":  identities,
 			"occurrences": occurrences,
+			// Lane AJ 2026-12-24: a field-path exposure
+			// observation is not an oracle-confirmed or
+			// authenticated finding.
+			"isFinding":            false,
+			"authenticatedFinding": false,
 		},
 	}
 }

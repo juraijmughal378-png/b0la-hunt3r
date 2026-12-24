@@ -558,7 +558,7 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 	// a contradictory record, not a proven hole: the rule
 	// says access was refused, shared, reflected or
 	// otherwise unproven, whatever the verdict claims.
-	if nonConfirmingRules[rule] {
+	if proofcontract.IsNonConfirmingRule(rule) {
 		return negtest.Finding{}, skipReason(
 			"inconsistent record: verdict CONFIRMED beside a refusal/downgrade rule, so the finding was not proven",
 			in.Rule)
@@ -731,60 +731,19 @@ func normalizeRule(rule string) string {
 	return strings.TrimRight(b.String(), "_")
 }
 
-// nonConfirmingRules are the known oracle/BFLA rules that
-// decide against a finding. Beside CONFIRMED they mark a
-// contradictory record. Unknown rules are not listed:
-// a future confirming rule must not be blocked by a
-// stale adapter, and an unknown rule beside CONFIRMED
-// is the operator's record to stand behind.
-var nonConfirmingRules = map[string]bool{
-	"access_refused": true, "no_private_data": true,
-	"transport_error": true, "server_error": true,
-	"redirect": true, "reflected_input": true,
-	"public_access": true, "unproven_2xx": true,
-	"empty_response": true, "object_without_marker": true,
-	"cache_leak": true, "same_identity": true,
-	"control_failed":  true,
-	"state_unchanged": true, "state_ambiguous": true,
-	"no_canary_pre_state":             true,
-	"function_refused":                true,
-	"function_public_access":          true,
-	"function_no_privileged_proof":    true,
-	"function_not_reproduced":         true,
-	"function_state_already_effected": true,
-	"function_state_ambiguous":        true,
-	"function_served_unproven":        true,
-	"function_redirect":               true,
-	"function_reflected_input":        true,
-	"function_server_error":           true,
-	"function_transport_error":        true,
-	"admin_baseline_failed":           true,
-	"function_control_failed":         true,
-}
-
-// confirmingRules are the known rules that can decide for
-// a finding. Together with nonConfirmingRules and the
-// shared-baseline rule they are the only rule names a
-// skip reason will print: a rule is free text in a
-// crafted pack, and a reason is log-bound, so an unknown
-// rule (newline injection, a pasted token) is withheld
-// rather than echoed (wave13C).
-var confirmingRules = map[string]bool{
-	"canary_marker_match":            true,
-	"owner_private_value_match":      true,
-	"state_deleted_by_other":         true,
-	"state_altered_by_other":         true,
-	"function_privileged_proof":      true,
-	"function_state_effect_verified": true,
-}
-
+// skipReason names the rule only when it is a known rule
+// name (proofcontract's shared confirming/non-confirming
+// sets, which include shared_baseline): a rule is free
+// text in a crafted pack, and a reason is log-bound, so
+// an unknown rule (newline injection, a pasted token) is
+// withheld rather than echoed (wave13C).
 func skipReason(reason, rule string) string {
 	normalized := normalizeRule(rule)
 	switch {
 	case normalized == "":
 		return reason
-	case confirmingRules[normalized] || nonConfirmingRules[normalized] ||
-		normalized == oracle.RuleSharedBaseline:
+	case proofcontract.IsConfirmingRule(normalized) ||
+		proofcontract.IsNonConfirmingRule(normalized):
 		return reason + " (rule: " + normalized + ")"
 	default:
 		return reason + " (rule: [withheld: not a known rule name])"

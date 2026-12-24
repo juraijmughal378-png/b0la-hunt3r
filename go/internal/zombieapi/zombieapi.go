@@ -184,7 +184,7 @@ func isIDShapedDepth(segment string, depth int) bool {
 	// sort=asc) stay route structure.
 	if name, value, ok := strings.Cut(segment, "="); ok &&
 		name != "" && value != "" {
-		normalised := strings.NewReplacer("-", "", "_", "").
+		normalised := perfReplacer1.
 			Replace(strings.ToLower(name))
 		if !isSensitiveSegmentName(normalised) &&
 			(isIdentitySegmentName(normalised) ||
@@ -706,7 +706,7 @@ func foldSegment(seg string) string {
 	}
 	if i := strings.Index(seg, "="); i > 0 {
 		name := seg[:i]
-		normalised := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(name))
+		normalised := perfReplacer1.Replace(strings.ToLower(name))
 		if isSensitiveSegmentName(normalised) {
 			if models.FoldPathSegment(name) != name {
 				return "{redacted}"
@@ -1473,3 +1473,9 @@ func sortedStatuses(set map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "")

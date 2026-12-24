@@ -1,6 +1,7 @@
 package models
 
 import (
+	"crypto/sha256"
 	"html"
 	"math"
 	"net/url"
@@ -59,9 +60,23 @@ import (
 // analyzers (2026-12-21 profile: 1.29s cumulative).
 // Bounded: beyond the cap, results are computed but
 // not stored, so hostile segment variety cannot grow
-// memory without limit.
+// memory without limit. Only kept route words are
+// stored verbatim (2026-12-23 adversarial review): a
+// folded segment is by judgement a token or an opaque
+// ID, and caching it retained the credential/identifier
+// verbatim as a process-lifetime map key — the redaction
+// boundary defeated in memory — while distinct IDs
+// filled the cap and poisoned the cache for the
+// repeatable route words it exists for. Folded and
+// kept-but-unsafe (numeric/UUID/ObjectId/oversize)
+// segments memoise under a hash key instead
+// (MemoHashStore), so the repeat judgement stays cheap
+// without retaining the value; a kept segment stores
+// the empty sentinel, meaning "return the input".
 var foldCache sync.Map // string -> string
 var foldCacheSize atomic.Int64
+var foldHashCache sync.Map // [16]byte -> string
+var foldHashCacheSize atomic.Int64
 
 const foldCacheCap = 50000
 
@@ -69,12 +84,114 @@ func FoldPathSegment(segment string) string {
 	if v, ok := foldCache.Load(segment); ok {
 		return v.(string)
 	}
-	out := foldPathSegment(segment)
-	if foldCacheSize.Load() < foldCacheCap {
-		if _, loaded := foldCache.LoadOrStore(segment, out); !loaded {
-			foldCacheSize.Add(1)
+	if v, ok := MemoHashLoad(&foldHashCache, segment); ok {
+		if out := v.(string); out != "" {
+			return out
 		}
+		return segment
 	}
+	out := foldPathSegment(segment)
+	if out == segment && MemoKeySafe(segment) {
+		MemoStore(&foldCache, &foldCacheSize, foldCacheCap, segment, out)
+	} else if out == segment {
+		MemoHashStore(&foldHashCache, &foldHashCacheSize, foldCacheCap, segment, "")
+	} else {
+		MemoHashStore(&foldHashCache, &foldHashCacheSize, foldCacheCap, segment, out)
+	}
+	return out
+}
+
+// MemoKeyMaxLen bounds one memoised key. The caches it
+// guards cap entry count, but a count cap alone is not a
+// memory bound: 50,000 hostile keys of unbounded length
+// (a megabyte path segment, field name or detail word)
+// retain gigabytes. A repeatable vocabulary word — route
+// segment, field name, verdict — is far shorter; longer
+// keys are judged every time and never stored.
+const MemoKeyMaxLen = 256
+
+// MemoKeySafe reports whether key may be retained as a
+// process-lifetime memo key: short enough to bound cache
+// bytes, and not itself a credential/identifier shape
+// (token, email, UUID, ObjectId, bare numeric ID). A
+// dynamic JSON key or path segment can be a value, not a
+// name; retaining it verbatim would keep the secret the
+// caller is about to redact, and distinct values would
+// fill the cap ahead of repeatable vocabulary.
+func MemoKeySafe(key string) bool {
+	return len(key) <= MemoKeyMaxLen &&
+		!IsTokenPathSegment(key) &&
+		!uuidLikeSegment(key) &&
+		!objectIDLikeSegment(key) &&
+		!isNumeric(key)
+}
+
+// MemoStore stores one memo entry under a hard entry cap
+// and reports whether it stored. The slot is reserved
+// atomically before storing: the previous check-then-store
+// form let every concurrent caller that observed
+// size < cap store, so the cap was only as firm as the
+// caller's goroutine count. A reservation lost to a
+// duplicate key or an over-cap race is released, so size
+// always equals the stored entry count once callers
+// settle. The key is cloned: callers pass substrings of
+// URLs, bodies and detail lines, and storing the substring
+// would pin the whole parent string for the process
+// lifetime. A string value equal to the key (the kept
+// route word) is replaced by the clone for the same
+// reason.
+func MemoStore(cache *sync.Map, size *atomic.Int64, capacity int64, key string, value any) bool {
+	if len(key) > MemoKeyMaxLen {
+		return false
+	}
+	if size.Add(1) > capacity {
+		size.Add(-1)
+		return false
+	}
+	cloned := strings.Clone(key)
+	if s, ok := value.(string); ok && s == key {
+		value = cloned
+	}
+	if _, loaded := cache.LoadOrStore(cloned, value); loaded {
+		size.Add(-1)
+		return false
+	}
+	return true
+}
+
+// MemoHashLoad looks up a verdict memoised under the
+// key's hash (see MemoHashStore).
+func MemoHashLoad(cache *sync.Map, key string) (any, bool) {
+	return cache.Load(memoHashKey(key))
+}
+
+// MemoHashStore memoises a verdict for a key that must
+// not be retained verbatim — a token, email, ID or
+// oversize value — under a truncated SHA-256 of the key.
+// The stored key is 16 fixed bytes whatever the input
+// length, the value must be a verdict (bool, or a folded
+// constant/sentinel), never the key itself, and the same
+// atomic reservation as MemoStore makes the cap hard.
+// A 128-bit hash collision would serve one key's verdict
+// for another; finding one is infeasible, and callers
+// only ever store redaction/sensitivity verdicts here,
+// never a verbatim keep of a secret-shaped value.
+func MemoHashStore(cache *sync.Map, size *atomic.Int64, capacity int64, key string, value any) bool {
+	if size.Add(1) > capacity {
+		size.Add(-1)
+		return false
+	}
+	if _, loaded := cache.LoadOrStore(memoHashKey(key), value); loaded {
+		size.Add(-1)
+		return false
+	}
+	return true
+}
+
+func memoHashKey(key string) [16]byte {
+	sum := sha256.Sum256([]byte(key))
+	var out [16]byte
+	copy(out[:], sum[:16])
 	return out
 }
 
@@ -341,10 +458,22 @@ func hasHexLetter(s string) bool {
 // `{"`), or all three long and mixed enough that a
 // filename or version string cannot explain them.
 func isJWTShapedSegment(segment string) bool {
-	parts := strings.Split(segment, ".")
-	if len(parts) != 3 {
+	// Allocation-free split (2026-12-24 signals profile:
+	// strings.Split here was 3.9% of all alloc objects in
+	// Collect over 10k exchanges — every dotless route
+	// segment paid a slice allocation to learn it is not
+	// a JWT). Exactly two dots, sliced in place; semantics
+	// identical to the Split form.
+	d1 := strings.IndexByte(segment, '.')
+	if d1 < 0 {
 		return false
 	}
+	rest := segment[d1+1:]
+	d2 := strings.IndexByte(rest, '.')
+	if d2 < 0 || strings.IndexByte(rest[d2+1:], '.') >= 0 {
+		return false
+	}
+	parts := [3]string{segment[:d1], rest[:d2], rest[d2+1:]}
 	for i, part := range parts {
 		part = strings.TrimRight(part, "=")
 		parts[i] = part

@@ -26,6 +26,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // IssueSeverity ranks a lint issue. Errors block delivery
@@ -52,26 +54,34 @@ const (
 	// class) shipped clean; the client deliverable's
 	// finding list and severity-consistency checks both
 	// key off those fields.
-	CodeMissingFindingTitle   = "missing_finding_title"
-	CodeMissingFindingClass   = "missing_finding_class"
-	CodeMissingEndpoint       = "missing_endpoint"
-	CodeMissingIdentities     = "missing_identities"
-	CodeSameIdentity          = "owner_equals_attacker"
-	CodeMissingCanaryProof    = "missing_canary_proof"
-	CodeMissingSecondRun      = "missing_second_clean_run"
-	CodeMissingUnauthControl  = "missing_unauthenticated_control"
-	CodeMissingEvidenceRefs   = "missing_evidence_refs"
-	CodeMissingFix            = "missing_fix_recommendation"
-	CodeWeakFix               = "weak_fix_recommendation"
-	CodeSharedByDesign        = "shared_by_design_confirmed"
-	CodeSeverityInconsistent  = "severity_inconsistent"
-	CodeUnknownSeverity       = "unknown_severity"
-	CodeUnknownVerdict        = "unknown_verdict"
-	CodeMissingTaxonomyFamily = "missing_taxonomy_family"
-	CodePlaceholderText       = "placeholder_text"
-	CodeSecretShaped          = "secret_shaped_string"
-	CodeBlankEvidenceRef      = "blank_evidence_ref"
-	CodeMalformedEndpoint     = "malformed_endpoint"
+	CodeMissingFindingTitle  = "missing_finding_title"
+	CodeMissingFindingClass  = "missing_finding_class"
+	CodeMissingEndpoint      = "missing_endpoint"
+	CodeMissingIdentities    = "missing_identities"
+	CodeSameIdentity         = "owner_equals_attacker"
+	CodeMissingCanaryProof   = "missing_canary_proof"
+	CodeMissingSecondRun     = "missing_second_clean_run"
+	CodeMissingUnauthControl = "missing_unauthenticated_control"
+	CodeMissingEvidenceRefs  = "missing_evidence_refs"
+	CodeMissingFix           = "missing_fix_recommendation"
+	CodeWeakFix              = "weak_fix_recommendation"
+	CodeSharedByDesign       = "shared_by_design_confirmed"
+	CodeSeverityInconsistent = "severity_inconsistent"
+	CodeUnknownSeverity      = "unknown_severity"
+	CodeUnknownVerdict       = "unknown_verdict"
+	// Lane BD 2026-12-24: a finding carrying the oracle
+	// rule beside the opposite verdict is a relabelled
+	// record (binding downgrade / refusal shipped as
+	// CONFIRMED, or a confirming rule buried). The known
+	// rule sets are shared with pack validation via
+	// proofcontract so this surface cannot drift.
+	CodeNonConfirmingRuleConfirmed = "non_confirming_rule_confirmed"
+	CodeConfirmingRuleNotConfirmed = "confirming_rule_not_confirmed"
+	CodeMissingTaxonomyFamily      = "missing_taxonomy_family"
+	CodePlaceholderText            = "placeholder_text"
+	CodeSecretShaped               = "secret_shaped_string"
+	CodeBlankEvidenceRef           = "blank_evidence_ref"
+	CodeMalformedEndpoint          = "malformed_endpoint"
 	// Wave12B 2026-12-22: terminal/log injection and
 	// bidi-override content shipped clean in every field.
 	CodeControlCharacters = "control_or_format_characters"
@@ -87,6 +97,7 @@ type Finding struct {
 	Class    string // e.g. object_read, object_write, object_delete, function_level
 	Action   string // optional: read, write, delete, ... derived from Class when empty
 	Verdict  string // CONFIRMED, NOT_CONFIRMED, INCONCLUSIVE, CANDIDATE
+	Rule     string // optional oracle rule name, e.g. canary_marker_match
 	Severity string // critical, high, medium, low, info
 	Endpoint string
 
@@ -339,6 +350,7 @@ func Lint(doc Document) Result {
 		// redacted in messages, but a secret pasted there
 		// shipped unscanned, same hole class/action had.
 		scanText(add, id, "verdict", f.Verdict)
+		scanText(add, id, "rule", f.Rule)
 		scanText(add, id, "severity", f.Severity)
 		// Class/Action are free strings in the input, not
 		// enums the type system enforces: a secret pasted
@@ -409,6 +421,23 @@ func lintFinding(f Finding, add addFunc) {
 	if !knownVerdicts[verdict] {
 		add(SeverityError, CodeUnknownVerdict, id,
 			"verdict is not a recognised verdict [value redacted]")
+	}
+	// Lane BD 2026-12-24: known oracle rule beside the
+	// opposite verdict is a relabelled record. Unknown
+	// free-text rules bind nothing (legacy reports).
+	if rule := proofcontract.NormalizeRuleName(f.Rule); rule != "" {
+		switch {
+		case isConfirmed && proofcontract.IsNonConfirmingRule(rule):
+			add(SeverityError, CodeNonConfirmingRuleConfirmed, id,
+				"CONFIRMED finding carries non-confirming oracle rule %s; "+
+					"the oracle downgraded or refused this access", rule)
+		case !isConfirmed && knownVerdicts[verdict] &&
+			proofcontract.IsConfirmingRule(rule):
+			add(SeverityError, CodeConfirmingRuleNotConfirmed, id,
+				"%s finding carries confirming oracle rule %s; "+
+					"the verdict and the rule contradict each other",
+				verdict, rule)
+		}
 	}
 	sev, sevOK := canonicalSeverity(f.Severity)
 	if strings.TrimSpace(f.Severity) != "" && !sevOK {
@@ -751,20 +780,35 @@ func containsAnyFoldASCII(s string, needles []string) bool {
 // every shape detector while rendering as the secret on
 // the printed page.
 func isFormatChar(r rune) bool {
-	return r == 0x00ad || r == 0x061c ||
+	// Lane E 2026-12-23: variation selectors and tag
+	// characters split a shape exactly like a ZWSP does.
+	return r == 0x00ad || r == 0x034f || r == 0x061c ||
+		r == 0x180e || (r >= 0x180b && r <= 0x180f) ||
+		r == 0x17b4 || r == 0x17b5 ||
 		(r >= 0x200b && r <= 0x200f) ||
 		(r >= 0x202a && r <= 0x202e) ||
-		r == 0x2060 || (r >= 0x2066 && r <= 0x2069) ||
-		r == 0xfeff
+		r == 0x2060 || (r >= 0x2061 && r <= 0x2064) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x115f || r == 0x1160 || r == 0x3164 ||
+		(r >= 0xfe00 && r <= 0xfe0f) || r == 0xfeff ||
+		r == 0xffa0 || r == 0xfffc ||
+		(r >= 0xe0000 && r <= 0xe01ef)
 }
 
 // stripFormatChars removes invisible format characters.
 // Detection-only: the original text is never rewritten.
 func stripFormatChars(s string) string {
-	if !hasNonASCII(s) || !strings.ContainsAny(s,
-		"\u00ad\u061c\u200b\u200c\u200d\u200e\u200f"+
-			"\u202a\u202b\u202c\u202d\u202e\u2060"+
-			"\u2066\u2067\u2068\u2069\ufeff") {
+	if !hasNonASCII(s) {
+		return s
+	}
+	found := false
+	for _, r := range s {
+		if isFormatChar(r) {
+			found = true
+			break
+		}
+	}
+	if !found {
 		return s
 	}
 	var b strings.Builder
@@ -810,11 +854,18 @@ func decodeForScan(s string) string {
 				}
 				n, j = n*base+d, j+1
 			}
-			if j > start && j < len(s) && s[j] == ';' &&
-				n > 0 && n <= 0x10ffff &&
-				!(n >= 0xd800 && n <= 0xdfff) {
+			// Adversarial review: browsers also parse
+			// "&#103hp_…" without the semicolon.
+			if j > start && n > 0 && n <= 0x10ffff &&
+				!(n >= 0xd800 && n <= 0xdfff) &&
+				(j >= len(s) || s[j] == ';' ||
+					(s[j] >= 'a' && s[j] <= 'z') ||
+					(s[j] >= 'A' && s[j] <= 'Z')) {
 				b.WriteRune(rune(n))
-				i = j + 1
+				i = j
+				if i < len(s) && s[i] == ';' {
+					i++
+				}
 				continue
 			}
 		}
@@ -862,7 +913,15 @@ func normalizeForScan(s string) string {
 	needsWork := false
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 || s[i] == '%' ||
-			(s[i] == '&' && i+1 < len(s) && s[i+1] == '#') {
+			(s[i] == '&' && i+1 < len(s) && s[i+1] == '#') ||
+			(s[i] == '&' && laneEHasEntitySemi(s, i)) ||
+			(s[i] == '&' && i+1 < len(s) &&
+				((s[i+1] >= 'a' && s[i+1] <= 'z') ||
+					s[i+1] == '#')) ||
+			(s[i] == '\\' && i+1 < len(s) &&
+				(s[i+1] == 'u' || s[i+1] == 'U' ||
+					s[i+1] == 'x' ||
+					(s[i+1] >= '0' && s[i+1] <= '7'))) {
 			needsWork = true
 			break
 		}
@@ -870,7 +929,21 @@ func normalizeForScan(s string) string {
 	if !needsWork {
 		return s
 	}
-	return stripFormatChars(decodeForScan(stripFormatChars(s)))
+	// Lane E 2026-12-23: fold fullwidth, undo escape and
+	// named-entity spellings, and peel a second encoding
+	// layer (%2567hp_... is %67hp_... is ghp_...), bounded
+	// so nested encodings cannot loop the scan.
+	out := s
+	for layer := 0; layer < 6; layer++ {
+		next := stripFormatChars(laneEDecodeEscapes(
+			decodeForScan(stripFormatChars(
+				advFoldLookalikes(laneEFoldFullwidth(out))))))
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
 }
 
 // hasControlOrFormat reports whether text carries content
@@ -945,7 +1018,12 @@ var secretPatterns = []struct {
 }{
 	// AKIA is a long-lived key, ASIA a temporary (STS) one;
 	// both are 20 chars and equally secret.
-	{"aws_access_key_id", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`), nil, []string{"AKIA", "ASIA"}, false},
+	// The canonical AWS documentation example key ends
+	// in EXAMPLE and is not a live credential.
+	{"aws_access_key_id", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+		func(m []string) bool {
+			return !strings.HasSuffix(m[0], "EXAMPLE")
+		}, []string{"AKIA", "ASIA"}, false},
 	// Wave3A 2026-12-22: ghp_ is only the personal-access
 	// prefix; OAuth/user/server/refresh tokens (gho_/ghu_/
 	// ghs_/ghr_) shipped unscanned.
@@ -953,7 +1031,8 @@ var secretPatterns = []struct {
 		[]string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"}, false},
 	{"github_token", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`), nil, []string{"github_pat_"}, false},
 	{"gitlab_token", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`), nil, []string{"glpat-"}, false},
-	{"npm_token", regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`), nil, []string{"npm_"}, false},
+	{"npm_token", regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`),
+		advProviderBodyLike("npm_"), []string{"npm_"}, false},
 	{"google_api_key", regexp.MustCompile(`\bAIza[A-Za-z0-9_-]{30,}\b`), nil, []string{"AIza"}, false},
 	// Stripe secret/restricted keys; pk_ publishable keys
 	// are public by design and stay clean.
@@ -967,7 +1046,8 @@ var secretPatterns = []struct {
 	// sk- style API secret keys (OpenAI sk-/sk-proj-,
 	// Anthropic sk-ant- and kin): the hyphenated body is
 	// long and token-charset, so ordinary words stay clean.
-	{"sk_secret_key", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`), nil, []string{"sk-"}, false},
+	{"sk_secret_key", regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b`),
+		advSKLike, []string{"sk-"}, false},
 	// Wave12B 2026-12-22: Slack app-level tokens (xapp-),
 	// SendGrid keys and Twilio API-key SIDs shipped clean.
 	{"slack_token", regexp.MustCompile(`\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}\b`), nil,
@@ -1024,13 +1104,13 @@ var secretPatterns = []struct {
 	// with userinfo shipped clean), Basic/Cookie headers,
 	// and bare query credentials (?token=, ?session=).
 	// Each is vetted so the redacted/prose form passes.
-	{"basic_auth_url", regexp.MustCompile(`(?i)\bhttps?://([^\s/@:]+):([^\s/@]+)@`),
+	{"basic_auth_url", regexp.MustCompile(`(?i)\bhttps?://([^\s/@:]+):([^\s/@]+)@([^\s/@:]+)?`),
 		basicAuthURLLike, []string{"://"}, true},
 	{"authorization_basic", regexp.MustCompile(`(?i)\bauthorization\s*:\s*basic\s+([A-Za-z0-9+/=]{8,})`),
 		func(m []string) bool { return bearerTokenLike(m[1]) },
 		[]string{"basic"}, true},
-	{"cookie_header", regexp.MustCompile(`(?i)\b(?:set-)?cookie\s*:\s*[A-Za-z0-9_-]+=([^\s;]{8,})`),
-		func(m []string) bool { return !safeCredentialValue(m[1]) },
+	{"cookie_header", regexp.MustCompile(`(?i)\b(?:set-)?cookie\s*:\s*([A-Za-z0-9_-]+)=([^\s;]{8,})`),
+		func(m []string) bool { return advCookieLike(m[1], m[2]) },
 		[]string{"cookie"}, true},
 	{"query_credential", regexp.MustCompile(`(?i)[?&](?:token|session|sessionid|session_id|jwt)=([^\s&#]{4,})`),
 		func(m []string) bool { return queryCredentialLike(m[1]) },
@@ -1054,6 +1134,10 @@ var secretPatterns = []struct {
 // accepted match, so a long field full of rejected prose
 // matches is never materialised as a match list.
 func secretKindsIn(text string) []string {
+	return secretKindsInDepth(text, 0)
+}
+
+func secretKindsInDepth(text string, depth int) []string {
 	// Wave12B: detect on the normalized view so format-
 	// split or percent/entity-encoded shapes still match.
 	text = normalizeForScan(text)
@@ -1101,7 +1185,35 @@ func secretKindsIn(text string) []string {
 			rest = rest[loc[0]+size:]
 		}
 	}
-	return kinds
+	// Adversarial review: a whole secret wrapped in
+	// base64/hex/base32 decodes to the secret for any
+	// consumer; rescan the decoded form (bounded depth
+	// so nested wrappers terminate).
+	if depth < 2 {
+		// Quoted-printable is an extra view, not folded
+		// into normalizeForScan: folding "=2a" would eat
+		// the separator in "password=2a…".
+		if qp := advQPDecode(text); qp != text {
+			kinds = append(kinds,
+				secretKindsInDepth(qp, depth+1)...)
+		}
+		kinds = append(kinds, advEncodedKinds(text,
+			func(decoded string) []string {
+				return secretKindsInDepth(decoded, depth+1)
+			})...)
+	}
+	// Dedupe preserving pattern order: overlapping
+	// detectors (plain + encoded, generic + https
+	// userinfo) must not double-report one leak.
+	seen := map[string]bool{}
+	out := kinds[:0]
+	for _, k := range kinds {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // reportableFindingID is the form of a finding id issues may
@@ -1180,6 +1292,9 @@ func credentialAssignmentLike(m []string) bool {
 	if len(value) < 4 {
 		return false
 	}
+	if advSafeEnum(value) {
+		return false
+	}
 	lower := strings.ToLower(value)
 	// Environment/template references and bracketed
 	// redactions name a secret, they do not carry one.
@@ -1200,6 +1315,11 @@ func credentialAssignmentLike(m []string) bool {
 		}
 	}
 	if sep == ":" && quote == "" {
+		// Hyphenated prose ("password: reset-required",
+		// "api_key: X-Api-Key") names a state/header.
+		if advHyphenProse(value) {
+			return false
+		}
 		for _, r := range value {
 			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
 				return true // digit/symbol: not a prose word
@@ -1214,6 +1334,9 @@ func credentialAssignmentLike(m []string) bool {
 // value is a redaction/placeholder/example form — how a
 // report should write these up — rather than a live value.
 func safeCredentialValue(value string) bool {
+	if advSafeEnum(value) {
+		return true
+	}
 	value = strings.TrimRight(value, ".,)]}>\"'")
 	lower := strings.ToLower(value)
 	if strings.HasPrefix(lower, "$") || strings.HasPrefix(lower, "{{") ||
@@ -1240,7 +1363,11 @@ func safeCredentialValue(value string) bool {
 // documented-example form (user:password@) passes, a real
 // password in userinfo is a shipped credential.
 func basicAuthURLLike(m []string) bool {
-	return !safeCredentialValue(m[2])
+	host := ""
+	if len(m) > 3 {
+		host = m[3]
+	}
+	return advUserinfoLike(m[1], m[2], host)
 }
 
 // queryCredentialLike vets ?token=/?session= values: a
@@ -1249,7 +1376,8 @@ func basicAuthURLLike(m []string) bool {
 // a live credential in a URL that will be logged.
 func queryCredentialLike(value string) bool {
 	value = strings.TrimRight(value, ".,)]}>\"'")
-	if len(value) < 4 || safeCredentialValue(value) {
+	if len(value) < 4 || safeCredentialValue(value) ||
+		advHyphenProse(value) {
 		return false
 	}
 	var digit, symbol, upper, lower bool

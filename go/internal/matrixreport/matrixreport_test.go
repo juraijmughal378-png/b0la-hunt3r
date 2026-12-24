@@ -35,7 +35,7 @@ func TestMarkdownCountsAndIdentities(t *testing.T) {
 		"- Inconclusive: 1",
 		"- Not confirmed: 2",
 		"- Total checks: 5",
-		"| read canary | GET | CONFIRMED | object_read | true | false | true | 120 |",
+		"| read canary | GET | CONFIRMED | object_read | - | true | false | true | 120 |",
 		"Cleanup verified for every check.",
 	} {
 		if !strings.Contains(out, want) {
@@ -83,11 +83,12 @@ func TestMarkdownEscapesPipesAndNewlines(t *testing.T) {
 		t.Errorf("identity pipe not escaped\n---\n%s", out)
 	}
 	// The check row stays on one physical line with the
-	// expected number of unescaped cell separators.
+	// expected number of unescaped cell separators (9
+	// since the Rule column joined 2026-12-24).
 	for _, line := range strings.Split(out, "\n") {
 		if strings.Contains(line, `a\|b`) {
-			if got := strings.Count(line, " | "); got != 8 {
-				t.Errorf("table row separators = %d, want 8: %q", got, line)
+			if got := strings.Count(line, " | "); got != 9 {
+				t.Errorf("table row separators = %d, want 9: %q", got, line)
 			}
 		}
 		if strings.Contains(line, "third") && !strings.Contains(line, "first") {
@@ -197,6 +198,30 @@ func TestParseRowsEmptyAndInvalid(t *testing.T) {
 	for _, raw := range []string{``, `not json`, `{"name":"x"}`, `[{"duration_ms":"soon"}]`} {
 		if _, err := ParseRows([]byte(raw)); err == nil {
 			t.Errorf("ParseRows(%q) succeeded, want error", raw)
+		}
+	}
+}
+
+// TestMarkerMasking (2026-12-17): a raw canary marker
+// hand-edited into row text or an identity must never
+// reach the Markdown or HTML deliverable; its hash form
+// stands in for it.
+func TestMarkerMasking(t *testing.T) {
+	const marker = "b0la-canary-0123456789abcdef0123456789abcdef"
+	rows := []Row{{
+		Name: "read " + marker, Method: "GET", Verdict: "CONFIRMED",
+		Class: "object_read", Reportable: true, CleanupVerified: false,
+		Detail: "saw " + marker + " in body",
+	}}
+	for name, out := range map[string]string{
+		"markdown": Markdown(rows, marker, "bob"),
+		"html":     HTML(rows, marker, "bob"),
+	} {
+		if strings.Contains(out, marker) {
+			t.Errorf("%s leaked raw marker", name)
+		}
+		if !strings.Contains(out, "canary-sha256:") {
+			t.Errorf("%s missing hash form", name)
 		}
 	}
 }

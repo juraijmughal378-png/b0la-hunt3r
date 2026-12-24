@@ -196,8 +196,8 @@ func TestHardeningMarkdownEscaping(t *testing.T) {
 	// backslash before a pipe must not reopen the cell.
 	for _, line := range strings.Split(out, "\n") {
 		if strings.Contains(line, "alert(1)") && strings.Contains(line, "| GET") {
-			if got := strings.Count(line, " | "); got != 8 {
-				t.Errorf("table row separators = %d, want 8: %q", got, line)
+			if got := strings.Count(line, " | "); got != 9 { // Rule column since 2026-12-24
+				t.Errorf("table row separators = %d, want 9: %q", got, line)
 			}
 		}
 	}

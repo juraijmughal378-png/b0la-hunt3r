@@ -51,11 +51,12 @@
 //   - CSV dialects are sniffed from the header row
 //     only (comma, semicolon, tab, pipe, full-width
 //     variants; see dialect.go), an Excel sep= line is
-//     honoured, UTF-16-with-BOM and CR-only exports
-//     decode, and trailing empty spreadsheet columns
-//     are dropped — but a header that reads as verdict
-//     columns under two delimiters is refused as
-//     ambiguous, never guessed.
+//     honoured (even after leading blank lines),
+//     UTF-16-with-BOM, Windows-1252 and CR-only
+//     exports decode, and trailing empty spreadsheet
+//     columns are dropped — but a header that reads as
+//     verdict columns under two delimiters is refused
+//     as ambiguous, never guessed.
 package autorizeimport
 
 import (
@@ -575,8 +576,22 @@ func (c *collector) result() (Result, error) {
 
 // readCapped reads at most MaxInputBytes, refusing
 // larger input instead of truncating it (a truncated
-// export would silently drop verdicts).
+// export would silently drop verdicts), and requires
+// valid UTF-8. The CSV path uses readCappedRaw plus
+// the Windows-1252 transcode instead (dialect.go);
+// JSON and sealed ground truth stay strict.
 func readCapped(r io.Reader) ([]byte, error) {
+	raw, err := readCappedRaw(r)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("autorizeimport: input is not valid UTF-8")
+	}
+	return raw, nil
+}
+
+func readCappedRaw(r io.Reader) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, MaxInputBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("autorizeimport: read input: %w", err)
@@ -597,16 +612,15 @@ func readCapped(r io.Reader) ([]byte, error) {
 	if bytes.IndexByte(raw, 0) >= 0 {
 		return nil, fmt.Errorf("autorizeimport: input contains NUL bytes; not a text export")
 	}
-	if !utf8.Valid(raw) {
-		return nil, fmt.Errorf("autorizeimport: input is not valid UTF-8")
-	}
 	return raw, nil
 }
 
 // Parse sniffs the format from the first non-space
 // byte: '{' or '[' is JSON, anything else is CSV.
+// JSON must be valid UTF-8; CSV may be Windows-1252
+// (transcoded in parseCSV, see dialect.go).
 func Parse(r io.Reader) (Result, error) {
-	raw, err := readCapped(r)
+	raw, err := readCappedRaw(r)
 	if err != nil {
 		return Result{}, err
 	}
@@ -615,6 +629,9 @@ func Parse(r io.Reader) (Result, error) {
 		return Result{}, ErrEmpty
 	}
 	if trimmed[0] == '{' || trimmed[0] == '[' {
+		if !utf8.Valid(raw) {
+			return Result{}, fmt.Errorf("autorizeimport: input is not valid UTF-8")
+		}
 		return parseJSON(raw)
 	}
 	return parseCSV(raw)
@@ -637,7 +654,7 @@ func Parse(r io.Reader) (Result, error) {
 // rename it, and having both a verdict and a status
 // column is refused as ambiguous rather than guessed.
 func ParseCSV(r io.Reader) (Result, error) {
-	raw, err := readCapped(r)
+	raw, err := readCappedRaw(r)
 	if err != nil {
 		return Result{}, err
 	}
@@ -779,18 +796,25 @@ func isCredentialField(normalised string) bool {
 }
 
 func parseCSV(raw []byte) (Result, error) {
+	// Windows-1252 Excel exports transcode here;
+	// valid UTF-8 passes through byte-identical.
+	raw, err := transcodeCSVText(raw)
+	if err != nil {
+		return Result{}, err
+	}
 	raw = normaliseLineEndings(raw)
 	// An Excel sep= directive is an explicit dialect
 	// declaration and wins over header sniffing. It
-	// occupies line 1, so error line numbers shift.
-	delim, rest, declared, err := stripSepDirective(raw)
+	// (and any blank lines before it) shifts error
+	// line numbers.
+	delim, rest, sepLines, declared, err := stripSepDirective(raw)
 	if err != nil {
 		return Result{}, err
 	}
 	lineOffset := 0
 	if declared {
 		raw = rest
-		lineOffset = 1
+		lineOffset = sepLines
 	} else {
 		delim, err = detectDelimiter(raw)
 		if err != nil {

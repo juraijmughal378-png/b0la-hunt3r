@@ -1801,9 +1801,21 @@ func tokenWordCandidate(word string) bool {
 // that shares a template. Bounded like models'
 // foldCache — beyond the cap, results are computed but
 // not stored, so hostile word variety cannot grow
-// memory without limit.
+// memory without limit. Only negative verdicts on safe
+// keys are stored (2026-12-23 adversarial review): a
+// positive word is by judgement a credential or email,
+// and caching it retained the secret verbatim as a
+// process-lifetime map key while distinct tokens filled
+// the cap ahead of repeatable template words. Positive
+// and unsafe-key verdicts memoise under a hash key
+// instead (models.MemoHashStore). The context verdict
+// (contextTokenWord) is never memoised either: it depends
+// on the previous word, so caching it under the value
+// alone would poison the same word in plain prose.
 var signalWordCache sync.Map // string -> bool
 var signalWordCacheSize atomic.Int64
+var signalWordHashCache sync.Map // [16]byte -> bool
+var signalWordHashCacheSize atomic.Int64
 
 const signalWordCacheCap = 50000
 
@@ -1812,6 +1824,9 @@ func signalTokenWord(word string) bool {
 		return false
 	}
 	if v, ok := signalWordCache.Load(word); ok {
+		return v.(bool)
+	}
+	if v, ok := models.MemoHashLoad(&signalWordHashCache, word); ok {
 		return v.(bool)
 	}
 	out := models.IsTokenPathSegment(word) || opaqueSignalWord(word)
@@ -1824,10 +1839,12 @@ func signalTokenWord(word string) bool {
 			}
 		}
 	}
-	if signalWordCacheSize.Load() < signalWordCacheCap {
-		if _, loaded := signalWordCache.LoadOrStore(word, out); !loaded {
-			signalWordCacheSize.Add(1)
-		}
+	if !out && models.MemoKeySafe(word) {
+		models.MemoStore(&signalWordCache, &signalWordCacheSize,
+			signalWordCacheCap, word, out)
+	} else {
+		models.MemoHashStore(&signalWordHashCache, &signalWordHashCacheSize,
+			signalWordCacheCap, word, out)
 	}
 	return out
 }

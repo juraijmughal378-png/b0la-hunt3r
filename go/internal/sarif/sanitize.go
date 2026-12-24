@@ -164,7 +164,6 @@ func scrubText(s string) string {
 	}
 	if strings.Contains(s, "<") {
 		s = xmlSecretRe.ReplaceAllString(s, "<$1>"+redacted+"</$1>")
-		lower = strings.ToLower(s)
 	}
 	if strings.Contains(s, "://") || strings.Contains(s, "//") {
 		s = urlInTextRe.ReplaceAllStringFunc(s, func(m string) string {
@@ -1085,6 +1084,19 @@ func sanitizeProperties(properties map[string]any, depth int) map[string]any {
 
 func normalizeResult(result Result) Result {
 	result.RuleID = cleanRuleID(result.RuleID)
+	// Lane E 2026-12-23: a supplied ruleIndex is stale
+	// the moment rules are sorted/deduped, so it is
+	// dropped here and recomputed in normalizeLog once
+	// the final rules array is known. Kind is the SARIF
+	// result kind enum; anything else is a failure.
+	result.RuleIndex = nil
+	result.Kind = cleanEnum(result.Kind, map[string]bool{
+		"notapplicable": true, "pass": true, "fail": true,
+		"review": true, "open": true, "informational": true,
+	}, "fail")
+	if result.Kind == "notapplicable" {
+		result.Kind = "notApplicable"
+	}
 	result.Level = cleanLevel(result.Level)
 	message := cleanFreeText(result.Message.Text, maxMessageLen)
 	if message == "" {
@@ -1093,7 +1105,9 @@ func normalizeResult(result Result) Result {
 	result.Message = Text{message}
 	if len(result.Locations) == 0 {
 		result.Locations = []Location{{
-			PhysicalLocation: PhysicalLocation{ArtifactLocation: ArtifactLocation{URI: "/"}},
+			PhysicalLocation: PhysicalLocation{
+				ArtifactLocation: ArtifactLocation{URI: "/"},
+				Region:           &Region{StartLine: 1}},
 			LogicalLocations: []LogicalLocation{{Name: "UNKNOWN /", Kind: "function"}},
 		}}
 	}
@@ -1128,6 +1142,15 @@ func normalizeResult(result Result) Result {
 			uri = cleanPath(uri)
 		}
 		location.PhysicalLocation.ArtifactLocation.URI = uri
+		// Lane E 2026-12-23: region.startLine must be
+		// >= 1 for code-scanning ingestion; a missing,
+		// zero or absurd region is repaired, not shipped.
+		if location.PhysicalLocation.Region == nil ||
+			location.PhysicalLocation.Region.StartLine < 1 {
+			location.PhysicalLocation.Region = &Region{StartLine: 1}
+		} else if location.PhysicalLocation.Region.StartLine > 1000000000 {
+			location.PhysicalLocation.Region = &Region{StartLine: 1000000000}
+		}
 		if len(location.LogicalLocations) == 0 {
 			location.LogicalLocations = []LogicalLocation{{Name: "UNKNOWN /", Kind: "function"}}
 		}
@@ -1170,6 +1193,22 @@ func normalizeResult(result Result) Result {
 	}
 	result.Fingerprints = fingerprints
 	result.Properties = sanitizeProperties(result.Properties, 0)
+	// Lane AJ 2026-12-24: analyze and signal results are
+	// never findings, so a hand-built Log cannot marshal a
+	// false authenticity claim under these rule IDs — the
+	// honesty properties are forced, not merely defaulted
+	// by the builders.
+	switch result.RuleID {
+	case RulePolicyViolation, RuleInconclusive,
+		RuleExposureUndeclared, RuleExposureSensitive:
+		result.Properties["isFinding"] = false
+		result.Properties["authenticatedFinding"] = false
+	default:
+		if strings.HasPrefix(result.RuleID, "BOLA_SIGNAL_") {
+			result.Properties["isFinding"] = false
+			result.Properties["authenticatedFinding"] = false
+		}
+	}
 	return result
 }
 
@@ -1292,6 +1331,21 @@ func normalizeLog(log *Log) *Log {
 			}
 			sort.Slice(kept, func(i, j int) bool { return kept[i].ID < kept[j].ID })
 			rules = kept
+		}
+		// Lane E 2026-12-23: ruleIndex is recomputed
+		// against the final (sorted, capped) rules array;
+		// a result whose rule was capped away carries no
+		// index rather than a wrong one.
+		ruleIndexByID := make(map[string]int, len(rules))
+		for i, rule := range rules {
+			ruleIndexByID[rule.ID] = i
+		}
+		for i := range results {
+			if idx, ok := ruleIndexByID[results[i].RuleID]; ok {
+				results[i].RuleIndex = &idx
+			} else {
+				results[i].RuleIndex = nil
+			}
 		}
 
 		out.Runs = append(out.Runs, Run{

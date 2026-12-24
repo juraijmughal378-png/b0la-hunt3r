@@ -97,29 +97,58 @@ func IssuesToSARIF(issues []Issue) *sarif.Log {
 		return a.Message < b.Message
 	})
 
-	results := []sarif.Result{}
+	// Lane E 2026-12-23: rules are resolved before
+	// results so each result can carry its ruleIndex;
+	// exact duplicate rendered results collapse to one,
+	// and the fingerprint excludes the level so a
+	// warning promoted to an error stays the same alert.
 	ruleLevel := map[string]string{}
 	for _, issue := range sorted {
 		code := sarifRuleID(issue.Code)
-		level := sarifLevel(issue.Severity)
-		if ruleLevel[code] != "error" {
+		if level := sarifLevel(issue.Severity); ruleLevel[code] != "error" {
 			ruleLevel[code] = level
 		}
+	}
+	codes := make([]string, 0, len(ruleLevel))
+	for code := range ruleLevel {
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+	ruleIndexByCode := make(map[string]int, len(codes))
+	for i, code := range codes {
+		ruleIndexByCode[code] = i
+	}
+
+	results := []sarif.Result{}
+	seenResult := map[string]bool{}
+	for _, issue := range sorted {
+		code := sarifRuleID(issue.Code)
+		level := sarifLevel(issue.Severity)
 		findingID := sarifFindingID(reportableFindingID(strings.TrimSpace(issue.FindingID)))
 		location := findingID
 		if location == "" {
 			location = sarifDocumentLocation
 		}
 		message := sarifMessage(issue.Message, code)
+		dedupeKey := strings.Join(
+			[]string{code, level, location, message}, "\x00")
+		if seenResult[dedupeKey] {
+			continue
+		}
+		seenResult[dedupeKey] = true
 		sum := sha256.Sum256([]byte(strings.Join(
-			[]string{code, level, location, message}, "\x00")))
+			[]string{code, location, message}, "\x00")))
+		ruleIndex := ruleIndexByCode[code]
 		results = append(results, sarif.Result{
-			RuleID:  code,
-			Level:   level,
-			Message: sarif.Text{Text: message},
+			RuleID:    code,
+			RuleIndex: &ruleIndex,
+			Kind:      "fail",
+			Level:     level,
+			Message:   sarif.Text{Text: message},
 			Locations: []sarif.Location{{
 				PhysicalLocation: sarif.PhysicalLocation{
-					ArtifactLocation: sarif.ArtifactLocation{URI: location}},
+					ArtifactLocation: sarif.ArtifactLocation{URI: location},
+					Region:           &sarif.Region{StartLine: 1}},
 				LogicalLocations: []sarif.LogicalLocation{{
 					Name: location, Kind: "finding"}},
 			}},
@@ -130,20 +159,22 @@ func IssuesToSARIF(issues []Issue) *sarif.Log {
 				"code":      code,
 				"findingId": findingID,
 				"severity":  level,
+				// Lane BD 2026-12-24: a lint issue is
+				// not a finding and nothing here checks
+				// a pack manifest/signature.
+				"isFinding":            false,
+				"authenticatedFinding": false,
 			},
 		})
 	}
 
-	codes := make([]string, 0, len(ruleLevel))
-	for code := range ruleLevel {
-		codes = append(codes, code)
-	}
-	sort.Strings(codes)
 	rules := []sarif.Rule{}
 	for _, code := range codes {
 		rules = append(rules, sarif.Rule{
-			ID:   code,
-			Name: code,
+			ID: code,
+			// SARIF asks reportingDescriptor.name to be
+			// a PascalCase single word (lane E).
+			Name: laneESarifRuleName(code),
 			ShortDescription: sarif.Text{
 				Text: "Report lint issue: " + code + "."},
 			FullDescription: sarif.Text{
@@ -241,13 +272,11 @@ func sarifMessage(message, code string) string {
 	if message == "" {
 		return code
 	}
-	lower := strings.ToLower(message)
+	// Lane E 2026-12-23: every placeholder span form
+	// ([your ...], <client ...>, ${...}, {{...}}), not
+	// only [insert/<insert, can carry a pasted secret.
 	if len(secretKindsIn(message)) > 0 ||
-		strings.Contains(lower, "[insert") ||
-		strings.Contains(lower, "[todo") ||
-		strings.Contains(lower, "[tbd") ||
-		strings.Contains(lower, "<insert") ||
-		strings.Contains(message, "{{") {
+		laneESarifPlaceholderSpan(message) {
 		return "[redacted]"
 	}
 	// Wave3A 2026-12-22: ESC/control/bidi content is

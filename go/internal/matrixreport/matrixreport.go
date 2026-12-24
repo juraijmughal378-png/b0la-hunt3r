@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // Row is one authorization-matrix check result. The JSON
@@ -99,8 +100,48 @@ func countRows(rows []Row) counts {
 // demoted to its verdict bucket instead of promoted.
 func effectiveReportable(row Row) bool {
 	return row.Reportable && verdictIs(row.Verdict, "CONFIRMED") &&
-		!nonReportableClass(row.Class)
+		!nonReportableClass(row.Class) && !nonConfirmingRule(row.Rule)
 }
+
+// nonConfirmingRule reports whether the row's rule is a
+// known non-confirming oracle rule (binding downgrade,
+// shared baseline, refusal, ...). Such a rule beside a
+// CONFIRMED verdict is a relabelled row: the oracle
+// downgraded or refused, so the row can never be a
+// finding or candidate however its flags were edited.
+// Unknown free-text rules bind nothing (legacy rows).
+// The shared set lives in proofcontract (2026-12-24) so
+// this surface cannot drift from pack validation.
+func nonConfirmingRule(rule string) bool {
+	return proofcontract.IsNonConfirmingRule(
+		proofcontract.NormalizeRuleName(rule))
+}
+
+// EffectiveReportable is effectiveReportable for other
+// surfaces rendering the same rows (clientreport counts
+// and tables): the raw Reportable flag alone never
+// counts — verdict, class and rule must all agree the
+// row is a finding (lane AY 2026-12-24).
+func EffectiveReportable(row Row) bool {
+	return effectiveReportable(row)
+}
+
+// EffectiveCandidate is effectiveCandidate for other
+// surfaces rendering the same rows.
+func EffectiveCandidate(row Row) bool {
+	return effectiveCandidate(row)
+}
+
+// authenticityNote is stated on the face of both
+// formats: this report renders matrix JSON rows supplied
+// to it; it is not a signed evidence pack and checks no
+// manifest or signature.
+const authenticityNote = "This report is rendered from matrix JSON rows " +
+	"supplied to it; it is not a signed evidence pack, no manifest or " +
+	"signature was checked, and pack authenticity is not verified by " +
+	"this report. Authenticated findings travel as evidence packs " +
+	"verified with verify-pack (and --signature with an out-of-band " +
+	"public key)."
 
 // effectiveCandidate mirrors that rule for candidates:
 // confirmed once, not reportable. A candidate flag on a
@@ -108,7 +149,7 @@ func effectiveReportable(row Row) bool {
 func effectiveCandidate(row Row) bool {
 	return !effectiveReportable(row) && row.Candidate &&
 		verdictIs(row.Verdict, "CONFIRMED") &&
-		!nonReportableClass(row.Class)
+		!nonReportableClass(row.Class) && !nonConfirmingRule(row.Rule)
 }
 
 func nonReportableClass(class string) bool {
@@ -225,7 +266,8 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	b.WriteString("> Verification-first: a check is a **finding** only when it is\n")
 	b.WriteString("> reportable — confirmed under the second-run reproduction rule.\n")
 	b.WriteString("> Candidates and inconclusive checks are listed for triage and\n")
-	b.WriteString("> are not confirmed issues.\n\n")
+	b.WriteString("> are not confirmed issues.\n")
+	fmt.Fprintf(&b, "> %s\n\n", authenticityNote)
 
 	b.WriteString("## Scope\n\n")
 	fmt.Fprintf(&b, "- Owner identity: %s\n", identityOrUnspecified(owner))
@@ -244,12 +286,12 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	if len(rows) == 0 {
 		b.WriteString("No checks were recorded.\n\n")
 	} else {
-		b.WriteString("| Check | Method | Verdict | Class | Reportable | Candidate | Cleanup verified | Duration (ms) | Detail |\n")
-		b.WriteString("| --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n")
+		b.WriteString("| Check | Method | Verdict | Class | Rule | Reportable | Candidate | Cleanup verified | Duration (ms) | Detail |\n")
+		b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | ---: | --- |\n")
 		for _, row := range rows {
-			fmt.Fprintf(&b, "| %s | %s | %s | %s | %t | %t | %t | %d | %s |\n",
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %t | %t | %t | %d | %s |\n",
 				cell(row.Name), cell(row.Method), cell(row.Verdict),
-				cell(classLabel(row)), effectiveReportable(row),
+				cell(classLabel(row)), cell(ruleOrDash(row.Rule)), effectiveReportable(row),
 				effectiveCandidate(row),
 				row.CleanupVerified, row.DurationMillis, cell(row.Detail))
 		}
@@ -271,6 +313,11 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 		}
 		if strings.TrimSpace(row.Detail) != "" {
 			fmt.Fprintf(&b, "- Evidence: %s\n", inline(row.Detail))
+		}
+		if !row.CleanupVerified {
+			b.WriteString("- ⚠ Cleanup unverified for this finding: the test " +
+				"object may not have been restored to its original state " +
+				"(see Cleanup below).\n")
 		}
 		b.WriteString("- Fix:\n")
 		b.WriteString("  - Enforce ownership in the data layer with a scoped lookup — " +
@@ -320,6 +367,16 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	}
 
 	return b.String()
+}
+
+// ruleOrDash shows the recorded oracle rule verbatim
+// (scrubbed by the renderers) so shared/binding/refusal
+// reasons are visible on triage rows, "-" when unrecorded.
+func ruleOrDash(rule string) string {
+	if strings.TrimSpace(rule) == "" {
+		return "-"
+	}
+	return rule
 }
 
 func identityOrUnspecified(identity string) string {

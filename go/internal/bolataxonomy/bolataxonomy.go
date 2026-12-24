@@ -73,6 +73,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // Operational families. FamilyUnclassified is not a family: it
@@ -138,9 +140,16 @@ const (
 	// finding is unclassified at unknown severity, explicitly
 	// not info-downgraded on bad data.
 	ReasonSharedNotDowngraded = "shared-by-design-not-downgraded"
-	ReasonActionDerived       = "action-derived-from-method"
-	ReasonMethodActionClash   = "method-action-mismatch"
-	ReasonPrecedence          = "precedence"
+	// ReasonNonConfirmingRule marks a descriptor whose
+	// supplied oracle rule decides against a finding
+	// (binding downgrade, shared baseline, refusal), or
+	// whose supplied verdict is not confirmed: not a
+	// confirmed finding, so no family (lane AY
+	// 2026-12-24).
+	ReasonNonConfirmingRule = "non-confirming-rule"
+	ReasonActionDerived     = "action-derived-from-method"
+	ReasonMethodActionClash = "method-action-mismatch"
+	ReasonPrecedence        = "precedence"
 )
 
 // familyOrder is the fixed reporting order for summaries:
@@ -184,6 +193,18 @@ type Descriptor struct {
 	ActionKind         string `json:"action_kind"`
 	PrivilegeDirection string `json:"privilege_direction"`
 	SharedByDesign     bool   `json:"shared_by_design"`
+	// Verdict and Rule are the oracle verdict/rule that
+	// confirmed the finding, when the caller records
+	// them (optional; absent keeps the historical
+	// descriptor-only behaviour). When supplied, a
+	// non-confirmed verdict or a known non-confirming
+	// rule (binding downgrade, shared baseline, ...)
+	// makes the descriptor unclassified and downgraded:
+	// classification must not mint a family for access
+	// the oracle refused to confirm (lane AY
+	// 2026-12-24). Unknown free-text rules bind nothing.
+	Verdict string `json:"verdict,omitempty"`
+	Rule    string `json:"rule,omitempty"`
 }
 
 // Classification is the result for one Descriptor. The
@@ -450,6 +471,32 @@ func Classify(d Descriptor) Classification {
 			"explicit action kind "+action+" disagrees with method "+
 				strings.ToUpper(strings.TrimSpace(d.Method))+
 				" ("+verbAction+"); explicit action kind used")
+	}
+
+	// Rule 1b: a supplied verdict/rule that does not
+	// confirm is not a confirmed finding, whatever the
+	// descriptor shape says.
+	if verdict := strings.ToLower(strings.TrimSpace(d.Verdict)); verdict != "" &&
+		verdict != proofcontract.VerdictConfirmed {
+		out.Downgraded = true
+		out.SeverityHint = SeverityInfo
+		out.FixRecommendation = fixByFamily[FamilyUnclassified]
+		out.ReasonCodes = append(out.ReasonCodes, ReasonNonConfirmingRule)
+		out.Reasons = append(out.Reasons,
+			"unclassified: supplied verdict is not confirmed, so this is "+
+				"not a confirmed finding and belongs in no family")
+		return out
+	}
+	if rule := proofcontract.NormalizeRuleName(d.Rule); rule != "" &&
+		proofcontract.IsNonConfirmingRule(rule) {
+		out.Downgraded = true
+		out.SeverityHint = SeverityInfo
+		out.FixRecommendation = fixByFamily[FamilyUnclassified]
+		out.ReasonCodes = append(out.ReasonCodes, ReasonNonConfirmingRule)
+		out.Reasons = append(out.Reasons,
+			"unclassified: oracle rule "+rule+" does not confirm a "+
+				"finding, so this belongs in no family")
+		return out
 	}
 
 	// Rule 2: intended sharing is not a BOLA family.

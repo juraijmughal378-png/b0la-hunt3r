@@ -108,11 +108,13 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 		artifact, logical := subjectParts(in.Subject)
 		results = append(results, Result{
 			RuleID:  ruleID,
+			Kind:    "fail",
 			Level:   level,
 			Message: Text{message},
 			Locations: []Location{{
 				PhysicalLocation: PhysicalLocation{
-					ArtifactLocation: ArtifactLocation{URI: artifact}},
+					ArtifactLocation: ArtifactLocation{URI: artifact},
+					Region:           &Region{StartLine: 1}},
 				LogicalLocations: []LogicalLocation{{
 					Name: logical, Kind: "function"}},
 			}},
@@ -124,6 +126,11 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 				"verdict": verdict,
 				"subject": logical,
 				"loud":    in.Loud,
+				// Lane AG 2026-12-24: machine-readable
+				// honesty — a signal is never an
+				// authenticated finding.
+				"isFinding":            false,
+				"authenticatedFinding": false,
 			},
 		})
 	}
@@ -133,6 +140,17 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 	}
 	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
 	results = sortAndDedupeResults(results)
+	// Lane E 2026-12-23: ruleIndex against the sorted
+	// rules array, matching marshal-time normalisation.
+	ruleIndexByID := make(map[string]int, len(rules))
+	for i, rule := range rules {
+		ruleIndexByID[rule.ID] = i
+	}
+	for i := range results {
+		if idx, ok := ruleIndexByID[results[i].RuleID]; ok {
+			results[i].RuleIndex = &idx
+		}
+	}
 	return &Log{
 		Version: "2.1.0",
 		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",

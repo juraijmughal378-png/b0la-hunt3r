@@ -120,7 +120,7 @@ func placeholderValue(v string) bool {
 			return true
 		}
 	}
-	stripped := strings.NewReplacer("-", "", "_", "", ".", "").Replace(lower)
+	stripped := perfReplacer1.Replace(lower)
 	if len(stripped) < 8 {
 		return false
 	}
@@ -331,10 +331,6 @@ func canonicalValue(v string) string {
 		return sign + digits
 	}
 	return v
-}
-
-func normalise(name string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(name), "_", ""), "-", "")
 }
 
 // confusableLatin maps Cyrillic/Greek letters that render
@@ -1510,3 +1506,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "", ".", "")

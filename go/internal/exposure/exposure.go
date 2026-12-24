@@ -111,15 +111,6 @@ var homoglyphs = map[rune]rune{
 	'Ý': 'Y', 'Ñ': 'N', 'Ç': 'C',
 }
 
-// normalizeFieldName undoes obfuscation spellings of a field
-// name before tokenising: percent-encoding (bounded passes, so
-// double encoding unwraps but a hostile name cannot loop),
-// fullwidth ASCII, zero-width/format characters, and homoglyph
-// letters. A literal percent that is not valid encoding stays.
-func normalizeFieldName(name string) string {
-	return normalizeFieldNameMode(name, true)
-}
-
 func normalizeFieldNameMode(name string, foldLeet bool) string {
 	for pass := 0; pass < 3; pass++ {
 		decoded, changed := percentDecodeOnce(name)
