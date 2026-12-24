@@ -1,6 +1,7 @@
 package evidence
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -45,18 +46,36 @@ import (
 // An existing non-empty directory is refused: the
 // finding counter resets per run, so reusing a pack
 // directory would silently overwrite an earlier run's
-// pack.
+// pack. The emptiness check alone cannot promise that
+// under concurrency (race sweep 2026-12-23: six writers
+// on one fresh directory, four reported success and
+// their artefacts interleaved), so the first artefact
+// is created exclusively — the O_EXCL create is the
+// atomic claim on the directory, in-process and across
+// processes alike, and every loser is refused with the
+// same non-empty error instead of overwriting.
 func WritePack(dir string, pack Pack) error {
 	d, err := safefile.CreateDir(dir, 0o755)
 	if err != nil {
-		return err
+		// No raw OS error (lane D): it carries the
+		// supplied pack path verbatim into CLI output.
+		switch {
+		case errors.Is(err, safefile.ErrSymlinkDir):
+			return fmt.Errorf("evidence: pack directory is a symlink; refusing to write through it")
+		case errors.Is(err, safefile.ErrNotDirectory):
+			return fmt.Errorf("evidence: pack path exists and is not a directory; refusing")
+		default:
+			return fmt.Errorf("evidence: cannot create pack directory")
+		}
 	}
 	defer d.Close()
-	names, err := d.Names()
-	if err != nil {
-		return err
+	// Bounded listing (lane D): emptiness needs one
+	// name, not a hostile directory's whole listing.
+	names, err := d.NamesLimit(1)
+	if err != nil && !errors.Is(err, safefile.ErrTooManyEntries) {
+		return fmt.Errorf("evidence: reading pack directory failed")
 	}
-	if len(names) > 0 {
+	if len(names) > 0 || errors.Is(err, safefile.ErrTooManyEntries) {
 		return fmt.Errorf("evidence pack dir already exists and is not empty; refusing to overwrite")
 	}
 	files := map[string][]byte{
@@ -70,6 +89,16 @@ func WritePack(dir string, pack Pack) error {
 	if sarifRaw, err := pack.SARIF(); err == nil {
 		files["report.sarif"] = sarifRaw
 	}
+	// Claim the directory with the contract artefact:
+	// exclusive creation decides the single writer when
+	// several race on one fresh directory (see above).
+	if err := d.WriteFileExclusive(packverify.PackFile, files[packverify.PackFile], 0o644); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("evidence pack dir already exists and is not empty; refusing to overwrite")
+		}
+		return fmt.Errorf("evidence: writing pack artefact %s failed", packverify.PackFile)
+	}
+	delete(files, packverify.PackFile)
 	ordered := make([]string, 0, len(files))
 	for name := range files {
 		ordered = append(ordered, name)
@@ -81,7 +110,7 @@ func WritePack(dir string, pack Pack) error {
 			mode = 0o755
 		}
 		if err := d.WriteFileAtomic(name, files[name], mode); err != nil {
-			return err
+			return fmt.Errorf("evidence: writing pack artefact %s failed", name)
 		}
 	}
 	// Integrity manifest last, sealed over the same
@@ -89,7 +118,7 @@ func WritePack(dir string, pack Pack) error {
 	// into — never re-resolved by path, so a directory
 	// swapped in after the artefact writes cannot get
 	// itself sealed or receive the manifest.
-	if _, err := writeManifestIn(d); err != nil {
+	if _, err := writeManifestIn(d, 0o644, false); err != nil {
 		return err
 	}
 	return nil

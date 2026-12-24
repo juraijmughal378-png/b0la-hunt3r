@@ -23,6 +23,24 @@
 // hand-edited pack cannot smuggle a raw marker, token
 // or private value into a client deliverable.
 //
+// Pack integrity/authenticity (2026-12-24): this
+// package receives packs in memory, never pack
+// directories, so it cannot see a manifest.json or a
+// signature file and must not imply it checked either.
+// Callers that did check (e.g. packverify.VerifyDir on
+// the pack directory) may pass the outcome per pack via
+// Input.PackIntegrity; it is rendered verbatim as a
+// caller-supplied fact. When nothing is supplied the
+// report says so. There is deliberately no
+// "signature verified" state: no key reaches this
+// package, so pack authenticity is never claimed — a
+// verified manifest proves hash-chain integrity of the
+// pack files, not who produced them, and a present
+// signature file is labelled present-but-not-verified.
+// Pack generated_at / run_timestamps are surfaced as
+// what they are: timestamps recorded inside an unsigned
+// pack, i.e. the generating tool's attestation.
+//
 // Pure and offline: deterministic for the same inputs
 // (no wall clock — the report date is operator-supplied
 // or omitted), no network I/O, inputs never mutated.
@@ -52,8 +70,175 @@ type Input struct {
 	Owner      string
 	AccessedAs string
 	Packs      []proofcontract.Pack
-	Matrix     []matrixreport.Row
-	MLRanking  *MLRankingSummary // optional; synthetic-labelled ranking summary
+	// PackIntegrity, when non-nil, is parallel to Packs:
+	// the caller's manifest/signature check outcome for
+	// each pack (see PackIntegrity). Nil (the CLI today)
+	// renders every pack as "status not supplied".
+	PackIntegrity []PackIntegrity
+	Matrix        []matrixreport.Row
+	MLRanking     *MLRankingSummary // optional; synthetic-labelled ranking summary
+	// IncludeTaxonomy opts in to the finding-taxonomy
+	// section (Markdown and HTML): confirmed findings
+	// grouped by the shape of the broken check. Off by
+	// default so existing reports are unchanged.
+	// Descriptors are completed only from what each pack
+	// proves (see CompleteTaxonomyDescriptor);
+	// identifier location and shared-by-design are never
+	// guessed, so a horizontal finding with no location
+	// in its pack renders unclassified with the reason
+	// shown rather than forced into a family. Callers
+	// who ran the test and know the shape can render
+	// RenderTaxonomySection/HTML directly with full
+	// descriptors, or classify with the taxonomy CLI.
+	IncludeTaxonomy bool
+}
+
+// ManifestStatus is what the caller established about
+// a pack directory's manifest.json (packverify). The
+// zero value means the caller supplied nothing, which
+// is rendered as exactly that — never as verified.
+type ManifestStatus string
+
+const (
+	ManifestNotSupplied ManifestStatus = ""
+	// ManifestAbsent: no manifest.json beside the pack.
+	ManifestAbsent ManifestStatus = "absent"
+	// ManifestVerified: caller verified the hash-chain
+	// manifest (integrity of the files, not authenticity
+	// of the producer — the manifest is unsigned).
+	ManifestVerified ManifestStatus = "verified"
+	// ManifestInvalid: a manifest was present and failed
+	// verification; pack contents are untrusted.
+	ManifestInvalid ManifestStatus = "invalid"
+	// ManifestConflicting is set only by Build, when
+	// duplicate copies of one pack disagreed. Callers
+	// may not supply it.
+	ManifestConflicting ManifestStatus = "conflicting"
+)
+
+// SignatureStatus is what the caller established about
+// a signature file beside the pack. There is no
+// "verified" value by design: this package holds no
+// key, so it cannot verify a signature and never
+// claims pack authenticity.
+type SignatureStatus string
+
+const (
+	SignatureNotSupplied SignatureStatus = ""
+	// SignatureAbsent: no signature file beside the pack.
+	SignatureAbsent SignatureStatus = "absent"
+	// SignaturePresentUnverified: a signature file exists
+	// but was not verified against any key.
+	SignaturePresentUnverified SignatureStatus = "present_unverified"
+	// SignatureConflicting is set only by Build (see
+	// ManifestConflicting). Callers may not supply it.
+	SignatureConflicting SignatureStatus = "conflicting"
+)
+
+// PackIntegrity is the caller-supplied integrity
+// labelling for one pack. It is a statement about what
+// the caller checked, rendered as such; Build validates
+// the enum values and refuses anything else rather than
+// printing caller free text as an integrity claim.
+type PackIntegrity struct {
+	Manifest  ManifestStatus
+	Signature SignatureStatus
+}
+
+func (pi PackIntegrity) validate() error {
+	switch pi.Manifest {
+	case ManifestNotSupplied, ManifestAbsent, ManifestVerified, ManifestInvalid:
+	default:
+		return fmt.Errorf("unknown manifest status %q", string(pi.Manifest))
+	}
+	switch pi.Signature {
+	case SignatureNotSupplied, SignatureAbsent, SignaturePresentUnverified:
+	default:
+		return fmt.Errorf("unknown signature status %q", string(pi.Signature))
+	}
+	return nil
+}
+
+// mergeIntegrity folds a duplicate copy's labelling
+// into the kept one: not-supplied yields to a supplied
+// fact, equal facts stay, and two different supplied
+// facts become conflicting — the report must not pick
+// the more flattering copy.
+func mergeIntegrity(a, b PackIntegrity) PackIntegrity {
+	mergeManifest := func(x, y ManifestStatus) ManifestStatus {
+		switch {
+		case x == ManifestNotSupplied:
+			return y
+		case y == ManifestNotSupplied || x == y:
+			return x
+		default:
+			return ManifestConflicting
+		}
+	}
+	mergeSignature := func(x, y SignatureStatus) SignatureStatus {
+		switch {
+		case x == SignatureNotSupplied:
+			return y
+		case y == SignatureNotSupplied || x == y:
+			return x
+		default:
+			return SignatureConflicting
+		}
+	}
+	return PackIntegrity{
+		Manifest:  mergeManifest(a.Manifest, b.Manifest),
+		Signature: mergeSignature(a.Signature, b.Signature),
+	}
+}
+
+// integrityLabel is the one honest sentence rendered
+// per pack in both formats. It always ends by denying
+// an authenticity claim: nothing in this package can
+// establish who produced a pack.
+func integrityLabel(pi PackIntegrity) string {
+	var manifest string
+	switch pi.Manifest {
+	case ManifestAbsent:
+		manifest = "no manifest.json supplied with the pack"
+	case ManifestVerified:
+		manifest = "manifest verified by the caller (hash-chain integrity of the pack files only; the manifest is unsigned)"
+	case ManifestInvalid:
+		manifest = "manifest supplied but FAILED verification — treat the pack contents as untrusted"
+	case ManifestConflicting:
+		manifest = "duplicate copies disagreed on manifest status"
+	default: // not supplied, or a hand-built Report value
+		manifest = "manifest status not supplied to this report"
+	}
+	var signature string
+	switch pi.Signature {
+	case SignatureAbsent:
+		signature = "no signature file"
+	case SignaturePresentUnverified:
+		signature = "signature file present but NOT verified (no key supplied to this report)"
+	case SignatureConflicting:
+		signature = "duplicate copies disagreed on signature status"
+	default:
+		signature = "signature status not supplied to this report"
+	}
+	return "Pack integrity: " + manifest + "; " + signature +
+		"; pack authenticity is not verified by this report."
+}
+
+// packTimingLabel surfaces the pack's own timestamps
+// as the unsigned attestation they are.
+func packTimingLabel(p proofcontract.Pack) string {
+	generated := strings.TrimSpace(p.GeneratedAt)
+	if generated == "" {
+		generated = "not recorded in the pack"
+	}
+	label := "Pack generated_at (as recorded in the pack): " + generated
+	if len(p.Reproduction.RunTimestamps) > 0 {
+		label += "; per-run timestamps (as recorded in the pack): " +
+			strings.Join(p.Reproduction.RunTimestamps, ", ")
+	} else {
+		label += "; per-run timestamps not recorded in the pack"
+	}
+	return label + ". Timestamps are the generating tool's attestation inside an unsigned pack, not independently verified."
 }
 
 // Finding is one confirmed, contract-valid pack,
@@ -61,6 +246,9 @@ type Input struct {
 type Finding struct {
 	Pack  proofcontract.Pack
 	Class string // derived: see deriveClass
+	// Integrity is the merged caller-supplied labelling
+	// for this finding's pack (zero = not supplied).
+	Integrity PackIntegrity
 }
 
 // Report is the aggregated, validated result.
@@ -72,9 +260,15 @@ type Report struct {
 	AccessedAs string
 	Findings   []Finding // confirmed only, severity-sorted
 	Excluded   []proofcontract.Pack
-	Duplicates int
-	Matrix     []matrixreport.Row
-	MLRanking  *MLRankingSummary
+	// ExcludedIntegrity is parallel to Excluded.
+	ExcludedIntegrity []PackIntegrity
+	Duplicates        int
+	Matrix            []matrixreport.Row
+	MLRanking         *MLRankingSummary
+	// IncludeTaxonomy mirrors Input.IncludeTaxonomy:
+	// when true, Markdown and HTML both carry the
+	// finding-taxonomy section over Findings.
+	IncludeTaxonomy bool
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -99,20 +293,30 @@ func Build(in Input) (Report, error) {
 	if len(in.Packs) == 0 && len(in.Matrix) == 0 {
 		return Report{}, fmt.Errorf("client report needs at least one evidence pack or matrix row")
 	}
+	if in.PackIntegrity != nil && len(in.PackIntegrity) != len(in.Packs) {
+		return Report{}, fmt.Errorf("pack integrity labelling has %d entries for %d packs; supply one per pack or none",
+			len(in.PackIntegrity), len(in.Packs))
+	}
+	for i, pi := range in.PackIntegrity {
+		if err := pi.validate(); err != nil {
+			return Report{}, fmt.Errorf("evidence pack %d integrity labelling: %w", i+1, err)
+		}
+	}
 	// Scrub stored header/matrix fields, not only at
 	// render time, so the Report value itself never
 	// carries a raw secret to another consumer
 	// (reviewer second pass, 2026-12-20).
 	r := Report{
-		Title:      scrub(strings.TrimSpace(in.Title)),
-		Client:     scrub(strings.TrimSpace(in.Client)),
-		Date:       scrub(strings.TrimSpace(in.Date)),
-		Owner:      scrub(strings.TrimSpace(in.Owner)),
-		AccessedAs: scrub(strings.TrimSpace(in.AccessedAs)),
-		Matrix:     sanitizeMatrix(in.Matrix),
-		MLRanking:  copyMLRanking(in.MLRanking),
-		BySeverity: map[string]int{},
-		ByClass:    map[string]int{},
+		Title:           scrub(strings.TrimSpace(in.Title)),
+		Client:          scrub(strings.TrimSpace(in.Client)),
+		Date:            scrub(strings.TrimSpace(in.Date)),
+		Owner:           scrub(strings.TrimSpace(in.Owner)),
+		AccessedAs:      scrub(strings.TrimSpace(in.AccessedAs)),
+		Matrix:          sanitizeMatrix(in.Matrix),
+		MLRanking:       copyMLRanking(in.MLRanking),
+		IncludeTaxonomy: in.IncludeTaxonomy,
+		BySeverity:      map[string]int{},
+		ByClass:         map[string]int{},
 	}
 	if r.Title == "" {
 		r.Title = "Access-control security assessment"
@@ -124,7 +328,9 @@ func Build(in Input) (Report, error) {
 	}
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
-	seen := map[string]int{} // duplicate key -> index in Findings (-1: excluded)
+	// duplicate key -> index in Findings, or -(index+1)
+	// into Excluded for a non-confirmed pack.
+	seen := map[string]int{}
 	addScope := func(pack proofcontract.Pack) {
 		for _, h := range pack.Safety.ScopeHosts {
 			hosts[strings.ToLower(strings.TrimSpace(h))] = true
@@ -137,6 +343,10 @@ func Build(in Input) (Report, error) {
 		}
 	}
 	for i, rawPack := range in.Packs {
+		var integrity PackIntegrity
+		if in.PackIntegrity != nil {
+			integrity = in.PackIntegrity[i]
+		}
 		// Sanitise before validating (2026-12-17): the
 		// proof contract is fail-closed on a raw canary
 		// marker anywhere in a pack, but a hand-edited
@@ -159,6 +369,16 @@ func Build(in Input) (Report, error) {
 			// the report never understates what was
 			// exercised.
 			addScope(pack)
+			// Integrity labelling merges across copies
+			// (2026-12-24): a supplied fact fills a
+			// not-supplied one, disagreement is labelled
+			// conflicting rather than resolved flatteringly.
+			if idx >= 0 {
+				r.Findings[idx].Integrity = mergeIntegrity(r.Findings[idx].Integrity, integrity)
+			} else {
+				ex := -idx - 1
+				r.ExcludedIntegrity[ex] = mergeIntegrity(r.ExcludedIntegrity[ex], integrity)
+			}
 			// A duplicate copy carrying a higher severity
 			// must not be silently downgraded by whichever
 			// copy arrived first: keep the graver pack.
@@ -167,7 +387,7 @@ func Build(in Input) (Report, error) {
 				old := r.Findings[idx]
 				r.BySeverity[canonicalSeverity(old.Pack.Finding.Severity)]--
 				r.ByClass[old.Class]--
-				f := Finding{Pack: pack, Class: deriveClass(pack)}
+				f := Finding{Pack: pack, Class: deriveClass(pack), Integrity: old.Integrity}
 				r.Findings[idx] = f
 				r.BySeverity[canonicalSeverity(pack.Finding.Severity)]++
 				r.ByClass[f.Class]++
@@ -176,8 +396,9 @@ func Build(in Input) (Report, error) {
 			continue
 		}
 		if pack.Oracle.Verdict != proofcontract.VerdictConfirmed {
-			seen[key] = -1
+			seen[key] = -(len(r.Excluded) + 1)
 			r.Excluded = append(r.Excluded, pack)
+			r.ExcludedIntegrity = append(r.ExcludedIntegrity, integrity)
 			// Lane G 2026-12-23: an excluded pack was
 			// still exercised against the target, so its
 			// hosts/methods/writes belong in the scope
@@ -194,7 +415,7 @@ func Build(in Input) (Report, error) {
 			continue
 		}
 		seen[key] = len(r.Findings)
-		f := Finding{Pack: pack, Class: deriveClass(pack)}
+		f := Finding{Pack: pack, Class: deriveClass(pack), Integrity: integrity}
 		r.Findings = append(r.Findings, f)
 		r.BySeverity[canonicalSeverity(pack.Finding.Severity)]++
 		r.ByClass[f.Class]++
@@ -352,12 +573,18 @@ func deriveClass(pack proofcontract.Pack) string {
 
 // matrixCounts buckets matrix rows without double
 // counting: reportable, then candidate, then verdict.
+// Reportable/candidate are the effective flags
+// (matrixreport.EffectiveReportable/Candidate): a
+// hand-edited row claiming reportable beside a
+// non-confirming verdict, a downgrade class or a known
+// non-confirming rule is demoted to its verdict bucket,
+// never counted as a finding (lane AY 2026-12-24).
 func (r Report) matrixCounts() (reportable, candidates, inconclusive, notConfirmed, other int) {
 	for _, row := range r.Matrix {
 		switch {
-		case row.Reportable:
+		case matrixreport.EffectiveReportable(row):
 			reportable++
-		case row.Candidate:
+		case matrixreport.EffectiveCandidate(row):
 			candidates++
 		case verdictIs(row.Verdict, "INCONCLUSIVE"):
 			inconclusive++
@@ -496,30 +723,51 @@ func containsFoldAny(s string, needles ...string) bool {
 // ANSI/control and bidi/zero-width format characters are
 // stripped so free text cannot spoof the rendered report.
 func scrub(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f ||
-			r == 0x00ad || r == 0x061c || r == 0x180e ||
-			(r >= 0x200b && r <= 0x200f) || r == 0x2028 || r == 0x2029 ||
-			(r >= 0x202a && r <= 0x202e) || (r >= 0x2060 && r <= 0x2064) ||
-			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, s)
-	// Each regex below is gated on a substring any match
-	// must contain (see containsFoldAny); the gates are
-	// necessary conditions, so redaction is unchanged.
+	if needsStrip(s) {
+		s = strings.Map(func(r rune) rune {
+			if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f ||
+				r == 0x00ad || r == 0x061c || r == 0x180e ||
+				(r >= 0x200b && r <= 0x200f) || r == 0x2028 || r == 0x2029 ||
+				(r >= 0x202a && r <= 0x202e) || (r >= 0x2060 && r <= 0x2064) ||
+				(r >= 0x2066 && r <= 0x2069) || r == 0xfeff {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	// Each regex below is gated on an exact necessary
+	// condition for it to change the string (lane BS
+	// scans in scrub_gates_20261224.go), so redaction
+	// is unchanged.
 	if strings.Contains(s, "PRIVATE KEY") {
 		s = pemRe.ReplaceAllString(s, "[redacted-private-key]")
 	}
-	s = replay.MaskCanaries(s)
-	if containsFoldAny(s, "b0la-canary-") {
+	// MaskCanaries gate (2026-12-24, lane AU): it was
+	// ~63% of Build's allocation objects for 100 packs,
+	// mostly per-call lowercasing inside the encoded-
+	// marker scan, and scrub runs on every short field
+	// (severity, CWE, method, identity, ...). Skipping
+	// is exact, not heuristic: without '%', '&' or '\'
+	// and without "canary" under case folding (the
+	// fold check also answers true for any non-ASCII,
+	// covering homoglyph/fullwidth spellings), no plain
+	// or encoded-character marker spelling can match,
+	// leaving only a base64/hex echo of the whole
+	// marker. A marker is 44 chars ("b0la-canary-" +
+	// 32 hex), so its shortest echo is a 59-char base64
+	// token (88 hex); a shorter string cannot contain
+	// one and MaskCanaries would return it unchanged.
+	if len(s) >= 59 || strings.ContainsAny(s, "%&\\") ||
+		containsFoldAny(s, "canary") {
+		s = replay.MaskCanaries(s)
+	}
+	if markerVariantGate(s) {
 		s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
 	}
-	if containsFoldAny(s, "authorization", "cookie") {
+	if headerGate(s) {
 		s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
 	}
-	if containsFoldAny(s, "bearer") {
+	if bearerGate(s) {
 		s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
 		s = bearerShortRe.ReplaceAllStringFunc(s, func(m string) string {
 			// Short values redact only when credential-shaped
@@ -531,7 +779,7 @@ func scrub(s string) string {
 			return m
 		})
 	}
-	if containsFoldAny(s, "basic") {
+	if basicGate(s) {
 		s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
 			// Only redact credential-shaped values, not the
 			// prose phrase "basic authentication". A letters-
@@ -558,26 +806,19 @@ func scrub(s string) string {
 			return m
 		})
 	}
-	if strings.Contains(s, "eyJ") {
+	if jwtGate(s) {
 		s = jwtRe.ReplaceAllString(s, "[redacted-jwt]")
 	}
-	if containsFoldAny(s, "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-		"github_pat_", "glpat-", "npm_", "sk-", "k_live_", "k_test_",
-		"akia", "asia", "aiza", "xox", "xapp-", "sg.", "sk",
-		"hooks.slack.com", "api/webhooks/") {
-		// tokenShapeRe is case-sensitive; the fold gate is
-		// a superset, which is the safe direction.
+	if tokenShapeGate(s) {
 		s = tokenShapeRe.ReplaceAllString(s, "[redacted-token]")
 	}
-	// Both label regexes need one of the label words; the
-	// JSON form additionally needs a quote and a colon.
-	if containsFoldAny(s, "authorization", "cookie", "api",
-		"access", "refresh", "auth", "token", "password",
-		"passwd", "pwd", "client", "aws", "secret",
-		"session", "private") {
-		if strings.ContainsAny(s, "\"'") && strings.Contains(s, ":") {
-			s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
-		}
+	// Both label regexes are gated on a redactable label
+	// occurrence (scrub_gates_20261224.go), not merely a
+	// label word appearing in prose.
+	if jsonLabelGate(s) {
+		s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
+	}
+	if labelledGate(s) {
 		s = labelledRe.ReplaceAllStringFunc(s, func(m string) string {
 			parts := labelledRe.FindStringSubmatch(m)
 			if len(parts) != 5 {
@@ -606,13 +847,13 @@ func scrub(s string) string {
 			return m
 		})
 	}
-	if strings.Contains(s, "://") {
+	if urlCredGate(s) {
 		s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
 	}
-	if strings.ContainsAny(s, "?&") && strings.Contains(s, "=") {
+	if querySecretGate(s) {
 		s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	}
-	if strings.Contains(s, "@") {
+	if emailGate(s) {
 		s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	}
 	return s
@@ -664,6 +905,12 @@ func sanitizePack(pack proofcontract.Pack) proofcontract.Pack {
 	// generated_at verbatim), and the Report aliased the
 	// caller's Proof/Write pointers.
 	pack.GeneratedAt = scrub(pack.GeneratedAt)
+	// Run timestamps are rendered (2026-12-24), so they
+	// get the same copy+scrub as generated_at: a secret
+	// hand-edited into one must not reach the report or
+	// a validation error, and the Report must not alias
+	// the caller's slice.
+	pack.Reproduction.RunTimestamps = scrubAll(pack.Reproduction.RunTimestamps)
 	if pack.Proof != nil {
 		proof := *pack.Proof
 		proof.Kind = scrub(proof.Kind)
@@ -961,6 +1208,21 @@ func dash(s string) string {
 	return s
 }
 
+// yesNo renders a boolean in plain English. A client
+// report is not a debug dump: "second clean run
+// confirmed: true" / "Cleanup verified | false" made a
+// non-technical reader (and a screen reader) translate
+// programmer literals, and the accessibility audit
+// listed raw true/false as a residual (Lane G
+// 2026-12-23). Both renderers use this for every
+// boolean they print.
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
 // retestInstructions is the per-finding retest recipe:
 // same identities, same request, fixed behaviour, and
 // the second clean run that made it reportable.
@@ -1067,8 +1329,10 @@ func Markdown(r Report) string {
 		}
 		fmt.Fprintf(&b, "- Proof value SHA-256: `%s` (raw marker/private value never stored or printed)\n",
 			safeHash(p.Canary.MarkerSHA256))
-		fmt.Fprintf(&b, "- Reproductions: %d (second clean run confirmed: %t)\n\n",
-			p.Reproduction.Runs, p.Reproduction.SecondRunConfirmed)
+		fmt.Fprintf(&b, "- Reproductions: %d (second clean run confirmed: %s)\n",
+			p.Reproduction.Runs, yesNo(p.Reproduction.SecondRunConfirmed))
+		fmt.Fprintf(&b, "- %s\n", inline(packTimingLabel(p)))
+		fmt.Fprintf(&b, "- %s\n\n", inline(integrityLabel(f.Integrity)))
 		b.WriteString("#### Comparison matrix\n\n")
 		b.WriteString("| Leg | Identity | Request | Status | Response SHA-256 |\n|---|---|---|---|---|\n")
 		for _, ex := range p.Exchanges {
@@ -1110,13 +1374,21 @@ func Markdown(r Report) string {
 			"a single pass, or an ML score never closes it.\n\n")
 	}
 
+	if r.IncludeTaxonomy {
+		sec := RenderTaxonomySection(r.taxonomyInputs())
+		b.WriteString(sec)
+		if !strings.HasSuffix(sec, "\n\n") {
+			b.WriteString("\n")
+		}
+	}
+
 	b.WriteString(methodologyMD)
 	b.WriteString("## Scope and guardrails\n\n")
 	fmt.Fprintf(&b, "- Owner identity: %s\n", inline(dash(r.Owner)))
 	fmt.Fprintf(&b, "- Accessed as: %s\n", inline(dash(r.AccessedAs)))
 	fmt.Fprintf(&b, "- In-scope hosts (from packs): %s\n", inline(dash(strings.Join(r.Hosts, ", "))))
 	fmt.Fprintf(&b, "- Methods used: %s\n", inline(dash(strings.Join(r.Methods, ", "))))
-	fmt.Fprintf(&b, "- State-changing writes used: %t (canary/disposable objects only, explicit opt-in)\n", r.WritesUsed)
+	fmt.Fprintf(&b, "- State-changing writes used: %s (canary/disposable objects only, explicit opt-in)\n", yesNo(r.WritesUsed))
 	b.WriteString("- Redirects were not followed out of scope; scope allowlist was checked before traffic.\n")
 	b.WriteString("- Credentials, raw canary markers and private values are redacted from every artefact; proof is hash-only.\n\n")
 
@@ -1125,9 +1397,9 @@ func Markdown(r Report) string {
 		b.WriteString("| Check | Kind | Method | Verdict | Class | Reportable | Candidate | Cleanup verified | Detail |\n")
 		b.WriteString("|---|---|---|---|---|---|---|---|---|\n")
 		for _, row := range r.Matrix {
-			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %t | %t | %t | %s |\n",
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
 				cell(row.Name), cell(dash(row.Kind)), cell(row.Method), cell(row.Verdict),
-				cell(matrixClassDisplay(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
+				cell(matrixClassDisplay(row.Class)), yesNo(matrixreport.EffectiveReportable(row)), yesNo(matrixreport.EffectiveCandidate(row)), yesNo(row.CleanupVerified),
 				cell(row.Detail))
 		}
 		b.WriteString("\n")
@@ -1143,10 +1415,15 @@ func Markdown(r Report) string {
 
 	if len(r.Excluded) > 0 {
 		b.WriteString("## Triage (not findings)\n\n")
-		for _, p := range r.Excluded {
+		for i, p := range r.Excluded {
+			var integrity PackIntegrity
+			if i < len(r.ExcludedIntegrity) {
+				integrity = r.ExcludedIntegrity[i]
+			}
 			fmt.Fprintf(&b, "- %s — verdict %s; not counted. A clean confirming run is "+
-				"required before this can be reported as an issue.\n",
-				inline(p.Finding.Title), inline(p.Oracle.Verdict))
+				"required before this can be reported as an issue. %s\n",
+				inline(p.Finding.Title), inline(p.Oracle.Verdict),
+				inline(integrityLabel(integrity)))
 		}
 		b.WriteString("\n")
 	}
@@ -1164,6 +1441,7 @@ func Markdown(r Report) string {
 			b.WriteString("\n")
 		}
 	}
+	b.WriteString(glossaryMD)
 	b.WriteString(limitationsMD)
 	return b.String()
 }
@@ -1208,6 +1486,13 @@ const limitationsMD = `## Limitations (honest)
   the pack's replay script against an authorised target.
 - Matrix reportable rows without a supplied evidence pack are flagged as a
   gap, not counted; duplicate packs are counted once.
+- Evidence packs are unsigned. Per finding, the pack-integrity line states
+  what was actually established about the pack's manifest/signature (or that
+  nothing was supplied to this report): a verified manifest proves the pack
+  files match their hash chain, not who produced them, and a signature file
+  labelled present-but-not-verified was not checked against any key. Pack
+  authenticity is not verified by this report, and pack timestamps are the
+  generating tool's attestation, not independently verified.
 - Results describe the target as tested, with the test identities used;
   production data, other tenants and later deployments may behave differently.
   Retest after remediation (instructions per finding) before closure.

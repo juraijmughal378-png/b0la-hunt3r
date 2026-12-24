@@ -247,9 +247,11 @@ func TestHardening20261219MarkdownEscapingInjection(t *testing.T) {
 	for _, line := range strings.Split(md, "\n") {
 		if strings.HasPrefix(line, "| /packs/") {
 			rows++
-			// 12 cells => 13 unescaped delimiter pipes.
-			if n := strings.Count(strings.ReplaceAll(line, `\|`, ""), "|"); n != 13 {
-				t.Errorf("row has %d unescaped pipes, want 13: %q", n, line)
+			// 16 cells => 17 unescaped delimiter pipes
+			// (generated-at/runs/timestamps/signature
+			// columns added lane I 2026-12-24).
+			if n := strings.Count(strings.ReplaceAll(line, `\|`, ""), "|"); n != 17 {
+				t.Errorf("row has %d unescaped pipes, want 17: %q", n, line)
 			}
 		}
 	}

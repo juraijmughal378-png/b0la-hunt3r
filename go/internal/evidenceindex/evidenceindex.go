@@ -39,6 +39,21 @@
 // fields alongside its problems, so the index shows what
 // the pack claims to be and why it does not meet the bar.
 //
+// Signed and unsigned packs must not look the same in
+// the index (lane I 2026-12-24): each entry records
+// whether a detached signature file (packsign's
+// manifest.sig.json) sits inside the pack directory or
+// beside it (in its parent directory), plus the pack's
+// generated_at, reproduction run count and run-timestamp
+// count. The index holds no key and never reads or
+// verifies the signature file — presence is recorded and
+// rendered as explicitly not verified; verify-pack
+// --signature with an out-of-band key is the check.
+// A signature file in a shared parent directory is
+// therefore attributed to every pack under that parent:
+// presence says a signature document is there, never
+// that it covers this pack.
+//
 // Guardrails: read-only and offline, no network I/O,
 // deterministic output (entries sorted by directory with
 // full-field tie-breaking, problems sorted and
@@ -74,6 +89,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packsign"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safefile"
@@ -115,8 +131,25 @@ type Entry struct {
 	MarkerSHA256 string
 	Verdict      string
 	Rule         string
-	Valid        bool
-	Problems     []string
+	// GeneratedAt is the pack's generated_at claim
+	// (empty for legacy packs and unparseable ones),
+	// redacted and bounded like every summary field.
+	GeneratedAt string
+	// ReproductionRuns is the pack's claimed
+	// reproduction.runs; RunTimestamps is how many
+	// per-run timestamps it carries (a count only —
+	// the stamps themselves stay in the pack). Both
+	// are zero when the pack did not parse.
+	ReproductionRuns int
+	RunTimestamps    int
+	// SignedFilePresent reports only that a regular
+	// manifest.sig.json file sits inside the pack
+	// directory or beside it in the parent directory.
+	// It is never read or verified by the index (no
+	// key here) and does not make an entry valid.
+	SignedFilePresent bool
+	Valid             bool
+	Problems          []string
 }
 
 // Scan indexes root and its immediate subdirectories as
@@ -242,12 +275,22 @@ func lessEntry(a, b Entry) bool {
 		{a.AccessedAs, b.AccessedAs},
 		{a.MarkerSHA256, b.MarkerSHA256},
 		{a.Verdict, b.Verdict}, {a.Rule, b.Rule},
+		{a.GeneratedAt, b.GeneratedAt},
 		{strings.Join(a.Problems, "\x00"), strings.Join(b.Problems, "\x00")},
 	}
 	for _, pair := range pairs {
 		if pair[0] != pair[1] {
 			return pair[0] < pair[1]
 		}
+	}
+	if a.ReproductionRuns != b.ReproductionRuns {
+		return a.ReproductionRuns < b.ReproductionRuns
+	}
+	if a.RunTimestamps != b.RunTimestamps {
+		return a.RunTimestamps < b.RunTimestamps
+	}
+	if a.SignedFilePresent != b.SignedFilePresent {
+		return !a.SignedFilePresent && b.SignedFilePresent
 	}
 	return !a.Valid && b.Valid
 }
@@ -285,12 +328,16 @@ func scanDir(dir string, isRoot bool) Entry {
 		if info, err := os.Lstat(dir); err == nil &&
 			info.Mode()&os.ModeSymlink != 0 {
 			return redactEntry(Entry{
-				Dir:      dir,
-				Problems: []string{"pack directory is a symlink; not followed"},
+				Dir: dir,
+				// Beside only: probing inside would
+				// follow the symlink just refused.
+				SignedFilePresent: signatureFilePresent(dir, false),
+				Problems:          []string{"pack directory is a symlink; not followed"},
 			})
 		}
 	}
 	entry := scanDirContract(dir)
+	entry.SignedFilePresent = signatureFilePresent(dir, true)
 	if _, err := os.Lstat(filepath.Join(dir, packverify.ManifestFile)); err != nil {
 		if !os.IsNotExist(err) {
 			entry.Problems = append(entry.Problems,
@@ -322,6 +369,32 @@ func scanDir(dir string, isRoot bool) Entry {
 		entry.Problems = normaliseProblems(entry.Problems)
 	}
 	return entry
+}
+
+// signatureFilePresent reports whether a regular
+// manifest.sig.json file sits beside the pack directory
+// (in its parent) or, when includeInside is set, inside
+// it. Presence only: the file is never opened, read or
+// verified — the index has no key, and a directory,
+// symlink or FIFO wearing the name is not a signature
+// file. A signature inside a sealed pack directory is
+// still reported here even though packverify flags it
+// as an uncovered file: both facts belong in the index.
+func signatureFilePresent(dir string, includeInside bool) bool {
+	candidates := []string{
+		filepath.Join(filepath.Dir(dir), packsign.SignatureFile),
+	}
+	if includeInside {
+		candidates = append(candidates,
+			filepath.Join(dir, packsign.SignatureFile))
+	}
+	for _, path := range candidates {
+		if info, err := os.Lstat(path); err == nil &&
+			info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
 
 // isContractDuplicate reports whether a VerifyDir
@@ -436,6 +509,9 @@ func scanDirContract(dir string) Entry {
 	entry.MarkerSHA256 = pack.Canary.MarkerSHA256
 	entry.Verdict = pack.Oracle.Verdict
 	entry.Rule = pack.Oracle.Rule
+	entry.GeneratedAt = pack.GeneratedAt
+	entry.ReproductionRuns = pack.Reproduction.Runs
+	entry.RunTimestamps = len(pack.Reproduction.RunTimestamps)
 
 	result := proofcontract.Validate(pack)
 	entry.Valid = result.Valid
@@ -518,6 +594,7 @@ func redactEntry(entry Entry) Entry {
 		{"identities.accessed_as", &entry.AccessedAs, true},
 		{"oracle.verdict", &entry.Verdict, true},
 		{"oracle.rule", &entry.Rule, false},
+		{"generated_at", &entry.GeneratedAt, true},
 	}
 	var secretFields []string
 	for _, f := range fields {
@@ -1191,7 +1268,7 @@ func Markdown(entries []Entry) string {
 			rows[i].Dir,
 			rows[i].Title, rows[i].Severity, rows[i].OWASP,
 			rows[i].CWE, rows[i].Owner, rows[i].AccessedAs,
-			rows[i].Verdict, rows[i].Rule,
+			rows[i].Verdict, rows[i].Rule, rows[i].GeneratedAt,
 		} {
 			if _, secret := cleanField(field, maxFieldBytes, true, false); secret {
 				rows[i].Problems = append(rows[i].Problems,
@@ -1202,6 +1279,18 @@ func Markdown(entries []Entry) string {
 		if rows[i].MarkerSHA256 != "" && !isHash(rows[i].MarkerSHA256) {
 			rows[i].Problems = append(rows[i].Problems,
 				"marker_sha256 is not a SHA-256 hash")
+		}
+		// A manually built entry claiming confirmed
+		// beside a known non-confirming rule is a
+		// relabelled pack (lane AY 2026-12-24): Scan
+		// entries already carry the proofcontract
+		// problem, manual ones fail closed here too.
+		if strings.EqualFold(strings.TrimSpace(rows[i].Verdict),
+			proofcontract.VerdictConfirmed) &&
+			proofcontract.IsNonConfirmingRule(
+				proofcontract.NormalizeRuleName(rows[i].Rule)) {
+			rows[i].Problems = append(rows[i].Problems,
+				"oracle.rule does not confirm a finding but oracle.verdict is confirmed")
 		}
 		rows[i].Problems = normaliseProblems(rows[i].Problems)
 		if len(rows[i].Problems) > 0 {
@@ -1230,8 +1319,8 @@ func Markdown(entries []Entry) string {
 		return b.String()
 	}
 
-	b.WriteString("\n| Dir | Title | Severity | OWASP | CWE | Owner | Accessed as | Verdict | Rule | Marker SHA-256 | Valid | Problems |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("\n| Dir | Title | Severity | OWASP | CWE | Owner | Accessed as | Verdict | Rule | Marker SHA-256 | Generated at | Reproduction runs | Run timestamps | Signature | Valid | Problems |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, e := range rows {
 		validCell := "no"
 		if e.Valid {
@@ -1241,12 +1330,23 @@ func Markdown(entries []Entry) string {
 		if isHash(e.MarkerSHA256) {
 			markerCell = e.MarkerSHA256
 		}
+		// Signed and unsigned packs never render the
+		// same, and presence is never dressed up as
+		// verification: the index has no key.
+		signatureCell := "no signature file present"
+		if e.SignedFilePresent {
+			signatureCell = "signature file present (not verified — verify-pack --signature with out-of-band key)"
+		}
 		cells := []string{
 			escapeCell(e.Dir), escapeCell(e.Title),
 			escapeCell(e.Severity), escapeCell(e.OWASP),
 			escapeCell(e.CWE), escapeCell(e.Owner),
 			escapeCell(e.AccessedAs), escapeCell(e.Verdict),
-			escapeCell(e.Rule), markerCell, validCell,
+			escapeCell(e.Rule), markerCell,
+			escapeCell(e.GeneratedAt),
+			fmt.Sprintf("%d", e.ReproductionRuns),
+			fmt.Sprintf("%d", e.RunTimestamps),
+			signatureCell, validCell,
 			escapeCellCap(strings.Join(e.Problems, "; "), 4*maxFieldBytes),
 		}
 		fmt.Fprintf(&b, "| %s |\n", strings.Join(cells, " | "))

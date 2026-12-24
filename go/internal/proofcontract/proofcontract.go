@@ -28,7 +28,12 @@
 //     status and SHA-256 hashes of the redacted request
 //     and response;
 //   - oracle verdict: confirmed / refused / inconclusive
-//     with the deterministic rule that decided it;
+//     with the deterministic rule that decided it; a
+//     known rule must sit on its own side of the verdict
+//     (no confirmed over access_refused, no refused over
+//     canary_marker_match), and a v2 private-value rule
+//     must carry its proof section, never a bare hash in
+//     the legacy canary slot;
 //   - reproduction: a confirmed verdict requires at
 //     least two runs with the second run independently
 //     confirming; v2 packs record the actual run count
@@ -209,6 +214,11 @@ type Oracle struct {
 type Reproduction struct {
 	Runs               int  `json:"runs"`
 	SecondRunConfirmed bool `json:"second_run_confirmed"`
+	// RunTimestamps is one UTC RFC 3339 timestamp per
+	// confirmed run, in run order (schema v2, optional,
+	// 2026-12-24). When present its length must equal
+	// Runs exactly; see run_timestamps_20261224.go.
+	RunTimestamps []string `json:"run_timestamps,omitempty"`
 }
 
 type Safety struct {
@@ -248,7 +258,18 @@ var (
 	writeMethods = map[string]bool{
 		"POST": true, "PUT": true, "PATCH": true, "DELETE": true,
 	}
+	// confirmingRules / nonConfirmingRules: see rules.go
+	// (the single shared copy of both sets).
 )
+
+// normalizeRule canonicalises an oracle rule name for
+// known-rule binding: case or padding must not let a
+// known rule slip past the checks its exact spelling
+// would trigger ("Owner_Private_Value_Match" claims the
+// same proof to a human reader).
+func normalizeRule(rule string) string {
+	return NormalizeRuleName(rule)
+}
 
 // Parse strictly decodes a pack: unknown fields, trailing
 // data, duplicate object keys and case-variant keys are
@@ -537,11 +558,12 @@ func Validate(pack Pack) Result {
 			LegacySchemaVersion, SchemaVersion, pack.SchemaVersion)
 	}
 	if pack.SchemaVersion == LegacySchemaVersion &&
-		(pack.GeneratedAt != "" || pack.Proof != nil || pack.Write != nil) {
+		(pack.GeneratedAt != "" || pack.Proof != nil || pack.Write != nil ||
+			len(pack.Reproduction.RunTimestamps) > 0) {
 		// A v1 label on v2 fields would let an old reader
 		// validate a pack while ignoring its proof/write
 		// record. Downgrading the label is tampering.
-		add("schema_version %d packs must not carry v2 fields (generated_at/proof/write); declare schema_version %d",
+		add("schema_version %d packs must not carry v2 fields (generated_at/proof/write/run_timestamps); declare schema_version %d",
 			LegacySchemaVersion, SchemaVersion)
 	}
 	if pack.GeneratedAt != "" && !validGeneratedAt(pack.GeneratedAt) {
@@ -698,6 +720,30 @@ func Validate(pack Pack) Result {
 	if strings.TrimSpace(pack.Oracle.Rule) == "" {
 		add("oracle.rule is required (the deterministic rule that decided the verdict)")
 	}
+	// Verdict/rule binding for known rules (see the rule
+	// sets above). Only the normalised known name is
+	// quoted: an unknown rule is free text and may carry
+	// anything, so it is never echoed.
+	rule := normalizeRule(pack.Oracle.Rule)
+	switch {
+	case confirmingRules[rule] && pack.Oracle.Verdict != VerdictConfirmed:
+		add("oracle.rule %s confirms a finding but oracle.verdict is %q", rule, pack.Oracle.Verdict)
+	case nonConfirmingRules[rule] && pack.Oracle.Verdict == VerdictConfirmed:
+		add("oracle.rule %s does not confirm a finding but oracle.verdict is confirmed", rule)
+	}
+	if pack.SchemaVersion == SchemaVersion && pack.Proof == nil &&
+		rule == "owner_private_value_match" {
+		// Stripping the proof section from a v2
+		// private-value pack leaves its hash in the
+		// legacy canary slot, where every v1 consumer
+		// reads it as a canary marker — the exact
+		// mislabel schema v2 exists to prevent. (A v1
+		// pack predates the label and validates as
+		// before; a canary rule needs no section
+		// because the legacy slot already means
+		// canary marker.)
+		add("oracle.rule is owner_private_value_match but the pack carries no proof section labelling the binding private_value")
+	}
 	if pack.Reproduction.Runs < 0 {
 		add("reproduction.runs must not be negative, got %d", pack.Reproduction.Runs)
 	}
@@ -705,6 +751,7 @@ func Validate(pack Pack) Result {
 		add("reproduction.runs %d is implausible (max %d); record the actual run count",
 			pack.Reproduction.Runs, maxReproductionRuns)
 	}
+	validateRunTimestamps(pack, add)
 	if pack.Oracle.Verdict == VerdictConfirmed {
 		if pack.Reproduction.Runs < 2 {
 			add("a confirmed verdict requires reproduction.runs >= 2, got %d", pack.Reproduction.Runs)
@@ -789,6 +836,17 @@ func validateProof(pack Pack, add func(string, ...any)) {
 	if proof.Field != "" && field == "" {
 		add("proof.field must not be blank")
 	}
+	if proof.Field != field {
+		// Padded spellings (" email ") are a second,
+		// non-canonical name for the same field;
+		// consumers comparing or displaying the raw
+		// value would treat them as different fields.
+		// The builder trims, so padding is hand-edited.
+		add("proof.field must not carry leading/trailing whitespace")
+	}
+	if strings.ContainsFunc(proof.Field, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		add("proof.field must not contain control characters")
+	}
 	if proof.Kind != ProofKindPrivateValue && field != "" {
 		add("proof.field must be empty unless proof.kind is private_value, got %q", proof.Field)
 	}
@@ -797,7 +855,7 @@ func validateProof(pack Pack, add func(string, ...any)) {
 	}
 	// A known oracle rule names its proof kind; a pack
 	// whose proof section disagrees is mislabelled.
-	switch strings.TrimSpace(pack.Oracle.Rule) {
+	switch normalizeRule(pack.Oracle.Rule) {
 	case "owner_private_value_match":
 		if proof.Kind != ProofKindPrivateValue {
 			add("oracle.rule is owner_private_value_match but proof.kind is %q, want private_value", proof.Kind)
@@ -835,6 +893,26 @@ func validateWrite(pack Pack, allowedMethods map[string]bool, add func(string, .
 	}
 	if w.PostStatus < 100 || w.PostStatus > 599 {
 		add("write.post_status must be an HTTP status, got %d", w.PostStatus)
+	}
+	if w.CleanupVerified && strings.TrimSpace(w.CleanupDetail) == "" {
+		// A bare verified=true is an attestation with
+		// no account of what was checked; the producer
+		// always records the detail beside the claim.
+		add("write.cleanup_detail is required when write.cleanup_verified is true")
+	}
+	if pack.Oracle.Verdict == VerdictConfirmed &&
+		hashRe.MatchString(w.PreStateSHA256) &&
+		w.PreStateSHA256 == w.PostStateSHA256 &&
+		w.PreStatus == w.PostStatus {
+		switch normalizeRule(pack.Oracle.Rule) {
+		case "state_deleted_by_other", "state_altered_by_other":
+			// The rule claims the owner state was
+			// deleted/altered, but the write record
+			// shows byte-identical owner state before
+			// and after: the record refutes the
+			// finding it is shipped as proving.
+			add("write pre/post state are identical but oracle.rule claims the state was deleted/altered")
+		}
 	}
 }
 

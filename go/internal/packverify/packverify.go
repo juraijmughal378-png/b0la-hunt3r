@@ -42,10 +42,11 @@
 // contents never echoed into problems (and a raw canary
 // marker or credential riding in a file *name* is
 // redacted from problems and errors, wave10C
-// 2026-12-22), symlinks and non-regular files refused
-// (a symlinked replay.sh is not the file the manifest
-// hashed), per-file size cap so verification cannot be
-// made to swallow a disk. File modes and timestamps are
+// 2026-12-22), symlinks, hardlinks and non-regular
+// files refused (a symlinked or hardlinked replay.sh
+// is not a file this pack alone owns), per-file size
+// cap so verification cannot be made to swallow a
+// disk. File modes and timestamps are
 // not bound by schema v1: chmod of replay.sh alone is
 // not detected.
 package packverify
@@ -550,11 +551,20 @@ func VerifyFiles(m Manifest, files map[string][]byte) Result {
 		sort.Strings(problems)
 		problems = dedupe(problems)
 	}
+	// Only a hash-shaped chain is reported (lane D
+	// 2026-12-23): chain_sha256 is attacker-chosen text
+	// in a tampered manifest, and echoing it verbatim
+	// into Result (and verify-pack --json) leaked
+	// whatever credential or marker was planted there.
+	chain := ""
+	if hashRe.MatchString(m.ChainSHA256) {
+		chain = m.ChainSHA256
+	}
 	return Result{
 		Valid:       len(problems) == 0,
 		Problems:    problems,
 		Files:       len(m.Files),
-		ChainSHA256: m.ChainSHA256,
+		ChainSHA256: chain,
 	}
 }
 
@@ -605,7 +615,7 @@ func VerifyDir(dir string) Result {
 		// StatEntry refuses a symlink entry by failing
 		// the open; classify it for the problem line
 		// (message only — nothing is read by path).
-		if li, lerr := os.Lstat(filepath.Join(dir, ManifestFile)); lerr == nil &&
+		if li, lerr := os.Lstat(dir + "/" + ManifestFile); lerr == nil &&
 			li.Mode()&os.ModeSymlink != 0 {
 			err = fmt.Errorf("packverify: %s is a symlink; pack files must be regular files", ManifestFile)
 		} else {
@@ -620,7 +630,13 @@ func VerifyDir(dir string) Result {
 		err = fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", ManifestFile, MaxManifestBytes)
 	default:
 		manifestRaw, err = anchored.ReadRegular(ManifestFile, MaxManifestBytes)
-		if err != nil {
+		if errors.Is(err, safefile.ErrHardlinked) {
+			// A hardlinked manifest is an alias to an
+			// inode outside the pack (2026-12-23): its
+			// bytes matching proves nothing about this
+			// directory, exactly as a symlinked one.
+			err = fmt.Errorf("packverify: %s is hardlinked; pack files must be single-link regular files", ManifestFile)
+		} else if err != nil {
 			err = fmt.Errorf("packverify: reading %q failed", ManifestFile)
 		}
 	}
@@ -701,9 +717,26 @@ func VerifyDir(dir string) Result {
 // operator reaches through a symlink is still their
 // explicit choice (as with evidenceindex's root): the
 // link is resolved exactly once, then the resolved
-// directory is anchored and cannot be redirected.
+// directory is anchored and cannot be redirected. The
+// link check looks at the final effective component
+// (2026-12-23): Lstat("link/") and Lstat("link/.")
+// report the target, so those spellings of the
+// operator's link were refused by the anchored open
+// while plain "link" verified.
 func openPackDir(dir string) (*safefile.Dir, error) {
-	if info, err := os.Lstat(dir); err == nil &&
+	effective := dir
+	for {
+		effective = strings.TrimRight(effective, "/")
+		if strings.HasSuffix(effective, "/.") {
+			effective = effective[:len(effective)-2]
+			continue
+		}
+		break
+	}
+	if effective == "" && strings.HasPrefix(dir, "/") {
+		effective = "/"
+	}
+	if info, err := os.Lstat(effective); err == nil &&
 		info.Mode()&os.ModeSymlink != 0 {
 		resolved, err := filepath.EvalSymlinks(dir)
 		if err != nil {
@@ -733,14 +766,24 @@ func readPackDir(dir string) (map[string][]byte, error) {
 
 // readPackFiles reads the flat regular files of an
 // anchored pack directory, excluding the manifest
-// itself. Anything else — symlink, subdirectory,
-// device, oversized file — is an error: verification
-// must look at exactly the bytes the manifest hashed,
-// never through a link. dir is used only to classify a
-// refused entry for the error message; no bytes are
-// read by path.
+// itself. Anything else — symlink, hardlink,
+// subdirectory, device, oversized file — is an error:
+// verification must look at exactly the bytes the
+// manifest hashed, never through a link or at an inode
+// another directory also names. dir is used only to
+// classify a refused entry for the error message; no
+// bytes are read by path, and it is concatenated, not
+// filepath.Join-ed, so a ".." through a symlinked
+// ancestor keeps kernel semantics.
 func readPackFiles(anchored *safefile.Dir, dir string) (map[string][]byte, error) {
-	names, err := anchored.Names()
+	// Bounded listing (lane D 2026-12-23): the file cap
+	// below must bound the directory listing itself, not
+	// just the reads after a hostile directory's million
+	// names were already in memory. +1 for the manifest.
+	names, err := anchored.NamesLimit(MaxPackFiles + 1)
+	if errors.Is(err, safefile.ErrTooManyEntries) {
+		return nil, fmt.Errorf("packverify: pack directory holds more than %d files", MaxPackFiles)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("packverify: reading pack directory failed")
 	}
@@ -760,7 +803,7 @@ func readPackFiles(anchored *safefile.Dir, dir string) (map[string][]byte, error
 			// crafted filename carrying terminal
 			// escapes/newlines must not inject into
 			// the terminal or logs via the error.
-			if li, lerr := os.Lstat(filepath.Join(dir, name)); lerr == nil &&
+			if li, lerr := os.Lstat(dir + "/" + name); lerr == nil &&
 				li.Mode()&os.ModeSymlink != 0 {
 				return nil, fmt.Errorf("packverify: %q is a symlink; pack files must be regular files", name)
 			}
@@ -774,6 +817,9 @@ func readPackFiles(anchored *safefile.Dir, dir string) (map[string][]byte, error
 		}
 		data, err := anchored.ReadRegular(name, MaxFileBytes)
 		if err != nil {
+			if errors.Is(err, safefile.ErrHardlinked) {
+				return nil, fmt.Errorf("packverify: %q is hardlinked; pack files must be single-link regular files", name)
+			}
 			if strings.Contains(err.Error(), "exceeds") {
 				return nil, fmt.Errorf("packverify: %q exceeds the %d-byte pack file cap", name, MaxFileBytes)
 			}

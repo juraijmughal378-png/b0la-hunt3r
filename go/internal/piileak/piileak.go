@@ -896,7 +896,42 @@ func isSSN(v string) bool {
 // isIBAN matches the IBAN shape (printed space grouping
 // allowed) with a valid mod-97 checksum.
 func isIBAN(v string) bool {
-	compact := strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(v))
+	// Shape pre-scan (2026-12-23 stress profile): most
+	// values are short IDs/titles, and building the
+	// compact upper-case copy for each was pure waste.
+	// This is a permissive superset of ibanRe — letters
+	// and digits in the right places, 15-34 of them once
+	// space/dash grouping is removed — so anything it
+	// rejects could never match, and the regex below
+	// still decides everything it lets through.
+	n := 0
+	for _, r := range v {
+		if r == ' ' || r == '-' {
+			continue
+		}
+		switch {
+		case n < 2:
+			if !unicode.IsLetter(r) {
+				return false
+			}
+		case n < 4:
+			if r < '0' || r > '9' {
+				return false
+			}
+		default:
+			if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+				return false
+			}
+		}
+		n++
+		if n > 34 {
+			return false
+		}
+	}
+	if n < 15 {
+		return false
+	}
+	compact := strings.ToUpper(perfReplacer1.Replace(v))
 	if !ibanRe.MatchString(compact) {
 		return false
 	}
@@ -1075,3 +1110,9 @@ func containsInt(list []int, want int) bool {
 	}
 	return false
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer(" ", "", "-", "")

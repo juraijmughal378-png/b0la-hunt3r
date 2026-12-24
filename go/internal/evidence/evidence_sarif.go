@@ -26,7 +26,18 @@ import (
 func (p Pack) SARIF() ([]byte, error) {
 	c := p.Contract
 	if c.Oracle.Verdict != proofcontract.VerdictConfirmed {
-		return nil, fmt.Errorf("sarif export requires a confirmed finding, got verdict %q", c.Oracle.Verdict)
+		// Lane E 2026-12-23: never echo the verdict — a
+		// hand-mutated pack can carry secret-shaped text
+		// there, and the error lands in logs.
+		return nil, fmt.Errorf("sarif export requires a confirmed finding (verdict withheld)")
+	}
+	if proofcontract.IsNonConfirmingRule(
+		proofcontract.NormalizeRuleName(c.Oracle.Rule)) {
+		// Lane AY 2026-12-24: confirmed beside a known
+		// non-confirming rule is a relabelled pack — the
+		// oracle downgraded or refused, so no dashboard
+		// result. The rule is withheld like the verdict.
+		return nil, fmt.Errorf("sarif export requires a confirmed finding (rule withheld)")
 	}
 	if strings.TrimSpace(c.Finding.Title) == "" {
 		return nil, fmt.Errorf("sarif export requires a finding title")
@@ -58,8 +69,13 @@ func (p Pack) SARIF() ([]byte, error) {
 		message += " — " + detail
 	}
 
+	ruleName := "BrokenObjectLevelAuthorization"
+	if c.Finding.OWASP == "API5:2023" {
+		ruleName = "BrokenFunctionLevelAuthorization"
+	}
 	rule := sarifRule{
 		ID:               ruleID,
+		Name:             ruleName,
 		ShortDescription: sarifMessage{Text: sarifShortDescription(c)},
 		DefaultConfig:    sarifDefaultConfiguration{Level: "error"},
 		Properties: map[string]any{
@@ -86,10 +102,11 @@ func (p Pack) SARIF() ([]byte, error) {
 				Rules:   []sarifRule{rule},
 			}},
 			Results: []sarifResult{{
-				RuleID:  ruleID,
-				Level:   "error",
-				Kind:    "fail",
-				Message: sarifMessage{Text: message},
+				RuleID:    ruleID,
+				RuleIndex: 0,
+				Level:     "error",
+				Kind:      "fail",
+				Message:   sarifMessage{Text: message},
 				Locations: []sarifLocation{{
 					PhysicalLocation: sarifPhysicalLocation{
 						ArtifactLocation: sarifArtifactLocation{URI: uri},
@@ -138,8 +155,23 @@ func sarifProperties(c proofcontract.Pack, accessed *proofcontract.Exchange) map
 			props["proofField"] = sarifText(c.Proof.Field)
 		}
 	}
+	// Lane AG 2026-12-24: this export renders the
+	// in-memory contract only — no manifest or signature
+	// was checked, so a dashboard must not read the
+	// result as an authenticated finding.
+	props["packAuthenticity"] = "not verified by this export: rendered from the in-memory proof contract; pack manifest/signature not checked — verify with verify-pack (and --signature with an out-of-band public key) before treating as authenticated"
+	if c.GeneratedAt != "" || len(c.Reproduction.RunTimestamps) > 0 {
+		props["timestampsAttestation"] = "generatedAt/reproductionRunTimestamps are the generating tool's attestation inside the pack, not independently verified"
+	}
 	if c.GeneratedAt != "" {
 		props["generatedAt"] = sarifText(c.GeneratedAt)
+	}
+	if len(c.Reproduction.RunTimestamps) > 0 {
+		stamps := make([]string, len(c.Reproduction.RunTimestamps))
+		for i, ts := range c.Reproduction.RunTimestamps {
+			stamps[i] = sarifText(ts)
+		}
+		props["reproductionRunTimestamps"] = stamps
 	}
 	if c.Write != nil {
 		props["writeMethod"] = sarifText(c.Write.Method)
@@ -214,6 +246,7 @@ type sarifDriver struct {
 
 type sarifRule struct {
 	ID               string                    `json:"id"`
+	Name             string                    `json:"name,omitempty"`
 	ShortDescription sarifMessage              `json:"shortDescription"`
 	FullDescription  *sarifMessage             `json:"fullDescription,omitempty"`
 	Help             *sarifMessage             `json:"help,omitempty"`
@@ -227,6 +260,7 @@ type sarifDefaultConfiguration struct {
 
 type sarifResult struct {
 	RuleID              string            `json:"ruleId"`
+	RuleIndex           int               `json:"ruleIndex"`
 	Level               string            `json:"level"`
 	Kind                string            `json:"kind,omitempty"`
 	Message             sarifMessage      `json:"message"`

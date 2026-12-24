@@ -14,6 +14,7 @@ func taxonomyFinding(title, class, method, url string) Finding {
 		Class: class,
 		Pack: proofcontract.Pack{
 			Finding: proofcontract.Finding{Title: title, Severity: "high"},
+			Oracle:  proofcontract.Oracle{Verdict: proofcontract.VerdictConfirmed},
 			Exchanges: []proofcontract.Exchange{
 				{Role: proofcontract.RoleAccessed, Method: method, URL: url},
 			},
@@ -59,17 +60,17 @@ func TestTaxonomySectionMixedFamilies(t *testing.T) {
 	out := RenderTaxonomySection(mixedTaxonomyInputs())
 	for _, want := range []string{
 		"## Finding taxonomy (shape of the broken check)",
-		"- Findings classified: 5 of 5 (0 unclassified)",
+		"- Confirmed findings classified: 5 of 5 confirmed supplied (0 unclassified)",
 		// Fixed bolataxonomy reporting order, nonzero only.
-		"| vertical-function | 1 | 20.0% |",
-		"| graphql-global-id | 1 | 20.0% |",
-		"| action-level | 2 | 40.0% |",
-		"| direct-object | 1 | 20.0% |",
+		"(vertical-function) | 1 | 20.0% |",
+		"(graphql-global-id) | 1 | 20.0% |",
+		"(action-level) | 2 | 40.0% |",
+		"(direct-object) | 1 | 20.0% |",
 		// Per-finding family + fix, input order.
-		"| 1 | BOLA: bob accessed alice's document | direct-object | Authorise the named object",
-		"| 2 | BOLA: bob modified alice's document | action-level | Re-check ownership",
-		"| 4 | BFLA: bob reached the admin export | vertical-function | Enforce the function's required privilege",
-		"| 5 | BOLA: bob accessed alice's node | graphql-global-id | Authorise inside the node/global-ID resolver",
+		"| 1 | BOLA: bob accessed alice's document | Direct object — another identity's object reached by naming its ID (direct-object) | Authorise the named object",
+		"| 2 | BOLA: bob modified alice's document | Action on another identity's object — a state-changing action was not re-checked (action-level) | Re-check ownership",
+		"| 4 | BFLA: bob reached the admin export | Privileged function — lower-privilege identity reached a higher-privilege function (vertical-function) | Enforce the function's required privilege",
+		"| 5 | BOLA: bob accessed alice's node | GraphQL global ID — object reached through its global identifier (graphql-global-id) | Authorise inside the node/global-ID resolver",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("section missing %q\n---\n%s", want, out)
@@ -77,16 +78,16 @@ func TestTaxonomySectionMixedFamilies(t *testing.T) {
 	}
 	// Zero-count families are omitted, and the query-string
 	// secret from the accessed URL never reaches the section.
-	for _, unwanted := range []string{"| batch-element |", "| nested-object |", "secret"} {
+	for _, unwanted := range []string{"(batch-element)", "(nested-object)", "secret"} {
 		if strings.Contains(out, unwanted) {
 			t.Errorf("section must not contain %q\n---\n%s", unwanted, out)
 		}
 	}
 	// Family table order is the fixed reporting order.
-	order := []string{"vertical-function", "graphql-global-id", "action-level", "direct-object"}
+	order := []string{"(vertical-function)", "(graphql-global-id)", "(action-level)", "(direct-object)"}
 	prev := -1
 	for _, fam := range order {
-		idx := strings.Index(out, "| "+fam+" |")
+		idx := strings.Index(out, fam+" |")
 		if idx <= prev {
 			t.Errorf("family %q out of reporting order\n---\n%s", fam, out)
 		}
@@ -125,11 +126,11 @@ func TestTaxonomySectionSharedByDesignDowngradedVisibly(t *testing.T) {
 	}
 	out := RenderTaxonomySection(inputs)
 	for _, want := range []string{
-		"- Findings classified: 1 of 2 (1 unclassified)",
+		"- Confirmed findings classified: 1 of 2 confirmed supplied (1 unclassified)",
 		"- Shared by design, downgraded (intended sharing, not counted in any family): 1",
-		"| direct-object | 1 | 50.0% |",
-		"| unclassified | 1 | 50.0% |",
-		"| 2 | Shared workspace document read by bob | unclassified — **DOWNGRADED (shared by design)** |",
+		"(direct-object) | 1 | 50.0% |",
+		"(unclassified) | 1 | 50.0% |",
+		"| 2 | Shared workspace document read by bob | Unclassified — shape not established (unclassified) — **DOWNGRADED (shared by design)** |",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("section missing %q\n---\n%s", want, out)
@@ -137,7 +138,7 @@ func TestTaxonomySectionSharedByDesignDowngradedVisibly(t *testing.T) {
 	}
 	// The downgraded row must not inflate the family count:
 	// exactly one direct-object in the counts table.
-	if strings.Contains(out, "| direct-object | 2 |") {
+	if strings.Contains(out, "(direct-object) | 2 |") {
 		t.Errorf("shared-by-design finding inflated a family count:\n%s", out)
 	}
 }
@@ -170,10 +171,10 @@ func TestTaxonomySectionUnclassifiedReasonAndEscaping(t *testing.T) {
 	}}
 	out := RenderTaxonomySection(inputs)
 	for _, want := range []string{
-		"- Findings classified: 0 of 1 (1 unclassified)",
-		"| unclassified | 1 | 100.0% |",
+		"- Confirmed findings classified: 0 of 1 confirmed supplied (1 unclassified)",
+		"(unclassified) | 1 | 100.0% |",
 		`doc \| injected`,
-		"unclassified (unclassified: identifier location is empty)",
+		"(unclassified) (unclassified: identifier location is empty)",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("section missing %q\n---\n%s", want, out)

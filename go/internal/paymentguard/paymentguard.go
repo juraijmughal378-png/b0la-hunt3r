@@ -266,7 +266,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		// Browsers strip tab/CR/LF from URLs and trim
 		// surrounding padding before parsing.
-		rawURL := strings.NewReplacer("\t", "", "\r", "", "\n", "").
+		rawURL := perfReplacer1.
 			Replace(strings.TrimSpace(ex.URL))
 		page, err := url.Parse(rawURL)
 		if err != nil || page.Host == "" {
@@ -481,8 +481,7 @@ func classifyMethod(literal string, page *url.URL) (string, string, bool) {
 	// treats backslashes as slashes in special-scheme
 	// URLs, so "https:\\pay.example\pay" is the handler
 	// https://pay.example/pay.
-	normalised := strings.NewReplacer(
-		"\t", "", "\r", "", "\n", "", `\`, "/").Replace(trimmed)
+	normalised := perfReplacer2.Replace(trimmed)
 	u, err := url.Parse(normalised)
 	if err != nil || u.Host == "" ||
 		!(strings.EqualFold(u.Scheme, "http") ||
@@ -1287,7 +1286,7 @@ func isPaymentIdentifierSegment(seg string) bool {
 			digits = 0
 		}
 	}
-	compact := strings.NewReplacer(" ", "", "-", "").Replace(seg)
+	compact := perfReplacer3.Replace(seg)
 	return len(compact) >= 15 && len(compact) <= 34 &&
 		ibanSegmentRe.MatchString(compact)
 }
@@ -1337,3 +1336,11 @@ func sortedStatuses(m map[int]bool) []int {
 	sort.Ints(out)
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")
+var perfReplacer2 = strings.NewReplacer("\t", "", "\r", "", "\n", "", `\`, "/")
+var perfReplacer3 = strings.NewReplacer(" ", "", "-", "")

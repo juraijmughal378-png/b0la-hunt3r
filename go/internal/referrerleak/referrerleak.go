@@ -98,7 +98,7 @@ func isSensitiveParam(name string) bool {
 		}) {
 			continue
 		}
-		norm := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").
+		norm := perfReplacer1.
 			Replace(strings.ToLower(foldLookalikes(candidate)))
 		if sensitiveParams[norm] {
 			return true
@@ -570,7 +570,7 @@ func cssString(css string, i int) (string, int) {
 }
 
 func cssUnescape(s string) string {
-	return strings.NewReplacer("\\/", "/", "\\:", ":").Replace(s)
+	return perfReplacer2.Replace(s)
 }
 
 func isCSSIdentByte(c byte) bool {
@@ -958,3 +958,10 @@ func scrubTemplate(template string) string {
 	}
 	return foldForDetail(strings.Join(parts, "/"))
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "", ".", "", " ", "")
+var perfReplacer2 = strings.NewReplacer("\\/", "/", "\\:", ":")

@@ -261,7 +261,7 @@ func TestWritesUsedAndScopeUnion(t *testing.T) {
 	if !r.WritesUsed {
 		t.Fatal("writes not flagged")
 	}
-	if md := Markdown(r); !strings.Contains(md, "State-changing writes used: true") ||
+	if md := Markdown(r); !strings.Contains(md, "State-changing writes used: yes") ||
 		!strings.Contains(md, "Methods used: GET, PUT") {
 		t.Fatalf("scope section wrong:\n%s", md)
 	}

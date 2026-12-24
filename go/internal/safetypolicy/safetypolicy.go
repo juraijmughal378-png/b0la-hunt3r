@@ -180,7 +180,7 @@ func normalise(name string) string {
 	if i := strings.Index(name, "["); i >= 0 {
 		name = name[:i]
 	}
-	return strings.NewReplacer("_", "", "-", "", ".", "").
+	return perfReplacer1.
 		Replace(strings.ToLower(strings.TrimSpace(name)))
 }
 
@@ -913,3 +913,9 @@ func displayParam(name string) string {
 	}
 	return name
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "", ".", "")

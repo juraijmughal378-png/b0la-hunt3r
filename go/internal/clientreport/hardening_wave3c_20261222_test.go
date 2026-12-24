@@ -38,11 +38,11 @@ func TestWave3CPathlessAccessedURLNotFabricated(t *testing.T) {
 			Finding:    f,
 			Descriptor: bolataxonomy.Descriptor{IdentifierLocation: bolataxonomy.LocationPath},
 		}})
-		if !strings.Contains(out, "- Findings classified: 0 of 1 (1 unclassified)") ||
+		if !strings.Contains(out, "- Confirmed findings classified: 0 of 1 confirmed supplied (1 unclassified)") ||
 			!strings.Contains(out, "path/operation is empty") {
 			t.Errorf("URL %q must render unclassified with the path reason:\n%s", raw, out)
 		}
-		if strings.Contains(out, "| direct-object | 1 |") || strings.Contains(out, "secret") {
+		if strings.Contains(out, "(direct-object) | 1 |") || strings.Contains(out, "secret") {
 			t.Errorf("URL %q classified on a fabricated path or leaked a secret:\n%s", raw, out)
 		}
 	}
@@ -90,7 +90,7 @@ func TestWave3CInvalidSharedVisibleNotDowngraded(t *testing.T) {
 	}}
 	out := RenderTaxonomySection(inputs)
 	for _, want := range []string{
-		"- Findings classified: 0 of 1 (1 unclassified)",
+		"- Confirmed findings classified: 0 of 1 confirmed supplied (1 unclassified)",
 		"not downgraded",
 		"identifier location is empty",
 	} {
@@ -113,6 +113,7 @@ func TestWave3CCompleteUsesLaterAccessedExchangeCoherently(t *testing.T) {
 		Class: "access_control",
 		Pack: proofcontract.Pack{
 			Finding: proofcontract.Finding{Title: "BOLA: bob deleted alice's document", Severity: "high"},
+			Oracle:  proofcontract.Oracle{Verdict: proofcontract.VerdictConfirmed},
 			Exchanges: []proofcontract.Exchange{
 				{Role: proofcontract.RoleOwnerBaseline, Method: "GET", URL: "https://lab.example/api/documents/42"},
 				{Role: proofcontract.RoleAccessed, Method: "GET", URL: ""},
@@ -131,7 +132,7 @@ func TestWave3CCompleteUsesLaterAccessedExchangeCoherently(t *testing.T) {
 		Finding:    f,
 		Descriptor: bolataxonomy.Descriptor{IdentifierLocation: bolataxonomy.LocationPath},
 	}})
-	if !strings.Contains(out, "| action-level | 1 | 100.0% |") {
+	if !strings.Contains(out, "(action-level) | 1 | 100.0% |") {
 		t.Errorf("later accessed DELETE must classify action-level:\n%s", out)
 	}
 

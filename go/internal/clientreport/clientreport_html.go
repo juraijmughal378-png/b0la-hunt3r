@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"html"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 )
 
 // HTML renders the same report as Markdown as one
@@ -94,8 +96,8 @@ func HTML(r Report) string {
 	}
 	for i, f := range r.Findings {
 		p := f.Pack
-		b.WriteString("<article>\n")
-		fmt.Fprintf(&b, "<h3>F%d. %s</h3>\n<ul>\n", i+1, esc(p.Finding.Title))
+		fmt.Fprintf(&b, "<article aria-labelledby=\"finding-f%d-heading\">\n", i+1)
+		fmt.Fprintf(&b, "<h3 id=\"finding-f%d-heading\">F%d. %s</h3>\n<ul>\n", i+1, i+1, esc(p.Finding.Title))
 		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(canonicalSeverity(p.Finding.Severity)))
 		fmt.Fprintf(&b, "<li>OWASP: %s</li>\n<li>CWE: %s</li>\n", esc(dash(p.Finding.OWASP)), esc(dash(p.Finding.CWE)))
 		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(classDisplay(classOf(f))))
@@ -108,8 +110,10 @@ func HTML(r Report) string {
 		}
 		fmt.Fprintf(&b, "<li>Proof value SHA-256: <code>%s</code> (raw marker/private value "+
 			"never stored or printed)</li>\n", html.EscapeString(safeHash(p.Canary.MarkerSHA256)))
-		fmt.Fprintf(&b, "<li>Reproductions: %d (second clean run confirmed: %t)</li>\n</ul>\n",
-			p.Reproduction.Runs, p.Reproduction.SecondRunConfirmed)
+		fmt.Fprintf(&b, "<li>Reproductions: %d (second clean run confirmed: %s)</li>\n",
+			p.Reproduction.Runs, yesNo(p.Reproduction.SecondRunConfirmed))
+		fmt.Fprintf(&b, "<li>%s</li>\n", esc(packTimingLabel(p)))
+		fmt.Fprintf(&b, "<li>%s</li>\n</ul>\n", esc(integrityLabel(f.Integrity)))
 		fmt.Fprintf(&b, "<h4>Comparison matrix</h4>\n<div class=\"table-wrap\" role=\"region\" "+
 			"aria-label=\"Comparison matrix for finding F%d\" tabindex=\"0\">\n"+
 			"<table>\n<caption>Comparison matrix for finding F%d</caption>\n", i+1, i+1)
@@ -167,6 +171,10 @@ func HTML(r Report) string {
 			"or an ML score never closes it.</p>\n</section>\n")
 	}
 
+	if r.IncludeTaxonomy {
+		b.WriteString(RenderTaxonomySectionHTML(r.taxonomyInputs()))
+	}
+
 	b.WriteString("<section aria-labelledby=\"methodology-heading\">\n" +
 		"<h2 id=\"methodology-heading\">Methodology</h2>\n" +
 		"<p>Verification-first: signals are cheap, findings need proof.</p>\n<ul>\n" +
@@ -193,8 +201,8 @@ func HTML(r Report) string {
 		esc(dash(r.Owner)), esc(dash(r.AccessedAs)))
 	fmt.Fprintf(&b, "<li>In-scope hosts (from packs): %s</li>\n", esc(dash(strings.Join(r.Hosts, ", "))))
 	fmt.Fprintf(&b, "<li>Methods used: %s</li>\n", esc(dash(strings.Join(r.Methods, ", "))))
-	fmt.Fprintf(&b, "<li>State-changing writes used: %t (canary/disposable objects only, "+
-		"explicit opt-in)</li>\n", r.WritesUsed)
+	fmt.Fprintf(&b, "<li>State-changing writes used: %s (canary/disposable objects only, "+
+		"explicit opt-in)</li>\n", yesNo(r.WritesUsed))
 	b.WriteString("<li>Redirects were not followed out of scope; scope allowlist was checked " +
 		"before traffic.</li>\n<li>Credentials, raw canary markers and private values are " +
 		"redacted from every artefact; proof is hash-only.</li>\n</ul>\n</section>\n")
@@ -210,9 +218,9 @@ func HTML(r Report) string {
 			"<th scope=\"col\">Detail</th></tr></thead>\n<tbody>\n")
 		for _, row := range r.Matrix {
 			fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
-				"<td>%t</td><td>%t</td><td>%t</td><td>%s</td></tr>\n",
+				"<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
 				esc(row.Name), esc(dash(row.Kind)), esc(row.Method), esc(row.Verdict),
-				esc(matrixClassDisplay(row.Class)), row.Reportable, row.Candidate, row.CleanupVerified,
+				esc(matrixClassDisplay(row.Class)), yesNo(matrixreport.EffectiveReportable(row)), yesNo(matrixreport.EffectiveCandidate(row)), yesNo(row.CleanupVerified),
 				esc(row.Detail))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n")
@@ -238,10 +246,15 @@ func HTML(r Report) string {
 	if len(r.Excluded) > 0 {
 		b.WriteString("<section aria-labelledby=\"triage-heading\">\n" +
 			"<h2 id=\"triage-heading\">Triage (not findings)</h2>\n<ul>\n")
-		for _, p := range r.Excluded {
+		for i, p := range r.Excluded {
+			var integrity PackIntegrity
+			if i < len(r.ExcludedIntegrity) {
+				integrity = r.ExcludedIntegrity[i]
+			}
 			fmt.Fprintf(&b, "<li>%s — verdict %s; not counted. A clean confirming run is "+
-				"required before this can be reported as an issue.</li>\n",
-				esc(p.Finding.Title), esc(p.Oracle.Verdict))
+				"required before this can be reported as an issue. %s</li>\n",
+				esc(p.Finding.Title), esc(p.Oracle.Verdict),
+				esc(integrityLabel(integrity)))
 		}
 		b.WriteString("</ul>\n</section>\n")
 	}
@@ -249,6 +262,8 @@ func HTML(r Report) string {
 	if r.MLRanking != nil {
 		b.WriteString(renderMLRankingHTML(r.MLRanking))
 	}
+
+	b.WriteString(renderGlossaryHTML())
 
 	b.WriteString("<section aria-labelledby=\"limitations-heading\">\n" +
 		"<h2 id=\"limitations-heading\">Limitations (honest)</h2>\n<ul>\n" +
@@ -266,6 +281,13 @@ func HTML(r Report) string {
 		"the pack's replay script against an authorised target.</li>\n" +
 		"<li>Matrix reportable rows without a supplied evidence pack are flagged as a " +
 		"gap, not counted; duplicate packs are counted once.</li>\n" +
+		"<li>Evidence packs are unsigned. Per finding, the pack-integrity line states " +
+		"what was actually established about the pack's manifest/signature (or that " +
+		"nothing was supplied to this report): a verified manifest proves the pack " +
+		"files match their hash chain, not who produced them, and a signature file " +
+		"labelled present-but-not-verified was not checked against any key. Pack " +
+		"authenticity is not verified by this report, and pack timestamps are the " +
+		"generating tool's attestation, not independently verified.</li>\n" +
 		"<li>Results describe the target as tested, with the test identities used; " +
 		"production data, other tenants and later deployments may behave differently. " +
 		"Retest after remediation (instructions per finding) before closure.</li>\n" +

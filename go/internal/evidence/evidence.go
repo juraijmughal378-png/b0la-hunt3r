@@ -28,11 +28,16 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
-// ToolName/ToolVersion stamp generated packs.
-const (
-	ToolName    = "b0la-hunt3r"
-	ToolVersion = "0.1.0"
-)
+// ToolName stamps generated packs. ToolVersion is a var
+// (2026-12-24) so a release build stamps its real
+// version instead of the constant every pack used to
+// carry: go build -ldflags "-X
+// github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidence.ToolVersion=1.0.0"
+// The default stays the pre-release 0.1.0; an unstamped
+// dev build must not claim a release it is not.
+const ToolName = "b0la-hunt3r"
+
+var ToolVersion = "0.1.0"
 
 // DefaultRemediation is the fix recommendation carried
 // by every BOLA pack unless the operator overrides it.
@@ -94,6 +99,13 @@ type Input struct {
 	// supplied count below the decision's is refused:
 	// the pack must not understate the run history.
 	Reproductions int
+	// RunTimestamps optionally records when each
+	// confirmed run happened (one per run, in order).
+	// When supplied the count must equal the final
+	// reproduction count exactly and no run may
+	// postdate GeneratedAt; the pack records them as
+	// reproduction.run_timestamps (2026-12-24).
+	RunTimestamps []time.Time
 	// GeneratedAt stamps the pack (schema v2
 	// generated_at). Zero means now (UTC); inject a
 	// fixed time for deterministic packs/tests.
@@ -216,11 +228,42 @@ func Build(in Input) (Pack, error) {
 		}
 		runs = in.Reproductions
 	}
-	generatedAt := in.GeneratedAt
-	if generatedAt.IsZero() {
-		generatedAt = time.Now()
+	generatedRaw := in.GeneratedAt
+	if generatedRaw.IsZero() {
+		generatedRaw = time.Now()
 	}
-	generatedAt = generatedAt.UTC().Truncate(time.Second)
+	generatedRaw = generatedRaw.UTC()
+	generatedAt := generatedRaw.Truncate(time.Second)
+	var runStamps []string
+	if len(in.RunTimestamps) > 0 {
+		if len(in.RunTimestamps) != runs {
+			return Pack{}, fmt.Errorf(
+				"evidence pack: %d run timestamps supplied for %d confirmed runs; timestamp every run or none",
+				len(in.RunTimestamps), runs)
+		}
+		for i, raw := range in.RunTimestamps {
+			// Order and generation comparisons use the
+			// raw times, never the second-truncated
+			// spellings: truncation would collapse a
+			// genuinely out-of-order pair inside one
+			// second (10:00:00.9 then 10:00:00.1) into
+			// equal, apparently in-order stamps, and
+			// likewise hide a run that postdates
+			// generation within the same second.
+			ts := raw.UTC()
+			if ts.IsZero() {
+				return Pack{}, fmt.Errorf("evidence pack: run timestamp %d is zero", i)
+			}
+			if i > 0 && ts.Before(in.RunTimestamps[i-1].UTC()) {
+				return Pack{}, fmt.Errorf("evidence pack: run timestamps out of order at %d", i)
+			}
+			if ts.After(generatedRaw) {
+				return Pack{}, fmt.Errorf("evidence pack: run timestamp %d is after pack generation time", i)
+			}
+			runStamps = append(runStamps,
+				ts.Truncate(time.Second).Format(time.RFC3339))
+		}
+	}
 	if in.Function != nil && d.Class != oracle.ClassFunctionLevel {
 		// Function detail on an object-level decision would
 		// ship a contradictory title/mapping pair; refuse
@@ -305,7 +348,7 @@ func Build(in Input) (Pack, error) {
 			Rule:    redactValues(d.Rule, values),
 			Detail:  redactValues(d.Reason, values),
 		},
-		Reproduction: proofcontract.Reproduction{Runs: runs, SecondRunConfirmed: true},
+		Reproduction: proofcontract.Reproduction{Runs: runs, SecondRunConfirmed: true, RunTimestamps: runStamps},
 		Safety: proofcontract.Safety{
 			ScopeHosts:        sortedKeys(hosts),
 			Methods:           sortedKeys(methods),
@@ -388,6 +431,37 @@ func hashOf(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// packIntegrityNote is the honesty label every rendered
+// pack report carries (2026-12-24, parity with the SARIF
+// packAuthenticity property and the client-report label):
+// the report is written inside the pack before any
+// signing, so it can never claim the pack is signed or
+// authenticated.
+const packIntegrityNote = "This pack is unsigned by default. " +
+	"`manifest.json` gives hash-chain integrity of the pack files only; " +
+	"check it with `verify-pack <pack-dir>`. Authenticity requires the " +
+	"optional detached Ed25519 signature (`verify-pack --sign`, verified " +
+	"with `--signature` under a public key obtained out of band); a " +
+	"signature file beside the pack is not verified by this report, and " +
+	"pack authenticity is not verified by this report itself. Exchange " +
+	"hashes attest the recorded captures for offline comparison; they do " +
+	"not by themselves prove what the target returned."
+
+// mdRunTimestamps renders reproduction.run_timestamps with
+// their attestation label, or "" when not recorded.
+func mdRunTimestamps(in Input, pack proofcontract.Pack) string {
+	stamps := pack.Reproduction.RunTimestamps
+	if len(stamps) == 0 {
+		return ""
+	}
+	redacted := make([]string, len(stamps))
+	for i, ts := range stamps {
+		redacted[i] = mdRedacted(in, ts)
+	}
+	return "- Run timestamps: " + strings.Join(redacted, ", ") +
+		" (generating tool's attestation inside the pack, not independently verified)\n"
+}
+
 func markdown(in Input, pack proofcontract.Pack) string {
 	if in.Function != nil {
 		return functionMarkdown(in, pack)
@@ -401,8 +475,9 @@ func markdown(in Input, pack proofcontract.Pack) string {
 	fmt.Fprintf(&b, "- Oracle verdict: %s (rule: %s)\n- Reproductions: %d (second clean run confirmed)\n",
 		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), pack.Reproduction.Runs)
 	if pack.GeneratedAt != "" {
-		fmt.Fprintf(&b, "- Generated at: %s\n", mdRedacted(in, pack.GeneratedAt))
+		fmt.Fprintf(&b, "- Generated at: %s (generating tool's attestation, not independently verified)\n", mdRedacted(in, pack.GeneratedAt))
 	}
+	b.WriteString(mdRunTimestamps(in, pack))
 	if d.Class != "" {
 		fmt.Fprintf(&b, "- Finding class: %s\n", mdRedacted(in, string(d.Class)))
 	}
@@ -458,10 +533,13 @@ func markdown(in Input, pack proofcontract.Pack) string {
 			mdRedacted(in, ex.Role), mdRedacted(in, ex.Identity), mdRedacted(in, ex.Method), mdRedacted(in, ex.URL), ex.Status, mdRedacted(in, ex.ResponseSHA256))
 	}
 	b.WriteString("\nAuth values and the raw canary marker are never stored in this pack; ")
-	b.WriteString("hashes let a reviewer verify captures offline.\n\n")
+	b.WriteString("hashes bind the recorded captures for offline comparison (attest, not prove).\n\n")
 	b.WriteString("## Reproduce\n\n")
 	b.WriteString("Run `replay.sh` with the accessed-as credential in the environment ")
-	b.WriteString("(`B0LA_ACCESSED_AS_AUTH`), against the authorised lab target only. ")
+	b.WriteString("(`B0LA_ACCESSED_AS_AUTH`; optionally `B0LA_OWNER_AUTH` for the owner-baseline leg), ")
+	b.WriteString("against the authorised lab target only. It replays every captured read-only leg ")
+	b.WriteString("(owner baseline, both cross-identity runs, unauthenticated control); ")
+	b.WriteString("for a state-changing finding only one accessed leg auto-runs. ")
 	switch d.Class {
 	case oracle.ClassObjectDelete:
 		b.WriteString("WARNING: this replays a state-changing delete against the canary ")
@@ -491,35 +569,22 @@ func markdown(in Input, pack proofcontract.Pack) string {
 			b.WriteString("**WARNING: cleanup was not verified; the canary object may be left altered in the target environment.**\n\n")
 		}
 	}
+	b.WriteString("## Pack integrity\n\n")
+	b.WriteString(packIntegrityNote + "\n\n")
 	b.WriteString("## Fix\n\n")
 	fmt.Fprintf(&b, "%s\n", mdRemediation(in, pack.Remediation))
 	return b.String()
 }
 
 func replayScript(in Input) string {
-	ex := in.First.Exchange
 	if in.Function != nil {
 		return functionReplayScript(in)
 	}
-	var b strings.Builder
-	b.WriteString("#!/bin/sh\n")
-	b.WriteString("# B0LA-HUNT3R evidence replay — authorised lab targets only.\n")
-	if stateChangingReplay(in) {
-		b.WriteString("# WARNING: this replays a state-changing write against the canary\n")
-		b.WriteString("# object. Re-plant the canary first and restore/clean up after.\n")
-	}
-	b.WriteString("# Set B0LA_ACCESSED_AS_AUTH to the accessed-as identity's Authorization header value.\n")
-	b.WriteString("set -eu\n")
-	b.WriteString(": \"${B0LA_ACCESSED_AS_AUTH:?set B0LA_ACCESSED_AS_AUTH}\"\n")
-	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n",
-		shellMethod(redactValues(ex.Method, redactValuesFor(in))),
-		shellQuote(scrubEvidenceURL(redactValues(ex.URL, redactValuesFor(in)))))
-	b.WriteString("  -H \"Authorization: $B0LA_ACCESSED_AS_AUTH\"")
-	if ex.RequestBody != "" {
-		fmt.Fprintf(&b, " \\\n  --data %s", shellQuote(redactValues(ex.RequestBody, redactValuesFor(in))))
-	}
-	b.WriteString("\n")
-	return b.String()
+	// Multi-leg since 2026-12-24 (Week 4 audit gap 2):
+	// owner baseline, both cross-identity runs and the
+	// unauthenticated control, with state-changing legs
+	// never auto-repeated. See replay_multileg_20261224.go.
+	return multiLegReplayScript(in)
 }
 
 // stateChangingReplay reports whether replaying the first
@@ -536,11 +601,11 @@ func stateChangingReplay(in Input) bool {
 	case oracle.ClassObjectWrite, oracle.ClassObjectDelete, oracle.ClassStateTransition:
 		return true
 	}
-	switch strings.ToUpper(strings.TrimSpace(in.First.Exchange.Method)) {
-	case "PUT", "PATCH", "DELETE":
-		return true
-	}
-	return false
+	// The whole first exchange is judged, not just its
+	// method: a POST GraphQL mutation classed as a read,
+	// a _method tunnel, or any non-safe verb replays a
+	// state change and must warn as one (lane E review).
+	return legExchangeStateChanging(in.First.Exchange)
 }
 
 // shellMethod renders a recorded method for the replay
@@ -789,12 +854,157 @@ var (
 // JSON or form fields such as a GraphQL accessToken
 // variable. Ordinary prose mentioning authorization is
 // untouched — a value shape is required.
+//
+// Each regex runs only behind an exact necessary-condition
+// gate (credentialGates): this runs on every rendered
+// field, and most fields (severity, CWE, titles, URLs)
+// cannot match any of the four patterns. The gates never
+// skip a possible match — see credentialGates.
 func scrubCredentialText(s string) string {
-	s = credentialHeaderRe.ReplaceAllString(s, "$1 REDACTED")
-	s = credentialBearerRe.ReplaceAllString(s, "$1 REDACTED")
-	s = credentialJSONRe.ReplaceAllString(s, "${1}REDACTED${2}")
-	s = credentialFormRe.ReplaceAllString(s, "$1=REDACTED")
+	gates := credentialGates(s)
+	if gates&gateCredentialHeader != 0 {
+		s = credentialHeaderRe.ReplaceAllString(s, "$1 REDACTED")
+	}
+	if gates&gateCredentialBearer != 0 {
+		s = credentialBearerRe.ReplaceAllString(s, "$1 REDACTED")
+	}
+	if gates&gateCredentialJSON != 0 {
+		s = credentialJSONRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	}
+	if gates&gateCredentialForm != 0 {
+		s = credentialFormRe.ReplaceAllString(s, "$1=REDACTED")
+	}
 	return s
+}
+
+type credentialGate uint8
+
+const (
+	gateCredentialHeader credentialGate = 1 << iota
+	gateCredentialBearer
+	gateCredentialJSON
+	gateCredentialForm
+	gateCredentialAll = gateCredentialHeader | gateCredentialBearer |
+		gateCredentialJSON | gateCredentialForm
+)
+
+// credentialGates reports which credential regexes could
+// possibly match s. Exactness argument, per regex:
+//
+//   - Every pattern requires a literal keyword substring
+//     (header: authorization/cookie/api-key — set-cookie
+//     and x-api-key contain cookie/api-key; bearer:
+//     bearer/basic; JSON/form: token, secret, password,
+//     passwd, authorization, cookie, apikey, api-key,
+//     api_key, session, credential, privatekey,
+//     private-key or private_key — the api[-_]?key and
+//     private[-_]?key alternatives spelled out).
+//   - Header additionally requires ':', JSON '"' and ':',
+//     form '='. The earlier replacements in the chain add
+//     none of those bytes (they insert only " REDACTED" /
+//     "REDACTED" and delete matched values), and REDACTED
+//     neither contains nor completes a keyword across
+//     either boundary, so a keyword/punctuation byte in a
+//     later stage's input was already in s. The bearer
+//     gate deliberately has no space/tab condition: the
+//     header replacement inserts a space, so that byte is
+//     not chain-stable as a necessary condition.
+//   - (?i) is Unicode case folding: a keyword letter can
+//     be spelled with a non-ASCII fold partner (long s
+//     for s, Kelvin sign for k). Any non-ASCII byte
+//     therefore opens every gate; the ASCII-fold keyword
+//     scan below is only trusted on pure-ASCII input,
+//     where folding is plain A-Z/a-z pairing.
+//
+// The scan is allocation-free and fails fast: keyword
+// checks dispatch on the folded first letter only.
+func credentialGates(s string) credentialGate {
+	var headerKw, bearerKw, sensitive, colon, equals, quote bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return gateCredentialAll
+		}
+		switch c {
+		case ':':
+			colon = true
+			continue
+		case '=':
+			equals = true
+			continue
+		case '"':
+			quote = true
+			continue
+		}
+		rest := s[i:]
+		switch foldASCIIByte(c) {
+		case 'a':
+			if foldHasPrefix(rest, "authorization") || foldHasPrefix(rest, "api-key") {
+				headerKw, sensitive = true, true
+			} else if foldHasPrefix(rest, "apikey") || foldHasPrefix(rest, "api_key") {
+				sensitive = true
+			}
+		case 'b':
+			if foldHasPrefix(rest, "bearer") || foldHasPrefix(rest, "basic") {
+				bearerKw = true
+			}
+		case 'c':
+			if foldHasPrefix(rest, "cookie") {
+				headerKw, sensitive = true, true
+			} else if foldHasPrefix(rest, "credential") {
+				sensitive = true
+			}
+		case 'p':
+			if foldHasPrefix(rest, "password") || foldHasPrefix(rest, "passwd") ||
+				foldHasPrefix(rest, "privatekey") || foldHasPrefix(rest, "private-key") ||
+				foldHasPrefix(rest, "private_key") {
+				sensitive = true
+			}
+		case 's':
+			if foldHasPrefix(rest, "secret") || foldHasPrefix(rest, "session") {
+				sensitive = true
+			}
+		case 't':
+			if foldHasPrefix(rest, "token") {
+				sensitive = true
+			}
+		}
+	}
+	var gates credentialGate
+	if headerKw && colon {
+		gates |= gateCredentialHeader
+	}
+	if bearerKw {
+		gates |= gateCredentialBearer
+	}
+	if sensitive && quote && colon {
+		gates |= gateCredentialJSON
+	}
+	if sensitive && equals {
+		gates |= gateCredentialForm
+	}
+	return gates
+}
+
+func foldASCIIByte(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+// foldHasPrefix reports whether s starts with the
+// lowercase ASCII keyword kw under ASCII case folding.
+func foldHasPrefix(s, kw string) bool {
+	if len(s) < len(kw) {
+		return false
+	}
+	for i := 0; i < len(kw); i++ {
+		if foldASCIIByte(s[i]) != kw[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // functionMarkdown renders the BFLA pack: admin /
@@ -812,8 +1022,9 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 	fmt.Fprintf(&b, "- Oracle verdict: %s (rule: %s)\n- Reproductions: %d (second clean run confirmed)\n",
 		mdRedacted(in, string(d.Verdict)), mdRedacted(in, d.Rule), pack.Reproduction.Runs)
 	if pack.GeneratedAt != "" {
-		fmt.Fprintf(&b, "- Generated at: %s\n", mdRedacted(in, pack.GeneratedAt))
+		fmt.Fprintf(&b, "- Generated at: %s (generating tool's attestation, not independently verified)\n", mdRedacted(in, pack.GeneratedAt))
 	}
+	b.WriteString(mdRunTimestamps(in, pack))
 	fmt.Fprintf(&b, "- Finding class: %s\n- Proof kind: %s\n- Proof value SHA-256: `%s`\n\n",
 		mdRedacted(in, string(d.Class)), mdRedacted(in, f.ProofKind), mdRedacted(in, pack.Canary.MarkerSHA256))
 	b.WriteString("## What happened\n\n")
@@ -840,7 +1051,7 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 			mdRedacted(in, ex.Role), mdRedacted(in, ex.Identity), mdRedacted(in, ex.Method), mdRedacted(in, ex.URL), ex.Status, mdRedacted(in, ex.ResponseSHA256))
 	}
 	b.WriteString("\nAuth values and raw proof values are never stored in this pack; ")
-	b.WriteString("hashes let a reviewer verify captures offline.\n\n")
+	b.WriteString("hashes bind the recorded captures for offline comparison (attest, not prove).\n\n")
 	b.WriteString("## Redacted traces\n\n")
 	for _, leg := range f.Legs {
 		if leg.Trace == "" {
@@ -852,7 +1063,9 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 	}
 	b.WriteString("## Reproduce\n\n")
 	b.WriteString("Run `replay.sh` with the low-privilege credential in the environment ")
-	b.WriteString("(`B0LA_LOW_PRIV_AUTH`), against the authorised lab target only. ")
+	b.WriteString("(`B0LA_LOW_PRIV_AUTH`; optionally `B0LA_ADMIN_AUTH` for the admin-baseline leg), ")
+	b.WriteString("against the authorised lab target only. It replays every captured read-only leg; ")
+	b.WriteString("for a state-changing finding only one low-privilege leg auto-runs. ")
 	b.WriteString("A vulnerable target serves the privileged function to the low-privilege ")
 	b.WriteString("identity (proof value / effect present); a fixed target refuses it ")
 	b.WriteString("(401/403/404, no proof, no effect).\n\n")
@@ -863,42 +1076,40 @@ func functionMarkdown(in Input, pack proofcontract.Pack) string {
 			b.WriteString("**WARNING: cleanup was not verified; state created by this probe may be left in the target environment.**\n\n")
 		}
 	}
+	b.WriteString("## Pack integrity\n\n")
+	b.WriteString(packIntegrityNote + "\n\n")
 	b.WriteString("## Fix\n\n")
 	fmt.Fprintf(&b, "%s\n", mdRemediation(in, pack.Remediation))
 	return b.String()
 }
 
 // functionReplayScript is the BFLA curl reproduction:
-// the privileged request replayed with the low-privilege
-// credential supplied via environment placeholder only.
+// multi-leg since 2026-12-24 (admin baseline, both
+// low-privilege runs, unauthenticated control), with
+// credentials from environment placeholders only. See
+// replay_multileg_20261224.go.
 func functionReplayScript(in Input) string {
-	ex := in.First.Exchange
-	var b strings.Builder
-	b.WriteString("#!/bin/sh\n")
-	b.WriteString("# B0LA-HUNT3R BFLA evidence replay — authorised lab targets only.\n")
-	if stateChangingReplay(in) {
-		b.WriteString("# WARNING: this replays a state-changing privileged action.\n")
-		b.WriteString("# Use a disposable target object and clean up afterwards.\n")
-	}
-	b.WriteString("# Set B0LA_LOW_PRIV_AUTH to the low-privilege identity's Authorization header value.\n")
-	b.WriteString("set -eu\n")
-	b.WriteString(": \"${B0LA_LOW_PRIV_AUTH:?set B0LA_LOW_PRIV_AUTH}\"\n")
-	fmt.Fprintf(&b, "curl -sS -i -X %s %s \\\n", shellMethod(redactValues(ex.Method, redactValuesFor(in))),
-		shellQuote(scrubEvidenceURL(redactValues(ex.URL, redactValuesFor(in)))))
-	b.WriteString("  -H \"Authorization: $B0LA_LOW_PRIV_AUTH\"")
-	if ex.RequestBody != "" {
-		fmt.Fprintf(&b, " \\\n  --data %s", shellQuote(redactValues(ex.RequestBody, redactValuesFor(in))))
-	}
-	b.WriteString("\n")
-	return b.String()
+	return multiLegFunctionReplayScript(in)
 }
+
+// Package-level replacers: building a strings.Replacer
+// per rendered field was ~7% of Build alloc objects
+// (2026-12-24 profile); Replace is safe for concurrent use
+// and byte-identical to a fresh replacer.
+var (
+	mdAngleEscaper = strings.NewReplacer("<", `\<`, ">", `\>`)
+	mdTextEscaper  = strings.NewReplacer(
+		`\`, `\\`, "`", "\\`", "|", `\|`,
+		"<", `\<`, ">", `\>`, "[", `\[`, "]", `\]`,
+	)
+)
 
 // mdRemediation renders the fix text for Markdown:
 // proof values masked and raw HTML neutralised, while
 // ordinary remediation prose stays verbatim.
 func mdRemediation(in Input, s string) string {
 	s = redactValues(s, redactValuesFor(in))
-	return strings.NewReplacer("<", `\<`, ">", `\>`).Replace(s)
+	return mdAngleEscaper.Replace(s)
 }
 
 // mdText makes a dynamic value safe for Markdown: line
@@ -912,11 +1123,7 @@ func mdText(s string) string {
 		}
 		return r
 	}, s)
-	r := strings.NewReplacer(
-		`\`, `\\`, "`", "\\`", "|", `\|`,
-		"<", `\<`, ">", `\>`, "[", `\[`, "]", `\]`,
-	)
-	return r.Replace(s)
+	return mdTextEscaper.Replace(s)
 }
 
 // sensitiveParam reports whether a query/matrix
@@ -931,7 +1138,16 @@ func sensitiveParam(name string) bool {
 		case "token", "auth", "authorization", "password", "passwd", "pwd",
 			"secret", "session", "cookie", "credential", "credentials",
 			"signature", "sig", "jwt", "bearer", "otp", "csrf", "xsrf",
-			"apikey", "key", "private", "canary", "marker":
+			"apikey", "key", "private", "canary", "marker",
+			// Single-word compounds paramWords cannot
+			// split (lane E: a sessionid on a control
+			// leg URL rode into replay.sh unredacted,
+			// because control legs are outside the
+			// proof contract's credential-param check).
+			"sessionid", "phpsessid", "jsessionid", "sid",
+			"accesskey", "secretkey", "privatekey",
+			"refreshtoken", "idtoken", "authtoken",
+			"bearertoken", "accesstoken":
 			return true
 		}
 	}

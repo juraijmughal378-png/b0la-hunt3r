@@ -60,7 +60,11 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	dlRow(&b, in, "Finding class", class)
 	dlRow(&b, in, "Reproductions", fmt.Sprintf("%d (second clean run confirmed)", pack.Reproduction.Runs))
 	if pack.GeneratedAt != "" {
-		dlRow(&b, in, "Generated at", pack.GeneratedAt)
+		dlRow(&b, in, "Generated at", pack.GeneratedAt+" (generating tool's attestation, not independently verified)")
+	}
+	if stamps := pack.Reproduction.RunTimestamps; len(stamps) > 0 {
+		dlRow(&b, in, "Run timestamps", strings.Join(stamps, ", ")+
+			" (generating tool's attestation inside the pack, not independently verified)")
 	}
 	proofHash := pack.ProofValueSHA256()
 	proofLabel := "Canary marker SHA-256"
@@ -156,19 +160,23 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 	}
 	b.WriteString("</tbody></table></div>\n")
 	b.WriteString("<p>Auth values and the raw canary marker are never stored in this pack; " +
-		"hashes let a reviewer verify captures offline.</p>\n</section>\n")
+		"hashes bind the recorded captures for offline comparison (attest, not prove).</p>\n</section>\n")
 
 	// Reproduction.
 	b.WriteString("<section aria-labelledby=\"reproduce-heading\">\n")
 	b.WriteString("<h2 id=\"reproduce-heading\">Reproduce</h2>\n")
 	if in.Function != nil {
 		b.WriteString("<p>Run <code>replay.sh</code> with the low-privilege credential in the environment " +
-			"(<code>B0LA_LOW_PRIV_AUTH</code>), against the authorised lab target only. " +
+			"(<code>B0LA_LOW_PRIV_AUTH</code>; optionally <code>B0LA_ADMIN_AUTH</code> for the admin-baseline leg), " +
+			"against the authorised lab target only. It replays every captured leg; " +
+			"for a state-changing finding only one low-privilege leg auto-runs. " +
 			"A vulnerable target serves the privileged function to the low-privilege identity " +
 			"(proof value / effect present); a fixed target refuses it (401/403/404).</p>\n</section>\n")
 	} else {
 		b.WriteString("<p>Run <code>replay.sh</code> with the accessed-as credential in the environment " +
-			"(<code>B0LA_ACCESSED_AS_AUTH</code>), against the authorised lab target only. ")
+			"(<code>B0LA_ACCESSED_AS_AUTH</code>; optionally <code>B0LA_OWNER_AUTH</code> for the owner-baseline leg), " +
+			"against the authorised lab target only. It replays every captured leg; " +
+			"for a state-changing finding only one accessed leg auto-runs. ")
 		switch d.Class {
 		case oracle.ClassObjectDelete:
 			b.WriteString("<strong>WARNING: this replays a state-changing delete against " +
@@ -208,6 +216,11 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 		}
 		b.WriteString("</section>\n")
 	}
+
+	// Pack integrity honesty label (parity with Markdown).
+	b.WriteString("<section aria-labelledby=\"integrity-heading\">\n")
+	b.WriteString("<h2 id=\"integrity-heading\">Pack integrity</h2>\n")
+	fmt.Fprintf(&b, "<p>%s</p>\n</section>\n", esc(strings.ReplaceAll(packIntegrityNote, "`", "")))
 
 	// Remediation.
 	b.WriteString("<section aria-labelledby=\"fix-heading\">\n")

@@ -76,7 +76,13 @@ func FuzzParseManifestVerifyFiles(f *testing.F) {
 		if res.Valid != (len(res.Problems) == 0) {
 			t.Fatalf("Valid=%v with problems %v", res.Valid, res.Problems)
 		}
-		if res.Files != len(m.Files) || res.ChainSHA256 != m.ChainSHA256 {
+		// Lane D: a non-hash chain_sha256 is attacker
+		// text and is never echoed into the result.
+		wantChain := m.ChainSHA256
+		if !hashRe.MatchString(wantChain) {
+			wantChain = ""
+		}
+		if res.Files != len(m.Files) || res.ChainSHA256 != wantChain {
 			t.Fatalf("result metadata mismatch: %+v vs manifest %+v", res, m)
 		}
 		if repeat := VerifyFiles(m, pack); !reflect.DeepEqual(repeat, res) {

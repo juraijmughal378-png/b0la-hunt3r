@@ -453,3 +453,63 @@ func firstFixAction(f Finding) string {
 	}
 	return recs[0]
 }
+
+// glossaryTerms is the plain-English word list printed
+// near the end of every report (Lane G 2026-12-23). The
+// report is handed to clients who may not be engineers:
+// BOLA/BFLA, canary, oracle and SHA-256 were used from
+// the executive summary onward with no expansion anywhere
+// in the deliverable, so a non-technical reader had to
+// guess or skip the proof story. One shared list feeds
+// both renderers (glossaryMD and renderGlossaryHTML) so
+// Markdown and HTML define the same words the same way.
+// Definitions state only what this report's own method
+// means by each term — no wider claim.
+var glossaryTerms = [][2]string{
+	{"Confirmed finding",
+		"An issue proven with a planted marker or private value seen under a second identity, with controls clean, reproduced on a second clean run. Only confirmed findings are counted as findings."},
+	{"Candidate / inconclusive check",
+		"A check that looked wrong once, or whose controls were not clean. It is triage, not a finding, until a clean confirming run proves it."},
+	{"BOLA (Broken Object Level Authorization)",
+		"One identity could read, change or delete another identity's object (for example, a document or record) because the application did not check who owned it."},
+	{"BFLA (Broken Function Level Authorization)",
+		"A lower-privilege identity could use a function reserved for a higher-privilege role (for example, an admin export)."},
+	{"Canary",
+		"A test object planted by the owner identity carrying an unguessable marker. Seeing that marker under a second identity is the proof; the marker itself is never printed."},
+	{"Oracle",
+		"The fixed rule that decides confirmed or not from the proof (marker/private value, controls, second run). Status codes, response size or timing alone never confirm."},
+	{"Evidence pack",
+		"The replayable record behind a finding: redacted requests, hashes and a replay script with a credential placeholder, so a reviewer can re-check it offline."},
+	{"SHA-256 hash",
+		"A fingerprint of a value. The report prints fingerprints, never the raw marker, private value or credential, so proof can be matched without leaking it."},
+	{"OWASP / CWE",
+		"Public catalogues of weakness types. The codes next to a finding (for example API1:2023, CWE-639) are cross-references for engineers, not extra findings."},
+}
+
+// glossaryMD renders glossaryTerms for Markdown.
+var glossaryMD = buildGlossaryMD()
+
+func buildGlossaryMD() string {
+	var b strings.Builder
+	b.WriteString("## Words used in this report\n\n")
+	for _, term := range glossaryTerms {
+		fmt.Fprintf(&b, "- **%s:** %s\n", term[0], term[1])
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+// renderGlossaryHTML renders glossaryTerms for HTML as a
+// definition list, so a screen reader announces each
+// term with its definition.
+func renderGlossaryHTML() string {
+	var b strings.Builder
+	b.WriteString("<section aria-labelledby=\"glossary-heading\">\n" +
+		"<h2 id=\"glossary-heading\">Words used in this report</h2>\n<dl>\n")
+	for _, term := range glossaryTerms {
+		fmt.Fprintf(&b, "<dt><strong>%s</strong></dt>\n<dd>%s</dd>\n",
+			esc(term[0]), esc(term[1]))
+	}
+	b.WriteString("</dl>\n</section>\n")
+	return b.String()
+}
